@@ -514,6 +514,10 @@ func cmdJudge(ctx context.Context, args []string) error {
 	yolo := fs.Bool("yolo", false, "auto-approve judge agent tool calls")
 	customCmd := fs.String("cmd", "", "custom judge command template")
 	noHUD := fs.Bool("no-hud", false, "disable PTY HUD")
+	autoSubmit := fs.Bool("submit", false, "patch judge.json onto the already-submitted cloud run after judging")
+	cloudURL := fs.String("cloud", "", "cloud server URL when using --submit (defaults to config cloud_url)")
+	token := fs.String("token", "", "bearer token when using --submit (defaults to config cloud_token)")
+	cloudRunID := fs.String("cloud-run", "", "explicit cloud run ID when using --submit (defaults to meta.submitted_url or run ID)")
 	posArgs, flagArgs := splitPositionalAndFlags(fs, args)
 	if err := fs.Parse(flagArgs); err != nil {
 		return err
@@ -561,6 +565,37 @@ func cmdJudge(ctx context.Context, args []string) error {
 	}
 	fmt.Printf("\n✓ Judge verdict saved: overall=%.1f/100 (%s / %s)\n  %s\n",
 		rep.Overall, rep.JudgeHarness, rep.JudgeModel, rep.Summary)
+	if *autoSubmit {
+		cfg, err := config.Load()
+		if err != nil {
+			return err
+		}
+		url := strings.TrimSpace(*cloudURL)
+		if url == "" {
+			url = cfg.CloudURL
+		}
+		tok := strings.TrimSpace(*token)
+		if tok == "" {
+			tok = cfg.CloudToken
+		}
+		targetID := strings.TrimSpace(*cloudRunID)
+		if targetID == "" {
+			if bundle, lerr := store.Load(runID); lerr == nil {
+				targetID = extractCloudRunID(bundle.Meta.SubmittedURL)
+				if targetID == "" {
+					targetID = bundle.Meta.ID
+				}
+			}
+		}
+		if targetID == "" {
+			targetID = runID
+		}
+		fmt.Printf("▶ Patching judge verdict onto cloud run %s at %s...\n", targetID, url)
+		if err := client.AttachJudge(url, tok, targetID, &rep); err != nil {
+			return err
+		}
+		fmt.Printf("✓ Judge attached to cloud run: %s\n", targetID)
+	}
 	return nil
 }
 
@@ -601,9 +636,9 @@ func cmdServe(ctx context.Context, binName string, args []string, localView bool
 		<-ctx.Done()
 		_ = httpSrv.Close()
 	}()
-	mode := "Local Reality Test + Blind Arena + Leaderboard"
+	mode := "Local Rankings + Compare + Rate Videos"
 	if !localView {
-		mode = "Realism-Bench v1.0 Server (Reality Test + Arena + Leaderboard)"
+		mode = "Realism Mark Server (Rankings + Compare + Rate Videos)"
 	}
 	fmt.Printf("%s (%s)\n  http://%s\n  Store: %s\n", binName, mode, *addr, store.Root)
 	if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
@@ -617,7 +652,8 @@ func cmdSubmit(args []string) error {
 	cloudURL := fs.String("cloud", "", "cloud server URL (defaults to config cloud_url)")
 	token := fs.String("token", "", "bearer token (defaults to config cloud_token)")
 	recipeSpec := fs.String("recipe", "", "optional inference recipe ID, JSON path, or URL to attach before submitting")
-	patchOnly := fs.Bool("patch", false, "retroactively patch --recipe onto an already-submitted cloud run without re-uploading media")
+	patchOnly := fs.Bool("patch", false, "retroactively patch --recipe and/or judge.json onto an already-submitted cloud run without re-uploading media")
+	patchJudge := fs.Bool("judge", false, "with --patch, attach local judge.json onto the already-submitted cloud run")
 	cloudRunID := fs.String("cloud-run", "", "explicit cloud run ID when using --patch (defaults to meta.submitted_url or run ID)")
 	posArgs, flagArgs := splitPositionalAndFlags(fs, args)
 	if err := fs.Parse(flagArgs); err != nil {
@@ -656,7 +692,7 @@ func cmdSubmit(args []string) error {
 	// Direct cloud-only patch mode when --patch --cloud-run <id> is specified without a local run
 	if *patchOnly && strings.TrimSpace(*cloudRunID) != "" && runID == "" {
 		if resolvedRecipe == nil {
-			return fmt.Errorf("--patch requires --recipe")
+			return fmt.Errorf("--patch without a local run ID requires --recipe")
 		}
 		targetID := extractCloudRunID(*cloudRunID)
 		fmt.Printf("▶ Patching recipe %s onto cloud run %s at %s...\n", resolvedRecipe.ID, targetID, url)
@@ -692,9 +728,6 @@ func cmdSubmit(args []string) error {
 		fmt.Printf("✓ Stamped recipe %s onto local run %s\n", resolvedRecipe.ID, bundle.Meta.ID)
 	}
 	if *patchOnly {
-		if bundle.Meta.Recipe == nil {
-			return fmt.Errorf("--patch requires --recipe (or a run that already has a recipe)")
-		}
 		targetID := strings.TrimSpace(*cloudRunID)
 		if targetID == "" {
 			targetID = extractCloudRunID(bundle.Meta.SubmittedURL)
@@ -702,11 +735,28 @@ func cmdSubmit(args []string) error {
 		if targetID == "" {
 			targetID = bundle.Meta.ID
 		}
-		fmt.Printf("▶ Patching recipe %s onto cloud run %s at %s...\n", bundle.Meta.Recipe.ID, targetID, url)
-		if err := client.AttachRecipe(url, tok, targetID, bundle.Meta.Recipe); err != nil {
-			return err
+		wantJudge := *patchJudge || (resolvedRecipe == nil && bundle.Meta.Recipe == nil && bundle.Judge != nil)
+		wantRecipe := resolvedRecipe != nil || (!*patchJudge && bundle.Meta.Recipe != nil)
+		if !wantRecipe && !wantJudge {
+			return fmt.Errorf("--patch requires --recipe, --judge (with local judge.json), or a run with recipe/judge attached")
 		}
-		fmt.Printf("✓ Patched cloud run: %s\n", targetID)
+		if wantJudge {
+			if bundle.Judge == nil {
+				return fmt.Errorf("--judge specified but %s has no local judge.json", bundle.Meta.ID)
+			}
+			fmt.Printf("▶ Patching judge verdict (%.1f/100) onto cloud run %s at %s...\n", bundle.Judge.Overall, targetID, url)
+			if err := client.AttachJudge(url, tok, targetID, bundle.Judge); err != nil {
+				return err
+			}
+			fmt.Printf("✓ Judge attached to cloud run: %s\n", targetID)
+		}
+		if wantRecipe {
+			fmt.Printf("▶ Patching recipe %s onto cloud run %s at %s...\n", bundle.Meta.Recipe.ID, targetID, url)
+			if err := client.AttachRecipe(url, tok, targetID, bundle.Meta.Recipe); err != nil {
+				return err
+			}
+			fmt.Printf("✓ Recipe attached to cloud run: %s\n", targetID)
+		}
 		return nil
 	}
 

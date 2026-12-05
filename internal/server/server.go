@@ -2690,6 +2690,45 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	if strings.HasSuffix(rest, "/judge") {
+		if r.Method != http.MethodPatch && r.Method != http.MethodPut && r.Method != http.MethodPost {
+			writeErr(w, http.StatusMethodNotAllowed, "PATCH required")
+			return
+		}
+		runID := strings.TrimSuffix(rest, "/judge")
+		b, err := s.opts.Store.Load(runID)
+		if err != nil {
+			writeErr(w, http.StatusNotFound, err.Error())
+			return
+		}
+		var jr runstore.JudgeReport
+		if err := json.NewDecoder(io.LimitReader(r.Body, 512<<10)).Decode(&jr); err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid judge JSON: "+err.Error())
+			return
+		}
+		if jr.Overall < 0 || jr.Overall > 100 || (strings.TrimSpace(jr.JudgeHarness) == "" && strings.TrimSpace(jr.JudgeModel) == "") {
+			writeErr(w, http.StatusBadRequest, "judge report must include judge_harness or judge_model and overall in [0, 100]")
+			return
+		}
+		if strings.TrimSpace(jr.Summary) == "" && len(jr.Criteria) == 0 && jr.Overall == 0 {
+			writeErr(w, http.StatusBadRequest, "judge report must include summary, criteria, or overall score")
+			return
+		}
+		jr.RunID = b.Meta.ID
+		if jr.JudgedAt.IsZero() {
+			jr.JudgedAt = time.Now().UTC()
+		}
+		if err := s.opts.Store.SaveJudge(b.Dir, jr); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":     true,
+			"run_id": b.Meta.ID,
+			"judge":  jr,
+		})
+		return
+	}
 	if r.Method != http.MethodPost {
 		writeErr(w, http.StatusMethodNotAllowed, "POST required")
 		return

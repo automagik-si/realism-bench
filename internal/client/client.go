@@ -76,6 +76,39 @@ func AttachRecipe(cloudURL, token, runID string, rec *runstore.RecipeInfo) error
 	return nil
 }
 
+// AttachJudge retroactively attaches or updates a run's JudgeReport on an already-submitted
+// cloud run via PATCH /api/v1/submissions/<runID>/judge without duplicating the run or re-uploading media.
+func AttachJudge(cloudURL, token, runID string, jr *runstore.JudgeReport) error {
+	cloudURL = strings.TrimRight(strings.TrimSpace(cloudURL), "/")
+	runID = strings.Trim(strings.TrimSpace(runID), "/")
+	if cloudURL == "" || runID == "" || jr == nil {
+		return fmt.Errorf("cloud URL, run ID, and judge report are required")
+	}
+	raw, err := json.Marshal(jr)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequest(http.MethodPatch, cloudURL+"/api/v1/submissions/"+runID+"/judge", bytes.NewReader(raw))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	httpClient := &http.Client{Timeout: 30 * time.Second}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode >= 300 {
+		return fmt.Errorf("attach judge failed (HTTP %d): %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	return nil
+}
+
 func supportsChunkedUpload(httpClient *http.Client, cloudURL string) bool {
 	c := &http.Client{Timeout: 8 * time.Second}
 	resp, err := c.Get(cloudURL + "/api/v1/health")

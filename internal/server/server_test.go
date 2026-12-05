@@ -1120,3 +1120,101 @@ func TestPublicPrivacySanitizationOnSubmitAndRead(t *testing.T) {
 		t.Fatalf("leaderboard row leaked private host alias: %+v", lb.Rows[0])
 	}
 }
+
+func TestJudgePatchAttachAndLeaderboardAvg(t *testing.T) {
+	store, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt := true
+	runID, dir, err := store.NewRunDir("r-rain-window", "omp", "Qwen/Qwen4-35B-A3B")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveMeta(dir, runstore.RunMeta{
+		ID:           runID,
+		Task:         "r-rain-window",
+		SuiteVersion: "2.0",
+		User:         "tester",
+		Harness:      "omp",
+		Model:        "Qwen/Qwen4-35B-A3B",
+		WallSeconds:  300,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveEval(dir, runstore.EvalReport{
+		RunID:        runID,
+		Task:         "r-rain-window",
+		SuiteVersion: "2.0",
+		Passed:       true,
+		AvgFPS:       120,
+		Realtime:     &rt,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := server.New(server.Options{Store: store, AllowSubmit: true, SubmitToken: "judge-tok"})
+	defer srv.Close()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	jr := &runstore.JudgeReport{
+		JudgeHarness: "claude",
+		JudgeModel:   "claude-sonnet-5-5",
+		Overall:      78.5,
+		Summary:      "Strong refraction and condensation droplets; headlight glare slightly flat.",
+		Criteria: []runstore.CriterionScore{
+			{ID: "photorealism", Score: 7.8, Notes: "Convincing glass wet trails"},
+		},
+	}
+
+	// 1. Unauthorized PATCH rejected with 401
+	if err := client.AttachJudge(ts.URL, "wrong-tok", runID, jr); err == nil || !strings.Contains(err.Error(), "401") {
+		t.Fatalf("expected 401 error with wrong token, got %v", err)
+	}
+
+	// 2. Invalid overall > 100 rejected with 400
+	bad := &runstore.JudgeReport{JudgeHarness: "claude", Overall: 150, Summary: "invalid"}
+	if err := client.AttachJudge(ts.URL, "judge-tok", runID, bad); err == nil || !strings.Contains(err.Error(), "400") {
+		t.Fatalf("expected 400 for out-of-range overall, got %v", err)
+	}
+
+	// 3. Authorized PATCH attaches judge.json in-place without duplicating runs
+	if err := client.AttachJudge(ts.URL, "judge-tok", runID, jr); err != nil {
+		t.Fatalf("AttachJudge failed: %v", err)
+	}
+
+	// Verify /api/v1/runs/<id> returns attached judge with canonical run_id
+	dr, err := http.Get(ts.URL + "/api/v1/runs/" + runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var detail struct {
+		Judge *runstore.JudgeReport `json:"judge"`
+	}
+	_ = json.NewDecoder(dr.Body).Decode(&detail)
+	_ = dr.Body.Close()
+	if detail.Judge == nil || detail.Judge.Overall != 78.5 || detail.Judge.RunID != runID {
+		t.Fatalf("unexpected judge in run detail: %+v", detail.Judge)
+	}
+
+	// Verify leaderboard has 1 row (no duplication), avg_judge_score populated, and human craft stays 0
+	lr, err := http.Get(ts.URL + "/api/v1/leaderboard?suite=2.0&task=r-rain-window")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lb struct {
+		Rows []server.LeaderboardRow `json:"rows"`
+	}
+	_ = json.NewDecoder(lr.Body).Decode(&lb)
+	_ = lr.Body.Close()
+	if len(lb.Rows) != 1 {
+		t.Fatalf("expected exactly 1 leaderboard row (no duplication), got %d", len(lb.Rows))
+	}
+	if lb.Rows[0].AvgJudgeScore != 78.5 {
+		t.Fatalf("expected avg_judge_score=78.5, got %.1f", lb.Rows[0].AvgJudgeScore)
+	}
+	if lb.Rows[0].ScoreCraft != 0 || lb.Rows[0].ScoreHuman != 0 {
+		t.Fatalf("judge.json must never inflate human craft/human score: craft=%d human=%d", lb.Rows[0].ScoreCraft, lb.Rows[0].ScoreHuman)
+	}
+}
