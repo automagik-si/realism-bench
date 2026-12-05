@@ -150,9 +150,9 @@ export function App() {
                 href="https://weunfold.ai/initiatives/alexandria/"
                 target="_blank"
                 rel="noreferrer"
-                title="New Alexandria — Open Tokens · Open Intelligence"
+                title="Alexandria — Open Tokens · Open Intelligence"
               >
-                New Alexandria ↗
+                Alexandria ↗
               </a>
               <button
                 type="button"
@@ -205,7 +205,7 @@ export function App() {
             <div className="footer-links">
               <a href="https://automagik.si/">Automagik</a>
               <a href="https://weunfold.ai/initiatives/alexandria/" target="_blank" rel="noreferrer">
-                New Alexandria
+                Alexandria
               </a>
               <a href="https://github.com/namastex888/inference-recipes" target="_blank" rel="noreferrer">
                 Inference Recipes

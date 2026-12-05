@@ -66,7 +66,7 @@ export function FamilyDrawer({ open, onClose }: Props) {
           <li>
             <a className="fam-item" href="https://weunfold.ai/initiatives/alexandria/" target="_blank" rel="noreferrer">
               <span className="fam-words">
-                <b>New Alexandria</b>
+                <b>Alexandria</b>
                 <span>Open Tokens · Open Intelligence</span>
               </span>
             </a>
