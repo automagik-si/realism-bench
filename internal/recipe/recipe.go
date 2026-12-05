@@ -13,9 +13,10 @@ import (
 	"automagik.si/lmark/internal/runstore"
 )
 
-// DefaultCatalogURL points to the public inference-recipes catalog (schema v1.0).
+// DefaultCatalogURL points to the canonical Alexandria inference recipes catalog (schema v1.0).
+// Public mirror: https://raw.githubusercontent.com/weunfold/alexandria/main/recipes.json
 // Override with REALISM_BENCH_RECIPES_URL (local file path or HTTP(S) URL).
-const DefaultCatalogURL = "https://raw.githubusercontent.com/namastex888/inference-recipes/main/recipes.json"
+const DefaultCatalogURL = "https://raw.githubusercontent.com/automagik-si/alexandria/main/recipes.json"
 
 type catalogFile struct {
 	SchemaVersion string      `json:"schema_version"`

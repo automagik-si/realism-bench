@@ -51,7 +51,9 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 	if modelLabel == "" {
 		modelLabel = "default"
 	}
-	runID, runDir, err := store.NewRunDir(req.Task.ID, req.Harness, modelLabel)
+	hintLocal := req.IsLocal || (req.Recipe != nil && strings.TrimSpace(req.Recipe.HardwareGPUs) != "")
+	publicModel := runstore.CanonicalModel(modelLabel, req.Recipe, hintLocal)
+	runID, runDir, err := store.NewRunDir(req.Task.ID, req.Harness, publicModel)
 	if err != nil {
 		return runstore.RunBundle{}, err
 	}
@@ -107,9 +109,8 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 		User:            req.User,
 		Harness:         req.Harness,
 		HarnessVersion:  hVer,
-		Model:           modelLabel,
+		Model:           publicModel,
 		Effort:          req.Effort,
-		Command:         strings.Join(argv, " "),
 		StartedAt:       time.Now().UTC(),
 		Hardware:        hw,
 		Recipe:          req.Recipe,

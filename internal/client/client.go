@@ -34,6 +34,7 @@ func Submit(cloudURL, token string, bundle runstore.RunBundle) (SubmitResult, er
 	if cloudURL == "" {
 		return SubmitResult{}, fmt.Errorf("cloud URL is required")
 	}
+	bundle.Meta = runstore.SanitizeMetaForPublic(bundle.Meta)
 	httpClient := &http.Client{Timeout: 5 * time.Minute}
 
 	if supportsChunkedUpload(httpClient, cloudURL) {

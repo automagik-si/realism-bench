@@ -1,4 +1,4 @@
-// Command lmark is a compatibility wrapper delegating to Realism-Bench v1.0.
+// Command lmark is a compatibility wrapper delegating to the Realism Mark (realism-bench) CLI.
 package main
 
 import (

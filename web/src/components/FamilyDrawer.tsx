@@ -31,8 +31,8 @@ export function FamilyDrawer({ open, onClose }: Props) {
         <div className="fam-here-block">
           <a className="fam-item is-here" href="/" onClick={onClose} aria-current="page">
             <span className="fam-words">
-              <b>Realism-Bench</b>
-              <span>Zero-asset 3D video benchmark &amp; GPU economics.</span>
+              <b>Realism Mark</b>
+              <span>Zero-asset 3D video benchmark.</span>
             </span>
             <span className="fam-here">You are here</span>
           </a>

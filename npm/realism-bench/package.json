@@ -1,7 +1,7 @@
 {
   "name": "realism-bench",
   "version": "2.0.0",
-  "description": "Realism-Bench v2.0 — Zero-Asset Procedural Reality Benchmark CLI, Parallel Swarm Suite, Inference Recipes, and Blind Reality Test Arena.",
+  "description": "Realism Mark (realism-bench v2.0) — Zero-Asset Procedural 3D Video Benchmark CLI, Parallel Swarm Suite, and Blind Reality Test Arena.",
   "homepage": "https://realism.automagik.si",
   "repository": {
     "type": "git",
@@ -28,7 +28,7 @@
     "eval",
     "arena",
     "cli",
-    "inference-recipes"
+    "realism-mark"
   ],
   "engines": {
     "node": ">=18"

@@ -3,6 +3,7 @@ package server_test
 import (
 	"bytes"
 	"encoding/json"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -978,14 +979,7 @@ func TestRecipeLeaderboardCompetitionAndPatchAttach(t *testing.T) {
 	}
 }
 
-func TestGPUEconomicsProxyCaching(t *testing.T) {
-	tmp := t.TempDir()
-	econFile := filepath.Join(tmp, "gpu-economics.json")
-	if err := os.WriteFile(econFile, []byte(`{"schema_version":"1.1","gpus":{},"entries":[]}`), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("REALISM_BENCH_ECONOMICS_URL", econFile)
-
+func TestLegacyEconomicsRedirectsToAlexandria(t *testing.T) {
 	store, err := runstore.Open(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -995,18 +989,134 @@ func TestGPUEconomicsProxyCaching(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
-	resp, err := http.Get(ts.URL + "/api/v1/gpu-economics")
+	noFollow := &http.Client{
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+
+	for _, path := range []string{"/gpu", "/calculator", "/economics"} {
+		resp, err := noFollow.Get(ts.URL + path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusFound {
+			t.Fatalf("GET %s: expected 302, got %d", path, resp.StatusCode)
+		}
+		if loc := resp.Header.Get("Location"); loc != "https://github.com/automagik-si/alexandria" {
+			t.Fatalf("GET %s: unexpected redirect Location %q", path, loc)
+		}
+	}
+
+	t.Setenv("REALISM_BENCH_ALEXANDRIA_CALCULATOR_URL", "https://automagik.si/alexandria/gpu")
+	resp, err := noFollow.Get(ts.URL + "/gpu")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200, got %d", resp.StatusCode)
+	_ = resp.Body.Close()
+	if loc := resp.Header.Get("Location"); loc != "https://automagik.si/alexandria/gpu" {
+		t.Fatalf("expected overridden redirect Location, got %q", loc)
 	}
-	var got struct {
-		SchemaVersion string `json:"schema_version"`
+
+	// Removed Alexandria-owned JSON proxies must return 404 JSON (never SPA HTML).
+	for _, path := range []string{"/api/v1/gpu-economics", "/api/v1/recipes"} {
+		r, err := http.Get(ts.URL + path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		_ = r.Body.Close()
+		if r.StatusCode != http.StatusNotFound {
+			t.Fatalf("GET %s: expected 404 after split, got %d", path, r.StatusCode)
+		}
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil || got.SchemaVersion != "1.1" {
-		t.Fatalf("unexpected economics response: %+v, err=%v", got, err)
+}
+
+func TestPublicPrivacySanitizationOnSubmitAndRead(t *testing.T) {
+	store, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := server.New(server.Options{Store: store, AllowSubmit: true})
+	defer srv.Close()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	rt := true
+	meta := runstore.RunMeta{
+		Task:         "r-rain-window",
+		SuiteVersion: "2.0",
+		User:         "tester",
+		Harness:      "omp",
+		Model:        "privatehost/Qwen/Qwen4-35B-A3B",
+		Effort:       "high",
+		Command:      "omp --profile secret --model privatehost/Qwen/Qwen4-35B-A3B -p prompt",
+		WallSeconds:  240,
+		Usage:        &runstore.UsageInfo{IsLocal: true},
+	}
+	ev := runstore.EvalReport{
+		Task:         "r-rain-window",
+		SuiteVersion: "2.0",
+		Passed:       true,
+		AvgFPS:       60,
+		Realtime:     &rt,
+	}
+
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	mb, _ := json.Marshal(meta)
+	eb, _ := json.Marshal(ev)
+	_ = mw.WriteField("meta", string(mb))
+	_ = mw.WriteField("eval", string(eb))
+	_ = mw.Close()
+
+	resp, err := http.Post(ts.URL+"/api/v1/submissions", mw.FormDataContentType(), &body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sub struct {
+		RunID string `json:"run_id"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&sub)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201, got %d", resp.StatusCode)
+	}
+	if strings.Contains(sub.RunID, "privatehost") {
+		t.Fatalf("submitted run_id leaked private host alias: %q", sub.RunID)
+	}
+
+	// Verify /api/v1/runs/<id> returns canonical model and empty command.
+	dr, err := http.Get(ts.URL + "/api/v1/runs/" + sub.RunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var detail struct {
+		Meta runstore.RunMeta `json:"meta"`
+	}
+	_ = json.NewDecoder(dr.Body).Decode(&detail)
+	_ = dr.Body.Close()
+	if detail.Meta.Model != "Qwen/Qwen4-35B-A3B" {
+		t.Fatalf("expected canonical model Qwen/Qwen4-35B-A3B, got %q", detail.Meta.Model)
+	}
+	if detail.Meta.Command != "" {
+		t.Fatalf("expected command omitted from public run detail, got %q", detail.Meta.Command)
+	}
+
+	// Verify /api/v1/leaderboard exposes canonical model and host-neutral system_key.
+	lr, err := http.Get(ts.URL + "/api/v1/leaderboard?suite=2.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lb struct {
+		Rows []server.LeaderboardRow `json:"rows"`
+	}
+	_ = json.NewDecoder(lr.Body).Decode(&lb)
+	_ = lr.Body.Close()
+	if len(lb.Rows) != 1 {
+		t.Fatalf("expected 1 leaderboard row, got %d", len(lb.Rows))
+	}
+	if lb.Rows[0].Model != "Qwen/Qwen4-35B-A3B" || strings.Contains(lb.Rows[0].SystemKey, "privatehost") {
+		t.Fatalf("leaderboard row leaked private host alias: %+v", lb.Rows[0])
 	}
 }

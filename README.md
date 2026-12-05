@@ -1,12 +1,15 @@
-# Realism-Bench v1.0
+# Realism Mark (`realism-bench`)
 
-**Zero-Asset Procedural Reality Benchmark for AI Coding Agents.**
+**Zero-Asset Procedural 3D Video Benchmark for AI Coding Agents.**
 
 Live Arena & Leaderboard: **https://realism.automagik.si** · Repository: **https://github.com/automagik-si/realism-bench**
 
 Can an AI coding agent (`harness + model + effort`) write pure procedural WebGL2/WebGPU graphics code (pinned `three@0.187.0` + custom GLSL/WGSL) that a human cannot distinguish from **real camera footage** — with zero generative images, zero external textures, zero downloaded 3D meshes, zero fonts, and verified causal physics?
 
 Real camera takes compete in the same blind arena, encoded through the exact same BT.709 H.264 pipeline.
+
+> **Focused Benchmark Scope (Split with Alexandria):**
+> Realism Mark is strictly the public benchmark — CLI, verification gates, blind Reality Test, pairwise Arena, and leaderboard API. GPU Rent-vs-Buy economics, `worthit` import, model catalogs, and inference recipe hosting live in **[Alexandria](https://github.com/automagik-si/alexandria)** ([we unfold initiative](https://weunfold.ai/initiatives/alexandria/)). Realism Mark supports optional `--recipe <id>` run provenance metadata linked out to Alexandria's canonical `recipes.json` so different open-weight inference stacks can compete side-by-side.
 
 ---
 
@@ -16,8 +19,8 @@ Real camera takes compete in the same blind arena, encoded through the exact sam
 # Zero-install via npm (prebuilt native Go binary for Linux & macOS)
 npx realism-bench
 
-# Run all 5 v1.0 scenes in 5 parallel isolated panes (GPU eval serialized via eval.lock + auto-submit)
-npx realism-bench run --all --harness claude --headless
+# Run all 5 scenes in Suite v1.0 (Standard) or v2.0 (Parallel Swarm Orchestration)
+npx realism-bench run all --suite 2.0 --harness claude --headless
 ```
 
 Or build from source:
@@ -30,7 +33,7 @@ go build -o bin/realism-bench ./cmd/realism-bench
 
 ---
 
-## v1.0 Scene Ladder (Immutable Suite `1.0`)
+## Scene Ladder (Immutable Suites `1.0` & `2.0`)
 
 | Tier | Scene ID | Duration / FPS | Focus |
 |---|---|---|---|
@@ -40,12 +43,17 @@ go build -o bin/realism-bench ./cmd/realism-bench
 | **Tier C · Cinema** | `dusk-regatta` | 16s @ 24fps | Chase-boat telephoto sloop crossing an arriving golden-dusk squall line |
 | **Tier C · Cinema (Boss)** | `last-call` | 45s @ 24fps | Unbroken 3-act diner-to-lot oner ending on rusted bicycle + drenched pelican |
 
+### Suite Versioning & Scoring (0 – 10,000)
+
+- **Suite `v1.0` (Standard):** Human Visual Quality (`3,000`) + "Fooled Me" Bonus (`3,000`) + Conformance Gate (`2,500`) + Real-Time Smoothness (`1,500`).
+- **Suite `v2.0` (Parallel Swarm):** Preserves the exact same locked camera rails and conformance gates while adding Delivery Speed (`900`) and Parallel Subagent Orchestration (`600`) — strictly gated on passing all verification checks — alongside Human Visual Quality (`2,500`), "Fooled Me" Bonus (`2,500`), Conformance Gate (`2,000`), and Real-Time Smoothness (`1,500`).
+
 ---
 
 ## CLI Commands
 
 ```bash
-# Interactive wizard (pick v1.0 scene -> detected harness -> model/effort -> run live)
+# Interactive wizard (pick suite/scene -> detected harness -> model/effort -> run live)
 realism-bench
 
 # Authoring tools for coding agents inside any scene workspace
@@ -53,25 +61,39 @@ realism-bench shot --t 5.0 --offrail left   # render single PNG + console/shader
 realism-bench check                          # run full Zero-Asset + tile determinism + counterfactual gate
 
 # Run non-interactively (stages pinned three@0.187.0 starter + rail.json in ~/.realism-bench/runs/)
-realism-bench run r-rain-window --harness agy --model gemini-3-pro --effort high --yolo
+realism-bench run r-rain-window --suite 2.0 --harness agy --model gemini-3-pro --effort high --yolo
 realism-bench run last-call     --harness custom --cmd 'my-agent --prompt {prompt}'
 
-# Local model with live GPU power integration (Wh / W) and vLLM /metrics token tracking
-realism-bench run all --sequential --headless --harness omp --profile qwen4 --model local/Qwen4-35B-A3B --local --power-cmd "nvidia-smi --query-gpu=power.draw --format=csv,noheader,nounits"
+# Local open-weight run with live GPU power integration (Wh / W), Prometheus /metrics tokens, and Alexandria recipe provenance
+realism-bench run all --suite 2.0 --sequential --headless --harness omp --model Qwen/Qwen4-35B-A3B --local \
+  --recipe strata-swarm-6x131k-pipedmtp \
+  --power-cmd "nvidia-smi --query-gpu=power.draw --format=csv,noheader,nounits"
 
 # Re-evaluate, capture deterministic frame-by-frame BT.709 showcase.mp4 + segments + separate FPS pass
 realism-bench eval <run-id>
 
-# Launch local Leaderboard & Analytics (/), Blind A/B Compare (/arena), Human Eval 1–5 (/eval), Protocol (/methodology)
+# Launch local Rankings (/), Blind Compare (/compare), Rate Videos (/rate), and How It Works (/about)
 realism-bench view
 
-# Submit evaluated run + media to Realism-Bench server
+# Submit evaluated run + media to Realism Mark server (host-neutral public metadata)
 realism-bench login --user <handle> --cloud https://realism.automagik.si
 realism-bench submit <run-id>
 
-# Host the public/private Realism-Bench server (exact same binary & embedded React UI)
+# Host the public/private Realism Mark server (exact same binary & embedded React UI)
 realism-bench serve --addr 0.0.0.0:8080 --token "$REALISM_BENCH_SUBMIT_TOKEN"
 ```
+
+---
+
+## Public Benchmark JSON API
+
+Realism Mark exposes stable read endpoints consumed by external boards (including Alexandria's Intelligence Score):
+
+- `GET /api/v1/health` — Service health, supported suite versions, and upload capability
+- `GET /api/v1/tasks` — Scene ladder metadata and run counts
+- `GET /api/v1/leaderboard?suite=1.0|2.0[&task=<id>][&complete=1]` — Versioned rankings, per-scene breakdown, cost/energy, orchestration, and optional recipe provenance
+- `GET /api/v1/runs[?suite=1.0|2.0][&task=<id>]` — Evaluated runs with host-neutral public metadata
+- `GET /api/v1/runs/<run-id>` — Full run detail, conformance gates, telemetry, and computed score summary
 
 ---
 
@@ -81,4 +103,4 @@ realism-bench serve --addr 0.0.0.0:8080 --token "$REALISM_BENCH_SUBMIT_TOKEN"
 2. **Locked Camera Rail + 4-Probe Tile Determinism:** Every scene ships a dense 1-key-per-frame `rail.json` verified against `40×40` tile MAE across forward/reverse seek order, fresh reload, hidden eval seed sensitivity, and live-vs-seek parity.
 3. **Counterfactual Causality & 4-Angle Off-Rail Proof:** Scenes must respond causally to `openSignE` interventions (`1 → 0`) and pass mandatory `setCamera()` captures from `left`, `right`, `high`, and `reverse` at every checkpoint.
 4. **Hardware-Fair Capture vs Real-Time Badge:** `showcase.mp4` and Arena segments are captured frame-by-frame via deterministic `seek(i / fps)` into identical BT.709 H.264 (`crf 16`, muted) so slow GPUs or offline path-tracers can compete fairly on visual realism. Uncapped wall-clock FPS is measured in a separate pass on verified hardware GPU (voided on SwiftShader/llvmpipe) and shown as an independent `Real-Time ✓` vs `Offline` badge.
-5. **Immutable Suite Versioning:** Every run, vote, and leaderboard row is stamped with `(suite_version, task_version, protocol_version)` so future `v2.0+` scenes never mutate `v1.0` results.
+5. **Immutable Suite Versioning & Host-Neutral Submissions:** Every run, vote, and leaderboard row is stamped with `(suite_version, task_version, protocol_version)` so future `v2.0+` scenes never mutate `v1.0` results. Private local host prefixes and raw local CLI invocations are stripped automatically before public storage or API serialization.

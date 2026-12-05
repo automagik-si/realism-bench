@@ -1,0 +1,104 @@
+package runstore
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestCanonicalModelStripsPrivateHostPrefixes(t *testing.T) {
+	cases := []struct {
+		name    string
+		model   string
+		recipe  *RecipeInfo
+		isLocal bool
+		want    string
+	}{
+		{
+			name:  "three segment private host prefix stripped",
+			model: "gpu-box/Qwen/Qwen4-35B-A3B",
+			want:  "Qwen/Qwen4-35B-A3B",
+		},
+		{
+			name:    "two segment private host alias on local run",
+			model:   "workstation01/Qwen4-35B-A3B",
+			isLocal: true,
+			want:    "local/Qwen4-35B-A3B",
+		},
+		{
+			name:    "two segment with matching recipe canonical model",
+			model:   "workstation01/Qwen4-35B-A3B",
+			recipe:  &RecipeInfo{ID: "qwen4/strata", Model: "Qwen/Qwen4-35B-A3B"},
+			isLocal: true,
+			want:    "Qwen/Qwen4-35B-A3B",
+		},
+		{
+			name:  "standard cloud org/model preserved",
+			model: "deepseek/deepseek-flash",
+			want:  "deepseek/deepseek-flash",
+		},
+		{
+			name:    "standard three segment local runtime prefix preserved",
+			model:   "local/Qwen/Qwen4-35B-A3B",
+			isLocal: true,
+			want:    "local/Qwen/Qwen4-35B-A3B",
+		},
+		{
+			name:    "standard local runtime prefix preserved",
+			model:   "local/Qwen4-35B-A3B",
+			isLocal: true,
+			want:    "local/Qwen4-35B-A3B",
+		},
+		{
+			name:  "single segment model preserved",
+			model: "gpt-6.2-sol",
+			want:  "gpt-6.2-sol",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := CanonicalModel(tc.model, tc.recipe, tc.isLocal)
+			if got != tc.want {
+				t.Fatalf("CanonicalModel(%q, isLocal=%v) = %q, want %q", tc.model, tc.isLocal, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSanitizeMetaAndRunDirHostNeutral(t *testing.T) {
+	store, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	runID, _, err := store.NewRunDir("r-rain-window", "omp", "privatebox/Qwen/Qwen4-35B-A3B")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(runID, "privatebox") {
+		t.Fatalf("expected host-neutral run ID, got %q", runID)
+	}
+	if !strings.Contains(runID, "qwen-qwen4-35b-a3b") {
+		t.Fatalf("expected canonical model slug in run ID, got %q", runID)
+	}
+
+	raw := RunMeta{
+		ID:      runID,
+		Task:    "r-rain-window",
+		User:    "alice",
+		Harness: "omp",
+		Model:   "privatebox/Qwen/Qwen4-35B-A3B",
+		Effort:  "high",
+		Command: "omp --profile secret --model privatebox/Qwen/Qwen4-35B-A3B -p long prompt",
+		Usage:   &UsageInfo{IsLocal: true},
+	}
+	pub := SanitizeMetaForPublic(raw)
+	if pub.Model != "Qwen/Qwen4-35B-A3B" {
+		t.Fatalf("unexpected public model: %q", pub.Model)
+	}
+	if pub.Command != "" {
+		t.Fatalf("expected command stripped, got %q", pub.Command)
+	}
+	if strings.Contains(raw.SystemKey(), "privatebox") {
+		t.Fatalf("SystemKey leaked private host prefix: %q", raw.SystemKey())
+	}
+}

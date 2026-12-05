@@ -2,23 +2,27 @@ import { useEffect, useState } from "react";
 import oiTagSvg from "./assets/open-intelligence-tag.svg?raw";
 import { FamilyDrawer } from "./components/FamilyDrawer";
 import { Arena } from "./pages/Arena";
-import { GPUEconomics } from "./pages/GPUEconomics";
 import { Leaderboard } from "./pages/Leaderboard";
 import { Methodology } from "./pages/Methodology";
 import { RealityTest } from "./pages/RealityTest";
 import { RunDetail } from "./pages/RunDetail";
 
+const ALEXANDRIA_REPO_URL = "https://github.com/automagik-si/alexandria";
+const ALEXANDRIA_INITIATIVE_URL = "https://weunfold.ai/initiatives/alexandria/";
+
 type Route =
   | { page: "leaderboard" }
-  | { page: "gpu" }
   | { page: "arena"; task: string }
   | { page: "eval" }
   | { page: "methodology" }
   | { page: "run"; id: string };
 
+function isLegacyEconomicsPath(p: string): boolean {
+  return p === "/gpu" || p === "/calculator" || p === "/economics";
+}
+
 function parseLocation(): Route {
   const p = window.location.pathname.replace(/\/+$/, "") || "/";
-  if (p === "/gpu" || p === "/calculator" || p === "/economics") return { page: "gpu" };
   if (p === "/arena" || p === "/compare") return { page: "arena", task: "" };
   if (p === "/eval" || p === "/rate" || p === "/reality") return { page: "eval" };
   if (p === "/methodology" || p === "/about") return { page: "methodology" };
@@ -32,8 +36,6 @@ function routePath(r: Route): string {
   switch (r.page) {
     case "leaderboard":
       return "/";
-    case "gpu":
-      return "/gpu";
     case "arena":
       return "/compare";
     case "eval":
@@ -82,6 +84,11 @@ export function App() {
   }
 
   useEffect(() => {
+    const p = window.location.pathname.replace(/\/+$/, "") || "/";
+    if (isLegacyEconomicsPath(p)) {
+      window.location.replace(ALEXANDRIA_REPO_URL);
+      return;
+    }
     const onPop = () => setRoute(parseLocation());
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
@@ -110,7 +117,7 @@ export function App() {
 
           <div className="topbar-in">
             <div className="brand" onClick={() => navigate({ page: "leaderboard" })}>
-              <span className="brand-title">Realism-Bench</span>
+              <span className="brand-title">Realism Mark</span>
               <span className="brand-ver">v2.0</span>
             </div>
 
@@ -120,12 +127,6 @@ export function App() {
                 onClick={() => navigate({ page: "leaderboard" })}
               >
                 Rankings
-              </button>
-              <button
-                className={`nav-btn ${route.page === "gpu" ? "active" : ""}`}
-                onClick={() => navigate({ page: "gpu" })}
-              >
-                GPU Rent vs Buy
               </button>
               <button
                 className={`nav-btn ${route.page === "arena" ? "active" : ""}`}
@@ -147,7 +148,7 @@ export function App() {
               </button>
               <a
                 className="nav-btn nav-ext"
-                href="https://weunfold.ai/initiatives/alexandria/"
+                href={ALEXANDRIA_INITIATIVE_URL}
                 target="_blank"
                 rel="noreferrer"
                 title="Alexandria — Open Tokens · Open Intelligence"
@@ -174,7 +175,6 @@ export function App() {
               onOpenArena={(task) => navigate({ page: "arena", task })}
             />
           )}
-          {route.page === "gpu" && <GPUEconomics />}
           {route.page === "arena" && (
             <Arena
               initialTask={route.task}
@@ -204,11 +204,11 @@ export function App() {
           <div className="site-footer-in">
             <div className="footer-links">
               <a href="https://automagik.si/">Automagik</a>
-              <a href="https://weunfold.ai/initiatives/alexandria/" target="_blank" rel="noreferrer">
+              <a href={ALEXANDRIA_INITIATIVE_URL} target="_blank" rel="noreferrer">
                 Alexandria
               </a>
-              <a href="https://github.com/namastex888/inference-recipes" target="_blank" rel="noreferrer">
-                Inference Recipes
+              <a href={ALEXANDRIA_REPO_URL} target="_blank" rel="noreferrer">
+                Alexandria Repo
               </a>
               <a href="https://github.com/automagik-si/realism-bench" target="_blank" rel="noreferrer">
                 GitHub

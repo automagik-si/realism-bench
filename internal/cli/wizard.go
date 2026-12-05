@@ -107,7 +107,7 @@ func runForm(ctx context.Context, groups ...*huh.Group) error {
 }
 
 func renderBanner() {
-	line1 := styleBrand.Render("REALISM-BENCH v1.0") + "  " + styleTitle.Render("Zero-Asset Procedural Reality Benchmark")
+	line1 := styleBrand.Render("REALISM MARK v2.0") + "  " + styleTitle.Render("Zero-Asset Procedural 3D Video Benchmark")
 	line2 := styleMuted.Render("↑/↓ navigate · / filter · enter select · ctrl+c cancel")
 	fmt.Println(styleHeaderCard.Render(line1 + "\n" + line2))
 }

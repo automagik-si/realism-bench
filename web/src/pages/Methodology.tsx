@@ -3,7 +3,7 @@ export function Methodology() {
     <div>
       <div className="header-row">
         <div>
-          <h1>How Realism-Bench Works</h1>
+          <h1>How Realism Mark Works</h1>
           <p className="subtitle">
             A simple test: can an AI write code from scratch that looks like a real video camera?
           </p>

@@ -123,15 +123,120 @@ type RunMeta struct {
 	SubmittedURL     string             `json:"submitted_url,omitempty"`
 }
 
+var knownPublicModelPrefixes = map[string]bool{
+	"openai":            true,
+	"anthropic":         true,
+	"google":            true,
+	"deepseek":          true,
+	"qwen":              true,
+	"meta-llama":        true,
+	"meta":              true,
+	"mistralai":         true,
+	"mistral":           true,
+	"x-ai":              true,
+	"xai":               true,
+	"moonshotai":        true,
+	"kimi":              true,
+	"nvidia":            true,
+	"alibaba":           true,
+	"thinking-machines": true,
+	"thinkingmachines":  true,
+	"huggingface":       true,
+	"hf":                true,
+	"local":             true,
+	"ollama":            true,
+	"vllm":              true,
+	"sglang":            true,
+	"strata":            true,
+	"llamacpp":          true,
+	"llama.cpp":         true,
+	"mlx":               true,
+	"lmstudio":          true,
+	"alex":              true,
+	"openrouter":        true,
+}
+
+// CanonicalModel returns a host-neutral public model identifier by stripping private
+// local provider/host prefixes (e.g. "<host-alias>/Qwen/Qwen4-35B-A3B" -> "Qwen/Qwen4-35B-A3B",
+// or "<host-alias>/Qwen4-35B-A3B" on a local run -> "local/Qwen4-35B-A3B").
+func CanonicalModel(model string, recipe *RecipeInfo, isLocal bool) string {
+	m := strings.Trim(strings.TrimSpace(model), "/")
+	if m == "" {
+		return "default"
+	}
+	parts := strings.Split(m, "/")
+	tail := parts[len(parts)-1]
+
+	// Prefer canonical model ID from an attached RecipeInfo when the model leaf matches.
+	if recipe != nil {
+		if rm := strings.Trim(strings.TrimSpace(recipe.Model), "/"); rm != "" {
+			rParts := strings.Split(rm, "/")
+			if strings.EqualFold(rParts[len(rParts)-1], tail) {
+				if len(rParts) >= 3 {
+					return strings.Join(rParts[len(rParts)-2:], "/")
+				}
+				return rm
+			}
+		}
+	}
+
+	// 3+ slash-separated segments (e.g. "<private-host>/<org>/<model>"):
+	// preserve known public runtime/provider prefixes (e.g. "local/Qwen/Qwen4-35B-A3B"),
+	// and strip unknown leading host/profile aliases.
+	if len(parts) >= 3 {
+		prefix := strings.ToLower(strings.TrimSpace(parts[0]))
+		if knownPublicModelPrefixes[prefix] {
+			return m
+		}
+		return strings.Join(parts[len(parts)-2:], "/")
+	}
+
+	// 2 segments on a local run with a non-standard prefix (likely a private machine/profile alias).
+	if len(parts) == 2 && isLocal {
+		prefix := strings.ToLower(strings.TrimSpace(parts[0]))
+		if !knownPublicModelPrefixes[prefix] {
+			return "local/" + parts[1]
+		}
+	}
+	return m
+}
+
+func (m RunMeta) isLocalMeta() bool {
+	if m.Usage != nil && m.Usage.IsLocal {
+		return true
+	}
+	if m.Energy != nil && m.Energy.EnergyWh > 0 {
+		return true
+	}
+	if m.Recipe != nil && strings.TrimSpace(m.Recipe.HardwareGPUs) != "" {
+		return true
+	}
+	return false
+}
+
+// PublicModel returns the host-neutral public model identifier for this run.
+func (m RunMeta) PublicModel() string {
+	return CanonicalModel(m.Model, m.Recipe, m.isLocalMeta())
+}
+
+// SanitizeMetaForPublic returns a copy of RunMeta safe for public storage and HTTP APIs:
+// private local host aliases are stripped from Model and local CLI invocations are omitted from Command.
+func SanitizeMetaForPublic(m RunMeta) RunMeta {
+	m.Model = m.PublicModel()
+	m.Command = ""
+	return m
+}
+
 // SystemKey uniquely identifies the evaluated configuration for leaderboard grouping.
 // If Model already embeds the trailing "-<effort>" suffix (e.g. "model-high" with effort="high"),
 // the redundant effort segment is omitted so identical configurations merge cleanly.
 // When a Recipe ID is attached, it is included so different inference stacks for the same model
 // compete side-by-side on the leaderboard.
 func (m RunMeta) SystemKey() string {
-	parts := []string{m.User, m.Harness, m.Model}
+	pubModel := m.PublicModel()
+	parts := []string{m.User, m.Harness, pubModel}
 	eff := strings.TrimSpace(m.Effort)
-	if eff != "" && !strings.HasSuffix(strings.ToLower(strings.TrimSpace(m.Model)), "-"+strings.ToLower(eff)) {
+	if eff != "" && !strings.HasSuffix(strings.ToLower(strings.TrimSpace(pubModel)), "-"+strings.ToLower(eff)) {
 		parts = append(parts, eff)
 	}
 	if m.Recipe != nil && strings.TrimSpace(m.Recipe.ID) != "" {
@@ -357,7 +462,8 @@ func (s *Store) RealityVotesPath() string {
 
 func (s *Store) NewRunDir(taskID, harnessID, model string) (string, string, error) {
 	ts := time.Now().Format("20060102-150405")
-	baseSlug := fmt.Sprintf("%s_%s_%s", ts, cleanSlug(harnessID), cleanSlug(model))
+	canonModel := CanonicalModel(model, nil, false)
+	baseSlug := fmt.Sprintf("%s_%s_%s", ts, cleanSlug(harnessID), cleanSlug(canonModel))
 	slug := baseSlug
 	dir := filepath.Join(s.RunsDir(), taskID, slug)
 	for i := 2; ; i++ {

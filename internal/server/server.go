@@ -66,14 +66,14 @@ type realityChallenge struct {
 	Voted        bool
 }
 
+const defaultAlexandriaCalculatorURL = "https://github.com/automagik-si/alexandria"
+
 type Server struct {
-	opts         Options
-	preview      *preview.Manager
-	mu           sync.Mutex
-	pairs        map[string]*blindPair
-	challenges   map[string]*realityChallenge
-	econCache    remoteJSONCache
-	recipesCache remoteJSONCache
+	opts       Options
+	preview    *preview.Manager
+	mu         sync.Mutex
+	pairs      map[string]*blindPair
+	challenges map[string]*realityChallenge
 }
 
 func New(opts Options) *Server {
@@ -94,10 +94,16 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/v1/health", s.handleHealth)
 	mux.HandleFunc("/api/v1/tasks", s.handleTasks)
 	mux.HandleFunc("/api/v1/leaderboard", s.handleLeaderboard)
-	mux.HandleFunc("/api/v1/gpu-economics", s.handleGPUEconomics)
-	mux.HandleFunc("/api/v1/recipes", s.handleRecipesCatalog)
 	mux.HandleFunc("/api/v1/runs", s.handleRuns)
 	mux.HandleFunc("/api/v1/runs/", s.handleRunDetail)
+
+	// Legacy GPU economics routes absorbed by Alexandria (redirect cleanly).
+	mux.HandleFunc("/gpu", s.handleLegacyAlexandriaRedirect)
+	mux.HandleFunc("/gpu/", s.handleLegacyAlexandriaRedirect)
+	mux.HandleFunc("/calculator", s.handleLegacyAlexandriaRedirect)
+	mux.HandleFunc("/calculator/", s.handleLegacyAlexandriaRedirect)
+	mux.HandleFunc("/economics", s.handleLegacyAlexandriaRedirect)
+	mux.HandleFunc("/economics/", s.handleLegacyAlexandriaRedirect)
 
 	// Homepage Single-Clip Reality Test (strictly blind until voted)
 	mux.HandleFunc("/api/v1/reality/next", s.handleRealityNext)
@@ -117,6 +123,23 @@ func (s *Server) Handler() http.Handler {
 	return withCORS(mux)
 }
 
+func publicBundle(b *runstore.RunBundle) *runstore.RunBundle {
+	if b == nil {
+		return nil
+	}
+	cp := *b
+	cp.Meta = runstore.SanitizeMetaForPublic(cp.Meta)
+	return &cp
+}
+
+func (s *Server) handleLegacyAlexandriaRedirect(w http.ResponseWriter, r *http.Request) {
+	target := strings.TrimSpace(os.Getenv("REALISM_BENCH_ALEXANDRIA_CALCULATOR_URL"))
+	if target == "" {
+		target = defaultAlexandriaCalculatorURL
+	}
+	http.Redirect(w, r, target, http.StatusFound)
+}
+
 func withCORS(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
@@ -133,8 +156,10 @@ func withCORS(next http.Handler) http.Handler {
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":             true,
+		"brand":          "Realism Mark",
 		"service":        "realism-bench",
 		"suite_version":  "1.0",
+		"suite_versions": []string{"1.0", "2.0"},
 		"chunked_upload": true,
 	})
 }
@@ -587,7 +612,7 @@ func (s *Server) handleRealityVote(w http.ResponseWriter, r *http.Request) {
 		"is_real":      ch.Clip.IsReal,
 		"correct":      correct,
 		"clip_id":      ch.Clip.ClipID,
-		"run":          ch.Clip.Run,
+		"run":          publicBundle(ch.Clip.Run),
 		"real_take":    ch.Clip.RealTake,
 	})
 }
@@ -1301,6 +1326,7 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 		if deployFilter == "cloud" && agg.isLocal {
 			continue
 		}
+		pubModel := agg.meta.PublicModel()
 		r := LeaderboardRow{
 			SystemKey:      agg.key,
 			SuiteVersion:   agg.meta.SuiteVersion,
@@ -1308,9 +1334,9 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 			User:           agg.meta.User,
 			Harness:        agg.meta.Harness,
 			HarnessVersion: agg.meta.HarnessVersion,
-			Model:          agg.meta.Model,
+			Model:          pubModel,
 			Effort:         agg.meta.Effort,
-			Provider:       inferProvider(agg.meta.Harness, agg.meta.Model, agg.isLocal),
+			Provider:       inferProvider(agg.meta.Harness, pubModel, agg.isLocal),
 			IsLocal:        agg.isLocal,
 			Rating:         1000,
 			RunsCount:      len(agg.runs),
@@ -1735,6 +1761,9 @@ func (s *Server) handleRuns(w http.ResponseWriter, r *http.Request) {
 		}
 		runs = filtered
 	}
+	for i := range runs {
+		runs[i].Meta = runstore.SanitizeMetaForPublic(runs[i].Meta)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"runs": runs})
 }
 
@@ -1845,7 +1874,7 @@ func (s *Server) handleRunDetail(w http.ResponseWriter, r *http.Request) {
 		computeRealismScore(&row)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"meta":  b.Meta,
+		"meta":  runstore.SanitizeMetaForPublic(b.Meta),
 		"eval":  b.Eval,
 		"judge": b.Judge,
 		"score": map[string]any{
@@ -2511,8 +2540,8 @@ func (s *Server) handleArenaVote(w http.ResponseWriter, r *http.Request) {
 		"fooled_b":    vote.FooledB,
 		"is_real_a":   p.SideA.IsReal,
 		"is_real_b":   p.SideB.IsReal,
-		"reveal_a":    p.SideA.Run,
-		"reveal_b":    p.SideB.Run,
+		"reveal_a":    publicBundle(p.SideA.Run),
+		"reveal_b":    publicBundle(p.SideB.Run),
 		"real_take_a": p.SideA.RealTake,
 		"real_take_b": p.SideB.RealTake,
 	})
@@ -2551,6 +2580,7 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 	if meta.SuiteVersion == "" {
 		meta.SuiteVersion = "1.0"
 	}
+	meta = runstore.SanitizeMetaForPublic(meta)
 
 	runID, dir, err := s.opts.Store.NewRunDir(meta.Task, meta.Harness, meta.Model)
 	if err != nil {
@@ -2797,13 +2827,16 @@ func (s *Server) handleMedia(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) spaHandler() http.Handler {
-	if s.opts.WebFS == nil {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			http.Error(w, "web frontend not embedded", http.StatusNotFound)
-		})
-	}
-	fileSrv := http.FileServer(http.FS(s.opts.WebFS))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			writeErr(w, http.StatusNotFound, "api endpoint not found")
+			return
+		}
+		if s.opts.WebFS == nil {
+			http.Error(w, "web frontend not embedded", http.StatusNotFound)
+			return
+		}
+		fileSrv := http.FileServer(http.FS(s.opts.WebFS))
 		p := strings.TrimPrefix(r.URL.Path, "/")
 		if p == "" {
 			p = "index.html"

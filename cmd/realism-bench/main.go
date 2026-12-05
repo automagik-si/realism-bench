@@ -1,4 +1,4 @@
-// Command realism-bench is the Realism-Bench v1.0 Zero-Asset Procedural Reality Benchmark CLI.
+// Command realism-bench is the Realism Mark (Zero-Asset Procedural 3D Video Benchmark) CLI.
 package main
 
 import (

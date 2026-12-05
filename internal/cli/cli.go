@@ -41,7 +41,7 @@ func Main(binName, version string, args []string) {
 
 	switch args[1] {
 	case "-v", "--version", "version":
-		fmt.Printf("%s %s (Realism-Bench v1.0 / v2.0)\n", binName, version)
+		fmt.Printf("%s %s (Realism Mark · Suite v1.0 / v2.0)\n", binName, version)
 	case "-h", "--help", "help":
 		printUsage(binName)
 	case "shot":
@@ -72,7 +72,7 @@ func Main(binName, version string, args []string) {
 }
 
 func printUsage(binName string) {
-	fmt.Printf(`%s — Realism-Bench v1.0 / v2.0 (Zero-Asset Procedural Reality Benchmark)
+	fmt.Printf(`%s — Realism Mark (Zero-Asset Procedural 3D Video Benchmark · Suite v1.0 / v2.0)
 
 Usage:
   %s                                      interactive wizard (pick scene, harness, model & run live)
@@ -82,8 +82,8 @@ Usage:
   %s eval <run-id> [flags]                run full gate, capture BT.709 showcase.mp4 + segments & FPS
   %s judge <run-id> [flags]               run an independent agent rubric judge -> judge.json
   %s view [--addr 127.0.0.1:4173]         open the local Reality Test, Blind Arena & Leaderboard UI
-  %s submit <run-id> [--cloud URL]        upload evaluated run + media to Realism-Bench server
-  %s serve [--addr 0.0.0.0:8080]          host the Realism-Bench server (Reality Test + Arena + Leaderboard)
+  %s submit <run-id> [--cloud URL]        upload evaluated run + media to Realism Mark server
+  %s serve [--addr 0.0.0.0:8080]          host the Realism Mark server (Rankings + Compare + Rate Videos)
   %s list [--task <id>] [--suite 1.0|2.0] list runs in ~/.realism-bench/runs/
   %s login [--user H] [--cloud URL]       save your handle and cloud submission endpoint
   %s --version                            print CLI version
@@ -197,7 +197,7 @@ func cmdRun(ctx context.Context, args []string) error {
 		kwhRate     = fs.Float64("kwh-rate", runner.DefaultKWhRateUSD, "electricity rate in USD/kWh for local energy cost estimate")
 		metricsURL  = fs.String("metrics-url", "", "optional Prometheus /metrics URL for local token tracking (vLLM, SGLang, llama.cpp)")
 		vllmMetrics = fs.String("vllm-metrics", "", "alias for --metrics-url")
-		recipeSpec  = fs.String("recipe", "", "optional inference recipe ID, JSON path, or URL (resolves against inference-recipes catalog)")
+		recipeSpec  = fs.String("recipe", "", "optional inference recipe ID, JSON path, or URL (resolves against Alexandria recipes.json catalog)")
 	)
 	posArgs, flagArgs := splitPositionalAndFlags(fs, args)
 	if err := fs.Parse(flagArgs); err != nil {
