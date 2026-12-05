@@ -308,6 +308,8 @@ export interface SceneScore {
   effective_tok_per_s?: number;
   avg_realism_tier?: number;
   tier_votes?: number;
+  judge_score?: number;
+  judge_model?: string;
   runs: number;
   run_id?: string;
 }
@@ -394,6 +396,7 @@ export interface LeaderboardRow {
   p95_frame_ms?: number;
   is_realtime: boolean;
   avg_judge_score?: number;
+  judge_model?: string;
   latest_run_id: string;
   has_video: boolean;
   recipe?: RecipeInfo | null;
@@ -586,6 +589,73 @@ export function buildAgentCopyText(r: RecipeInfo): string {
   if (card) parts.push(`Recipe Card: ${card}`);
   if (r.deploy_cmd) parts.push(`Deploy: ${r.deploy_cmd}`);
   return parts.join("\n");
+}
+
+export const ENGINE_COLORS: Record<string, string> = {
+  Strata: "#f97316",
+  SGLang: "#38bdf8",
+  vLLM: "#4ade80",
+  "llama.cpp": "#a78bfa",
+  tqLLM: "#f472b6",
+  MLX: "#2dd4bf",
+  Ollama: "#eab308",
+  Other: "#94a3b8",
+};
+
+const RECIPE_PALETTE = [
+  "#f97316",
+  "#38bdf8",
+  "#4ade80",
+  "#a78bfa",
+  "#f472b6",
+  "#2dd4bf",
+  "#eab308",
+  "#60a5fa",
+];
+
+export function engineGroupKey(row: LeaderboardRow): string {
+  const eng = (row.recipe?.engine || "").trim();
+  if (eng) return eng;
+  return row.provider || "Other";
+}
+
+export function inferenceColor(row: LeaderboardRow, colorByStack: boolean, stackIdx = 0): string {
+  if (!colorByStack) return providerColor(row.provider);
+  const eng = (row.recipe?.engine || "").trim();
+  if (eng) {
+    for (const [k, v] of Object.entries(ENGINE_COLORS)) {
+      if (k.toLowerCase() === eng.toLowerCase()) return v;
+    }
+  }
+  return RECIPE_PALETTE[stackIdx % RECIPE_PALETTE.length];
+}
+
+export function inferenceShortTag(recipe?: RecipeInfo | null): string {
+  if (!recipe) return "";
+  const parts: string[] = [];
+  if (recipe.engine) parts.push(recipe.engine);
+  if (recipe.kv_quant) {
+    const kv = recipe.kv_quant.toUpperCase();
+    parts.push(kv.includes("KV") ? kv : `${kv} KV`);
+  } else if (recipe.weights_quant) {
+    parts.push(recipe.weights_quant);
+  }
+  if (parts.length > 0) return parts.join(" · ");
+  if (recipe.badge) {
+    return recipe.badge.length > 26 ? recipe.badge.slice(0, 25) + "…" : recipe.badge;
+  }
+  return recipe.id || "";
+}
+
+export function rowChartLabel(row: LeaderboardRow, compactModelForRecipe: boolean): string {
+  const base = friendlyModelName(row.model, row.effort);
+  const stack = inferenceShortTag(row.recipe);
+  if (!stack) return base;
+  if (compactModelForRecipe) {
+    const shortModel = friendlyModelName(row.model).replace(/\s+A3B$/i, "");
+    return `${shortModel} · ${stack}`;
+  }
+  return `${base} · ${stack}`;
 }
 
 export function formatContextSlots(ctx?: number, slots?: number): string {

@@ -39,6 +39,7 @@ export function Arena({ initialTask, onOpenRun, onOpenLeaderboard, onOpenReality
       setFooledA(false);
       setFooledB(false);
       const params = new URLSearchParams();
+      params.set("suite", "2.0");
       if (selectedTask) params.set("task", selectedTask);
       params.set("voter", voterID);
       if (allowRepeats) params.set("allow_repeats", "1");
@@ -318,6 +319,7 @@ function SideReveal({
           {markedReal && <span className="badge accent">Looked Real</span>}
         </div>
         <div className="muted">
+          {run.meta.recipe?.badge ? `${run.meta.recipe.badge} · ` : ""}
           Built in {formatMinutes(run.meta.wall_s)}
           {run.eval?.avg_fps ? ` · ${Math.round(run.eval.avg_fps)} fps` : ""}
         </div>

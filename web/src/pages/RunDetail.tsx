@@ -274,6 +274,76 @@ export function RunDetail({ runID, onBack }: Props) {
         </div>
       )}
 
+      {/* Automated Visual Rubric Breakdown card (separate from human score — feeds inference quality loop) */}
+      {judge && (
+        <div className="card rubric-card">
+          <div className="video-head" style={{ flexWrap: "wrap", gap: 10 }}>
+            <div>
+              <strong>Visual Rubric Evaluation</strong>
+              <div className="muted" style={{ fontSize: 12.5, marginTop: 2 }}>
+                Automated visual inspection by{" "}
+                {judge.judge_model ? friendlyModelName(judge.judge_model) : judge.judge_harness || "AI judge"}
+                {" · "}separate from human realism score
+              </div>
+            </div>
+            <div className="stat-pill" style={{ fontSize: 15 }}>
+              Rubric <strong>{judge.overall.toFixed(1)}</strong> / 100
+            </div>
+          </div>
+
+          <div className="rubric-body">
+            {judge.summary && <p className="rubric-summary">{judge.summary}</p>}
+
+            {judge.criteria && judge.criteria.length > 0 && (
+              <div className="rubric-criteria">
+                {judge.criteria.map((c) => {
+                  const pct = Math.max(0, Math.min(100, (c.score / 10) * 100));
+                  return (
+                    <div key={c.id} className="rubric-crit-row">
+                      <div className="rubric-crit-head">
+                        <span className="rubric-crit-id">{c.id.replace(/[_-]+/g, " ")}</span>
+                        <strong className="mono">{c.score.toFixed(1)} / 10</strong>
+                      </div>
+                      <div className="axis-track">
+                        <div
+                          className="axis-fill"
+                          style={{
+                            width: `${pct}%`,
+                            background: pct >= 70 ? "var(--good)" : pct >= 40 ? "var(--accent)" : "var(--bad)",
+                          }}
+                        />
+                      </div>
+                      {c.notes && <div className="muted" style={{ fontSize: 12.5 }}>{c.notes}</div>}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {((judge.strengths && judge.strengths.length > 0) || (judge.issues && judge.issues.length > 0)) && (
+              <div className="rubric-lists">
+                {judge.strengths && judge.strengths.length > 0 && (
+                  <div>
+                    <strong style={{ color: "var(--good)", fontSize: 13 }}>Strengths</strong>
+                    <ul className="rubric-ul">
+                      {judge.strengths.map((s, i) => <li key={i}>{s}</li>)}
+                    </ul>
+                  </div>
+                )}
+                {judge.issues && judge.issues.length > 0 && (
+                  <div>
+                    <strong style={{ color: "var(--bad)", fontSize: 13 }}>Issues to Refine</strong>
+                    <ul className="rubric-ul">
+                      {judge.issues.map((s, i) => <li key={i}>{s}</li>)}
+                    </ul>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Deep technical verification tucked away cleanly for researchers & engineers */}
       <details className="tech-drawer">
         <summary>Technical Details &amp; Verification Proof</summary>
@@ -365,13 +435,6 @@ export function RunDetail({ runID, onBack }: Props) {
                   </div>
                 ))}
               </div>
-            </div>
-          )}
-
-          {judge && (
-            <div style={{ padding: 16, borderTop: "1px solid var(--border)" }}>
-              <strong>Automated Rubric Notes ({judge.overall.toFixed(0)} / 100)</strong>
-              <p className="muted" style={{ marginTop: 6 }}>{judge.summary}</p>
             </div>
           )}
         </div>

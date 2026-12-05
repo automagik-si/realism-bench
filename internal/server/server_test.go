@@ -1211,8 +1211,11 @@ func TestJudgePatchAttachAndLeaderboardAvg(t *testing.T) {
 	if len(lb.Rows) != 1 {
 		t.Fatalf("expected exactly 1 leaderboard row (no duplication), got %d", len(lb.Rows))
 	}
-	if lb.Rows[0].AvgJudgeScore != 78.5 {
-		t.Fatalf("expected avg_judge_score=78.5, got %.1f", lb.Rows[0].AvgJudgeScore)
+	if lb.Rows[0].AvgJudgeScore != 78.5 || lb.Rows[0].JudgeModel != "claude-sonnet-5-5" {
+		t.Fatalf("expected avg_judge_score=78.5 and judge_model=claude-sonnet-5-5, got %.1f / %q", lb.Rows[0].AvgJudgeScore, lb.Rows[0].JudgeModel)
+	}
+	if len(lb.Rows[0].SceneScores) != 1 || lb.Rows[0].SceneScores[0].JudgeScore != 78.5 {
+		t.Fatalf("expected per-scene judge_score=78.5, got %+v", lb.Rows[0].SceneScores)
 	}
 	if lb.Rows[0].ScoreCraft != 0 || lb.Rows[0].ScoreHuman != 0 {
 		t.Fatalf("judge.json must never inflate human craft/human score: craft=%d human=%d", lb.Rows[0].ScoreCraft, lb.Rows[0].ScoreHuman)

@@ -1,12 +1,16 @@
 import { useMemo, useState } from "react";
 import type { LeaderboardRow } from "../types";
 import {
+  engineGroupKey,
   formatMinutes,
   formatTime,
   formatUSD,
   formatWh,
   friendlyModelName,
+  inferenceColor,
+  inferenceShortTag,
   providerColor,
+  rowChartLabel,
 } from "../types";
 
 interface Props {
@@ -15,6 +19,7 @@ interface Props {
   onOpenRun: (id: string) => void;
 }
 
+type QualityMetric = "score" | "rubric";
 type CostMetric = "cloud_usd" | "local_wh";
 type ScatterXAxis = "time" | "cost" | "energy";
 
@@ -81,7 +86,7 @@ function BarCard({
                   key={`${p.row.system_key}:${p.row.task}`}
                   type="button"
                   className="aa-bar-col"
-                  title={`${p.label} · ${p.row.provider || "AI"} · ${p.displayVal}`}
+                  title={`${p.label} · ${p.row.recipe?.badge || p.row.provider || "AI"} · ${p.displayVal}`}
                   onClick={() => p.row.latest_run_id && onSelect(p.row)}
                 >
                   <div className="aa-bar-track">
@@ -129,41 +134,87 @@ export function AnalyticsCharts({ rows, isMultiScene, onOpenRun }: Props) {
     () => aiRows.some((r) => (r.avg_cost_usd ?? 0) > 0 || (r.electricity_usd ?? 0) > 0),
     [aiRows]
   );
+  const hasRubric = useMemo(
+    () => aiRows.some((r) => (r.avg_judge_score ?? 0) > 0),
+    [aiRows]
+  );
+  const hasHumanVotes = useMemo(
+    () => aiRows.some((r) => (r.score_human ?? 0) > 0),
+    [aiRows]
+  );
 
+  // Color & group by inference engine/stack whenever comparing open-weight recipes
+  const colorByStack = useMemo(() => {
+    const provs = new Set(aiRows.map((r) => r.provider || "Other"));
+    const withRecipe = aiRows.filter((r) => Boolean(r.recipe)).length;
+    return withRecipe > 0 && (provs.size <= 1 || withRecipe >= aiRows.length / 2);
+  }, [aiRows]);
+
+  const colorMap = useMemo(() => {
+    const m = new Map<string, string>();
+    aiRows.forEach((r, idx) => {
+      m.set(r.system_key, inferenceColor(r, colorByStack, idx));
+    });
+    return m;
+  }, [aiRows, colorByStack]);
+
+  const [qualityMetric, setQualityMetric] = useState<QualityMetric | "auto">("auto");
   const [costMetric, setCostMetric] = useState<CostMetric | "auto">("auto");
   const [xAxis, setXAxis] = useState<ScatterXAxis | "auto">("auto");
-  const [activeProvider, setActiveProvider] = useState<string>("");
+  const [activeGroup, setActiveGroup] = useState<string>("");
   const [hovered, setHovered] = useState<LeaderboardRow | null>(null);
+
+  // Default to Visual Rubric (/100) when judge scores exist and human votes haven't separated stacks yet
+  const effectiveQuality: QualityMetric =
+    qualityMetric !== "auto"
+      ? qualityMetric
+      : hasRubric && !hasHumanVotes
+        ? "rubric"
+        : "score";
 
   const effectiveCostMetric: CostMetric =
     costMetric !== "auto"
       ? costMetric
-      : hasCloudCost
-        ? "cloud_usd"
-        : hasLocalEnergy
-          ? "local_wh"
-          : "cloud_usd";
+      : hasLocalEnergy && !hasCloudCost
+        ? "local_wh"
+        : hasCloudCost
+          ? "cloud_usd"
+          : hasLocalEnergy
+            ? "local_wh"
+            : "local_wh";
 
   const effectiveXAxis: ScatterXAxis =
     xAxis !== "auto"
       ? xAxis
-      : hasAnyCost && aiRows.filter((r) => (r.avg_cost_usd ?? r.electricity_usd ?? 0) > 0).length >= 2
-        ? "cost"
-        : hasLocalEnergy && aiRows.filter((r) => (r.avg_energy_wh ?? 0) > 0).length >= 2
-          ? "energy"
+      : hasLocalEnergy && aiRows.filter((r) => (r.avg_energy_wh ?? 0) > 0).length >= 2
+        ? "energy"
+        : hasAnyCost && aiRows.filter((r) => (r.avg_cost_usd ?? r.electricity_usd ?? 0) > 0).length >= 2
+          ? "cost"
           : "time";
 
-  const scorePoints: BarPoint[] = useMemo(() => {
+  const qualityPoints: BarPoint[] = useMemo(() => {
+    if (effectiveQuality === "rubric") {
+      return [...aiRows]
+        .filter((r) => (r.avg_judge_score ?? 0) > 0)
+        .sort((a, b) => (b.avg_judge_score ?? 0) - (a.avg_judge_score ?? 0))
+        .map((r) => ({
+          row: r,
+          value: r.avg_judge_score ?? 0,
+          label: rowChartLabel(r, colorByStack),
+          displayVal: `${(r.avg_judge_score ?? 0).toFixed(1)}`,
+          color: colorMap.get(r.system_key) || providerColor(r.provider),
+        }));
+    }
     return [...aiRows]
       .sort((a, b) => b.score - a.score)
       .map((r) => ({
         row: r,
         value: r.score,
-        label: friendlyModelName(r.model, r.effort),
+        label: rowChartLabel(r, colorByStack),
         displayVal: r.score.toLocaleString(),
-        color: providerColor(r.provider),
+        color: colorMap.get(r.system_key) || providerColor(r.provider),
       }));
-  }, [aiRows]);
+  }, [aiRows, effectiveQuality, colorByStack, colorMap]);
 
   const timePoints: BarPoint[] = useMemo(() => {
     return [...aiRows]
@@ -172,11 +223,11 @@ export function AnalyticsCharts({ rows, isMultiScene, onOpenRun }: Props) {
       .map((r) => ({
         row: r,
         value: r.avg_wall_s / 60,
-        label: friendlyModelName(r.model, r.effort),
+        label: rowChartLabel(r, colorByStack),
         displayVal: formatMinutes(r.avg_wall_s),
-        color: providerColor(r.provider),
+        color: colorMap.get(r.system_key) || providerColor(r.provider),
       }));
-  }, [aiRows]);
+  }, [aiRows, colorByStack, colorMap]);
 
   const costPoints: BarPoint[] = useMemo(() => {
     const out: BarPoint[] = [];
@@ -186,9 +237,9 @@ export function AnalyticsCharts({ rows, isMultiScene, onOpenRun }: Props) {
           out.push({
             row: r,
             value: r.avg_energy_wh!,
-            label: friendlyModelName(r.model, r.effort),
+            label: rowChartLabel(r, colorByStack),
             displayVal: formatWh(r.avg_energy_wh),
-            color: providerColor(r.provider),
+            color: colorMap.get(r.system_key) || providerColor(r.provider),
             isElectricity: true,
           });
         }
@@ -198,9 +249,9 @@ export function AnalyticsCharts({ rows, isMultiScene, onOpenRun }: Props) {
           out.push({
             row: r,
             value: usd,
-            label: friendlyModelName(r.model, r.effort),
+            label: rowChartLabel(r, colorByStack),
             displayVal: formatUSD(usd),
-            color: providerColor(r.provider),
+            color: colorMap.get(r.system_key) || providerColor(r.provider),
             isElectricity: Boolean(r.is_local || r.cost_source === "electricity"),
           });
         }
@@ -208,15 +259,18 @@ export function AnalyticsCharts({ rows, isMultiScene, onOpenRun }: Props) {
     }
     out.sort((a, b) => a.value - b.value);
     return out;
-  }, [aiRows, effectiveCostMetric]);
+  }, [aiRows, effectiveCostMetric, colorByStack, colorMap]);
 
-  const providers = useMemo(() => {
-    const set = new Set<string>();
-    for (const r of aiRows) {
-      set.add(r.provider || "Other");
-    }
-    return Array.from(set).sort();
-  }, [aiRows]);
+  const legendGroups = useMemo(() => {
+    const map = new Map<string, string>();
+    aiRows.forEach((r) => {
+      const key = colorByStack ? engineGroupKey(r) : r.provider || "Other";
+      if (!map.has(key)) {
+        map.set(key, colorMap.get(r.system_key) || providerColor(r.provider));
+      }
+    });
+    return Array.from(map.entries()).sort((a, b) => a[0].localeCompare(b[0]));
+  }, [aiRows, colorByStack, colorMap]);
 
   const scatter = useMemo(() => {
     const pts: { row: LeaderboardRow; x: number; y: number; color: string; label: string }[] = [];
@@ -231,12 +285,15 @@ export function AnalyticsCharts({ rows, isMultiScene, onOpenRun }: Props) {
       }
       if (!Number.isFinite(x) || x <= 0) continue;
 
+      const y = effectiveQuality === "rubric" ? (r.avg_judge_score ?? 0) : r.score;
+      if (effectiveQuality === "rubric" && y <= 0) continue;
+
       pts.push({
         row: r,
         x,
-        y: r.score,
-        color: providerColor(r.provider),
-        label: friendlyModelName(r.model, r.effort),
+        y,
+        color: colorMap.get(r.system_key) || providerColor(r.provider),
+        label: rowChartLabel(r, colorByStack),
       });
     }
     if (pts.length === 0) return null;
@@ -260,7 +317,10 @@ export function AnalyticsCharts({ rows, isMultiScene, onOpenRun }: Props) {
 
     const minY = 0;
     const rawMaxY = Math.max(...ys, 1);
-    const maxY = Math.min(10000, Math.max(5000, Math.ceil((rawMaxY * 1.18) / 1000) * 1000));
+    const maxY =
+      effectiveQuality === "rubric"
+        ? Math.min(100, Math.max(50, Math.ceil((rawMaxY * 1.25) / 10) * 10))
+        : Math.min(10000, Math.max(5000, Math.ceil((rawMaxY * 1.18) / 1000) * 1000));
 
     const W = 960;
     const H = 330;
@@ -372,19 +432,43 @@ export function AnalyticsCharts({ rows, isMultiScene, onOpenRun }: Props) {
       quadXEnd,
       quadYEnd,
     };
-  }, [aiRows, effectiveXAxis]);
+  }, [aiRows, effectiveXAxis, effectiveQuality, colorByStack, colorMap]);
 
   if (aiRows.length === 0) return null;
 
   return (
     <div className="aa-section">
-      {/* Row 1: 3 Simple Comparison Charts */}
+      {/* Row 1: 3 Core Inference Comparison Charts */}
       <div className="aa-tri-grid">
         <BarCard
-          title="Realism Score"
+          title={effectiveQuality === "rubric" ? "Visual Rubric" : "Realism Score"}
           swatch="#8b5cf6"
-          subtitle="Higher is better (out of 10,000)"
-          points={scorePoints}
+          subtitle={
+            effectiveQuality === "rubric"
+              ? "AI visual rubric out of 100 · Higher is better"
+              : "Suite v2.0 score out of 10,000 · Higher is better"
+          }
+          points={qualityPoints}
+          headerExtra={
+            hasRubric ? (
+              <div className="aa-mini-tabs">
+                <button
+                  type="button"
+                  className={`aa-mini-tab ${effectiveQuality === "rubric" ? "active" : ""}`}
+                  onClick={() => setQualityMetric("rubric")}
+                >
+                  Rubric (/100)
+                </button>
+                <button
+                  type="button"
+                  className={`aa-mini-tab ${effectiveQuality === "score" ? "active" : ""}`}
+                  onClick={() => setQualityMetric("score")}
+                >
+                  Score (/10k)
+                </button>
+              </div>
+            ) : undefined
+          }
           onSelect={(r) => onOpenRun(r.latest_run_id)}
         />
 
@@ -407,18 +491,11 @@ export function AnalyticsCharts({ rows, isMultiScene, onOpenRun }: Props) {
           points={costPoints}
           emptyHint={
             effectiveCostMetric === "local_wh"
-              ? "Local power measurements will appear here as local models are tested."
-              : "Cost per scene will appear here on upcoming runs."
+              ? "Local power measurements (Wh) appear here on runs with GPU energy telemetry."
+              : "Cost per scene will appear here on runs with API billing or electricity telemetry."
           }
           headerExtra={
             <div className="aa-mini-tabs">
-              <button
-                type="button"
-                className={`aa-mini-tab ${effectiveCostMetric === "cloud_usd" ? "active" : ""}`}
-                onClick={() => setCostMetric("cloud_usd")}
-              >
-                Cost ($)
-              </button>
               <button
                 type="button"
                 className={`aa-mini-tab ${effectiveCostMetric === "local_wh" ? "active" : ""}`}
@@ -426,48 +503,76 @@ export function AnalyticsCharts({ rows, isMultiScene, onOpenRun }: Props) {
               >
                 Power (Wh)
               </button>
+              <button
+                type="button"
+                className={`aa-mini-tab ${effectiveCostMetric === "cloud_usd" ? "active" : ""}`}
+                onClick={() => setCostMetric("cloud_usd")}
+              >
+                Cost ($)
+              </button>
             </div>
           }
           onSelect={(r) => onOpenRun(r.latest_run_id)}
         />
       </div>
 
-      {/* Row 2: Simple Quality vs Speed/Cost/Power Chart */}
+      {/* Row 2: Quality vs Speed/Power/Cost Pareto Scatter */}
       <div className="aa-card aa-pareto-card">
         <div className="aa-pareto-head">
           <div>
             <div className="aa-card-title">
               <span className="aa-swatch" style={{ background: "var(--good)" }} />
               <span>
-                Quality vs. {effectiveXAxis === "time" ? "Speed" : effectiveXAxis === "cost" ? "Cost" : "Power Used"}
+                {effectiveQuality === "rubric" ? "Visual Rubric" : "Realism Score"} vs.{" "}
+                {effectiveXAxis === "time" ? "Speed" : effectiveXAxis === "cost" ? "Cost" : "Power Used"}
               </span>
             </div>
             <div className="aa-card-sub">
-              Higher and further left is best — click any dot to watch its video.
+              Higher and further left is best — click any inference stack to inspect its scenes and rubric notes.
             </div>
           </div>
-          <div className="aa-mini-tabs">
-            <button
-              type="button"
-              className={`aa-mini-tab ${effectiveXAxis === "time" ? "active" : ""}`}
-              onClick={() => setXAxis("time")}
-            >
-              Speed
-            </button>
-            <button
-              type="button"
-              className={`aa-mini-tab ${effectiveXAxis === "cost" ? "active" : ""}`}
-              onClick={() => setXAxis("cost")}
-            >
-              Cost
-            </button>
-            <button
-              type="button"
-              className={`aa-mini-tab ${effectiveXAxis === "energy" ? "active" : ""}`}
-              onClick={() => setXAxis("energy")}
-            >
-              Power
-            </button>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+            {hasRubric && (
+              <div className="aa-mini-tabs">
+                <button
+                  type="button"
+                  className={`aa-mini-tab ${effectiveQuality === "rubric" ? "active" : ""}`}
+                  onClick={() => setQualityMetric("rubric")}
+                >
+                  Rubric
+                </button>
+                <button
+                  type="button"
+                  className={`aa-mini-tab ${effectiveQuality === "score" ? "active" : ""}`}
+                  onClick={() => setQualityMetric("score")}
+                >
+                  Score
+                </button>
+              </div>
+            )}
+            <div className="aa-mini-tabs">
+              <button
+                type="button"
+                className={`aa-mini-tab ${effectiveXAxis === "time" ? "active" : ""}`}
+                onClick={() => setXAxis("time")}
+              >
+                Speed
+              </button>
+              <button
+                type="button"
+                className={`aa-mini-tab ${effectiveXAxis === "energy" ? "active" : ""}`}
+                onClick={() => setXAxis("energy")}
+              >
+                Power
+              </button>
+              <button
+                type="button"
+                className={`aa-mini-tab ${effectiveXAxis === "cost" ? "active" : ""}`}
+                onClick={() => setXAxis("cost")}
+              >
+                Cost
+              </button>
+            </div>
           </div>
         </div>
 
@@ -481,15 +586,15 @@ export function AnalyticsCharts({ rows, isMultiScene, onOpenRun }: Props) {
             Best trade-off line
           </span>
           <span className="aa-legend-sep" />
-          {providers.map((prov) => (
+          {legendGroups.map(([grp, col]) => (
             <button
-              key={prov}
+              key={grp}
               type="button"
-              className={`aa-legend-prov ${activeProvider === prov ? "active" : ""}`}
-              onClick={() => setActiveProvider((cur) => (cur === prov ? "" : prov))}
+              className={`aa-legend-prov ${activeGroup === grp ? "active" : ""}`}
+              onClick={() => setActiveGroup((cur) => (cur === grp ? "" : grp))}
             >
-              <span className="aa-dot" style={{ background: providerColor(prov) }} />
-              <span>{prov}</span>
+              <span className="aa-dot" style={{ background: col }} />
+              <span>{grp}</span>
             </button>
           ))}
         </div>
@@ -498,8 +603,8 @@ export function AnalyticsCharts({ rows, isMultiScene, onOpenRun }: Props) {
           <div className="aa-empty" style={{ minHeight: 170 }}>
             <div>
               {effectiveXAxis === "cost"
-                ? "Cost data will appear on upcoming runs — switch to Speed to view current models."
-                : "Local power data will appear as local models are tested — switch to Speed to view current models."}
+                ? "Cost data will appear on upcoming runs — switch to Speed to view current stacks."
+                : "Local power data will appear as GPU power telemetry is recorded — switch to Speed to view current stacks."}
             </div>
           </div>
         ) : (
@@ -558,7 +663,7 @@ export function AnalyticsCharts({ rows, isMultiScene, onOpenRun }: Props) {
                 transform={`rotate(-90 16 ${scatter.padT + scatter.plotH / 2})`}
                 className="aa-axis-title"
               >
-                Realism Score (Higher ↑)
+                {effectiveQuality === "rubric" ? "Visual Rubric / 100 (Higher ↑)" : "Realism Score (Higher ↑)"}
               </text>
 
               {scatter.pareto.length >= 2 && (
@@ -573,7 +678,8 @@ export function AnalyticsCharts({ rows, isMultiScene, onOpenRun }: Props) {
               )}
 
               {scatter.points.map((p, idx) => {
-                const dimmed = Boolean(activeProvider && (p.row.provider || "Other") !== activeProvider);
+                const grp = colorByStack ? engineGroupKey(p.row) : p.row.provider || "Other";
+                const dimmed = Boolean(activeGroup && grp !== activeGroup);
                 const isComplete =
                   !isMultiScene || (p.row.scenes_total > 0 && p.row.scenes_completed >= p.row.scenes_total);
                 const labelRight = p.sx < scatter.W - 210;
@@ -611,15 +717,26 @@ export function AnalyticsCharts({ rows, isMultiScene, onOpenRun }: Props) {
 
             {hovered && (
               <div className="aa-tooltip">
-                <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 4 }}>
-                  <span className="aa-dot" style={{ background: providerColor(hovered.provider) }} />
+                <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 4, flexWrap: "wrap" }}>
+                  <span
+                    className="aa-dot"
+                    style={{ background: colorMap.get(hovered.system_key) || providerColor(hovered.provider) }}
+                  />
                   <strong>{friendlyModelName(hovered.model, hovered.effort)}</strong>
-                  <span className="muted">{hovered.provider}</span>
+                  {hovered.recipe && (
+                    <span className="badge">{inferenceShortTag(hovered.recipe)}</span>
+                  )}
                 </div>
                 <div className="aa-tooltip-grid">
+                  {(hovered.avg_judge_score ?? 0) > 0 && (
+                    <span>Rubric: <strong>{hovered.avg_judge_score!.toFixed(1)}</strong> / 100</span>
+                  )}
                   <span>Score: <strong>{hovered.score.toLocaleString()}</strong> / 10,000</span>
                   <span>Time: <strong>{formatTime(hovered.avg_wall_s)}</strong> / scene</span>
                   <span>Scenes: <strong>{hovered.scenes_completed}/{hovered.scenes_total}</strong></span>
+                  {hovered.effective_tok_per_s ? (
+                    <span>Speed: <strong>{hovered.effective_tok_per_s.toFixed(1)} tok/s</strong></span>
+                  ) : null}
                   {hovered.has_cost && <span>Cost: <strong>{formatUSD(hovered.avg_cost_usd)}</strong></span>}
                   {hovered.has_energy && (
                     <span>

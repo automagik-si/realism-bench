@@ -36,6 +36,7 @@ export function RealityTest({ onOpenRun, onOpenArena, onOpenLeaderboard, onOpenM
       setPaused(false);
       startWallRef.current = Date.now();
       const params = new URLSearchParams();
+      params.set("suite", "2.0");
       params.set("voter", voterID);
       if (allowRepeats) params.set("allow_repeats", "1");
       fetch(`/api/v1/reality/next?${params.toString()}`)
@@ -268,7 +269,8 @@ export function RealityTest({ onOpenRun, onOpenArena, onOpenLeaderboard, onOpenM
             </div>
             {reveal.run && (
               <div className="muted">
-                Generated from scratch in code · {reveal.run.eval?.avg_fps ? `${Math.round(reveal.run.eval.avg_fps)} fps` : "video"}
+                {reveal.run.meta.recipe?.badge ? `${reveal.run.meta.recipe.badge} · ` : "Generated from scratch in code · "}
+                {reveal.run.eval?.avg_fps ? `${Math.round(reveal.run.eval.avg_fps)} fps` : "video"}
               </div>
             )}
           </div>

@@ -1722,3 +1722,71 @@ tbody tr.reality-row {
   color: var(--warn);
   border-color: var(--warn);
 }
+
+/* --- Automated Visual Rubric Evaluation Card (RunDetail) --- */
+.rubric-card {
+  margin-top: 18px;
+}
+
+.rubric-body {
+  padding: 16px 18px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.rubric-summary {
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.6;
+  color: var(--text);
+}
+
+.rubric-criteria {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 12px 18px;
+}
+
+.rubric-crit-row {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+}
+
+.rubric-crit-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 13px;
+}
+
+.rubric-crit-id {
+  text-transform: capitalize;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.rubric-lists {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+@media (max-width: 720px) {
+  .rubric-lists { grid-template-columns: 1fr; }
+}
+
+.rubric-ul {
+  margin: 6px 0 0;
+  padding-left: 18px;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.55;
+}

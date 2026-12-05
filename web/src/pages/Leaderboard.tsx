@@ -1,13 +1,15 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { AnalyticsCharts } from "../components/AnalyticsCharts";
-import type { LeaderboardResponse, TaskItem } from "../types";
+import type { LeaderboardResponse, LeaderboardRow, TaskItem } from "../types";
 import {
   buildAgentCopyText,
+  engineGroupKey,
+  formatContextSlots,
   formatMinutes,
   formatUSD,
   formatWh,
   friendlyModelName,
-  providerColor,
+  inferenceColor,
   sceneFriendlyName,
   sceneFriendlyShort,
 } from "../types";
@@ -17,10 +19,48 @@ interface Props {
   onOpenArena: (task: string) => void;
 }
 
+type SortKey = "score" | "rubric" | "speed" | "fps" | "efficiency";
+
+function sortRows(rows: LeaderboardRow[], sortBy: SortKey): LeaderboardRow[] {
+  if (sortBy === "score") return rows;
+  return [...rows].sort((a, b) => {
+    if (Boolean(a.is_reality) !== Boolean(b.is_reality)) return a.is_reality ? -1 : 1;
+    switch (sortBy) {
+      case "rubric": {
+        const av = a.avg_judge_score ?? -1;
+        const bv = b.avg_judge_score ?? -1;
+        if (bv !== av) return bv - av;
+        return b.score - a.score;
+      }
+      case "speed": {
+        const av = a.avg_wall_s > 0 ? a.avg_wall_s : Number.POSITIVE_INFINITY;
+        const bv = b.avg_wall_s > 0 ? b.avg_wall_s : Number.POSITIVE_INFINITY;
+        if (av !== bv) return av - bv;
+        return b.score - a.score;
+      }
+      case "fps": {
+        const av = a.avg_fps ?? -1;
+        const bv = b.avg_fps ?? -1;
+        if (bv !== av) return bv - av;
+        return b.score - a.score;
+      }
+      case "efficiency": {
+        const av = a.avg_energy_wh || a.avg_cost_usd || Number.POSITIVE_INFINITY;
+        const bv = b.avg_energy_wh || b.avg_cost_usd || Number.POSITIVE_INFINITY;
+        if (av !== bv) return av - bv;
+        return b.score - a.score;
+      }
+      default:
+        return b.score - a.score;
+    }
+  });
+}
+
 export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
   const [tasks, setTasks] = useState<TaskItem[]>([]);
-  const [suite, setSuite] = useState("1.0");
   const [task, setTask] = useState("");
+  const [engineFilter, setEngineFilter] = useState("");
+  const [sortBy, setSortBy] = useState<SortKey>("score");
   const [completeOnly, setCompleteOnly] = useState(false);
   const [search, setSearch] = useState("");
   const [data, setData] = useState<LeaderboardResponse | null>(null);
@@ -47,7 +87,7 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
   useEffect(() => {
     setLoading(true);
     const params = new URLSearchParams();
-    params.set("suite", suite);
+    params.set("suite", "2.0");
     if (task) params.set("task", task);
     if (completeOnly && task === "") params.set("complete", "1");
     fetch(`/api/v1/leaderboard?${params.toString()}`)
@@ -55,27 +95,55 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
       .then((d: LeaderboardResponse) => setData(d))
       .catch(() => setData(null))
       .finally(() => setLoading(false));
-  }, [suite, task, completeOnly]);
+  }, [task, completeOnly]);
 
-  const hasV2 = (data?.suite_versions || []).includes("2.0");
-  const isV2 = suite === "2.0";
+  const rawRows = data?.rows || [];
 
-  const rows = (data?.rows || []).filter((r) => {
-    if (!search.trim()) return true;
-    const q = search.toLowerCase();
-    return (
-      friendlyModelName(r.model, r.effort).toLowerCase().includes(q) ||
-      r.model.toLowerCase().includes(q) ||
-      (r.provider || "").toLowerCase().includes(q) ||
-      (r.recipe?.badge || "").toLowerCase().includes(q) ||
-      (r.recipe?.engine || "").toLowerCase().includes(q) ||
-      (r.recipe?.hardware_gpus || "").toLowerCase().includes(q)
-    );
-  });
+  const availableEngines = useMemo(() => {
+    const set = new Set<string>();
+    for (const r of rawRows) {
+      if (r.is_reality) continue;
+      const eng = (r.recipe?.engine || "").trim();
+      if (eng) set.add(eng);
+    }
+    return Array.from(set).sort();
+  }, [rawRows]);
+
+  const colorByStack = useMemo(() => {
+    const aiRows = rawRows.filter((r) => !r.is_reality);
+    const providers = new Set(aiRows.map((r) => r.provider || "Other"));
+    const withRecipe = aiRows.filter((r) => Boolean(r.recipe)).length;
+    return withRecipe > 0 && (providers.size <= 1 || withRecipe >= aiRows.length / 2);
+  }, [rawRows]);
+
+  const rows = useMemo(() => {
+    const filtered = rawRows.filter((r) => {
+      if (engineFilter && !r.is_reality) {
+        if ((r.recipe?.engine || "").trim().toLowerCase() !== engineFilter.toLowerCase()) {
+          return false;
+        }
+      }
+      if (!search.trim()) return true;
+      const q = search.toLowerCase();
+      return (
+        friendlyModelName(r.model, r.effort).toLowerCase().includes(q) ||
+        r.model.toLowerCase().includes(q) ||
+        (r.provider || "").toLowerCase().includes(q) ||
+        (r.harness || "").toLowerCase().includes(q) ||
+        (r.recipe?.badge || "").toLowerCase().includes(q) ||
+        (r.recipe?.engine || "").toLowerCase().includes(q) ||
+        (r.recipe?.weights_quant || "").toLowerCase().includes(q) ||
+        (r.recipe?.kv_quant || "").toLowerCase().includes(q) ||
+        (r.recipe?.hardware_gpus || "").toLowerCase().includes(q)
+      );
+    });
+    return sortRows(filtered, sortBy);
+  }, [rawRows, engineFilter, search, sortBy]);
 
   const isMultiScene = task === "";
   const scenesDenom = data?.scenes_total ?? 5;
   const hasAnyRecipe = rows.some((r) => Boolean(r.recipe));
+  const hasAnyJudge = rows.some((r) => (r.avg_judge_score ?? 0) > 0);
 
   return (
     <div>
@@ -83,7 +151,7 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
         <div>
           <h1>Can AI Code Look Like Real Video?</h1>
           <p className="subtitle">
-            Each AI writes a live 3D video scene from pure math and code — no photos, no downloads, no shortcuts. Scored out of 10,000 by real people and smooth playback.
+            Suite v2.0 ranks models and open-weight inference stacks across 5 zero-asset 3D cinema scenes — comparing token quality, visual realism, parallel teamwork, speed, and smooth playback.
           </p>
         </div>
         <button className="btn primary" onClick={() => onOpenArena(task)}>
@@ -92,25 +160,6 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
       </div>
 
       <div className="filters">
-        {hasV2 && (
-          <div style={{ display: "inline-flex", gap: 6 }}>
-            <button
-              type="button"
-              className={`toggle-pill ${suite === "1.0" ? "active" : ""}`}
-              onClick={() => setSuite("1.0")}
-            >
-              v1.0 Standard
-            </button>
-            <button
-              type="button"
-              className={`toggle-pill ${suite === "2.0" ? "active" : ""}`}
-              onClick={() => setSuite("2.0")}
-            >
-              v2.0 Parallel
-            </button>
-          </div>
-        )}
-
         <select className="select" value={task} onChange={(e) => setTask(e.target.value)}>
           <option value="">All 5 Scenes (Overall)</option>
           {tasks
@@ -122,9 +171,28 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
             ))}
         </select>
 
+        {availableEngines.length > 0 && (
+          <select className="select" value={engineFilter} onChange={(e) => setEngineFilter(e.target.value)}>
+            <option value="">All Inference Engines</option>
+            {availableEngines.map((eng) => (
+              <option key={eng} value={eng}>
+                {eng}
+              </option>
+            ))}
+          </select>
+        )}
+
+        <select className="select" value={sortBy} onChange={(e) => setSortBy(e.target.value as SortKey)}>
+          <option value="score">Rank: Overall Score</option>
+          <option value="rubric">Sort: Visual Rubric (/100)</option>
+          <option value="speed">Sort: Fastest Build</option>
+          <option value="fps">Sort: Highest FPS</option>
+          <option value="efficiency">Sort: Lowest Power / Cost</option>
+        </select>
+
         <input
           className="input"
-          placeholder="Search AI model…"
+          placeholder="Search model, engine, quant, KV, GPU…"
           value={search}
           onChange={(e) => setSearch(e.target.value)}
         />
@@ -135,7 +203,7 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
             onClick={() => setCompleteOnly((v) => !v)}
           >
             <span>{completeOnly ? "✓" : "○"}</span>
-            <span>Finished All 5 Scenes</span>
+            <span>Full 5/5 Runs Only</span>
           </button>
         )}
       </div>
@@ -146,10 +214,10 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
 
       <div className="card">
         {loading ? (
-          <div className="empty-state">Loading rankings…</div>
+          <div className="empty-state">Loading Suite v2.0 rankings…</div>
         ) : rows.length === 0 ? (
           <div className="empty-state">
-            <div>No AI models match this filter yet.</div>
+            <div>No Suite v2.0 runs match this filter yet.</div>
           </div>
         ) : (
           <div className="table-wrap">
@@ -157,20 +225,20 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
               <thead>
                 <tr>
                   <th>#</th>
-                  <th>AI Model</th>
-                  {hasAnyRecipe && <th>Recipe</th>}
+                  <th>Model</th>
+                  {hasAnyRecipe && <th>Inference Stack</th>}
                   <th>Score</th>
+                  {hasAnyJudge && <th>Visual Rubric</th>}
                   {isMultiScene && <th>Scenes</th>}
                   <th>Human Rating</th>
-                  <th>Looked Real</th>
-                  <th>Time · Cost</th>
-                  {isV2 && <th>Teamwork</th>}
+                  <th>Time · Power</th>
+                  <th>Teamwork</th>
                   <th>Smoothness</th>
                   <th></th>
                 </tr>
               </thead>
               <tbody>
-                {rows.map((r) => {
+                {rows.map((r, idx) => {
                   const score = r.score ?? 0;
                   const sHuman = r.score_human ?? 0;
                   const sGate = r.score_gate ?? 0;
@@ -180,6 +248,8 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
                   const foolN = r.fooling_total ?? r.reality_votes ?? 0;
                   const scDone = r.scenes_completed ?? 0;
                   const scTotal = r.scenes_total ?? scenesDenom;
+                  const dotColor = inferenceColor(r, colorByStack, idx);
+                  const displayRank = sortBy === "score" ? r.rank : idx + 1;
 
                   return (
                     <tr key={`${r.system_key}:${r.task}`} className={r.is_reality ? "reality-row" : ""}>
@@ -187,7 +257,7 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
                         {r.is_reality ? (
                           <span className="badge accent">REAL</span>
                         ) : (
-                          <strong>#{r.rank}</strong>
+                          <strong>#{displayRank}</strong>
                         )}
                       </td>
 
@@ -195,8 +265,8 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
                         <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                           <span
                             className="aa-dot"
-                            style={{ background: providerColor(r.provider) }}
-                            title={r.provider || "AI"}
+                            style={{ background: dotColor }}
+                            title={colorByStack ? engineGroupKey(r) : r.provider || "AI"}
                           />
                           <strong>
                             {r.is_reality ? "Real Camera Video" : friendlyModelName(r.model, r.effort)}
@@ -204,7 +274,9 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
                           {r.is_local && <span className="badge good">Local</span>}
                         </div>
                         <div className="muted">
-                          {r.is_reality ? "Ground truth" : r.provider || "AI"}
+                          {r.is_reality
+                            ? "Ground truth"
+                            : [r.provider || "AI", r.harness].filter(Boolean).join(" · ")}
                         </div>
                       </td>
 
@@ -213,13 +285,22 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
                           {r.recipe ? (
                             <div>
                               <div className="recipe-badge-line" title={r.recipe.id}>
-                                {r.recipe.badge || r.recipe.engine || r.recipe.id}
+                                {r.recipe.badge ||
+                                  [r.recipe.engine, r.recipe.weights_quant, r.recipe.kv_quant ? `${r.recipe.kv_quant.toUpperCase()} KV` : ""]
+                                    .filter(Boolean)
+                                    .join(" · ") ||
+                                  r.recipe.id}
                               </div>
-                              {r.recipe.hardware_gpus && (
-                                <div className="muted" style={{ fontSize: 11.5 }}>
-                                  {r.recipe.hardware_gpus}
-                                </div>
-                              )}
+                              <div className="muted" style={{ fontSize: 11.5 }}>
+                                {[
+                                  r.recipe.hardware_gpus,
+                                  formatContextSlots(r.recipe.context_window, r.recipe.parallel_slots) !== "—"
+                                    ? formatContextSlots(r.recipe.context_window, r.recipe.parallel_slots)
+                                    : "",
+                                ]
+                                  .filter(Boolean)
+                                  .join(" · ")}
+                              </div>
                               <div className="recipe-actions">
                                 <button
                                   type="button"
@@ -227,7 +308,7 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
                                   onClick={() => copyRecipeForAgent(r.system_key, buildAgentCopyText(r.recipe!))}
                                   title="Copy reproducible setup prompt for your coding agent"
                                 >
-                                  {copiedKey === r.system_key ? "✓ Copied" : "Copy for Agent"}
+                                  {copiedKey === r.system_key ? "✓ Copied" : "Copy Prompt"}
                                 </button>
                                 {r.recipe.recipe_card_url && (
                                   <a
@@ -254,7 +335,10 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
                           </span>
                           <span className="score-max">/ 10,000</span>
                         </div>
-                        <div className="score-bar" title={isV2 ? "Human score · Verified rules · Smooth video · Speed & teamwork" : "Human score · Verified rules · Smooth video"}>
+                        <div
+                          className="score-bar"
+                          title="Human score · Verified rules · Smooth video · Speed & teamwork"
+                        >
                           <div className="seg-human" style={{ width: `${(sHuman / 10000) * 100}%` }} />
                           <div className="seg-gate" style={{ width: `${(sGate / 10000) * 100}%` }} />
                           <div className="seg-perf" style={{ width: `${(sPerf / 10000) * 100}%` }} />
@@ -263,6 +347,26 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
                           )}
                         </div>
                       </td>
+
+                      {hasAnyJudge && (
+                        <td>
+                          {r.is_reality ? (
+                            <span className="badge accent">100 / 100</span>
+                          ) : (r.avg_judge_score ?? 0) > 0 ? (
+                            <div>
+                              <strong className="mono" style={{ fontSize: 15 }}>
+                                {r.avg_judge_score!.toFixed(1)}
+                              </strong>
+                              <span className="muted"> / 100</span>
+                              <div className="muted" style={{ fontSize: 11 }}>
+                                {r.judge_model ? friendlyModelName(r.judge_model) : "AI Rubric"}
+                              </div>
+                            </div>
+                          ) : (
+                            <span className="muted">—</span>
+                          )}
+                        </td>
+                      )}
 
                       {isMultiScene && (
                         <td className="coverage-cell">
@@ -275,16 +379,21 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
                                   : sc.passed
                                     ? "done"
                                     : "fail";
+                              const tipParts = [sceneFriendlyName(sc.id)];
+                              if (sc.completed) {
+                                tipParts.push(`${sc.score.toLocaleString()} pts`);
+                                if ((sc.judge_score ?? 0) > 0) tipParts.push(`Rubric ${sc.judge_score!.toFixed(1)}/100`);
+                                if (sc.avg_fps) tipParts.push(`${Math.round(sc.avg_fps)} fps`);
+                                if (sc.wall_s) tipParts.push(formatMinutes(sc.wall_s));
+                              } else {
+                                tipParts.push("not tested yet");
+                              }
                               return (
                                 <button
                                   key={sc.id}
                                   type="button"
                                   className={`scene-chip ${cls}`}
-                                  title={
-                                    sc.completed
-                                      ? `Watch ${sceneFriendlyName(sc.id)} (${sc.score.toLocaleString()} pts)`
-                                      : `${sceneFriendlyName(sc.id)} — not tested yet`
-                                  }
+                                  title={tipParts.join(" · ")}
                                   onClick={() => {
                                     if (r.is_reality) return;
                                     if (sc.completed && sc.run_id) {
@@ -295,6 +404,9 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
                                   }}
                                 >
                                   <span>{sceneFriendlyShort(sc.id, sc.label)}</span>
+                                  {!r.is_reality && (sc.judge_score ?? 0) > 0 && (
+                                    <span className="scene-chip-pts">{Math.round(sc.judge_score!)}</span>
+                                  )}
                                 </button>
                               );
                             })}
@@ -314,7 +426,7 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
                           <div>
                             <strong>{(r.avg_realism_tier ?? 0).toFixed(1)} / 5</strong>
                             <div className="muted">
-                              {r.votes > 0 ? `${r.wins}W–${r.losses}L head-to-head` : `${r.tier_votes} ratings`}
+                              {foolN > 0 ? `${foolRate.toFixed(0)}% real` : `${r.tier_votes} ratings`}
                             </div>
                           </div>
                         ) : r.votes > 0 ? (
@@ -324,23 +436,6 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
                           </div>
                         ) : (
                           <span className="muted">Not rated yet</span>
-                        )}
-                      </td>
-
-                      <td>
-                        {r.is_reality ? (
-                          <span className="badge accent">Real</span>
-                        ) : foolN > 0 ? (
-                          <div>
-                            <strong style={{ color: foolRate > 0 ? "var(--accent)" : "var(--text)" }}>
-                              {foolRate.toFixed(0)}%
-                            </strong>
-                            <div className="muted">
-                              {r.fooled_count ?? 0} of {foolN}
-                            </div>
-                          </div>
-                        ) : (
-                          <span className="muted">0%</span>
                         )}
                       </td>
 
@@ -357,32 +452,32 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
                                 ? `⚡ ${formatWh(r.avg_energy_wh)}`
                                 : r.has_cost
                                   ? formatUSD(r.avg_cost_usd)
-                                  : "—"}
+                                  : r.effective_tok_per_s
+                                    ? `${r.effective_tok_per_s.toFixed(0)} tok/s`
+                                    : "—"}
                             </div>
                           </div>
                         )}
                       </td>
 
-                      {isV2 && (
-                        <td>
-                          {r.is_reality ? (
-                            <span className="muted">—</span>
-                          ) : (r.max_parallel_subagents ?? 0) > 0 ? (
-                            <div>
-                              <strong>{r.max_parallel_subagents} parallel helpers</strong>
-                              <div className="muted">
-                                {r.parallel_speedup && r.parallel_speedup > 1.15
-                                  ? `${r.parallel_speedup.toFixed(1)}× suite speedup`
-                                  : r.avg_modular_files
-                                    ? `${Math.round(r.avg_modular_files)} modules`
-                                    : "modular"}
-                              </div>
+                      <td>
+                        {r.is_reality ? (
+                          <span className="muted">—</span>
+                        ) : (r.max_parallel_subagents ?? 0) > 0 ? (
+                          <div>
+                            <strong>{r.max_parallel_subagents} helpers</strong>
+                            <div className="muted">
+                              {r.parallel_speedup && r.parallel_speedup > 1.15
+                                ? `${r.parallel_speedup.toFixed(1)}× speedup`
+                                : r.avg_modular_files
+                                  ? `${Math.round(r.avg_modular_files)} modules`
+                                  : "modular"}
                             </div>
-                          ) : (
-                            <span className="muted">Single agent</span>
-                          )}
-                        </td>
-                      )}
+                          </div>
+                        ) : (
+                          <span className="muted">Single agent</span>
+                        )}
+                      </td>
 
                       <td>
                         {r.is_reality ? (
@@ -399,7 +494,7 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
                       <td>
                         {!r.is_reality && r.latest_run_id && (
                           <button className="btn" onClick={() => onOpenRun(r.latest_run_id)}>
-                            Watch
+                            Watch →
                           </button>
                         )}
                       </td>

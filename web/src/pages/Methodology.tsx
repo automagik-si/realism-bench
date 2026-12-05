@@ -5,7 +5,7 @@ export function Methodology() {
         <div>
           <h1>How Realism Mark Works</h1>
           <p className="subtitle">
-            A simple test: can an AI write code from scratch that looks like a real video camera?
+            Suite v2.0 tests both models and inference stacks on the same 5 zero-asset 3D cinema scenes — measuring which systems deliver the highest-quality tokens in real agentic workflows.
           </p>
         </div>
       </div>
@@ -18,34 +18,34 @@ export function Methodology() {
           </p>
           <ul>
             <li>No stock photos, AI-generated images, or downloaded 3D models allowed.</li>
-            <li>Every AI uses the exact same camera path so comparisons are 100% fair.</li>
-            <li>We automatically verify the scene is genuinely 3D by moving the camera to new angles.</li>
+            <li>Every run follows the exact same locked camera rail so comparisons across models and inference engines are 100% fair.</li>
+            <li>We automatically verify genuine 3D geometry by moving the camera to 4 off-rail angles and testing causal lighting interventions.</li>
           </ul>
         </div>
 
         <div className="proto-card">
-          <h3>2. Honest Human Scoring (0 – 10,000)</h3>
+          <h3>2. Suite v2.0 Scoring (0 – 10,000)</h3>
           <p>
-            Every scene is scored out of <strong>10,000 points</strong> (real camera footage = 10,000), averaged across all 5 scenes:
+            Every scene is scored out of <strong>10,000 points</strong> (real camera footage = 10,000), equal-weighted across all 5 scenes:
           </p>
           <ul>
-            <li><strong>Human Visual Quality (up to 3,000 pts):</strong> 1-to-5 human ratings and blind side-by-side comparisons.</li>
-            <li><strong>&ldquo;Fooled Me&rdquo; Bonus (up to 3,000 pts):</strong> only earned when a human genuinely thinks an AI video looks like a real camera — never just for winning a comparison.</li>
-            <li><strong>Follows All Rules (2,500 pts):</strong> verified 3D geometry, physics, and zero external assets.</li>
-            <li><strong>Smooth Playback (up to 1,500 pts):</strong> how smoothly it runs live in a browser (up to 60 fps).</li>
+            <li><strong>Human Visual Quality (up to 2,500 pts):</strong> 1-to-5 human ratings and blind side-by-side comparisons.</li>
+            <li><strong>&ldquo;Fooled Me&rdquo; Bonus (up to 2,500 pts):</strong> only earned when a human genuinely thinks an AI video looks like a real camera.</li>
+            <li><strong>Conformance Gate (2,000 pts):</strong> verified 3D geometry, determinism, causality, and zero external assets.</li>
+            <li><strong>Smooth Playback (up to 1,500 pts):</strong> uncapped browser frame rate on hardware GPU (up to 60 fps).</li>
+            <li><strong>Speed &amp; Parallel Teamwork (up to 1,500 pts):</strong> fast delivery (900 pts) + real parallel subagent orchestration (600 pts), awarded strictly when all rules pass.</li>
           </ul>
         </div>
 
         <div className="proto-card">
-          <h3>3. Speed, Cost &amp; Local Power</h3>
+          <h3>3. Inference Stack Quality Loop</h3>
           <p>
-            A great score isn&apos;t the whole story — we also track how practical each AI is to run:
+            The same open-weight model can produce dramatically different coding quality depending on engine, weight quantization, KV cache precision, and speculative decoding.
           </p>
           <ul>
-            <li><strong>Speed:</strong> average minutes the AI took to build each scene.</li>
-            <li><strong>Cloud Cost:</strong> real dollar cost per scene for cloud AI models.</li>
-            <li><strong>Local Power:</strong> real electricity used (Watt-hours) when running an open-weight AI on your own computer.</li>
-            <li><strong>v2.0 Parallel Mode:</strong> optional suite where AIs split each scene across parallel helper agents and run all 5 scenes together — awarding up to <strong>1,500 points</strong> for fast delivery and real teamwork (only when all rules pass).</li>
+            <li><strong>Side-by-Side Stacks:</strong> Every reproducible inference recipe competes as its own row on the leaderboard so engines (Strata, SGLang, vLLM, llama.cpp, tqLLM) can be compared head-to-head.</li>
+            <li><strong>Visual Rubric (0–100):</strong> Independent automated visual rubric inspection scores each scene&apos;s lighting, materials, physics, and artifacts — tracked separately so it never inflates human realism scores.</li>
+            <li><strong>Real Telemetry:</strong> Build time, effective tokens/sec, cloud cost, and local GPU Watt-hours measured on every run.</li>
           </ul>
         </div>
       </div>
@@ -57,8 +57,8 @@ export function Methodology() {
             <li><strong>Pinned Runtime Allowlist:</strong> <span className="mono">three@0.187.0</span> only; asset-embedding addons (<span className="mono">SMAAPass</span>, <span className="mono">loaders/</span>, <span className="mono">objects/</span>) banned; runtime CDP + JS hooks block <span className="mono">Image.src</span>, <span className="mono">FontFace</span>, <span className="mono">fetch</span>, and non-loopback requests.</li>
             <li><strong>4-Probe Tile Determinism &amp; Causality:</strong> dense 1-key-per-frame <span className="mono">rail.json</span> verified across forward/reverse seek order, fresh reload, hidden eval seed sensitivity, live-vs-seek parity, counterfactual <span className="mono">openSignE</span> lighting intervention, and 4 off-rail angles.</li>
             <li><strong>Hardware-Fair Capture:</strong> frame-by-frame deterministic <span className="mono">seek(i / fps)</span> BT.709 H.264 (<span className="mono">crf 16</span>) paired with a separate uncapped hardware FPS pass.</li>
-            <li><strong>Suite v1.0 &amp; v2.0 Scenes:</strong> <span className="mono">r-rain-window</span>, <span className="mono">r-glass-counter</span>, <span className="mono">r-wet-lot</span>, <span className="mono">dusk-regatta</span>, <span className="mono">last-call</span>. Suite v2.0 preserves the exact same rails and verification gates while grading parallel swarm delegation (<span className="mono">600 pts</span>) and fast delivery (<span className="mono">900 pts</span>) strictly on passing runs.</li>
-            <li><strong>CLI Telemetry:</strong> cloud usage and parallel subagent spawns parsed from native session logs (<span className="mono">claude</span>, <span className="mono">omp</span>, <span className="mono">codex</span>, <span className="mono">agy</span>); local energy integrated via <span className="mono">nvidia-smi</span>, Linux RAPL, or <span className="mono">--power-cmd</span> plus Prometheus <span className="mono">/metrics</span> token deltas (vLLM, SGLang, llama.cpp).</li>
+            <li><strong>Suite v2.0 Scenes:</strong> <span className="mono">r-rain-window</span>, <span className="mono">r-glass-counter</span>, <span className="mono">r-wet-lot</span>, <span className="mono">dusk-regatta</span>, <span className="mono">last-call</span>. (Suite v1.0 is retired from the website; historical data remains archived.)</li>
+            <li><strong>CLI Telemetry:</strong> cloud usage and parallel subagent spawns parsed from native session logs (<span className="mono">claude</span>, <span className="mono">omp</span>, <span className="mono">codex</span>, <span className="mono">agy</span>); local energy integrated via <span className="mono">nvidia-smi</span>, Linux RAPL, or <span className="mono">--power-cmd</span> plus Prometheus <span className="mono">/metrics</span> token deltas (vLLM, SGLang, Strata, llama.cpp).</li>
           </ul>
         </div>
       </details>

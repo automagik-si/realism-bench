@@ -158,8 +158,8 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"ok":             true,
 		"brand":          "Realism Mark",
 		"service":        "realism-bench",
-		"suite_version":  "1.0",
-		"suite_versions": []string{"1.0", "2.0"},
+		"suite_version":  "2.0",
+		"suite_versions": []string{"2.0"},
 		"chunked_upload": true,
 	})
 }
@@ -685,6 +685,8 @@ type SceneScore struct {
 	EffectiveTokPerSec   float64 `json:"effective_tok_per_s,omitempty"`
 	AvgRealismTier       float64 `json:"avg_realism_tier,omitempty"`
 	TierVotes            int     `json:"tier_votes,omitempty"`
+	JudgeScore           float64 `json:"judge_score,omitempty"`
+	JudgeModel           string  `json:"judge_model,omitempty"`
 	Runs                 int     `json:"runs"`
 	RunID                string  `json:"run_id,omitempty"`
 }
@@ -780,6 +782,7 @@ type LeaderboardRow struct {
 	P95FrameMs    float64              `json:"p95_frame_ms,omitempty"`
 	IsRealtime    bool                 `json:"is_realtime"`
 	AvgJudgeScore float64              `json:"avg_judge_score,omitempty"`
+	JudgeModel    string               `json:"judge_model,omitempty"`
 	LatestRunID   string               `json:"latest_run_id"`
 	HasVideo      bool                 `json:"has_video"`
 	Recipe        *runstore.RecipeInfo `json:"recipe,omitempty"`
@@ -925,6 +928,7 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 		p95N           int
 		judgeSum       float64
 		judgeN         int
+		judgeModel     string
 		costSum        float64
 		costN          int
 		costSource     string
@@ -1049,6 +1053,9 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 		if b.Judge != nil {
 			agg.judgeSum += b.Judge.Overall
 			agg.judgeN++
+			if agg.judgeModel == "" {
+				agg.judgeModel = strings.TrimSpace(b.Judge.JudgeModel)
+			}
 		}
 
 		// Deduplicate per (system, scene) by keeping the best run for that scene
@@ -1369,6 +1376,7 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 		}
 		if agg.judgeN > 0 {
 			r.AvgJudgeScore = math.Round((agg.judgeSum/float64(agg.judgeN))*10) / 10
+			r.JudgeModel = agg.judgeModel
 		}
 		if agg.tierN > 0 {
 			r.AvgRealismTier = math.Round((agg.tierSum/float64(agg.tierN))*100) / 100
@@ -1421,8 +1429,9 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 		isV2Row := suiteFilter == tasks.SuiteVersionV2 || agg.meta.SuiteVersion == tasks.SuiteVersionV2
 		sceneScores := make([]SceneScore, 0, len(activeScenes))
 		var sumHuman, sumCraft, sumTuring, sumGate, sumPerf, sumSpeed, sumOrch, sumCompletedTotal int
-		var bestWallSum, bestCostSum, bestEnergySum float64
-		var bestWallN, bestCostN, bestEnergyN int
+		var bestWallSum, bestCostSum, bestEnergySum, bestJudgeSum float64
+		var bestWallN, bestCostN, bestEnergyN, bestJudgeN int
+		var bestJudgeModel string
 		var subSum, modSum, tokSSum, maxSuiteWallS float64
 		var subN, modN, tokSN, maxParSub int
 		completedCount := 0
@@ -1494,6 +1503,15 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 					}
 					if sceneV2 {
 						ss.ScoreSpeed, ss.ScoreOrch = computeV2SpeedOrchScore(passed, sa.bestRun.Meta.WallSeconds, sa.bestRun.Meta.Orchestration)
+					}
+					if sa.bestRun.Judge != nil {
+						ss.JudgeScore = math.Round(sa.bestRun.Judge.Overall*10) / 10
+						ss.JudgeModel = strings.TrimSpace(sa.bestRun.Judge.JudgeModel)
+						bestJudgeSum += sa.bestRun.Judge.Overall
+						bestJudgeN++
+						if bestJudgeModel == "" && ss.JudgeModel != "" {
+							bestJudgeModel = ss.JudgeModel
+						}
 					}
 				}
 				// Per-scene human realism score (v1.0: 0..6000; v2.0: 0..5000)
@@ -1595,6 +1613,12 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 		if bestEnergyN > 0 {
 			r.TotalEnergyWh = math.Round(bestEnergySum*100) / 100
 			r.AvgEnergyWh = math.Round((bestEnergySum/float64(bestEnergyN))*100) / 100
+		}
+		if bestJudgeN > 0 {
+			r.AvgJudgeScore = math.Round((bestJudgeSum/float64(bestJudgeN))*10) / 10
+			if bestJudgeModel != "" {
+				r.JudgeModel = bestJudgeModel
+			}
 		}
 
 		r.SceneScores = sceneScores
@@ -1713,6 +1737,9 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 		}
 		if rows[i].Rating != rows[j].Rating {
 			return rows[i].Rating > rows[j].Rating
+		}
+		if rows[i].AvgJudgeScore != rows[j].AvgJudgeScore {
+			return rows[i].AvgJudgeScore > rows[j].AvgJudgeScore
 		}
 		return rows[i].AvgWallS < rows[j].AvgWallS
 	})
