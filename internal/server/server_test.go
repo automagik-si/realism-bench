@@ -977,3 +977,36 @@ func TestRecipeLeaderboardCompetitionAndPatchAttach(t *testing.T) {
 		t.Fatalf("expected distinct recipes on rows: %+v", lb.Rows)
 	}
 }
+
+func TestGPUEconomicsProxyCaching(t *testing.T) {
+	tmp := t.TempDir()
+	econFile := filepath.Join(tmp, "gpu-economics.json")
+	if err := os.WriteFile(econFile, []byte(`{"schema_version":"1.1","gpus":{},"entries":[]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("REALISM_BENCH_ECONOMICS_URL", econFile)
+
+	store, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := server.New(server.Options{Store: store})
+	defer srv.Close()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	resp, err := http.Get(ts.URL + "/api/v1/gpu-economics")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200, got %d", resp.StatusCode)
+	}
+	var got struct {
+		SchemaVersion string `json:"schema_version"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil || got.SchemaVersion != "1.1" {
+		t.Fatalf("unexpected economics response: %+v, err=%v", got, err)
+	}
+}

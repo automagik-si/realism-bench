@@ -520,7 +520,7 @@ export function AnalyticsCharts({ rows, isMultiScene, onOpenRun }: Props) {
                     x2={scatter.W - scatter.padR}
                     y1={t.sy}
                     y2={t.sy}
-                    stroke="rgba(148, 163, 184, 0.14)"
+                    stroke="var(--border-2)"
                     strokeDasharray="2 4"
                   />
                   <text x={scatter.padL - 10} y={t.sy + 4} textAnchor="end" className="aa-axis-tick">
@@ -536,7 +536,7 @@ export function AnalyticsCharts({ rows, isMultiScene, onOpenRun }: Props) {
                     x2={t.sx}
                     y1={scatter.padT}
                     y2={scatter.H - scatter.padB}
-                    stroke="rgba(148, 163, 184, 0.08)"
+                    stroke="var(--border)"
                   />
                   <text x={t.sx} y={scatter.H - scatter.padB + 18} textAnchor="middle" className="aa-axis-tick">
                     {t.text}
@@ -564,7 +564,8 @@ export function AnalyticsCharts({ rows, isMultiScene, onOpenRun }: Props) {
               {scatter.pareto.length >= 2 && (
                 <polyline
                   fill="none"
-                  stroke="rgba(226, 232, 240, 0.65)"
+                  stroke="var(--text)"
+                  strokeOpacity={0.45}
                   strokeWidth={2}
                   strokeDasharray="3 5"
                   points={scatter.pareto.map((p) => `${p.sx},${p.sy}`).join(" ")}
@@ -590,7 +591,7 @@ export function AnalyticsCharts({ rows, isMultiScene, onOpenRun }: Props) {
                       cx={p.sx}
                       cy={p.sy}
                       r={isComplete ? 7.5 : 6}
-                      fill={isComplete ? p.color : "#0f131c"}
+                      fill={isComplete ? p.color : "var(--panel)"}
                       stroke={p.color}
                       strokeWidth={isComplete ? 2 : 2.5}
                       strokeDasharray={isComplete ? undefined : "3 2"}

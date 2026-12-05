@@ -67,11 +67,13 @@ type realityChallenge struct {
 }
 
 type Server struct {
-	opts       Options
-	preview    *preview.Manager
-	mu         sync.Mutex
-	pairs      map[string]*blindPair
-	challenges map[string]*realityChallenge
+	opts         Options
+	preview      *preview.Manager
+	mu           sync.Mutex
+	pairs        map[string]*blindPair
+	challenges   map[string]*realityChallenge
+	econCache    remoteJSONCache
+	recipesCache remoteJSONCache
 }
 
 func New(opts Options) *Server {
@@ -92,6 +94,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/v1/health", s.handleHealth)
 	mux.HandleFunc("/api/v1/tasks", s.handleTasks)
 	mux.HandleFunc("/api/v1/leaderboard", s.handleLeaderboard)
+	mux.HandleFunc("/api/v1/gpu-economics", s.handleGPUEconomics)
+	mux.HandleFunc("/api/v1/recipes", s.handleRecipesCatalog)
 	mux.HandleFunc("/api/v1/runs", s.handleRuns)
 	mux.HandleFunc("/api/v1/runs/", s.handleRunDetail)
 
@@ -116,7 +120,7 @@ func (s *Server) Handler() http.Handler {
 func withCORS(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
