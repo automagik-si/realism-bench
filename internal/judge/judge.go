@@ -76,9 +76,10 @@ const dshHeadlessProfile = "headless"
 // validateRequest refuses a resolved request whose launch would not match its recorded identity.
 // Headless dsh always runs the "headless" profile, so another --model is rejected before launch
 // and an empty one becomes "headless", keeping the launched profile and judge_model in step.
+// The match is case-sensitive, like dsh profile discovery, so "HEADLESS" is rejected too.
 func validateRequest(req Request) (Request, error) {
 	if strings.EqualFold(req.JudgeHarness, "dsh") && req.Headless && req.CustomCmd == "" {
-		if req.JudgeModel != "" && !strings.EqualFold(req.JudgeModel, dshHeadlessProfile) {
+		if req.JudgeModel != "" && req.JudgeModel != dshHeadlessProfile {
 			return req, fmt.Errorf("dsh headless judge uses the %q profile; omit --model or pass --model %s", dshHeadlessProfile, dshHeadlessProfile)
 		}
 		req.JudgeModel = dshHeadlessProfile

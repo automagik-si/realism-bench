@@ -1,6 +1,7 @@
 package judge
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -101,6 +102,61 @@ func TestValidateRequestRejectsDshHeadlessNamedProfile(t *testing.T) {
 	want := `dsh headless judge uses the "headless" profile; omit --model or pass --model headless`
 	if err == nil || err.Error() != want {
 		t.Fatalf("err = %v, want %q", err, want)
+	}
+}
+
+func TestRunRejectsDshHeadlessModelCasingBeforeLaunch(t *testing.T) {
+	want := `dsh headless judge uses the "headless" profile; omit --model or pass --model headless`
+	for _, model := range []string{"HEADLESS", "Headless", " HEADLESS ", "named-profile"} {
+		root := t.TempDir()
+		store, err := runstore.Open(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		runID, dir, err := store.NewRunDir("task", "agent", "model")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.SaveMeta(dir, runstore.RunMeta{ID: runID, Task: "task"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.Load(runID); err != nil {
+			t.Fatalf("%q: bundle must be loadable so only validation can stop Run: %v", model, err)
+		}
+
+		// A fake dsh on PATH records any launch; Run must reject before reaching it.
+		bin := t.TempDir()
+		marker := filepath.Join(bin, "launched")
+		script := "#!/bin/sh\ntouch '" + marker + "'\n"
+		if err := os.WriteFile(filepath.Join(bin, "dsh"), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		_, err = Run(context.Background(), store, Request{RunID: runID, JudgeHarness: "dsh", Headless: true, JudgeModel: model})
+		if err == nil || err.Error() != want {
+			t.Fatalf("%q: err = %v, want %q", model, err, want)
+		}
+		for _, name := range []string{"JUDGE_PROMPT.md", "judge.json"} {
+			if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+				t.Fatalf("%q: %s exists after pre-launch rejection (stat err %v)", model, name, err)
+			}
+		}
+		if _, err := os.Stat(marker); !os.IsNotExist(err) {
+			t.Fatalf("%q: dsh was launched (stat err %v)", model, err)
+		}
+	}
+}
+
+func TestValidateRequestDshHeadlessStampsHeadless(t *testing.T) {
+	for _, model := range []string{"", "headless", " headless "} {
+		req, err := validateRequest(ApplyDefaults(Request{JudgeHarness: "dsh", Headless: true, JudgeModel: model}))
+		if err != nil {
+			t.Fatalf("%q: %v", model, err)
+		}
+		if req.JudgeModel != "headless" {
+			t.Fatalf("%q: JudgeModel = %q, want headless", model, req.JudgeModel)
+		}
 	}
 }
 
