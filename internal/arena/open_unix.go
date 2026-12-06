@@ -4,8 +4,11 @@ package arena
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"syscall"
+
+	"golang.org/x/sys/unix"
 )
 
 // openDirNoFollow opens root (the trust anchor) and then each of components below it one step
@@ -21,6 +24,7 @@ func openDirNoFollow(root string, components ...string) (int, error) {
 	}
 	for _, seg := range components {
 		next, err := retryEINTR(func() (int, error) { return sysOpenat(fd, seg, dirFlags|syscall.O_NOFOLLOW, 0) })
+		err = normalizeNoFollowErr(fd, seg, err)
 		syscall.Close(fd)
 		if err != nil {
 			return -1, err
@@ -32,9 +36,10 @@ func openDirNoFollow(root string, components ...string) (int, error) {
 
 // openArenaLeaf opens <root>/arenas/<arenaID>/<rel> relative to the pinned descriptor of its
 // parent directory (see openDirNoFollow), with flag plus O_NOFOLLOW, O_NONBLOCK (so a planted
-// FIFO cannot block) and O_CLOEXEC. A symlink leaf, dangling or not, fails with ELOOP rather
-// than reading as a missing file, and a creating open never creates its target. The opened
-// descriptor must fstat as a regular file; it is then switched back to blocking mode.
+// FIFO cannot block) and O_CLOEXEC. A symlink leaf, dangling or not, fails with ELOOP on every
+// Unix (see normalizeNoFollowErr) rather than reading as a missing file, and a creating open
+// never creates its target. The opened descriptor must fstat as a regular file; it is then
+// switched back to blocking mode.
 func openArenaLeaf(root, arenaID, rel string, flag int, perm os.FileMode) (*os.File, error) {
 	dirs, leaf, err := arenaComponents(arenaID, rel)
 	if err != nil {
@@ -47,6 +52,7 @@ func openArenaLeaf(root, arenaID, rel string, flag int, perm os.FileMode) (*os.F
 	leafFD, err := retryEINTR(func() (int, error) {
 		return sysOpenat(dirFD, leaf, flag|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, uint32(perm.Perm()))
 	})
+	err = normalizeNoFollowErr(dirFD, leaf, err)
 	syscall.Close(dirFD)
 	if err != nil {
 		return nil, err
@@ -65,6 +71,22 @@ func openArenaLeaf(root, arenaID, rel string, flag int, perm os.FileMode) (*os.F
 		return nil, err
 	}
 	return os.NewFile(uintptr(leafFD), leaf), nil
+}
+
+// normalizeNoFollowErr maps the errno an O_NOFOLLOW openat(dirFD, name) returns for a symlink
+// to ELOOP, so errors.Is(err, syscall.ELOOP) holds on every Unix: FreeBSD returns EMLINK and
+// NetBSD EFTYPE instead. The mapping applies only when name is confirmed to be a symlink by
+// fstatat(dirFD, name, AT_SYMLINK_NOFOLLOW), so an EMLINK or EFTYPE with another cause is
+// returned unchanged. ELOOP itself, nil and every other error pass through.
+func normalizeNoFollowErr(dirFD int, name string, err error) error {
+	if err == nil || errors.Is(err, syscall.ELOOP) || !isNoFollowErrno(err) {
+		return err
+	}
+	var st unix.Stat_t
+	if unix.Fstatat(dirFD, name, &st, unix.AT_SYMLINK_NOFOLLOW) != nil || st.Mode&unix.S_IFMT != unix.S_IFLNK {
+		return err
+	}
+	return fmt.Errorf("%w: %v", syscall.ELOOP, err)
 }
 
 func retryEINTR(open func() (int, error)) (int, error) {

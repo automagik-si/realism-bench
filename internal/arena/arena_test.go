@@ -926,9 +926,11 @@ func TestDanglingLedgerSymlinkIsAnErrorNotAnEmptyLedger(t *testing.T) {
 	if err := os.Symlink("missing-target", filepath.Join(arenaDir, LedgerFile)); err != nil {
 		t.Skipf("symlink: %v", err)
 	}
-	if votes, err := e.Votes("natural-voice"); err == nil {
+	votes, err := e.Votes("natural-voice")
+	if err == nil {
 		t.Fatalf("a dangling ledger symlink must be an error, got %d votes and nil", len(votes))
 	}
+	requireSymlinkLoopErr(t, "reading through a dangling ledger symlink", err)
 	if _, err := e.Leaderboard("natural-voice", TierAll, ""); err == nil {
 		t.Fatal("leaderboard must fail on a dangling ledger symlink")
 	}
@@ -936,9 +938,11 @@ func TestDanglingLedgerSymlinkIsAnErrorNotAnEmptyLedger(t *testing.T) {
 		t.Fatal("receipt must fail on a dangling ledger symlink")
 	}
 	a, _ := e.Arena("natural-voice")
-	if err := a.ledger.append(vrec("pt-gate-01", "sys-alpha", "sys-gamma", "A", "u", false)); err == nil {
+	err = a.ledger.append(vrec("pt-gate-01", "sys-alpha", "sys-gamma", "A", "u", false))
+	if err == nil {
 		t.Fatal("append through a dangling ledger symlink must fail")
 	}
+	requireSymlinkLoopErr(t, "append through a dangling ledger symlink", err)
 	if _, err := os.Lstat(filepath.Join(arenaDir, "missing-target")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("append must not create the symlink target: %v", err)
 	}
