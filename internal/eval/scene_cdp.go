@@ -730,17 +730,28 @@ func offRailFrameChanged(a, b image.Image, tileSize int, minTileMAE float64) (bo
 	return diff.MaxTileMAE >= minTileMAE, diff.MaxTileMAE
 }
 
-// validateOffRailCheckpoint checks one checkpoint's free-cam captures: every pose has a decoded
-// frame that differs from the on-rail frame, and the left and right views differ from each
-// other. It returns false and a separator-free reason on the first failure.
-func validateOffRailCheckpoint(railImg image.Image, poseImgs map[string]image.Image, poses []OffRailPose, tileSize int, minTileMAE float64) (bool, string) {
+// validateOffRailCheckpoint checks one checkpoint's free-cam captures: there is at least one
+// pose, every pose has a decoded, non-blank frame that differs from the on-rail frame, and the
+// left and right views differ from each other. A zero or negative minLumaStdDev falls back to
+// DefaultPolicy().MinLumaStdDev. It returns false and a separator-free reason on the first
+// failure.
+func validateOffRailCheckpoint(railImg image.Image, poseImgs map[string]image.Image, poses []OffRailPose, tileSize int, minTileMAE, minLumaStdDev float64) (bool, string) {
 	if railImg == nil {
 		return false, "on-rail checkpoint frame missing for off-rail comparison"
+	}
+	if len(poses) == 0 {
+		return false, "off-rail probe has no camera poses"
+	}
+	if minLumaStdDev <= 0 {
+		minLumaStdDev = DefaultPolicy().MinLumaStdDev
 	}
 	for _, p := range poses {
 		img := poseImgs[p.Name]
 		if img == nil {
 			return false, fmt.Sprintf("off-rail camera pose %q produced no decoded frame", p.Name)
+		}
+		if luma := LumaStdDev(img); luma < minLumaStdDev {
+			return false, fmt.Sprintf("off-rail camera pose %q rendered blank or low-contrast frame (luma stddev %.2f)", p.Name, luma)
 		}
 		if changed, mae := offRailFrameChanged(railImg, img, tileSize, minTileMAE); !changed {
 			return false, fmt.Sprintf("off-rail camera pose %q did not change rendered frame from on-rail view (max tile MAE %.2f)", p.Name, mae)
@@ -761,6 +772,17 @@ func validateOffRailCheckpoint(railImg image.Image, poseImgs map[string]image.Im
 		}
 	}
 	return true, ""
+}
+
+// formatOffRailPosMismatch reports how far getCamera landed from an off-rail pose. The distance
+// keeps three decimals below 1000 m and three significant digits otherwise (huge, Inf, NaN), so
+// the pose name and checkpoint time survive the public summary length cap.
+func formatOffRailPosMismatch(poseName string, dist, t float64) string {
+	d := fmt.Sprintf("%.3g", dist)
+	if dist < 1000 && !math.IsNaN(dist) && !math.IsInf(dist, 0) {
+		d = fmt.Sprintf("%.3f", dist)
+	}
+	return fmt.Sprintf("getCamera position off by %sm after off-rail pose %q at t=%.2f", d, poseName, t)
 }
 
 func runSceneProbes(
@@ -940,7 +962,7 @@ func runSceneProbes(
 			if gerr != nil {
 				failOffRail(fmt.Sprintf("getCamera failed after off-rail pose %q at t=%.2f", p.Name, t))
 			} else if d := vecDist(got.Pos, p.Pos); d > 0.05 {
-				failOffRail(fmt.Sprintf("getCamera position off by %.3fm after off-rail pose %q at t=%.2f", d, p.Name, t))
+				failOffRail(formatOffRailPosMismatch(p.Name, d, t))
 			}
 			pngOff, cerr := capturePNG(cdp)
 			if cerr != nil {
@@ -958,7 +980,7 @@ func runSceneProbes(
 				rep.OffRailShots = append(rep.OffRailShots, "offrail/"+fname)
 			}
 		}
-		if ok, reason := validateOffRailCheckpoint(imgsA[i], poseImgs, poses, pol.TileSizePx, pol.OffRailMinTileMAE); !ok {
+		if ok, reason := validateOffRailCheckpoint(imgsA[i], poseImgs, poses, pol.TileSizePx, pol.OffRailMinTileMAE, pol.MinLumaStdDev); !ok {
 			failOffRail(fmt.Sprintf("%s at t=%.2f", reason, t))
 		}
 		leftImg, rightImg := poseImgs["left"], poseImgs["right"]

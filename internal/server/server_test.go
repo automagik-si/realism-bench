@@ -1833,6 +1833,31 @@ func TestSummarizePublicFailureNeverLeaksPathsOrCommands(t *testing.T) {
 			want: "off-rail setCamera/getCamera probe failed",
 		},
 		{
+			name: "off-rail huge camera mismatch keeps pose and time",
+			ev:   runstore.EvalReport{FailureReason: `getCamera position off by 1e+120m after off-rail pose "reverse" at t=12.50`},
+			want: `getCamera position off by 1e+120m after off-rail pose "reverse" at t=12.50`,
+		},
+		{
+			name: "off-rail infinite camera mismatch keeps pose and time",
+			ev:   runstore.EvalReport{FailureReason: `getCamera position off by +Infm after off-rail pose "reverse" at t=12.50`},
+			want: `getCamera position off by +Infm after off-rail pose "reverse" at t=12.50`,
+		},
+		{
+			name: "off-rail NaN camera mismatch keeps pose and time",
+			ev:   runstore.EvalReport{FailureReason: `getCamera position off by NaNm after off-rail pose "reverse" at t=12.50`},
+			want: `getCamera position off by NaNm after off-rail pose "reverse" at t=12.50`,
+		},
+		{
+			name: "off-rail small camera mismatch keeps pose and time",
+			ev:   runstore.EvalReport{FailureReason: `getCamera position off by 0.123m after off-rail pose "reverse" at t=12.50`},
+			want: `getCamera position off by 0.123m after off-rail pose "reverse" at t=12.50`,
+		},
+		{
+			name: "off-rail blank pose capture keeps pose and time",
+			ev:   runstore.EvalReport{FailureReason: `off-rail camera pose "reverse" rendered blank or low-contrast frame (luma stddev 0.00) at t=12.50`},
+			want: `off-rail camera pose "reverse" rendered blank or low-contrast frame (luma stddev 0.00) at t=12.50`,
+		},
+		{
 			name: "url preserved after see",
 			ev:   runstore.EvalReport{FailureReason: "See https://example.org/x?next=/home/help"},
 			want: "See https://example.org/x?next=/home/help",

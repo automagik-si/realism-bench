@@ -9,11 +9,13 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"automagik.si/lmark/internal/app"
 	"automagik.si/lmark/internal/runstore"
@@ -335,6 +337,22 @@ func solidImage(w, h int, v uint8) *image.NRGBA {
 	return img
 }
 
+// texturedImage returns a w x h image of 4-pixel vertical stripes alternating between v and
+// v+40, so its luma stddev (20) clears DefaultPolicy().MinLumaStdDev.
+func texturedImage(w, h int, v uint8) *image.NRGBA {
+	img := image.NewNRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			g := v
+			if (x/4)%2 == 1 {
+				g = v + 40
+			}
+			img.SetNRGBA(x, y, color.NRGBA{R: g, G: g, B: g, A: 255})
+		}
+	}
+	return img
+}
+
 func testOffRailPoses() []OffRailPose {
 	return ComputeOffRailPoses([3]float64{0, 1.5, 4}, [3]float64{0, 1, 0}, 42)
 }
@@ -371,13 +389,16 @@ func TestOffRailFrameChanged(t *testing.T) {
 
 func TestValidateOffRailCheckpoint(t *testing.T) {
 	poses := testOffRailPoses()
-	rail := solidImage(80, 80, 100)
+	rail := texturedImage(80, 80, 60)
 	distinct := func() map[string]image.Image {
 		m := map[string]image.Image{}
 		for i, p := range poses {
-			m[p.Name] = solidImage(80, 80, uint8(140+20*i))
+			m[p.Name] = texturedImage(80, 80, uint8(100+20*i))
 		}
 		return m
+	}
+	if l := LumaStdDev(rail); l < DefaultPolicy().MinLumaStdDev {
+		t.Fatalf("textured rail luma stddev %.2f below policy minimum", l)
 	}
 	noSeparator := func(t *testing.T, reason string) {
 		t.Helper()
@@ -389,9 +410,9 @@ func TestValidateOffRailCheckpoint(t *testing.T) {
 	t.Run("identical to rail fails", func(t *testing.T) {
 		imgs := map[string]image.Image{}
 		for _, p := range poses {
-			imgs[p.Name] = solidImage(80, 80, 100)
+			imgs[p.Name] = texturedImage(80, 80, 60)
 		}
-		ok, reason := validateOffRailCheckpoint(rail, imgs, poses, 40, 2.0)
+		ok, reason := validateOffRailCheckpoint(rail, imgs, poses, 40, 2.0, 0)
 		if ok || !strings.Contains(reason, `off-rail camera pose "left" did not change rendered frame from on-rail view (max tile MAE 0.00)`) {
 			t.Fatalf("got ok=%v reason=%q", ok, reason)
 		}
@@ -399,23 +420,23 @@ func TestValidateOffRailCheckpoint(t *testing.T) {
 	})
 	t.Run("sub-threshold noise fails", func(t *testing.T) {
 		imgs := distinct()
-		imgs["high"] = solidImage(80, 80, 101)
-		ok, reason := validateOffRailCheckpoint(rail, imgs, poses, 40, 2.0)
+		imgs["high"] = texturedImage(80, 80, 61)
+		ok, reason := validateOffRailCheckpoint(rail, imgs, poses, 40, 2.0, 0)
 		if ok || !strings.Contains(reason, `pose "high" did not change rendered frame`) {
 			t.Fatalf("got ok=%v reason=%q", ok, reason)
 		}
 		noSeparator(t, reason)
 	})
 	t.Run("distinct views pass", func(t *testing.T) {
-		if ok, reason := validateOffRailCheckpoint(rail, distinct(), poses, 40, 2.0); !ok {
+		if ok, reason := validateOffRailCheckpoint(rail, distinct(), poses, 40, 2.0, 0); !ok {
 			t.Fatalf("want pass, got %q", reason)
 		}
 	})
 	t.Run("single static frame for left and right fails", func(t *testing.T) {
 		imgs := distinct()
-		static := solidImage(80, 80, 200)
+		static := texturedImage(80, 80, 200)
 		imgs["left"], imgs["right"] = static, static
-		ok, reason := validateOffRailCheckpoint(rail, imgs, poses, 40, 2.0)
+		ok, reason := validateOffRailCheckpoint(rail, imgs, poses, 40, 2.0, 0)
 		if ok || reason != "off-rail left and right views did not differ (max tile MAE 0.00)" {
 			t.Fatalf("got ok=%v reason=%q", ok, reason)
 		}
@@ -424,7 +445,7 @@ func TestValidateOffRailCheckpoint(t *testing.T) {
 	t.Run("missing pose image fails", func(t *testing.T) {
 		imgs := distinct()
 		delete(imgs, "reverse")
-		ok, reason := validateOffRailCheckpoint(rail, imgs, poses, 40, 2.0)
+		ok, reason := validateOffRailCheckpoint(rail, imgs, poses, 40, 2.0, 0)
 		if ok || !strings.Contains(reason, `"reverse"`) {
 			t.Fatalf("got ok=%v reason=%q", ok, reason)
 		}
@@ -433,24 +454,77 @@ func TestValidateOffRailCheckpoint(t *testing.T) {
 	t.Run("nil pose image fails", func(t *testing.T) {
 		imgs := distinct()
 		imgs["right"] = nil
-		ok, reason := validateOffRailCheckpoint(rail, imgs, poses, 40, 2.0)
+		ok, reason := validateOffRailCheckpoint(rail, imgs, poses, 40, 2.0, 0)
 		if ok || !strings.Contains(reason, `"right"`) {
 			t.Fatalf("got ok=%v reason=%q", ok, reason)
 		}
 	})
 	t.Run("nil rail image fails", func(t *testing.T) {
-		if ok, _ := validateOffRailCheckpoint(nil, distinct(), poses, 40, 2.0); ok {
+		if ok, _ := validateOffRailCheckpoint(nil, distinct(), poses, 40, 2.0, 0); ok {
 			t.Fatal("want failure for nil on-rail frame")
 		}
 	})
 	t.Run("zero threshold falls back to default", func(t *testing.T) {
 		imgs := distinct()
-		imgs["left"] = solidImage(80, 80, 101)
-		ok, reason := validateOffRailCheckpoint(rail, imgs, poses, 40, 0)
+		imgs["left"] = texturedImage(80, 80, 61)
+		ok, reason := validateOffRailCheckpoint(rail, imgs, poses, 40, 0, 0)
 		if ok || !strings.Contains(reason, `pose "left" did not change rendered frame`) {
 			t.Fatalf("got ok=%v reason=%q", ok, reason)
 		}
 	})
+	for _, name := range []string{"left", "right", "high", "reverse"} {
+		t.Run("flat "+name+" capture fails", func(t *testing.T) {
+			imgs := distinct()
+			imgs[name] = solidImage(80, 80, 0)
+			ok, reason := validateOffRailCheckpoint(rail, imgs, poses, 40, 2.0, 0)
+			want := fmt.Sprintf("off-rail camera pose %q rendered blank or low-contrast frame (luma stddev 0.00)", name)
+			if ok || reason != want {
+				t.Fatalf("got ok=%v reason=%q, want %q", ok, reason, want)
+			}
+			noSeparator(t, reason)
+		})
+	}
+	t.Run("four flat-color captures fail", func(t *testing.T) {
+		imgs := map[string]image.Image{}
+		for i, p := range poses {
+			imgs[p.Name] = solidImage(80, 80, uint8(140+20*i))
+		}
+		ok, reason := validateOffRailCheckpoint(rail, imgs, poses, 40, 2.0, 0)
+		if ok || !strings.Contains(reason, "rendered blank or low-contrast frame") {
+			t.Fatalf("got ok=%v reason=%q", ok, reason)
+		}
+		noSeparator(t, reason)
+	})
+	t.Run("empty poses fail", func(t *testing.T) {
+		ok, reason := validateOffRailCheckpoint(rail, distinct(), nil, 40, 2.0, 0)
+		if ok || reason != "off-rail probe has no camera poses" {
+			t.Fatalf("got ok=%v reason=%q", ok, reason)
+		}
+	})
+}
+
+func TestFormatOffRailPosMismatch(t *testing.T) {
+	cases := []struct {
+		dist float64
+		want string
+	}{
+		{1e120, `getCamera position off by 1e+120m after off-rail pose "reverse" at t=12.50`},
+		{math.Inf(1), `getCamera position off by +Infm after off-rail pose "reverse" at t=12.50`},
+		{math.NaN(), `getCamera position off by NaNm after off-rail pose "reverse" at t=12.50`},
+		{0.1234, `getCamera position off by 0.123m after off-rail pose "reverse" at t=12.50`},
+	}
+	for _, tc := range cases {
+		got := formatOffRailPosMismatch("reverse", tc.dist, 12.5)
+		if got != tc.want {
+			t.Fatalf("dist %v: got %q, want %q", tc.dist, got, tc.want)
+		}
+		if n := utf8.RuneCountInString(got); n > 100 {
+			t.Fatalf("dist %v: %d runes, want well under the 140-rune public cap: %q", tc.dist, n, got)
+		}
+		if strings.ContainsAny(got, `/\`) {
+			t.Fatalf("dist %v: holds a path separator: %q", tc.dist, got)
+		}
+	}
 }
 
 func TestRunRealtimeFPSPassSucceedsOnFirstAttempt(t *testing.T) {
