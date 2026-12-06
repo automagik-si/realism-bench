@@ -247,6 +247,9 @@ func TestLiveChromeStarterE2EAndNegativeControl(t *testing.T) {
 	if rep.VideoFile == "" || len(rep.SegmentVideos) == 0 {
 		t.Fatalf("expected showcase.mp4 and segment video, got video=%q segs=%v", rep.VideoFile, rep.SegmentVideos)
 	}
+	if rep.OffRailOK == nil || !*rep.OffRailOK {
+		t.Fatalf("expected starter scene off-rail views to differ from the rail, got OffRailOK=%v", rep.OffRailOK)
+	}
 	if len(rep.OffRailShots) != 12 { // 3 checkpoints x 4 angles
 		t.Fatalf("expected 12 off-rail screenshots, got %d (%v)", len(rep.OffRailShots), rep.OffRailShots)
 	}
@@ -285,6 +288,169 @@ func TestLiveChromeStarterE2EAndNegativeControl(t *testing.T) {
 	if chkRep.Passed {
 		t.Fatalf("negative control FAILED: broken scene should NOT pass overall gate")
 	}
+
+	// 4. Negative-control off-rail test: renderAt snaps camera back to the rail every frame, so
+	// setCamera still updates the contract's cached pose (getCamera looks right) but every
+	// off-rail frame renders the on-rail view. Check() must fail OffRailOK on the pixel diff.
+	snapToRail := `camera.fov = sample.vfov_deg;
+    camera.up.set(sample.up[0], sample.up[1], sample.up[2]);
+    camera.position.set(sample.pos[0], sample.pos[1], sample.pos[2]);
+    camera.lookAt(sample.target[0], sample.target[1], sample.target[2]);
+    camera.updateProjectionMatrix();
+    camera.updateMatrixWorld(true);
+    renderer.render(scene, camera);`
+	railLocked := strings.Replace(string(origMain), "renderer.render(scene, camera);", snapToRail, 1)
+	if railLocked == string(origMain) {
+		t.Fatalf("failed to mutate starter main.js for off-rail negative control")
+	}
+	if err := os.WriteFile(mainPath, []byte(railLocked), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	offRep, err := Check(ctx, workDir, CheckOptions{TaskID: "r-rain-window", Width: 640, Height: 360})
+	if err != nil {
+		t.Fatalf("off-rail Check error: %v", err)
+	}
+	if offRep.OffRailOK == nil || *offRep.OffRailOK {
+		t.Fatalf("off-rail negative control FAILED: rail-locked renderAt should fail OffRailOK (got %+v)", offRep.OffRailOK)
+	}
+	if offRep.Passed {
+		t.Fatalf("off-rail negative control FAILED: rail-locked scene should NOT pass overall gate")
+	}
+	if !strings.Contains(offRep.FailureReason, "did not change rendered frame from on-rail view") {
+		t.Fatalf("off-rail negative control: want pixel-diff failure reason, got %q", offRep.FailureReason)
+	}
+	if strings.ContainsAny(offRep.FailureReason, `/\`) {
+		t.Fatalf("off-rail failure reason must hold no path separator, got %q", offRep.FailureReason)
+	}
+}
+
+// solidImage returns a w x h image filled with one grey level.
+func solidImage(w, h int, v uint8) *image.NRGBA {
+	img := image.NewNRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			img.SetNRGBA(x, y, color.NRGBA{R: v, G: v, B: v, A: 255})
+		}
+	}
+	return img
+}
+
+func testOffRailPoses() []OffRailPose {
+	return ComputeOffRailPoses([3]float64{0, 1.5, 4}, [3]float64{0, 1, 0}, 42)
+}
+
+func TestOffRailFrameChanged(t *testing.T) {
+	rail := solidImage(80, 80, 100)
+	cases := []struct {
+		name   string
+		a, b   image.Image
+		minMAE float64
+		want   bool
+	}{
+		{"identical", rail, solidImage(80, 80, 100), 2.0, false},
+		{"sub-threshold noise", rail, solidImage(80, 80, 101), 2.0, false},
+		{"distinct", rail, solidImage(80, 80, 140), 2.0, true},
+		{"nil a", nil, rail, 2.0, false},
+		{"nil b", rail, nil, 2.0, false},
+		{"zero threshold falls back to default", rail, solidImage(80, 80, 101), 0, false},
+		{"negative threshold falls back to default", rail, solidImage(80, 80, 101), -1, false},
+		{"zero threshold still passes real change", rail, solidImage(80, 80, 103), 0, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, mae := offRailFrameChanged(tc.a, tc.b, 40, tc.minMAE)
+			if got != tc.want {
+				t.Fatalf("offRailFrameChanged = %v (mae %.2f), want %v", got, mae, tc.want)
+			}
+		})
+	}
+	if DefaultPolicy().OffRailMinTileMAE != 2.0 {
+		t.Fatalf("DefaultPolicy().OffRailMinTileMAE = %.2f, want 2.0", DefaultPolicy().OffRailMinTileMAE)
+	}
+}
+
+func TestValidateOffRailCheckpoint(t *testing.T) {
+	poses := testOffRailPoses()
+	rail := solidImage(80, 80, 100)
+	distinct := func() map[string]image.Image {
+		m := map[string]image.Image{}
+		for i, p := range poses {
+			m[p.Name] = solidImage(80, 80, uint8(140+20*i))
+		}
+		return m
+	}
+	noSeparator := func(t *testing.T, reason string) {
+		t.Helper()
+		if strings.ContainsAny(reason, `/\`) {
+			t.Fatalf("reason holds a path separator: %q", reason)
+		}
+	}
+
+	t.Run("identical to rail fails", func(t *testing.T) {
+		imgs := map[string]image.Image{}
+		for _, p := range poses {
+			imgs[p.Name] = solidImage(80, 80, 100)
+		}
+		ok, reason := validateOffRailCheckpoint(rail, imgs, poses, 40, 2.0)
+		if ok || !strings.Contains(reason, `off-rail camera pose "left" did not change rendered frame from on-rail view (max tile MAE 0.00)`) {
+			t.Fatalf("got ok=%v reason=%q", ok, reason)
+		}
+		noSeparator(t, reason)
+	})
+	t.Run("sub-threshold noise fails", func(t *testing.T) {
+		imgs := distinct()
+		imgs["high"] = solidImage(80, 80, 101)
+		ok, reason := validateOffRailCheckpoint(rail, imgs, poses, 40, 2.0)
+		if ok || !strings.Contains(reason, `pose "high" did not change rendered frame`) {
+			t.Fatalf("got ok=%v reason=%q", ok, reason)
+		}
+		noSeparator(t, reason)
+	})
+	t.Run("distinct views pass", func(t *testing.T) {
+		if ok, reason := validateOffRailCheckpoint(rail, distinct(), poses, 40, 2.0); !ok {
+			t.Fatalf("want pass, got %q", reason)
+		}
+	})
+	t.Run("single static frame for left and right fails", func(t *testing.T) {
+		imgs := distinct()
+		static := solidImage(80, 80, 200)
+		imgs["left"], imgs["right"] = static, static
+		ok, reason := validateOffRailCheckpoint(rail, imgs, poses, 40, 2.0)
+		if ok || reason != "off-rail left and right views did not differ (max tile MAE 0.00)" {
+			t.Fatalf("got ok=%v reason=%q", ok, reason)
+		}
+		noSeparator(t, reason)
+	})
+	t.Run("missing pose image fails", func(t *testing.T) {
+		imgs := distinct()
+		delete(imgs, "reverse")
+		ok, reason := validateOffRailCheckpoint(rail, imgs, poses, 40, 2.0)
+		if ok || !strings.Contains(reason, `"reverse"`) {
+			t.Fatalf("got ok=%v reason=%q", ok, reason)
+		}
+		noSeparator(t, reason)
+	})
+	t.Run("nil pose image fails", func(t *testing.T) {
+		imgs := distinct()
+		imgs["right"] = nil
+		ok, reason := validateOffRailCheckpoint(rail, imgs, poses, 40, 2.0)
+		if ok || !strings.Contains(reason, `"right"`) {
+			t.Fatalf("got ok=%v reason=%q", ok, reason)
+		}
+	})
+	t.Run("nil rail image fails", func(t *testing.T) {
+		if ok, _ := validateOffRailCheckpoint(nil, distinct(), poses, 40, 2.0); ok {
+			t.Fatal("want failure for nil on-rail frame")
+		}
+	})
+	t.Run("zero threshold falls back to default", func(t *testing.T) {
+		imgs := distinct()
+		imgs["left"] = solidImage(80, 80, 101)
+		ok, reason := validateOffRailCheckpoint(rail, imgs, poses, 40, 0)
+		if ok || !strings.Contains(reason, `pose "left" did not change rendered frame`) {
+			t.Fatalf("got ok=%v reason=%q", ok, reason)
+		}
+	})
 }
 
 func TestRunRealtimeFPSPassSucceedsOnFirstAttempt(t *testing.T) {

@@ -33,6 +33,9 @@ type Policy struct {
 	MinMotionMaxTileMAE      float64
 	CounterfactualMinTileMAE float64
 	TemporalSpikeTileMAE     float64
+	// OffRailMinTileMAE is the minimum max-tile MAE an off-rail free-cam frame must differ from
+	// the on-rail checkpoint (and left from right) so a scene that ignores setCamera cannot pass.
+	OffRailMinTileMAE float64
 
 	// Rail conformance tolerances
 	RailPosTolM    float64
@@ -105,6 +108,7 @@ func DefaultPolicy() Policy {
 		MinMotionMaxTileMAE:      0.5,
 		CounterfactualMinTileMAE: 2.0,
 		TemporalSpikeTileMAE:     30.0,
+		OffRailMinTileMAE:        2.0,
 
 		RailPosTolM:    0.001,
 		RailDirTolDeg:  0.05,

@@ -699,7 +699,7 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 	// Compute overall Axis-1 Gate pass verdict
 	rep.Passed = computeScenePass(&rep, task, probeRes)
 	if !rep.Passed && rep.FailureReason == "" {
-		rep.FailureReason = firstSceneFailureReason(&rep, task)
+		rep.FailureReason = firstSceneFailureReason(&rep, task, probeRes)
 	}
 
 	if err := store.SaveEval(bundle.Dir, rep); err != nil {
@@ -711,6 +711,56 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 type probeSummary struct {
 	NonBlankOK bool
 	RailErr    string
+	// OffRailErr is the first Probe D failure; it never holds a path separator so the public
+	// leaderboard shows it as is.
+	OffRailErr string
+}
+
+// offRailFrameChanged reports whether b differs visibly from a: its max tile MAE reaches
+// minTileMAE. A zero or negative minTileMAE falls back to DefaultPolicy().OffRailMinTileMAE so a
+// partial Policy never disables the gate. A nil image counts as unchanged.
+func offRailFrameChanged(a, b image.Image, tileSize int, minTileMAE float64) (bool, float64) {
+	if a == nil || b == nil {
+		return false, 0
+	}
+	if minTileMAE <= 0 {
+		minTileMAE = DefaultPolicy().OffRailMinTileMAE
+	}
+	diff := CompareTiles(a, b, tileSize)
+	return diff.MaxTileMAE >= minTileMAE, diff.MaxTileMAE
+}
+
+// validateOffRailCheckpoint checks one checkpoint's free-cam captures: every pose has a decoded
+// frame that differs from the on-rail frame, and the left and right views differ from each
+// other. It returns false and a separator-free reason on the first failure.
+func validateOffRailCheckpoint(railImg image.Image, poseImgs map[string]image.Image, poses []OffRailPose, tileSize int, minTileMAE float64) (bool, string) {
+	if railImg == nil {
+		return false, "on-rail checkpoint frame missing for off-rail comparison"
+	}
+	for _, p := range poses {
+		img := poseImgs[p.Name]
+		if img == nil {
+			return false, fmt.Sprintf("off-rail camera pose %q produced no decoded frame", p.Name)
+		}
+		if changed, mae := offRailFrameChanged(railImg, img, tileSize, minTileMAE); !changed {
+			return false, fmt.Sprintf("off-rail camera pose %q did not change rendered frame from on-rail view (max tile MAE %.2f)", p.Name, mae)
+		}
+	}
+	var hasLeft, hasRight bool
+	for _, p := range poses {
+		switch p.Name {
+		case "left":
+			hasLeft = true
+		case "right":
+			hasRight = true
+		}
+	}
+	if hasLeft && hasRight {
+		if changed, mae := offRailFrameChanged(poseImgs["left"], poseImgs["right"], tileSize, minTileMAE); !changed {
+			return false, fmt.Sprintf("off-rail left and right views did not differ (max tile MAE %.2f)", mae)
+		}
+	}
+	return true, ""
 }
 
 func runSceneProbes(
@@ -862,36 +912,45 @@ func runSceneProbes(
 	}
 	rep.DeterminismOK = boolPtr(detOK)
 
-	// Probe D: Off-rail 4-angle captures (left, right, high, reverse) + 2D billboard check
+	// Probe D: Off-rail 4-angle captures (left, right, high, reverse) + 2D billboard check.
+	// getCamera() alone is not trusted: every free-cam frame must also visibly differ from the
+	// on-rail checkpoint, and left from right, so a scene that snaps the camera back to the rail
+	// inside renderAt (while the contract still reports the requested pose) fails.
 	offRailOK := true
+	failOffRail := func(reason string) {
+		offRailOK = false
+		if summary.OffRailErr == "" {
+			summary.OffRailErr = reason
+		}
+	}
 	for i, t := range checkpoints {
 		exp := SampleRail(rail, t)
 		if _, err := sceneSeek(cdp, t, nil, pol.SeekRandomTimeout); err != nil {
-			offRailOK = false
+			failOffRail(fmt.Sprintf("off-rail probe could not seek to t=%.2f", t))
 			continue
 		}
 		poses := ComputeOffRailPoses(exp.Pos, exp.Target, exp.VFovDeg)
-		var leftImg, rightImg image.Image
+		poseImgs := make(map[string]image.Image, len(poses))
 		for _, p := range poses {
 			if err := sceneSetCamera(cdp, p, pol.SeekRandomTimeout); err != nil {
-				offRailOK = false
+				failOffRail(fmt.Sprintf("setCamera failed for off-rail pose %q at t=%.2f", p.Name, t))
 				continue
 			}
 			got, gerr := sceneGetCamera(cdp)
-			if gerr != nil || vecDist(got.Pos, p.Pos) > 0.05 {
-				offRailOK = false
+			if gerr != nil {
+				failOffRail(fmt.Sprintf("getCamera failed after off-rail pose %q at t=%.2f", p.Name, t))
+			} else if d := vecDist(got.Pos, p.Pos); d > 0.05 {
+				failOffRail(fmt.Sprintf("getCamera position off by %.3fm after off-rail pose %q at t=%.2f", d, p.Name, t))
 			}
 			pngOff, cerr := capturePNG(cdp)
 			if cerr != nil {
-				offRailOK = false
+				failOffRail(fmt.Sprintf("capture failed for off-rail pose %q at t=%.2f", p.Name, t))
 				continue
 			}
-			if imgOff, derr := decodePNGImage(pngOff); derr == nil {
-				if p.Name == "left" {
-					leftImg = imgOff
-				} else if p.Name == "right" {
-					rightImg = imgOff
-				}
+			if imgOff, derr := decodePNGImage(pngOff); derr != nil {
+				failOffRail(fmt.Sprintf("could not decode off-rail pose %q frame at t=%.2f", p.Name, t))
+			} else {
+				poseImgs[p.Name] = imgOff
 			}
 			if offRailDir != "" {
 				fname := fmt.Sprintf("cp_%d_%s.png", i, p.Name)
@@ -899,6 +958,10 @@ func runSceneProbes(
 				rep.OffRailShots = append(rep.OffRailShots, "offrail/"+fname)
 			}
 		}
+		if ok, reason := validateOffRailCheckpoint(imgsA[i], poseImgs, poses, pol.TileSizePx, pol.OffRailMinTileMAE); !ok {
+			failOffRail(fmt.Sprintf("%s at t=%.2f", reason, t))
+		}
+		leftImg, rightImg := poseImgs["left"], poseImgs["right"]
 		if leftImg != nil && rightImg != nil && Check2DBillboardFlag(imgsA[i], leftImg, rightImg) {
 			rep.ParallaxFlag = true
 		}
@@ -1468,7 +1531,7 @@ func computeScenePass(rep *runstore.EvalReport, task tasks.Task, p probeSummary)
 	return true
 }
 
-func firstSceneFailureReason(rep *runstore.EvalReport, task tasks.Task) string {
+func firstSceneFailureReason(rep *runstore.EvalReport, task tasks.Task, p probeSummary) string {
 	switch {
 	case rep.BuildExit != 0:
 		return fmt.Sprintf("build failed (exit %d)", rep.BuildExit)
@@ -1505,6 +1568,9 @@ func firstSceneFailureReason(rep *runstore.EvalReport, task tasks.Task) string {
 	case rep.MotionOK != nil && !*rep.MotionOK:
 		return "scene appears static across timestamps"
 	case rep.OffRailOK != nil && !*rep.OffRailOK:
+		if p.OffRailErr != "" {
+			return p.OffRailErr
+		}
 		return "off-rail setCamera/getCamera probe failed"
 	default:
 		return "scene failed conformance gate"
@@ -1804,7 +1870,7 @@ func Check(ctx context.Context, workDir string, opts CheckOptions) (runstore.Eva
 	}
 	rep.Passed = computeScenePass(&rep, task, probeRes)
 	if !rep.Passed && rep.FailureReason == "" {
-		rep.FailureReason = firstSceneFailureReason(&rep, task)
+		rep.FailureReason = firstSceneFailureReason(&rep, task, probeRes)
 	}
 	return rep, nil
 }
