@@ -41,12 +41,10 @@ type Request struct {
 // default judge preset. A custom command only gets the "custom" harness name. Otherwise an empty
 // harness becomes DefaultJudgeHarness, and only for that harness are an empty model and effort
 // filled with DefaultJudgeModel and DefaultJudgeEffort; explicit values are never replaced, and
-// other harnesses keep their own defaults. Any casing of DefaultJudgeHarness is stored lowercase.
+// other harnesses keep their own defaults. The harness is stored lowercase, the name
+// harness.BuildCommand launches, so the recorded judge_harness matches the launched binary.
 func ApplyDefaults(req Request) Request {
-	req.JudgeHarness = strings.TrimSpace(req.JudgeHarness)
-	if strings.EqualFold(req.JudgeHarness, DefaultJudgeHarness) {
-		req.JudgeHarness = DefaultJudgeHarness
-	}
+	req.JudgeHarness = strings.ToLower(strings.TrimSpace(req.JudgeHarness))
 	req.JudgeModel = strings.TrimSpace(req.JudgeModel)
 	req.Effort = strings.TrimSpace(req.Effort)
 	req.CustomCmd = strings.TrimSpace(req.CustomCmd)
@@ -59,7 +57,7 @@ func ApplyDefaults(req Request) Request {
 	if req.JudgeHarness == "" {
 		req.JudgeHarness = DefaultJudgeHarness
 	}
-	if strings.EqualFold(req.JudgeHarness, DefaultJudgeHarness) {
+	if req.JudgeHarness == DefaultJudgeHarness {
 		if req.JudgeModel == "" {
 			req.JudgeModel = DefaultJudgeModel
 		}
@@ -78,7 +76,7 @@ const dshHeadlessProfile = "headless"
 // and an empty one becomes "headless", keeping the launched profile and judge_model in step.
 // The match is case-sensitive, like dsh profile discovery, so "HEADLESS" is rejected too.
 func validateRequest(req Request) (Request, error) {
-	if strings.EqualFold(req.JudgeHarness, "dsh") && req.Headless && req.CustomCmd == "" {
+	if req.JudgeHarness == "dsh" && req.Headless && req.CustomCmd == "" {
 		if req.JudgeModel != "" && req.JudgeModel != dshHeadlessProfile {
 			return req, fmt.Errorf("dsh headless judge uses the %q profile; omit --model or pass --model %s", dshHeadlessProfile, dshHeadlessProfile)
 		}
@@ -196,6 +194,9 @@ func loadTask(meta runstore.RunMeta) tasks.Task {
 }
 
 // LoadAndValidate validates judge.json against the JSON Schema and stamps judge metadata.
+// The launch identity fixed by the caller is authoritative: a non-empty judgeHarness or
+// judgeModel always replaces what the judge wrote. Only when no model was fixed may the judge
+// report the model it observed; a report without one is stamped "default".
 func LoadAndValidate(bundle runstore.RunBundle, path, judgeHarness, judgeModel string, store *runstore.Store) (runstore.JudgeReport, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -209,18 +210,23 @@ func LoadAndValidate(bundle runstore.RunBundle, path, judgeHarness, judgeModel s
 		return runstore.JudgeReport{}, err
 	}
 	rep.RunID = bundle.Meta.ID
-	if rep.JudgeHarness == "" {
+	judgeHarness = strings.TrimSpace(judgeHarness)
+	judgeModel = strings.TrimSpace(judgeModel)
+	rep.JudgeHarness = strings.TrimSpace(rep.JudgeHarness)
+	rep.JudgeModel = strings.TrimSpace(rep.JudgeModel)
+	if judgeHarness != "" {
 		rep.JudgeHarness = judgeHarness
 	}
-	if rep.JudgeModel == "" {
+	if judgeModel != "" {
 		rep.JudgeModel = judgeModel
-		if rep.JudgeModel == "" {
-			rep.JudgeModel = "default"
-		}
+	} else if rep.JudgeModel == "" {
+		rep.JudgeModel = "default"
 	}
 	rep.JudgedAt = time.Now().UTC()
 	if store != nil {
-		_ = store.SaveJudge(bundle.Dir, rep)
+		if err := store.SaveJudge(bundle.Dir, rep); err != nil {
+			return runstore.JudgeReport{}, fmt.Errorf("save judge.json: %w", err)
+		}
 	}
 	return rep, nil
 }

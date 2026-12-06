@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -52,6 +53,9 @@ func TestApplyDefaults(t *testing.T) {
 		{"claude explicit", Request{JudgeHarness: "claude", JudgeModel: "opus", Effort: "high"}, "claude", "opus", "high"},
 		{"custom cmd", Request{CustomCmd: "  my-judge {prompt_file}  "}, "custom", "", ""},
 		{"custom cmd with agy harness", Request{JudgeHarness: "agy", CustomCmd: "my-judge"}, "agy", "", ""},
+		{"DSH upper case", Request{JudgeHarness: " DSH "}, "dsh", "", ""},
+		{"CLAUDE upper case", Request{JudgeHarness: "CLAUDE"}, "claude", "", ""},
+		{"custom cmd with CLAUDE harness", Request{JudgeHarness: "CLAUDE", CustomCmd: "my-judge"}, "claude", "", ""},
 	}
 	for _, tc := range cases {
 		got := ApplyDefaults(tc.in)
@@ -222,6 +226,184 @@ func TestLaunchedProfileMatchesStampedModel(t *testing.T) {
 		}
 		if argv[0] == "dsh" && argv[2] != saved.JudgeModel {
 			t.Fatalf("%s: launched profile %q, stamped judge_model %q", tc.name, argv[2], saved.JudgeModel)
+		}
+	}
+}
+
+// spoofedJudgeJSON is a schema-valid judge.json whose judge_harness and judge_model fields are
+// whatever the judge chose to write; extra is spliced into the object verbatim.
+func spoofedJudgeJSON(extra string) string {
+	if extra != "" {
+		extra += ", "
+	}
+	return `{` + extra + `"overall": 80, "summary": "ok", "criteria": [{"id": "c", "score": 8, "notes": "n"}]}`
+}
+
+func readSavedJudge(t *testing.T, path string) runstore.JudgeReport {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved runstore.JudgeReport
+	if err := json.Unmarshal(data, &saved); err != nil {
+		t.Fatal(err)
+	}
+	return saved
+}
+
+// TestLoadAndValidateStampsLaunchIdentity checks that the identity fixed by the CLI wins over a
+// populated, conflicting judge_harness / judge_model, while an unfixed model may be reported.
+func TestLoadAndValidateStampsLaunchIdentity(t *testing.T) {
+	cases := []struct {
+		name                     string
+		judgeHarness, judgeModel string
+		extra                    string
+		harness, model           string
+	}{
+		{"agy spoofed", "agy", "gemini-4-neon-medium",
+			`"judge_harness": "AGY", "judge_model": "spoofed-model"`, "agy", "gemini-4-neon-medium"},
+		{"dsh spoofed", "dsh", "headless",
+			`"judge_harness": "DSH", "judge_model": "HEADLESS"`, "dsh", "headless"},
+		{"padded caller identity", " dsh ", " headless ",
+			`"judge_harness": "other", "judge_model": "other"`, "dsh", "headless"},
+		{"claude observed model", "claude", "",
+			`"judge_harness": "spoofed", "judge_model": "claude-observed-model"`, "claude", "claude-observed-model"},
+		{"claude padded observed model", "claude", "",
+			`"judge_harness": "spoofed", "judge_model": "  claude-observed-model  "`, "claude", "claude-observed-model"},
+		{"claude omitted model", "claude", "",
+			`"judge_harness": "spoofed"`, "claude", "default"},
+		{"claude blank model", "claude", "",
+			`"judge_harness": "spoofed", "judge_model": "   "`, "claude", "default"},
+		{"no caller identity", "", "",
+			`"judge_harness": " reported ", "judge_model": " observed "`, "reported", "observed"},
+	}
+	for _, tc := range cases {
+		root := t.TempDir()
+		store, err := runstore.Open(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dir := filepath.Join(root, "runs", "run-1")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		out := filepath.Join(dir, "judge.json")
+		if err := os.WriteFile(out, []byte(spoofedJudgeJSON(tc.extra)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		bundle := runstore.RunBundle{Dir: dir, Meta: runstore.RunMeta{ID: "run-1"}}
+		rep, err := LoadAndValidate(bundle, out, tc.judgeHarness, tc.judgeModel, store)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if rep.JudgeHarness != tc.harness || rep.JudgeModel != tc.model {
+			t.Errorf("%s: returned %q/%q, want %q/%q", tc.name, rep.JudgeHarness, rep.JudgeModel, tc.harness, tc.model)
+		}
+		saved := readSavedJudge(t, out)
+		if saved.JudgeHarness != tc.harness || saved.JudgeModel != tc.model || saved.RunID != "run-1" {
+			t.Errorf("%s: saved %q/%q (run %q), want %q/%q", tc.name, saved.JudgeHarness, saved.JudgeModel, saved.RunID, tc.harness, tc.model)
+		}
+	}
+}
+
+func TestLoadAndValidateReturnsSaveError(t *testing.T) {
+	root := t.TempDir()
+	store, err := runstore.Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(root, "judge.json")
+	if err := os.WriteFile(out, []byte(spoofedJudgeJSON("")), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bundle := runstore.RunBundle{Dir: filepath.Join(root, "missing"), Meta: runstore.RunMeta{ID: "run-1"}}
+	_, err = LoadAndValidate(bundle, out, "agy", "gemini-4-neon-medium", store)
+	if err == nil || !strings.HasPrefix(err.Error(), "save judge.json: ") {
+		t.Fatalf("err = %v, want a save judge.json error", err)
+	}
+}
+
+// TestRunStampsLaunchIdentityOverSpoofedReport launches a recording stub as the judge harness.
+// The stub writes a schema-valid judge.json with conflicting identity fields; Run must persist
+// and return the identity it launched.
+func TestRunStampsLaunchIdentityOverSpoofedReport(t *testing.T) {
+	cases := []struct {
+		name           string
+		req            Request
+		bin            string
+		wantArgs       []string // leading argv after the binary name
+		extra          string
+		harness, model string
+	}{
+		{"headless AGY", Request{JudgeHarness: "AGY", Headless: true}, "agy",
+			[]string{"--model", "gemini-4-neon-medium", "--effort", "medium", "--print"},
+			`"judge_harness": "AGY", "judge_model": "spoofed-model"`, "agy", "gemini-4-neon-medium"},
+		{"headless dsh", Request{JudgeHarness: "dsh", Headless: true}, "dsh",
+			[]string{"--profile", "headless"},
+			`"judge_harness": "DSH", "judge_model": "HEADLESS"`, "dsh", "headless"},
+		{"headless DSH", Request{JudgeHarness: "DSH", Headless: true}, "dsh",
+			[]string{"--profile", "headless"},
+			`"judge_harness": "DSH", "judge_model": "HEADLESS"`, "dsh", "headless"},
+		{"claude observed model", Request{JudgeHarness: "claude", Headless: true}, "claude",
+			[]string{"-p"},
+			`"judge_harness": "spoofed", "judge_model": "claude-observed-model"`, "claude", "claude-observed-model"},
+		{"claude omitted model", Request{JudgeHarness: "claude", Headless: true}, "claude",
+			[]string{"-p"},
+			`"judge_harness": "spoofed"`, "claude", "default"},
+		{"claude padded blank model", Request{JudgeHarness: "claude", Headless: true}, "claude",
+			[]string{"-p"},
+			`"judge_harness": "spoofed", "judge_model": "  "`, "claude", "default"},
+	}
+	for _, tc := range cases {
+		root := t.TempDir()
+		store, err := runstore.Open(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		runID, dir, err := store.NewRunDir("task", "agent", "model")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.SaveMeta(dir, runstore.RunMeta{ID: runID, Task: "task"}); err != nil {
+			t.Fatal(err)
+		}
+
+		bin := t.TempDir()
+		report := filepath.Join(bin, "report.json")
+		if err := os.WriteFile(report, []byte(spoofedJudgeJSON(tc.extra)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		record := filepath.Join(bin, "argv")
+		script := "#!/bin/sh\nprintf '%s\\0' \"$@\" > '" + record + "'\ncat '" + report + "' > \"$LMARK_JUDGE_OUTPUT\"\n"
+		if err := os.WriteFile(filepath.Join(bin, tc.bin), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		req := tc.req
+		req.RunID = runID
+		rep, err := Run(context.Background(), store, req)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		recorded, err := os.ReadFile(record)
+		if err != nil {
+			t.Fatalf("%s: stub %s was not launched: %v", tc.name, tc.bin, err)
+		}
+		args := strings.Split(strings.TrimSuffix(string(recorded), "\x00"), "\x00")
+		if len(args) < len(tc.wantArgs) || !slices.Equal(args[:len(tc.wantArgs)], tc.wantArgs) {
+			t.Fatalf("%s: launched %s %q, want leading %q", tc.name, tc.bin, args, tc.wantArgs)
+		}
+		if rep.JudgeHarness != tc.harness || rep.JudgeModel != tc.model {
+			t.Errorf("%s: returned %q/%q, want %q/%q", tc.name, rep.JudgeHarness, rep.JudgeModel, tc.harness, tc.model)
+		}
+		saved := readSavedJudge(t, filepath.Join(dir, "judge.json"))
+		if saved.JudgeHarness != tc.harness || saved.JudgeModel != tc.model || saved.RunID != runID {
+			t.Errorf("%s: saved %q/%q (run %q), want %q/%q", tc.name, saved.JudgeHarness, saved.JudgeModel, saved.RunID, tc.harness, tc.model)
+		}
+		if saved.JudgeHarness != tc.bin {
+			t.Errorf("%s: saved judge_harness %q, launched %q", tc.name, saved.JudgeHarness, tc.bin)
 		}
 	}
 }
