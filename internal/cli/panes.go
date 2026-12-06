@@ -811,13 +811,38 @@ func collectClusterSeriesDelta(children []parallelChildTelemetryState, cluster [
 	spans := make([]childSpan, 0, len(cluster))
 	var (
 		refKeys                 map[string]struct{}
+		refEffectiveURL         string
+		sawNonEmptyEffective    bool
+		sawEmptyEffective       bool
 		hasAnyBefore            bool
 		hasAnyAfter             bool
 		allContributingComplete = true
 	)
+	checkEffectiveURL := func(raw string) bool {
+		u := runner.RedactMetricsURL(raw)
+		if u == "" {
+			sawEmptyEffective = true
+			return !sawNonEmptyEffective
+		}
+		if sawEmptyEffective {
+			return false
+		}
+		if !sawNonEmptyEffective {
+			refEffectiveURL = u
+			sawNonEmptyEffective = true
+			return true
+		}
+		return u == refEffectiveURL
+	}
 
 	for _, idx := range cluster {
 		t := children[idx].telemetry
+		if t.MetricsBeforeOK && !checkEffectiveURL(t.MetricsBeforeEffectiveURL) {
+			return 0
+		}
+		if t.MetricsAfterOK && !checkEffectiveURL(t.MetricsAfterEffectiveURL) {
+			return 0
+		}
 		var (
 			beforeInvalid, afterInvalid bool
 			bSeries, aSeries            map[string]float64
@@ -986,7 +1011,10 @@ func deduplicateIndependentCounterClusters(children []parallelChildTelemetryStat
 			continue
 		}
 		if c.hasTelemetry && c.telemetry.MetricsURL != "" {
-			u := runner.CanonicalMetricsURL(c.telemetry.MetricsURL)
+			u := runner.RedactMetricsURL(c.telemetry.MetricsURL)
+			if u == "" {
+				u = runner.CanonicalMetricsURL(c.telemetry.MetricsURL)
+			}
 			if _, exists := indepByURL[u]; !exists {
 				indepURLs = append(indepURLs, u)
 			}
@@ -1162,6 +1190,7 @@ func RunHeadlessParallelSuite(ctx context.Context, sceneIDs []string, opts Suite
 	}
 	isLocal, metricsURL := runner.DetectLocalEndpoint(telOpts)
 	canonSuiteMetricsURL := runner.CanonicalMetricsURL(metricsURL)
+	redactedSuiteMetricsURL := runner.RedactMetricsURL(canonSuiteMetricsURL)
 	metricsBefore := runner.ScrapeInferenceMetrics(canonSuiteMetricsURL)
 	suiteEnergyMon := runner.StartEnergyMonitor(telOpts, isLocal)
 
@@ -1243,8 +1272,8 @@ func RunHeadlessParallelSuite(ctx context.Context, sceneIDs []string, opts Suite
 			}
 			if explicitMetrics {
 				env = append(env, "REALISM_BENCH_SKIP_METRICS=1", "REALISM_BENCH_SUITE_METRICS_URL=")
-			} else if canonSuiteMetricsURL != "" {
-				env = append(env, "REALISM_BENCH_SKIP_METRICS=", "REALISM_BENCH_SUITE_METRICS_URL="+canonSuiteMetricsURL)
+			} else if redactedSuiteMetricsURL != "" {
+				env = append(env, "REALISM_BENCH_SKIP_METRICS=", "REALISM_BENCH_SUITE_METRICS_URL="+redactedSuiteMetricsURL)
 			}
 			var outFile *os.File
 			if lerr == nil {

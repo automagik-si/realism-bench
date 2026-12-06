@@ -28,6 +28,8 @@ import (
 type SuiteChildTelemetry struct {
 	SuiteMetricsMatched        bool               `json:"suite_metrics_matched"`
 	MetricsURL                 string             `json:"metrics_url,omitempty"`
+	MetricsBeforeEffectiveURL  string             `json:"metrics_before_effective_url,omitempty"`
+	MetricsAfterEffectiveURL   string             `json:"metrics_after_effective_url,omitempty"`
 	MetricsBeforeOK            bool               `json:"metrics_before_ok,omitempty"`
 	MetricsAfterOK             bool               `json:"metrics_after_ok,omitempty"`
 	MetricsBeforeHasPrompt     bool               `json:"metrics_before_has_prompt,omitempty"`
@@ -305,12 +307,13 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 		return runstore.RunBundle{}, err
 	}
 
-	suiteMetricsURL := CanonicalMetricsURL(req.SuiteMetricsURL)
-	if suiteMetricsURL == "" {
-		suiteMetricsURL = CanonicalMetricsURL(os.Getenv("REALISM_BENCH_SUITE_METRICS_URL"))
+	suiteMetricsKey := RedactMetricsURL(req.SuiteMetricsURL)
+	if suiteMetricsKey == "" {
+		suiteMetricsKey = RedactMetricsURL(os.Getenv("REALISM_BENCH_SUITE_METRICS_URL"))
 	}
 	childMetricsURL := CanonicalMetricsURL(vllmMetricsURL)
-	suiteMetricsMatched := !req.SkipMetrics && endpointIsLocal && childMetricsURL != "" && suiteMetricsURL != "" && childMetricsURL == suiteMetricsURL
+	childMetricsKey := RedactMetricsURL(childMetricsURL)
+	suiteMetricsMatched := !req.SkipMetrics && endpointIsLocal && childMetricsKey != "" && suiteMetricsKey != "" && childMetricsKey == suiteMetricsKey
 	skipChildMetrics := req.SkipMetrics || suiteMetricsMatched
 
 	var (
@@ -415,10 +418,18 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 	if req.SuiteTelemetry != nil {
 		scrapedURL := ""
 		if !skipChildMetrics && childMetricsURL != "" {
-			scrapedURL = childMetricsURL
+			scrapedURL = RedactMetricsURL(childMetricsURL)
 		}
 		beforeOK := !skipChildMetrics && scrapedURL != "" && vllmBefore.ok
 		afterOK := !skipChildMetrics && scrapedURL != "" && vllmAfter.ok
+		beforeEffURL := ""
+		afterEffURL := ""
+		if beforeOK {
+			beforeEffURL = RedactMetricsURL(vllmBefore.effectiveURL)
+		}
+		if afterOK {
+			afterEffURL = RedactMetricsURL(vllmAfter.effectiveURL)
+		}
 		var (
 			beforePromptSeries map[string]float64
 			beforeGenSeries    map[string]float64
@@ -440,6 +451,8 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 		*req.SuiteTelemetry = SuiteChildTelemetry{
 			SuiteMetricsMatched:        suiteMetricsMatched,
 			MetricsURL:                 scrapedURL,
+			MetricsBeforeEffectiveURL:  beforeEffURL,
+			MetricsAfterEffectiveURL:   afterEffURL,
 			MetricsBeforeOK:            beforeOK,
 			MetricsAfterOK:             afterOK,
 			MetricsBeforeHasPrompt:     beforeOK && vllmBefore.hasPrompt,

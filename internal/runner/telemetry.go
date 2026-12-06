@@ -5,7 +5,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"math"
 	"net"
@@ -33,6 +35,7 @@ import (
 
 const (
 	DefaultKWhRateUSD       = 0.15
+	maxMetricsBodyBytes     = 2 << 20  // 2 MiB hard cap for Prometheus /metrics exposition
 	maxQwenSessionFileBytes = 64 << 20 // 64 MiB cap for Qwen JSONL reads
 )
 
@@ -772,11 +775,20 @@ func encodeWHATWGSpecialQuery(rawQuery string) string {
 }
 
 func encodeWHATWGUserInfo(rawUserInfo string) (prefix string, ui *url.Userinfo) {
+	if rawUserInfo == "" {
+		return "", nil
+	}
 	if colon := strings.IndexByte(rawUserInfo, ':'); colon >= 0 {
 		rawUser := rawUserInfo[:colon]
 		rawPass := rawUserInfo[colon+1:]
+		if rawUser == "" && rawPass == "" {
+			return "", nil
+		}
 		encUser := percentEncodeWHATWG(rawUser, shouldPercentEncodeWHATWGUserInfoByte)
 		encPass := percentEncodeWHATWG(rawPass, shouldPercentEncodeWHATWGUserInfoByte)
+		if encPass == "" {
+			return encUser + "@", url.User(string(whatwgPercentDecode(rawUser)))
+		}
 		return encUser + ":" + encPass + "@", url.UserPassword(string(whatwgPercentDecode(rawUser)), string(whatwgPercentDecode(rawPass)))
 	}
 	encUser := percentEncodeWHATWG(rawUserInfo, shouldPercentEncodeWHATWGUserInfoByte)
@@ -873,6 +885,16 @@ type parsedWHATWGURL struct {
 
 func (p parsedWHATWGURL) String() string {
 	base := p.Scheme + "://" + p.UserInfoPrefix + p.HostPort + p.Path
+	if p.RawQuery != "" {
+		return base + "?" + p.RawQuery
+	}
+	return base
+}
+
+// RedactedString returns the canonical URL without authority userinfo credentials so it can be
+// safely compared for source identity or stored in local coordination files without leaking secrets.
+func (p parsedWHATWGURL) RedactedString() string {
+	base := p.Scheme + "://" + p.HostPort + p.Path
 	if p.RawQuery != "" {
 		return base + "?" + p.RawQuery
 	}
@@ -1124,6 +1146,21 @@ func CanonicalMetricsURL(raw string) string {
 	return p.String()
 }
 
+// RedactMetricsURL canonicalizes raw as an http(s) Prometheus /metrics URL and strips any
+// authority userinfo so Basic Auth credentials are never persisted to disk or passed in
+// coordination environment variables.
+func RedactMetricsURL(raw string) string {
+	s := TrimWHATWGURLSpace(raw)
+	if s == "" {
+		return ""
+	}
+	p, ok := parseWHATWGHTTPURL(raw)
+	if !ok {
+		return ""
+	}
+	return p.RedactedString()
+}
+
 // MetricsSnapshot holds cumulative token counters scraped from a local inference engine's
 // Prometheus /metrics endpoint (vLLM, SGLang, or llama.cpp / Strata).
 type MetricsSnapshot struct {
@@ -1136,6 +1173,7 @@ type MetricsSnapshot struct {
 	HasPrompt     bool
 	HasGen        bool
 	Engine        string // "vllm" | "sglang" | "llamacpp"
+	EffectiveURL  string // canonical post-redirect target URL (with userinfo stripped)
 	OK            bool
 }
 
@@ -1148,6 +1186,7 @@ type vllmSnapshot struct {
 	genInvalid    bool
 	hasPrompt     bool
 	hasGen        bool
+	effectiveURL  string
 	ok            bool
 }
 
@@ -1272,11 +1311,10 @@ func resolveWHATWGRedirectURL(base parsedWHATWGURL, location string) (parsedWHAT
 	return resolved, true
 }
 
-func doRawWHATWGGet(ctx context.Context, client *http.Client, cur parsedWHATWGURL) (*http.Response, error) {
+func doRawWHATWGGet(ctx context.Context, transport *http.Transport, cur parsedWHATWGURL) (*http.Response, error) {
 	if !strings.HasPrefix(cur.Path, "//") {
 		reqURL := &url.URL{
 			Scheme:   cur.Scheme,
-			User:     cur.User,
 			Host:     cur.HostPort,
 			Opaque:   cur.Path,
 			RawQuery: cur.RawQuery,
@@ -1290,7 +1328,12 @@ func doRawWHATWGGet(ctx context.Context, client *http.Client, cur parsedWHATWGUR
 			Host:       cur.HostPort,
 			URL:        reqURL,
 		}).WithContext(ctx)
-		return client.Do(req)
+		req.Header.Set("User-Agent", "realism-bench")
+		if cur.User != nil {
+			pass, _ := cur.User.Password()
+			req.SetBasicAuth(cur.User.Username(), pass)
+		}
+		return transport.RoundTrip(req)
 	}
 
 	// Go's url.URL.RequestURI() corrupts Opaque paths starting with "//" into "scheme://...",
@@ -1337,29 +1380,53 @@ func doRawWHATWGGet(ctx context.Context, client *http.Client, cur parsedWHATWGUR
 	if cur.RawQuery != "" {
 		requestTarget += "?" + cur.RawQuery
 	}
+	authHeader := ""
+	if cur.User != nil {
+		pass, _ := cur.User.Password()
+		encoded := base64.StdEncoding.EncodeToString([]byte(cur.User.Username() + ":" + pass))
+		authHeader = "Authorization: Basic " + encoded + "\r\n"
+	}
 	rawReq := "GET " + requestTarget + " HTTP/1.1\r\n" +
 		"Host: " + cur.HostPort + "\r\n" +
 		"User-Agent: realism-bench\r\n" +
+		authHeader +
 		"Connection: close\r\n" +
 		"\r\n"
 	if _, err := io.WriteString(conn, rawReq); err != nil {
 		_ = conn.Close()
 		return nil, err
 	}
-	resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodGet})
-	if err != nil {
-		_ = conn.Close()
-		return nil, err
+
+	const maxInterimResponses = 5
+	br := bufio.NewReader(conn)
+	dummyReq := &http.Request{Method: http.MethodGet}
+	var resp *http.Response
+	for interim := 0; ; interim++ {
+		resp, err = http.ReadResponse(br, dummyReq)
+		if err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
+		if resp.StatusCode >= 100 && resp.StatusCode <= 199 && resp.StatusCode != http.StatusSwitchingProtocols {
+			_ = resp.Body.Close()
+			if interim >= maxInterimResponses {
+				_ = conn.Close()
+				return nil, fmt.Errorf("too many 1xx interim responses")
+			}
+			continue
+		}
+		break
 	}
 	resp.Body = &connClosingReadCloser{ReadCloser: resp.Body, conn: conn}
 	return resp, nil
 }
 
 // ScrapeInferenceMetrics scrapes Prometheus /metrics counters from vLLM, SGLang, or llama.cpp/Strata.
-// It uses our WHATWG URL parser, a 10-hop WHATWG redirect resolver, and raw wire request-target
-// preservation (including paths starting with "//") so literal '|', '^', preserved %2F escapes,
-// significant trailing slashes, literal lone '%', and percent-encoded non-ASCII bytes reach the
-// server verbatim matching Node v22.
+// It uses our WHATWG URL parser, a 10-hop WHATWG redirect resolver at the transport layer (bypassing
+// net/url redirect pre-parsing), authority-scoped Basic Auth, RFC 9110 1xx interim handling, and raw
+// wire request-target preservation (including paths starting with "//") so literal '|', '^', preserved
+// %2F escapes, significant trailing slashes, literal lone '%', and percent-encoded non-ASCII bytes
+// reach the server verbatim matching Node v22.
 func ScrapeInferenceMetrics(metricsURL string) MetricsSnapshot {
 	if TrimWHATWGURLSpace(metricsURL) == "" {
 		return MetricsSnapshot{}
@@ -1371,16 +1438,17 @@ func ScrapeInferenceMetrics(metricsURL string) MetricsSnapshot {
 	const maxRedirects = 10
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	client := &http.Client{
-		Timeout: 2 * time.Second,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
+	transport := &http.Transport{
+		Proxy:               http.ProxyFromEnvironment,
+		DisableKeepAlives:   true,
+		DialContext:         (&net.Dialer{Timeout: 2 * time.Second}).DialContext,
+		TLSHandshakeTimeout: 2 * time.Second,
 	}
+	defer transport.CloseIdleConnections()
 
 	cur := parsed
 	for hop := 0; hop <= maxRedirects; hop++ {
-		resp, err := doRawWHATWGGet(ctx, client, cur)
+		resp, err := doRawWHATWGGet(ctx, transport, cur)
 		if err != nil {
 			return MetricsSnapshot{}
 		}
@@ -1396,6 +1464,10 @@ func ScrapeInferenceMetrics(metricsURL string) MetricsSnapshot {
 			if !ok {
 				return MetricsSnapshot{}
 			}
+			if next.User == nil && cur.User != nil && next.Scheme == cur.Scheme && next.HostPort == cur.HostPort {
+				next.User = cur.User
+				next.UserInfoPrefix = cur.UserInfoPrefix
+			}
 			cur = next
 			continue
 		}
@@ -1404,12 +1476,16 @@ func ScrapeInferenceMetrics(metricsURL string) MetricsSnapshot {
 			_ = resp.Body.Close()
 			return MetricsSnapshot{}
 		}
-		body, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+		body, err := io.ReadAll(io.LimitReader(resp.Body, maxMetricsBodyBytes+1))
 		_ = resp.Body.Close()
-		if err != nil {
+		if err != nil || int64(len(body)) > maxMetricsBodyBytes {
 			return MetricsSnapshot{}
 		}
-		return parsePrometheusTokenMetrics(string(body))
+		snap := parsePrometheusTokenMetrics(string(body))
+		if snap.OK {
+			snap.EffectiveURL = cur.RedactedString()
+		}
+		return snap
 	}
 	return MetricsSnapshot{}
 }
@@ -1854,10 +1930,17 @@ func ComputeSeriesFamilyDelta(before, after map[string]float64, beforeInvalid, a
 	return delta, true
 }
 
+func compatibleEffectiveURLs(beforeURL, afterURL string) bool {
+	if beforeURL == "" && afterURL == "" {
+		return true
+	}
+	return beforeURL != "" && afterURL != "" && beforeURL == afterURL
+}
+
 // ComputeSnapshotFamilyDelta evaluates the series-matched delta for prompt (isGen=false) or
-// generation (isGen=true) across two MetricsSnapshot scrapes.
+// generation (isGen=true) across two MetricsSnapshot scrapes from compatible effective targets.
 func ComputeSnapshotFamilyDelta(before, after MetricsSnapshot, isGen bool) (int64, bool) {
-	if !before.OK || !after.OK {
+	if !before.OK || !after.OK || !compatibleEffectiveURLs(before.EffectiveURL, after.EffectiveURL) {
 		return 0, false
 	}
 	if isGen {
@@ -1881,6 +1964,7 @@ func scrapeVLLMMetrics(metricsURL string) vllmSnapshot {
 		genInvalid:    s.GenInvalid,
 		hasPrompt:     s.HasPrompt,
 		hasGen:        s.HasGen,
+		effectiveURL:  s.EffectiveURL,
 		ok:            s.OK,
 	}
 }
@@ -1938,7 +2022,7 @@ func collectUsageWithDirectMeta(opts TelemetryOpts, startedAt, endedAt time.Time
 	// Evaluate prompt and generation deltas independently with exact canonical series-identity
 	// matching so omitted, invalidated (NaN/Inf), or newly visible labeled series never produce
 	// bogus historical token deltas.
-	if u.InputTokens == 0 && u.CachedInputTokens == 0 && u.OutputTokens == 0 && u.TotalTokens == 0 && vllmBefore.ok && vllmAfter.ok {
+	if u.InputTokens == 0 && u.CachedInputTokens == 0 && u.OutputTokens == 0 && u.TotalTokens == 0 && vllmBefore.ok && vllmAfter.ok && compatibleEffectiveURLs(vllmBefore.effectiveURL, vllmAfter.effectiveURL) {
 		var dp, dg int64
 		bPrompt := effectiveSeriesMap(vllmBefore.promptSeries, vllmBefore.hasPrompt, vllmBefore.promptInvalid, vllmBefore.promptTokens)
 		aPrompt := effectiveSeriesMap(vllmAfter.promptSeries, vllmAfter.hasPrompt, vllmAfter.promptInvalid, vllmAfter.promptTokens)

@@ -2278,4 +2278,76 @@ func TestQwen0295ResolveCliGenerationConfigAndPaths(t *testing.T) {
 			t.Fatalf("single-space TRUSTED_FOLDERS_PATH got (%q, %q, %v), want (m-tr, http://127.0.0.1:8135/v1, true)", mid, base, ok)
 		}
 	})
+
+	t.Run("Fix12 Finding 6 (nbsp-provider / qwen-space): preserve trailing U+00A0 in provider, env, and security baseUrl", func(t *testing.T) {
+		resetEnv := func() {
+			for _, k := range []string{
+				"QWEN_HOME", "QWEN_AUTH_TYPE", "OPENAI_BASE_URL", "ANTHROPIC_BASE_URL",
+				"OPENAI_MODEL", "QWEN_MODEL", "ANTHROPIC_MODEL",
+				"QWEN_CODE_SYSTEM_SETTINGS_PATH", "QWEN_CODE_SYSTEM_DEFAULTS_PATH", "QWEN_CODE_TRUSTED_FOLDERS_PATH",
+			} {
+				t.Setenv(k, "")
+			}
+		}
+
+		// 1. Provider baseUrl preserves trailing U+00A0.
+		resetEnv()
+		qHome := t.TempDir()
+		t.Setenv("QWEN_HOME", qHome)
+		wantProvider := "http://127.0.0.1:8191/tenant/v1\u00A0"
+		if err := os.WriteFile(filepath.Join(qHome, "settings.json"), []byte(fmt.Sprintf(`{"model":{"name":"m-nbsp"},"modelProviders":{"openai":[{"id":"m-nbsp","baseUrl":%q}]}}`, wantProvider)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, mid, base, ok := ResolveQwenActiveEndpointWithCWD("", "")
+		if !ok || mid != "m-nbsp" || base != wantProvider {
+			t.Fatalf("provider trailing U+00A0 got (%q, %q, %v), want (m-nbsp, %q, true)", mid, base, ok, wantProvider)
+		}
+
+		// 2. Duplicate provider disambiguation with trailing U+00A0 in model.baseUrl.
+		if err := os.WriteFile(filepath.Join(qHome, "settings.json"), []byte(fmt.Sprintf(`{"model":{"name":"dup-nbsp","baseUrl":%q},"modelProviders":{"openai":[{"id":"dup-nbsp","baseUrl":"http://127.0.0.1:8191/tenant/v1"},{"id":"dup-nbsp","baseUrl":%q}]}}`, wantProvider, wantProvider)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, _, base, ok = ResolveQwenActiveEndpointWithCWD("", "")
+		if !ok || base != wantProvider {
+			t.Fatalf("duplicate provider U+00A0 disambiguation got (%q, %v), want (%q, true)", base, ok, wantProvider)
+		}
+
+		// 3. OPENAI_BASE_URL env preserves trailing U+00A0; whitespace-only provider baseUrl falls through like Qwen 0.29.5.
+		wantEnv := "http://127.0.0.1:8192/tenant/v1\u00A0"
+		if err := os.WriteFile(filepath.Join(qHome, "settings.json"), []byte(`{"model":{"name":"m-env"},"modelProviders":{"openai":[{"id":"m-env","baseUrl":"\u00A0"}]}}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("OPENAI_BASE_URL", wantEnv)
+		_, _, base, ok = ResolveQwenActiveEndpointWithCWD("", "")
+		if !ok || base != wantEnv {
+			t.Fatalf("OPENAI_BASE_URL trailing U+00A0 got (%q, %v), want (%q, true)", base, ok, wantEnv)
+		}
+
+		// 4. ANTHROPIC_BASE_URL env preserves trailing U+00A0.
+		resetEnv()
+		t.Setenv("QWEN_HOME", qHome)
+		wantAnth := "http://127.0.0.1:8193/tenant/v1\u00A0"
+		if err := os.WriteFile(filepath.Join(qHome, "settings.json"), []byte(`{"model":{"name":"m-anth"}}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("QWEN_AUTH_TYPE", "anthropic")
+		t.Setenv("ANTHROPIC_BASE_URL", wantAnth)
+		authType, _, base, ok := ResolveQwenActiveEndpointWithCWD("", "")
+		if !ok || authType != "anthropic" || base != wantAnth {
+			t.Fatalf("ANTHROPIC_BASE_URL trailing U+00A0 got (%q, %q, %v), want (anthropic, %q, true)", authType, base, ok, wantAnth)
+		}
+
+		// 5. security.auth.baseUrl preserves trailing U+00A0 (and skips whitespace-only env).
+		resetEnv()
+		t.Setenv("QWEN_HOME", qHome)
+		wantSec := "http://127.0.0.1:8194/tenant/v1\u00A0"
+		if err := os.WriteFile(filepath.Join(qHome, "settings.json"), []byte(fmt.Sprintf(`{"model":{"name":"m-sec"},"security":{"auth":{"baseUrl":%q}}}`, wantSec)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("OPENAI_BASE_URL", "\uFEFF \u00A0")
+		_, _, base, ok = ResolveQwenActiveEndpointWithCWD("", "")
+		if !ok || base != wantSec {
+			t.Fatalf("security.auth.baseUrl trailing U+00A0 got (%q, %v), want (%q, true)", base, ok, wantSec)
+		}
+	})
 }

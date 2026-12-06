@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"automagik.si/lmark/internal/tasks"
 )
@@ -2222,6 +2223,18 @@ func resolveModelSelectionAuthType(selectedAuthType, resolvedModel string, resol
 	return preferred(candidates).authType, nil
 }
 
+// isQwenStringPresent matches Qwen Code 0.29.5's isValuePresent(value) helper
+// (typeof value === "string" && value.trim() !== ""), treating Unicode whitespace and U+FEFF
+// as blank while allowing callers to preserve the raw value (including trailing U+00A0) verbatim.
+func isQwenStringPresent(s string) bool {
+	for _, r := range s {
+		if r != '\uFEFF' && !unicode.IsSpace(r) {
+			return true
+		}
+	}
+	return false
+}
+
 // ResolveQwenActiveEndpointWithCWD reads effective Qwen settings relative to cwd and resolves the active endpoint.
 func ResolveQwenActiveEndpointWithCWD(requestedModel, cwd string) (authType, modelID, baseURL string, hasBaseURL bool) {
 	settings, _ := LoadEffectiveQwenSettings(cwd)
@@ -2289,22 +2302,22 @@ func ResolveQwenActiveEndpoint(requestedModel string, settings QwenSettings) (au
 			}
 		}
 		if matched != nil {
-			if u := strings.TrimSpace(matched.BaseURL); u != "" {
-				return authType, modelID, u, true
+			if isQwenStringPresent(matched.BaseURL) {
+				return authType, modelID, matched.BaseURL, true
 			}
 		}
 	}
 
 	if baseEnv := qwenAuthEnvBaseURLVar(authType); baseEnv != "" {
 		if rawVal, ok := settings.lookupEnv(baseEnv); ok {
-			if u := strings.TrimSpace(rawVal); u != "" {
-				return authType, modelID, u, true
+			if isQwenStringPresent(rawVal) {
+				return authType, modelID, rawVal, true
 			}
 		}
 	}
 
-	if u := strings.TrimSpace(settings.Security.Auth.BaseURL); u != "" {
-		return authType, modelID, u, true
+	if isQwenStringPresent(settings.Security.Auth.BaseURL) {
+		return authType, modelID, settings.Security.Auth.BaseURL, true
 	}
 	return authType, modelID, "", false
 }

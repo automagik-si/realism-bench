@@ -2,6 +2,7 @@ package runner
 
 import (
 	"bufio"
+	"encoding/base64"
 	"fmt"
 	"math"
 	"net"
@@ -11,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -1938,6 +1940,457 @@ vllm:generation_tokens_total 40000 1700000005000
 		}
 		if got := CanonicalMetricsURL(ResolveExplicitMetricsURL("")); got != "http://127.0.0.1:8080/tenant/metrics?q=end%C2%A0" {
 			t.Fatalf("CanonicalMetricsURL(env) = %q", got)
+		}
+	})
+}
+
+func TestFix12AstraFindings(t *testing.T) {
+	t.Run("Finding 1 (cap): reject >2 MiB truncated Prometheus body while accepting exact 2 MiB", func(t *testing.T) {
+		var hits atomic.Int64
+		// Build a valid exposition slightly over 2 MiB whose 2 MiB byte boundary lands right after '4' in '40000'.
+		targetLine := "vllm:generation_tokens_total 40000\n"
+		prefixMetric := "vllm:prompt_tokens_total 10\n"
+		// Need len(prefixMetric) + len(padding) + len("vllm:generation_tokens_total 4") == maxMetricsBodyBytes
+		padNeeded := int(maxMetricsBodyBytes) - len(prefixMetric) - len("vllm:generation_tokens_total 4")
+		var padBuf strings.Builder
+		padBuf.Grow(padNeeded + 64)
+		for padBuf.Len() < padNeeded {
+			rem := padNeeded - padBuf.Len()
+			if rem == 1 {
+				padBuf.WriteByte('\n')
+			} else {
+				chunk := rem - 2
+				if chunk > 100 {
+					chunk = 100
+				}
+				padBuf.WriteByte('#')
+				padBuf.WriteString(strings.Repeat("x", chunk))
+				padBuf.WriteByte('\n')
+			}
+		}
+		overBody := prefixMetric + padBuf.String()[:padNeeded] + targetLine
+		if int64(len(overBody)) <= maxMetricsBodyBytes {
+			t.Fatalf("test setup error: overBody len=%d <= %d", len(overBody), maxMetricsBodyBytes)
+		}
+		if overBody[maxMetricsBodyBytes-1] != '4' || overBody[maxMetricsBodyBytes] != '0' {
+			t.Fatalf("test setup error: boundary bytes = %q %q, want '4' '0'", overBody[maxMetricsBodyBytes-1], overBody[maxMetricsBodyBytes])
+		}
+
+		// Exact 2 MiB control body.
+		exactMetric := "vllm:prompt_tokens_total 10\nvllm:generation_tokens_total 40000\n"
+		exactPad := int(maxMetricsBodyBytes) - len(exactMetric)
+		exactBody := "#" + strings.Repeat("y", exactPad-2) + "\n" + exactMetric
+		if int64(len(exactBody)) != maxMetricsBodyBytes {
+			t.Fatalf("exactBody len=%d, want %d", len(exactBody), maxMetricsBodyBytes)
+		}
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/exact" {
+				fmt.Fprint(w, exactBody)
+				return
+			}
+			if hits.Add(1) == 1 {
+				fmt.Fprint(w, overBody)
+			} else {
+				fmt.Fprint(w, "vllm:prompt_tokens_total 30\nvllm:generation_tokens_total 40000\n")
+			}
+		}))
+		defer srv.Close()
+
+		before := scrapeVLLMMetrics(srv.URL + "/cap")
+		if before.ok {
+			t.Fatalf("over-limit >2 MiB body must fail scrape, got %+v", before)
+		}
+		after := scrapeVLLMMetrics(srv.URL + "/cap")
+		if !after.ok || after.genTokens != 40000 {
+			t.Fatalf("short after scrape got %+v", after)
+		}
+		now := time.Now()
+		u := CollectUsage(TelemetryOpts{Harness: "custom"}, now, now.Add(time.Second), true, before, after, nil)
+		if u == nil || u.InputTokens != 0 || u.OutputTokens != 0 {
+			t.Fatalf("cap CollectUsage = %+v, want InputTokens=0 OutputTokens=0 (NOT 39996)", u)
+		}
+
+		exactSnap := ScrapeInferenceMetrics(srv.URL + "/exact")
+		if !exactSnap.OK || exactSnap.PromptTokens != 10 || exactSnap.GenTokens != 40000 {
+			t.Fatalf("exact 2 MiB scrape got %+v, want OK=true prompt=10 gen=40000", exactSnap)
+		}
+	})
+
+	t.Run("Finding 2 (rotate): require identical EffectiveURL across redirects and strip userinfo", func(t *testing.T) {
+		var rotHits atomic.Int64
+		var sameHits atomic.Int64
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/rotate":
+				if rotHits.Add(1) == 1 {
+					http.Redirect(w, r, "/tenant/a", http.StatusFound)
+				} else {
+					http.Redirect(w, r, "/tenant/b", http.StatusFound)
+				}
+			case "/consistent":
+				http.Redirect(w, r, "/tenant/same", http.StatusFound)
+			case "/tenant/a":
+				fmt.Fprint(w, "vllm:prompt_tokens_total 10\nvllm:generation_tokens_total 500\n")
+			case "/tenant/b":
+				fmt.Fprint(w, "vllm:prompt_tokens_total 30\nvllm:generation_tokens_total 40500\n")
+			case "/tenant/same":
+				if sameHits.Add(1) == 1 {
+					fmt.Fprint(w, "vllm:prompt_tokens_total 10\nvllm:generation_tokens_total 500\n")
+				} else {
+					fmt.Fprint(w, "vllm:prompt_tokens_total 30\nvllm:generation_tokens_total 600\n")
+				}
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		// Rotating redirect target: /tenant/a vs /tenant/b -> incompatible!
+		s1 := ScrapeInferenceMetrics(srv.URL + "/rotate")
+		s2 := ScrapeInferenceMetrics(srv.URL + "/rotate")
+		if !s1.OK || !s2.OK {
+			t.Fatalf("expected both scrapes OK, got s1=%+v s2=%+v", s1, s2)
+		}
+		if s1.EffectiveURL != srv.URL+"/tenant/a" || s2.EffectiveURL != srv.URL+"/tenant/b" {
+			t.Fatalf("EffectiveURLs = (%q, %q), want (/tenant/a, /tenant/b)", s1.EffectiveURL, s2.EffectiveURL)
+		}
+		if dp, ok := ComputeSnapshotFamilyDelta(s1, s2, false); ok || dp != 0 {
+			t.Fatalf("rotate prompt delta = (%d, %v), want (0, false)", dp, ok)
+		}
+		if dg, ok := ComputeSnapshotFamilyDelta(s1, s2, true); ok || dg != 0 {
+			t.Fatalf("rotate gen delta = (%d, %v), want (0, false)", dg, ok)
+		}
+		v1 := vllmSnapshot{promptTokens: s1.PromptTokens, genTokens: s1.GenTokens, promptSeries: s1.PromptSeries, genSeries: s1.GenSeries, hasPrompt: s1.HasPrompt, hasGen: s1.HasGen, effectiveURL: s1.EffectiveURL, ok: s1.OK}
+		v2 := vllmSnapshot{promptTokens: s2.PromptTokens, genTokens: s2.GenTokens, promptSeries: s2.PromptSeries, genSeries: s2.GenSeries, hasPrompt: s2.HasPrompt, hasGen: s2.HasGen, effectiveURL: s2.EffectiveURL, ok: s2.OK}
+		now := time.Now()
+		u := CollectUsage(TelemetryOpts{Harness: "custom"}, now, now.Add(time.Second), true, v1, v2, nil)
+		if u == nil || u.InputTokens != 0 || u.OutputTokens != 0 {
+			t.Fatalf("rotate CollectUsage = %+v, want InputTokens=0 OutputTokens=0 (NOT 40000)", u)
+		}
+
+		// Control: consistent redirect to /tenant/same -> 20 / 100.
+		c1 := ScrapeInferenceMetrics(srv.URL + "/consistent")
+		c2 := ScrapeInferenceMetrics(srv.URL + "/consistent")
+		if c1.EffectiveURL != srv.URL+"/tenant/same" || c2.EffectiveURL != srv.URL+"/tenant/same" {
+			t.Fatalf("consistent EffectiveURLs = (%q, %q)", c1.EffectiveURL, c2.EffectiveURL)
+		}
+		if dp, ok := ComputeSnapshotFamilyDelta(c1, c2, false); !ok || dp != 20 {
+			t.Fatalf("consistent prompt delta = (%d, %v), want (20, true)", dp, ok)
+		}
+		if dg, ok := ComputeSnapshotFamilyDelta(c1, c2, true); !ok || dg != 100 {
+			t.Fatalf("consistent gen delta = (%d, %v), want (100, true)", dg, ok)
+		}
+
+		// EffectiveURL must never contain userinfo credentials.
+		hostPort := strings.TrimPrefix(srv.URL, "http://")
+		authSnap := ScrapeInferenceMetrics("http://alice:supersecret@" + hostPort + "/tenant/a")
+		if !authSnap.OK {
+			t.Fatalf("auth scrape failed: %+v", authSnap)
+		}
+		if strings.Contains(authSnap.EffectiveURL, "alice") || strings.Contains(authSnap.EffectiveURL, "supersecret") {
+			t.Fatalf("EffectiveURL leaked credentials: %q", authSnap.EffectiveURL)
+		}
+		if authSnap.EffectiveURL != srv.URL+"/tenant/a" {
+			t.Fatalf("EffectiveURL = %q, want %q", authSnap.EffectiveURL, srv.URL+"/tenant/a")
+		}
+	})
+
+	t.Run("Finding 3 (redirectpct): Transport.RoundTrip bypasses net/url Location pre-parse for lone percent", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+
+		var mu sync.Mutex
+		var seenURIs []string
+		var targetHits atomic.Int64
+		go func() {
+			for {
+				conn, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				go func(c net.Conn) {
+					defer c.Close()
+					br := bufio.NewReader(c)
+					reqLine, err := br.ReadString('\n')
+					if err != nil {
+						return
+					}
+					parts := strings.Fields(reqLine)
+					if len(parts) < 2 {
+						return
+					}
+					reqTarget := parts[1]
+					for {
+						line, err := br.ReadString('\n')
+						if err != nil || strings.TrimRight(line, "\r\n") == "" {
+							break
+						}
+					}
+					mu.Lock()
+					seenURIs = append(seenURIs, reqTarget)
+					mu.Unlock()
+					switch reqTarget {
+					case "/tenant/start":
+						fmt.Fprint(c, "HTTP/1.1 302 Found\r\nLocation: 100%ready%2Fblue\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+					case "/tenant/100%ready%2Fblue":
+						n := targetHits.Add(1)
+						body := fmt.Sprintf("vllm:prompt_tokens_total %d\nvllm:generation_tokens_total %d\n", 10+(n-1)*20, 500+(n-1)*100)
+						fmt.Fprintf(c, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(body), body)
+					default:
+						fmt.Fprint(c, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+					}
+				}(conn)
+			}
+		}()
+
+		srvURL := "http://" + ln.Addr().String()
+		s1 := ScrapeInferenceMetrics(srvURL + "/tenant/start")
+		s2 := ScrapeInferenceMetrics(srvURL + "/tenant/start")
+		if !s1.OK || !s2.OK {
+			t.Fatalf("redirectpct scrapes failed: s1=%+v s2=%+v", s1, s2)
+		}
+		if s1.EffectiveURL != srvURL+"/tenant/100%ready%2Fblue" || s2.EffectiveURL != srvURL+"/tenant/100%ready%2Fblue" {
+			t.Fatalf("redirectpct EffectiveURLs = (%q, %q)", s1.EffectiveURL, s2.EffectiveURL)
+		}
+		if dp, ok := ComputeSnapshotFamilyDelta(s1, s2, false); !ok || dp != 20 {
+			t.Fatalf("redirectpct prompt delta = (%d, %v), want (20, true)", dp, ok)
+		}
+		if dg, ok := ComputeSnapshotFamilyDelta(s1, s2, true); !ok || dg != 100 {
+			t.Fatalf("redirectpct gen delta = (%d, %v), want (100, true)", dg, ok)
+		}
+		mu.Lock()
+		gotURIs := append([]string(nil), seenURIs...)
+		mu.Unlock()
+		wantURIs := []string{"/tenant/start", "/tenant/100%ready%2Fblue", "/tenant/start", "/tenant/100%ready%2Fblue"}
+		if strings.Join(gotURIs, ",") != strings.Join(wantURIs, ",") {
+			t.Fatalf("redirectpct wire URIs = %v, want %v", gotURIs, wantURIs)
+		}
+	})
+
+	t.Run("Finding 4 (auth): Basic Auth on // and / paths with strict authority-scoped redirect forwarding", func(t *testing.T) {
+		wantAuth := "Basic " + base64.StdEncoding.EncodeToString([]byte("user:p@ss:1"))
+
+		// Listener 2 (different authority / port) MUST NOT receive Authorization on cross-authority redirect.
+		ln2, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln2.Close()
+		var mu2 sync.Mutex
+		var ln2AuthHeaders []string
+		go func() {
+			for {
+				conn, err := ln2.Accept()
+				if err != nil {
+					return
+				}
+				go func(c net.Conn) {
+					defer c.Close()
+					br := bufio.NewReader(c)
+					if _, err := br.ReadString('\n'); err != nil {
+						return
+					}
+					auth := ""
+					for {
+						line, err := br.ReadString('\n')
+						if err != nil || strings.TrimRight(line, "\r\n") == "" {
+							break
+						}
+						if strings.HasPrefix(strings.ToLower(line), "authorization:") {
+							auth = strings.TrimSpace(line[len("authorization:"):])
+						}
+					}
+					mu2.Lock()
+					ln2AuthHeaders = append(ln2AuthHeaders, auth)
+					mu2.Unlock()
+					body := "vllm:prompt_tokens_total 77\nvllm:generation_tokens_total 88\n"
+					fmt.Fprintf(c, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(body), body)
+				}(conn)
+			}
+		}()
+		srv2Host := ln2.Addr().String()
+
+		// Listener 1 requires Basic Auth on //tenant/metrics, /tenant/metrics, and //tenant/counters.
+		ln1, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln1.Close()
+		srv1Host := ln1.Addr().String()
+		var hits1 atomic.Int64
+		go func() {
+			for {
+				conn, err := ln1.Accept()
+				if err != nil {
+					return
+				}
+				go func(c net.Conn) {
+					defer c.Close()
+					br := bufio.NewReader(c)
+					reqLine, err := br.ReadString('\n')
+					if err != nil {
+						return
+					}
+					parts := strings.Fields(reqLine)
+					if len(parts) < 2 {
+						return
+					}
+					reqTarget := parts[1]
+					auth := ""
+					for {
+						line, err := br.ReadString('\n')
+						if err != nil || strings.TrimRight(line, "\r\n") == "" {
+							break
+						}
+						if strings.HasPrefix(strings.ToLower(line), "authorization:") {
+							auth = strings.TrimSpace(line[len("authorization:"):])
+						}
+					}
+					switch reqTarget {
+					case "//start-cross":
+						fmt.Fprintf(c, "HTTP/1.1 302 Found\r\nLocation: http://%s//target\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", srv2Host)
+						return
+					case "//tenant/start-rel":
+						fmt.Fprint(c, "HTTP/1.1 302 Found\r\nLocation: counters\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+						return
+					case "//tenant/start-abs":
+						fmt.Fprintf(c, "HTTP/1.1 302 Found\r\nLocation: http://%s//tenant/counters\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", srv1Host)
+						return
+					}
+					if auth != wantAuth {
+						fmt.Fprint(c, "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+						return
+					}
+					n := hits1.Add(1)
+					body := fmt.Sprintf("vllm:prompt_tokens_total %d\nvllm:generation_tokens_total %d\n", n*20, n*100)
+					fmt.Fprintf(c, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(body), body)
+				}(conn)
+			}
+		}()
+
+		rawWithAuth := "http://user:p%40ss%3A1@" + srv1Host + "//tenant/metrics"
+		// CanonicalMetricsURL preserves userinfo for scraping; RedactMetricsURL strips it for storage.
+		canon := CanonicalMetricsURL(rawWithAuth)
+		if !strings.Contains(canon, "user:p%40ss%3A1@") {
+			t.Fatalf("CanonicalMetricsURL dropped userinfo: %q", canon)
+		}
+		redacted := RedactMetricsURL(rawWithAuth)
+		if redacted != "http://"+srv1Host+"//tenant/metrics" {
+			t.Fatalf("RedactMetricsURL = %q, want %q", redacted, "http://"+srv1Host+"//tenant/metrics")
+		}
+
+		// Double-slash direct auth + single-slash direct auth + same-authority relative & absolute redirects.
+		for _, u := range []string{
+			canon,
+			"http://user:p%40ss%3A1@" + srv1Host + "/tenant/metrics",
+			"http://user:p%40ss%3A1@" + srv1Host + "//tenant/start-rel",
+			"http://user:p%40ss%3A1@" + srv1Host + "//tenant/start-abs",
+		} {
+			snap := ScrapeInferenceMetrics(u)
+			if !snap.OK || snap.GenTokens <= 0 {
+				t.Fatalf("auth scrape %q failed: %+v", u, snap)
+			}
+			if strings.Contains(snap.EffectiveURL, "user") || strings.Contains(snap.EffectiveURL, "ss") {
+				t.Fatalf("EffectiveURL leaked credentials: %q", snap.EffectiveURL)
+			}
+		}
+
+		// Missing credentials must fail with 401.
+		if snap := ScrapeInferenceMetrics("http://" + srv1Host + "//tenant/metrics"); snap.OK {
+			t.Fatalf("unauthenticated scrape unexpectedly succeeded: %+v", snap)
+		}
+
+		// Cross-authority redirect MUST NOT forward Authorization header to srv2Host.
+		crossSnap := ScrapeInferenceMetrics("http://user:p%40ss%3A1@" + srv1Host + "//start-cross")
+		if !crossSnap.OK || crossSnap.GenTokens != 88 {
+			t.Fatalf("cross-authority redirect scrape failed: %+v", crossSnap)
+		}
+		mu2.Lock()
+		gotAuth2 := append([]string(nil), ln2AuthHeaders...)
+		mu2.Unlock()
+		if len(gotAuth2) != 1 || gotAuth2[0] != "" {
+			t.Fatalf("cross-authority redirect leaked Authorization header to second authority: %q", gotAuth2)
+		}
+	})
+
+	t.Run("Finding 5 (early): consume RFC 9110 1xx interim responses on // paths with bounded cap", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+
+		var single1xxHits atomic.Int64
+		go func() {
+			for {
+				conn, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				go func(c net.Conn) {
+					defer c.Close()
+					br := bufio.NewReader(c)
+					reqLine, err := br.ReadString('\n')
+					if err != nil {
+						return
+					}
+					parts := strings.Fields(reqLine)
+					if len(parts) < 2 {
+						return
+					}
+					reqTarget := parts[1]
+					for {
+						line, err := br.ReadString('\n')
+						if err != nil || strings.TrimRight(line, "\r\n") == "" {
+							break
+						}
+					}
+					switch reqTarget {
+					case "//tenant/metrics":
+						n := single1xxHits.Add(1)
+						body := fmt.Sprintf("vllm:prompt_tokens_total %d\nvllm:generation_tokens_total %d\n", (n-1)*20, (n-1)*100)
+						fmt.Fprintf(c, "HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(body), body)
+					case "//tenant/multi":
+						body := "vllm:prompt_tokens_total 15\nvllm:generation_tokens_total 45\n"
+						fmt.Fprintf(c, "HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\nHTTP/1.1 102 Processing\r\n\r\nHTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(body), body)
+					case "//tenant/excess":
+						for i := 0; i < 6; i++ {
+							fmt.Fprint(c, "HTTP/1.1 103 Early Hints\r\nLink: </loop.css>; rel=preload\r\n\r\n")
+						}
+						body := "vllm:prompt_tokens_total 99\nvllm:generation_tokens_total 99\n"
+						fmt.Fprintf(c, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(body), body)
+					default:
+						fmt.Fprint(c, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+					}
+				}(conn)
+			}
+		}()
+
+		srvURL := "http://" + ln.Addr().String()
+		s1 := ScrapeInferenceMetrics(srvURL + "//tenant/metrics")
+		s2 := ScrapeInferenceMetrics(srvURL + "//tenant/metrics")
+		if !s1.OK || !s2.OK {
+			t.Fatalf("103 Early Hints scrapes failed: s1=%+v s2=%+v", s1, s2)
+		}
+		if dp, ok := ComputeSnapshotFamilyDelta(s1, s2, false); !ok || dp != 20 {
+			t.Fatalf("103 Early Hints prompt delta = (%d, %v), want (20, true)", dp, ok)
+		}
+		if dg, ok := ComputeSnapshotFamilyDelta(s1, s2, true); !ok || dg != 100 {
+			t.Fatalf("103 Early Hints gen delta = (%d, %v), want (100, true)", dg, ok)
+		}
+
+		multi := ScrapeInferenceMetrics(srvURL + "//tenant/multi")
+		if !multi.OK || multi.PromptTokens != 15 || multi.GenTokens != 45 {
+			t.Fatalf("multi 1xx scrape got %+v, want OK=true 15/45", multi)
+		}
+
+		excess := ScrapeInferenceMetrics(srvURL + "//tenant/excess")
+		if excess.OK {
+			t.Fatalf("excess (>5) 1xx responses should fail cleanly, got %+v", excess)
 		}
 	})
 }
