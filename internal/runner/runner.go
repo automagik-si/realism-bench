@@ -104,11 +104,16 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 		hVer = info.Version
 	}
 
+	effort := strings.TrimSpace(req.Effort)
+	if len(harness.DefaultEfforts(req.Harness)) == 0 {
+		effort = ""
+	}
+
 	argv, err := harness.BuildCommand(harness.LaunchOpts{
 		Harness:    req.Harness,
 		Profile:    req.Profile,
 		Model:      req.Model,
-		Effort:     req.Effort,
+		Effort:     effort,
 		Yolo:       req.Yolo,
 		Headless:   req.Headless,
 		Prompt:     req.Task.Prompt,
@@ -140,7 +145,7 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 		ModelAliases:    modelAliases,
 		ProducingRoute:  producingRoute,
 		IsLocal:         hintLocal,
-		Effort:          req.Effort,
+		Effort:          effort,
 		StartedAt:       time.Now().UTC(),
 		Hardware:        hw,
 		Recipe:          req.Recipe,
@@ -211,7 +216,7 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 			User:       req.User,
 			Harness:    req.Harness,
 			Model:      modelLabel,
-			Effort:     req.Effort,
+			Effort:     effort,
 			RunID:      runID,
 			DisableHUD: req.DisableHUD,
 			Env:        env,

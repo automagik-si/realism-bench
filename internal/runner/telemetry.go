@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"automagik.si/lmark/internal/harness"
 	"automagik.si/lmark/internal/runstore"
 )
 
@@ -379,8 +380,8 @@ func DetectLocalEndpoint(opts TelemetryOpts) (bool, string) {
 			}
 		}
 		if h == "qwen" || h == "qwen-code" {
-			if mURL, ok := detectQwenLocalMetricsURL(opts.Model); ok {
-				return true, mURL
+			if baseURL, ok := findQwenBaseURL(opts.Model); ok && isLocalBaseURL(baseURL) {
+				return true, deriveMetricsURL(baseURL)
 			}
 		}
 		return true, ""
@@ -396,9 +397,10 @@ func DetectLocalEndpoint(opts TelemetryOpts) (bool, string) {
 		}
 	}
 	if h == "qwen" || h == "qwen-code" {
-		if mURL, ok := detectQwenLocalMetricsURL(opts.Model); ok {
-			return true, mURL
+		if baseURL, ok := findQwenBaseURL(opts.Model); ok && isLocalBaseURL(baseURL) {
+			return true, deriveMetricsURL(baseURL)
 		}
+		return false, ""
 	}
 	return false, ""
 }
@@ -426,8 +428,8 @@ func findOmpProfileBaseURL(profile string) (string, bool) {
 	return "", false
 }
 
-func qwenHomeDir() (string, error) {
-	if v := strings.TrimSpace(os.Getenv("QWEN_HOME")); v != "" {
+func qwenRuntimeDir() (string, error) {
+	if v := strings.TrimSpace(os.Getenv("QWEN_RUNTIME_DIR")); v != "" {
 		return v, nil
 	}
 	home, err := os.UserHomeDir()
@@ -437,76 +439,61 @@ func qwenHomeDir() (string, error) {
 	return filepath.Join(home, ".qwen"), nil
 }
 
-func detectQwenLocalMetricsURL(model string) (string, bool) {
-	if baseURL := strings.TrimSpace(os.Getenv("OPENAI_BASE_URL")); baseURL != "" {
-		if isLocalBaseURL(baseURL) {
-			return deriveMetricsURL(baseURL), true
-		}
+// findQwenBaseURL resolves Qwen Code's effective API baseUrl matching QwenLM/qwen-code's
+// modelConfigResolver order: matched modelProviders[authType] entry first, then OPENAI_BASE_URL
+// only when no matched provider supplied a baseUrl and authType is openai/openai-responses.
+func findQwenBaseURL(optsModel string) (string, bool) {
+	authType := strings.TrimSpace(os.Getenv("QWEN_AUTH_TYPE"))
+	if authType == "" {
+		authType = "openai"
 	}
-	if baseURL, ok := findQwenSettingsBaseURL(model); ok && isLocalBaseURL(baseURL) {
-		return deriveMetricsURL(baseURL), true
-	}
-	return "", false
-}
+	settings, _ := harness.ReadQwenSettings()
 
-func findQwenSettingsBaseURL(model string) (string, bool) {
-	settingsPath := strings.TrimSpace(os.Getenv("QWEN_SETTINGS_PATH"))
-	if settingsPath == "" {
-		qh, err := qwenHomeDir()
-		if err != nil {
-			return "", false
-		}
-		settingsPath = filepath.Join(qh, "settings.json")
+	model := strings.TrimSpace(optsModel)
+	if model == "" {
+		model = strings.TrimSpace(settings.Model.Name)
 	}
-	raw, err := os.ReadFile(settingsPath)
-	if err != nil {
-		return "", false
+	if model == "" && (authType == "openai" || authType == "openai-responses") {
+		model = strings.TrimSpace(os.Getenv("OPENAI_MODEL"))
 	}
-	var cfg struct {
-		ModelProviders struct {
-			OpenAI []struct {
-				ID           string `json:"id"`
-				BaseURL      string `json:"baseUrl"`
-				BaseURLSnake string `json:"base_url"`
-			} `json:"openai"`
-		} `json:"modelProviders"`
-	}
-	if json.Unmarshal(raw, &cfg) != nil {
-		return "", false
-	}
-	entries := cfg.ModelProviders.OpenAI
-	if len(entries) == 0 {
-		return "", false
-	}
-	entryURL := func(i int) string {
-		if u := strings.TrimSpace(entries[i].BaseURL); u != "" {
-			return u
-		}
-		return strings.TrimSpace(entries[i].BaseURLSnake)
-	}
-	want := strings.TrimSpace(model)
-	if want != "" {
-		for i, e := range entries {
-			if strings.TrimSpace(e.ID) == want {
-				if u := entryURL(i); u != "" {
-					return u, true
+
+	if entries := settings.ModelProviders[authType]; len(entries) > 0 && model != "" {
+		candidates := []string{model}
+		lowerModel := strings.ToLower(model)
+		for _, pfx := range []string{"local/", "ollama/", "vllm/", "mlx/", "lmstudio/"} {
+			if strings.HasPrefix(lowerModel, pfx) {
+				if stripped := strings.TrimSpace(model[len(pfx):]); stripped != "" {
+					candidates = append(candidates, stripped)
 				}
+				break
 			}
 		}
-		// Fallback when opts.Model carries a "local/" prefix while settings.json stores the bare ID.
-		if trimmed := strings.TrimPrefix(want, "local/"); trimmed != want {
-			for i, e := range entries {
-				if strings.TrimSpace(e.ID) == trimmed {
-					if u := entryURL(i); u != "" {
+		for _, cand := range candidates {
+			for _, e := range entries {
+				if strings.TrimSpace(e.ID) == cand {
+					if u := strings.TrimSpace(e.BaseURL); u != "" {
 						return u, true
 					}
+					goto envFallback
+				}
+			}
+		}
+		for _, cand := range candidates {
+			for _, e := range entries {
+				if strings.EqualFold(strings.TrimSpace(e.ID), cand) {
+					if u := strings.TrimSpace(e.BaseURL); u != "" {
+						return u, true
+					}
+					goto envFallback
 				}
 			}
 		}
 	}
-	if want == "" || len(entries) == 1 {
-		if u := entryURL(0); u != "" {
-			return u, true
+
+envFallback:
+	if authType == "openai" || authType == "openai-responses" {
+		if envURL := strings.TrimSpace(os.Getenv("OPENAI_BASE_URL")); envURL != "" {
+			return envURL, true
 		}
 	}
 	return "", false
@@ -1192,30 +1179,74 @@ func encodeQwenDir(workDir string) string {
 	return b.String()
 }
 
+func canonicalizePath(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		abs = filepath.Clean(p)
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		return filepath.Clean(resolved)
+	}
+	return filepath.Clean(abs)
+}
+
+func canonicalWorkDirs(workDir string) []string {
+	clean := filepath.Clean(workDir)
+	abs, err := filepath.Abs(clean)
+	if err != nil {
+		abs = clean
+	}
+	out := []string{abs}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		resolved = filepath.Clean(resolved)
+		if resolved != abs {
+			out = append(out, resolved)
+		}
+	}
+	return out
+}
+
 // findQwenSessionFiles locates top-level Qwen Code chat JSONL files and nested subagent JSONL
-// files under ~/.qwen/projects/<encoded>/ created/modified during [startedAt, endedAt].
+// files under <qwenRuntimeDir>/projects/<encoded>/ created/modified during [startedAt, endedAt].
 func findQwenSessionFiles(workDir string, startedAt, endedAt time.Time) (topFiles, subagentFiles []string) {
 	if strings.TrimSpace(workDir) == "" {
 		return nil, nil
 	}
-	qh, err := qwenHomeDir()
+	runtimeDir, err := qwenRuntimeDir()
 	if err != nil {
 		return nil, nil
 	}
-	base := filepath.Join(qh, "projects")
-	cleanWork := filepath.Clean(workDir)
-	encoded := encodeQwenDir(cleanWork)
+	projectsDir := filepath.Join(runtimeDir, "projects")
+	canonDirs := canonicalWorkDirs(workDir)
 
-	candidates, _ := filepath.Glob(filepath.Join(base, encoded, "chats", "*.jsonl"))
+	var candidates []string
+	seenCand := map[string]bool{}
+	addMatches := func(pattern string) {
+		matches, _ := filepath.Glob(pattern)
+		for _, m := range matches {
+			if !seenCand[m] {
+				seenCand[m] = true
+				candidates = append(candidates, m)
+			}
+		}
+	}
+	for _, d := range canonDirs {
+		addMatches(filepath.Join(projectsDir, encodeQwenDir(d), "chats", "*.jsonl"))
+	}
 	if len(candidates) == 0 {
+		cleanWork := canonDirs[0]
 		runDir := filepath.Dir(cleanWork)
 		runSlug := filepath.Base(runDir)
 		taskSlug := filepath.Base(filepath.Dir(runDir))
 		if taskSlug != "" && taskSlug != "." && taskSlug != "/" && runSlug != "" && runSlug != "." && runSlug != "/" {
-			candidates, _ = filepath.Glob(filepath.Join(base, "*"+taskSlug+"-"+runSlug+"*", "chats", "*.jsonl"))
+			addMatches(filepath.Join(projectsDir, "*"+taskSlug+"-"+runSlug+"*", "chats", "*.jsonl"))
 		}
 		if len(candidates) == 0 && runSlug != "" && runSlug != "." && runSlug != "/" {
-			candidates, _ = filepath.Glob(filepath.Join(base, "*"+runSlug+"*", "chats", "*.jsonl"))
+			addMatches(filepath.Join(projectsDir, "*"+runSlug+"*", "chats", "*.jsonl"))
 		}
 	}
 	sort.Strings(candidates)
@@ -1232,7 +1263,8 @@ func findQwenSessionFiles(workDir string, startedAt, endedAt time.Time) (topFile
 		if err != nil || st.IsDir() || st.ModTime().Before(winStart) || st.ModTime().After(winEnd) {
 			continue
 		}
-		if !qwenSessionMatchesCWD(fp, cleanWork) {
+		matched, err := qwenFileMatchesWorkDir(fp, canonDirs)
+		if err != nil || !matched {
 			continue
 		}
 		seenTop[fp] = true
@@ -1259,14 +1291,28 @@ func findQwenSessionFiles(workDir string, startedAt, endedAt time.Time) (topFile
 	return topFiles, subagentFiles
 }
 
-func qwenSessionMatchesCWD(fp, cleanWork string) bool {
+// qwenFileMatchesWorkDir requires positive workspace evidence: at least one JSONL record carries a
+// non-empty cwd matching canonWorkDirs, and no record carries a conflicting cwd.
+func qwenFileMatchesWorkDir(fp string, canonWorkDirs []string) (bool, error) {
 	f, err := os.Open(fp)
 	if err != nil {
-		return false
+		return false, err
 	}
 	defer f.Close()
+
+	want := make(map[string]bool, len(canonWorkDirs))
+	for _, d := range canonWorkDirs {
+		if d != "" {
+			want[filepath.Clean(d)] = true
+		}
+	}
+	if len(want) == 0 {
+		return false, nil
+	}
+
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	matched := false
 	for sc.Scan() {
 		var rec struct {
 			CWD string `json:"cwd"`
@@ -1274,15 +1320,29 @@ func qwenSessionMatchesCWD(fp, cleanWork string) bool {
 		if json.Unmarshal(sc.Bytes(), &rec) != nil {
 			continue
 		}
-		if strings.TrimSpace(rec.CWD) != "" {
-			return filepath.Clean(rec.CWD) == cleanWork
+		cwd := strings.TrimSpace(rec.CWD)
+		if cwd == "" {
+			continue
+		}
+		canonCWD := canonicalizePath(cwd)
+		absCWD, err := filepath.Abs(cwd)
+		if err != nil {
+			absCWD = filepath.Clean(cwd)
+		}
+		if want[canonCWD] || want[filepath.Clean(absCWD)] {
+			matched = true
+		} else {
+			return false, nil
 		}
 	}
-	return true
+	if err := sc.Err(); err != nil {
+		return false, err
+	}
+	return matched, nil
 }
 
 // parseQwenSessionUsage reads Qwen Code assistant usageMetadata across top-level and subagent
-// JSONL files, deduplicating by uuid and avoiding cached-token double counting.
+// JSONL files, deduplicating by uuid and preserving totalTokenCount-only records.
 func parseQwenSessionUsage(workDir string, startedAt, endedAt time.Time) *runstore.UsageInfo {
 	topFiles, subFiles := findQwenSessionFiles(workDir, startedAt, endedAt)
 	allFiles := append(append([]string{}, topFiles...), subFiles...)
@@ -1330,7 +1390,7 @@ func parseQwenSessionUsage(workDir string, startedAt, endedAt time.Time) *runsto
 			if u == nil {
 				continue
 			}
-			if u.PromptTokenCount == 0 && u.CandidatesTokenCount == 0 && u.ThoughtsTokenCount == 0 && u.CachedContentTokenCount == 0 && u.TotalTokenCount == 0 {
+			if u.PromptTokenCount <= 0 && u.CandidatesTokenCount <= 0 && u.ThoughtsTokenCount <= 0 && u.CachedContentTokenCount <= 0 && u.TotalTokenCount <= 0 {
 				continue
 			}
 			if rec.UUID != "" {
@@ -1348,17 +1408,33 @@ func parseQwenSessionUsage(workDir string, startedAt, endedAt time.Time) *runsto
 			if uncached < 0 {
 				uncached = 0
 			}
+			candidates := u.CandidatesTokenCount
+			if candidates < 0 {
+				candidates = 0
+			}
+			thoughts := u.ThoughtsTokenCount
+			if thoughts < 0 {
+				thoughts = 0
+			}
 			out.InputTokens += uncached
 			out.CachedInputTokens += cached
-			out.OutputTokens += u.CandidatesTokenCount
-			out.ReasoningTokens += u.ThoughtsTokenCount
+			out.OutputTokens += candidates
+			out.ReasoningTokens += thoughts
+
+			recTotal := u.TotalTokenCount
+			if recTotal <= 0 {
+				recTotal = uncached + cached + candidates
+			}
+			out.TotalTokens += recTotal
 		}
 		_ = f.Close()
 	}
 	if !matched {
 		return nil
 	}
-	out.TotalTokens = out.InputTokens + out.CachedInputTokens + out.OutputTokens
+	if out.TotalTokens == 0 {
+		out.TotalTokens = out.InputTokens + out.CachedInputTokens + out.OutputTokens
+	}
 	return &out
 }
 
@@ -1622,9 +1698,11 @@ func parseQwenOrchestration(workDir string, startedAt, endedAt time.Time) *runst
 	seenUUID := map[string]bool{}
 
 	type qwenRecord struct {
-		Type    string `json:"type"`
-		UUID    string `json:"uuid"`
-		Message struct {
+		Type       string `json:"type"`
+		UUID       string `json:"uuid"`
+		AgentRunID string `json:"agentRunId"`
+		AgentRound int    `json:"agentRound"`
+		Message    struct {
 			Parts []struct {
 				FunctionCall *struct {
 					Name string          `json:"name"`
@@ -1677,6 +1755,10 @@ func parseQwenOrchestration(workDir string, startedAt, endedAt time.Time) *runst
 		_ = f.Close()
 	}
 
+	type childRoundKey struct {
+		runID string
+		round int
+	}
 	for _, fp := range subFiles {
 		f, err := os.Open(fp)
 		if err != nil {
@@ -1684,9 +1766,21 @@ func parseQwenOrchestration(workDir string, startedAt, endedAt time.Time) *runst
 		}
 		sc := bufio.NewScanner(f)
 		sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
+		roundCalls := map[childRoundKey]int{}
+		consecCalls := 0
+		flushConsec := func() {
+			if consecCalls >= 2 {
+				out.ParallelToolBatches++
+			}
+			consecCalls = 0
+		}
 		for sc.Scan() {
 			var rec qwenRecord
-			if json.Unmarshal(sc.Bytes(), &rec) != nil || rec.Type != "assistant" {
+			if json.Unmarshal(sc.Bytes(), &rec) != nil {
+				continue
+			}
+			if rec.Type != "assistant" {
+				flushConsec()
 				continue
 			}
 			if rec.UUID != "" {
@@ -1695,14 +1789,26 @@ func parseQwenOrchestration(workDir string, startedAt, endedAt time.Time) *runst
 				}
 				seenUUID[rec.UUID] = true
 			}
-			inTurn := 0
+			inRec := 0
 			for _, part := range rec.Message.Parts {
 				if part.FunctionCall != nil {
-					inTurn++
+					inRec++
 					out.ToolCallsTotal++
 				}
 			}
-			if inTurn >= 2 {
+			if inRec == 0 {
+				continue
+			}
+			if rec.AgentRound > 0 {
+				flushConsec()
+				roundCalls[childRoundKey{runID: rec.AgentRunID, round: rec.AgentRound}] += inRec
+			} else {
+				consecCalls += inRec
+			}
+		}
+		flushConsec()
+		for _, count := range roundCalls {
+			if count >= 2 {
 				out.ParallelToolBatches++
 			}
 		}

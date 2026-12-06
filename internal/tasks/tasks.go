@@ -3,6 +3,7 @@ package tasks
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -19,6 +20,8 @@ const (
 	DefaultSuiteVersion = "1.0"
 	SuiteVersionV1      = "1.0"
 	SuiteVersionV2      = "2.0"
+
+	maxStarterFileBytes = 4 << 20 // 4 MiB cap for starter template reads
 )
 
 // NormalizeSuiteVersion canonicalizes user-provided suite version strings ("1", "v1.0", "2", "v2.0")
@@ -303,7 +306,8 @@ func (t Task) CopyStarter(workDir string) error {
 
 // ReadStarterFile reads a file at relPath from the task's starter template,
 // checking the on-disk starter directory first (when t.Dir is set, matching CopyStarter)
-// and falling back to the embedded BuiltinFS.
+// and falling back to the embedded BuiltinFS. On-disk reads are confined via os.OpenRoot,
+// require regular files (no symlinks/FIFOs/devices), and enforce maxStarterFileBytes.
 func (t Task) ReadStarterFile(relPath string) ([]byte, error) {
 	clean, err := validateStarterRelPath(relPath)
 	if err != nil {
@@ -314,13 +318,20 @@ func (t Task) ReadStarterFile(relPath string) ([]byte, error) {
 	}
 	if t.Dir != "" {
 		starterRoot := filepath.Clean(filepath.Join(t.Dir, t.StarterDir))
-		if st, err := os.Stat(starterRoot); err == nil && st.IsDir() {
-			target := filepath.Clean(filepath.Join(starterRoot, filepath.FromSlash(clean)))
-			rel, err := filepath.Rel(starterRoot, target)
-			if err != nil || rel == "" || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-				return nil, fmt.Errorf("starter path %q escapes starter directory", relPath)
+		st, err := os.Stat(starterRoot)
+		if err == nil {
+			if !st.IsDir() {
+				return nil, fmt.Errorf("starter directory %q is not a directory", starterRoot)
 			}
-			return os.ReadFile(target)
+			root, err := os.OpenRoot(starterRoot)
+			if err != nil {
+				return nil, err
+			}
+			defer root.Close()
+			return readRegularFileInRoot(root, filepath.FromSlash(clean), maxStarterFileBytes)
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, err
 		}
 	}
 	if bFS := builtintasks.BuiltinFS(); bFS != nil {
@@ -328,11 +339,68 @@ func (t Task) ReadStarterFile(relPath string) ([]byte, error) {
 		if embRoot != "" && embRoot != "." && embRoot != ".." && !strings.HasPrefix(embRoot, "../") {
 			embPath := path.Clean(path.Join(embRoot, clean))
 			if strings.HasPrefix(embPath, embRoot+"/") {
-				return fs.ReadFile(bFS, embPath)
+				return readBoundedFSFile(bFS, embPath, maxStarterFileBytes)
 			}
 		}
 	}
 	return nil, os.ErrNotExist
+}
+
+func readRegularFileInRoot(root *os.Root, relPath string, maxBytes int64) ([]byte, error) {
+	fi, err := root.Lstat(relPath)
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("starter file %q is not a regular file", relPath)
+	}
+	if fi.Size() > maxBytes {
+		return nil, fmt.Errorf("starter file %q exceeds %d byte limit (%d bytes)", relPath, maxBytes, fi.Size())
+	}
+	f, err := root.Open(relPath)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	fi2, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !fi2.Mode().IsRegular() || !os.SameFile(fi, fi2) {
+		return nil, fmt.Errorf("starter file %q changed or is not a regular file", relPath)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("starter file %q exceeds %d byte limit", relPath, maxBytes)
+	}
+	return data, nil
+}
+
+func readBoundedFSFile(fsys fs.FS, name string, maxBytes int64) ([]byte, error) {
+	f, err := fsys.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	if fi, err := f.Stat(); err == nil {
+		if !fi.Mode().IsRegular() {
+			return nil, fmt.Errorf("starter file %q is not a regular file", name)
+		}
+		if fi.Size() > maxBytes {
+			return nil, fmt.Errorf("starter file %q exceeds %d byte limit (%d bytes)", name, maxBytes, fi.Size())
+		}
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("starter file %q exceeds %d byte limit", name, maxBytes)
+	}
+	return data, nil
 }
 
 func validateStarterRelPath(relPath string) (string, error) {

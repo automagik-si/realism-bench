@@ -105,6 +105,8 @@ func DefaultEfforts(harnessID string) []string {
 		return []string{"low", "medium", "high", "xhigh", "max", "ultra"}
 	case "claude":
 		return []string{"low", "medium", "high", "max"}
+	case "qwen", "qwen-code":
+		return nil
 	default:
 		return []string{"low", "medium", "high", "xhigh"}
 	}
@@ -528,43 +530,16 @@ func detectQwenModels() []ModelOption {
 		out = append(out, ModelOption{ID: id, Label: label})
 	}
 
-	settingsPath := strings.TrimSpace(os.Getenv("QWEN_SETTINGS_PATH"))
-	if settingsPath == "" {
-		if qwenHome := strings.TrimSpace(os.Getenv("QWEN_HOME")); qwenHome != "" {
-			settingsPath = filepath.Join(qwenHome, "settings.json")
-		} else if home, err := os.UserHomeDir(); err == nil {
-			settingsPath = filepath.Join(home, ".qwen", "settings.json")
+	if cfg, err := ReadQwenSettings(); err == nil {
+		authType := strings.TrimSpace(os.Getenv("QWEN_AUTH_TYPE"))
+		if authType == "" {
+			authType = "openai"
 		}
-	}
-	if settingsPath != "" {
-		if raw, err := os.ReadFile(settingsPath); err == nil {
-			var cfg struct {
-				ModelProviders struct {
-					OpenAI []struct {
-						ID   string `json:"id"`
-						Name string `json:"name"`
-					} `json:"openai"`
-				} `json:"modelProviders"`
-				Model json.RawMessage `json:"model"`
-			}
-			if json.Unmarshal(raw, &cfg) == nil {
-				for _, m := range cfg.ModelProviders.OpenAI {
-					add(m.ID, m.Name)
-				}
-				if len(cfg.Model) > 0 {
-					var mObj struct {
-						Name string `json:"name"`
-					}
-					if json.Unmarshal(cfg.Model, &mObj) == nil && mObj.Name != "" {
-						add(mObj.Name, "")
-					} else {
-						var mStr string
-						if json.Unmarshal(cfg.Model, &mStr) == nil && mStr != "" {
-							add(mStr, "")
-						}
-					}
-				}
-			}
+		for _, m := range cfg.ModelProviders[authType] {
+			add(m.ID, m.Name)
+		}
+		if cfg.Model.Name != "" {
+			add(cfg.Model.Name, "")
 		}
 	}
 
@@ -783,24 +758,25 @@ func BuildCommand(opts LaunchOpts) ([]string, error) {
 		return args, nil
 
 	case "qwen", "qwen-code":
+		if opts.Headless && strings.TrimSpace(opts.Prompt) == "" {
+			return nil, fmt.Errorf("qwen headless mode requires a prompt")
+		}
 		args := []string{"qwen"}
 		authType := strings.TrimSpace(os.Getenv("QWEN_AUTH_TYPE"))
 		if authType == "" {
 			authType = "openai"
 		}
-		args = append(args, "--auth-type", authType)
+		args = append(args, "--auth-type="+authType)
 		if opts.Model != "" {
-			args = append(args, "--model", opts.Model)
+			args = append(args, "--model="+opts.Model)
 		}
 		if opts.Yolo {
-			args = append(args, "--approval-mode", "yolo")
+			args = append(args, "--approval-mode=yolo")
 		}
-		if opts.Prompt != "" {
-			if opts.Headless {
-				args = append(args, "-p", opts.Prompt)
-			} else {
-				args = append(args, "-i", opts.Prompt)
-			}
+		if opts.Headless {
+			args = append(args, "--prompt="+opts.Prompt)
+		} else if opts.Prompt != "" {
+			args = append(args, "--prompt-interactive="+opts.Prompt)
 		}
 		return args, nil
 

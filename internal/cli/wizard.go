@@ -363,19 +363,21 @@ func runWizard(ctx context.Context, binName string) error {
 			if chosenOpt != nil && len(chosenOpt.Efforts) > 0 {
 				effList = chosenOpt.Efforts
 			}
-			effortOpts := make([]huh.Option[string], 0, len(effList)+1)
-			effortOpts = append(effortOpts, huh.NewOption("Default (harness / model default)", ""))
-			for _, e := range effList {
-				effortOpts = append(effortOpts, huh.NewOption(e, e))
-			}
-			if err := runForm(ctx, huh.NewGroup(
-				huh.NewSelect[string]().
-					Title("Reasoning effort").
-					Description("↑/↓ navigate · Enter to select").
-					Options(effortOpts...).
-					Value(&effort),
-			)); err != nil {
-				return err
+			if len(effList) > 0 {
+				effortOpts := make([]huh.Option[string], 0, len(effList)+1)
+				effortOpts = append(effortOpts, huh.NewOption("Default (harness / model default)", ""))
+				for _, e := range effList {
+					effortOpts = append(effortOpts, huh.NewOption(e, e))
+				}
+				if err := runForm(ctx, huh.NewGroup(
+					huh.NewSelect[string]().
+						Title("Reasoning effort").
+						Description("↑/↓ navigate · Enter to select").
+						Options(effortOpts...).
+						Value(&effort),
+				)); err != nil {
+					return err
+				}
 			}
 		}
 	}

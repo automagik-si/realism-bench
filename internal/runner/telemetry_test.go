@@ -246,30 +246,34 @@ func TestAlexHarnessSessionTelemetry(t *testing.T) {
 func TestQwenSessionTelemetryAndLocalEndpoint(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	t.Setenv("QWEN_HOME", "")
+	t.Setenv("QWEN_RUNTIME_DIR", "")
 	t.Setenv("QWEN_SETTINGS_PATH", "")
+	t.Setenv("QWEN_AUTH_TYPE", "")
 	t.Setenv("OPENAI_BASE_URL", "")
+	t.Setenv("OPENAI_MODEL", "")
 	t.Setenv("REALISM_BENCH_METRICS_URL", "")
 	t.Setenv("REALISM_BENCH_VLLM_METRICS", "")
 
-	// 1. Write synthetic ~/.qwen/settings.json with local baseUrl.
+	// 1. Write synthetic JSONC ~/.qwen/settings.json with BOM, comments, trailing commas, and local/remote baseUrls.
 	qwenDir := filepath.Join(home, ".qwen")
 	if err := os.MkdirAll(qwenDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	settings := `{
+	settings := "\xef\xbb\xbf" + `{
+  // Local and cloud providers
   "modelProviders": {
     "openai": [
-      {"id": "Qwen/Qwen4-35B-A3B", "name": "Local Qwen4", "baseUrl": "http://127.0.0.1:8000/v1"},
-      {"id": "cloud-model", "name": "Remote Model", "baseUrl": "https://api.example.com/v1"}
-    ]
-  }
+      /* local vllm */
+      {"id": "Qwen/Qwen4-35B-A3B", "name": "Local Qwen4", "baseUrl": "http://127.0.0.1:8000/v1",},
+      {"id": "cloud-model", "name": "Remote Model", "baseUrl": "https://api.example.com/v1"},
+    ],
+  },
 }`
 	if err := os.WriteFile(filepath.Join(qwenDir, "settings.json"), []byte(settings), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	// Verify DetectLocalEndpoint via settings.json (direct and local/ prefixed).
+	// Verify DetectLocalEndpoint via JSONC settings.json (direct and local/ prefixed).
 	isLoc, mURL := DetectLocalEndpoint(TelemetryOpts{Harness: "qwen", Model: "Qwen/Qwen4-35B-A3B"})
 	if !isLoc || mURL != "http://127.0.0.1:8000/metrics" {
 		t.Fatalf("DetectLocalEndpoint(settings local) = (%v, %q), want (true, http://127.0.0.1:8000/metrics)", isLoc, mURL)
@@ -283,12 +287,29 @@ func TestQwenSessionTelemetryAndLocalEndpoint(t *testing.T) {
 		t.Fatalf("DetectLocalEndpoint(remote model) = (%v, %q), want (false, \"\")", isLoc, mURL)
 	}
 
-	// Verify OPENAI_BASE_URL takes precedence when set to a local endpoint.
+	// Matched remote provider takes precedence over local OPENAI_BASE_URL; unmatched model falls back to OPENAI_BASE_URL.
 	t.Setenv("OPENAI_BASE_URL", "http://localhost:9000/v1/")
 	isLoc, mURL = DetectLocalEndpoint(TelemetryOpts{Harness: "qwen", Model: "cloud-model"})
-	if !isLoc || mURL != "http://localhost:9000/metrics" {
-		t.Fatalf("DetectLocalEndpoint(OPENAI_BASE_URL) = (%v, %q), want (true, http://localhost:9000/metrics)", isLoc, mURL)
+	if isLoc || mURL != "" {
+		t.Fatalf("DetectLocalEndpoint(matched remote + local OPENAI_BASE_URL) = (%v, %q), want (false, \"\")", isLoc, mURL)
 	}
+	isLoc, mURL = DetectLocalEndpoint(TelemetryOpts{Harness: "qwen", Model: "unlisted-model"})
+	if !isLoc || mURL != "http://localhost:9000/metrics" {
+		t.Fatalf("DetectLocalEndpoint(unmatched model + local OPENAI_BASE_URL) = (%v, %q), want (true, http://localhost:9000/metrics)", isLoc, mURL)
+	}
+
+	// Single local provider in settings.json must NOT falsely match an unrelated model when OPENAI_BASE_URL is empty.
+	t.Setenv("OPENAI_BASE_URL", "")
+	singleLocalSettings := filepath.Join(t.TempDir(), "single-local.json")
+	if err := os.WriteFile(singleLocalSettings, []byte(`{"modelProviders":{"openai":[{"id":"only-local","baseUrl":"http://127.0.0.1:8000/v1"}]}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("QWEN_SETTINGS_PATH", singleLocalSettings)
+	isLoc, mURL = DetectLocalEndpoint(TelemetryOpts{Harness: "qwen", Model: "different-cloud-model"})
+	if isLoc || mURL != "" {
+		t.Fatalf("DetectLocalEndpoint(unmatched model with single local provider) = (%v, %q), want (false, \"\")", isLoc, mURL)
+	}
+	t.Setenv("QWEN_SETTINGS_PATH", "")
 
 	// 2. Build synthetic Qwen Code project chat + subagent logs.
 	workDir := filepath.Join(home, ".realism-bench", "runs", "r-rain-window", "20261206-120000_qwen_model", "workspace")
@@ -387,5 +408,110 @@ func TestQwenSessionTelemetryAndLocalEndpoint(t *testing.T) {
 	}
 	if o.Source != "qwen" || o.SubagentsSpawned != 2 || o.MaxParallelSubagents != 2 || o.ParallelToolBatches != 3 || o.ToolCallsTotal != 6 {
 		t.Fatalf("unexpected qwen orchestration: %+v", o)
+	}
+}
+
+func TestQwenTotalTokenCountOnlyCloudRecord(t *testing.T) {
+	runtimeDir := t.TempDir()
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("QWEN_RUNTIME_DIR", runtimeDir)
+	t.Setenv("QWEN_SETTINGS_PATH", filepath.Join(t.TempDir(), "other-settings.json"))
+
+	workDir := filepath.Join(t.TempDir(), "workspace")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	chatsDir := filepath.Join(runtimeDir, "projects", encodeQwenDir(workDir), "chats")
+	if err := os.MkdirAll(chatsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	chatFile := filepath.Join(chatsDir, "sess-total.jsonl")
+	if err := os.WriteFile(chatFile, []byte(fmt.Sprintf(
+		`{"type":"assistant","uuid":"tot-1","cwd":%q,"usageMetadata":{"totalTokenCount":321}}`+"\n",
+		workDir,
+	)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now()
+	opts := TelemetryOpts{Harness: "qwen", Model: "qwen-cloud", WorkDir: workDir}
+	u := CollectUsage(opts, now.Add(-time.Minute), now.Add(time.Minute), false, vllmSnapshot{}, vllmSnapshot{}, nil)
+	if u == nil {
+		t.Fatal("expected non-nil UsageInfo for totalTokenCount-only cloud record")
+	}
+	if u.TotalTokens != 321 || u.InputTokens != 0 || u.OutputTokens != 0 || u.CostUSD != 0 || u.CostSource != "" {
+		t.Fatalf("unexpected totalTokenCount-only usage: %+v", u)
+	}
+}
+
+func TestQwenChildMultiRecordRoundBatchesAndRuntimeDirCWD(t *testing.T) {
+	runtimeDir := t.TempDir()
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("QWEN_RUNTIME_DIR", runtimeDir)
+	t.Setenv("QWEN_SETTINGS_PATH", filepath.Join(t.TempDir(), "unrelated-settings.json"))
+
+	workDir := filepath.Join(t.TempDir(), "workspace")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	projDir := filepath.Join(runtimeDir, "projects", encodeQwenDir(workDir))
+	chatsDir := filepath.Join(projDir, "chats")
+	subSameDir := filepath.Join(projDir, "subagents", "sess-same")
+	subDiffDir := filepath.Join(projDir, "subagents", "sess-diff")
+	for _, d := range []string{chatsDir, subSameDir, subDiffDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. CWD-less session file MUST be rejected!
+	cwdLess := filepath.Join(chatsDir, "sess-nocwd.jsonl")
+	if err := os.WriteFile(cwdLess, []byte(
+		`{"type":"assistant","uuid":"nc1","message":{"parts":[{"functionCall":{"name":"read_file"}}]},"usageMetadata":{"totalTokenCount":999}}`+"\n",
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	if u := CollectUsage(TelemetryOpts{Harness: "qwen", WorkDir: workDir}, now.Add(-time.Minute), now.Add(time.Minute), false, vllmSnapshot{}, vllmSnapshot{}, nil); u != nil {
+		t.Fatalf("expected CWD-less session to be rejected, got %+v", u)
+	}
+
+	// 2. Two separate single-call assistant records in the SAME agentRound -> ParallelToolBatches == 1, ToolCallsTotal == 2
+	sameChat := filepath.Join(chatsDir, "sess-same.jsonl")
+	if err := os.WriteFile(sameChat, []byte(fmt.Sprintf(
+		`{"type":"user","uuid":"u-same","cwd":%q}`+"\n", workDir,
+	)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subSameDir, "child.jsonl"), []byte(
+		`{"type":"assistant","uuid":"c1","agentRunId":"run-1","agentRound":1,"message":{"parts":[{"functionCall":{"name":"read_file"}}]}}`+"\n"+
+			`{"type":"assistant","uuid":"c2","agentRunId":"run-1","agentRound":1,"message":{"parts":[{"functionCall":{"name":"write_file"}}]}}`+"\n",
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	oSame := parseQwenOrchestration(workDir, now.Add(-time.Minute), now.Add(time.Minute))
+	if oSame == nil || oSame.ToolCallsTotal != 2 || oSame.ParallelToolBatches != 1 {
+		t.Fatalf("same-round multi-record child = %+v, want ToolCallsTotal=2 ParallelToolBatches=1", oSame)
+	}
+
+	// 3. Two separate single-call assistant records in DIFFERENT agentRounds -> ParallelToolBatches == 0, ToolCallsTotal == 2
+	if err := os.Remove(sameChat); err != nil {
+		t.Fatal(err)
+	}
+	diffChat := filepath.Join(chatsDir, "sess-diff.jsonl")
+	if err := os.WriteFile(diffChat, []byte(fmt.Sprintf(
+		`{"type":"user","uuid":"u-diff","cwd":%q}`+"\n", workDir,
+	)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subDiffDir, "child.jsonl"), []byte(
+		`{"type":"assistant","uuid":"d1","agentRunId":"run-2","agentRound":1,"message":{"parts":[{"functionCall":{"name":"read_file"}}]}}`+"\n"+
+			`{"type":"assistant","uuid":"d2","agentRunId":"run-2","agentRound":2,"message":{"parts":[{"functionCall":{"name":"write_file"}}]}}`+"\n",
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	oDiff := parseQwenOrchestration(workDir, now.Add(-time.Minute), now.Add(time.Minute))
+	if oDiff == nil || oDiff.ToolCallsTotal != 2 || oDiff.ParallelToolBatches != 0 {
+		t.Fatalf("different-round child = %+v, want ToolCallsTotal=2 ParallelToolBatches=0", oDiff)
 	}
 }

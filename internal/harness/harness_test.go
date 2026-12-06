@@ -160,7 +160,7 @@ func TestBuildCommandQwenAndLookupAliases(t *testing.T) {
 	if err != nil {
 		t.Fatalf("qwen headless BuildCommand: %v", err)
 	}
-	wantHeadless := []string{"qwen", "--auth-type", "openai", "--model", "Qwen/Qwen4-35B-A3B", "--approval-mode", "yolo", "-p", "Build r-rain-window"}
+	wantHeadless := []string{"qwen", "--auth-type=openai", "--model=Qwen/Qwen4-35B-A3B", "--approval-mode=yolo", "--prompt=Build r-rain-window"}
 	if !slices.Equal(argv, wantHeadless) {
 		t.Fatalf("qwen headless got %v, want %v", argv, wantHeadless)
 	}
@@ -177,12 +177,42 @@ func TestBuildCommandQwenAndLookupAliases(t *testing.T) {
 	if err != nil {
 		t.Fatalf("qwen-code interactive BuildCommand: %v", err)
 	}
-	wantInteractive := []string{"qwen", "--auth-type", "openai", "--model", "local-qwen", "--approval-mode", "yolo", "-i", "Build dusk-regatta"}
+	wantInteractive := []string{"qwen", "--auth-type=openai", "--model=local-qwen", "--approval-mode=yolo", "--prompt-interactive=Build dusk-regatta"}
 	if !slices.Equal(argv, wantInteractive) {
 		t.Fatalf("qwen-code interactive got %v, want %v", argv, wantInteractive)
 	}
 
-	// 3. QWEN_AUTH_TYPE override
+	// 3. Option-like prompt values stay bound to --prompt= / --prompt-interactive=
+	argv, err = BuildCommand(LaunchOpts{
+		Harness:  "qwen",
+		Headless: true,
+		Prompt:   "--version",
+	})
+	if err != nil {
+		t.Fatalf("qwen headless option-like prompt: %v", err)
+	}
+	if want := []string{"qwen", "--auth-type=openai", "--prompt=--version"}; !slices.Equal(argv, want) {
+		t.Fatalf("qwen headless option-like prompt got %v, want %v", argv, want)
+	}
+
+	argv, err = BuildCommand(LaunchOpts{
+		Harness:  "qwen",
+		Headless: false,
+		Prompt:   "--version",
+	})
+	if err != nil {
+		t.Fatalf("qwen interactive option-like prompt: %v", err)
+	}
+	if want := []string{"qwen", "--auth-type=openai", "--prompt-interactive=--version"}; !slices.Equal(argv, want) {
+		t.Fatalf("qwen interactive option-like prompt got %v, want %v", argv, want)
+	}
+
+	// 4. Empty/whitespace prompt in headless mode returns explicit error
+	if _, err := BuildCommand(LaunchOpts{Harness: "qwen", Headless: true, Prompt: "   "}); err == nil {
+		t.Fatal("expected error for qwen headless mode with empty prompt")
+	}
+
+	// 5. QWEN_AUTH_TYPE override
 	t.Setenv("QWEN_AUTH_TYPE", "qwen-oauth")
 	argv, err = BuildCommand(LaunchOpts{
 		Harness:  "qwen",
@@ -192,38 +222,47 @@ func TestBuildCommandQwenAndLookupAliases(t *testing.T) {
 	if err != nil {
 		t.Fatalf("qwen auth override BuildCommand: %v", err)
 	}
-	wantOverride := []string{"qwen", "--auth-type", "qwen-oauth", "-p", "hi"}
+	wantOverride := []string{"qwen", "--auth-type=qwen-oauth", "--prompt=hi"}
 	if !slices.Equal(argv, wantOverride) {
 		t.Fatalf("qwen auth override got %v, want %v", argv, wantOverride)
 	}
 
-	// 4. Lookup normalizes aliases
+	// 6. Lookup normalizes aliases & DefaultEfforts returns nil for qwen
 	if info, ok := Lookup("qwen-code"); !ok || info.ID != "qwen" || info.Binary != "qwen" {
 		t.Fatalf("Lookup(qwen-code) = (%+v, %v), want ID=qwen", info, ok)
 	}
 	if info, ok := Lookup("alex-harness"); !ok || info.ID != "alex" || info.Binary != "alex-harness" {
 		t.Fatalf("Lookup(alex-harness) = (%+v, %v), want ID=alex", info, ok)
 	}
+	if eff := DefaultEfforts("qwen"); eff != nil {
+		t.Fatalf("DefaultEfforts(qwen) = %v, want nil", eff)
+	}
+	if eff := DefaultEfforts("qwen-code"); eff != nil {
+		t.Fatalf("DefaultEfforts(qwen-code) = %v, want nil", eff)
+	}
 }
 
 func TestDetectQwenModels(t *testing.T) {
 	tmp := t.TempDir()
 	settingsPath := filepath.Join(tmp, "settings.json")
-	settingsJSON := `{
+	settingsJSON := "\xef\xbb\xbf" + `{
+  // JSONC single-line comment with "quotes"
   "modelProviders": {
+    /* block comment before openai providers */
     "openai": [
-      {"id": "Qwen/Qwen4-35B-A3B", "name": "Qwen4 35B Local", "baseUrl": "http://127.0.0.1:8000/v1"},
+      {"id": "Qwen/Qwen4-35B-A3B", "name": "Qwen4 35B \"Local\" \\", "baseUrl": "http://127.0.0.1:8000/v1",},
       {"id": "Qwen/Qwen4-Coder", "name": "Qwen4 Coder", "baseUrl": "http://localhost:8001/v1"},
-      {"id": "Qwen/Qwen4-35B-A3B", "name": "Duplicate Entry"}
-    ]
+      {"id": "Qwen/Qwen4-35B-A3B", "name": "Duplicate Entry"}, // trailing comma in array
+    ],
   },
   "model": {
-    "name": "Qwen/Qwen4-Default"
-  }
+    "name": "Qwen/Qwen4-Default",
+  },
 }`
 	if err := os.WriteFile(settingsPath, []byte(settingsJSON), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	t.Setenv("QWEN_AUTH_TYPE", "")
 	t.Setenv("QWEN_SETTINGS_PATH", settingsPath)
 	t.Setenv("OPENAI_MODEL", "Qwen/Qwen4-EnvOverride")
 

@@ -626,3 +626,46 @@ func TestExecuteStagesThenPublishesAndRecordsRoute(t *testing.T) {
 		t.Fatalf("run ID embeds the route: %q", bundle.Meta.ID)
 	}
 }
+
+func TestExecuteClearsUnsupportedQwenEffort(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	st, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var seenHUDEffort string
+	orig := runAgent
+	runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
+		seenHUDEffort = opts.Effort
+		return hud.Result{ExitCode: 0}, nil
+	}
+	t.Cleanup(func() { runAgent = orig })
+
+	bundle, err := Execute(context.Background(), st, RunRequest{
+		Task:        tasks.Task{ID: "r-rain-window", Prompt: "build a scene"},
+		User:        "tester",
+		Harness:     "qwen",
+		Model:       "Qwen/Qwen4-35B-A3B",
+		Effort:      "high",
+		Headless:    true,
+		DisableHUD:  true,
+		SkipPower:   true,
+		SkipMetrics: true,
+	})
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if seenHUDEffort != "" {
+		t.Fatalf("expected HUD effort to be cleared for qwen, got %q", seenHUDEffort)
+	}
+	if bundle.Meta.Effort != "" {
+		t.Fatalf("expected RunMeta.Effort to be cleared for qwen, got %q", bundle.Meta.Effort)
+	}
+	loaded, err := st.Load(bundle.Meta.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Meta.Effort != "" {
+		t.Fatalf("expected persisted meta.json Effort to be empty for qwen, got %q", loaded.Meta.Effort)
+	}
+}

@@ -544,14 +544,25 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 		return rep, nil
 	}
 
-	if !isStarterHarness(bundle.Meta.Harness) && isStarterSceneUnmodified(workDir, task) {
-		rep.StarterUnmodified = true
-		rep.Passed = false
-		rep.FailureReason = starterUnmodifiedFailureReason
-		if err := store.SaveEval(bundle.Dir, rep); err != nil {
-			return rep, err
+	if !isStarterHarness(bundle.Meta.Harness) {
+		unmodified, starterErr := checkStarterSceneUnmodified(workDir, task, cfg.Entry)
+		if starterErr != nil {
+			rep.Passed = false
+			rep.FailureReason = fmt.Sprintf("starter verification failed: %v", starterErr)
+			if err := store.SaveEval(bundle.Dir, rep); err != nil {
+				return rep, err
+			}
+			return rep, nil
 		}
-		return rep, nil
+		if unmodified {
+			rep.StarterUnmodified = true
+			rep.Passed = false
+			rep.FailureReason = starterUnmodifiedFailureReason
+			if err := store.SaveEval(bundle.Dir, rep); err != nil {
+				return rep, err
+			}
+			return rep, nil
+		}
 	}
 
 	// 1. Install (only if node_modules missing)
@@ -1849,11 +1860,19 @@ func Check(ctx context.Context, workDir string, opts CheckOptions) (runstore.Eva
 		rep.FailureReason = err.Error()
 		return rep, nil
 	}
-	if !opts.AllowStarter && isStarterSceneUnmodified(workDir, task) {
-		rep.StarterUnmodified = true
-		rep.Passed = false
-		rep.FailureReason = starterUnmodifiedFailureReason
-		return rep, nil
+	if !opts.AllowStarter {
+		unmodified, starterErr := checkStarterSceneUnmodified(workDir, task, cfg.Entry)
+		if starterErr != nil {
+			rep.Passed = false
+			rep.FailureReason = fmt.Sprintf("starter verification failed: %v", starterErr)
+			return rep, nil
+		}
+		if unmodified {
+			rep.StarterUnmodified = true
+			rep.Passed = false
+			rep.FailureReason = starterUnmodifiedFailureReason
+			return rep, nil
+		}
 	}
 	if !opts.NoBuild {
 		if strings.TrimSpace(cfg.Install) != "" {

@@ -197,4 +197,38 @@ func TestReadStarterFile(t *testing.T) {
 			t.Fatalf("expected error reading file outside disk starter dir")
 		}
 	})
+
+	// 5. Rejects symlinks, symlinked directories, and oversized files in disk-backed starter
+	t.Run("rejects symlinks and oversized starter files", func(t *testing.T) {
+		root := t.TempDir()
+		taskDir := filepath.Join(root, "r-rain-window")
+		starterDir := filepath.Join(root, "_sym-starter")
+		if err := os.MkdirAll(filepath.Join(starterDir, "src"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(taskDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		outsideFile := filepath.Join(root, "outside.js")
+		if err := os.WriteFile(outsideFile, []byte("outside secret"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outsideFile, filepath.Join(starterDir, "src", "main.js")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(starterDir, "huge.js"), make([]byte, maxStarterFileBytes+1), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		task := Task{
+			ID:         "r-rain-window",
+			Dir:        taskDir,
+			StarterDir: "../_sym-starter",
+		}
+		if _, err := task.ReadStarterFile("src/main.js"); err == nil || os.IsNotExist(err) {
+			t.Fatalf("expected explicit non-NotExist error for symlinked starter file, got %v", err)
+		}
+		if _, err := task.ReadStarterFile("huge.js"); err == nil || os.IsNotExist(err) {
+			t.Fatalf("expected explicit non-NotExist error for oversized starter file, got %v", err)
+		}
+	})
 }
