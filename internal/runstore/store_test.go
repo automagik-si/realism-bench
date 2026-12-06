@@ -1173,3 +1173,172 @@ func TestNewRunDirRejectsUnsafeTaskNamesWithoutCreatingDirs(t *testing.T) {
 		t.Fatalf("NewRunDir(valid) dir=%q not strictly within RunsDir=%q", dir, st.RunsDir())
 	}
 }
+
+func assertDirEmpty(t *testing.T, dir string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir(%s): %v", dir, err)
+	}
+	if len(entries) != 0 {
+		names := make([]string, 0, len(entries))
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		t.Fatalf("directory %s was mutated, entries=%v", dir, names)
+	}
+}
+
+func assertPathMissing(t *testing.T, path string) {
+	t.Helper()
+	if fi, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("path %s must not exist (got fi=%v err=%v)", path, fi, err)
+	}
+}
+
+func TestRunDirCreationRefusesSymlinksWithoutMutatingTargets(t *testing.T) {
+	const task = "r-rain-window"
+
+	t.Run("NewRunDir refuses symlinked runs/<task>", func(t *testing.T) {
+		st, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		external := t.TempDir()
+		if err := os.Symlink(external, filepath.Join(st.RunsDir(), task)); err != nil {
+			t.Fatal(err)
+		}
+		if runID, dir, err := st.NewRunDir(task, "omp", "Qwen/Qwen4-35B-A3B"); err == nil {
+			t.Fatalf("NewRunDir followed symlinked task dir: runID=%q dir=%q", runID, dir)
+		}
+		assertDirEmpty(t, external)
+	})
+
+	t.Run("NewRunDir refuses symlinked runs dir", func(t *testing.T) {
+		st, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		external := t.TempDir()
+		if err := os.Remove(st.RunsDir()); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(external, st.RunsDir()); err != nil {
+			t.Fatal(err)
+		}
+		if runID, dir, err := st.NewRunDir(task, "omp", "Qwen/Qwen4-35B-A3B"); err == nil {
+			t.Fatalf("NewRunDir followed symlinked runs dir: runID=%q dir=%q", runID, dir)
+		}
+		assertDirEmpty(t, external)
+	})
+
+	t.Run("NewRunDir refuses dangling symlink at runs/<task>", func(t *testing.T) {
+		st, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		danglingTarget := filepath.Join(t.TempDir(), "must-not-exist")
+		if err := os.Symlink(danglingTarget, filepath.Join(st.RunsDir(), task)); err != nil {
+			t.Fatal(err)
+		}
+		if runID, dir, err := st.NewRunDir(task, "omp", "Qwen/Qwen4-35B-A3B"); err == nil {
+			t.Fatalf("NewRunDir followed dangling task symlink: runID=%q dir=%q", runID, dir)
+		}
+		assertPathMissing(t, danglingTarget)
+	})
+
+	t.Run("ReserveStagingRunDir refuses symlinked .staging without creating runs/<task>", func(t *testing.T) {
+		st, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		external := t.TempDir()
+		if err := os.Symlink(external, st.StagingDir()); err != nil {
+			t.Fatal(err)
+		}
+		if runID, stageDir, finalDir, err := st.ReserveStagingRunDir(task, "omp", "Qwen/Qwen4-35B-A3B"); err == nil {
+			t.Fatalf("ReserveStagingRunDir followed symlinked .staging: runID=%q stageDir=%q finalDir=%q", runID, stageDir, finalDir)
+		}
+		assertDirEmpty(t, external)
+		assertPathMissing(t, filepath.Join(st.RunsDir(), task))
+	})
+
+	t.Run("ReserveStagingRunDir refuses symlinked .staging/<task> without creating runs/<task>", func(t *testing.T) {
+		st, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		external := t.TempDir()
+		if err := os.Mkdir(st.StagingDir(), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(external, filepath.Join(st.StagingDir(), task)); err != nil {
+			t.Fatal(err)
+		}
+		if runID, stageDir, finalDir, err := st.ReserveStagingRunDir(task, "omp", "Qwen/Qwen4-35B-A3B"); err == nil {
+			t.Fatalf("ReserveStagingRunDir followed symlinked .staging/<task>: runID=%q stageDir=%q finalDir=%q", runID, stageDir, finalDir)
+		}
+		assertDirEmpty(t, external)
+		assertPathMissing(t, filepath.Join(st.RunsDir(), task))
+	})
+
+	t.Run("ReserveStagingRunDir refuses symlinked runs/<task> leaving external and .staging empty", func(t *testing.T) {
+		st, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		external := t.TempDir()
+		if err := os.Mkdir(st.StagingDir(), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(external, filepath.Join(st.RunsDir(), task)); err != nil {
+			t.Fatal(err)
+		}
+		if runID, stageDir, finalDir, err := st.ReserveStagingRunDir(task, "omp", "Qwen/Qwen4-35B-A3B"); err == nil {
+			t.Fatalf("ReserveStagingRunDir accepted symlinked runs/<task>: runID=%q stageDir=%q finalDir=%q", runID, stageDir, finalDir)
+		}
+		assertDirEmpty(t, external)
+		assertDirEmpty(t, st.StagingDir())
+	})
+
+	t.Run("ReserveStagingRunDir refuses symlinked runs dir leaving external and .staging empty", func(t *testing.T) {
+		st, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		external := t.TempDir()
+		if err := os.Mkdir(st.StagingDir(), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(st.RunsDir()); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(external, st.RunsDir()); err != nil {
+			t.Fatal(err)
+		}
+		if runID, stageDir, finalDir, err := st.ReserveStagingRunDir(task, "omp", "Qwen/Qwen4-35B-A3B"); err == nil {
+			t.Fatalf("ReserveStagingRunDir accepted symlinked runs dir: runID=%q stageDir=%q finalDir=%q", runID, stageDir, finalDir)
+		}
+		assertDirEmpty(t, external)
+		assertDirEmpty(t, st.StagingDir())
+	})
+
+	t.Run("PublishStagedRunDir refuses symlinked runs/<task> and runs dir", func(t *testing.T) {
+		st, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, stageDir, finalDir, err := st.ReserveStagingRunDir(task, "omp", "Qwen/Qwen4-35B-A3B")
+		if err != nil {
+			t.Fatal(err)
+		}
+		external := t.TempDir()
+		if err := os.Symlink(external, filepath.Join(st.RunsDir(), task)); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.PublishStagedRunDir(stageDir, finalDir); err == nil {
+			t.Fatalf("PublishStagedRunDir published through symlinked runs/<task>")
+		}
+		assertDirEmpty(t, external)
+	})
+}

@@ -787,6 +787,15 @@ func isStrictlyWithinDir(root, target string) bool {
 	return rel != "" && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
+// validateDirComponent ensures name is a single plain directory entry (not empty, ".", "..",
+// or containing path separators or NUL bytes).
+func validateDirComponent(name string) error {
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\\x00") {
+		return fmt.Errorf("invalid directory component %q", name)
+	}
+	return nil
+}
+
 func (s *Store) NewRunDir(taskID, harnessID, model string) (string, string, error) {
 	if !ValidTaskName(taskID) {
 		return "", "", fmt.Errorf("invalid task ID %q", taskID)
@@ -796,54 +805,58 @@ func (s *Store) NewRunDir(taskID, harnessID, model string) (string, string, erro
 	if !isStrictlyWithinDir(runsDir, taskDir) {
 		return "", "", fmt.Errorf("invalid task ID %q", taskID)
 	}
+	rootHandle, err := openStoreRoot(s.Root)
+	if err != nil {
+		return "", "", err
+	}
+	defer rootHandle.Close()
+	runsHandle, err := rootHandle.ensureDirNoFollow("runs", 0o755)
+	if err != nil {
+		return "", "", fmt.Errorf("runs folder %s is not a real directory: %w", runsDir, err)
+	}
+	defer runsHandle.Close()
+	taskHandle, err := runsHandle.ensureDirNoFollow(taskID, 0o755)
+	if err != nil {
+		return "", "", fmt.Errorf("task folder %s is not a real directory: %w", taskDir, err)
+	}
+	defer taskHandle.Close()
+
 	baseSlug := runSlugBase(harnessID, model)
 	slug := baseSlug
-	dir := filepath.Join(taskDir, slug)
-	if !isStrictlyWithinDir(runsDir, dir) {
-		return "", "", fmt.Errorf("invalid run directory for %s/%s", taskID, slug)
-	}
+	var runHandle *dirHandle
+	var dir string
 	for i := 2; ; i++ {
-		free, err := runSlotFree(dir)
-		if err != nil {
-			return "", "", err
+		if !isStoreEntryName(slug) {
+			return "", "", fmt.Errorf("invalid run directory for %s/%s", taskID, slug)
 		}
-		if free {
+		dir = filepath.Join(taskDir, slug)
+		if !isStrictlyWithinDir(runsDir, dir) {
+			return "", "", fmt.Errorf("invalid run directory for %s/%s", taskID, slug)
+		}
+		var cerr error
+		runHandle, cerr = taskHandle.createUniqueDirNoFollow(slug, 0o755)
+		if cerr == nil {
 			break
+		}
+		if !errors.Is(cerr, os.ErrExist) {
+			return "", "", cerr
 		}
 		if i > maxRunSlugSuffix {
 			return "", "", fmt.Errorf("no free run directory for %s/%s", taskID, baseSlug)
 		}
 		slug = fmt.Sprintf("%s-%d", baseSlug, i)
-		dir = filepath.Join(taskDir, slug)
-		if !isStrictlyWithinDir(runsDir, dir) {
-			return "", "", fmt.Errorf("invalid run directory for %s/%s", taskID, slug)
-		}
 	}
-	runID := taskID + "/" + slug
+	defer runHandle.Close()
 	for _, sub := range []string{"workspace", "screenshots", "offrail", "segments"} {
-		if err := os.MkdirAll(filepath.Join(dir, sub), 0o755); err != nil {
+		if err := runHandle.mkdirChild(sub, 0o755); err != nil {
 			return "", "", err
 		}
 	}
-	return runID, dir, nil
+	return taskID + "/" + slug, dir, nil
 }
 
 // maxRunSlugSuffix bounds the numeric suffixes tried for a run directory name.
 const maxRunSlugSuffix = 10000
-
-// runSlotFree reports whether nothing exists at dir: false for a confirmed name collision, true
-// when the lookup says it does not exist. Any other lookup error (permission denied, a task
-// path that is not a directory) is returned, since a different suffix cannot fix it.
-func runSlotFree(dir string) (bool, error) {
-	_, err := os.Lstat(dir)
-	if err == nil {
-		return false, nil
-	}
-	if errors.Is(err, os.ErrNotExist) {
-		return true, nil
-	}
-	return false, err
-}
 
 // StagingDir is the private folder under the store root (outside RunsDir) where a run lives
 // while its agent works. Load and List never read it.
@@ -860,33 +873,77 @@ func (s *Store) ReserveStagingRunDir(taskID, harnessID, model string) (runID, st
 	if !ValidTaskName(taskID) {
 		return "", "", "", fmt.Errorf("invalid task ID %q", taskID)
 	}
-	stageRoot := s.StagingDir()
-	stageTask := filepath.Join(stageRoot, taskID)
-	if err := os.MkdirAll(stageTask, 0o700); err != nil {
+	rootHandle, err := openStoreRoot(s.Root)
+	if err != nil {
 		return "", "", "", err
 	}
-	for _, d := range []string{stageRoot, stageTask} {
-		if !isValidStoreDir(d) {
-			return "", "", "", fmt.Errorf("staging folder %s is not a real directory", d)
+	defer rootHandle.Close()
+
+	// Verify runs/ and runs/<taskID> (if already present) are real, accessible directories
+	// before creating anything in .staging so a symlinked or unreadable runs path fails with
+	// zero side effects.
+	var runsTaskHandle *dirHandle
+	runsHandle, rerr := rootHandle.openExistingDirNoFollow("runs")
+	if rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+		return "", "", "", fmt.Errorf("runs folder %s is not a real directory: %w", s.RunsDir(), rerr)
+	}
+	if runsHandle != nil {
+		defer runsHandle.Close()
+		rt, terr := runsHandle.openExistingDirNoFollow(taskID)
+		if terr != nil && !errors.Is(terr, os.ErrNotExist) {
+			return "", "", "", fmt.Errorf("task folder %s is not a real directory: %w", filepath.Join(s.RunsDir(), taskID), terr)
 		}
-		if err := os.Chmod(d, 0o700); err != nil {
-			return "", "", "", err
+		if rt != nil {
+			runsTaskHandle = rt
+			defer runsTaskHandle.Close()
 		}
 	}
+
+	// Verify/ensure .staging before creating .staging/<taskID>, refusing symlinks and
+	// tightening permissions directly on the pinned descriptor.
+	stageRoot := s.StagingDir()
+	stagingHandle, err := rootHandle.ensureDirNoFollow(".staging", 0o700)
+	if err != nil {
+		return "", "", "", fmt.Errorf("staging folder %s is not a real directory: %w", stageRoot, err)
+	}
+	defer stagingHandle.Close()
+	if err := stagingHandle.chmod(0o700); err != nil {
+		return "", "", "", err
+	}
+
+	stageTask := filepath.Join(stageRoot, taskID)
+	stageTaskHandle, err := stagingHandle.ensureDirNoFollow(taskID, 0o700)
+	if err != nil {
+		return "", "", "", fmt.Errorf("staging folder %s is not a real directory: %w", stageTask, err)
+	}
+	defer stageTaskHandle.Close()
+	if err := stageTaskHandle.chmod(0o700); err != nil {
+		return "", "", "", err
+	}
+
 	baseSlug := runSlugBase(harnessID, model)
 	slug := baseSlug
+	var stageRunHandle *dirHandle
 	for i := 2; ; i++ {
-		finalDir = filepath.Join(s.RunsDir(), taskID, slug)
-		free, lerr := runSlotFree(finalDir)
-		if lerr != nil {
-			return "", "", "", lerr
+		if !isStoreEntryName(slug) {
+			return "", "", "", fmt.Errorf("invalid run directory for %s/%s", taskID, slug)
 		}
-		if free {
-			// Mkdir is the atomic claim on the staging slot: ErrExist is a collision with
+		finalDir = filepath.Join(s.RunsDir(), taskID, slug)
+		taken := false
+		if runsTaskHandle != nil {
+			var serr error
+			taken, serr = runsTaskHandle.entryExists(slug)
+			if serr != nil {
+				return "", "", "", serr
+			}
+		}
+		if !taken {
+			// mkdirat is the atomic claim on the staging slot: ErrExist is a collision with
 			// another staged run, any other error is returned as is.
-			stageDir = filepath.Join(stageTask, slug)
-			merr := os.Mkdir(stageDir, 0o700)
+			var merr error
+			stageRunHandle, merr = stageTaskHandle.createUniqueDirNoFollow(slug, 0o700)
 			if merr == nil {
+				stageDir = filepath.Join(stageTask, slug)
 				break
 			}
 			if !errors.Is(merr, os.ErrExist) {
@@ -898,8 +955,9 @@ func (s *Store) ReserveStagingRunDir(taskID, harnessID, model string) (runID, st
 		}
 		slug = fmt.Sprintf("%s-%d", baseSlug, i)
 	}
+	defer stageRunHandle.Close()
 	for _, sub := range []string{"workspace", "screenshots", "offrail", "segments"} {
-		if err := os.Mkdir(filepath.Join(stageDir, sub), 0o755); err != nil {
+		if err := stageRunHandle.mkdirChild(sub, 0o755); err != nil {
 			return "", "", "", err
 		}
 	}
@@ -910,14 +968,35 @@ func (s *Store) ReserveStagingRunDir(taskID, harnessID, model string) (runID, st
 // after giving it the permissions of an ordinary run directory. It refuses to replace anything
 // already at finalDir.
 func (s *Store) PublishStagedRunDir(stageDir, finalDir string) error {
-	parent := filepath.Dir(finalDir)
-	if err := os.MkdirAll(parent, 0o755); err != nil {
+	rel, err := filepath.Rel(s.RunsDir(), finalDir)
+	if err != nil {
+		return fmt.Errorf("publish run: invalid destination %s: %w", finalDir, err)
+	}
+	segs := strings.Split(filepath.ToSlash(rel), "/")
+	if len(segs) != 2 || !ValidTaskName(segs[0]) || !isStoreEntryName(segs[1]) {
+		return fmt.Errorf("publish run: invalid destination %s", finalDir)
+	}
+	taskID, slug := segs[0], segs[1]
+	rootHandle, err := openStoreRoot(s.Root)
+	if err != nil {
 		return err
 	}
-	if !isValidStoreDir(parent) {
-		return fmt.Errorf("task folder %s is not a real directory", parent)
+	defer rootHandle.Close()
+	runsHandle, err := rootHandle.ensureDirNoFollow("runs", 0o755)
+	if err != nil {
+		return fmt.Errorf("runs folder %s is not a real directory: %w", s.RunsDir(), err)
 	}
-	if _, err := os.Lstat(finalDir); !errors.Is(err, os.ErrNotExist) {
+	defer runsHandle.Close()
+	taskHandle, err := runsHandle.ensureDirNoFollow(taskID, 0o755)
+	if err != nil {
+		return fmt.Errorf("task folder %s is not a real directory: %w", filepath.Join(s.RunsDir(), taskID), err)
+	}
+	defer taskHandle.Close()
+	exists, err := taskHandle.entryExists(slug)
+	if err != nil {
+		return err
+	}
+	if exists {
 		return fmt.Errorf("publish run: %s already exists", finalDir)
 	}
 	if !isValidStoreDir(stageDir) {
