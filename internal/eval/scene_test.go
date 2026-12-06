@@ -369,3 +369,68 @@ func TestRunRealtimeFPSPassHonoursContextCancellation(t *testing.T) {
 		t.Fatalf("pre-cancelled: err=%v calls=%d", err, calls)
 	}
 }
+
+// fpsSamples builds n rAF samples ([dtMs, simT, wallMs]) of a steady frame interval dtMs.
+func fpsSamples(n int, dtMs float64) [][3]float64 {
+	out := make([][3]float64, n)
+	for i := range out {
+		out[i] = [3]float64{dtMs, float64(i) * dtMs / 1000, float64(i) * dtMs}
+	}
+	return out
+}
+
+func TestComputeRealtimeFPSScoresSteadyFrames(t *testing.T) {
+	task := tasks.Task{Scene: &tasks.SceneSpec{}}
+	var rep runstore.EvalReport
+	if err := computeRealtimeFPS(context.Background(), fpsSamples(200, 1000.0/120), task, 1.5, DefaultPolicy(), &rep); err != nil {
+		t.Fatalf("computeRealtimeFPS: %v", err)
+	}
+	if rep.AvgFPS < 119 || rep.AvgFPS > 121 || len(rep.FPSWindows) == 0 || rep.Realtime == nil {
+		t.Fatalf("unexpected metrics: avg=%v windows=%v realtime=%v", rep.AvgFPS, rep.FPSWindows, rep.Realtime)
+	}
+}
+
+// TestComputeRealtimeFPSZeroPositiveIntervals checks that enough samples with no positive frame
+// interval are an error that leaves the report untouched, so the pass retries and warns instead
+// of storing a zero FPS as a successful measurement.
+func TestComputeRealtimeFPSZeroPositiveIntervals(t *testing.T) {
+	task := tasks.Task{Scene: &tasks.SceneSpec{}}
+	for name, samples := range map[string][][3]float64{
+		"all zero":     fpsSamples(6, 0),
+		"all negative": fpsSamples(6, -5),
+	} {
+		rep := runstore.EvalReport{AvgFPS: 42, P95FrameMs: 7}
+		err := computeRealtimeFPS(context.Background(), samples, task, 1.5, DefaultPolicy(), &rep)
+		if err == nil || !strings.Contains(err.Error(), "no positive frame intervals collected (samples=4)") {
+			t.Fatalf("%s: err = %v", name, err)
+		}
+		if rep.AvgFPS != 42 || rep.P95FrameMs != 7 || rep.FPSWindows != nil || rep.Realtime != nil {
+			t.Fatalf("%s: report mutated on error: %+v", name, rep)
+		}
+	}
+	// The retry wrapper sees the error and reports it.
+	var logs []string
+	_, err := runRealtimeFPSPass(context.Background(), 2, time.Millisecond, func(int) (float64, error) {
+		var rep runstore.EvalReport
+		if err := computeRealtimeFPS(context.Background(), fpsSamples(6, 0), task, 1.5, DefaultPolicy(), &rep); err != nil {
+			return 0, err
+		}
+		return rep.AvgFPS, nil
+	}, func(s string) { logs = append(logs, s) })
+	if err == nil || !strings.Contains(strings.Join(logs, "\n"), "no positive frame intervals") {
+		t.Fatalf("err=%v logs=%q, want a logged retry failure", err, logs)
+	}
+}
+
+func TestComputeRealtimeFPSCancelledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	rep := runstore.EvalReport{AvgFPS: 42}
+	err := computeRealtimeFPS(ctx, fpsSamples(200, 1000.0/120), tasks.Task{Scene: &tasks.SceneSpec{}}, 1.5, DefaultPolicy(), &rep)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if rep.AvgFPS != 42 || rep.FPSWindows != nil || rep.Realtime != nil {
+		t.Fatalf("report mutated after cancellation: %+v", rep)
+	}
+}

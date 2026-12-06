@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/charmbracelet/huh"
+	"golang.org/x/term"
 
 	"automagik.si/lmark/internal/client"
 	"automagik.si/lmark/internal/config"
@@ -551,9 +552,9 @@ func cmdEval(ctx context.Context, args []string) error {
 }
 
 // stdinIsTTY reports whether stdin is an interactive terminal. Tests replace it.
+// A character device such as /dev/null is not a terminal, so this asks the terminal driver.
 var stdinIsTTY = func() bool {
-	st, err := os.Stdin.Stat()
-	return err == nil && st.Mode()&os.ModeCharDevice != 0
+	return term.IsTerminal(int(os.Stdin.Fd()))
 }
 
 func cmdJudge(ctx context.Context, args []string) error {

@@ -1,6 +1,8 @@
 package runstore
 
 import (
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -485,6 +487,125 @@ func TestPublicRunIDHidesPreUpgradeHostSlugs(t *testing.T) {
 			if got := PublicRunID(m); got != id {
 				t.Fatalf("PublicRunID(%q) = %q, want unchanged", id, got)
 			}
+		}
+	}
+}
+
+// TestSanitizeMetaForPublicRecordsSubmittedRouteAlias checks that the submitted route a recipe
+// replaces is kept, host-neutral, sorted and deduplicated, in ModelAliases, idempotently.
+func TestSanitizeMetaForPublicRecordsSubmittedRouteAlias(t *testing.T) {
+	m := RunMeta{ID: "r1", Model: "test-rack/alex-swarm", IsLocal: true, Recipe: &RecipeInfo{ID: "r", Model: "Qwen/Qwen4"}}
+	once := SanitizeMetaForPublic(m)
+	if once.Model != "Qwen/Qwen4" || !reflect.DeepEqual(once.ModelAliases, []string{"local/alex-swarm"}) {
+		t.Fatalf("model=%q aliases=%v", once.Model, once.ModelAliases)
+	}
+	if twice := SanitizeMetaForPublic(once); !reflect.DeepEqual(once, twice) {
+		t.Fatalf("not a fixed point:\n once=%+v\ntwice=%+v", once, twice)
+	}
+	// Existing aliases are merged, sorted and deduplicated.
+	m.ModelAliases = []string{"zeta/z", "local/alex-swarm", " ", "zeta/z"}
+	if got := SanitizeMetaForPublic(m).ModelAliases; !reflect.DeepEqual(got, []string{"local/alex-swarm", "zeta/z"}) {
+		t.Fatalf("aliases = %v", got)
+	}
+	// No recipe, a matching recipe or a "default" route records nothing.
+	for _, mm := range []RunMeta{
+		{Model: "openai/gpt-6"},
+		{Model: "openai/gpt-6", Recipe: &RecipeInfo{ID: "r", Model: "openai/gpt-6"}},
+		{Model: "default", Recipe: &RecipeInfo{ID: "r", Model: "openai/gpt-6"}},
+	} {
+		if got := SanitizeMetaForPublic(mm).ModelAliases; got != nil {
+			t.Fatalf("%+v: aliases = %v, want none", mm, got)
+		}
+	}
+}
+
+// TestSaveMetaIsAtomicAndNeverWritesThroughLinks checks that SaveMeta replaces meta.json instead
+// of writing into it: a hard link or symlink planted as meta.json leaves its target untouched.
+func TestSaveMetaIsAtomicAndNeverWritesThroughLinks(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, dir, err := st.NewRunDir("t", "omp", "m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(t.TempDir(), "outside.txt")
+	const body = "precious\n"
+	for name, plant := range map[string]func(string) error{
+		"hard link": func(p string) error { return os.Link(outside, p) },
+		"symlink":   func(p string) error { return os.Symlink(outside, p) },
+	} {
+		if err := os.WriteFile(outside, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		metaPath := filepath.Join(dir, "meta.json")
+		_ = os.Remove(metaPath)
+		if err := plant(metaPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.SaveMeta(dir, RunMeta{ID: "t/x", Task: "t", Model: "m"}); err != nil {
+			t.Fatalf("%s: SaveMeta: %v", name, err)
+		}
+		if raw, err := os.ReadFile(outside); err != nil || string(raw) != body {
+			t.Fatalf("%s: outside file written through: %q %v", name, raw, err)
+		}
+		fi, err := os.Lstat(metaPath)
+		if err != nil || !fi.Mode().IsRegular() || fi.Mode().Perm() != 0o644 {
+			t.Fatalf("%s: meta.json not a fresh regular 0644 file: %v %v", name, fi, err)
+		}
+		if oi, _ := os.Stat(outside); os.SameFile(fi, oi) {
+			t.Fatalf("%s: meta.json still shares the outside inode", name)
+		}
+		if tmps, _ := filepath.Glob(filepath.Join(dir, ".meta.json.tmp-*")); len(tmps) != 0 {
+			t.Fatalf("%s: temp files left behind: %v", name, tmps)
+		}
+	}
+}
+
+// TestLoadRefusesPathsInsideRunDirectories checks that only run roots resolve: an explicit ID
+// pointing into a run's quarantine (or any nested, dot or empty segment) is refused even when it
+// holds a complete meta.json.
+func TestLoadRefusesPathsInsideRunDirectories(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	runID, dir, err := st.NewRunDir("t", "omp", "m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveMeta(dir, RunMeta{ID: runID, Task: "t", Model: "m"}); err != nil {
+		t.Fatal(err)
+	}
+	q := filepath.Join(dir, ".quarantine-123", "nested")
+	if err := os.MkdirAll(q, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range []string{filepath.Dir(q), q} {
+		if err := st.SaveMeta(d, RunMeta{ID: "forged", Task: "t", Model: "forged"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(d, "judge.json"), []byte(`{"judge_model":"self","overall":100}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if b, err := st.Load(runID); err != nil || b.Meta.Model != "m" {
+		t.Fatalf("run root not loadable: %+v %v", b, err)
+	}
+	for _, id := range []string{
+		runID + "/.quarantine-123",
+		runID + "/.quarantine-123/nested",
+		"/" + runID + "/.quarantine-123/",
+		runID + "/workspace",
+		"t/.quarantine-123",
+		"t//" + filepath.Base(dir),
+		"./" + runID,
+		"t/../t/" + filepath.Base(dir),
+		".quarantine-123",
+	} {
+		if b, err := st.Load(id); err == nil {
+			t.Fatalf("Load(%q) = %+v, want refusal", id, b.Meta)
 		}
 	}
 }

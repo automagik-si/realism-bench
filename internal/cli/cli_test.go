@@ -89,3 +89,31 @@ func TestStdinIsTTYFalseForPipe(t *testing.T) {
 		t.Fatal("a pipe on stdin reported as a TTY")
 	}
 }
+
+// TestStdinIsTTYFalseForDevNull checks that a character device that is not a terminal
+// (/dev/null) is not taken for one, and that cmdJudge then refuses at once instead of reaching
+// the run lookup or the interactive harness picker.
+func TestStdinIsTTYFalseForDevNull(t *testing.T) {
+	devNull, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Skipf("no %s: %v", os.DevNull, err)
+	}
+	defer devNull.Close()
+	orig := os.Stdin
+	os.Stdin = devNull
+	defer func() { os.Stdin = orig }()
+	if stdinIsTTY() {
+		t.Fatalf("%s on stdin reported as a TTY", os.DevNull)
+	}
+	t.Setenv("HOME", t.TempDir())
+	done := make(chan error, 1)
+	go func() { done <- cmdJudge(context.Background(), nil) }()
+	select {
+	case err := <-done:
+		if err == nil || err.Error() != "judge requires --harness <name> (or --cmd) in non-interactive mode" {
+			t.Fatalf("err = %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("cmdJudge blocked with /dev/null on stdin")
+	}
+}

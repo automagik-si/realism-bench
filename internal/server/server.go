@@ -149,6 +149,7 @@ func publicBundle(b *runstore.RunBundle) *runstore.RunBundle {
 	cp.Meta = runstore.SanitizeMetaForPublic(cp.Meta)
 	cp.Meta.ID = pubID
 	cp.Meta.PublicID = ""
+	cp.Meta.ModelAliases = nil // internal comparison identities only
 	if cp.Eval != nil {
 		ev := *cp.Eval
 		ev.RunID = pubID
@@ -2921,21 +2922,32 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 	if meta.SuiteVersion == "" {
 		meta.SuiteVersion = "1.0"
 	}
+	meta.ModelAliases = nil // only the server derives comparison aliases
+	rawMeta := meta
 	meta = runstore.SanitizeMetaForPublic(meta)
 	meta.PublicID = "" // only the server pins a public alias
 
 	// Validate an attached judge report before anything touches disk, so a malformed or
-	// self-judging report is refused without leaving an orphan run directory.
+	// self-judging report is refused without leaving an orphan run directory. A judge field
+	// that is present but empty is a malformed report, not an absent one. The report is
+	// compared against the submitted metadata as well as the sanitized one, because a recipe
+	// replaces the submitted model route during sanitization.
 	var judge *runstore.JudgeReport
-	if judgeRaw := r.FormValue("judge"); judgeRaw != "" {
-		var jr runstore.JudgeReport
-		if err := json.Unmarshal([]byte(judgeRaw), &jr); err != nil {
-			writeErr(w, http.StatusBadRequest, "invalid judge JSON: "+err.Error())
-			return
+	if vals, present := r.MultipartForm.Value["judge"]; present {
+		raw := ""
+		if len(vals) > 0 {
+			raw = vals[0]
 		}
-		if err := validateJudgeReport(jr, meta); err != nil {
+		jr, err := decodeJudgeReport(strings.NewReader(raw))
+		if err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
+		}
+		for _, m := range []runstore.RunMeta{rawMeta, meta} {
+			if err := validateJudgeReport(jr, m); err != nil {
+				writeErr(w, http.StatusBadRequest, err.Error())
+				return
+			}
 		}
 		judge = &jr
 	}
@@ -2994,12 +3006,14 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// judgeEffortSuffixes are reasoning-effort or speed suffixes that name the same weights.
-var judgeEffortSuffixes = []string{"-xhigh", "-medium", "-high", "-fast", "-low", "-max"}
+// judgeEffortSuffixes are reasoning-effort or speed suffixes that name the same weights: every
+// effort a harness accepts or runner telemetry records (minimal through ultra) plus "fast".
+var judgeEffortSuffixes = []string{"-minimal", "-low", "-medium", "-high", "-xhigh", "-max", "-ultra", "-fast"}
 
 // judgeModelKeys returns the comparable identities of a model route: its lowercased canonical
 // name and its leaf segment (after the last "/"), each with effort suffixes stripped. It returns
-// nil for an empty or "default" route, which names no particular model.
+// nil for an empty, whitespace-only, slash-only or "default" route, which names no particular
+// model.
 func judgeModelKeys(model string) []string {
 	canon := strings.ToLower(runstore.CanonicalModel(model, nil, false))
 	if canon == "" || canon == "default" {
@@ -3021,21 +3035,51 @@ func judgeModelKeys(model string) []string {
 	if i := strings.LastIndex(canon, "/"); i >= 0 {
 		leaf = canon[i+1:]
 	}
+	if strip(canon) == "default" {
+		return nil
+	}
 	return []string{strip(canon), strip(leaf)}
 }
 
+// decodeJudgeReport decodes a judge report from JSON and requires "overall" to be present as a
+// number: a missing or null score would otherwise decode as a legitimate 0.
+func decodeJudgeReport(r io.Reader) (runstore.JudgeReport, error) {
+	raw, err := io.ReadAll(r)
+	if err != nil {
+		return runstore.JudgeReport{}, fmt.Errorf("invalid judge JSON: %v", err)
+	}
+	if strings.TrimSpace(string(raw)) == "" {
+		return runstore.JudgeReport{}, fmt.Errorf("invalid judge JSON: empty report")
+	}
+	var jr runstore.JudgeReport
+	if err := json.Unmarshal(raw, &jr); err != nil {
+		return runstore.JudgeReport{}, fmt.Errorf("invalid judge JSON: %v", err)
+	}
+	var presence struct {
+		Overall *float64 `json:"overall"`
+	}
+	if err := json.Unmarshal(raw, &presence); err != nil || presence.Overall == nil {
+		return runstore.JudgeReport{}, fmt.Errorf("judge report must include a numeric overall score")
+	}
+	return jr, nil
+}
+
 // validateJudgeReport checks a judge report before it is stored against a run: overall must be a
-// finite score in [0, 100], judge_model must be named, and the judge must not be the model that
-// produced the run (compared on canonical name and leaf, ignoring case and effort suffixes).
-// judge_harness stays optional.
+// finite score in [0, 100], judge_model must identify a concrete model, and the judge must not
+// be the model that produced the run (compared on canonical name and leaf, ignoring case and
+// effort suffixes) under any of the run's identities: its public model, stored model, recipe
+// model and server-recorded aliases. judge_harness stays optional.
 func validateJudgeReport(jr runstore.JudgeReport, meta runstore.RunMeta) error {
 	if math.IsNaN(jr.Overall) || math.IsInf(jr.Overall, 0) || jr.Overall < 0 || jr.Overall > 100 {
 		return fmt.Errorf("judge report overall must be a number in [0, 100]")
 	}
-	if strings.TrimSpace(jr.JudgeModel) == "" {
+	if jr.JudgeModel == "" {
 		return fmt.Errorf("judge report must include judge_model")
 	}
 	judgeKeys := judgeModelKeys(jr.JudgeModel)
+	if len(judgeKeys) == 0 {
+		return fmt.Errorf("judge_model must identify a concrete model")
+	}
 	runKeys := map[string]bool{}
 	add := func(keys []string) {
 		for _, k := range keys {
@@ -3046,6 +3090,9 @@ func validateJudgeReport(jr runstore.JudgeReport, meta runstore.RunMeta) error {
 	add(judgeModelKeys(meta.Model))
 	if meta.Recipe != nil && strings.TrimSpace(meta.Recipe.Model) != "" {
 		add(judgeModelKeys(meta.Recipe.Model))
+	}
+	for _, alias := range meta.ModelAliases {
+		add(judgeModelKeys(alias))
 	}
 	for _, k := range judgeKeys {
 		if runKeys[k] {
@@ -3091,6 +3138,7 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 		// Pin the alias the run is published under before replacing the recipe: the
 		// derivation reads the declared models, so a new recipe could otherwise turn a
 		// published link into 404 and reveal the host-bearing raw ID.
+		prevModel := b.Meta.PublicModel()
 		if prevPub := runstore.PublicRunID(b.Meta); prevPub != b.Meta.ID && strings.TrimSpace(b.Meta.PublicID) == "" {
 			b.Meta.PublicID = prevPub
 		}
@@ -3102,6 +3150,19 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 			b.Meta.Hardware.GPU = strings.TrimSpace(rec.HardwareGPUs)
 			if rec.HardwareVRAMGiB > 0 {
 				b.Meta.Hardware.GPUVRAM = fmt.Sprintf("%d GiB", rec.HardwareVRAMGiB)
+			}
+		}
+		// The run keeps every identity it was known by, so a judge attached now or later is
+		// compared against the model it was evaluated as before this recipe, too.
+		if newModel := b.Meta.PublicModel(); prevModel != newModel && prevModel != "" && prevModel != "default" {
+			b.Meta.ModelAliases = runstore.AddModelAliases(b.Meta.ModelAliases, prevModel)
+		}
+		// A recipe that declares the attached judge's own model would make that report a
+		// self-judgment: refuse it before anything is saved.
+		if b.Judge != nil {
+			if err := validateJudgeReport(*b.Judge, b.Meta); err != nil {
+				writeErr(w, http.StatusBadRequest, "recipe conflicts with the attached judge report: "+err.Error())
+				return
 			}
 		}
 		if err := s.opts.Store.SaveMeta(b.Dir, b.Meta); err != nil {
@@ -3126,17 +3187,13 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusNotFound, err.Error())
 			return
 		}
-		var jr runstore.JudgeReport
-		if err := json.NewDecoder(io.LimitReader(r.Body, 512<<10)).Decode(&jr); err != nil {
-			writeErr(w, http.StatusBadRequest, "invalid judge JSON: "+err.Error())
+		jr, err := decodeJudgeReport(io.LimitReader(r.Body, 512<<10))
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		if err := validateJudgeReport(jr, b.Meta); err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		if strings.TrimSpace(jr.Summary) == "" && len(jr.Criteria) == 0 && jr.Overall == 0 {
-			writeErr(w, http.StatusBadRequest, "judge report must include summary, criteria, or overall score")
 			return
 		}
 		jr.RunID = b.Meta.ID

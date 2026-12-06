@@ -3155,3 +3155,213 @@ func TestSubmitValidatesJudgeBeforeCreatingRun(t *testing.T) {
 		t.Fatalf("stored judge: err=%v judge=%+v", err, b.Judge)
 	}
 }
+
+// judgeTestServer starts a submit-enabled server over a fresh store.
+func judgeTestServer(t *testing.T) (*runstore.Store, *httptest.Server) {
+	t.Helper()
+	st, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := server.New(server.Options{Store: st, AllowSubmit: true})
+	t.Cleanup(srv.Close)
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+	return st, ts
+}
+
+// postSubmission posts a multipart submission with meta and, when withJudge is set, a judge
+// field carrying judge verbatim (even when it is empty).
+func postSubmission(t *testing.T, ts *httptest.Server, meta runstore.RunMeta, withJudge bool, judge string) (int, string) {
+	t.Helper()
+	mb, _ := json.Marshal(meta)
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	_ = mw.WriteField("meta", string(mb))
+	if withJudge {
+		_ = mw.WriteField("judge", judge)
+	}
+	_ = mw.Close()
+	resp, err := http.Post(ts.URL+"/api/v1/submissions", mw.FormDataContentType(), &body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var buf bytes.Buffer
+	_, _ = buf.ReadFrom(resp.Body)
+	return resp.StatusCode, buf.String()
+}
+
+// TestSubmitKeepsSubmittedRouteAliasForJudgeChecks covers a submission whose recipe replaces the
+// submitted model route: a judge naming that route is refused on POST and on a later PATCH
+// /judge, and the internal alias never appears in public responses.
+func TestSubmitKeepsSubmittedRouteAliasForJudgeChecks(t *testing.T) {
+	st, ts := judgeTestServer(t)
+	meta := runstore.RunMeta{
+		Task: "r-rain-window", SuiteVersion: "2.0", User: "demo", Harness: "omp",
+		Model: "test-rack/alex-swarm", IsLocal: true, StartedAt: time.Now().UTC(),
+		Recipe:       &runstore.RecipeInfo{ID: "rack/x", Model: "Qwen/Qwen4-35B-A3B"},
+		ModelAliases: []string{"client/supplied"},
+	}
+	for _, jm := range []string{"alex-swarm", "test-rack/alex-swarm", "local/alex-swarm-high", "ALEX-SWARM"} {
+		code, body := postSubmission(t, ts, meta, true, `{"judge_model":"`+jm+`","overall":90,"summary":"mine"}`)
+		if code != http.StatusBadRequest || !strings.Contains(body, "independent") {
+			t.Errorf("POST judge %q: status=%d body=%s, want 400 independent", jm, code, body)
+		}
+	}
+	if n := countRunDirs(t, st); n != 0 {
+		t.Fatalf("rejected submissions left %d run directories", n)
+	}
+
+	code, body := postSubmission(t, ts, meta, false, "")
+	if code != http.StatusCreated {
+		t.Fatalf("submit: status=%d body=%s", code, body)
+	}
+	var sub struct {
+		RunID string `json:"run_id"`
+	}
+	if err := json.Unmarshal([]byte(body), &sub); err != nil || sub.RunID == "" {
+		t.Fatalf("submit response %s: %v", body, err)
+	}
+	b, err := st.Load(sub.RunID)
+	if err != nil || b.Meta.Model != "Qwen/Qwen4-35B-A3B" {
+		t.Fatalf("stored meta: %+v %v", b.Meta, err)
+	}
+	if want := []string{"local/alex-swarm"}; strings.Join(b.Meta.ModelAliases, ",") != strings.Join(want, ",") {
+		t.Fatalf("stored aliases = %v, want %v (client-supplied aliases dropped)", b.Meta.ModelAliases, want)
+	}
+
+	patch := func(body string) (int, []byte) {
+		return httpDo(t, http.MethodPatch, ts.URL+"/api/v1/submissions/"+sub.RunID+"/judge", body)
+	}
+	if code, body := patch(`{"judge_model":"alex-swarm","overall":90,"summary":"mine"}`); code != http.StatusBadRequest {
+		t.Fatalf("PATCH judge matching submitted route: status=%d body=%s, want 400", code, body)
+	}
+	if code, body := patch(`{"judge_model":"claude-opus-5-5","overall":70,"summary":"ok"}`); code != http.StatusOK {
+		t.Fatalf("independent PATCH judge: status=%d body=%s", code, body)
+	}
+	for _, path := range []string{"/api/v1/runs/" + sub.RunID, "/api/v1/runs"} {
+		code, raw := httpDo(t, http.MethodGet, ts.URL+path, "")
+		if code != http.StatusOK || strings.Contains(string(raw), "model_aliases") || strings.Contains(string(raw), "alex-swarm") {
+			t.Fatalf("GET %s exposes internal aliases: status=%d body=%s", path, code, raw)
+		}
+	}
+}
+
+// TestPatchRecipeRevalidatesAttachedJudge covers a recipe update whose declared model is the
+// attached judge's own model: it is refused before anything is saved. An unrelated recipe is
+// accepted and the previous public model is kept as an alias for later judge checks.
+func TestPatchRecipeRevalidatesAttachedJudge(t *testing.T) {
+	st, ts := judgeTestServer(t)
+	run := seedRun(t, st, "r-rain-window", "demo", "omp", "Qwen/Qwen4-35B-A3B", 60, 80) // judge "opus"
+	recipe := func(body string) (int, []byte) {
+		return httpDo(t, http.MethodPatch, ts.URL+"/api/v1/submissions/"+run.Meta.ID+"/recipe", body)
+	}
+	if code, body := recipe(`{"id":"r1","model":"anthropic/opus"}`); code != http.StatusBadRequest || !strings.Contains(string(body), "judge") {
+		t.Fatalf("conflicting recipe: status=%d body=%s, want 400", code, body)
+	}
+	if b, err := st.Load(run.Meta.ID); err != nil || b.Meta.Recipe != nil {
+		t.Fatalf("refused recipe was saved: %+v %v", b.Meta.Recipe, err)
+	}
+
+	if code, body := recipe(`{"id":"r2","model":"acme/Other-Weights"}`); code != http.StatusOK {
+		t.Fatalf("independent recipe: status=%d body=%s", code, body)
+	}
+	b, err := st.Load(run.Meta.ID)
+	if err != nil || b.Meta.Recipe == nil || b.Meta.PublicModel() != "acme/Other-Weights" {
+		t.Fatalf("recipe not stored: %+v %v", b.Meta, err)
+	}
+	if strings.Join(b.Meta.ModelAliases, ",") != "Qwen/Qwen4-35B-A3B" {
+		t.Fatalf("previous public model not kept as alias: %v", b.Meta.ModelAliases)
+	}
+	code, body := httpDo(t, http.MethodPatch, ts.URL+"/api/v1/submissions/"+run.Meta.ID+"/judge", `{"judge_model":"qwen4-35b-a3b","overall":90,"summary":"mine"}`)
+	if code != http.StatusBadRequest {
+		t.Fatalf("judge matching the pre-recipe model: status=%d body=%s, want 400", code, body)
+	}
+}
+
+// TestJudgeRequiresConcreteIndependentModel covers judge identities that name no model and
+// effort-suffixed self judges across the whole effort vocabulary, on PATCH and POST.
+func TestJudgeRequiresConcreteIndependentModel(t *testing.T) {
+	st, ts := judgeTestServer(t)
+	opus := seedRun(t, st, "r-glass-counter", "demo", "claude", "claude-opus-5-5", 60, 80)
+	patch := func(body string) (int, []byte) {
+		return httpDo(t, http.MethodPatch, ts.URL+"/api/v1/submissions/"+opus.Meta.ID+"/judge", body)
+	}
+	for _, jm := range []string{"default", "DEFAULT", " Default ", "///", " / / ", "   ", "default-high"} {
+		body := `{"judge_model":"` + jm + `","overall":70,"summary":"x"}`
+		if code, resp := patch(body); code != http.StatusBadRequest || !strings.Contains(string(resp), "judge_model") {
+			t.Errorf("judge_model %q: status=%d body=%s, want 400", jm, code, resp)
+		}
+	}
+	for _, suffix := range []string{"-minimal", "-low", "-medium", "-high", "-xhigh", "-max", "-ultra", "-fast", "-ultra-fast"} {
+		body := `{"judge_model":"anthropic/claude-opus-5-5` + suffix + `","overall":70,"summary":"x"}`
+		if code, resp := patch(body); code != http.StatusBadRequest || !strings.Contains(string(resp), "independent") {
+			t.Errorf("self judge %q: status=%d body=%s, want 400 independent", suffix, code, resp)
+		}
+	}
+	meta := runstore.RunMeta{Task: "r-rain-window", User: "demo", Harness: "omp", Model: "Qwen/Qwen4-35B-A3B"}
+	for _, jm := range []string{"default", "///", "qwen4-35b-a3b-minimal", "Qwen/Qwen4-35B-A3B-ultra"} {
+		if code, resp := postSubmission(t, ts, meta, true, `{"judge_model":"`+jm+`","overall":70,"summary":"x"}`); code != http.StatusBadRequest {
+			t.Errorf("POST judge %q: status=%d body=%s, want 400", jm, code, resp)
+		}
+	}
+	if n := countRunDirs(t, st); n != 1 {
+		t.Fatalf("rejected submissions created run directories: %d, want only the seed", n)
+	}
+}
+
+// TestJudgeFieldPresenceAndRequiredOverall covers a judge field that is present but empty and
+// reports without a numeric overall: all refused with no run directory created, while a
+// legitimate overall of 0 is accepted on POST and PATCH.
+func TestJudgeFieldPresenceAndRequiredOverall(t *testing.T) {
+	st, ts := judgeTestServer(t)
+	meta := runstore.RunMeta{Task: "r-rain-window", User: "demo", Harness: "omp", Model: "Qwen/Qwen4-35B-A3B"}
+	for name, judge := range map[string]string{
+		"empty field":      "",
+		"blank field":      "  \n ",
+		"missing overall":  `{"judge_model":"claude-opus-5-5","summary":"x"}`,
+		"null overall":     `{"judge_model":"claude-opus-5-5","overall":null,"summary":"x"}`,
+		"string overall":   `{"judge_model":"claude-opus-5-5","overall":"90","summary":"x"}`,
+		"non-object judge": `null`,
+	} {
+		if code, body := postSubmission(t, ts, meta, true, judge); code != http.StatusBadRequest {
+			t.Errorf("POST %s: status=%d body=%s, want 400", name, code, body)
+		}
+		if n := countRunDirs(t, st); n != 0 {
+			t.Fatalf("POST %s left %d run directories", name, n)
+		}
+	}
+	code, body := postSubmission(t, ts, meta, true, `{"judge_model":"claude-opus-5-5","overall":0}`)
+	if code != http.StatusCreated {
+		t.Fatalf("POST overall 0: status=%d body=%s", code, body)
+	}
+	var sub struct {
+		RunID string `json:"run_id"`
+	}
+	if err := json.Unmarshal([]byte(body), &sub); err != nil || sub.RunID == "" {
+		t.Fatalf("submit response %s: %v", body, err)
+	}
+	if b, err := st.Load(sub.RunID); err != nil || b.Judge == nil || b.Judge.Overall != 0 {
+		t.Fatalf("overall 0 judge not stored: %+v %v", b.Judge, err)
+	}
+
+	patch := func(body string) (int, []byte) {
+		return httpDo(t, http.MethodPatch, ts.URL+"/api/v1/submissions/"+sub.RunID+"/judge", body)
+	}
+	for name, body := range map[string]string{
+		"empty body":      "",
+		"missing overall": `{"judge_model":"claude-sonnet-5-5","summary":"x"}`,
+		"null overall":    `{"judge_model":"claude-sonnet-5-5","overall":null,"summary":"x"}`,
+	} {
+		if code, resp := patch(body); code != http.StatusBadRequest {
+			t.Errorf("PATCH %s: status=%d body=%s, want 400", name, code, resp)
+		}
+	}
+	if code, resp := patch(`{"judge_model":"claude-sonnet-5-5","overall":0}`); code != http.StatusOK {
+		t.Fatalf("PATCH overall 0: status=%d body=%s", code, resp)
+	}
+	if b, err := st.Load(sub.RunID); err != nil || b.Judge == nil || b.Judge.JudgeModel != "claude-sonnet-5-5" || b.Judge.Overall != 0 {
+		t.Fatalf("PATCH overall 0 not stored: %+v %v", b.Judge, err)
+	}
+}

@@ -1255,10 +1255,26 @@ func measureSceneRealtimeFPS(
 		time.Sleep(1 * time.Second)
 	}
 	_ = cdp.evalJSONTimeout(`(window.realismBench || window.lmark).pause()`, nil, 3*time.Second)
+	// A cancelled run stopped sampling early: never score the partial capture.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	var samples [][3]float64 // [dtMs, simT, wallMs]
 	if err := cdp.evalJSONTimeout(`(window.__rbFps || []).map(s => s.map(v => Number.isFinite(v) ? v : 0))`, &samples, 5*time.Second); err != nil {
 		return fmt.Errorf("read rAF samples: %w", err)
+	}
+	return computeRealtimeFPS(ctx, samples, task, durS, pol, rep)
+}
+
+// computeRealtimeFPS scores rAF samples ([dtMs, simT, wallMs] each) into rep's AvgFPS,
+// P95FrameMs, FPSWindows and Realtime. It returns an error, leaving rep untouched, when ctx is
+// done, when fewer than 4 samples were captured, or when no positive frame interval remains
+// after the startup frames, so the caller retries and reports the failure instead of storing a
+// zero FPS as a successful measurement.
+func computeRealtimeFPS(ctx context.Context, samples [][3]float64, task tasks.Task, durS float64, pol Policy, rep *runstore.EvalReport) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if len(samples) < 4 {
 		return fmt.Errorf("insufficient frames: < 4 (got %d)", len(samples))
@@ -1271,15 +1287,16 @@ func measureSceneRealtimeFPS(
 			allDt = append(allDt, s[0])
 		}
 	}
-	if len(allDt) > 0 {
-		meanMs := meanFloat(allDt)
-		if meanMs > 0 {
-			rep.AvgFPS = round1(1000.0 / meanMs)
-		}
-		rep.P95FrameMs = round2(percentile(allDt, 0.95))
+	if len(allDt) == 0 || meanFloat(allDt) <= 0 {
+		return fmt.Errorf("no positive frame intervals collected (samples=%d)", len(samples))
 	}
+	rep.AvgFPS = round1(1000.0 / meanFloat(allDt))
+	rep.P95FrameMs = round2(percentile(allDt, 0.95))
 
-	windows := task.Scene.FPSWindowsS
+	var windows [][2]float64
+	if task.Scene != nil {
+		windows = task.Scene.FPSWindowsS
+	}
 	hasMatchingWindow := false
 	for _, w := range windows {
 		if w[0] < durS {
@@ -1290,7 +1307,7 @@ func measureSceneRealtimeFPS(
 	if !hasMatchingWindow {
 		windows = [][2]float64{{math.Min(0.25, durS*0.15), math.Max(0.5, durS*0.85)}}
 	}
-	allRealtime := !rep.SoftwareGL && len(allDt) > 0
+	allRealtime := !rep.SoftwareGL
 	for _, w := range windows {
 		if w[0] >= durS {
 			continue

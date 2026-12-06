@@ -129,6 +129,10 @@ type RunMeta struct {
 	// before a metadata change (such as PATCH /recipe) could alter what PublicRunID derives,
 	// so a published link never changes or reverts to a host-bearing raw ID.
 	PublicID string `json:"public_id,omitempty"`
+	// ModelAliases are server-derived, host-neutral model identities the run was also known
+	// by (e.g. the submitted route before a recipe's declared model replaced it). They exist
+	// only to keep judge-independence checks complete and are never exposed publicly.
+	ModelAliases []string `json:"model_aliases,omitempty"`
 }
 
 var knownPublicModelPrefixes = map[string]bool{
@@ -275,17 +279,40 @@ func (m RunMeta) PublicModel() string {
 
 // SanitizeMetaForPublic returns a copy of RunMeta safe for public storage and HTTP APIs:
 // private local host aliases are stripped from Model and the recipe's declared model, and local
-// CLI invocations are omitted from Command. It is idempotent on the whole struct:
+// CLI invocations are omitted from Command. When an attached recipe's model replaces the
+// submitted route, the route's host-neutral form is kept in ModelAliases (sorted, without
+// duplicates) so judge-independence checks still see it. It is idempotent on the whole struct:
 // SanitizeMetaForPublic(SanitizeMetaForPublic(m)) == SanitizeMetaForPublic(m). Locality is
 // resolved once from every signal (including hints the rewrite would reveal) and persisted, and
 // CanonicalModel is idempotent for a fixed locality.
 func SanitizeMetaForPublic(m RunMeta) RunMeta {
 	isLocal := m.isLocalMeta()
 	m.IsLocal = isLocal
-	m.Model = CanonicalModel(m.Model, m.Recipe, isLocal)
+	final := CanonicalModel(m.Model, m.Recipe, isLocal)
+	if orig := CanonicalModel(m.Model, nil, isLocal); orig != "" && orig != "default" && orig != final {
+		m.ModelAliases = AddModelAliases(m.ModelAliases, orig)
+	} else if len(m.ModelAliases) > 0 {
+		m.ModelAliases = AddModelAliases(m.ModelAliases)
+	}
+	m.Model = final
 	m.Recipe = SanitizeRecipeForPublic(m.Recipe, isLocal)
 	m.Command = ""
 	return m
+}
+
+// AddModelAliases returns aliases plus extra as a new sorted slice without blank entries or
+// duplicates. It returns nil when nothing remains.
+func AddModelAliases(aliases []string, extra ...string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, a := range append(append([]string(nil), aliases...), extra...) {
+		if a = strings.TrimSpace(a); a != "" && !seen[a] {
+			seen[a] = true
+			out = append(out, a)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 // SanitizeRecipeForPublic returns a copy of rec whose declared model is host-neutral.
@@ -647,14 +674,29 @@ func (s *Store) NewRunDir(taskID, harnessID, model string) (string, string, erro
 	return runID, dir, nil
 }
 
+// RunDir resolves a run ID to its directory. A run ID names a run root: "<task>/<run>" (two
+// segments) or a single segment matched against stored IDs. Empty, "." or ".."-bearing segments,
+// dot-prefixed segments (such as a run's .quarantine-* folder) and deeper paths are refused, so
+// nothing nested inside a run directory can be loaded as a run.
 func (s *Store) RunDir(runID string) (string, error) {
 	runID = strings.Trim(filepath.ToSlash(strings.TrimSpace(runID)), "/")
 	if runID == "" || strings.Contains(runID, "..") {
 		return "", fmt.Errorf("invalid run ID %q", runID)
 	}
-	cand := filepath.Join(s.RunsDir(), filepath.FromSlash(runID))
-	if st, err := os.Stat(cand); err == nil && st.IsDir() {
-		return cand, nil
+	segs := strings.Split(runID, "/")
+	if len(segs) > 2 {
+		return "", fmt.Errorf("invalid run ID %q", runID)
+	}
+	for _, seg := range segs {
+		if seg == "" || strings.HasPrefix(seg, ".") || strings.TrimSpace(seg) != seg {
+			return "", fmt.Errorf("invalid run ID %q", runID)
+		}
+	}
+	if len(segs) == 2 {
+		cand := filepath.Join(s.RunsDir(), segs[0], segs[1])
+		if st, err := os.Stat(cand); err == nil && st.IsDir() {
+			return cand, nil
+		}
 	}
 	runs, err := s.List("")
 	if err != nil {
@@ -675,8 +717,11 @@ func (s *Store) RunDir(runID string) (string, error) {
 	return "", fmt.Errorf("run %q not found", runID)
 }
 
+// SaveMeta writes dir/meta.json atomically: the JSON goes to a private temporary file in dir
+// that is synced and then renamed over meta.json. The rename replaces whatever directory entry
+// was there (a symlink or a hard link to a file outside the run) without writing through it.
 func (s *Store) SaveMeta(dir string, m RunMeta) error {
-	return writeJSON(filepath.Join(dir, "meta.json"), m)
+	return writeJSONAtomic(dir, "meta.json", m)
 }
 
 func (s *Store) SaveEval(dir string, e EvalReport) error {
@@ -876,6 +921,39 @@ func writeJSON(path string, v any) error {
 		return err
 	}
 	return os.WriteFile(path, append(b, '\n'), 0o644)
+}
+
+// writeJSONAtomic writes v as indented JSON to dir/name through a temporary file in dir, so a
+// reader never sees a partial file and an existing entry is replaced rather than written into.
+func writeJSONAtomic(dir, name string, v any) (err error) {
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, "."+name+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer func() {
+		if err != nil {
+			_ = tmp.Close()
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err = tmp.Write(append(b, '\n')); err != nil {
+		return err
+	}
+	if err = tmp.Chmod(0o644); err != nil {
+		return err
+	}
+	if err = tmp.Sync(); err != nil {
+		return err
+	}
+	if err = tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, filepath.Join(dir, name))
 }
 
 func readJSON(path string, dst any) error {

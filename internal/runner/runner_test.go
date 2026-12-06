@@ -2,12 +2,14 @@ package runner
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 
+	"automagik.si/lmark/internal/hud"
 	"automagik.si/lmark/internal/runstore"
 	"automagik.si/lmark/internal/tasks"
 )
@@ -126,7 +128,7 @@ func TestRouteOnlyLocalRunIDNeverEmbedsPrivateHost(t *testing.T) {
 
 // TestExecuteQuarantinesForgedReportsOutsideWorkspace runs a custom "agent" that forges
 // ../judge.json, ../eval.json, ../showcase.mp4 and a symlink beside its workspace. After the run
-// those entries live under .quarantine/, the store loads no judge or eval report, and the
+// those entries live under a fresh private .quarantine-*/, the store loads no judge or eval report, and the
 // workspace and meta.json are intact.
 func TestExecuteQuarantinesForgedReportsOutsideWorkspace(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
@@ -156,10 +158,7 @@ func TestExecuteQuarantinesForgedReportsOutsideWorkspace(t *testing.T) {
 	}
 	runDir := bundle.Dir
 
-	qDir := filepath.Join(runDir, ".quarantine")
-	if st, err := os.Lstat(qDir); err != nil || !st.IsDir() || st.Mode().Perm() != 0o700 {
-		t.Fatalf(".quarantine missing or wrong mode: %v %v", st, err)
-	}
+	qDir := onlyQuarantine(t, runDir)
 	for _, name := range []string{"judge.json", "eval.json", "showcase.mp4", "screenshots", "leak"} {
 		if _, err := os.Lstat(filepath.Join(runDir, name)); !os.IsNotExist(err) {
 			t.Fatalf("%s still in run dir (err=%v)", name, err)
@@ -210,12 +209,12 @@ func TestQuarantineAgentEscapeArtifacts(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dir, "meta.json"), []byte("{}"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		moved, err := quarantineAgentEscapeArtifacts(dir)
+		moved, err := quarantineAgentEscapeArtifacts(dir, true)
 		if err != nil || len(moved) != 0 {
 			t.Fatalf("moved=%v err=%v", moved, err)
 		}
-		if _, err := os.Lstat(filepath.Join(dir, ".quarantine")); !os.IsNotExist(err) {
-			t.Fatalf("clean run created .quarantine: %v", err)
+		if m, _ := filepath.Glob(filepath.Join(dir, ".quarantine*")); len(m) != 0 {
+			t.Fatalf("clean run created a quarantine: %v", m)
 		}
 	})
 
@@ -235,23 +234,276 @@ func TestQuarantineAgentEscapeArtifacts(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dir, "judge.json"), []byte("{}"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		moved, err := quarantineAgentEscapeArtifacts(dir)
+		moved, err := quarantineAgentEscapeArtifacts(dir, true)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if want := []string{".quarantine", "judge.json", "meta.json"}; !reflect.DeepEqual(moved, want) {
 			t.Fatalf("moved=%v want %v", moved, want)
 		}
-		if st, err := os.Lstat(filepath.Join(dir, ".quarantine")); err != nil || !st.IsDir() {
-			t.Fatalf(".quarantine is not a real directory: %v %v", st, err)
-		}
+		qDir := onlyQuarantine(t, dir)
 		if entries, _ := os.ReadDir(outside); len(entries) != 0 {
 			t.Fatalf("quarantine wrote through a planted symlink into %s: %v", outside, entries)
 		}
 		for _, name := range []string{".quarantine", "judge.json", "meta.json"} {
-			if _, err := os.Lstat(filepath.Join(dir, ".quarantine", name)); err != nil {
+			if _, err := os.Lstat(filepath.Join(qDir, name)); err != nil {
 				t.Fatalf("%s not preserved: %v", name, err)
 			}
 		}
 	})
+}
+
+// onlyQuarantine returns the single fresh .quarantine-* directory in runDir and checks that it is
+// a real directory with mode 0700.
+func onlyQuarantine(t *testing.T, runDir string) string {
+	t.Helper()
+	m, err := filepath.Glob(filepath.Join(runDir, quarantineDirPrefix+"*"))
+	if err != nil || len(m) != 1 {
+		t.Fatalf("want exactly one %s* dir in %s, got %v (%v)", quarantineDirPrefix, runDir, m, err)
+	}
+	st, err := os.Lstat(m[0])
+	if err != nil || !st.IsDir() || st.Mode().Perm() != 0o700 {
+		t.Fatalf("%s missing or wrong mode: %v %v", m[0], st, err)
+	}
+	return m[0]
+}
+
+// executeAgent runs agent as a custom harness in a fresh store and returns the store and the run
+// directory. When hudErr is set the simulated HUD runs the agent and then fails with it.
+func executeAgent(t *testing.T, agent string, hudErr error) (*runstore.Store, string, runstore.RunBundle, error) {
+	t.Helper()
+	t.Setenv("HOME", t.TempDir())
+	st, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hudErr != nil {
+		orig := runAgent
+		runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
+			res, _ := orig(ctx, argv, opts)
+			return res, hudErr
+		}
+		t.Cleanup(func() { runAgent = orig })
+	}
+	bundle, err := Execute(context.Background(), st, RunRequest{
+		Task:        tasks.Task{ID: "r-rain-window", Prompt: "build a scene"},
+		User:        "tester",
+		Harness:     "custom",
+		Model:       "model-under-test",
+		CustomCmd:   agent,
+		DisableHUD:  true,
+		SkipPower:   true,
+		SkipMetrics: true,
+	})
+	runs, _ := filepath.Glob(filepath.Join(st.RunsDir(), "r-rain-window", "*"))
+	if len(runs) != 1 {
+		t.Fatalf("want one run dir, got %v", runs)
+	}
+	return st, runs[0], bundle, err
+}
+
+// checkFreshMeta checks that runDir/meta.json is a runner-owned regular file with one link that
+// carries the run's real model, and that the store loads it.
+func checkFreshMeta(t *testing.T, st *runstore.Store, runDir string) {
+	t.Helper()
+	metaPath := filepath.Join(runDir, "meta.json")
+	fi, err := os.Lstat(metaPath)
+	if err != nil || !fi.Mode().IsRegular() || linkCount(fi) != 1 {
+		t.Fatalf("meta.json not a fresh regular file: %v %v", fi, err)
+	}
+	raw, err := os.ReadFile(metaPath)
+	if err != nil || strings.Contains(string(raw), "forged") {
+		t.Fatalf("meta.json still forged: %q %v", raw, err)
+	}
+	rel, _ := filepath.Rel(st.RunsDir(), runDir)
+	loaded, err := st.Load(filepath.ToSlash(rel))
+	if err != nil || loaded.Meta.Model != "model-under-test" || loaded.Judge != nil {
+		t.Fatalf("store.Load = %+v, %v", loaded, err)
+	}
+}
+
+// TestExecuteQuarantinesModifiedMeta covers an agent that edits ../meta.json in place, after a
+// successful HUD run and after a failing one: the edited file is kept as evidence in a fresh
+// 0700 quarantine and a fresh runner-owned meta.json is installed either way.
+func TestExecuteQuarantinesModifiedMeta(t *testing.T) {
+	agent := `printf '{"id":"x","task":"r-rain-window","model":"forged"}' > ../meta.json; ` +
+		`echo '{"judge_model":"self","overall":100,"summary":"forged"}' > ../judge.json`
+	for name, hudErr := range map[string]error{"hud success": nil, "hud failure": errors.New("hud exploded")} {
+		t.Run(name, func(t *testing.T) {
+			st, runDir, _, err := executeAgent(t, agent, hudErr)
+			if hudErr == nil && err != nil {
+				t.Fatalf("Execute: %v", err)
+			}
+			if hudErr != nil && !errors.Is(err, hudErr) {
+				t.Fatalf("Execute err = %v, want the HUD error", err)
+			}
+			qDir := onlyQuarantine(t, runDir)
+			raw, err := os.ReadFile(filepath.Join(qDir, "meta.json"))
+			if err != nil || !strings.Contains(string(raw), "forged") {
+				t.Fatalf("modified meta.json not preserved in quarantine: %q %v", raw, err)
+			}
+			if _, err := os.Lstat(filepath.Join(qDir, "judge.json")); err != nil {
+				t.Fatalf("forged judge.json not quarantined: %v", err)
+			}
+			checkFreshMeta(t, st, runDir)
+		})
+	}
+}
+
+// TestExecuteQuarantinesHardLinkedMeta covers an agent that replaces ../meta.json with a hard
+// link to a file outside the run, and one that hard-links the real meta.json from outside. The
+// outside file is never written, the linked entry is quarantined and a fresh meta.json installed.
+func TestExecuteQuarantinesHardLinkedMeta(t *testing.T) {
+	outside := filepath.Join(t.TempDir(), "outside.txt")
+	const outsideBody = "precious outside data\n"
+	if err := os.WriteFile(outside, []byte(outsideBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Run("replaced by link to outside file", func(t *testing.T) {
+		st, runDir, _, err := executeAgent(t, `rm -f ../meta.json && ln `+outside+` ../meta.json`, nil)
+		if err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		if raw, err := os.ReadFile(outside); err != nil || string(raw) != outsideBody {
+			t.Fatalf("outside file was modified: %q %v", raw, err)
+		}
+		qDir := onlyQuarantine(t, runDir)
+		qi, err := os.Lstat(filepath.Join(qDir, "meta.json"))
+		oi, oerr := os.Stat(outside)
+		if err != nil || oerr != nil || !os.SameFile(qi, oi) {
+			t.Fatalf("hard link not quarantined: %v %v", err, oerr)
+		}
+		checkFreshMeta(t, st, runDir)
+	})
+	t.Run("real meta linked from outside", func(t *testing.T) {
+		alias := filepath.Join(t.TempDir(), "alias.json")
+		st, runDir, _, err := executeAgent(t, `ln ../meta.json `+alias, nil)
+		if err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		before, err := os.ReadFile(alias)
+		if err != nil {
+			t.Fatal(err)
+		}
+		qDir := onlyQuarantine(t, runDir)
+		if _, err := os.Lstat(filepath.Join(qDir, "meta.json")); err != nil {
+			t.Fatalf("linked meta.json not quarantined: %v", err)
+		}
+		checkFreshMeta(t, st, runDir)
+		// The final metadata write replaced the run's entry instead of writing through the link.
+		if after, err := os.ReadFile(alias); err != nil || string(after) != string(before) {
+			t.Fatalf("outside hard link was written through")
+		}
+		if ai, err := os.Stat(alias); err != nil || linkCount(ai) != 2 {
+			t.Fatalf("outside alias should share only the quarantined inode: %v", err)
+		}
+	})
+}
+
+// TestQuarantineMovesPlantedLooseQuarantineInsideFreshPrivateDir covers an agent that pre-creates
+// a world-writable .quarantine directory: it is never reused, but moved with its contents into a
+// fresh 0700 .quarantine-* directory.
+func TestQuarantineMovesPlantedLooseQuarantineInsideFreshPrivateDir(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "workspace"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "meta.json"), []byte("{}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	loose := filepath.Join(dir, ".quarantine")
+	if err := os.Mkdir(loose, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(loose, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(loose, "planted.txt"), []byte("agent"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "judge.json"), []byte("{}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	moved, err := quarantineAgentEscapeArtifacts(dir, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{".quarantine", "judge.json"}; !reflect.DeepEqual(moved, want) {
+		t.Fatalf("moved=%v want %v", moved, want)
+	}
+	if _, err := os.Lstat(loose); !os.IsNotExist(err) {
+		t.Fatalf("planted .quarantine left in place: %v", err)
+	}
+	qDir := onlyQuarantine(t, dir)
+	if raw, err := os.ReadFile(filepath.Join(qDir, ".quarantine", "planted.txt")); err != nil || string(raw) != "agent" {
+		t.Fatalf("planted quarantine contents lost: %q %v", raw, err)
+	}
+	if _, err := os.Lstat(filepath.Join(qDir, "judge.json")); err != nil {
+		t.Fatalf("judge.json not in fresh quarantine: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(dir, "meta.json")); err != nil {
+		t.Fatalf("intact meta.json was moved: %v", err)
+	}
+}
+
+// TestSecureRunDirWithholdsMetaWhenQuarantineFails covers a cleanup that cannot finish: a
+// planted directory without write permission cannot be moved to a new parent. Every other entry
+// is still moved (the first error does not stop the scan), the error is reported, and meta.json
+// is withheld so the run with leftover agent files is never loadable.
+func TestSecureRunDirWithholdsMetaWhenQuarantineFails(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	st, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	runID, runDir, err := st.NewRunDir("r-rain-window", "custom", "model-under-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta := runstore.RunMeta{ID: runID, Task: "r-rain-window", Model: "model-under-test"}
+	if err := st.SaveMeta(runDir, meta); err != nil {
+		t.Fatal(err)
+	}
+	seal, err := sealMeta(filepath.Join(runDir, "meta.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// "a-stuck" sorts before judge.json, so it fails first.
+	stuck := filepath.Join(runDir, "a-stuck")
+	if err := os.Mkdir(stuck, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stuck, "eval.json"), []byte(`{"passed":true}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(stuck, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(stuck, 0o755) })
+	if err := os.WriteFile(filepath.Join(runDir, "judge.json"), []byte(`{"judge_model":"self","overall":100}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	serr := secureRunDirAfterAgent(st, runDir, meta, seal)
+	if serr == nil || !strings.Contains(serr.Error(), "quarantine agent artifacts") || !strings.Contains(serr.Error(), "a-stuck") {
+		t.Fatalf("err = %v, want the a-stuck move failure", serr)
+	}
+	qDir := onlyQuarantine(t, runDir)
+	if _, err := os.Lstat(filepath.Join(qDir, "judge.json")); err != nil {
+		t.Fatalf("judge.json not moved after an earlier failure: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(runDir, "meta.json")); !os.IsNotExist(err) {
+		t.Fatalf("meta.json not withheld: %v", err)
+	}
+	if withheld, _ := filepath.Glob(filepath.Join(runDir, ".meta.json.withheld-*")); len(withheld) != 1 {
+		t.Fatalf("withheld meta.json not kept: %v", withheld)
+	}
+	if _, err := st.Load(runID); err == nil {
+		t.Fatal("run with unquarantined agent files is still loadable")
+	}
+	if runs, _ := st.List(""); len(runs) != 0 {
+		t.Fatalf("withheld run still listed: %v", runs)
+	}
 }
