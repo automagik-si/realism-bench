@@ -1,6 +1,8 @@
 package cli
 
 import (
+	"flag"
+	"io"
 	"strings"
 	"testing"
 
@@ -9,30 +11,170 @@ import (
 
 const testVoterSalt = "a-sufficiently-long-voter-salt"
 
-func TestServeAuthDefaultsFromEnv(t *testing.T) {
-	c, err := serveAuthDefaults(envFrom(nil))
-	if err != nil {
-		t.Fatal(err)
+// resolveServe parses args with the real serve flag set and resolves it against env.
+func resolveServe(t *testing.T, args []string, env map[string]string) (string, serveAuthConfig, error) {
+	t.Helper()
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	sf := registerServeFlags(fs)
+	if err := fs.Parse(args); err != nil {
+		t.Fatalf("parse %v: %v", args, err)
 	}
-	if c.Issuer != idauth.DefaultIssuer || c.JWKSURL != idauth.DefaultJWKSURL || c.Audiences != "" || c.VoterSalt != "" || c.RequireVerified {
+	return sf.resolve(envFrom(env))
+}
+
+func mustResolve(t *testing.T, args []string, env map[string]string) (string, serveAuthConfig) {
+	t.Helper()
+	tok, c, err := resolveServe(t, args, env)
+	if err != nil {
+		t.Fatalf("resolve %v %v: %v", args, env, err)
+	}
+	return tok, c
+}
+
+func TestServeAuthDefaultsFromEnv(t *testing.T) {
+	_, c := mustResolve(t, nil, nil)
+	if c.Issuer != idauth.DefaultIssuer || c.JWKSURL != idauth.DefaultJWKSURL || c.Audiences != "" || c.VoterSalt != "" || c.RequireVerified || len(c.supplied) != 0 {
 		t.Fatalf("unexpected defaults %+v", c)
 	}
-	c, err = serveAuthDefaults(envFrom(map[string]string{
+	env := map[string]string{
 		"REALISM_BENCH_OIDC_ISSUER":            "https://id.example.test/api/auth",
 		"REALISM_BENCH_OIDC_JWKS_URL":          "https://id.example.test/api/auth/jwks",
 		"REALISM_BENCH_OIDC_AUDIENCES":         "web, cli",
 		"REALISM_BENCH_VOTER_SALT":             testVoterSalt,
 		"REALISM_BENCH_REQUIRE_VERIFIED_VOTES": "true",
-	}))
-	if err != nil {
-		t.Fatal(err)
 	}
+	_, c = mustResolve(t, nil, env)
 	if c.Issuer != "https://id.example.test/api/auth" || c.JWKSURL != "https://id.example.test/api/auth/jwks" ||
 		c.Audiences != "web, cli" || c.VoterSalt != testVoterSalt || !c.RequireVerified {
 		t.Fatalf("env not applied: %+v", c)
 	}
-	if _, err := serveAuthDefaults(envFrom(map[string]string{"REALISM_BENCH_REQUIRE_VERIFIED_VOTES": "maybe"})); err == nil {
+	// Flags win over the environment, even when set to an empty value.
+	_, c = mustResolve(t, []string{"--oidc-audiences", "flag-aud", "--voter-salt", "flag-salt-0123456789", "--require-verified-votes=false"}, env)
+	if c.Audiences != "flag-aud" || c.VoterSalt != "flag-salt-0123456789" || c.RequireVerified {
+		t.Fatalf("flags must override env: %+v", c)
+	}
+	if _, _, err := resolveServe(t, nil, map[string]string{"REALISM_BENCH_REQUIRE_VERIFIED_VOTES": "maybe"}); err == nil {
 		t.Fatal("a non-boolean REALISM_BENCH_REQUIRE_VERIFIED_VOTES must be rejected")
+	}
+}
+
+func TestServeSubmitTokenResolvedAfterParse(t *testing.T) {
+	if tok, _ := mustResolve(t, nil, nil); tok != "" {
+		t.Fatalf("no token by default, got %q", tok)
+	}
+	if tok, _ := mustResolve(t, nil, map[string]string{"LMARK_SUBMIT_TOKEN": "lmark-tok"}); tok != "lmark-tok" {
+		t.Fatalf("LMARK_SUBMIT_TOKEN fallback: %q", tok)
+	}
+	both := map[string]string{"REALISM_BENCH_SUBMIT_TOKEN": "rb-tok", "LMARK_SUBMIT_TOKEN": "lmark-tok"}
+	if tok, _ := mustResolve(t, nil, both); tok != "rb-tok" {
+		t.Fatalf("REALISM_BENCH_SUBMIT_TOKEN wins: %q", tok)
+	}
+	if tok, _ := mustResolve(t, []string{"--token", "flag-tok"}, both); tok != "flag-tok" {
+		t.Fatalf("--token wins: %q", tok)
+	}
+	if tok, _ := mustResolve(t, []string{"--token="}, both); tok != "" {
+		t.Fatalf("an explicit empty --token disables the env token: %q", tok)
+	}
+}
+
+func TestServeFlagDefaultsHoldNoSecrets(t *testing.T) {
+	for k, v := range map[string]string{
+		"REALISM_BENCH_VOTER_SALT":         testVoterSalt,
+		"REALISM_BENCH_OIDC_CLIENT_SECRET": testClientSecret,
+		"REALISM_BENCH_SUBMIT_TOKEN":       "submit-token-never-echo",
+		"LMARK_SUBMIT_TOKEN":               "lmark-token-never-echo",
+	} {
+		t.Setenv(k, v)
+	}
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	registerServeFlags(fs)
+	for _, name := range []string{flagSubmitToken, flagVoterSalt, flagOIDCClientSecret} {
+		if f := fs.Lookup(name); f == nil || f.DefValue != "" {
+			t.Fatalf("--%s must be registered with an empty default, got %+v", name, f)
+		}
+	}
+	var buf strings.Builder
+	fs.SetOutput(&buf)
+	fs.PrintDefaults()
+	for _, secret := range []string{testVoterSalt, testClientSecret, "submit-token-never-echo", "lmark-token-never-echo"} {
+		if strings.Contains(buf.String(), secret) {
+			t.Fatalf("flag usage leaks %q", secret)
+		}
+	}
+}
+
+func TestServeAuthPartialOverridesFailClosed(t *testing.T) {
+	secrets := []string{testVoterSalt, testClientSecret}
+	partial := map[string]struct {
+		args []string
+		env  map[string]string
+	}{
+		"only --oidc-jwks-url":         {args: []string{"--oidc-jwks-url", "https://id.example.test/jwks"}},
+		"only jwks env":                {env: map[string]string{"REALISM_BENCH_OIDC_JWKS_URL": "https://id.example.test/jwks"}},
+		"only --oidc-issuer":           {args: []string{"--oidc-issuer", "https://id.example.test/api/auth"}},
+		"issuer equal to default":      {args: []string{"--oidc-issuer", idauth.DefaultIssuer}},
+		"issuer env equal to default":  {env: map[string]string{"REALISM_BENCH_OIDC_ISSUER": idauth.DefaultIssuer}},
+		"only --oidc-token-url":        {args: []string{"--oidc-token-url", "https://id.example.test/token"}},
+		"only --oidc-redirect-uri":     {args: []string{"--oidc-redirect-uri", "http://localhost:4173/api/v1/auth/callback"}},
+		"only --oidc-authorize-url":    {args: []string{"--oidc-authorize-url", "https://id.example.test/authorize"}},
+		"only authorize env":           {env: map[string]string{"REALISM_BENCH_OIDC_AUTHORIZE_URL": "https://id.example.test/authorize"}},
+		"only --oidc-audiences":        {args: []string{"--oidc-audiences", "web"}},
+		"only --voter-salt":            {args: []string{"--voter-salt", testVoterSalt}},
+		"only salt env":                {env: map[string]string{"REALISM_BENCH_VOTER_SALT": testVoterSalt}},
+		"only --oidc-client-id":        {args: []string{"--oidc-client-id", "realism-bench"}},
+		"only --oidc-client-secret":    {args: []string{"--oidc-client-secret", testClientSecret}},
+		"only client secret env":       {env: map[string]string{"REALISM_BENCH_OIDC_CLIENT_SECRET": testClientSecret}},
+		"only --require-verified":      {args: []string{"--require-verified-votes"}},
+		"only require env false":       {env: map[string]string{"REALISM_BENCH_REQUIRE_VERIFIED_VOTES": "false"}},
+		"bearer complete + token url":  {args: []string{"--oidc-audiences", "web", "--voter-salt", testVoterSalt, "--oidc-token-url", "https://id.example.test/token"}},
+		"bearer complete + secret":     {args: []string{"--oidc-audiences", "web", "--voter-salt", testVoterSalt, "--oidc-client-secret", testClientSecret}},
+		"client id + secret, no salt":  {args: []string{"--oidc-client-id", "realism-bench", "--oidc-client-secret", testClientSecret}},
+		"client id + salt, no secret":  {args: []string{"--oidc-client-id", "realism-bench", "--voter-salt", testVoterSalt}},
+		"jwks + salt, no audiences":    {args: []string{"--oidc-jwks-url", "https://id.example.test/jwks", "--voter-salt", testVoterSalt}},
+		"issuer + audiences, no salt":  {args: []string{"--oidc-issuer", "https://id.example.test/api/auth", "--oidc-audiences", "web"}},
+		"redirect + secret env no cid": {args: []string{"--oidc-redirect-uri", "http://localhost:4173/api/v1/auth/callback"}, env: map[string]string{"REALISM_BENCH_OIDC_CLIENT_SECRET": testClientSecret, "REALISM_BENCH_VOTER_SALT": testVoterSalt}},
+	}
+	for name, tc := range partial {
+		_, c, err := resolveServe(t, tc.args, tc.env)
+		if err == nil {
+			t.Fatalf("%s: partial configuration must fail closed, resolved %+v", name, c)
+		}
+		if !strings.Contains(err.Error(), "partial") {
+			t.Fatalf("%s: unclear error %v", name, err)
+		}
+		for _, s := range secrets {
+			if strings.Contains(err.Error(), s) {
+				t.Fatalf("%s: error leaks a secret: %v", name, err)
+			}
+		}
+	}
+
+	// Complete configurations still build.
+	_, c := mustResolve(t, nil, nil)
+	if v, oc, err := buildServeAuth(c); err != nil || v != nil || oc != nil {
+		t.Fatalf("unconfigured must be local anonymous mode: %v %v %v", v, oc, err)
+	}
+	for name, tc := range map[string]struct {
+		args  []string
+		env   map[string]string
+		oauth bool
+	}{
+		"bearer-only":           {args: []string{"--oidc-audiences", "web", "--voter-salt", testVoterSalt}},
+		"bearer-only env":       {env: map[string]string{"REALISM_BENCH_OIDC_AUDIENCES": "web", "REALISM_BENCH_VOTER_SALT": testVoterSalt}},
+		"bearer-only overrides": {args: []string{"--oidc-issuer", "https://id.example.test/api/auth", "--oidc-jwks-url", "https://id.example.test/jwks", "--oidc-audiences", "web", "--voter-salt", testVoterSalt, "--require-verified-votes"}},
+		"bff":                   {args: []string{"--oidc-client-id", "realism-bench", "--oidc-client-secret", testClientSecret, "--voter-salt", testVoterSalt}, oauth: true},
+		"bff env + endpoints": {env: map[string]string{
+			"REALISM_BENCH_OIDC_CLIENT_ID": "realism-bench", "REALISM_BENCH_OIDC_CLIENT_SECRET": testClientSecret, "REALISM_BENCH_VOTER_SALT": testVoterSalt,
+			"REALISM_BENCH_OIDC_AUTHORIZE_URL": "https://id.example.test/authorize", "REALISM_BENCH_OIDC_TOKEN_URL": "https://id.example.test/token",
+			"REALISM_BENCH_OIDC_REDIRECT_URI": "http://localhost:4173/api/v1/auth/callback",
+		}, oauth: true},
+	} {
+		_, c := mustResolve(t, tc.args, tc.env)
+		v, oc, err := buildServeAuth(c)
+		if err != nil || v == nil || (oc != nil) != tc.oauth {
+			t.Fatalf("%s: want verifier (oauth=%v), got %v %v %v", name, tc.oauth, v, oc, err)
+		}
 	}
 }
 
@@ -82,24 +224,19 @@ func TestNewServeIDVerifierFailsClosed(t *testing.T) {
 const testClientSecret = "bff-client-secret-never-echo"
 
 func TestServeOAuthDefaultsFromEnv(t *testing.T) {
-	c, err := serveAuthDefaults(envFrom(nil))
-	if err != nil {
-		t.Fatal(err)
-	}
+	_, c := mustResolve(t, nil, nil)
 	if c.ClientID != "" || c.ClientSecret != "" || c.AuthorizeURL != idauth.DefaultAuthorizeURL ||
 		c.TokenURL != idauth.DefaultTokenURL || c.RedirectURI != idauth.DefaultRedirectURI {
 		t.Fatalf("unexpected oauth defaults %+v", c)
 	}
-	c, err = serveAuthDefaults(envFrom(map[string]string{
+	_, c = mustResolve(t, nil, map[string]string{
 		"REALISM_BENCH_OIDC_CLIENT_ID":     " realism-bench ",
 		"REALISM_BENCH_OIDC_CLIENT_SECRET": testClientSecret,
+		"REALISM_BENCH_VOTER_SALT":         testVoterSalt,
 		"REALISM_BENCH_OIDC_AUTHORIZE_URL": "https://id.example.test/authorize",
 		"REALISM_BENCH_OIDC_TOKEN_URL":     "https://id.example.test/token",
 		"REALISM_BENCH_OIDC_REDIRECT_URI":  "http://localhost:4173/api/v1/auth/callback",
-	}))
-	if err != nil {
-		t.Fatal(err)
-	}
+	})
 	if c.ClientID != "realism-bench" || c.ClientSecret != testClientSecret || c.AuthorizeURL != "https://id.example.test/authorize" ||
 		c.TokenURL != "https://id.example.test/token" || c.RedirectURI != "http://localhost:4173/api/v1/auth/callback" {
 		t.Fatalf("oauth env not applied: %+v", c)
@@ -107,18 +244,8 @@ func TestServeOAuthDefaultsFromEnv(t *testing.T) {
 }
 
 func TestServeOAuthFailsClosed(t *testing.T) {
-	base, err := serveAuthDefaults(envFrom(nil))
-	if err != nil {
-		t.Fatal(err)
-	}
-	build := func(c serveAuthConfig) (*idauth.Verifier, *idauth.OAuthClient, error) {
-		v, err := newServeIDVerifier(c)
-		if err != nil {
-			return nil, nil, err
-		}
-		oc, err := newServeOAuthClient(c, v)
-		return v, oc, err
-	}
+	_, base := mustResolve(t, nil, nil)
+	build := buildServeAuth
 
 	// Off by default.
 	if v, oc, err := build(base); err != nil || v != nil || oc != nil {

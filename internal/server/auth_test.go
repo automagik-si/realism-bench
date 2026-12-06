@@ -231,6 +231,7 @@ func TestCORSOriginAllowlist(t *testing.T) {
 	allowed := []string{
 		"https://automagik.si", "https://realism.automagik.si", "https://a.b-c.automagik.si",
 		"http://localhost", "http://localhost:5173", "http://127.0.0.1:4173",
+		"http://[::1]", "http://[::1]:4173",
 	}
 	evil := []string{
 		"https://evilautomagik.si", "https://automagik.si.evil.com", "http://sub.automagik.si",
@@ -238,7 +239,8 @@ func TestCORSOriginAllowlist(t *testing.T) {
 		"https://automagik.si/path", "https://-bad.automagik.si", "https://bad_.automagik.si",
 		"https://REALISM.automagik.si", "https://.automagik.si", "http://localhost.evil.com",
 		"http://127.0.0.1.evil.com", "https://localhost", "null", "http://localhost:0",
-		"http://localhost:99999", "https://automagik.si.", "http://[::1]:4173",
+		"http://localhost:99999", "https://automagik.si.", "https://[::1]", "http://[::1]:", "http://[::1]:0",
+		"http://[0:0::1]:4173", "http://[::2]:4173", "http://[::1]:04173", "http://[::1]/",
 	}
 	type probe struct {
 		method, path string

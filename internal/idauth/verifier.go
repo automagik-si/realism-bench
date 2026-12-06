@@ -73,7 +73,9 @@ type Config struct {
 	CacheTTL        time.Duration // defaults to 15m
 	RefreshCooldown time.Duration // defaults to 10s; minimum gap between JWKS fetches
 	Now             func() time.Time
-	HTTPClient      *http.Client // defaults to a 5s-timeout client that refuses cross-scheme redirects
+	// HTTPClient supplies the transport for JWKS fetches. It is cloned: the clone always refuses
+	// cross-scheme redirects, follows at most 3, and times out after at most 5s.
+	HTTPClient *http.Client
 }
 
 // VerifiedIdentity is a verified passkey login. Subject is the issuer's stable user ID: keep it in
@@ -151,10 +153,23 @@ func NewVerifier(cfg Config) (*Verifier, error) {
 	if v.now == nil {
 		v.now = time.Now
 	}
-	if v.client == nil {
-		v.client = &http.Client{Timeout: defaultHTTPTimeout, CheckRedirect: checkRedirect}
-	}
+	v.client = safeHTTPClient(cfg.HTTPClient)
 	return v, nil
+}
+
+// safeHTTPClient returns a client for JWKS fetches. A custom client is cloned, keeping its
+// transport, so injecting one can never disable the redirect policy or the 5s timeout.
+func safeHTTPClient(custom *http.Client) *http.Client {
+	c := &http.Client{}
+	if custom != nil {
+		c.Transport = custom.Transport
+		c.Timeout = custom.Timeout
+	}
+	if c.Timeout <= 0 || c.Timeout > defaultHTTPTimeout {
+		c.Timeout = defaultHTTPTimeout
+	}
+	c.CheckRedirect = checkRedirect
+	return c
 }
 
 // Issuer returns the configured issuer.
@@ -200,28 +215,63 @@ type jwtHeader struct {
 	Kid string `json:"kid"`
 }
 
-// audience accepts a JSON string or an array of strings, and nothing else.
+// audience accepts a JSON string or an array whose every element is a JSON string, and nothing
+// else: a null or non-string element anywhere rejects the whole claim.
 type audience []string
 
 func (a *audience) UnmarshalJSON(b []byte) error {
 	b = bytes.TrimSpace(b)
 	switch {
 	case len(b) > 0 && b[0] == '"':
-		var s string
-		if err := json.Unmarshal(b, &s); err != nil {
-			return err
+		s, ok := jsonString(b)
+		if !ok {
+			return errors.New("aud must be a string or an array of strings")
 		}
 		*a = audience{s}
 		return nil
 	case len(b) > 0 && b[0] == '[':
-		var list []string
-		if err := json.Unmarshal(b, &list); err != nil {
-			return err
+		list, ok := jsonStringArray(b)
+		if !ok {
+			return errors.New("aud must be a string or an array of strings")
 		}
 		*a = audience(list)
 		return nil
 	}
 	return errors.New("aud must be a string or an array of strings")
+}
+
+// jsonString decodes raw only when it is a JSON string literal (never null, a number or an object).
+func jsonString(raw []byte) (string, bool) {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || raw[0] != '"' {
+		return "", false
+	}
+	var s string
+	if json.Unmarshal(raw, &s) != nil {
+		return "", false
+	}
+	return s, true
+}
+
+// jsonStringArray decodes raw only when it is a JSON array whose every element is a string.
+func jsonStringArray(raw []byte) ([]string, bool) {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || raw[0] != '[' {
+		return nil, false
+	}
+	var elems []json.RawMessage
+	if json.Unmarshal(raw, &elems) != nil {
+		return nil, false
+	}
+	out := make([]string, 0, len(elems))
+	for _, e := range elems {
+		s, ok := jsonString(e)
+		if !ok {
+			return nil, false
+		}
+		out = append(out, s)
+	}
+	return out, true
 }
 
 type jwtClaims struct {
@@ -231,7 +281,8 @@ type jwtClaims struct {
 	Exp json.RawMessage `json:"exp"`
 	Nbf json.RawMessage `json:"nbf"`
 	AMR json.RawMessage `json:"amr"`
-	Azp *string         `json:"azp"`
+	// Azp is optional; when the key is present it must be a JSON string (never null).
+	Azp json.RawMessage `json:"azp"`
 	// Nonce is optional; when present it must be a JSON string.
 	Nonce json.RawMessage `json:"nonce"`
 }
@@ -322,8 +373,14 @@ func (v *Verifier) verify(ctx context.Context, rawToken, clientID string) (Verif
 	if matched == "" {
 		return VerifiedIdentity{}, invalid("audience mismatch")
 	}
-	if clientID != "" && c.Azp != nil && *c.Azp != clientID {
-		return VerifiedIdentity{}, invalid("authorized party mismatch")
+	if len(c.Azp) != 0 {
+		azp, ok := jsonString(c.Azp)
+		if !ok {
+			return VerifiedIdentity{}, invalid("malformed azp")
+		}
+		if clientID != "" && azp != clientID {
+			return VerifiedIdentity{}, invalid("authorized party mismatch")
+		}
 	}
 	nonce := ""
 	if raw := bytes.TrimSpace(c.Nonce); len(raw) != 0 {
@@ -354,9 +411,9 @@ func (v *Verifier) verify(ctx context.Context, rawToken, clientID string) (Verif
 	if c.Sub == nil || strings.TrimSpace(*c.Sub) == "" {
 		return VerifiedIdentity{}, invalid("missing sub")
 	}
-	amr, ok := passkeyAMR(c.AMR)
-	if !ok {
-		return VerifiedIdentity{}, ErrPasskeyRequired
+	amr, err := passkeyAMR(c.AMR)
+	if err != nil {
+		return VerifiedIdentity{}, err
 	}
 	return VerifiedIdentity{
 		Issuer:    v.issuer,
@@ -401,21 +458,23 @@ func numericDate(raw json.RawMessage) (time.Time, bool) {
 	return time.Unix(int64(sec), int64(frac*1e9)), true
 }
 
-func passkeyAMR(raw json.RawMessage) ([]string, bool) {
+// passkeyAMR requires amr to list "webauthn". A missing or non-array amr is ErrPasskeyRequired;
+// an array holding any non-string element (null included) is a malformed token.
+func passkeyAMR(raw json.RawMessage) ([]string, error) {
 	raw = bytes.TrimSpace(raw)
 	if len(raw) == 0 || raw[0] != '[' {
-		return nil, false
+		return nil, ErrPasskeyRequired
 	}
-	var amr []string
-	if err := json.Unmarshal(raw, &amr); err != nil {
-		return nil, false
+	amr, ok := jsonStringArray(raw)
+	if !ok {
+		return nil, invalid("malformed amr")
 	}
 	for _, m := range amr {
 		if m == "webauthn" {
-			return amr, true
+			return amr, nil
 		}
 	}
-	return nil, false
+	return nil, ErrPasskeyRequired
 }
 
 // key returns the Ed25519 key for kid, refreshing the JWKS when the cache is stale or lacks kid.

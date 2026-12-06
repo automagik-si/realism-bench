@@ -351,7 +351,16 @@ func TestVerifyPasskeyRejections(t *testing.T) {
 		{"amr missing", with(func(c map[string]any) { delete(c, "amr") }), true},
 		{"amr null", with(func(c map[string]any) { c["amr"] = nil }), true},
 		{"amr case", with(func(c map[string]any) { c["amr"] = []string{"WebAuthn"} }), true},
-		{"amr mixed types", with(func(c map[string]any) { c["amr"] = []any{"webauthn", 1} }), true},
+		{"amr mixed types", with(func(c map[string]any) { c["amr"] = []any{"webauthn", 1} }), false},
+		{"amr null element", with(func(c map[string]any) { c["amr"] = []any{"webauthn", nil} }), false},
+		{"amr object element", with(func(c map[string]any) { c["amr"] = []any{"webauthn", map[string]any{}} }), false},
+		{"aud null element", with(func(c map[string]any) { c["aud"] = []any{testAudience, nil} }), false},
+		{"aud null first", with(func(c map[string]any) { c["aud"] = []any{nil, testAudience} }), false},
+		{"aud nested array", with(func(c map[string]any) { c["aud"] = []any{testAudience, []string{"x"}} }), false},
+		{"aud null", with(func(c map[string]any) { c["aud"] = nil }), false},
+		{"azp null", with(func(c map[string]any) { c["azp"] = nil }), false},
+		{"azp number", with(func(c map[string]any) { c["azp"] = 7 }), false},
+		{"azp array", with(func(c map[string]any) { c["azp"] = []string{testAudience} }), false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -371,6 +380,14 @@ func TestVerifyPasskeyRejections(t *testing.T) {
 			}
 			assertNoLeak(t, err, tc.tok)
 		})
+	}
+
+	// An absent azp is fine, and a string azp is accepted on the Bearer path.
+	if _, err := v.VerifyPasskey(ctx, with(func(c map[string]any) { c["azp"] = "some-client" })); err != nil {
+		t.Fatalf("string azp should pass: %v", err)
+	}
+	if _, err := v.VerifyPasskey(ctx, with(func(c map[string]any) { c["aud"] = []string{"x", testAudience} })); err != nil {
+		t.Fatalf("all-string aud array should pass: %v", err)
 	}
 
 	// nbf inside the 30s leeway is accepted.
@@ -494,6 +511,35 @@ func TestJWKSFetchBoundsAndFailures(t *testing.T) {
 	}
 	if n := redirects.Load(); n > 3 {
 		t.Fatalf("redirects must be bounded, followed %d", n)
+	}
+
+	// A custom client without a timeout or redirect policy is cloned with both safeguards.
+	redirects.Store(0)
+	custom := &http.Client{Transport: http.DefaultTransport, CheckRedirect: func(*http.Request, []*http.Request) error { return nil }}
+	v, err = NewVerifier(Config{Issuer: testIssuer, JWKSURL: loop.URL, Audiences: []string{testAudience}, VoterSalt: testSalt, Now: clk.now, HTTPClient: custom})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v.client == custom || v.client.Timeout != 5*time.Second || v.client.Transport != http.DefaultTransport || v.client.CheckRedirect == nil {
+		t.Fatalf("custom client must be cloned with a 5s timeout and the safe redirect policy: %+v", v.client)
+	}
+	if _, err := v.VerifyPasskey(ctx, signToken(t, k, hdr("k1"), baseClaims(clk.now()))); !errors.Is(err, ErrJWKSUnavailable) {
+		t.Fatalf("redirect loop through a custom client must fail closed, got %v", err)
+	}
+	if n := redirects.Load(); n > 3 {
+		t.Fatalf("custom client redirects must be bounded, followed %d", n)
+	}
+	if custom.Timeout != 0 {
+		t.Fatal("the caller's client must not be mutated")
+	}
+	slow := &http.Client{Timeout: time.Hour}
+	v, err = NewVerifier(Config{Audiences: []string{testAudience}, VoterSalt: testSalt, HTTPClient: slow})
+	if err != nil || v.client.Timeout != 5*time.Second {
+		t.Fatalf("a longer custom timeout must be capped at 5s: %v %v", v.client.Timeout, err)
+	}
+	fast := &http.Client{Timeout: time.Second}
+	if v, err = NewVerifier(Config{Audiences: []string{testAudience}, VoterSalt: testSalt, HTTPClient: fast}); err != nil || v.client.Timeout != time.Second {
+		t.Fatalf("a shorter custom timeout is kept: %v %v", v.client.Timeout, err)
 	}
 
 	if err := checkRedirect(httptest.NewRequest("GET", "https://x/jwks", nil), []*http.Request{httptest.NewRequest("GET", "http://x/jwks", nil)}); err == nil {

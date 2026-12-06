@@ -1013,3 +1013,49 @@ func TestVoteTierFieldsRoundTripAndLegacyLines(t *testing.T) {
 		t.Fatal("legacy line must be preserved byte for byte")
 	}
 }
+
+func TestReadJSONLHandlesHugeAndUnterminatedLines(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	big := strings.Repeat("q", 200<<10)
+	if err := st.AppendVote(VoteRecord{ID: "big", Task: "t", Voter: big}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.AppendVote(VoteRecord{ID: "small", Task: "t"}); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(st.VotesPath(), os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A blank line, then a final record without a trailing newline (e.g. a crash mid-append of
+	// the newline) is still delivered.
+	if _, err := f.WriteString("\n   \n{\"id\":\"tail\",\"task\":\"t\"}"); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	votes, err := st.ListVotes("t")
+	if err != nil {
+		t.Fatalf("ListVotes: %v", err)
+	}
+	if len(votes) != 3 || votes[0].ID != "big" || votes[0].Voter != big || votes[1].ID != "small" || votes[2].ID != "tail" {
+		t.Fatalf("unexpected votes: %d", len(votes))
+	}
+
+	// A read error (a directory where the ledger belongs) is returned, not swallowed.
+	st2, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(st2.RealityVotesPath(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st2.ListRealityVotes(""); err == nil {
+		t.Fatal("a ledger read error must be returned")
+	}
+	if votes, err := st2.ListVotes(""); err != nil || len(votes) != 0 {
+		t.Fatalf("a missing ledger is empty: %v %v", votes, err)
+	}
+}

@@ -2,6 +2,7 @@ package cli
 
 import (
 	"errors"
+	"flag"
 	"fmt"
 	"slices"
 	"strconv"
@@ -24,47 +25,159 @@ type serveAuthConfig struct {
 	AuthorizeURL string
 	TokenURL     string
 	RedirectURI  string
+
+	// supplied holds the flag names the operator set, by flag or environment variable, as opposed
+	// to values that are built-in defaults.
+	supplied map[string]bool
 }
 
-// serveAuthDefaults reads the REALISM_BENCH_OIDC_* (including the BFF client ID, secret and
-// endpoints) / REALISM_BENCH_VOTER_SALT /
-// REALISM_BENCH_REQUIRE_VERIFIED_VOTES environment, which the matching flags override.
-func serveAuthDefaults(getenv func(string) string) (serveAuthConfig, error) {
-	c := serveAuthConfig{
-		Issuer:    strings.TrimSpace(getenv("REALISM_BENCH_OIDC_ISSUER")),
-		JWKSURL:   strings.TrimSpace(getenv("REALISM_BENCH_OIDC_JWKS_URL")),
-		Audiences: getenv("REALISM_BENCH_OIDC_AUDIENCES"),
-		VoterSalt: getenv("REALISM_BENCH_VOTER_SALT"),
+// Flag names of the verified-voting configuration.
+const (
+	flagOIDCIssuer       = "oidc-issuer"
+	flagOIDCJWKSURL      = "oidc-jwks-url"
+	flagOIDCAudiences    = "oidc-audiences"
+	flagVoterSalt        = "voter-salt"
+	flagRequireVerified  = "require-verified-votes"
+	flagOIDCClientID     = "oidc-client-id"
+	flagOIDCClientSecret = "oidc-client-secret"
+	flagOIDCAuthorizeURL = "oidc-authorize-url"
+	flagOIDCTokenURL     = "oidc-token-url"
+	flagOIDCRedirectURI  = "oidc-redirect-uri"
+	flagSubmitToken      = "token"
+)
 
-		ClientID:     strings.TrimSpace(getenv("REALISM_BENCH_OIDC_CLIENT_ID")),
-		ClientSecret: getenv("REALISM_BENCH_OIDC_CLIENT_SECRET"),
-		AuthorizeURL: strings.TrimSpace(getenv("REALISM_BENCH_OIDC_AUTHORIZE_URL")),
-		TokenURL:     strings.TrimSpace(getenv("REALISM_BENCH_OIDC_TOKEN_URL")),
-		RedirectURI:  strings.TrimSpace(getenv("REALISM_BENCH_OIDC_REDIRECT_URI")),
+// serveBearerFlags configure Bearer token verification; serveOAuthFlags the BFF browser login.
+var (
+	serveBearerFlags = []string{flagOIDCIssuer, flagOIDCJWKSURL, flagOIDCAudiences, flagVoterSalt, flagRequireVerified}
+	serveOAuthFlags  = []string{flagOIDCClientID, flagOIDCClientSecret, flagOIDCAuthorizeURL, flagOIDCTokenURL, flagOIDCRedirectURI}
+)
+
+// serveFlags are the `serve` / `view` flags that carry secrets or verified-voting configuration.
+// Every flag is registered with a built-in default only, never an environment value, so --help
+// and flag errors can never print a secret; environment fallbacks apply after a successful parse.
+type serveFlags struct {
+	fs *flag.FlagSet
+
+	token                                 *string
+	issuer, jwksURL, audiences, voterSalt *string
+	clientID, clientSecret                *string
+	authorizeURL, tokenURL, redirectURI   *string
+	requireVerified                       *bool
+}
+
+func registerServeFlags(fs *flag.FlagSet) *serveFlags {
+	return &serveFlags{
+		fs:    fs,
+		token: fs.String(flagSubmitToken, "", "optional bearer token required for POST /api/v1/submissions; prefer env REALISM_BENCH_SUBMIT_TOKEN (or LMARK_SUBMIT_TOKEN)"),
+
+		issuer:          fs.String(flagOIDCIssuer, idauth.DefaultIssuer, "Automagik ID issuer for verified passkey votes (env REALISM_BENCH_OIDC_ISSUER)"),
+		jwksURL:         fs.String(flagOIDCJWKSURL, idauth.DefaultJWKSURL, "Automagik ID JWKS URL (env REALISM_BENCH_OIDC_JWKS_URL)"),
+		audiences:       fs.String(flagOIDCAudiences, "", "comma-separated OAuth client IDs accepted as token audience; enables verified voting (env REALISM_BENCH_OIDC_AUDIENCES)"),
+		voterSalt:       fs.String(flagVoterSalt, "", "secret salt (>= 16 bytes) for per-arena voter hashes; prefer env REALISM_BENCH_VOTER_SALT"),
+		requireVerified: fs.Bool(flagRequireVerified, false, "refuse vote submissions without a verified passkey token (env REALISM_BENCH_REQUIRE_VERIFIED_VOTES)"),
+		clientID:        fs.String(flagOIDCClientID, "", "confidential OAuth client ID for browser sign-in (BFF login); also the default token audience (env REALISM_BENCH_OIDC_CLIENT_ID)"),
+		clientSecret:    fs.String(flagOIDCClientSecret, "", "OAuth client secret (client_secret_basic); prefer env REALISM_BENCH_OIDC_CLIENT_SECRET"),
+		authorizeURL:    fs.String(flagOIDCAuthorizeURL, idauth.DefaultAuthorizeURL, "Automagik ID authorization endpoint (env REALISM_BENCH_OIDC_AUTHORIZE_URL)"),
+		tokenURL:        fs.String(flagOIDCTokenURL, idauth.DefaultTokenURL, "Automagik ID token endpoint (env REALISM_BENCH_OIDC_TOKEN_URL)"),
+		redirectURI:     fs.String(flagOIDCRedirectURI, idauth.DefaultRedirectURI, "registered OAuth redirect URI served by this server (env REALISM_BENCH_OIDC_REDIRECT_URI)"),
 	}
-	if c.AuthorizeURL == "" {
-		c.AuthorizeURL = idauth.DefaultAuthorizeURL
+}
+
+// resolve applies the environment fallbacks once fs has been parsed and checks that the
+// verified-voting configuration is either entirely absent or complete. A flag the operator set
+// wins over the environment, even when set to an empty value. It never echoes a secret.
+func (f *serveFlags) resolve(getenv func(string) string) (submitToken string, auth serveAuthConfig, err error) {
+	set := map[string]bool{}
+	f.fs.Visit(func(fl *flag.Flag) { set[fl.Name] = true })
+	supplied := map[string]bool{}
+
+	pick := func(name string, val *string, secret bool, envs ...string) string {
+		v, from := *val, set[name]
+		for _, env := range envs {
+			if from {
+				break
+			}
+			if e := getenv(env); strings.TrimSpace(e) != "" {
+				v, from = e, true
+			}
+		}
+		if !secret {
+			v = strings.TrimSpace(v)
+		}
+		if from && strings.TrimSpace(v) != "" {
+			supplied[name] = true
+		}
+		return v
 	}
-	if c.TokenURL == "" {
-		c.TokenURL = idauth.DefaultTokenURL
+
+	submitToken = pick(flagSubmitToken, f.token, true, "REALISM_BENCH_SUBMIT_TOKEN", "LMARK_SUBMIT_TOKEN")
+	auth = serveAuthConfig{
+		Issuer:       pick(flagOIDCIssuer, f.issuer, false, "REALISM_BENCH_OIDC_ISSUER"),
+		JWKSURL:      pick(flagOIDCJWKSURL, f.jwksURL, false, "REALISM_BENCH_OIDC_JWKS_URL"),
+		Audiences:    pick(flagOIDCAudiences, f.audiences, false, "REALISM_BENCH_OIDC_AUDIENCES"),
+		VoterSalt:    pick(flagVoterSalt, f.voterSalt, true, "REALISM_BENCH_VOTER_SALT"),
+		ClientID:     pick(flagOIDCClientID, f.clientID, false, "REALISM_BENCH_OIDC_CLIENT_ID"),
+		ClientSecret: pick(flagOIDCClientSecret, f.clientSecret, true, "REALISM_BENCH_OIDC_CLIENT_SECRET"),
+		AuthorizeURL: pick(flagOIDCAuthorizeURL, f.authorizeURL, false, "REALISM_BENCH_OIDC_AUTHORIZE_URL"),
+		TokenURL:     pick(flagOIDCTokenURL, f.tokenURL, false, "REALISM_BENCH_OIDC_TOKEN_URL"),
+		RedirectURI:  pick(flagOIDCRedirectURI, f.redirectURI, false, "REALISM_BENCH_OIDC_REDIRECT_URI"),
 	}
-	if c.RedirectURI == "" {
-		c.RedirectURI = idauth.DefaultRedirectURI
-	}
-	if c.Issuer == "" {
-		c.Issuer = idauth.DefaultIssuer
-	}
-	if c.JWKSURL == "" {
-		c.JWKSURL = idauth.DefaultJWKSURL
-	}
-	if raw := strings.TrimSpace(getenv("REALISM_BENCH_REQUIRE_VERIFIED_VOTES")); raw != "" {
+	auth.RequireVerified = *f.requireVerified
+	if set[flagRequireVerified] {
+		supplied[flagRequireVerified] = true
+	} else if raw := strings.TrimSpace(getenv("REALISM_BENCH_REQUIRE_VERIFIED_VOTES")); raw != "" {
 		b, err := strconv.ParseBool(raw)
 		if err != nil {
-			return serveAuthConfig{}, errors.New("REALISM_BENCH_REQUIRE_VERIFIED_VOTES must be a boolean")
+			return "", serveAuthConfig{}, errors.New("REALISM_BENCH_REQUIRE_VERIFIED_VOTES must be a boolean")
 		}
-		c.RequireVerified = b
+		auth.RequireVerified = b
+		supplied[flagRequireVerified] = true
 	}
-	return c, nil
+	auth.supplied = supplied
+	if err := checkServeAuthComplete(auth); err != nil {
+		return "", serveAuthConfig{}, err
+	}
+	return submitToken, auth, nil
+}
+
+// checkServeAuthComplete fails closed on a partial override. With nothing supplied the server
+// runs in local, anonymous mode. Bearer-only mode needs --oidc-audiences and --voter-salt (the
+// issuer and JWKS URL are optional) and no OAuth flag at all. Any OAuth flag requires the full
+// BFF login: --oidc-client-id, --oidc-client-secret and --voter-salt. Anything in between, such
+// as only --oidc-jwks-url or only --oidc-token-url, is refused before the server listens. The
+// error names flags only, never values.
+func checkServeAuthComplete(c serveAuthConfig) error {
+	var bearer, oauth []string
+	for _, name := range serveBearerFlags {
+		if c.supplied[name] {
+			bearer = append(bearer, "--"+name)
+		}
+	}
+	for _, name := range serveOAuthFlags {
+		if c.supplied[name] {
+			oauth = append(oauth, "--"+name)
+		}
+	}
+	if len(bearer) == 0 && len(oauth) == 0 {
+		return nil
+	}
+	required := []string{flagOIDCAudiences, flagVoterSalt}
+	mode := "Bearer-only verified voting"
+	if len(oauth) > 0 {
+		required = []string{flagOIDCClientID, flagOIDCClientSecret, flagVoterSalt}
+		mode = "browser sign-in (OAuth BFF)"
+	}
+	var missing []string
+	for _, name := range required {
+		if !c.supplied[name] {
+			missing = append(missing, "--"+name)
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	return fmt.Errorf("refusing to start with a partial Automagik ID configuration: %s set, but %s also needs %s (flag or REALISM_BENCH_* env); unset them all for local anonymous mode",
+		strings.Join(append(bearer, oauth...), ", "), mode, strings.Join(missing, ", "))
 }
 
 func splitAudiences(raw string) []string {
@@ -132,6 +245,19 @@ func checkServeOAuthPair(c serveAuthConfig) error {
 		return errors.New("--oidc-client-secret is set but --oidc-client-id is empty")
 	}
 	return nil
+}
+
+// buildServeAuth builds the passkey verifier and the BFF login client; both are nil in local mode.
+func buildServeAuth(c serveAuthConfig) (*idauth.Verifier, *idauth.OAuthClient, error) {
+	v, err := newServeIDVerifier(c)
+	if err != nil {
+		return nil, nil, err
+	}
+	oc, err := newServeOAuthClient(c, v)
+	if err != nil {
+		return nil, nil, err
+	}
+	return v, oc, nil
 }
 
 // newServeOAuthClient builds the BFF login client on top of v, or returns nil when no client ID

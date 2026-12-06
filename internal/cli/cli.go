@@ -720,40 +720,23 @@ func cmdJudge(ctx context.Context, args []string) error {
 }
 
 func cmdServe(ctx context.Context, binName string, args []string, localView bool) error {
-	fs := flag.NewFlagSet("view", flag.ExitOnError)
-	defaultAddr := "127.0.0.1:4173"
+	name, defaultAddr := "view", "127.0.0.1:4173"
 	if !localView {
-		defaultAddr = "0.0.0.0:8080"
+		name, defaultAddr = "serve", "0.0.0.0:8080"
 	}
-	defaultTok := os.Getenv("REALISM_BENCH_SUBMIT_TOKEN")
-	if defaultTok == "" {
-		defaultTok = os.Getenv("LMARK_SUBMIT_TOKEN")
-	}
+	fs := flag.NewFlagSet(name, flag.ExitOnError)
 	addr := fs.String("addr", defaultAddr, "listen address")
-	token := fs.String("token", defaultTok, "optional bearer token required for POST /api/v1/submissions")
-	authDefaults, err := serveAuthDefaults(os.Getenv)
-	if err != nil {
-		return err
-	}
-	auth := authDefaults
-	fs.StringVar(&auth.Issuer, "oidc-issuer", authDefaults.Issuer, "Automagik ID issuer for verified passkey votes (env REALISM_BENCH_OIDC_ISSUER)")
-	fs.StringVar(&auth.JWKSURL, "oidc-jwks-url", authDefaults.JWKSURL, "Automagik ID JWKS URL (env REALISM_BENCH_OIDC_JWKS_URL)")
-	fs.StringVar(&auth.Audiences, "oidc-audiences", authDefaults.Audiences, "comma-separated OAuth client IDs accepted as token audience; enables verified voting (env REALISM_BENCH_OIDC_AUDIENCES)")
-	fs.StringVar(&auth.VoterSalt, "voter-salt", authDefaults.VoterSalt, "secret salt (>= 16 bytes) for per-arena voter hashes; prefer env REALISM_BENCH_VOTER_SALT")
-	fs.BoolVar(&auth.RequireVerified, "require-verified-votes", authDefaults.RequireVerified, "refuse vote submissions without a verified passkey token (env REALISM_BENCH_REQUIRE_VERIFIED_VOTES)")
-	fs.StringVar(&auth.ClientID, "oidc-client-id", authDefaults.ClientID, "confidential OAuth client ID for browser sign-in (BFF login); also the default token audience (env REALISM_BENCH_OIDC_CLIENT_ID)")
-	fs.StringVar(&auth.ClientSecret, "oidc-client-secret", authDefaults.ClientSecret, "OAuth client secret (client_secret_basic); prefer env REALISM_BENCH_OIDC_CLIENT_SECRET")
-	fs.StringVar(&auth.AuthorizeURL, "oidc-authorize-url", authDefaults.AuthorizeURL, "Automagik ID authorization endpoint (env REALISM_BENCH_OIDC_AUTHORIZE_URL)")
-	fs.StringVar(&auth.TokenURL, "oidc-token-url", authDefaults.TokenURL, "Automagik ID token endpoint (env REALISM_BENCH_OIDC_TOKEN_URL)")
-	fs.StringVar(&auth.RedirectURI, "oidc-redirect-uri", authDefaults.RedirectURI, "registered OAuth redirect URI served by this server (env REALISM_BENCH_OIDC_REDIRECT_URI)")
+	// Secrets are registered with empty defaults; env fallbacks are applied only after a successful
+	// parse, so --help and flag errors never print them.
+	sf := registerServeFlags(fs)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	idVerifier, err := newServeIDVerifier(auth)
+	submitToken, auth, err := sf.resolve(os.Getenv)
 	if err != nil {
 		return err
 	}
-	oauthClient, err := newServeOAuthClient(auth, idVerifier)
+	idVerifier, oauthClient, err := buildServeAuth(auth)
 	if err != nil {
 		return err
 	}
@@ -769,7 +752,7 @@ func cmdServe(ctx context.Context, binName string, args []string, localView bool
 		Store:       store,
 		WebFS:       wfs,
 		AllowSubmit: true,
-		SubmitToken: *token,
+		SubmitToken: submitToken,
 		EnableLive:  localView,
 
 		IDVerifier:           idVerifier,

@@ -48,7 +48,10 @@ const (
 	// FlowCookiePath scopes the login flow cookie to the callback.
 	FlowCookiePath = "/api/v1/auth/callback"
 
-	sessionTier = "public-passkey"
+	sessionTier    = "public-passkey"
+	sessionVersion = 2
+	maxArenas      = 16
+	maxArenaIDLen  = 64
 
 	sessionKeyLabel = "lmark:oauth-session-key:v1"
 	sessionAAD      = "lmark:voter-session:v1"
@@ -61,6 +64,9 @@ const (
 	maxConsumedStates     = 100_000
 	tokenExchangeTimeout  = 5 * time.Second
 )
+
+// DefaultArenas are the arenas a voter session carries precomputed voter hashes for.
+var DefaultArenas = []string{"visual-realism", "natural-voice", "plain-clarity", "live-app-craft"}
 
 var (
 	// ErrInvalidSession is returned for a voter session cookie that is malformed, tampered with,
@@ -106,6 +112,10 @@ type OAuthConfig struct {
 	CookieName     string        // defaults to DefaultSessionCookieName
 	FlowCookieName string        // defaults to DefaultFlowCookieName
 
+	// Arenas are the arena IDs a session cookie carries voter hashes for; defaults to DefaultArenas.
+	// The subject is only known at callback time, so a session can vote only in these arenas.
+	Arenas []string
+
 	// AllowedReturnPrefixes are the URLs a login may return to. Defaults to
 	// https://realism.automagik.si/ and https://automagik.si/alexandria/. The RedirectURI's own
 	// origin is always allowed, so the empty return_to fallback validates.
@@ -124,6 +134,8 @@ type OAuthClient struct {
 	clientSecret   string
 	authorizeURL   *url.URL
 	tokenURL       string
+	tokenClient    *http.Client
+	arenas         []string
 	redirectURI    string
 	redirectOrigin string
 	secure         bool
@@ -207,6 +219,10 @@ func NewOAuthClient(cfg OAuthConfig) (*OAuthClient, error) {
 			return nil, errors.New("idauth: invalid cookie name")
 		}
 	}
+	if c.arenas, err = checkArenas(cfg.Arenas); err != nil {
+		return nil, err
+	}
+	c.tokenClient = tokenHTTPClient(cfg.Verifier.client)
 	prefixes := cfg.AllowedReturnPrefixes
 	if len(prefixes) == 0 {
 		prefixes = []string{"https://realism.automagik.si/", "https://automagik.si/alexandria/"}
@@ -226,6 +242,40 @@ func NewOAuthClient(cfg OAuthConfig) (*OAuthClient, error) {
 		return nil, err
 	}
 	return c, nil
+}
+
+// checkArenas validates the configured arena IDs, defaulting to DefaultArenas.
+func checkArenas(list []string) ([]string, error) {
+	if len(list) == 0 {
+		list = DefaultArenas
+	}
+	if len(list) > maxArenas {
+		return nil, fmt.Errorf("idauth: at most %d arenas", maxArenas)
+	}
+	out := make([]string, 0, len(list))
+	seen := map[string]bool{}
+	for _, a := range list {
+		if len(a) == 0 || len(a) > maxArenaIDLen || !validCookieName(a) || seen[a] {
+			return nil, errors.New("idauth: arena ids must be unique, non-empty [A-Za-z0-9_-] names of at most 64 bytes")
+		}
+		seen[a] = true
+		out = append(out, a)
+	}
+	return out, nil
+}
+
+// tokenHTTPClient builds the token endpoint client: it reuses base's transport, times out after
+// tokenExchangeTimeout, has no cookie jar and never follows a redirect, so the client secret and
+// the authorization code are only ever sent to the configured token URL.
+func tokenHTTPClient(base *http.Client) *http.Client {
+	c := &http.Client{
+		Timeout:       tokenExchangeTimeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	if base != nil {
+		c.Transport = base.Transport
+	}
+	return c
 }
 
 // Verifier returns the verifier the client checks ID tokens with.
@@ -318,7 +368,7 @@ func (c *OAuthClient) ValidateReturnTo(raw string) (string, error) {
 	if u.Path == "" {
 		u.Path = "/"
 	}
-	if !strings.HasPrefix(u.Path, "/") {
+	if !strings.HasPrefix(u.Path, "/") || hasEncodedSeparatorOrDot(u.EscapedPath()) {
 		return "", ErrInvalidReturnTo
 	}
 	cleaned := path.Clean(u.Path)
@@ -330,12 +380,33 @@ func (c *OAuthClient) ValidateReturnTo(raw string) (string, error) {
 	}
 	host := strings.ToLower(u.Host)
 	for _, p := range c.prefixes {
-		if p.matches(scheme, host, u.Path) {
-			u.Scheme, u.Host = scheme, host
-			return u.String(), nil
+		if !p.matches(scheme, host, u.Path) {
+			continue
 		}
+		// Emit the URL rebuilt from the checked components: the path is re-encoded from the
+		// decoded u.Path, so the redirect can never carry a different path than the one checked.
+		out := (&url.URL{Scheme: scheme, Host: host, Path: u.Path, RawQuery: u.RawQuery, Fragment: u.Fragment}).String()
+		back, err := url.Parse(out)
+		if err != nil || back.Path != u.Path || back.Host != host || back.Scheme != scheme {
+			return "", ErrInvalidReturnTo
+		}
+		return out, nil
 	}
 	return "", ErrInvalidReturnTo
+}
+
+// hasEncodedSeparatorOrDot reports a percent-encoded '/', '\' or '.' in an escaped path.
+func hasEncodedSeparatorOrDot(escaped string) bool {
+	for i := 0; i+2 < len(escaped); i++ {
+		if escaped[i] != '%' {
+			continue
+		}
+		switch strings.ToLower(escaped[i+1 : i+3]) {
+		case "2f", "5c", "2e":
+			return true
+		}
+	}
+	return false
 }
 
 // --- Sealing ---
@@ -403,13 +474,34 @@ type flowPayload struct {
 	Exp          int64  `json:"exp"`
 }
 
+// sessionPayload is the sealed voter session. It never holds the subject: only the per-arena
+// voter hashes computed from it at callback time, bound to the issuer and the OAuth client ID.
 type sessionPayload struct {
-	V    int    `json:"v"`
-	Iss  string `json:"iss"`
-	Sub  string `json:"sub"`
-	Tier string `json:"tier"`
-	Iat  int64  `json:"iat"`
-	Exp  int64  `json:"exp"`
+	V      int               `json:"v"`
+	CID    string            `json:"cid"`
+	Iss    string            `json:"iss"`
+	Tier   string            `json:"tier"`
+	Hashes map[string]string `json:"hashes"`
+	Iat    int64             `json:"iat"`
+	Exp    int64             `json:"exp"`
+}
+
+// VerifiedSession is a valid voter session cookie. It carries no subject, only the voter hashes
+// precomputed for the configured arenas.
+type VerifiedSession struct {
+	Issuer    string
+	ClientID  string
+	Tier      string
+	ExpiresAt time.Time
+	hashes    map[string]string
+}
+
+// VoterHash returns the session's voter hash for arenaID, byte-for-byte equal to
+// Verifier.VoterHash(arenaID, identity) for the identity that signed in. ok is false for an
+// arena the session was not sealed for.
+func (s VerifiedSession) VoterHash(arenaID string) (string, bool) {
+	h, ok := s.hashes[arenaID]
+	return h, ok && h != ""
 }
 
 func (c *OAuthClient) cookie(name, value, path string, maxAge int) *http.Cookie {
@@ -508,12 +600,12 @@ func (c *OAuthClient) completeCallback(ctx context.Context, r *http.Request, ret
 		}
 		return callbackErr(http.StatusUnauthorized, e)
 	}
-	ck, err := r.Cookie(c.flowCookieName)
-	if err != nil || ck.Value == "" {
+	flowValue, present, err := singleCookie(r, c.flowCookieName)
+	if !present {
 		return callbackErr(http.StatusUnauthorized, "missing_login_flow")
 	}
 	var flow flowPayload
-	if unseal(c.flowAEAD, flowAAD, ck.Value, &flow) != nil || flow.V != 1 || flow.State == "" ||
+	if err != nil || unseal(c.flowAEAD, flowAAD, flowValue, &flow) != nil || flow.V != 1 || flow.State == "" ||
 		flow.Nonce == "" || flow.CodeVerifier == "" {
 		return callbackErr(http.StatusUnauthorized, "invalid_login_flow")
 	}
@@ -551,8 +643,12 @@ func (c *OAuthClient) completeCallback(ctx context.Context, r *http.Request, ret
 	if id.Nonce == "" || subtle.ConstantTimeCompare([]byte(id.Nonce), []byte(flow.Nonce)) != 1 {
 		return callbackErr(http.StatusUnauthorized, "invalid_nonce")
 	}
+	hashes := make(map[string]string, len(c.arenas))
+	for _, arena := range c.arenas {
+		hashes[arena] = c.verifier.VoterHash(arena, id)
+	}
 	sealed, err := seal(c.sessionAEAD, sessionAAD, sessionPayload{
-		V: 1, Iss: id.Issuer, Sub: id.Subject, Tier: sessionTier,
+		V: sessionVersion, CID: c.clientID, Iss: id.Issuer, Tier: sessionTier, Hashes: hashes,
 		Iat: now.Unix(), Exp: now.Add(c.sessionTTL).Unix(),
 	})
 	if err != nil {
@@ -604,13 +700,20 @@ func (c *OAuthClient) exchangeCode(ctx context.Context, code, codeVerifier strin
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Accept", "application/json")
-	req.SetBasicAuth(c.clientID, c.clientSecret) // client_secret_basic
-	resp, err := c.verifier.client.Do(req)
+	// client_secret_basic: RFC 6749 section 2.3.1 form-encodes the ID and secret before Basic auth.
+	req.SetBasicAuth(url.QueryEscape(c.clientID), url.QueryEscape(c.clientSecret))
+	resp, err := c.tokenClient.Do(req)
 	if err != nil {
 		st, e := callbackErr(http.StatusBadGateway, "token_exchange_failed")
 		return "", st, e
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		// A redirect is never followed: that would resend the code (and, on a same-host
+		// redirect, the Basic credentials) to a URL nobody configured.
+		st, e := callbackErr(http.StatusBadGateway, "idp_unavailable")
+		return "", st, e
+	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxTokenResponseBytes+1))
 	if err != nil || len(body) > maxTokenResponseBytes {
 		st, e := callbackErr(http.StatusBadGateway, "token_exchange_failed")
@@ -637,30 +740,90 @@ func (c *OAuthClient) exchangeCode(ctx context.Context, code, codeVerifier strin
 
 // --- Session ---
 
-// VerifySessionCookie reads the voter session cookie. present is false (with a nil error) when
-// the request carries no session cookie. A present cookie that is tampered with, sealed for
-// another issuer or tier, or expired yields present=true and an ErrInvalidSession error.
-func (c *OAuthClient) VerifySessionCookie(r *http.Request) (id VerifiedIdentity, present bool, err error) {
-	ck, err := r.Cookie(c.cookieName)
+// VerifySessionCookie reads the voter session cookie from the raw Cookie headers. present is
+// false (with a nil error) only when no cookie of that name is sent at all. A cookie sent more
+// than once, with an empty, quoted or otherwise malformed value, or one that is tampered with,
+// sealed for another issuer, client ID or tier, or expired yields present=true and an
+// ErrInvalidSession error: a bad session is never mistaken for an absent one.
+func (c *OAuthClient) VerifySessionCookie(r *http.Request) (session VerifiedSession, present bool, err error) {
+	value, present, err := singleCookie(r, c.cookieName)
+	if !present {
+		return VerifiedSession{}, false, nil
+	}
 	if err != nil {
-		return VerifiedIdentity{}, false, nil
+		return VerifiedSession{}, true, err
 	}
 	var p sessionPayload
-	if unseal(c.sessionAEAD, sessionAAD, ck.Value, &p) != nil {
-		return VerifiedIdentity{}, true, fmt.Errorf("%w: malformed or tampered", ErrInvalidSession)
+	if unseal(c.sessionAEAD, sessionAAD, value, &p) != nil {
+		return VerifiedSession{}, true, fmt.Errorf("%w: malformed or tampered", ErrInvalidSession)
 	}
-	if p.V != 1 || p.Tier != sessionTier || p.Iss != c.verifier.issuer || strings.TrimSpace(p.Sub) == "" {
-		return VerifiedIdentity{}, true, fmt.Errorf("%w: out of policy", ErrInvalidSession)
+	if p.V != sessionVersion || p.Tier != sessionTier || p.Iss != c.verifier.issuer ||
+		subtle.ConstantTimeCompare([]byte(p.CID), []byte(c.clientID)) != 1 || len(p.Hashes) == 0 {
+		return VerifiedSession{}, true, fmt.Errorf("%w: out of policy", ErrInvalidSession)
+	}
+	for arena, h := range p.Hashes {
+		if arena == "" || len(h) != sha256.Size*2 {
+			return VerifiedSession{}, true, fmt.Errorf("%w: out of policy", ErrInvalidSession)
+		}
 	}
 	exp := time.Unix(p.Exp, 0)
 	if !exp.After(c.verifier.now()) {
-		return VerifiedIdentity{}, true, fmt.Errorf("%w: expired", ErrInvalidSession)
+		return VerifiedSession{}, true, fmt.Errorf("%w: expired", ErrInvalidSession)
 	}
-	return VerifiedIdentity{
+	return VerifiedSession{
 		Issuer:    p.Iss,
-		Subject:   p.Sub,
-		Audience:  c.clientID,
+		ClientID:  p.CID,
+		Tier:      p.Tier,
 		ExpiresAt: exp,
-		AMR:       []string{"webauthn"},
+		hashes:    p.Hashes,
 	}, true, nil
+}
+
+// singleCookie finds the cookie called name in the raw Cookie headers. Unlike r.Cookie it neither
+// skips values of invalid syntax nor hides a duplicate name. present is false only when no pair
+// carries the name. A name sent more than once is ambiguous, and a value that is empty, quoted,
+// holds whitespace or is not base64url is malformed; both return present=true and an error.
+func singleCookie(r *http.Request, name string) (value string, present bool, err error) {
+	count := 0
+	for _, line := range r.Header.Values("Cookie") {
+		for _, part := range strings.Split(line, ";") {
+			part = strings.Trim(part, " \t")
+			if part == "" {
+				continue
+			}
+			n, v, hasEq := strings.Cut(part, "=")
+			if strings.Trim(n, " \t") != name {
+				continue
+			}
+			count++
+			if !hasEq {
+				v = ""
+			}
+			value = v
+		}
+	}
+	switch {
+	case count == 0:
+		return "", false, nil
+	case count > 1:
+		return "", true, fmt.Errorf("%w: ambiguous duplicate cookie", ErrInvalidSession)
+	case !validSealedValue(value):
+		return "", true, fmt.Errorf("%w: malformed cookie", ErrInvalidSession)
+	}
+	return value, true, nil
+}
+
+// validSealedValue reports whether v is a non-empty, bounded base64url string, the only shape a
+// sealed cookie value ever has.
+func validSealedValue(v string) bool {
+	if v == "" || len(v) > maxSealedBytes {
+		return false
+	}
+	for i := 0; i < len(v); i++ {
+		b := v[i]
+		if !(b >= 'A' && b <= 'Z' || b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '-' || b == '_') {
+			return false
+		}
+	}
+	return true
 }

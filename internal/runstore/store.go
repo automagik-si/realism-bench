@@ -3,11 +3,13 @@ package runstore
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -1047,6 +1049,10 @@ func appendJSONL(p string, v any) error {
 	return err
 }
 
+// readJSONL calls fn with every non-blank line of the JSONL file at p. Lines have no length cap,
+// so a record of any size that was once appended can always be read back (a capped scanner would
+// brick every later duplicate check). A missing file is empty; a final line without a trailing
+// newline is still delivered; any other read error is returned.
 func readJSONL(p string, fn func([]byte)) error {
 	f, err := os.Open(p)
 	if errors.Is(err, os.ErrNotExist) {
@@ -1056,14 +1062,19 @@ func readJSONL(p string, fn func([]byte)) error {
 		return err
 	}
 	defer f.Close()
-	sc := bufio.NewScanner(f)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line != "" {
-			fn([]byte(line))
+	rd := bufio.NewReader(f)
+	for {
+		line, err := rd.ReadBytes('\n')
+		if trimmed := bytes.TrimSpace(line); len(trimmed) > 0 {
+			fn(trimmed)
+		}
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
 		}
 	}
-	return sc.Err()
 }
 
 func cleanSlug(s string) string {

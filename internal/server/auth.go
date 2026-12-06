@@ -90,34 +90,58 @@ func isMutatingMethod(m string) bool {
 	return m != http.MethodGet && m != http.MethodHead && m != http.MethodOptions
 }
 
+// authResult is a verified passkey login, known only by its salted voter hash for this arena.
+type authResult struct {
+	voter     string
+	issuer    string
+	expiresAt time.Time
+	method    string // authMethodBearer | authMethodCookie
+}
+
 // authenticate resolves who r speaks for, in strict precedence:
 //  1. an Authorization header must carry a valid passkey Bearer token (never falls back to a cookie);
 //  2. else a voter session cookie, which on a mutating method also needs an allowlisted Origin;
 //  3. else nobody (present=false).
 //
-// On failure it returns the status to answer with (401, or 403 for a cross-site cookie request).
-func (s *Server) authenticate(r *http.Request) (id idauth.VerifiedIdentity, method string, present bool, status int, err error) {
-	id, present, err = s.bearerIdentity(r)
+// The cookie is read from the raw Cookie headers: a duplicate, empty or malformed session cookie
+// is present and invalid, never absent. On failure it returns the status to answer with (401, or
+// 403 for a cross-site cookie request).
+func (s *Server) authenticate(r *http.Request) (res authResult, present bool, status int, err error) {
+	id, present, err := s.bearerIdentity(r)
 	if present {
 		if err != nil {
-			return idauth.VerifiedIdentity{}, "", true, http.StatusUnauthorized, err
+			return authResult{}, true, http.StatusUnauthorized, err
 		}
-		return id, authMethodBearer, true, http.StatusOK, nil
+		return authResult{
+			voter:     s.idVerifier().VoterHash(votingArenaID, id),
+			issuer:    id.Issuer,
+			expiresAt: id.ExpiresAt,
+			method:    authMethodBearer,
+		}, true, http.StatusOK, nil
 	}
 	if s.opts.OAuth == nil {
-		return idauth.VerifiedIdentity{}, "", false, http.StatusOK, nil
+		return authResult{}, false, http.StatusOK, nil
 	}
-	if _, err := r.Cookie(s.opts.OAuth.CookieName()); err != nil {
-		return idauth.VerifiedIdentity{}, "", false, http.StatusOK, nil
+	session, present, err := s.opts.OAuth.VerifySessionCookie(r)
+	if !present {
+		return authResult{}, false, http.StatusOK, nil
 	}
 	if isMutatingMethod(r.Method) && !s.isAllowedOrigin(r.Header.Get("Origin")) {
-		return idauth.VerifiedIdentity{}, "", true, http.StatusForbidden, errCSRFOrigin
+		return authResult{}, true, http.StatusForbidden, errCSRFOrigin
 	}
-	id, _, err = s.opts.OAuth.VerifySessionCookie(r)
 	if err != nil {
-		return idauth.VerifiedIdentity{}, "", true, http.StatusUnauthorized, errSessionInvalid
+		return authResult{}, true, http.StatusUnauthorized, errSessionInvalid
 	}
-	return id, authMethodCookie, true, http.StatusOK, nil
+	voter, ok := session.VoterHash(votingArenaID)
+	if !ok {
+		return authResult{}, true, http.StatusUnauthorized, errSessionInvalid
+	}
+	return authResult{
+		voter:     voter,
+		issuer:    session.Issuer,
+		expiresAt: session.ExpiresAt,
+		method:    authMethodCookie,
+	}, true, http.StatusOK, nil
 }
 
 // writeAuthFailure answers a failed authenticate call.
@@ -139,7 +163,7 @@ func (s *Server) writeAuthFailure(w http.ResponseWriter, status int, err error) 
 // with neither is unverified, and refused outright on vote submission when RequireVerifiedVotes
 // is set. A bad credential is always an error, never a silent downgrade to unverified.
 func (s *Server) resolveVoter(w http.ResponseWriter, r *http.Request, submittingVote bool) (voterIdentity, bool) {
-	id, method, present, status, err := s.authenticate(r)
+	res, present, status, err := s.authenticate(r)
 	if err != nil {
 		s.writeAuthFailure(w, status, err)
 		return voterIdentity{}, false
@@ -152,12 +176,12 @@ func (s *Server) resolveVoter(w http.ResponseWriter, r *http.Request, submitting
 		return voterIdentity{tier: runstore.VoterTierUnverified}, true
 	}
 	return voterIdentity{
-		voter:     s.idVerifier().VoterHash(votingArenaID, id),
+		voter:     res.voter,
 		tier:      runstore.VoterTierPublicPasskey,
 		verified:  true,
-		issuer:    id.Issuer,
-		expiresAt: id.ExpiresAt,
-		method:    method,
+		issuer:    res.issuer,
+		expiresAt: res.expiresAt,
+		method:    res.method,
 	}, true
 }
 
@@ -182,7 +206,7 @@ func (s *Server) handleAuthMe(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusMethodNotAllowed, "GET required")
 		return
 	}
-	id, method, present, status, err := s.authenticate(r)
+	res, present, status, err := s.authenticate(r)
 	if err == nil && !present {
 		status, err = http.StatusUnauthorized, errors.New("not signed in: missing bearer token or voter session")
 		if s.idVerifier() == nil {
@@ -196,9 +220,9 @@ func (s *Server) handleAuthMe(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"verified":    true,
 		"tier":        voteTierPublic,
-		"issuer":      id.Issuer,
-		"expires_at":  id.ExpiresAt.UTC().Format(time.RFC3339),
-		"auth_method": method,
+		"issuer":      res.issuer,
+		"expires_at":  res.expiresAt.UTC().Format(time.RFC3339),
+		"auth_method": res.method,
 	})
 }
 
@@ -435,7 +459,8 @@ func (s *Server) isAllowedOrigin(origin string) bool {
 }
 
 // defaultOriginAllowed accepts https://automagik.si and https://<labels>.automagik.si without a
-// port, plus http://localhost[:port] and http://127.0.0.1[:port] for local development. The
+// port, plus http://localhost[:port], http://127.0.0.1[:port] and http://[::1][:port] for local
+// development. The
 // origin must be exactly scheme://host[:port], lowercase, with no userinfo, path, query or fragment.
 func defaultOriginAllowed(origin string) bool {
 	if origin != strings.ToLower(origin) {
@@ -458,7 +483,7 @@ func defaultOriginAllowed(origin string) bool {
 		sub, ok := strings.CutSuffix(host, ".automagik.si")
 		return ok && len(host) <= 253 && validDNSLabels(sub)
 	case "http":
-		if host != "localhost" && host != "127.0.0.1" {
+		if host != "localhost" && host != "127.0.0.1" && host != "::1" {
 			return false
 		}
 		if strings.HasSuffix(u.Host, ":") {

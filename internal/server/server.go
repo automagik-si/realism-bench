@@ -8,6 +8,7 @@ import (
 	crand "crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -365,6 +366,8 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 // --- Homepage Single-Clip Reality Test (/api/v1/reality/*) ---
 
 func (s *Server) handleRealityNext(w http.ResponseWriter, r *http.Request) {
+	// The challenge ID is single-use and tied to this voter: never let a cache replay it.
+	w.Header().Set("Cache-Control", "no-store")
 	suiteFilter := strings.TrimSpace(r.URL.Query().Get("suite"))
 	taskFilter := strings.TrimSpace(r.URL.Query().Get("task"))
 	vid, ok := s.resolveVoter(w, r, false)
@@ -692,8 +695,12 @@ func (s *Server) handleRealityVote(w http.ResponseWriter, r *http.Request) {
 		GiveawayAtS float64 `json:"giveaway_at_s"`
 		Voter       string  `json:"voter"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid JSON")
+	if !decodeVoteBody(w, r, &req) {
+		return
+	}
+	if !voteFieldsWithinLimit(w, map[string]string{
+		"challenge_id": req.ChallengeID, "guess": req.Guess, "giveaway_cue": req.GiveawayCue, "voter": req.Voter,
+	}) {
 		return
 	}
 	guess := strings.ToLower(strings.TrimSpace(req.Guess))
@@ -787,6 +794,45 @@ func (s *Server) handleRealityVote(w http.ResponseWriter, r *http.Request) {
 		"run":          publicBundle(ch.Clip.Run),
 		"real_take":    ch.Clip.RealTake,
 	})
+}
+
+const (
+	// maxVoteBodyBytes caps a vote POST body; a vote is a handful of short fields.
+	maxVoteBodyBytes = 16 << 10
+	// maxVoteFieldBytes caps every variable-length string a vote persists or looks up.
+	maxVoteFieldBytes = 256
+)
+
+// decodeVoteBody decodes a vote POST body of at most maxVoteBodyBytes into v, or writes 413 (too
+// large) / 400 (invalid JSON) and returns false.
+func decodeVoteBody(w http.ResponseWriter, r *http.Request, v any) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, maxVoteBodyBytes)
+	if err := json.NewDecoder(r.Body).Decode(v); err != nil {
+		var tooBig *http.MaxBytesError
+		if errors.As(err, &tooBig) {
+			writeErr(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("vote body exceeds %d bytes", maxVoteBodyBytes))
+			return false
+		}
+		writeErr(w, http.StatusBadRequest, "invalid JSON")
+		return false
+	}
+	return true
+}
+
+// voteFieldsWithinLimit writes 400 and returns false when any field exceeds maxVoteFieldBytes.
+func voteFieldsWithinLimit(w http.ResponseWriter, fields map[string]string) bool {
+	names := make([]string, 0, len(fields))
+	for name := range fields {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		if len(fields[name]) > maxVoteFieldBytes {
+			writeErr(w, http.StatusBadRequest, fmt.Sprintf("%s exceeds %d bytes", name, maxVoteFieldBytes))
+			return false
+		}
+	}
+	return true
 }
 
 // publicClipID projects an AI clip's run ID to its host-neutral public ID; real takes keep theirs.
@@ -1223,7 +1269,11 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 
 	// Vote tiers: public-passkey counts only votes from verified humans; all adds the unverified
 	// (and legacy, tier-less) votes. Both counts are reported whatever tier is selected.
-	allVotes, _ := s.opts.Store.ListVotes(taskFilter)
+	allVotes, err := s.opts.Store.ListVotes(taskFilter)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		writeErr(w, http.StatusInternalServerError, "could not read the vote ledger")
+		return
+	}
 	var votes []runstore.VoteRecord
 	verifiedVotes, unverifiedVotes := 0, 0
 	for _, v := range allVotes {
@@ -1245,7 +1295,11 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 		votes = append(votes, v)
 	}
 
-	allRealityVotes, _ := s.opts.Store.ListRealityVotes(taskFilter)
+	allRealityVotes, err := s.opts.Store.ListRealityVotes(taskFilter)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		writeErr(w, http.StatusInternalServerError, "could not read the reality vote ledger")
+		return
+	}
 	var realityVotes []runstore.RealityVote
 	verifiedRealityVotes, unverifiedRealityVotes := 0, 0
 	for _, rv := range allRealityVotes {
@@ -2599,6 +2653,8 @@ func canonicalPairKey(task, seg, sysA, sysB string) string {
 }
 
 func (s *Server) handleArenaPair(w http.ResponseWriter, r *http.Request) {
+	// The pair ID is single-use and tied to this voter: never let a cache replay it.
+	w.Header().Set("Cache-Control", "no-store")
 	suiteFilter := strings.TrimSpace(r.URL.Query().Get("suite"))
 	taskFilter := strings.TrimSpace(r.URL.Query().Get("task"))
 	vid, ok := s.resolveVoter(w, r, false)
@@ -2935,8 +2991,10 @@ func (s *Server) handleArenaVote(w http.ResponseWriter, r *http.Request) {
 		FooledB bool   `json:"fooled_b"`
 		Voter   string `json:"voter"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid JSON")
+	if !decodeVoteBody(w, r, &req) {
+		return
+	}
+	if !voteFieldsWithinLimit(w, map[string]string{"pair_id": req.PairID, "outcome": req.Outcome, "voter": req.Voter}) {
 		return
 	}
 	switch req.Outcome {
