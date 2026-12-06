@@ -169,9 +169,20 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 // ?suite=2.0|1.0|all scopes the counts to one suite version; it defaults to the
 // active suite ("2.0") when omitted so retired v1.0 runs do not inflate v2.0 counts.
 func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
-	suiteFilter := strings.TrimSpace(r.URL.Query().Get("suite"))
-	if suiteFilter == "" {
+	raw := strings.TrimSpace(r.URL.Query().Get("suite"))
+	var suiteFilter string
+	switch {
+	case raw == "":
 		suiteFilter = tasks.SuiteVersionV2
+	case strings.EqualFold(raw, "all"):
+		suiteFilter = "all"
+	default:
+		norm, err := tasks.NormalizeSuiteVersion(raw)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		suiteFilter = norm
 	}
 	inSuite := func(v string) bool {
 		return suiteFilter == "all" || v == suiteFilter
@@ -180,7 +191,11 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 	if suiteFilter == "all" {
 		catalogSuite = tasks.SuiteVersionV2
 	}
-	list, _ := tasks.ListForSuite(catalogSuite)
+	list, err := tasks.ListForSuite(catalogSuite)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	runs, _ := s.opts.Store.List("")
 	realTakes, _ := s.opts.Store.ListRealTakes("")
 	counts := map[string]int{}
@@ -256,9 +271,10 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 	}
 	sort.Strings(customIDs)
 	for _, id := range customIDs {
-		sv := customSuite[id]
-		if sv == "" && suiteFilter != "all" {
-			sv = suiteFilter
+		// Under ?suite=all every item, canonical or custom, carries the aggregate label.
+		sv := suiteFilter
+		if suiteFilter != "all" && customSuite[id] != "" {
+			sv = customSuite[id]
 		}
 		out = append(out, item{ID: id, Title: id, Kind: "custom", SuiteVersion: sv, Runs: counts[id], RealTakes: realCounts[id]})
 	}
@@ -745,24 +761,78 @@ type SceneScore struct {
 // maxFailureReasonLen caps SceneScore.FailureReason so scene-chip tooltips stay readable.
 const maxFailureReasonLen = 140
 
-// failurePathPatterns match absolute filesystem paths (Unix roots, home-relative and
-// Windows drive paths) so public failure reasons never disclose account, home or workspace
-// directories. Unix patterns keep the preceding boundary character in group 1.
+// Public failure-summary patterns. URLs are shielded before paths are scrubbed so query
+// strings such as "?next=/home/help" survive; every absolute path (Go path errors with
+// spaces, UNC, Windows drive and Unix roots) becomes "<path>".
 var (
-	unixPathPattern    = regexp.MustCompile(`(^|[^\w./~-])(?:/(?:home|Users|tmp|var|opt|root|private|mnt|srv|usr|etc|run|data|workspace|Volumes)(?:/[^\s"'<>|:;,()\[\]]*|\b)|~/[^\s"'<>|:;,()\[\]]*)`)
-	windowsPathPattern = regexp.MustCompile(`\b[A-Za-z]:[\\/][^\s"'<>|:;,()\[\]]*`)
+	failureURLPattern     = regexp.MustCompile(`https?://[^\s"'<>]+`)
+	failureGoPathErr      = regexp.MustCompile(`(open|stat|lstat|read|readdir|chdir|mkdir|remove|rename|create)\s+((?:[A-Za-z]:[\\/]|\\\\|~/|/)[^:\r\n]+)`)
+	failureUNCPath        = regexp.MustCompile(`\\\\[^\\\s"'<>|]+\\[^\s"'<>|;,()\[\]]+`)
+	failureWindowsPath    = regexp.MustCompile(`[A-Za-z]:[\\/][^\s"'<>|;,()\[\]]+(?:\s+[^\s"'<>|;,()\[\]]*[\\/][^\s"'<>|;,()\[\]]*)*`)
+	failureUnixPath       = regexp.MustCompile(`(^|[^\w./~:-])(?:/[A-Za-z0-9._-]+/[^\s"'<>|:;,()\[\]]*|~/[^\s"'<>|:;,()\[\]]*)`)
+	failureExitPrefix     = regexp.MustCompile(`^((?:build|install|tests) failed \((?:exit )?-?\d+\))\s*:`)
+	failureConfigFile     = regexp.MustCompile(`(?i)\b(?:lmark|realism)\.json\b`)
+	failureMissingPattern = regexp.MustCompile(`(?i)no such file|cannot find the (?:file|path)|does not exist`)
 )
 
-// scrubFailurePaths replaces absolute filesystem paths in an eval failure reason with "<path>".
-func scrubFailurePaths(reason string) string {
-	reason = windowsPathPattern.ReplaceAllString(reason, "<path>")
-	return unixPathPattern.ReplaceAllString(reason, "${1}<path>")
+// summarizePublicFailure builds a single-line, path-free failure summary for public scene
+// chips. Structured eval fields come first so raw subprocess commands and arguments never
+// reach the public; only otherwise is the stored free-text reason sanitized.
+func summarizePublicFailure(ev *runstore.EvalReport) string {
+	if ev == nil {
+		return ""
+	}
+	switch {
+	case ev.BuildExit != 0:
+		return fmt.Sprintf("build failed (exit %d)", ev.BuildExit)
+	case ev.InstallExit != 0:
+		return fmt.Sprintf("install failed (exit %d)", ev.InstallExit)
+	case ev.TestExit != 0:
+		return fmt.Sprintf("tests failed (exit %d)", ev.TestExit)
+	case ev.HTTPStatus != 0 && ev.HTTPStatus != 200:
+		return fmt.Sprintf("serve returned HTTP %d", ev.HTTPStatus)
+	case len(ev.DepViolations) > 0:
+		return "dependency policy violation"
+	case len(ev.ImportViolations) > 0:
+		return "import policy violation"
+	case len(ev.ZeroAssetViolations) > 0:
+		return "zero-asset policy violation"
+	case len(ev.RuntimeHookHits) > 0:
+		return "runtime hook policy violation"
+	case len(ev.DisallowedRequests) > 0:
+		return "disallowed network request"
+	}
+	return sanitizeFailureText(ev.FailureReason)
 }
 
-// summarizeFailureReason scrubs filesystem paths from an eval failure reason, then collapses
-// it to a single line of at most maxFailureReasonLen runes, ending in an ellipsis when cut.
-func summarizeFailureReason(reason string) string {
-	line := strings.Join(strings.Fields(scrubFailurePaths(reason)), " ")
+// sanitizeFailureText scrubs a free-text eval failure reason for public display, then
+// collapses it to one line of at most maxFailureReasonLen runes, ending in "…" when cut.
+func sanitizeFailureText(reason string) string {
+	reason = strings.TrimSpace(reason)
+	if m := failureExitPrefix.FindStringSubmatch(reason); m != nil {
+		reason = m[1]
+	}
+	if failureConfigFile.MatchString(reason) {
+		if failureMissingPattern.MatchString(reason) {
+			return "missing lmark.json"
+		}
+		if strings.HasPrefix(strings.ToLower(reason), "invalid ") {
+			return "invalid lmark.json"
+		}
+	}
+	var urls []string
+	reason = failureURLPattern.ReplaceAllStringFunc(reason, func(u string) string {
+		urls = append(urls, u)
+		return fmt.Sprintf("\x00%d\x00", len(urls)-1)
+	})
+	reason = failureGoPathErr.ReplaceAllString(reason, "${1} <path>")
+	reason = failureUNCPath.ReplaceAllString(reason, "<path>")
+	reason = failureWindowsPath.ReplaceAllString(reason, "<path>")
+	reason = failureUnixPath.ReplaceAllString(reason, "${1}<path>")
+	for i, u := range urls {
+		reason = strings.Replace(reason, fmt.Sprintf("\x00%d\x00", i), u, 1)
+	}
+	line := strings.Join(strings.Fields(reason), " ")
 	runes := []rune(line)
 	if len(runes) <= maxFailureReasonLen {
 		return line
@@ -800,6 +870,7 @@ type LeaderboardRow struct {
 
 	// Equal-weight suite coverage & per-scene breakdown (R1..C2)
 	ScenesCompleted int          `json:"scenes_completed"`
+	ScenesPassed    int          `json:"scenes_passed"`
 	ScenesTotal     int          `json:"scenes_total"`
 	AvgSceneScore   int          `json:"avg_scene_score"`
 	SceneScores     []SceneScore `json:"scene_scores,omitempty"`
@@ -1087,7 +1158,7 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 			agg.elecUSDSum += b.Meta.Energy.ElectricityUSD
 			agg.energyN++
 		}
-		if isLocalModelHint(b.Meta.Model) {
+		if runstore.IsLocalModelHint(b.Meta.Model) {
 			agg.isLocal = true
 		}
 		if b.Meta.Recipe != nil {
@@ -1431,7 +1502,7 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 			IsRealtime:     agg.realtimePass > 0,
 			LatestRunID:    agg.latestID,
 			HasVideo:       agg.hasVideo,
-			Recipe:         agg.meta.Recipe,
+			Recipe:         runstore.SanitizeRecipeForPublic(agg.meta.Recipe, agg.isLocal),
 			RealityVotes:   agg.rvTotal,
 			TierVotes:      agg.tierN,
 			FooledCount:    agg.fooledCount,
@@ -1515,6 +1586,7 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 		var subSum, modSum, tokSSum, maxSuiteWallS float64
 		var subN, modN, tokSN, maxParSub int
 		completedCount := 0
+		passedCount := 0
 		lastCompletedTask := ""
 
 		for _, sm := range activeScenes {
@@ -1580,7 +1652,7 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 					ss.ScorePerf = perf
 					ss.AvgFPS = math.Round(fps*10) / 10
 					if !ss.Passed && sa.bestRun.Eval != nil {
-						ss.FailureReason = summarizeFailureReason(sa.bestRun.Eval.FailureReason)
+						ss.FailureReason = summarizePublicFailure(sa.bestRun.Eval)
 					}
 					if sa.bestRun.Eval != nil && sa.bestRun.Eval.Realtime != nil && *sa.bestRun.Eval.Realtime {
 						ss.Realtime = true
@@ -1634,6 +1706,9 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 				sumOrch += ss.ScoreOrch
 				sumCompletedTotal += ss.Score
 			}
+			if ss.Completed && ss.Passed {
+				passedCount++
+			}
 			sceneScores = append(sceneScores, ss)
 		}
 
@@ -1666,6 +1741,9 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 				sumOrch += oc
 				sumCompletedTotal += gate + perf + craft + turing + sp + oc
 				completedCount++
+				if passed {
+					passedCount++
+				}
 				lastCompletedTask = tid
 			}
 		}
@@ -1707,6 +1785,7 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 
 		r.SceneScores = sceneScores
 		r.ScenesCompleted = completedCount
+		r.ScenesPassed = passedCount
 		if completedCount > 1 {
 			r.Task = "multi-scene"
 		} else if completedCount == 1 && lastCompletedTask != "" {
@@ -1749,6 +1828,7 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 				Label:       sm.Label,
 				Tier:        sm.Tier,
 				Completed:   true,
+				Evaluated:   true,
 				Score:       10000,
 				ScoreHuman:  refCraft + refTuring,
 				ScoreCraft:  refCraft,
@@ -1779,6 +1859,7 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 			RealityVotes:    realClipVotes,
 			AvgRealismTier:  5.0,
 			ScenesCompleted: len(activeScenes),
+			ScenesPassed:    len(realSceneScores),
 			ScenesTotal:     len(activeScenes),
 			AvgSceneScore:   10000,
 			SceneScores:     realSceneScores,
@@ -2077,13 +2158,6 @@ func computeHumanScoreV2(
 		turing = 3000
 	}
 	return craft, turing
-}
-
-func isLocalModelHint(model string) bool {
-	m := strings.ToLower(strings.TrimSpace(model))
-	return strings.HasPrefix(m, "local/") || strings.HasPrefix(m, "ollama/") ||
-		strings.HasPrefix(m, "vllm/") || strings.HasPrefix(m, "mlx/") ||
-		strings.HasPrefix(m, "lmstudio/")
 }
 
 func inferProvider(harness, model string, isLocal bool) string {
@@ -2784,6 +2858,9 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		b.Meta.Recipe = &rec
+		// Sanitize with the run's full locality (including the new recipe's GPUs) so a
+		// private host prefix in the declared model is never stored or returned.
+		b.Meta.Recipe = runstore.SanitizeMetaForPublic(b.Meta).Recipe
 		if strings.TrimSpace(rec.HardwareGPUs) != "" {
 			b.Meta.Hardware.GPU = strings.TrimSpace(rec.HardwareGPUs)
 			if rec.HardwareVRAMGiB > 0 {

@@ -181,7 +181,14 @@ func CanonicalModel(model string, recipe *RecipeInfo, isLocal bool) string {
 		if knownPublicModelPrefixes[prefix] {
 			return m
 		}
-		return strings.Join(parts[len(parts)-2:], "/")
+		// Keep the trailing "<org>/<model>". On a local run whose org is not a known
+		// public prefix, mark it "local/<org>/<model>" so a second pass is a fixed point
+		// (a bare "<org>/<model>" would be rewritten to "local/<model>" and lose the org).
+		tail := parts[len(parts)-2:]
+		if isLocal && !knownPublicModelPrefixes[strings.ToLower(strings.TrimSpace(tail[0]))] {
+			return "local/" + strings.Join(tail, "/")
+		}
+		return strings.Join(tail, "/")
 	}
 
 	// 2 segments on a local run with a non-standard prefix (likely a private machine/profile alias).
@@ -194,8 +201,23 @@ func CanonicalModel(model string, recipe *RecipeInfo, isLocal bool) string {
 	return m
 }
 
+// IsLocalModelHint reports whether a model route names a local serving runtime
+// (local/, ollama/, vllm/, mlx/ or lmstudio/), case-insensitively.
+func IsLocalModelHint(model string) bool {
+	m := strings.ToLower(strings.TrimSpace(model))
+	for _, p := range []string{"local/", "ollama/", "vllm/", "mlx/", "lmstudio/"} {
+		if strings.HasPrefix(m, p) {
+			return true
+		}
+	}
+	return false
+}
+
 func (m RunMeta) isLocalMeta() bool {
 	if m.Usage != nil && m.Usage.IsLocal {
+		return true
+	}
+	if IsLocalModelHint(m.Model) {
 		return true
 	}
 	if m.Energy != nil && m.Energy.EnergyWh > 0 {
@@ -218,12 +240,23 @@ func SanitizeMetaForPublic(m RunMeta) RunMeta {
 	isLocal := m.isLocalMeta()
 	m.Model = m.PublicModel()
 	m.Command = ""
-	if m.Recipe != nil && m.Recipe.Model != "" {
-		recCopy := *m.Recipe
-		recCopy.Model = CanonicalModel(recCopy.Model, nil, isLocal)
-		m.Recipe = &recCopy
-	}
+	m.Recipe = SanitizeRecipeForPublic(m.Recipe, isLocal)
 	return m
+}
+
+// SanitizeRecipeForPublic returns a copy of rec whose declared model is host-neutral.
+// A blank or whitespace-only declaration stays absent rather than becoming "default".
+func SanitizeRecipeForPublic(rec *RecipeInfo, isLocal bool) *RecipeInfo {
+	if rec == nil {
+		return nil
+	}
+	recCopy := *rec
+	if strings.TrimSpace(recCopy.Model) == "" {
+		recCopy.Model = ""
+	} else {
+		recCopy.Model = CanonicalModel(recCopy.Model, nil, isLocal)
+	}
+	return &recCopy
 }
 
 // SystemKey uniquely identifies the evaluated configuration for leaderboard grouping.

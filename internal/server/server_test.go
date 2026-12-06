@@ -1308,7 +1308,18 @@ func TestTasksEndpointSuiteFilter(t *testing.T) {
 		{"", "2.0", 2, 1, true, "2.0", 0, 1},
 		{"?suite=2.0", "2.0", 2, 1, true, "2.0", 0, 1},
 		{"?suite=1.0", "1.0", 3, 1, true, "1.0", 1, 0},
-		{"?suite=all", "all", 5, 2, true, "1.0", 1, 1},
+		{"?suite=v2", "2.0", 2, 1, true, "2.0", 0, 1},
+		{"?suite=v1", "1.0", 3, 1, true, "1.0", 1, 0},
+		{"?suite=all", "all", 5, 2, true, "all", 1, 1},
+		{"?suite=ALL", "all", 5, 2, true, "all", 1, 1},
+	}
+	bad, err := http.Get(ts.URL + "/api/v1/tasks?suite=9.9")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = bad.Body.Close()
+	if bad.StatusCode != http.StatusBadRequest {
+		t.Fatalf("tasks?suite=9.9: status %d, want 400", bad.StatusCode)
 	}
 	for _, tc := range cases {
 		resp, err := http.Get(ts.URL + "/api/v1/tasks" + tc.query)
@@ -1552,13 +1563,13 @@ func TestSceneScoreFailureReasonScrubsPaths(t *testing.T) {
 				continue
 			}
 			seen++
-			if model == "deepseek/deepseek-flash" && ss.FailureReason != "open <path>: no such file or directory" {
+			if model == "deepseek/deepseek-flash" && ss.FailureReason != "missing lmark.json" {
 				t.Fatalf("missing-config reason = %q", ss.FailureReason)
 			}
 			if !ss.Evaluated || ss.Passed {
 				t.Fatalf("expected evaluated failing scene, got %+v", ss)
 			}
-			if !strings.Contains(ss.FailureReason, "<path>") {
+			if model != "deepseek/deepseek-flash" && !strings.Contains(ss.FailureReason, "<path>") {
 				t.Fatalf("expected <path> placeholder in %q", ss.FailureReason)
 			}
 			for _, f := range forbidden {
@@ -1570,5 +1581,317 @@ func TestSceneScoreFailureReasonScrubsPaths(t *testing.T) {
 	}
 	if seen != len(ids) {
 		t.Fatalf("expected %d failing scenes, saw %d", len(ids), seen)
+	}
+}
+
+func getLeaderboard(t *testing.T, url string) []server.LeaderboardRow {
+	t.Helper()
+	resp, err := http.Get(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var lb struct {
+		Rows []server.LeaderboardRow `json:"rows"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&lb); err != nil {
+		t.Fatal(err)
+	}
+	return lb.Rows
+}
+
+func TestSummarizePublicFailureNeverLeaksPathsOrCommands(t *testing.T) {
+	st, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	unicodeReason := "rendered page appears blank:\n" + strings.Repeat("ñandú 🌧️ chuva\tforte ", 20)
+	cases := []struct {
+		name      string
+		ev        runstore.EvalReport
+		want      string
+		forbidden []string
+	}{
+		{
+			name: "real missing config with spaces",
+			ev:   runstore.EvalReport{FailureReason: "invalid realism.json/lmark.json: open /tmp/Foo Workspace/runs/r-rain-window/real-error/workspace/lmark.json: no such file or directory"},
+			want: "missing lmark.json",
+		},
+		{
+			name: "bare open error with spaces",
+			ev:   runstore.EvalReport{FailureReason: "open /tmp/Foo Workspace/runs/r-rain-window/real-error/workspace/lmark.json: no such file or directory"},
+			want: "missing lmark.json",
+		},
+		{
+			name: "invalid config",
+			ev:   runstore.EvalReport{FailureReason: `invalid lmark.json: invalid character '}' in /home/alice/scene/lmark.json`},
+			want: "invalid lmark.json",
+		},
+		{
+			name:      "windows go path error with spaces",
+			ev:        runstore.EvalReport{FailureReason: `browser eval error: stat C:\Users\Jane Doe\My Projects\scene\dist\index.html: access denied`},
+			want:      "browser eval error: stat <path>: access denied",
+			forbidden: []string{"Jane", "Doe", "Projects"},
+		},
+		{
+			name:      "windows path with spaces",
+			ev:        runstore.EvalReport{FailureReason: `chrome launch: exec C:\Program Files\Jane Doe\chrome.exe failed`},
+			want:      "chrome launch: exec <path> failed",
+			forbidden: []string{"Jane", "Doe", "Program"},
+		},
+		{
+			name:      "unc path",
+			ev:        runstore.EvalReport{FailureReason: `copy from \\fileserver\share\dir\file failed`},
+			want:      "copy from <path> failed",
+			forbidden: []string{"fileserver", "share"},
+		},
+		{
+			name:      "scratch path",
+			ev:        runstore.EvalReport{FailureReason: "chrome launch: profile /scratch/work/file locked"},
+			want:      "chrome launch: profile <path> locked",
+			forbidden: []string{"scratch"},
+		},
+		{
+			name:      "build failure with command and profile args",
+			ev:        runstore.EvalReport{BuildExit: 2, FailureReason: "build failed (exit 2): npx vite build --profile secret-prof --outDir /home/u/x"},
+			want:      "build failed (exit 2)",
+			forbidden: []string{"vite", "secret-prof"},
+		},
+		{
+			name:      "install failure text without structured exit",
+			ev:        runstore.EvalReport{FailureReason: "install failed (exit 1): npm ci --userconfig secret-npmrc"},
+			want:      "install failed (exit 1)",
+			forbidden: []string{"npm", "secret-npmrc"},
+		},
+		{
+			name: "serve status",
+			ev:   runstore.EvalReport{HTTPStatus: 502, FailureReason: "serve did not reach HTTP 200 (status=502): node /srv/app/server.js"},
+			want: "serve returned HTTP 502",
+		},
+		{
+			name: "dependency violation",
+			ev:   runstore.EvalReport{HTTPStatus: 200, DepViolations: []string{"/home/u/scene/node_modules/evil"}, FailureReason: "dep /home/u/scene/node_modules/evil"},
+			want: "dependency policy violation",
+		},
+		{
+			name: "url preserved",
+			ev:   runstore.EvalReport{FailureReason: "page error: fetch https://example.org/x?next=/home/help blocked"},
+			want: "page error: fetch https://example.org/x?next=/home/help blocked",
+		},
+	}
+	ids := map[string]int{}
+	for i, tc := range cases {
+		model := "openai/model-" + strings.ReplaceAll(tc.name, " ", "-")
+		ids[seedSuiteRun(t, st, "r-rain-window", "2.0", model, nil, nil, tc.ev)] = i
+	}
+	unicodeID := seedSuiteRun(t, st, "r-rain-window", "2.0", "openai/model-unicode", nil, nil, runstore.EvalReport{FailureReason: unicodeReason})
+
+	srv := server.New(server.Options{Store: st})
+	defer srv.Close()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	seen := 0
+	for _, row := range getLeaderboard(t, ts.URL+"/api/v1/leaderboard?suite=2.0&task=r-rain-window") {
+		for _, ss := range row.SceneScores {
+			if ss.RunID == unicodeID {
+				seen++
+				if strings.ContainsAny(ss.FailureReason, "\n\t") || len([]rune(ss.FailureReason)) != 140 || !strings.HasSuffix(ss.FailureReason, "…") {
+					t.Fatalf("unicode summary = %q (%d runes)", ss.FailureReason, len([]rune(ss.FailureReason)))
+				}
+				continue
+			}
+			i, ok := ids[ss.RunID]
+			if !ok {
+				continue
+			}
+			seen++
+			tc := cases[i]
+			if ss.FailureReason != tc.want {
+				t.Fatalf("%s: failure_reason = %q, want %q", tc.name, ss.FailureReason, tc.want)
+			}
+			for _, f := range tc.forbidden {
+				if strings.Contains(ss.FailureReason, f) {
+					t.Fatalf("%s: failure_reason leaks %q: %q", tc.name, f, ss.FailureReason)
+				}
+			}
+		}
+	}
+	if seen != len(cases)+1 {
+		t.Fatalf("expected %d failing scenes, saw %d", len(cases)+1, seen)
+	}
+}
+
+func TestLeaderboardRecipeModelSanitizedForStoredPatchedAndHintRuns(t *testing.T) {
+	st, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt := true
+	pass := runstore.EvalReport{Passed: true, AvgFPS: 60, Realtime: &rt}
+	usage := &runstore.UsageInfo{IsLocal: true}
+	seedSuiteRun(t, st, "r-rain-window", "2.0", "local/alex-swarm",
+		&runstore.RecipeInfo{ID: "rack/two", Model: "test-rack/Weights"}, usage, pass)
+	seedSuiteRun(t, st, "r-rain-window", "2.0", "local/alex-swarm",
+		&runstore.RecipeInfo{ID: "rack/three", Model: "test-rack/acme/Weights"}, usage, pass)
+	// Historical local/hint run without usage, energy or recipe GPU metadata.
+	seedSuiteRun(t, st, "r-rain-window", "2.0", "local/hint",
+		&runstore.RecipeInfo{ID: "rack/hint", Model: "test-rack/hintorg/Weights"}, nil, pass)
+	bareID := seedSuiteRun(t, st, "r-rain-window", "2.0", "local/route", nil, nil, pass)
+
+	srv := server.New(server.Options{Store: st, AllowSubmit: true, SubmitToken: "tok"})
+	defer srv.Close()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	req, _ := http.NewRequest(http.MethodPatch, ts.URL+"/api/v1/submissions/"+bareID+"/recipe",
+		strings.NewReader(`{"id":"rack/patched","model":"test-rack/patchorg/Weights"}`))
+	req.Header.Set("Authorization", "Bearer tok")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var patched struct {
+		Recipe runstore.RecipeInfo `json:"recipe"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&patched)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || patched.Recipe.Model != "local/patchorg/Weights" {
+		t.Fatalf("PATCH recipe: status=%d recipe.model=%q", resp.StatusCode, patched.Recipe.Model)
+	}
+	if stored, err := st.Load(bareID); err != nil || stored.Meta.Recipe == nil || stored.Meta.Recipe.Model != "local/patchorg/Weights" {
+		t.Fatalf("stored patched recipe = %+v, err=%v", stored.Meta.Recipe, err)
+	}
+
+	want := map[string]string{
+		"rack/two":     "local/Weights",
+		"rack/three":   "local/acme/Weights",
+		"rack/hint":    "local/hintorg/Weights",
+		"rack/patched": "local/patchorg/Weights",
+	}
+	got := 0
+	for _, row := range getLeaderboard(t, ts.URL+"/api/v1/leaderboard?suite=2.0") {
+		if row.IsReality || row.Recipe == nil {
+			continue
+		}
+		w, ok := want[row.Recipe.ID]
+		if !ok {
+			continue
+		}
+		got++
+		if row.Recipe.Model != w || row.Model != w || !row.IsLocal {
+			t.Fatalf("%s: model=%q recipe.model=%q is_local=%v, want %q local", row.Recipe.ID, row.Model, row.Recipe.Model, row.IsLocal, w)
+		}
+		if strings.Contains(row.SystemKey, "test-rack") {
+			t.Fatalf("%s: system key leaked private prefix: %q", row.Recipe.ID, row.SystemKey)
+		}
+	}
+	if got != len(want) {
+		t.Fatalf("expected %d recipe rows, got %d", len(want), got)
+	}
+}
+
+func TestClientSubmitRoundTripKeepsPublicIdentity(t *testing.T) {
+	cases := []struct {
+		name        string
+		model       string
+		recipeModel string
+		usage       *runstore.UsageInfo
+	}{
+		{"three segment private host and unknown org", "local/alex-swarm", "test-rack/acme/Weights", &runstore.UsageInfo{IsLocal: true}},
+		{"two segment private host", "local/alex-swarm", "test-rack/Weights", &runstore.UsageInfo{IsLocal: true}},
+		{"known public org", "local/alex-swarm", "Qwen/Qwen4-35B-A3B", &runstore.UsageInfo{IsLocal: true}},
+		{"whitespace-only recipe model", "local/route", "   ", nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			src, err := runstore.Open(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec := &runstore.RecipeInfo{ID: "rack/weights", Model: tc.recipeModel}
+			id := seedSuiteRun(t, src, "r-rain-window", "2.0", tc.model, rec, tc.usage, runstore.EvalReport{Passed: true})
+			b, err := src.Load(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			local := runstore.SanitizeMetaForPublic(b.Meta)
+			if local.Model == "default" || strings.Contains(local.Model, "test-rack") {
+				t.Fatalf("unexpected local public model %q", local.Model)
+			}
+
+			dst, err := runstore.Open(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			srv := server.New(server.Options{Store: dst, AllowSubmit: true})
+			defer srv.Close()
+			ts := httptest.NewServer(srv.Handler())
+			defer ts.Close()
+			res, err := client.Submit(ts.URL, "", b)
+			if err != nil || !res.OK {
+				t.Fatalf("submit failed: err=%v res=%+v", err, res)
+			}
+			remote, err := dst.Load(res.RunID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if remote.Meta.Model != local.Model || remote.Meta.SystemKey() != b.Meta.SystemKey() || remote.Meta.SystemKey() != local.SystemKey() {
+				t.Fatalf("identity drifted: local model=%q key=%q, remote model=%q key=%q", local.Model, local.SystemKey(), remote.Meta.Model, remote.Meta.SystemKey())
+			}
+			if remote.Meta.Recipe == nil || remote.Meta.Recipe.Model != local.Recipe.Model {
+				t.Fatalf("recipe.model drifted: local=%q remote=%+v", local.Recipe.Model, remote.Meta.Recipe)
+			}
+			rows := getLeaderboard(t, ts.URL+"/api/v1/leaderboard?suite=2.0")
+			if len(rows) != 1 || rows[0].Model != local.Model || rows[0].SystemKey != local.SystemKey() ||
+				rows[0].Recipe == nil || rows[0].Recipe.Model != local.Recipe.Model {
+				t.Fatalf("leaderboard identity drifted from local %q/%q/%q: %+v", local.Model, local.Recipe.Model, local.SystemKey(), rows)
+			}
+		})
+	}
+}
+
+func TestRealityChipsEvaluatedAndCustomOnlyPassedCount(t *testing.T) {
+	st, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt := true
+	seedSuiteRun(t, st, "zz-custom-scene", "2.0", "openai/gpt-6.2-sol", nil, nil, runstore.EvalReport{Passed: true, AvgFPS: 60, Realtime: &rt})
+	rtDir := filepath.Join(st.RealTakesDir(), "take-ref")
+	if err := os.MkdirAll(rtDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	take, _ := json.Marshal(runstore.RealTake{ID: "take-ref", SuiteVersion: "2.0", Task: "r-rain-window", VideoFile: "take.mp4", AddedAt: time.Now().UTC()})
+	if err := os.WriteFile(filepath.Join(rtDir, "take.json"), take, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := server.New(server.Options{Store: st})
+	defer srv.Close()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	var sawReality, sawCustom bool
+	for _, row := range getLeaderboard(t, ts.URL+"/api/v1/leaderboard?suite=2.0") {
+		if row.IsReality {
+			sawReality = true
+			if len(row.SceneScores) == 0 || row.ScenesPassed != len(row.SceneScores) {
+				t.Fatalf("reality row: scenes_passed=%d scene_scores=%d", row.ScenesPassed, len(row.SceneScores))
+			}
+			for _, ss := range row.SceneScores {
+				if !ss.Evaluated || !ss.Completed || !ss.Passed {
+					t.Fatalf("reality chip %s must be evaluated, completed and passed: %+v", ss.ID, ss)
+				}
+			}
+			continue
+		}
+		sawCustom = true
+		if row.ScenesCompleted != 1 || row.ScenesPassed != 1 || row.PassRate != 100 {
+			t.Fatalf("custom-only row: scenes_completed=%d scenes_passed=%d pass_rate=%v, want 1/1/100", row.ScenesCompleted, row.ScenesPassed, row.PassRate)
+		}
+	}
+	if !sawReality || !sawCustom {
+		t.Fatalf("expected reality and custom rows (reality=%v custom=%v)", sawReality, sawCustom)
 	}
 }

@@ -248,7 +248,7 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
                   const foolN = r.fooling_total ?? r.reality_votes ?? 0;
                   const scDone = r.scenes_completed ?? 0;
                   const scTotal = r.scenes_total ?? scenesDenom;
-                  const scPassed = (r.scene_scores || []).filter((sc) => sc.completed && sc.passed).length;
+                  const scPassed = r.scenes_passed ?? (r.scene_scores || []).filter((sc) => sc.completed && sc.passed).length;
                   const timePowerParts: string[] = [];
                   if (r.has_energy && r.avg_energy_wh) timePowerParts.push(`⚡ ${formatWh(r.avg_energy_wh)}`);
                   if (r.has_cost && r.avg_cost_usd) timePowerParts.push(formatUSD(r.avg_cost_usd));
@@ -392,8 +392,10 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
                                 if ((sc.judge_score ?? 0) > 0) tipParts.push(`Rubric ${sc.judge_score!.toFixed(1)}/100`);
                                 if (sc.avg_fps) tipParts.push(`${Math.round(sc.avg_fps)} fps`);
                                 if (sc.wall_s) tipParts.push(formatMinutes(sc.wall_s));
-                                if (!sc.evaluated) tipParts.push("Pending evaluation");
-                                else if (!sc.passed) tipParts.push(sc.failure_reason ? `Failed: ${sc.failure_reason}` : "Failed checks");
+                                if (!r.is_reality) {
+                                  if (!sc.evaluated) tipParts.push("Pending evaluation");
+                                  else if (!sc.passed) tipParts.push(sc.failure_reason ? `Failed: ${sc.failure_reason}` : "Failed checks");
+                                }
                               } else {
                                 tipParts.push("not tested yet");
                               }

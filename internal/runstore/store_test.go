@@ -81,7 +81,7 @@ func TestCanonicalModelStripsPrivateHostPrefixes(t *testing.T) {
 			model:   "local/alex-swarm",
 			recipe:  &RecipeInfo{ID: "rack/weights", Model: "internal-rack/acme/Weights"},
 			isLocal: true,
-			want:    "acme/Weights",
+			want:    "local/acme/Weights",
 		},
 		{
 			name:    "local recipe model with public org prefix preserved",
@@ -177,7 +177,7 @@ func TestSanitizeMetaForPublicSanitizesNestedRecipeModel(t *testing.T) {
 		want   string
 	}{
 		{"two segment private prefix", "internal-rack/Weights", "local/Weights"},
-		{"three segment private prefix", "internal-rack/acme/Weights", "acme/Weights"},
+		{"three segment private prefix", "internal-rack/acme/Weights", "local/acme/Weights"},
 		{"public org prefix", "Qwen/Qwen4-35B-A3B", "Qwen/Qwen4-35B-A3B"},
 	}
 	for _, tc := range cases {
@@ -198,5 +198,60 @@ func TestSanitizeMetaForPublicSanitizesNestedRecipeModel(t *testing.T) {
 				t.Fatalf("private host prefix leaked into recipe.model: %q", pub.Recipe.Model)
 			}
 		})
+	}
+}
+
+func TestSanitizeMetaForPublicIsIdempotent(t *testing.T) {
+	cases := []struct {
+		name        string
+		model       string
+		recipeModel string
+		usage       *UsageInfo
+		wantModel   string
+		wantRecipe  string
+	}{
+		{"three segment private host and unknown org", "local/alex-swarm", "test-rack/acme/Weights", &UsageInfo{IsLocal: true}, "local/acme/Weights", "local/acme/Weights"},
+		{"two segment private host", "local/alex-swarm", "test-rack/Weights", &UsageInfo{IsLocal: true}, "local/Weights", "local/Weights"},
+		{"known public org", "local/alex-swarm", "Qwen/Qwen4-35B-A3B", &UsageInfo{IsLocal: true}, "Qwen/Qwen4-35B-A3B", "Qwen/Qwen4-35B-A3B"},
+		{"whitespace-only recipe model keeps route", "local/route", "   ", nil, "local/route", ""},
+		{"local hint without usage, energy or GPU", "local/route", "test-rack/acme/Weights", nil, "local/acme/Weights", "local/acme/Weights"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := RunMeta{ID: "r1", User: "alice", Harness: "omp", Model: tc.model, Usage: tc.usage,
+				Recipe: &RecipeInfo{ID: "rack/weights", Model: tc.recipeModel}}
+			once := SanitizeMetaForPublic(raw)
+			twice := SanitizeMetaForPublic(once)
+			if once.Model != tc.wantModel || twice.Model != tc.wantModel {
+				t.Fatalf("model once=%q twice=%q, want %q", once.Model, twice.Model, tc.wantModel)
+			}
+			if once.Recipe.Model != tc.wantRecipe || twice.Recipe.Model != tc.wantRecipe {
+				t.Fatalf("recipe.model once=%q twice=%q, want %q", once.Recipe.Model, twice.Recipe.Model, tc.wantRecipe)
+			}
+			if raw.SystemKey() != once.SystemKey() || once.SystemKey() != twice.SystemKey() {
+				t.Fatalf("system key drifted: raw=%q once=%q twice=%q", raw.SystemKey(), once.SystemKey(), twice.SystemKey())
+			}
+			if strings.Contains(twice.SystemKey(), "test-rack") || strings.Contains(twice.Model, "default") {
+				t.Fatalf("unexpected public identity: model=%q key=%q", twice.Model, twice.SystemKey())
+			}
+		})
+	}
+}
+
+func TestLocalModelHintMarksRunLocal(t *testing.T) {
+	for _, m := range []string{"local/x", " Ollama/x", "VLLM/x", "mlx/x", "lmstudio/x"} {
+		if !IsLocalModelHint(m) {
+			t.Fatalf("IsLocalModelHint(%q) = false", m)
+		}
+	}
+	if IsLocalModelHint("openai/gpt-6") {
+		t.Fatal("cloud route reported as local")
+	}
+	raw := RunMeta{Model: "local/route", Recipe: &RecipeInfo{ID: "rack/weights", Model: "test-rack/Weights"}}
+	if got := raw.PublicModel(); got != "local/Weights" {
+		t.Fatalf("PublicModel = %q, want local/Weights", got)
+	}
+	if strings.Contains(raw.SystemKey(), "test-rack") {
+		t.Fatalf("SystemKey leaked private prefix: %q", raw.SystemKey())
 	}
 }

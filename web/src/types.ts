@@ -342,6 +342,7 @@ export interface LeaderboardRow {
   score_orch?: number;
 
   scenes_completed: number;
+  scenes_passed?: number;
   scenes_total: number;
   avg_scene_score: number;
   scene_scores?: SceneScore[];
