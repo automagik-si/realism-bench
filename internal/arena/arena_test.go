@@ -2,6 +2,8 @@ package arena
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -687,5 +689,161 @@ func TestLeaderboardToleratesRepeatedUnverifiedVotesWithoutIDs(t *testing.T) {
 	lb, err := e.Leaderboard("natural-voice", TierAll, "")
 	if err != nil || lb.BallotCount != 3 || lb.DistinctVoters != 1 {
 		t.Fatalf("repeated unverified votes: %+v %v", lb, err)
+	}
+}
+
+// --- Astra review fixes (1ff3682c) ---
+
+func TestLedgerAppendRestoresBoundaryAfterUnterminatedRecord(t *testing.T) {
+	e, root := newVoiceEngine(t)
+	path := filepath.Join(root, "arenas", "natural-voice", LedgerFile)
+	first, _ := json.Marshal(vrec("pt-gate-01", "sys-alpha", "sys-gamma", "A", "hash-1", true))
+	writeFile(t, path, first) // valid ballot, no trailing newline
+	if lb, err := e.Leaderboard("natural-voice", TierPublicPasskey, ""); err != nil || lb.BallotCount != 1 {
+		t.Fatalf("seeded ballot must count: %+v %v", lb, err)
+	}
+	p, err := e.NextPair("natural-voice", PairRequest{Lang: "pt", Voter: "hash-2", Verified: true})
+	if err != nil || !p.Available {
+		t.Fatalf("pair: %+v %v", p, err)
+	}
+	if _, err := e.Vote("natural-voice", VoteRequest{PairID: p.PairID, Outcome: "B", Voter: "hash-2", Verified: true}); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(path)
+	if lines := strings.Split(strings.TrimSuffix(string(b), "\n"), "\n"); len(lines) != 2 || !strings.HasSuffix(string(b), "\n") {
+		t.Fatalf("want two newline-terminated records, got %q", b)
+	}
+	if lb, err := e.Leaderboard("natural-voice", TierPublicPasskey, ""); err != nil || lb.BallotCount != 2 || lb.DistinctVoters != 2 {
+		t.Fatalf("both ballots must count: %+v %v", lb, err)
+	}
+	// Both ballots stay visible to the verified duplicate check.
+	for _, voter := range []string{"hash-1", "hash-2"} {
+		p, err := e.NextPair("natural-voice", PairRequest{Lang: "pt"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.Vote("natural-voice", VoteRequest{PairID: p.PairID, Outcome: "A", Voter: voter, Verified: true}); !errors.Is(err, ErrDuplicateVote) {
+			t.Fatalf("%s: want duplicate, got %v", voter, err)
+		}
+	}
+	// A terminated ledger gets no extra blank line.
+	before, _ := os.ReadFile(path)
+	appendVotes(t, e, vrec("en-gate-01", "sys-alpha", "sys-beta", "A", "u", false))
+	after, _ := os.ReadFile(path)
+	if !bytes.HasPrefix(after, before) || bytes.Contains(after[len(before):], []byte("\n\n")) || after[len(before)] == '\n' {
+		t.Fatalf("append to a terminated ledger must not add a blank line: %q", after[len(before):])
+	}
+}
+
+func TestLedgerRefusesFIFOAndSymlinkedArenaDirectory(t *testing.T) {
+	e, root := newVoiceEngine(t)
+	arenaDir := filepath.Join(root, "arenas", "natural-voice")
+	path := filepath.Join(arenaDir, LedgerFile)
+	if err := mkfifo(path); err != nil {
+		t.Skipf("mkfifo: %v", err)
+	}
+	done := make(chan error, 3)
+	go func() {
+		_, err := e.Votes("natural-voice")
+		done <- err
+		a, _ := e.Arena("natural-voice")
+		done <- a.ledger.append(vrec("en-gate-01", "sys-alpha", "sys-beta", "A", "u", false))
+		_, err = e.Leaderboard("natural-voice", TierAll, "")
+		done <- err
+	}()
+	for i := 0; i < 3; i++ {
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Fatalf("step %d: a FIFO ledger must be refused", i)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("a FIFO ledger must not block")
+		}
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+
+	// Swap the arena directory for a symlink to a look-alike outside the arena tree.
+	elsewhere := t.TempDir()
+	moved := filepath.Join(elsewhere, "natural-voice")
+	if err := os.Rename(arenaDir, moved); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(moved, arenaDir); err != nil {
+		t.Fatal(err)
+	}
+	a, _ := e.Arena("natural-voice")
+	if err := a.ledger.append(vrec("en-gate-01", "sys-alpha", "sys-beta", "A", "u", false)); err == nil {
+		t.Fatal("a symlinked arena directory must not be appended through")
+	}
+	if _, err := os.Lstat(filepath.Join(moved, LedgerFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("nothing may be written outside the arena: %v", err)
+	}
+	if _, err := e.Votes("natural-voice"); err == nil {
+		t.Fatal("a symlinked arena directory must not be read through")
+	}
+	if _, err := openArenaFile(root, "natural-voice", "clips/en-gate-01__c1.opus"); err == nil {
+		t.Fatal("an asset under a symlinked arena directory must be refused")
+	}
+}
+
+func TestPerSystemDistinctVotersCountPeopleNotBallots(t *testing.T) {
+	e, _ := newVoiceEngine(t)
+	appendVotes(t, e,
+		vrec("en-gate-01", "sys-alpha", "sys-beta", "A", "solo", false),
+		vrec("en-gate-01", "sys-beta", "sys-alpha", "B", "solo", false),
+		vrec("en-gate-01", "sys-alpha", "sys-beta", "tie", "solo", false),
+	)
+	lb, err := e.Leaderboard("natural-voice", TierAll, "en")
+	if err != nil || lb.BallotCount != 3 || lb.DistinctVoters != 1 {
+		t.Fatalf("all cut: %+v %v", lb, err)
+	}
+	for _, s := range lb.Systems {
+		if s.Votes != 3 || s.DistinctVoters != 1 {
+			t.Fatalf("row %s: want 3 votes from 1 voter, got %+v", s.SystemKey, s)
+		}
+	}
+	rec, err := e.Receipt("natural-voice", TierAll, "en")
+	if err != nil || rec.BallotCount != 3 || rec.DistinctVotersTotal != 1 {
+		t.Fatalf("receipt: %+v %v", rec, err)
+	}
+	if len(rec.Receipt.DistinctVoters) != 2 || rec.Receipt.DistinctVoters["sys-alpha"] != 1 || rec.Receipt.DistinctVoters["sys-beta"] != 1 {
+		t.Fatalf("receipt per-system distinct voters: %+v", rec.Receipt.DistinctVoters)
+	}
+	raw, _ := json.Marshal(rec.Receipt)
+	sum := sha256.Sum256(raw)
+	if rec.ReceiptSHA256 != hex.EncodeToString(sum[:]) {
+		t.Fatal("receipt_sha256 must hash the emitted receipt")
+	}
+	var total int
+	for _, p := range rec.Receipt.Pairs {
+		total += p.Tally.Total()
+	}
+	if total != 3 {
+		t.Fatalf("every ballot must enter the tally, got %d", total)
+	}
+}
+
+func TestVoterStringsWithBallotSuffixesNeverCollide(t *testing.T) {
+	e, _ := newVoiceEngine(t)
+	appendVotes(t, e,
+		vrec("en-gate-01", "sys-alpha", "sys-beta", "A", "x", false),
+		vrec("en-gate-01", "sys-alpha", "sys-beta", "A", "x", false),
+		vrec("en-gate-01", "sys-alpha", "sys-beta", "B", "x#1", false),
+		vrec("en-gate-01", "sys-alpha", "sys-beta", "B", "x#0", false),
+		vrec("en-gate-01", "sys-alpha", "sys-beta", "tie", "ballot:1", false),
+		vrec("en-gate-01", "sys-alpha", "sys-beta", "tie", "ballot:1", true),
+		vrec("en-gate-01", "sys-alpha", "sys-beta", "A", "verified:x", false),
+	)
+	lb, err := e.Leaderboard("natural-voice", TierAll, "en")
+	if err != nil || lb.BallotCount != 7 || lb.DistinctVoters != 6 {
+		t.Fatalf("want 7 ballots from 6 voters, got %+v %v", lb, err)
+	}
+	for _, s := range lb.Systems {
+		if s.Votes != 7 || s.DistinctVoters != 6 {
+			t.Fatalf("row %+v", s)
+		}
 	}
 }

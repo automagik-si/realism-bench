@@ -5,10 +5,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"time"
 )
 
@@ -32,12 +30,10 @@ type ledger struct {
 	root, arenaID string
 }
 
-func (l ledger) path() string { return filepath.Join(l.root, "arenas", l.arenaID, LedgerFile) }
-
 // read returns every record in the ledger. Lines have no length cap; a final line without a
 // trailing newline is still read; blank and undecodable lines are skipped; a missing ledger is
-// empty; any other open or read error is returned. The file is opened without following
-// symlinks and must be a regular file.
+// empty; any other open or read error is returned. The file is opened relative to the pinned
+// arena directory, without following a symlink at any step, and must be a regular file.
 func (l ledger) read() ([]VoteRecord, error) {
 	f, err := openArenaFile(l.root, l.arenaID, LedgerFile)
 	if errors.Is(err, os.ErrNotExist) {
@@ -66,24 +62,17 @@ func (l ledger) read() ([]VoteRecord, error) {
 	}
 }
 
-// append writes v as one line with a single write and syncs it to disk. The ledger is created
-// with mode 0600 when absent; the arena directory must still be a plain directory and the
-// ledger itself is opened without following a symlink and must be a regular file.
+// append writes v as one line with a single write and syncs it to disk. The ledger is opened
+// (and created with mode 0600 when absent) relative to the pinned arena directory, without
+// following a symlink at any step, and must be a regular file. When the ledger's last byte is
+// not a newline (a record left unterminated), the line is prefixed with one, so the new record
+// never merges into the previous one and both stay readable.
 func (l ledger) append(v VoteRecord) error {
 	line, err := json.Marshal(v)
 	if err != nil {
 		return err
 	}
-	for _, dir := range []string{filepath.Join(l.root, "arenas"), filepath.Join(l.root, "arenas", l.arenaID)} {
-		fi, err := os.Lstat(dir)
-		if err != nil {
-			return err
-		}
-		if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
-			return fmt.Errorf("arena directory is not a plain directory")
-		}
-	}
-	f, err := os.OpenFile(l.path(), os.O_CREATE|os.O_WRONLY|os.O_APPEND|oNoFollow|oNonblock, 0o600)
+	f, err := openArenaLeaf(l.root, l.arenaID, LedgerFile, os.O_RDWR|os.O_APPEND|os.O_CREATE, 0o600)
 	if err != nil {
 		return err
 	}
@@ -92,7 +81,19 @@ func (l ledger) append(v VoteRecord) error {
 		f.Close()
 		return errNotRegular
 	}
-	if _, err := f.Write(append(line, '\n')); err != nil {
+	buf := make([]byte, 0, len(line)+2)
+	if fi.Size() > 0 {
+		var last [1]byte
+		if _, err := f.ReadAt(last[:], fi.Size()-1); err != nil {
+			f.Close()
+			return err
+		}
+		if last[0] != '\n' {
+			buf = append(buf, '\n')
+		}
+	}
+	buf = append(append(buf, line...), '\n')
+	if _, err := f.Write(buf); err != nil {
 		f.Close()
 		return err
 	}

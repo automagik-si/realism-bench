@@ -8,33 +8,44 @@ import (
 	"syscall"
 )
 
-// openArenaFile opens <root>/arenas/<arenaID>/<rel> one component at a time with openat(2) and
-// O_NOFOLLOW, so a symlink at any step below root ("arenas", the arena directory, an asset
-// subdirectory or the file itself) is refused and a component swapped for a symlink between
-// checks cannot redirect the open. Directory steps require O_DIRECTORY; the leaf is opened with
-// O_NONBLOCK (so a planted FIFO cannot block) and must be a regular file. root is the trust anchor.
-func openArenaFile(root, arenaID, rel string) (*os.File, error) {
+// openDirNoFollow opens root (the trust anchor) and then each of components below it one step
+// at a time with openat(dirfd, part, O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC), so a symlink
+// or non-directory at any step is refused and a component swapped for a symlink between steps
+// cannot redirect the walk. It returns the descriptor of the final directory.
+func openDirNoFollow(root string, components ...string) (int, error) {
+	const dirFlags = syscall.O_RDONLY | syscall.O_DIRECTORY | syscall.O_CLOEXEC
+	fd, err := retryEINTR(func() (int, error) { return syscall.Open(root, dirFlags, 0) })
+	if err != nil {
+		return -1, err
+	}
+	for _, seg := range components {
+		next, err := retryEINTR(func() (int, error) { return syscall.Openat(fd, seg, dirFlags|syscall.O_NOFOLLOW, 0) })
+		syscall.Close(fd)
+		if err != nil {
+			return -1, err
+		}
+		fd = next
+	}
+	return fd, nil
+}
+
+// openArenaLeaf opens <root>/arenas/<arenaID>/<rel> relative to the pinned descriptor of its
+// parent directory (see openDirNoFollow), with flag plus O_NOFOLLOW, O_NONBLOCK (so a planted
+// FIFO cannot block) and O_CLOEXEC. The opened descriptor must fstat as a regular file; it is
+// then switched back to blocking mode.
+func openArenaLeaf(root, arenaID, rel string, flag int, perm os.FileMode) (*os.File, error) {
 	dirs, leaf, err := arenaComponents(arenaID, rel)
 	if err != nil {
 		return nil, err
 	}
-	const dirFlags = syscall.O_RDONLY | syscall.O_DIRECTORY | syscall.O_CLOEXEC
-	fd, err := retryEINTR(func() (int, error) { return syscall.Open(root, dirFlags, 0) })
+	dirFD, err := openDirNoFollow(root, dirs...)
 	if err != nil {
 		return nil, err
 	}
-	for _, seg := range dirs {
-		next, err := retryEINTR(func() (int, error) { return syscall.Openat(fd, seg, dirFlags|syscall.O_NOFOLLOW, 0) })
-		syscall.Close(fd)
-		if err != nil {
-			return nil, err
-		}
-		fd = next
-	}
 	leafFD, err := retryEINTR(func() (int, error) {
-		return syscall.Openat(fd, leaf, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC|syscall.O_NONBLOCK, 0)
+		return syscall.Openat(dirFD, leaf, flag|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, uint32(perm.Perm()))
 	})
-	syscall.Close(fd)
+	syscall.Close(dirFD)
 	if err != nil {
 		return nil, err
 	}

@@ -3,16 +3,19 @@
 package arena
 
 import (
+	"errors"
 	"os"
 )
 
-// openArenaFile opens <root>/arenas/<arenaID>/<rel> confined to root with os.Root, stepping one
-// component at a time and refusing any component that Lstat reports as a symlink (or any
-// non-directory step). The leaf must be a regular file, is opened with O_NONBLOCK where the
-// platform has it, and must be the same file the Lstat saw. Platforms without a portable
-// openat(2) in the standard library get this best-effort check; os.Root still keeps every
-// lookup inside root.
-func openArenaFile(root, arenaID, rel string) (*os.File, error) {
+// openArenaLeaf opens <root>/arenas/<arenaID>/<rel> through a chain of os.Root handles,
+// os.OpenRoot(root) -> OpenRoot("arenas") -> OpenRoot(arenaID) -> ..., so every lookup is
+// confined by the kernel-backed root of its parent directory rather than resolved as a full
+// pathname. Each directory step is opened first and verified afterwards: the entry must Lstat
+// as a plain directory (not a symlink) and be the same file as the opened handle, so a step
+// swapped for a symlink at any instant is refused rather than followed. The leaf is opened
+// relative to the arena's handle with flag plus O_NOFOLLOW and O_NONBLOCK where the platform has
+// them, must Stat as a regular file, and must be the same file as the leaf entry.
+func openArenaLeaf(root, arenaID, rel string, flag int, perm os.FileMode) (*os.File, error) {
 	dirs, leaf, err := arenaComponents(arenaID, rel)
 	if err != nil {
 		return nil, err
@@ -22,38 +25,64 @@ func openArenaFile(root, arenaID, rel string) (*os.File, error) {
 		return nil, err
 	}
 	for _, seg := range dirs {
-		fi, err := r.Lstat(seg)
-		if err != nil {
-			r.Close()
-			return nil, err
-		}
-		if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
-			r.Close()
-			return nil, errNotRegular
-		}
 		next, err := r.OpenRoot(seg)
-		r.Close()
 		if err != nil {
+			r.Close()
 			return nil, err
+		}
+		ok := plainDirEntry(r, next, seg)
+		r.Close()
+		if !ok {
+			next.Close()
+			return nil, errNotRegular
 		}
 		r = next
 	}
 	defer r.Close()
-	lfi, err := r.Lstat(leaf)
-	if err != nil {
-		return nil, err
-	}
-	if lfi.Mode()&os.ModeSymlink != 0 || !lfi.Mode().IsRegular() {
-		return nil, errNotRegular
-	}
-	f, err := r.OpenFile(leaf, os.O_RDONLY|oNonblock, 0)
+	f, err := openLeafNoFollow(r, leaf, flag|oNoFollow|oNonblock, perm)
 	if err != nil {
 		return nil, err
 	}
 	fi, err := f.Stat()
-	if err != nil || !fi.Mode().IsRegular() || !os.SameFile(lfi, fi) {
+	if err != nil || !fi.Mode().IsRegular() {
+		f.Close()
+		return nil, errNotRegular
+	}
+	if lfi, err := r.Lstat(leaf); err != nil || !lfi.Mode().IsRegular() || !os.SameFile(lfi, fi) {
 		f.Close()
 		return nil, errNotRegular
 	}
 	return f, nil
+}
+
+// plainDirEntry reports whether seg in parent is a plain directory (not a symlink) and is the
+// directory that opened refers to.
+func plainDirEntry(parent, opened *os.Root, seg string) bool {
+	lfi, err := parent.Lstat(seg)
+	if err != nil || lfi.Mode()&os.ModeSymlink != 0 || !lfi.IsDir() {
+		return false
+	}
+	ofi, err := opened.Stat(".")
+	return err == nil && ofi.IsDir() && os.SameFile(lfi, ofi)
+}
+
+// openLeafNoFollow opens leaf in r. os.Root follows a symlink that stays inside the root even
+// with O_NOFOLLOW, so the caller verifies the opened file against the entry afterwards; and a
+// creating open is split into an open of an existing file and an O_EXCL create, which os.Root
+// never resolves through a symlink, so a planted dangling symlink cannot create a file elsewhere.
+func openLeafNoFollow(r *os.Root, leaf string, flag int, perm os.FileMode) (*os.File, error) {
+	if flag&os.O_CREATE == 0 {
+		return r.OpenFile(leaf, flag, perm)
+	}
+	var err error
+	for range 3 {
+		var f *os.File
+		if f, err = r.OpenFile(leaf, flag&^os.O_CREATE, perm); !errors.Is(err, os.ErrNotExist) {
+			return f, err
+		}
+		if f, err = r.OpenFile(leaf, flag|os.O_EXCL, perm); !errors.Is(err, os.ErrExist) {
+			return f, err
+		}
+	}
+	return nil, err
 }

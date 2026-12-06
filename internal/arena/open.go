@@ -2,6 +2,7 @@ package arena
 
 import (
 	"errors"
+	"os"
 	"strings"
 )
 
@@ -30,4 +31,10 @@ func arenaComponents(arenaID, rel string) ([]string, string, error) {
 		}
 	}
 	return dirs, leaf, nil
+}
+
+// openArenaFile opens <root>/arenas/<arenaID>/<rel> read-only through the pinned parent
+// directory (see openArenaLeaf): no step may be a symlink and the file must be a regular file.
+func openArenaFile(root, arenaID, rel string) (*os.File, error) {
+	return openArenaLeaf(root, arenaID, rel, os.O_RDONLY, 0)
 }

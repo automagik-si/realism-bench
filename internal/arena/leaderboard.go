@@ -110,7 +110,8 @@ type cut struct {
 	roster     rating.Roster
 	ballots    []rating.Ballot
 	runSystem  map[string]string
-	voters     map[string]bool // distinct base voter keys
+	voters     map[string]bool            // distinct base voter keys
+	sysVoters  map[string]map[string]bool // per system: distinct base voter keys
 	verified   int
 	unverified int
 }
@@ -118,10 +119,16 @@ type cut struct {
 // runID names a candidate within an item; '|' never occurs in an item ID or system key.
 func runID(itemID, system string) string { return itemID + "|" + system }
 
-// buildCut reads the ledger and keeps the votes that fall in tier and lang. Each verified
-// human's ballot is keyed by their exact salted voter hash, so DistinctVoters counts people; a
-// verified human's repeated ballot on one (item, system, system) matchup (which the vote path
-// refuses) is counted once. Unverified ballots are keyed by the client voter string.
+// buildCut reads the ledger and keeps the votes that fall in tier and lang. A verified human is
+// identified by their exact salted voter hash; their repeated ballot on one (item, system,
+// system) matchup (which the vote path refuses) is counted once. An unverified voter is
+// identified by the client voter string, and every one of their admissible ballots is counted.
+//
+// The private key each ballot carries into rating.Aggregate is a ballot key, not a person: a
+// verified ballot is keyed "verified:<hash>" and an unverified one "ballot:<ledger index>", two
+// namespaces no voter string can reach. Distinct voters, overall and per system, are counted
+// from the base identities in c.voters and c.sysVoters, and the receipt's per-system counts are
+// overwritten with them, so an unverified voter's repeated ballots never count as more people.
 func (e *Engine) buildCut(arenaID, tier, lang string) (*cut, error) {
 	a, ok := e.Arena(arenaID)
 	if !ok {
@@ -138,7 +145,7 @@ func (e *Engine) buildCut(arenaID, tier, lang string) (*cut, error) {
 	if err != nil {
 		return nil, err
 	}
-	c := &cut{arena: a, tier: tier, lang: lang, runSystem: map[string]string{}, voters: map[string]bool{}}
+	c := &cut{arena: a, tier: tier, lang: lang, runSystem: map[string]string{}, voters: map[string]bool{}, sysVoters: map[string]map[string]bool{}}
 	inScope := map[string]bool{}
 	for i := range a.Items {
 		if langMatches(a.Items[i].Lang, lang) {
@@ -183,24 +190,27 @@ func (e *Engine) buildCut(arenaID, tier, lang string) (*cut, error) {
 			if v.Voter == "" {
 				continue
 			}
-			base = v.Voter
-			key = base
-			if seen[[3]string{lo, hi, key}] {
+			base = "v:" + v.Voter
+			if seen[[3]string{lo, hi, base}] {
 				continue
 			}
+			seen[[3]string{lo, hi, base}] = true
+			key = "verified:" + v.Voter
 		} else {
 			name := v.Voter
 			if name == "" {
 				name = "anonymous"
 			}
 			base = "u:" + name
-			key = base
-			if seen[[3]string{lo, hi, key}] {
-				key = base + "#" + strconv.Itoa(idx) // ledger position: unique even without record IDs
-			}
+			key = "ballot:" + strconv.Itoa(idx) // ledger position: unique per ballot, even without record IDs
 		}
-		seen[[3]string{lo, hi, key}] = true
 		c.voters[base] = true
+		for _, sys := range []string{v.SystemA, v.SystemB} {
+			if c.sysVoters[sys] == nil {
+				c.sysVoters[sys] = map[string]bool{}
+			}
+			c.sysVoters[sys][base] = true
+		}
 		c.runSystem[ra], c.runSystem[rb] = v.SystemA, v.SystemB
 		active[v.SystemA], active[v.SystemB] = true, true
 		c.ballots = append(c.ballots, rating.Ballot{A: ra, B: rb, Voter: key, Outcome: rating.Outcome(v.Outcome)})
@@ -234,8 +244,10 @@ func (c *cut) receipt() (rating.Receipt, error) {
 	if rec.Pairs == nil {
 		rec.Pairs = []rating.Pair{}
 	}
-	if rec.DistinctVoters == nil {
-		rec.DistinctVoters = map[string]int{}
+	// Aggregate counted ballot keys; report distinct people per system instead.
+	rec.DistinctVoters = make(map[string]int, len(c.sysVoters))
+	for sys, voters := range c.sysVoters {
+		rec.DistinctVoters[sys] = len(voters)
 	}
 	return rec, nil
 }
@@ -248,7 +260,7 @@ func langLabel(lang string) string {
 }
 
 // Receipt returns the non-identifying receipt of arenaID's tier/lang cut and the SHA-256 of
-// the receipt's canonical JSON.
+// the receipt's canonical JSON, computed over the receipt as emitted (true per-system counts).
 func (e *Engine) Receipt(arenaID, tier, lang string) (ReceiptDoc, error) {
 	c, err := e.buildCut(arenaID, tier, lang)
 	if err != nil {

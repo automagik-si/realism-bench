@@ -242,8 +242,23 @@ func (s *Server) handleManifestAsset(w http.ResponseWriter, r *http.Request, id,
 	if asset.Modality == arena.ModalityWeb {
 		h.Set("Content-Security-Policy", s.sandboxCSP())
 	}
-	http.ServeContent(w, r, "", time.Time{}, asset.File)
+	http.ServeContent(noStoreResponseWriter{w}, r, "", time.Time{}, asset.File)
 }
+
+// noStoreResponseWriter re-asserts Cache-Control: no-store and nosniff immediately before the
+// status line is written, because http.ServeContent deletes Cache-Control on its error paths
+// (such as 416 Range Not Satisfiable).
+type noStoreResponseWriter struct{ http.ResponseWriter }
+
+func (w noStoreResponseWriter) WriteHeader(code int) {
+	h := w.Header()
+	h.Set("Cache-Control", "no-store")
+	h.Set("X-Content-Type-Options", "nosniff")
+	w.ResponseWriter.WriteHeader(code)
+}
+
+// Unwrap lets http.ResponseController reach the underlying writer.
+func (w noStoreResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 // isAssetToken reports whether t has the shape of an asset token: 32 lowercase hex digits.
 func isAssetToken(t string) bool {

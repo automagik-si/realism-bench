@@ -134,11 +134,13 @@ func (s *Server) authenticateArena(r *http.Request, arenaID string) (res authRes
 	if !present {
 		return authResult{}, false, http.StatusOK, nil
 	}
-	if isMutatingMethod(r.Method) && !s.isAllowedOrigin(r.Header.Get("Origin")) {
-		return authResult{}, true, http.StatusForbidden, errCSRFOrigin
-	}
+	// An invalid, expired, tampered or duplicated cookie is answered with 401 and cleared before
+	// the Origin check: it carries no authority, so refusing it can never be a CSRF mutation.
 	if err != nil {
 		return authResult{}, true, http.StatusUnauthorized, errSessionInvalid
+	}
+	if isMutatingMethod(r.Method) && !s.isAllowedOrigin(r.Header.Get("Origin")) {
+		return authResult{}, true, http.StatusForbidden, errCSRFOrigin
 	}
 	voter, ok := session.VoterHash(arenaID)
 	if !ok {
