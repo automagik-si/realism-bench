@@ -2758,3 +2758,256 @@ func TestMediaServesOnlyPublicAssets(t *testing.T) {
 		}
 	}
 }
+
+// seedMediaRun stores a historical run with a pinned public alias, its private records
+// (meta.json, eval.json, judge.json, a workspace file) and the four kinds of published media,
+// and returns the store, both IDs, the run directory and the published media by asset path.
+func seedMediaRun(t *testing.T) (*runstore.Store, string, string, string, map[string][]byte) {
+	t.Helper()
+	st, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawID := "r-rain-window/20261205-223208_manual_local-ryzen-weights"
+	dir := filepath.Join(st.RunsDir(), filepath.FromSlash(rawID))
+	for _, sub := range []string{"workspace", "screenshots", "offrail", "segments"} {
+		if err := os.MkdirAll(filepath.Join(dir, sub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	meta := runstore.RunMeta{ID: rawID, Task: "r-rain-window", SuiteVersion: "2.0", User: "tester", Harness: "manual",
+		Model: "local/ryzen/Weights", Recipe: &runstore.RecipeInfo{ID: "r1", Model: "ryzen/Weights"},
+		StartedAt: time.Now().UTC(), EndedAt: time.Now().UTC(), WallSeconds: 300}
+	pubID := runstore.PublicRunID(meta)
+	if pubID == rawID || strings.Contains(pubID, "ryzen") {
+		t.Fatalf("public ID = %q", pubID)
+	}
+	meta.PublicID = pubID
+	meta.Command = "lmark run --host ryzen SECRET-META"
+	rawMeta, err := json.Marshal(meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := map[string][]byte{
+		"meta.json":            rawMeta,
+		"eval.json":            []byte(`{"run_id":"` + rawID + `","note":"SECRET-EVAL"}`),
+		"judge.json":           []byte(`{"run_id":"` + rawID + `","note":"SECRET-JUDGE"}`),
+		"workspace/lmark.json": []byte(`{"note":"SECRET-WORKSPACE"}`),
+		"workspace/frame.png":  []byte("SECRET-WORKSPACE-PNG"),
+	}
+	public := map[string][]byte{
+		"showcase.mp4":          []byte("\x00\x00\x00\x18ftypmp42showcase"),
+		"screenshots/cp_0.png":  []byte("\x89PNG\r\n\x1a\ncp0"),
+		"offrail/cp_0_left.png": []byte("\x89PNG\r\n\x1a\nleft"),
+		"segments/seg_0.mp4":    []byte("\x00\x00\x00\x18ftypmp42seg0"),
+	}
+	for _, m := range []map[string][]byte{files, public} {
+		for rel, data := range m {
+			if err := os.WriteFile(filepath.Join(dir, filepath.FromSlash(rel)), data, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	return st, rawID, pubID, dir, public
+}
+
+// mediaSecretMarkers are byte strings that only the private records and files outside the
+// published media contain.
+var mediaSecretMarkers = [][]byte{[]byte("SECRET"), []byte("ryzen"), []byte("public_id"), []byte("command")}
+
+func assertMediaNotFound(t *testing.T, client *http.Client, url string) {
+	t.Helper()
+	code, body := firstResponse(t, client, url)
+	lower := bytes.ToLower(body)
+	for _, marker := range mediaSecretMarkers {
+		if bytes.Contains(lower, bytes.ToLower(marker)) {
+			t.Fatalf("GET %s leaked %q: status=%d body=%q", url, marker, code, body)
+		}
+	}
+	if code != http.StatusNotFound {
+		t.Fatalf("GET %s: status=%d, want 404; body=%q", url, code, body)
+	}
+}
+
+// firstResponse issues a GET and returns the first response, never following a redirect.
+func firstResponse(t *testing.T, client *http.Client, url string) (int, []byte) {
+	t.Helper()
+	resp, err := client.Get(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var buf bytes.Buffer
+	_, _ = buf.ReadFrom(resp.Body)
+	return resp.StatusCode, buf.Bytes()
+}
+
+func noRedirectClient() *http.Client {
+	return &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+}
+
+// TestMediaRefusesSymlinkedComponents covers symlinks in any media path component: a same-run
+// file link to a private record, a same-run directory link onto the run root or its workspace,
+// and links to a sibling run or outside the store must all be 404 through both IDs, without a
+// byte of the target, while the regular media files stay byte-identical.
+func TestMediaRefusesSymlinkedComponents(t *testing.T) {
+	type scenario struct {
+		name    string
+		arrange func(t *testing.T, st *runstore.Store, dir string)
+		refused []string
+		served  []string
+	}
+	symlink := func(t *testing.T, target, link string) {
+		t.Helper()
+		_ = os.Remove(link)
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustResolve := func(t *testing.T, link, marker string) {
+		t.Helper()
+		if got, err := os.ReadFile(link); err != nil || !strings.Contains(string(got), marker) {
+			t.Fatalf("fixture %s does not resolve to %q: %q %v", link, marker, got, err)
+		}
+	}
+	scenarios := []scenario{{
+		name: "same-run file links to records",
+		arrange: func(t *testing.T, _ *runstore.Store, dir string) {
+			symlink(t, "../meta.json", filepath.Join(dir, "screenshots", "cp_0.png"))
+			symlink(t, "meta.json", filepath.Join(dir, "showcase.mp4"))
+			symlink(t, "../eval.json", filepath.Join(dir, "segments", "seg_1.mp4"))
+			symlink(t, "../judge.json", filepath.Join(dir, "offrail", "judge.png"))
+			symlink(t, "../workspace/lmark.json", filepath.Join(dir, "screenshots", "ws.png"))
+			mustResolve(t, filepath.Join(dir, "screenshots", "cp_0.png"), "SECRET-META")
+			mustResolve(t, filepath.Join(dir, "showcase.mp4"), "SECRET-META")
+		},
+		refused: []string{"screenshots/cp_0.png", "showcase.mp4", "segments/seg_1.mp4", "offrail/judge.png", "screenshots/ws.png"},
+		served:  []string{"offrail/cp_0_left.png", "segments/seg_0.mp4"},
+	}, {
+		name: "same-run directory link onto the run root",
+		arrange: func(t *testing.T, _ *runstore.Store, dir string) {
+			if err := os.RemoveAll(filepath.Join(dir, "offrail")); err != nil {
+				t.Fatal(err)
+			}
+			symlink(t, ".", filepath.Join(dir, "offrail"))
+			if err := os.WriteFile(filepath.Join(dir, "root.png"), []byte("SECRET-ROOT-PNG"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			symlink(t, "meta.json", filepath.Join(dir, "meta.png"))
+			mustResolve(t, filepath.Join(dir, "offrail", "meta.png"), "SECRET-META")
+			mustResolve(t, filepath.Join(dir, "offrail", "root.png"), "SECRET-ROOT-PNG")
+		},
+		refused: []string{"offrail/meta.png", "offrail/root.png", "offrail/cp_0_left.png"},
+		served:  []string{"showcase.mp4", "screenshots/cp_0.png", "segments/seg_0.mp4"},
+	}, {
+		name: "same-run directory link onto the workspace",
+		arrange: func(t *testing.T, _ *runstore.Store, dir string) {
+			if err := os.RemoveAll(filepath.Join(dir, "offrail")); err != nil {
+				t.Fatal(err)
+			}
+			symlink(t, "workspace", filepath.Join(dir, "offrail"))
+			symlink(t, "../meta.json", filepath.Join(dir, "workspace", "meta.png"))
+			mustResolve(t, filepath.Join(dir, "offrail", "frame.png"), "SECRET-WORKSPACE-PNG")
+			mustResolve(t, filepath.Join(dir, "offrail", "meta.png"), "SECRET-META")
+		},
+		refused: []string{"offrail/frame.png", "offrail/meta.png"},
+		served:  []string{"showcase.mp4", "screenshots/cp_0.png", "segments/seg_0.mp4"},
+	}, {
+		name: "sibling-run and outside-store links",
+		arrange: func(t *testing.T, st *runstore.Store, dir string) {
+			siblingDir := filepath.Join(st.RunsDir(), "r-rain-window", "20261205-223209_manual_sibling")
+			for _, sub := range []string{"screenshots", "segments"} {
+				if err := os.MkdirAll(filepath.Join(siblingDir, sub), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(filepath.Join(siblingDir, "screenshots", "s.png"), []byte("SECRET-SIBLING-PNG"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(siblingDir, "segments", "seg_9.mp4"), []byte("SECRET-SIBLING-MP4"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			outside := filepath.Join(t.TempDir(), "outside.png")
+			if err := os.WriteFile(outside, []byte("SECRET-OUTSIDE-STORE"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			symlink(t, "../../20261205-223209_manual_sibling/screenshots/s.png", filepath.Join(dir, "screenshots", "sibling.png"))
+			symlink(t, outside, filepath.Join(dir, "screenshots", "outside.png"))
+			if err := os.RemoveAll(filepath.Join(dir, "segments")); err != nil {
+				t.Fatal(err)
+			}
+			symlink(t, "../20261205-223209_manual_sibling/segments", filepath.Join(dir, "segments"))
+			mustResolve(t, filepath.Join(dir, "screenshots", "sibling.png"), "SECRET-SIBLING-PNG")
+			mustResolve(t, filepath.Join(dir, "screenshots", "outside.png"), "SECRET-OUTSIDE-STORE")
+			mustResolve(t, filepath.Join(dir, "segments", "seg_9.mp4"), "SECRET-SIBLING-MP4")
+		},
+		refused: []string{"screenshots/sibling.png", "screenshots/outside.png", "segments/seg_9.mp4"},
+		served:  []string{"showcase.mp4", "screenshots/cp_0.png", "offrail/cp_0_left.png"},
+	}}
+	for _, sc := range scenarios {
+		t.Run(sc.name, func(t *testing.T) {
+			st, rawID, pubID, dir, public := seedMediaRun(t)
+			sc.arrange(t, st, dir)
+			srv := server.New(server.Options{Store: st})
+			defer srv.Close()
+			ts := httptest.NewServer(srv.Handler())
+			defer ts.Close()
+			client := noRedirectClient()
+			for _, id := range []string{rawID, pubID} {
+				for _, rel := range sc.refused {
+					assertMediaNotFound(t, client, ts.URL+"/media/"+id+"/"+rel)
+				}
+				for _, rel := range sc.served {
+					code, body := firstResponse(t, client, ts.URL+"/media/"+id+"/"+rel)
+					if code != http.StatusOK || !bytes.Equal(body, public[rel]) {
+						t.Fatalf("regular %s via %s: status=%d body=%q", rel, id, code, body)
+					}
+				}
+			}
+		})
+	}
+}
+
+// TestMediaMalformedPathsAre404OnFirstResponse drives the public router and records the first
+// response without following redirects: every malformed media path must be a 404, never a 400,
+// a mux 307 or the bytes of the asset its cleaned form would name.
+func TestMediaMalformedPathsAre404OnFirstResponse(t *testing.T) {
+	st, rawID, pubID, _, public := seedMediaRun(t)
+	srv := server.New(server.Options{Store: st})
+	defer srv.Close()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	client := noRedirectClient()
+
+	for _, id := range []string{rawID, pubID} {
+		task, run, _ := strings.Cut(id, "/")
+		for _, p := range []string{
+			"/media/" + id + "/screenshots/..foo.png",
+			"/media/" + id + "/screenshots/../meta.json",
+			"/media/" + id + "/screenshots/../showcase.mp4",
+			"/media/" + id + "/showcase.mp4/",
+			"/media/" + id + "/screenshots/cp_0.png/",
+			"/media/" + id + "//showcase.mp4",
+			"/media/" + id + "/screenshots//cp_0.png",
+			"/media//" + id + "/showcase.mp4",
+			"/media/" + task + "//" + run + "/showcase.mp4",
+			"/media/" + id + "/./showcase.mp4",
+			"/media/" + id + "/%2e%2e/%2e%2e/meta.json",
+			"/media/" + id + "/screenshots/%2E%2E/meta.json",
+			"/media/" + id + "/screenshots%2fcp_0.png",
+			"/media/" + task + "%2F" + run + "/showcase.mp4",
+			"/media/" + id + "/screenshots%5ccp_0.png",
+			"/media/" + id + "/",
+			"/media/" + id,
+			"/media/",
+		} {
+			assertMediaNotFound(t, client, ts.URL+p)
+		}
+		for _, rel := range []string{"showcase.mp4", "screenshots/cp_0.png"} {
+			code, body := firstResponse(t, client, ts.URL+"/media/"+id+"/"+rel)
+			if code != http.StatusOK || !bytes.Equal(body, public[rel]) {
+				t.Fatalf("legitimate %s via %s: status=%d body=%q", rel, id, code, body)
+			}
+		}
+	}
+}

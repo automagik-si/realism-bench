@@ -14,6 +14,7 @@ import (
 	mrand "math/rand/v2"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -121,7 +122,18 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/v1/preview/", s.handlePreview)
 	mux.HandleFunc("/media/", s.handleMedia)
 	mux.Handle("/", s.spaHandler())
-	return withCORS(mux)
+	routed := withCORS(mux)
+	media := withCORS(http.HandlerFunc(s.handleMedia))
+	// /media/ requests bypass the ServeMux: its path cleaning would answer a malformed media
+	// path ("..", "//", a trailing slash) with a 307 redirect instead of the 404 handleMedia
+	// gives every invalid media path on the first response.
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/media/") || strings.HasPrefix(r.URL.EscapedPath(), "/media/") {
+			media.ServeHTTP(w, r)
+			return
+		}
+		routed.ServeHTTP(w, r)
+	})
 }
 
 // publicBundle returns a sanitized copy of b for HTTP responses: host-neutral meta, the run's
@@ -3195,39 +3207,65 @@ func (s *Server) handlePreview(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleMedia(w http.ResponseWriter, r *http.Request) {
-	rel := strings.TrimPrefix(r.URL.Path, "/media/")
-	if rel == "" || strings.Contains(rel, "..") {
-		writeErr(w, http.StatusBadRequest, "invalid media path")
+	notFound := func() { writeErr(w, http.StatusNotFound, "media not found") }
+	// Every malformed media path is a 404: encoded dots, slashes or backslashes, "..", "\\",
+	// and empty segments from leading, trailing or duplicate slashes. The path is validated
+	// as sent, never trimmed or cleaned first.
+	if hasEncodedMediaSeparator(r.URL.RawPath) || hasEncodedMediaSeparator(r.URL.EscapedPath()) {
+		notFound()
+		return
+	}
+	rel, ok := strings.CutPrefix(r.URL.Path, "/media/")
+	if !ok || rel == "" || strings.Contains(rel, "..") || strings.Contains(rel, "\\") {
+		notFound()
 		return
 	}
 	// "<task>/<run-id-or-public-id>/<asset>": resolve the one selected run and serve the asset
 	// from inside that run's directory only, for raw and public IDs alike.
-	parts := strings.SplitN(strings.Trim(rel, "/"), "/", 3)
+	parts := strings.SplitN(rel, "/", 3)
 	if len(parts) != 3 || parts[0] == "" || parts[1] == "" || parts[2] == "" {
-		writeErr(w, http.StatusNotFound, "media not found")
+		notFound()
 		return
 	}
 	// Only published media assets are served; stored records (meta.json, eval.json,
 	// judge.json) and workspace files stay private for raw and public IDs alike.
 	if !isAllowedPublicMediaAsset(parts[2]) {
-		writeErr(w, http.StatusNotFound, "media not found")
+		notFound()
 		return
 	}
 	reqID := parts[0] + "/" + parts[1]
 	b, err := s.loadRun(reqID)
 	if err != nil || (b.Meta.ID != reqID && runstore.PublicRunID(b.Meta) != reqID) {
-		writeErr(w, http.StatusNotFound, "media not found")
+		notFound()
 		return
 	}
-	runRoot, err := s.openRunRoot(b.Dir)
+	relRunDir, err := s.relRunDir(b.Dir)
 	if err != nil {
-		writeErr(w, http.StatusNotFound, "media not found")
+		notFound()
 		return
 	}
-	defer runRoot.Close()
-	if !serveFromRoot(w, r, runRoot, parts[2]) {
-		writeErr(w, http.StatusNotFound, "media not found")
+	// openMediaNoFollow refuses a symlink in any component (run directory, media subdirectory
+	// and the file itself) and anything but a regular file, so no link can redirect an
+	// allowlisted name to a private record, a sibling run or a file outside the store.
+	f, err := openMediaNoFollow(s.opts.Store.RunsDir(), relRunDir, parts[2])
+	if err != nil {
+		notFound()
+		return
 	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || !st.Mode().IsRegular() {
+		notFound()
+		return
+	}
+	http.ServeContent(w, r, path.Base(parts[2]), st.ModTime(), f)
+}
+
+// hasEncodedMediaSeparator reports whether an escaped URL path encodes a dot, a slash or a
+// backslash (%2e, %2f, %5c in any case), which a media path never needs.
+func hasEncodedMediaSeparator(escaped string) bool {
+	lower := strings.ToLower(escaped)
+	return strings.Contains(lower, "%2e") || strings.Contains(lower, "%2f") || strings.Contains(lower, "%5c")
 }
 
 // isAllowedPublicMediaAsset reports whether assetRel, relative to a run directory, names a
@@ -3266,42 +3304,30 @@ func isAllowedPublicMediaAsset(assetRel string) bool {
 	return false
 }
 
-// openRunRoot opens runDir as an os.Root nested under the store's runs root, so the run must
-// lie inside Store.RunsDir() and every lookup through it is confined by the OS to that single
-// run: neither "..", absolute paths nor symlinks can reach outside the store or a sibling run.
-func (s *Server) openRunRoot(runDir string) (*os.Root, error) {
+// relRunDir returns runDir relative to the store's runs root, refusing a run directory that
+// does not lie strictly inside Store.RunsDir().
+func (s *Server) relRunDir(runDir string) (string, error) {
 	runsDir := s.opts.Store.RunsDir()
 	relRunDir, err := filepath.Rel(runsDir, runDir)
 	if err != nil || relRunDir == "" || relRunDir == "." || relRunDir == ".." || strings.HasPrefix(relRunDir, ".."+string(filepath.Separator)) || filepath.IsAbs(relRunDir) {
-		return nil, fmt.Errorf("run directory %q is outside the runs root", runDir)
+		return "", fmt.Errorf("run directory %q is outside the runs root", runDir)
 	}
-	runsRoot, err := os.OpenRoot(runsDir)
-	if err != nil {
-		return nil, err
-	}
-	defer runsRoot.Close()
-	return runsRoot.OpenRoot(relRunDir)
+	return relRunDir, nil
 }
 
-// serveFromRoot serves relPath from inside root, which confines the lookup at the OS level:
-// "..", absolute paths and symlinks resolving outside the root are refused. It reports false,
-// writing nothing, when the file cannot be opened or is a directory.
-func serveFromRoot(w http.ResponseWriter, r *http.Request, root *os.Root, relPath string) bool {
-	relPath = strings.Trim(relPath, "/")
-	if relPath == "" {
-		return false
+// mediaComponents splits the run directory and media path into the directory steps below the
+// runs root and the leaf file name, refusing empty, "." and ".." components.
+func mediaComponents(relRunDir, mediaRel string) ([]string, string, error) {
+	dirs := strings.Split(filepath.ToSlash(relRunDir), "/")
+	media := strings.Split(mediaRel, "/")
+	dirs = append(dirs, media[:len(media)-1]...)
+	leaf := media[len(media)-1]
+	for _, seg := range append(dirs, leaf) {
+		if seg == "" || seg == "." || seg == ".." || strings.ContainsAny(seg, "/\\\x00") {
+			return nil, "", fmt.Errorf("invalid media path component %q", seg)
+		}
 	}
-	f, err := root.Open(filepath.FromSlash(relPath))
-	if err != nil {
-		return false
-	}
-	defer f.Close()
-	st, err := f.Stat()
-	if err != nil || st.IsDir() {
-		return false
-	}
-	http.ServeContent(w, r, st.Name(), st.ModTime(), f)
-	return true
+	return dirs, leaf, nil
 }
 
 func (s *Server) spaHandler() http.Handler {
