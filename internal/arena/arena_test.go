@@ -847,3 +847,102 @@ func TestVoterStringsWithBallotSuffixesNeverCollide(t *testing.T) {
 		}
 	}
 }
+
+// --- Astra re-review fixes (77c457d1) ---
+
+// withinDeadline runs fn and fails the test if it does not return within a short timeout.
+func withinDeadline(t *testing.T, what string, fn func() error) error {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() { done <- fn() }()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(5 * time.Second):
+		t.Fatalf("%s: blocked on a FIFO", what)
+		return nil
+	}
+}
+
+func TestFIFOInDirectoryPositionFailsWithoutBlocking(t *testing.T) {
+	for _, step := range []string{"arena", "clips"} {
+		t.Run(step, func(t *testing.T) {
+			e, root := newVoiceEngine(t)
+			p, err := e.NextPair("natural-voice", PairRequest{Lang: "pt"})
+			if err != nil || !p.Available {
+				t.Fatalf("pair: %+v %v", p, err)
+			}
+			arenaDir := filepath.Join(root, "arenas", "natural-voice")
+			dir := arenaDir
+			if step == "clips" {
+				dir = filepath.Join(arenaDir, "clips")
+			}
+			if err := os.Rename(dir, filepath.Join(t.TempDir(), "moved")); err != nil {
+				t.Fatal(err)
+			}
+			if err := mkfifo(dir); err != nil {
+				t.Skipf("mkfifo: %v", err)
+			}
+			a, _ := e.Arena("natural-voice")
+			checks := map[string]func() error{
+				"openArenaLeaf asset": func() error {
+					f, err := openArenaLeaf(root, "natural-voice", "clips/pt-gate-01__c1.opus", os.O_RDONLY, 0)
+					if f != nil {
+						f.Close()
+					}
+					return err
+				},
+				"OpenAsset": func() error {
+					u := p.SideA.AssetURL
+					as, err := e.OpenAsset("natural-voice", u[strings.LastIndex(u, "/")+1:])
+					if as != nil {
+						as.File.Close()
+					}
+					return err
+				},
+			}
+			if step == "arena" {
+				checks["ledger read"] = func() error { _, err := e.Votes("natural-voice"); return err }
+				checks["ledger append"] = func() error {
+					return a.ledger.append(vrec("pt-gate-01", "sys-alpha", "sys-gamma", "A", "u", false))
+				}
+				checks["leaderboard"] = func() error { _, err := e.Leaderboard("natural-voice", TierAll, ""); return err }
+			}
+			for name, fn := range checks {
+				if err := withinDeadline(t, name, fn); err == nil {
+					t.Fatalf("%s: a FIFO directory step must be refused", name)
+				}
+			}
+			if fi, err := os.Lstat(dir); err != nil || fi.Mode()&os.ModeNamedPipe == 0 {
+				t.Fatalf("the FIFO must stay untouched: %v %v", fi, err)
+			}
+		})
+	}
+}
+
+func TestDanglingLedgerSymlinkIsAnErrorNotAnEmptyLedger(t *testing.T) {
+	e, root := newVoiceEngine(t)
+	arenaDir := filepath.Join(root, "arenas", "natural-voice")
+	if err := os.Symlink("missing-target", filepath.Join(arenaDir, LedgerFile)); err != nil {
+		t.Skipf("symlink: %v", err)
+	}
+	if votes, err := e.Votes("natural-voice"); err == nil {
+		t.Fatalf("a dangling ledger symlink must be an error, got %d votes and nil", len(votes))
+	}
+	if _, err := e.Leaderboard("natural-voice", TierAll, ""); err == nil {
+		t.Fatal("leaderboard must fail on a dangling ledger symlink")
+	}
+	if _, err := e.Receipt("natural-voice", TierAll, ""); err == nil {
+		t.Fatal("receipt must fail on a dangling ledger symlink")
+	}
+	a, _ := e.Arena("natural-voice")
+	if err := a.ledger.append(vrec("pt-gate-01", "sys-alpha", "sys-gamma", "A", "u", false)); err == nil {
+		t.Fatal("append through a dangling ledger symlink must fail")
+	}
+	if _, err := os.Lstat(filepath.Join(arenaDir, "missing-target")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("append must not create the symlink target: %v", err)
+	}
+	if fi, err := os.Lstat(filepath.Join(arenaDir, LedgerFile)); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("the ledger symlink must stay untouched: %v %v", fi, err)
+	}
+}

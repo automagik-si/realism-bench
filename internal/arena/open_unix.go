@@ -1,4 +1,4 @@
-//go:build linux
+//go:build unix
 
 package arena
 
@@ -11,7 +11,8 @@ import (
 // openDirNoFollow opens root (the trust anchor) and then each of components below it one step
 // at a time with openat(dirfd, part, O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC), so a symlink
 // or non-directory at any step is refused and a component swapped for a symlink between steps
-// cannot redirect the walk. It returns the descriptor of the final directory.
+// cannot redirect the walk. O_DIRECTORY makes a FIFO at any step fail with ENOTDIR before the
+// open could block. It returns the descriptor of the final directory.
 func openDirNoFollow(root string, components ...string) (int, error) {
 	const dirFlags = syscall.O_RDONLY | syscall.O_DIRECTORY | syscall.O_CLOEXEC
 	fd, err := retryEINTR(func() (int, error) { return syscall.Open(root, dirFlags, 0) })
@@ -19,7 +20,7 @@ func openDirNoFollow(root string, components ...string) (int, error) {
 		return -1, err
 	}
 	for _, seg := range components {
-		next, err := retryEINTR(func() (int, error) { return syscall.Openat(fd, seg, dirFlags|syscall.O_NOFOLLOW, 0) })
+		next, err := retryEINTR(func() (int, error) { return sysOpenat(fd, seg, dirFlags|syscall.O_NOFOLLOW, 0) })
 		syscall.Close(fd)
 		if err != nil {
 			return -1, err
@@ -31,8 +32,9 @@ func openDirNoFollow(root string, components ...string) (int, error) {
 
 // openArenaLeaf opens <root>/arenas/<arenaID>/<rel> relative to the pinned descriptor of its
 // parent directory (see openDirNoFollow), with flag plus O_NOFOLLOW, O_NONBLOCK (so a planted
-// FIFO cannot block) and O_CLOEXEC. The opened descriptor must fstat as a regular file; it is
-// then switched back to blocking mode.
+// FIFO cannot block) and O_CLOEXEC. A symlink leaf, dangling or not, fails with ELOOP rather
+// than reading as a missing file, and a creating open never creates its target. The opened
+// descriptor must fstat as a regular file; it is then switched back to blocking mode.
 func openArenaLeaf(root, arenaID, rel string, flag int, perm os.FileMode) (*os.File, error) {
 	dirs, leaf, err := arenaComponents(arenaID, rel)
 	if err != nil {
@@ -43,7 +45,7 @@ func openArenaLeaf(root, arenaID, rel string, flag int, perm os.FileMode) (*os.F
 		return nil, err
 	}
 	leafFD, err := retryEINTR(func() (int, error) {
-		return syscall.Openat(dirFD, leaf, flag|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, uint32(perm.Perm()))
+		return sysOpenat(dirFD, leaf, flag|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, uint32(perm.Perm()))
 	})
 	syscall.Close(dirFD)
 	if err != nil {
