@@ -259,9 +259,9 @@ func cmdRun(ctx context.Context, args []string) error {
 		}
 		fmt.Printf("▶ Recipe attached: %s (%s)\n", resolvedRecipe.ID, resolvedRecipe.Badge)
 	}
-	effMetricsURL := strings.TrimSpace(*metricsURL)
+	effMetricsURL := runner.TrimWHATWGURLSpace(*metricsURL)
 	if effMetricsURL == "" {
-		effMetricsURL = strings.TrimSpace(*vllmMetrics)
+		effMetricsURL = runner.TrimWHATWGURLSpace(*vllmMetrics)
 	}
 	var taskArg string
 	if len(posArgs) > 0 {
@@ -368,7 +368,7 @@ func cmdRun(ctx context.Context, args []string) error {
 	shouldSubmit := !*noSubmit && (*autoSubmit || (strings.TrimSpace(cfg.CloudURL) != "" && strings.TrimSpace(cfg.CloudToken) != ""))
 	skipPower := os.Getenv("REALISM_BENCH_SKIP_POWER") == "1"
 	skipMetrics := os.Getenv("REALISM_BENCH_SKIP_METRICS") == "1"
-	suiteMetricsURL := strings.TrimSpace(os.Getenv("REALISM_BENCH_SUITE_METRICS_URL"))
+	suiteMetricsURL := runner.TrimWHATWGURLSpace(os.Getenv("REALISM_BENCH_SUITE_METRICS_URL"))
 
 	trials := *runsCount
 	if trials < 1 {

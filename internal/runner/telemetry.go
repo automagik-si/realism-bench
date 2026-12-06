@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"io"
 	"math"
@@ -399,7 +400,7 @@ func ResolveExplicitMetricsURL(flagVal string) string {
 		os.Getenv("LMARK_VLLM_METRICS"),
 		os.Getenv("REALISM_VLLM_METRICS"),
 	} {
-		if trimmed := strings.TrimSpace(v); trimmed != "" {
+		if trimmed := TrimWHATWGURLSpace(v); trimmed != "" {
 			return trimmed
 		}
 	}
@@ -448,7 +449,7 @@ func ResolveEndpointLocalityWithSettings(opts TelemetryOpts, settings harness.Qw
 	if runstore.ModelHintsLocal(opts.Model) {
 		// Also try to discover harness baseUrl for local metrics scraping
 		if h == "alex" || h == "alex-harness" {
-			if baseURL := strings.TrimSpace(os.Getenv("ALEX_BASE_URL")); baseURL != "" && isLocalBaseURL(baseURL) {
+			if baseURL := TrimWHATWGURLSpace(os.Getenv("ALEX_BASE_URL")); baseURL != "" && isLocalBaseURL(baseURL) {
 				return true, false, deriveMetricsURL(baseURL)
 			}
 		}
@@ -460,7 +461,7 @@ func ResolveEndpointLocalityWithSettings(opts TelemetryOpts, settings harness.Qw
 		return true, false, ""
 	}
 	if h == "alex" || h == "alex-harness" {
-		if baseURL := strings.TrimSpace(os.Getenv("ALEX_BASE_URL")); baseURL != "" && isLocalBaseURL(baseURL) {
+		if baseURL := TrimWHATWGURLSpace(os.Getenv("ALEX_BASE_URL")); baseURL != "" && isLocalBaseURL(baseURL) {
 			return true, false, deriveMetricsURL(baseURL)
 		}
 	}
@@ -672,6 +673,13 @@ func canonicalizeEndpointPort(scheme, portStr string) (string, bool) {
 }
 
 const upperHexDigits = "0123456789ABCDEF"
+
+// TrimWHATWGURLSpace trims ONLY leading and trailing ASCII C0 control bytes and ASCII space
+// (<= 0x20), matching WHATWG URL Standard preprocessing without stripping Unicode whitespace
+// such as U+00A0 (nonbreaking space).
+func TrimWHATWGURLSpace(s string) string {
+	return trimWHATWGC0AndSpace(s)
+}
 
 func trimWHATWGC0AndSpace(s string) string {
 	start := 0
@@ -1105,13 +1113,13 @@ func deriveMetricsURL(baseURL string) string {
 // and query canonicalization. Significant trailing slashes and explicit HTTP query parameters
 // are preserved verbatim while fragments and empty trailing '?' are stripped.
 func CanonicalMetricsURL(raw string) string {
-	s := trimWHATWGC0AndSpace(raw)
+	s := TrimWHATWGURLSpace(raw)
 	if s == "" {
 		return ""
 	}
 	p, ok := parseWHATWGHTTPURL(raw)
 	if !ok {
-		return strings.TrimSpace(raw)
+		return s
 	}
 	return p.String()
 }
@@ -1119,136 +1127,761 @@ func CanonicalMetricsURL(raw string) string {
 // MetricsSnapshot holds cumulative token counters scraped from a local inference engine's
 // Prometheus /metrics endpoint (vLLM, SGLang, or llama.cpp / Strata).
 type MetricsSnapshot struct {
-	PromptTokens float64
-	GenTokens    float64
-	HasPrompt    bool
-	HasGen       bool
-	Engine       string // "vllm" | "sglang" | "llamacpp"
-	OK           bool
+	PromptTokens  float64
+	GenTokens     float64
+	PromptSeries  map[string]float64
+	GenSeries     map[string]float64
+	PromptInvalid bool
+	GenInvalid    bool
+	HasPrompt     bool
+	HasGen        bool
+	Engine        string // "vllm" | "sglang" | "llamacpp"
+	OK            bool
 }
 
 type vllmSnapshot struct {
-	promptTokens float64
-	genTokens    float64
-	hasPrompt    bool
-	hasGen       bool
-	ok           bool
+	promptTokens  float64
+	genTokens     float64
+	promptSeries  map[string]float64
+	genSeries     map[string]float64
+	promptInvalid bool
+	genInvalid    bool
+	hasPrompt     bool
+	hasGen        bool
+	ok            bool
+}
+
+type connClosingReadCloser struct {
+	io.ReadCloser
+	conn net.Conn
+}
+
+func (c *connClosingReadCloser) Close() error {
+	err1 := c.ReadCloser.Close()
+	err2 := c.conn.Close()
+	if err1 != nil {
+		return err1
+	}
+	return err2
+}
+
+func isWHATWGSlash(c byte) bool {
+	return c == '/' || c == '\\'
+}
+
+// splitWHATWGScheme extracts an ASCII URL scheme prefix ("scheme:") if loc starts with a valid
+// WHATWG scheme ([A-Za-z][A-Za-z0-9+.-]*:).
+func splitWHATWGScheme(loc string) (scheme string, rest string, hasScheme bool) {
+	if len(loc) == 0 {
+		return "", "", false
+	}
+	c0 := loc[0]
+	if !((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z')) {
+		return "", "", false
+	}
+	for i := 1; i < len(loc); i++ {
+		c := loc[i]
+		if c == ':' {
+			return strings.ToLower(loc[:i]), loc[i+1:], true
+		}
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.') {
+			return "", "", false
+		}
+	}
+	return "", "", false
+}
+
+// resolveWHATWGRedirectURL resolves an HTTP redirect Location header against base using
+// WHATWG URL Standard §4.3 rules (matching Node v22 new URL(location, base)).
+// Only http and https targets are accepted.
+func resolveWHATWGRedirectURL(base parsedWHATWGURL, location string) (parsedWHATWGURL, bool) {
+	loc := stripWHATWGTabsAndNewlines(TrimWHATWGURLSpace(location))
+	if loc == "" {
+		return base, true
+	}
+
+	if scheme, rest, hasScheme := splitWHATWGScheme(loc); hasScheme {
+		if scheme != "http" && scheme != "https" {
+			return parsedWHATWGURL{}, false
+		}
+		if len(rest) >= 2 && isWHATWGSlash(rest[0]) && isWHATWGSlash(rest[1]) {
+			return parseWHATWGHTTPURL(scheme + "://" + strings.TrimLeft(rest, `/\`))
+		}
+		if scheme != base.Scheme {
+			return parseWHATWGHTTPURL(scheme + "://" + strings.TrimLeft(rest, `/\`))
+		}
+		// Same special scheme without leading double slash (e.g. "http:counters" against http base):
+		// WHATWG treats the remainder as relative to base.
+		loc = rest
+		if loc == "" {
+			return base, true
+		}
+	}
+
+	// Protocol-relative (//host/path, /\host/path, \/host/path, \\host/path).
+	if len(loc) >= 2 && isWHATWGSlash(loc[0]) && isWHATWGSlash(loc[1]) {
+		return parseWHATWGHTTPURL(base.Scheme + "://" + strings.TrimLeft(loc, `/\`))
+	}
+
+	// Fragment-only: preserves base path and query verbatim.
+	if strings.HasPrefix(loc, "#") {
+		return base, true
+	}
+
+	// Query-relative: preserves base path and authority verbatim, replaces query.
+	if strings.HasPrefix(loc, "?") {
+		rawQ := loc[1:]
+		if fragIdx := strings.IndexByte(rawQ, '#'); fragIdx >= 0 {
+			rawQ = rawQ[:fragIdx]
+		}
+		if unresolvedEnvVarPattern.MatchString(rawQ) {
+			return parsedWHATWGURL{}, false
+		}
+		out := base
+		out.HasQuery = true
+		if rawQ != "" {
+			out.RawQuery = encodeWHATWGSpecialQuery(rawQ)
+		} else {
+			out.RawQuery = ""
+		}
+		return out, true
+	}
+
+	// Root-relative (/abs/path or \abs\path).
+	if isWHATWGSlash(loc[0]) {
+		resolved, ok := parseWHATWGHTTPURL(base.Scheme + "://" + base.HostPort + loc)
+		if !ok {
+			return parsedWHATWGURL{}, false
+		}
+		resolved.UserInfoPrefix = base.UserInfoPrefix
+		resolved.User = base.User
+		return resolved, true
+	}
+
+	// Path-relative (e.g. "counters", "./counters", "../other/metrics?x=1").
+	dirPrefix := "/"
+	if lastSlash := strings.LastIndexByte(base.Path, '/'); lastSlash >= 0 {
+		dirPrefix = base.Path[:lastSlash+1]
+	}
+	resolved, ok := parseWHATWGHTTPURL(base.Scheme + "://" + base.HostPort + dirPrefix + loc)
+	if !ok {
+		return parsedWHATWGURL{}, false
+	}
+	resolved.UserInfoPrefix = base.UserInfoPrefix
+	resolved.User = base.User
+	return resolved, true
+}
+
+func doRawWHATWGGet(ctx context.Context, client *http.Client, cur parsedWHATWGURL) (*http.Response, error) {
+	if !strings.HasPrefix(cur.Path, "//") {
+		reqURL := &url.URL{
+			Scheme:   cur.Scheme,
+			User:     cur.User,
+			Host:     cur.HostPort,
+			Opaque:   cur.Path,
+			RawQuery: cur.RawQuery,
+		}
+		req := (&http.Request{
+			Method:     http.MethodGet,
+			Proto:      "HTTP/1.1",
+			ProtoMajor: 1,
+			ProtoMinor: 1,
+			Header:     make(http.Header),
+			Host:       cur.HostPort,
+			URL:        reqURL,
+		}).WithContext(ctx)
+		return client.Do(req)
+	}
+
+	// Go's url.URL.RequestURI() corrupts Opaque paths starting with "//" into "scheme://...",
+	// so send the raw HTTP/1.1 request line directly over TCP/TLS to preserve the exact wire bytes.
+	dialAddr := cur.HostPort
+	if _, _, err := net.SplitHostPort(dialAddr); err != nil {
+		defaultPort := "80"
+		if cur.Scheme == "https" {
+			defaultPort = "443"
+		}
+		dialHost := cur.Host
+		if strings.Contains(dialHost, "%25") {
+			dialHost = strings.Replace(dialHost, "%25", "%", 1)
+		}
+		dialAddr = net.JoinHostPort(dialHost, defaultPort)
+	} else if strings.Contains(dialAddr, "%25") {
+		dialAddr = strings.Replace(dialAddr, "%25", "%", 1)
+	}
+
+	var (
+		conn net.Conn
+		err  error
+	)
+	if cur.Scheme == "https" {
+		tlsDialer := &tls.Dialer{
+			NetDialer: &net.Dialer{Timeout: 2 * time.Second},
+			Config:    &tls.Config{ServerName: cur.Host},
+		}
+		conn, err = tlsDialer.DialContext(ctx, "tcp", dialAddr)
+	} else {
+		dialer := &net.Dialer{Timeout: 2 * time.Second}
+		conn, err = dialer.DialContext(ctx, "tcp", dialAddr)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(deadline)
+	} else {
+		_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+	}
+
+	requestTarget := cur.Path
+	if cur.RawQuery != "" {
+		requestTarget += "?" + cur.RawQuery
+	}
+	rawReq := "GET " + requestTarget + " HTTP/1.1\r\n" +
+		"Host: " + cur.HostPort + "\r\n" +
+		"User-Agent: realism-bench\r\n" +
+		"Connection: close\r\n" +
+		"\r\n"
+	if _, err := io.WriteString(conn, rawReq); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodGet})
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	resp.Body = &connClosingReadCloser{ReadCloser: resp.Body, conn: conn}
+	return resp, nil
 }
 
 // ScrapeInferenceMetrics scrapes Prometheus /metrics counters from vLLM, SGLang, or llama.cpp/Strata.
-// It constructs the HTTP request using our WHATWG parser + URL.Opaque so literal '|', '^',
-// preserved %2F escapes, significant trailing slashes, and literal lone '%' reach the server
-// verbatim on the wire matching Node v22.
+// It uses our WHATWG URL parser, a 10-hop WHATWG redirect resolver, and raw wire request-target
+// preservation (including paths starting with "//") so literal '|', '^', preserved %2F escapes,
+// significant trailing slashes, literal lone '%', and percent-encoded non-ASCII bytes reach the
+// server verbatim matching Node v22.
 func ScrapeInferenceMetrics(metricsURL string) MetricsSnapshot {
-	if strings.TrimSpace(metricsURL) == "" {
+	if TrimWHATWGURLSpace(metricsURL) == "" {
 		return MetricsSnapshot{}
 	}
 	parsed, ok := parseWHATWGHTTPURL(metricsURL)
 	if !ok {
 		return MetricsSnapshot{}
 	}
-	reqURL := &url.URL{
-		Scheme:   parsed.Scheme,
-		User:     parsed.User,
-		Host:     parsed.HostPort,
-		RawQuery: parsed.RawQuery,
-	}
-	if !strings.HasPrefix(parsed.Path, "//") {
-		reqURL.Opaque = parsed.Path
-	} else {
-		setURLPathPreservingEscapes(reqURL, parsed.Path)
-	}
+	const maxRedirects = 10
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	req := (&http.Request{
-		Method:     http.MethodGet,
-		Proto:      "HTTP/1.1",
-		ProtoMajor: 1,
-		ProtoMinor: 1,
-		Header:     make(http.Header),
-		Host:       parsed.HostPort,
-		URL:        reqURL,
-	}).WithContext(ctx)
-	client := &http.Client{Timeout: 2 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		return MetricsSnapshot{}
+	client := &http.Client{
+		Timeout: 2 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return MetricsSnapshot{}
+
+	cur := parsed
+	for hop := 0; hop <= maxRedirects; hop++ {
+		resp, err := doRawWHATWGGet(ctx, client, cur)
+		if err != nil {
+			return MetricsSnapshot{}
+		}
+		switch resp.StatusCode {
+		case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther, http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
+			loc := resp.Header.Get("Location")
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+			_ = resp.Body.Close()
+			if hop == maxRedirects || TrimWHATWGURLSpace(loc) == "" {
+				return MetricsSnapshot{}
+			}
+			next, ok := resolveWHATWGRedirectURL(cur, loc)
+			if !ok {
+				return MetricsSnapshot{}
+			}
+			cur = next
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+			_ = resp.Body.Close()
+			return MetricsSnapshot{}
+		}
+		body, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+		_ = resp.Body.Close()
+		if err != nil {
+			return MetricsSnapshot{}
+		}
+		return parsePrometheusTokenMetrics(string(body))
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
-	if err != nil {
-		return MetricsSnapshot{}
+	return MetricsSnapshot{}
+}
+
+type promCounterKind int
+
+const (
+	promCounterNone promCounterKind = iota
+	promCounterPrompt
+	promCounterGen
+)
+
+func classifyPromCounter(metricName string) (promCounterKind, string) {
+	switch metricName {
+	case "vllm:prompt_tokens_total":
+		return promCounterPrompt, "vllm"
+	case "vllm:generation_tokens_total":
+		return promCounterGen, "vllm"
+	case "sglang:prompt_tokens_total":
+		return promCounterPrompt, "sglang"
+	case "sglang:generation_tokens_total":
+		return promCounterGen, "sglang"
+	case "llamacpp:prompt_tokens_total":
+		return promCounterPrompt, "llamacpp"
+	case "llamacpp:tokens_predicted_total":
+		return promCounterGen, "llamacpp"
+	default:
+		return promCounterNone, ""
 	}
-	return parsePrometheusTokenMetrics(string(body))
+}
+
+func isPromMetricStart(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == ':'
+}
+
+func isPromMetricChar(c byte) bool {
+	return isPromMetricStart(c) || (c >= '0' && c <= '9')
+}
+
+func isPromLabelStart(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+func isPromLabelChar(c byte) bool {
+	return isPromLabelStart(c) || (c >= '0' && c <= '9')
+}
+
+func isPromWS(c byte) bool {
+	return c == ' ' || c == '\t'
+}
+
+func formatCanonicalPromSeriesKey(metricName string, labels map[string]string) string {
+	if len(labels) == 0 {
+		return metricName
+	}
+	keys := make([]string, 0, len(labels))
+	for k, v := range labels {
+		// Per Prometheus exposition format, an empty label value is equivalent to omitting the label.
+		if v == "" {
+			continue
+		}
+		keys = append(keys, k)
+	}
+	if len(keys) == 0 {
+		return metricName
+	}
+	sort.Strings(keys)
+	var b strings.Builder
+	b.WriteString(metricName)
+	b.WriteByte('{')
+	for idx, k := range keys {
+		if idx > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(k)
+		b.WriteString(`="`)
+		v := labels[k]
+		for i := 0; i < len(v); i++ {
+			switch v[i] {
+			case '\\':
+				b.WriteString(`\\`)
+			case '"':
+				b.WriteString(`\"`)
+			case '\n':
+				b.WriteString(`\n`)
+			default:
+				b.WriteByte(v[i])
+			}
+		}
+		b.WriteByte('"')
+	}
+	b.WriteByte('}')
+	return b.String()
+}
+
+type parsedPromSample struct {
+	metricName string
+	seriesKey  string
+	val        float64
+	valid      bool
+	ignored    bool
+}
+
+// parsePrometheusSampleLine parses a single Prometheus text exposition sample line strictly
+// left-to-right: metric_name [ "{" labels "}" ] <ws> value [ <ws> timestamp ].
+// Unrecognized metric names, blank lines, and comment lines return ignored=true.
+// Recognized prompt/generation metric lines that are malformed or have NaN/Inf values return
+// ignored=false, valid=false so callers invalidate that counter family.
+func parsePrometheusSampleLine(line string) parsedPromSample {
+	s := strings.TrimRight(line, "\r")
+	start := 0
+	for start < len(s) && isPromWS(s[start]) {
+		start++
+	}
+	end := len(s)
+	for end > start && isPromWS(s[end-1]) {
+		end--
+	}
+	s = s[start:end]
+	if s == "" || s[0] == '#' {
+		return parsedPromSample{ignored: true}
+	}
+	if !isPromMetricStart(s[0]) {
+		return parsedPromSample{ignored: true}
+	}
+	i := 1
+	for i < len(s) && isPromMetricChar(s[i]) {
+		i++
+	}
+	metricName := s[:i]
+	if kind, _ := classifyPromCounter(metricName); kind == promCounterNone {
+		return parsedPromSample{ignored: true}
+	}
+
+	wsBeforeBrace := false
+	for i < len(s) && isPromWS(s[i]) {
+		wsBeforeBrace = true
+		i++
+	}
+
+	var labels map[string]string
+	if i < len(s) && s[i] == '{' {
+		i++ // consume '{'
+		labels = make(map[string]string)
+		closed := false
+		for {
+			for i < len(s) && isPromWS(s[i]) {
+				i++
+			}
+			if i >= len(s) {
+				break
+			}
+			if s[i] == '}' {
+				i++
+				closed = true
+				break
+			}
+			if !isPromLabelStart(s[i]) {
+				return parsedPromSample{metricName: metricName}
+			}
+			nameStart := i
+			i++
+			for i < len(s) && isPromLabelChar(s[i]) {
+				i++
+			}
+			labelName := s[nameStart:i]
+			for i < len(s) && isPromWS(s[i]) {
+				i++
+			}
+			if i >= len(s) || s[i] != '=' {
+				return parsedPromSample{metricName: metricName}
+			}
+			i++ // consume '='
+			for i < len(s) && isPromWS(s[i]) {
+				i++
+			}
+			if i >= len(s) || s[i] != '"' {
+				return parsedPromSample{metricName: metricName}
+			}
+			i++ // consume opening '"'
+			var valBuf strings.Builder
+			quoteClosed := false
+			for i < len(s) {
+				c := s[i]
+				if c == '"' {
+					i++
+					quoteClosed = true
+					break
+				}
+				if c == '\\' {
+					i++
+					if i >= len(s) {
+						return parsedPromSample{metricName: metricName}
+					}
+					switch s[i] {
+					case 'n':
+						valBuf.WriteByte('\n')
+					case '\\':
+						valBuf.WriteByte('\\')
+					case '"':
+						valBuf.WriteByte('"')
+					default:
+						return parsedPromSample{metricName: metricName}
+					}
+					i++
+					continue
+				}
+				if c == '\n' {
+					return parsedPromSample{metricName: metricName}
+				}
+				valBuf.WriteByte(c)
+				i++
+			}
+			if !quoteClosed {
+				return parsedPromSample{metricName: metricName}
+			}
+			if _, dup := labels[labelName]; dup {
+				return parsedPromSample{metricName: metricName}
+			}
+			labels[labelName] = valBuf.String()
+			for i < len(s) && isPromWS(s[i]) {
+				i++
+			}
+			if i >= len(s) {
+				return parsedPromSample{metricName: metricName}
+			}
+			if s[i] == ',' {
+				i++
+				continue
+			}
+			if s[i] == '}' {
+				i++
+				closed = true
+				break
+			}
+			return parsedPromSample{metricName: metricName}
+		}
+		if !closed {
+			return parsedPromSample{metricName: metricName}
+		}
+		// Require at least one space/tab after '}'.
+		wsAfterBrace := false
+		for i < len(s) && isPromWS(s[i]) {
+			wsAfterBrace = true
+			i++
+		}
+		if !wsAfterBrace {
+			return parsedPromSample{metricName: metricName}
+		}
+	} else if !wsBeforeBrace {
+		return parsedPromSample{metricName: metricName}
+	}
+
+	if i >= len(s) {
+		return parsedPromSample{metricName: metricName}
+	}
+	valStart := i
+	for i < len(s) && !isPromWS(s[i]) {
+		i++
+	}
+	valStr := s[valStart:i]
+	if valStr == "" || strings.ContainsRune(valStr, '_') {
+		return parsedPromSample{metricName: metricName}
+	}
+
+	for i < len(s) && isPromWS(s[i]) {
+		i++
+	}
+	if i < len(s) {
+		tsStart := i
+		for i < len(s) && !isPromWS(s[i]) {
+			i++
+		}
+		tsStr := s[tsStart:i]
+		for i < len(s) && isPromWS(s[i]) {
+			i++
+		}
+		if i < len(s) {
+			// Extra trailing tokens after timestamp.
+			return parsedPromSample{metricName: metricName}
+		}
+		if !isValidPromTimestamp(tsStr) {
+			return parsedPromSample{metricName: metricName}
+		}
+	}
+
+	val, err := strconv.ParseFloat(valStr, 64)
+	if err != nil || math.IsNaN(val) || math.IsInf(val, 0) {
+		return parsedPromSample{metricName: metricName}
+	}
+	return parsedPromSample{
+		metricName: metricName,
+		seriesKey:  formatCanonicalPromSeriesKey(metricName, labels),
+		val:        val,
+		valid:      true,
+	}
+}
+
+func isValidPromTimestamp(s string) bool {
+	if s == "" {
+		return false
+	}
+	start := 0
+	if s[0] == '-' {
+		start = 1
+		if len(s) == 1 {
+			return false
+		}
+	}
+	for i := start; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	_, err := strconv.ParseInt(s, 10, 64)
+	return err == nil
 }
 
 func parsePrometheusTokenMetrics(body string) MetricsSnapshot {
 	var snap MetricsSnapshot
 	for _, line := range strings.Split(body, "\n") {
-		if line == "" || strings.HasPrefix(line, "#") {
+		sample := parsePrometheusSampleLine(line)
+		if sample.ignored {
 			continue
 		}
-		fields := strings.Fields(line)
-		if len(fields) < 2 {
+		kind, engine := classifyPromCounter(sample.metricName)
+		if kind == promCounterNone {
 			continue
 		}
-		metric := fields[0]
-		// Strip Prometheus label set "{...}" when matching metric names
-		baseName := metric
-		if idx := strings.IndexByte(baseName, '{'); idx >= 0 {
-			baseName = baseName[:idx]
-		}
-		val, err := strconv.ParseFloat(fields[len(fields)-1], 64)
-		if err != nil || math.IsNaN(val) || math.IsInf(val, 0) {
-			continue
-		}
-		switch baseName {
-		case "vllm:prompt_tokens_total":
-			snap.PromptTokens += val
-			snap.HasPrompt = true
-			snap.Engine = "vllm"
-			snap.OK = true
-		case "vllm:generation_tokens_total":
-			snap.GenTokens += val
-			snap.HasGen = true
-			snap.Engine = "vllm"
-			snap.OK = true
-		case "sglang:prompt_tokens_total":
-			snap.PromptTokens += val
-			snap.HasPrompt = true
-			snap.Engine = "sglang"
-			snap.OK = true
-		case "sglang:generation_tokens_total":
-			snap.GenTokens += val
-			snap.HasGen = true
-			snap.Engine = "sglang"
-			snap.OK = true
-		case "llamacpp:prompt_tokens_total":
-			snap.PromptTokens += val
-			snap.HasPrompt = true
-			snap.Engine = "llamacpp"
-			snap.OK = true
-		case "llamacpp:tokens_predicted_total":
-			snap.GenTokens += val
-			snap.HasGen = true
-			snap.Engine = "llamacpp"
-			snap.OK = true
+		snap.Engine = engine
+		snap.OK = true
+		switch kind {
+		case promCounterPrompt:
+			if !sample.valid {
+				snap.PromptInvalid = true
+				continue
+			}
+			if snap.PromptSeries == nil {
+				snap.PromptSeries = make(map[string]float64)
+			}
+			if _, dup := snap.PromptSeries[sample.seriesKey]; dup {
+				snap.PromptInvalid = true
+				continue
+			}
+			snap.PromptSeries[sample.seriesKey] = sample.val
+		case promCounterGen:
+			if !sample.valid {
+				snap.GenInvalid = true
+				continue
+			}
+			if snap.GenSeries == nil {
+				snap.GenSeries = make(map[string]float64)
+			}
+			if _, dup := snap.GenSeries[sample.seriesKey]; dup {
+				snap.GenInvalid = true
+				continue
+			}
+			snap.GenSeries[sample.seriesKey] = sample.val
 		}
 	}
+	if snap.PromptInvalid {
+		snap.PromptSeries = nil
+		snap.PromptTokens = 0
+		snap.HasPrompt = false
+	} else if len(snap.PromptSeries) > 0 {
+		var sum float64
+		for _, v := range snap.PromptSeries {
+			sum += v
+		}
+		snap.PromptTokens = sum
+		snap.HasPrompt = true
+	}
+	if snap.GenInvalid {
+		snap.GenSeries = nil
+		snap.GenTokens = 0
+		snap.HasGen = false
+	} else if len(snap.GenSeries) > 0 {
+		var sum float64
+		for _, v := range snap.GenSeries {
+			sum += v
+		}
+		snap.GenTokens = sum
+		snap.HasGen = true
+	}
 	return snap
+}
+
+func cloneSeriesMap(src map[string]float64) map[string]float64 {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make(map[string]float64, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}
+
+func effectiveSeriesMap(series map[string]float64, has, invalid bool, scalar float64) map[string]float64 {
+	if invalid || !has {
+		return nil
+	}
+	if len(series) > 0 {
+		return series
+	}
+	if math.IsNaN(scalar) || math.IsInf(scalar, 0) {
+		return nil
+	}
+	return map[string]float64{"": scalar}
+}
+
+// ComputeSeriesFamilyDelta computes the summed delta across matched canonical Prometheus time
+// series for a single counter family (prompt or generation). It returns (0, false) if either
+// snapshot invalidated the family, if either series map is empty, if the exact set of series
+// keys differs between before and after (e.g. a newly visible labeled series without a baseline
+// or a vanished series), or if any matched series decreased.
+func ComputeSeriesFamilyDelta(before, after map[string]float64, beforeInvalid, afterInvalid bool) (int64, bool) {
+	if beforeInvalid || afterInvalid || len(before) == 0 || len(after) == 0 || len(before) != len(after) {
+		return 0, false
+	}
+	var sum float64
+	for k, bVal := range before {
+		aVal, ok := after[k]
+		if !ok {
+			return 0, false
+		}
+		if math.IsNaN(bVal) || math.IsInf(bVal, 0) || math.IsNaN(aVal) || math.IsInf(aVal, 0) {
+			return 0, false
+		}
+		if aVal < bVal {
+			return 0, false
+		}
+		sum += aVal - bVal
+	}
+	if math.IsNaN(sum) || math.IsInf(sum, 0) {
+		return 0, false
+	}
+	delta := int64(math.Round(sum))
+	if delta < 0 {
+		return 0, false
+	}
+	return delta, true
+}
+
+// ComputeSnapshotFamilyDelta evaluates the series-matched delta for prompt (isGen=false) or
+// generation (isGen=true) across two MetricsSnapshot scrapes.
+func ComputeSnapshotFamilyDelta(before, after MetricsSnapshot, isGen bool) (int64, bool) {
+	if !before.OK || !after.OK {
+		return 0, false
+	}
+	if isGen {
+		bMap := effectiveSeriesMap(before.GenSeries, before.HasGen, before.GenInvalid, before.GenTokens)
+		aMap := effectiveSeriesMap(after.GenSeries, after.HasGen, after.GenInvalid, after.GenTokens)
+		return ComputeSeriesFamilyDelta(bMap, aMap, before.GenInvalid, after.GenInvalid)
+	}
+	bMap := effectiveSeriesMap(before.PromptSeries, before.HasPrompt, before.PromptInvalid, before.PromptTokens)
+	aMap := effectiveSeriesMap(after.PromptSeries, after.HasPrompt, after.PromptInvalid, after.PromptTokens)
+	return ComputeSeriesFamilyDelta(bMap, aMap, before.PromptInvalid, after.PromptInvalid)
 }
 
 func scrapeVLLMMetrics(metricsURL string) vllmSnapshot {
 	s := ScrapeInferenceMetrics(metricsURL)
 	return vllmSnapshot{
-		promptTokens: s.PromptTokens,
-		genTokens:    s.GenTokens,
-		hasPrompt:    s.HasPrompt,
-		hasGen:       s.HasGen,
-		ok:           s.OK,
+		promptTokens:  s.PromptTokens,
+		genTokens:     s.GenTokens,
+		promptSeries:  s.PromptSeries,
+		genSeries:     s.GenSeries,
+		promptInvalid: s.PromptInvalid,
+		genInvalid:    s.GenInvalid,
+		hasPrompt:     s.HasPrompt,
+		hasGen:        s.HasGen,
+		ok:            s.OK,
 	}
 }
 
@@ -1302,15 +1935,20 @@ func collectUsageWithDirectMeta(opts TelemetryOpts, startedAt, endedAt time.Time
 	}
 
 	// Fallback / supplement local tokens from vLLM Prometheus /metrics delta.
-	// Evaluate prompt and generation deltas independently and require explicit series presence
-	// in both snapshots so an omitted series is never treated as a measured zero.
+	// Evaluate prompt and generation deltas independently with exact canonical series-identity
+	// matching so omitted, invalidated (NaN/Inf), or newly visible labeled series never produce
+	// bogus historical token deltas.
 	if u.InputTokens == 0 && u.CachedInputTokens == 0 && u.OutputTokens == 0 && u.TotalTokens == 0 && vllmBefore.ok && vllmAfter.ok {
 		var dp, dg int64
-		if vllmBefore.hasPrompt && vllmAfter.hasPrompt && vllmAfter.promptTokens >= vllmBefore.promptTokens {
-			dp = int64(math.Round(vllmAfter.promptTokens - vllmBefore.promptTokens))
+		bPrompt := effectiveSeriesMap(vllmBefore.promptSeries, vllmBefore.hasPrompt, vllmBefore.promptInvalid, vllmBefore.promptTokens)
+		aPrompt := effectiveSeriesMap(vllmAfter.promptSeries, vllmAfter.hasPrompt, vllmAfter.promptInvalid, vllmAfter.promptTokens)
+		if d, ok := ComputeSeriesFamilyDelta(bPrompt, aPrompt, vllmBefore.promptInvalid, vllmAfter.promptInvalid); ok && d > 0 {
+			dp = d
 		}
-		if vllmBefore.hasGen && vllmAfter.hasGen && vllmAfter.genTokens >= vllmBefore.genTokens {
-			dg = int64(math.Round(vllmAfter.genTokens - vllmBefore.genTokens))
+		bGen := effectiveSeriesMap(vllmBefore.genSeries, vllmBefore.hasGen, vllmBefore.genInvalid, vllmBefore.genTokens)
+		aGen := effectiveSeriesMap(vllmAfter.genSeries, vllmAfter.hasGen, vllmAfter.genInvalid, vllmAfter.genTokens)
+		if d, ok := ComputeSeriesFamilyDelta(bGen, aGen, vllmBefore.genInvalid, vllmAfter.genInvalid); ok && d > 0 {
+			dg = d
 		}
 		if dp > 0 || dg > 0 {
 			if dp > 0 {

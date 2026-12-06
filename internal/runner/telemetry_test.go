@@ -1649,3 +1649,295 @@ func TestFix10HasPromptHasGenAndWHATWGWireFidelity(t *testing.T) {
 		}
 	})
 }
+
+func TestFix11AstraFindings(t *testing.T) {
+	t.Run("Finding 2: canonical series matching rejects new/vanished/duplicate series and matches reordered labels", func(t *testing.T) {
+		beforeBody := `vllm:prompt_tokens_total{model_name="alpha"} 10
+vllm:generation_tokens_total{model_name="alpha"} 500
+`
+		afterBody := `vllm:prompt_tokens_total{model_name="alpha"} 30
+vllm:generation_tokens_total{model_name="alpha"} 500
+vllm:generation_tokens_total{model_name="beta"} 40000
+`
+		sBefore := parsePrometheusTokenMetrics(beforeBody)
+		sAfter := parsePrometheusTokenMetrics(afterBody)
+		if !sBefore.OK || !sAfter.OK {
+			t.Fatalf("expected OK snapshots: before=%+v after=%+v", sBefore, sAfter)
+		}
+		if dp, ok := ComputeSnapshotFamilyDelta(sBefore, sAfter, false); !ok || dp != 20 {
+			t.Fatalf("prompt delta = (%d, %v), want (20, true)", dp, ok)
+		}
+		if dg, ok := ComputeSnapshotFamilyDelta(sBefore, sAfter, true); ok || dg != 0 {
+			t.Fatalf("gen delta with new beta series = (%d, %v), want (0, false)", dg, ok)
+		}
+		// Vanished series also suppresses fallback.
+		if dg, ok := ComputeSnapshotFamilyDelta(sAfter, sBefore, true); ok || dg != 0 {
+			t.Fatalf("gen delta with vanished beta series = (%d, %v), want (0, false)", dg, ok)
+		}
+
+		// Multi-label matching control: reordered labels + empty-value label omitted.
+		ctrlBefore := parsePrometheusTokenMetrics(`vllm:generation_tokens_total{b="2", a="1"} 500
+vllm:generation_tokens_total{b="2", a="2"} 1000
+`)
+		ctrlAfter := parsePrometheusTokenMetrics(`vllm:generation_tokens_total{a="1",b="2"} 530
+vllm:generation_tokens_total{a="2",b="2",empty=""} 1070
+`)
+		if dg, ok := ComputeSnapshotFamilyDelta(ctrlBefore, ctrlAfter, true); !ok || dg != 100 {
+			t.Fatalf("multi-label matching control got (%d, %v), want (100, true)", dg, ok)
+		}
+
+		// Duplicate canonical series key in same scrape invalidates that family only.
+		dupSnap := parsePrometheusTokenMetrics(`vllm:prompt_tokens_total 10
+vllm:generation_tokens_total 100
+vllm:generation_tokens_total{empty=""} 200
+`)
+		if !dupSnap.OK || !dupSnap.HasPrompt || dupSnap.PromptInvalid {
+			t.Fatalf("prompt should remain valid on gen duplicate: %+v", dupSnap)
+		}
+		if !dupSnap.GenInvalid || dupSnap.HasGen {
+			t.Fatalf("gen should be invalidated on duplicate canonical series: %+v", dupSnap)
+		}
+	})
+
+	t.Run("Finding 3: sample value parsed before optional timestamp and NaN/Inf invalidated", func(t *testing.T) {
+		beforeBody := `vllm:prompt_tokens_total 10 1700000000000
+vllm:generation_tokens_total NaN 1700000000000
+`
+		afterBody := `vllm:prompt_tokens_total 30 1700000005000
+vllm:generation_tokens_total 40000 1700000005000
+`
+		s1 := parsePrometheusTokenMetrics(beforeBody)
+		s2 := parsePrometheusTokenMetrics(afterBody)
+		if !s1.OK || !s1.HasPrompt || s1.PromptTokens != 10 || !s1.GenInvalid || s1.HasGen {
+			t.Fatalf("unexpected stamp before snapshot: %+v", s1)
+		}
+		if !s2.OK || !s2.HasPrompt || s2.PromptTokens != 30 || !s2.HasGen || s2.GenTokens != 40000 {
+			t.Fatalf("unexpected stamp after snapshot: %+v", s2)
+		}
+		u := CollectUsage(
+			TelemetryOpts{Harness: "qwen", Model: "local/qwen"},
+			time.Now().Add(-time.Minute), time.Now(), true,
+			vllmSnapshot{
+				promptTokens: s1.PromptTokens, genTokens: s1.GenTokens,
+				promptSeries: s1.PromptSeries, genSeries: s1.GenSeries,
+				promptInvalid: s1.PromptInvalid, genInvalid: s1.GenInvalid,
+				hasPrompt: s1.HasPrompt, hasGen: s1.HasGen, ok: s1.OK,
+			},
+			vllmSnapshot{
+				promptTokens: s2.PromptTokens, genTokens: s2.GenTokens,
+				promptSeries: s2.PromptSeries, genSeries: s2.GenSeries,
+				promptInvalid: s2.PromptInvalid, genInvalid: s2.GenInvalid,
+				hasPrompt: s2.HasPrompt, hasGen: s2.HasGen, ok: s2.OK,
+			},
+			nil,
+		)
+		if u == nil || u.InputTokens != 20 || u.OutputTokens != 0 || u.TotalTokens != 20 {
+			t.Fatalf("stamp CollectUsage = %+v, want InputTokens=20 OutputTokens=0 TotalTokens=20", u)
+		}
+
+		// Escaped quotes, spaces, braces, commas inside label values + trailing comma + timestamp.
+		esc1 := parsePrometheusTokenMetrics("vllm:generation_tokens_total{model=\"my \\\"test\\\", {a} model\",} 100 1700000000000\r\n")
+		esc2 := parsePrometheusTokenMetrics("vllm:generation_tokens_total{ model = \"my \\\"test\\\", {a} model\" } 250 1700000005000\r\n")
+		if dg, ok := ComputeSnapshotFamilyDelta(esc1, esc2, true); !ok || dg != 150 {
+			t.Fatalf("escaped label + timestamp delta = (%d, %v), want (150, true); s1=%+v s2=%+v", dg, ok, esc1, esc2)
+		}
+
+		// +Inf, -Inf, and extra trailing token invalidate the family.
+		for _, bad := range []string{
+			"vllm:generation_tokens_total +Inf 1700000000000\n",
+			"vllm:generation_tokens_total -Inf\n",
+			"vllm:generation_tokens_total 100 1700000000000 extra\n",
+			"vllm:generation_tokens_total 100 not-a-timestamp\n",
+		} {
+			s := parsePrometheusTokenMetrics(bad)
+			if !s.GenInvalid || s.HasGen {
+				t.Fatalf("expected GenInvalid for %q, got %+v", bad, s)
+			}
+		}
+	})
+
+	t.Run("Finding 4 & 5: relative 3xx redirects and double-leading-slash raw wire preservation", func(t *testing.T) {
+		var mu sync.Mutex
+		var seenURIs []string
+
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		go func() {
+			for {
+				conn, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				go func(c net.Conn) {
+					defer c.Close()
+					br := bufio.NewReader(c)
+					reqLine, err := br.ReadString('\n')
+					if err != nil {
+						return
+					}
+					parts := strings.Fields(reqLine)
+					if len(parts) < 2 {
+						return
+					}
+					reqTarget := parts[1]
+					for {
+						line, err := br.ReadString('\n')
+						if err != nil || strings.TrimRight(line, "\r\n") == "" {
+							break
+						}
+					}
+					mu.Lock()
+					seenURIs = append(seenURIs, reqTarget)
+					mu.Unlock()
+
+					send200 := func(prompt, gen int) {
+						body := fmt.Sprintf("vllm:prompt_tokens_total %d\nvllm:generation_tokens_total %d\n", prompt, gen)
+						fmt.Fprintf(c, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(body), body)
+					}
+					send302 := func(loc string) {
+						fmt.Fprintf(c, "HTTP/1.1 302 Found\r\nLocation: %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", loc)
+					}
+
+					switch reqTarget {
+					case "/tenant/scrape":
+						send302("counters")
+					case "/tenant/counters":
+						send200(20, 100)
+					case "/tenant/sub/scrape":
+						send302("../other/metrics?engine=B")
+					case "/tenant/other/metrics?engine=B":
+						send200(30, 150)
+					case "/tenant/abs":
+						send302("/abs/metrics")
+					case "/abs/metrics":
+						send200(40, 200)
+					case "/tenant/loop":
+						send302("loop")
+					case "/tenant/badscheme":
+						send302("ftp://127.0.0.1/metrics")
+					case "//team|blue%2Ftwo/metrics":
+						send200(20, 100)
+					case "//100%ready%2Fblue/metrics":
+						send200(20, 100)
+					case "//tenant/scrape":
+						send302("counters")
+					case "//tenant/counters":
+						send200(50, 250)
+					default:
+						fmt.Fprintf(c, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+					}
+				}(conn)
+			}
+		}()
+
+		srvURL := "http://" + ln.Addr().String()
+		resetSeen := func() {
+			mu.Lock()
+			seenURIs = nil
+			mu.Unlock()
+		}
+		getSeen := func() []string {
+			mu.Lock()
+			defer mu.Unlock()
+			out := make([]string, len(seenURIs))
+			copy(out, seenURIs)
+			return out
+		}
+
+		// Relative redirect /tenant/scrape -> counters -> /tenant/counters.
+		resetSeen()
+		snap := ScrapeInferenceMetrics(srvURL + "/tenant/scrape")
+		if !snap.OK || snap.PromptTokens != 20 || snap.GenTokens != 100 {
+			t.Fatalf("relative redirect got %+v (uris=%v)", snap, getSeen())
+		}
+		if got := getSeen(); len(got) != 2 || got[0] != "/tenant/scrape" || got[1] != "/tenant/counters" {
+			t.Fatalf("relative redirect URIs = %v, want [/tenant/scrape /tenant/counters]", got)
+		}
+
+		// Parent-dir + query relative redirect.
+		resetSeen()
+		snap = ScrapeInferenceMetrics(srvURL + "/tenant/sub/scrape")
+		if !snap.OK || snap.GenTokens != 150 {
+			t.Fatalf("../other/metrics redirect got %+v (uris=%v)", snap, getSeen())
+		}
+		if got := getSeen(); len(got) != 2 || got[1] != "/tenant/other/metrics?engine=B" {
+			t.Fatalf("../other/metrics URIs = %v", got)
+		}
+
+		// Root-relative redirect.
+		resetSeen()
+		snap = ScrapeInferenceMetrics(srvURL + "/tenant/abs")
+		if !snap.OK || snap.GenTokens != 200 {
+			t.Fatalf("/abs/metrics redirect got %+v (uris=%v)", snap, getSeen())
+		}
+
+		// Redirect loop capped at 10 (11 total requests: initial + 10 hops).
+		resetSeen()
+		snap = ScrapeInferenceMetrics(srvURL + "/tenant/loop")
+		if snap.OK {
+			t.Fatalf("redirect loop should fail, got %+v", snap)
+		}
+		if got := getSeen(); len(got) != 11 {
+			t.Fatalf("redirect loop hit count = %d, want 11 (initial + 10 hops)", len(got))
+		}
+
+		// Non-HTTP redirect scheme rejected.
+		resetSeen()
+		if snap := ScrapeInferenceMetrics(srvURL + "/tenant/badscheme"); snap.OK {
+			t.Fatalf("ftp redirect should be rejected, got %+v", snap)
+		}
+
+		// Finding 5: Double-leading-slash wire preservation (pipe + literal percent).
+		for _, tc := range []struct {
+			base    string
+			wantURI string
+		}{
+			{srvURL + "//team|blue%2Ftwo/v1", "//team|blue%2Ftwo/metrics"},
+			{srvURL + "//100%ready%2Fblue/v1", "//100%ready%2Fblue/metrics"},
+		} {
+			resetSeen()
+			mURL := deriveMetricsURL(tc.base)
+			snap := ScrapeInferenceMetrics(mURL)
+			if !snap.OK || snap.GenTokens != 100 {
+				t.Fatalf("double-slash %q (derived %q) got %+v (uris=%v)", tc.base, mURL, snap, getSeen())
+			}
+			if got := getSeen(); len(got) != 1 || got[0] != tc.wantURI {
+				t.Fatalf("double-slash %q wire URIs = %v, want [%s]", tc.base, got, tc.wantURI)
+			}
+		}
+
+		// Finding 4 + 5 combined: relative 302 redirect FROM a double-leading-slash path.
+		resetSeen()
+		snap = ScrapeInferenceMetrics(srvURL + "//tenant/scrape")
+		if !snap.OK || snap.GenTokens != 250 {
+			t.Fatalf("double-slash redirect got %+v (uris=%v)", snap, getSeen())
+		}
+		if got := getSeen(); len(got) != 2 || got[0] != "//tenant/scrape" || got[1] != "//tenant/counters" {
+			t.Fatalf("double-slash redirect URIs = %v, want [//tenant/scrape //tenant/counters]", got)
+		}
+	})
+
+	t.Run("Finding 6: TrimWHATWGURLSpace and ResolveExplicitMetricsURL preserve trailing U+00A0", func(t *testing.T) {
+		raw := "  http://127.0.0.1:8080/tenant/metrics?q=end\u00A0  "
+		if got := TrimWHATWGURLSpace(raw); got != "http://127.0.0.1:8080/tenant/metrics?q=end\u00A0" {
+			t.Fatalf("TrimWHATWGURLSpace(%q) = %q", raw, got)
+		}
+		if got := CanonicalMetricsURL(raw); got != "http://127.0.0.1:8080/tenant/metrics?q=end%C2%A0" {
+			t.Fatalf("CanonicalMetricsURL(%q) = %q", raw, got)
+		}
+
+		for _, env := range []string{"REALISM_BENCH_METRICS_URL", "REALISM_BENCH_VLLM_METRICS", "LMARK_VLLM_METRICS", "REALISM_VLLM_METRICS"} {
+			t.Setenv(env, "")
+		}
+		t.Setenv("LMARK_VLLM_METRICS", "http://127.0.0.1:8080/tenant/metrics?q=end\u00A0")
+		if got := ResolveExplicitMetricsURL(""); got != "http://127.0.0.1:8080/tenant/metrics?q=end\u00A0" {
+			t.Fatalf("ResolveExplicitMetricsURL(env) = %q, lost trailing U+00A0", got)
+		}
+		if got := CanonicalMetricsURL(ResolveExplicitMetricsURL("")); got != "http://127.0.0.1:8080/tenant/metrics?q=end%C2%A0" {
+			t.Fatalf("CanonicalMetricsURL(env) = %q", got)
+		}
+	})
+}

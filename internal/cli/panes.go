@@ -674,12 +674,12 @@ func childAfterScrapeWindow(t runner.SuiteChildTelemetry) (int64, int64) {
 	return 0, 0
 }
 
-// evaluateClusterSeriesDelta evaluates a single Prometheus counter series (prompt or generation)
-// across an overlapping cluster of children in observation order. It suppresses fallback attribution
+// evaluateClusterSeriesDeltaFloat evaluates a single Prometheus time series across an
+// overlapping cluster of children in observation order. It suppresses fallback attribution
 // (returning 0, false) whenever a baseline/final sample is missing, a causally ordered decrease
-// occurred, a connected cover violates delta conservation, or incomplete-child overlapping boundary
-// samples make ordering uncertain.
-func evaluateClusterSeriesDelta(obs []clusterCounterObs, completeChildDeltaSum float64, allChildrenComplete bool) (int64, bool) {
+// occurred, a connected cover violates delta conservation, or any two observations with
+// differing values have overlapping scrape intervals (making reset vs increase order-dependent).
+func evaluateClusterSeriesDeltaFloat(obs []clusterCounterObs, completeChildDeltaSum float64, allChildrenComplete bool) (float64, bool) {
 	if len(obs) == 0 {
 		return 0, false
 	}
@@ -734,31 +734,60 @@ func evaluateClusterSeriesDelta(obs []clusterCounterObs, completeChildDeltaSum f
 		return 0, false
 	}
 
-	// Rule C: Uncertain baseline/final ordering when any contributing child is incomplete.
-	if !allChildrenComplete && multiChild {
+	// Rule C: Overlapping differing observations make reset vs increase order-dependent
+	// regardless of whether all children completed both scrapes.
+	if multiChild {
 		for i := range obs {
-			if obs[i].isBefore && obs[i].val == minBefore {
-				for j := range obs {
-					if i != j && obs[j].isBefore && obs[j].val > minBefore && obsIntervalsOverlap(obs[i], obs[j]) {
-						return 0, false
-					}
-				}
-			}
-			if !obs[i].isBefore && obs[i].val == maxAfter {
-				for j := range obs {
-					if i != j && !obs[j].isBefore && obs[j].val < maxAfter && obsIntervalsOverlap(obs[i], obs[j]) {
-						return 0, false
-					}
+			for j := i + 1; j < len(obs); j++ {
+				if obs[i].val != obs[j].val && obsIntervalsOverlap(obs[i], obs[j]) {
+					return 0, false
 				}
 			}
 		}
 	}
 
-	delta := int64(math.Round(maxAfter - minBefore))
-	if delta < 0 {
+	delta := maxAfter - minBefore
+	if math.IsNaN(delta) || math.IsInf(delta, 0) || delta < 0 {
 		return 0, false
 	}
 	return delta, true
+}
+
+func evaluateClusterSeriesDelta(obs []clusterCounterObs, completeChildDeltaSum float64, allChildrenComplete bool) (int64, bool) {
+	delta, ok := evaluateClusterSeriesDeltaFloat(obs, completeChildDeltaSum, allChildrenComplete)
+	if !ok {
+		return 0, false
+	}
+	rounded := int64(math.Round(delta))
+	if rounded < 0 {
+		return 0, false
+	}
+	return rounded, true
+}
+
+func telemetrySeriesMap(series map[string]float64, ok, has, invalid bool, scalar float64) map[string]float64 {
+	if !ok || invalid || !has {
+		return nil
+	}
+	if len(series) > 0 {
+		return series
+	}
+	if math.IsNaN(scalar) || math.IsInf(scalar, 0) {
+		return nil
+	}
+	return map[string]float64{"": scalar}
+}
+
+func sameSeriesKeySet(ref map[string]struct{}, m map[string]float64) bool {
+	if len(ref) != len(m) {
+		return false
+	}
+	for k := range m {
+		if _, ok := ref[k]; !ok {
+			return false
+		}
+	}
+	return true
 }
 
 func collectClusterSeriesDelta(children []parallelChildTelemetryState, cluster []int, isGen bool) int64 {
@@ -766,53 +795,92 @@ func collectClusterSeriesDelta(children []parallelChildTelemetryState, cluster [
 		startNS int64
 		endNS   int64
 	}
-	obs := make([]clusterCounterObs, 0, len(cluster)*2)
+	type childFamilySnap struct {
+		idx       int
+		hasBefore bool
+		hasAfter  bool
+		bStart    int64
+		bEnd      int64
+		aStart    int64
+		aEnd      int64
+		bSeries   map[string]float64
+		aSeries   map[string]float64
+	}
+
+	snaps := make([]childFamilySnap, 0, len(cluster))
 	spans := make([]childSpan, 0, len(cluster))
-	allContributingComplete := true
-	var completeDeltaSum float64
+	var (
+		refKeys                 map[string]struct{}
+		hasAnyBefore            bool
+		hasAnyAfter             bool
+		allContributingComplete = true
+	)
 
 	for _, idx := range cluster {
 		t := children[idx].telemetry
-		var hasBefore, hasAfter bool
-		var beforeVal, afterVal float64
+		var (
+			beforeInvalid, afterInvalid bool
+			bSeries, aSeries            map[string]float64
+		)
 		if isGen {
-			hasBefore = t.MetricsBeforeOK && t.MetricsBeforeHasGen
-			hasAfter = t.MetricsAfterOK && t.MetricsAfterHasGen
-			beforeVal = t.MetricsBeforeGen
-			afterVal = t.MetricsAfterGen
+			beforeInvalid = t.MetricsBeforeOK && t.MetricsBeforeGenInvalid
+			afterInvalid = t.MetricsAfterOK && t.MetricsAfterGenInvalid
+			bSeries = telemetrySeriesMap(t.MetricsBeforeGenSeries, t.MetricsBeforeOK, t.MetricsBeforeHasGen, t.MetricsBeforeGenInvalid, t.MetricsBeforeGen)
+			aSeries = telemetrySeriesMap(t.MetricsAfterGenSeries, t.MetricsAfterOK, t.MetricsAfterHasGen, t.MetricsAfterGenInvalid, t.MetricsAfterGen)
 		} else {
-			hasBefore = t.MetricsBeforeOK && t.MetricsBeforeHasPrompt
-			hasAfter = t.MetricsAfterOK && t.MetricsAfterHasPrompt
-			beforeVal = t.MetricsBeforePrompt
-			afterVal = t.MetricsAfterPrompt
+			beforeInvalid = t.MetricsBeforeOK && t.MetricsBeforePromptInvalid
+			afterInvalid = t.MetricsAfterOK && t.MetricsAfterPromptInvalid
+			bSeries = telemetrySeriesMap(t.MetricsBeforePromptSeries, t.MetricsBeforeOK, t.MetricsBeforeHasPrompt, t.MetricsBeforePromptInvalid, t.MetricsBeforePrompt)
+			aSeries = telemetrySeriesMap(t.MetricsAfterPromptSeries, t.MetricsAfterOK, t.MetricsAfterHasPrompt, t.MetricsAfterPromptInvalid, t.MetricsAfterPrompt)
+		}
+		if beforeInvalid || afterInvalid {
+			return 0
+		}
+		hasBefore := len(bSeries) > 0
+		hasAfter := len(aSeries) > 0
+		// A successful Prometheus scrape that omitted this counter family observed an empty
+		// series set, which cannot safely match a non-empty series set.
+		if (t.MetricsBeforeOK && !hasBefore) || (t.MetricsAfterOK && !hasAfter) {
+			return 0
 		}
 		if !hasBefore && !hasAfter {
 			continue
 		}
+
+		for _, m := range []map[string]float64{bSeries, aSeries} {
+			if len(m) == 0 {
+				continue
+			}
+			if refKeys == nil {
+				refKeys = make(map[string]struct{}, len(m))
+				for k := range m {
+					refKeys[k] = struct{}{}
+				}
+			} else if !sameSeriesKeySet(refKeys, m) {
+				return 0
+			}
+		}
+
 		bStart, bEnd := childBeforeScrapeWindow(t)
 		aStart, aEnd := childAfterScrapeWindow(t)
 		if hasBefore {
-			obs = append(obs, clusterCounterObs{
-				startNS:  bStart,
-				endNS:    bEnd,
-				val:      beforeVal,
-				isBefore: true,
-				childIdx: idx,
-			})
+			hasAnyBefore = true
 		}
 		if hasAfter {
-			obs = append(obs, clusterCounterObs{
-				startNS:  aStart,
-				endNS:    aEnd,
-				val:      afterVal,
-				isBefore: false,
-				childIdx: idx,
-			})
+			hasAnyAfter = true
 		}
+		snaps = append(snaps, childFamilySnap{
+			idx:       idx,
+			hasBefore: hasBefore,
+			hasAfter:  hasAfter,
+			bStart:    bStart,
+			bEnd:      bEnd,
+			aStart:    aStart,
+			aEnd:      aEnd,
+			bSeries:   bSeries,
+			aSeries:   aSeries,
+		})
 		if hasBefore && hasAfter {
-			if afterVal >= beforeVal {
-				completeDeltaSum += afterVal - beforeVal
-			}
 			spanStart := bStart
 			if spanStart <= 0 {
 				spanStart = t.MetricsStartUnixNS
@@ -825,6 +893,10 @@ func collectClusterSeriesDelta(children []parallelChildTelemetryState, cluster [
 		} else {
 			allContributingComplete = false
 		}
+	}
+
+	if len(refKeys) == 0 || !hasAnyBefore || !hasAnyAfter {
+		return 0
 	}
 
 	connectedComplete := allContributingComplete && len(spans) > 0
@@ -851,11 +923,53 @@ func collectClusterSeriesDelta(children []parallelChildTelemetryState, cluster [
 		}
 	}
 
-	delta, ok := evaluateClusterSeriesDelta(obs, completeDeltaSum, connectedComplete)
-	if !ok {
+	seriesKeys := make([]string, 0, len(refKeys))
+	for k := range refKeys {
+		seriesKeys = append(seriesKeys, k)
+	}
+	sort.Strings(seriesKeys)
+
+	var totalDelta float64
+	for _, key := range seriesKeys {
+		obs := make([]clusterCounterObs, 0, len(snaps)*2)
+		var completeDeltaSum float64
+		for _, sn := range snaps {
+			if sn.hasBefore {
+				obs = append(obs, clusterCounterObs{
+					startNS:  sn.bStart,
+					endNS:    sn.bEnd,
+					val:      sn.bSeries[key],
+					isBefore: true,
+					childIdx: sn.idx,
+				})
+			}
+			if sn.hasAfter {
+				obs = append(obs, clusterCounterObs{
+					startNS:  sn.aStart,
+					endNS:    sn.aEnd,
+					val:      sn.aSeries[key],
+					isBefore: false,
+					childIdx: sn.idx,
+				})
+			}
+			if sn.hasBefore && sn.hasAfter {
+				bv := sn.bSeries[key]
+				av := sn.aSeries[key]
+				if av >= bv {
+					completeDeltaSum += av - bv
+				}
+			}
+		}
+		d, ok := evaluateClusterSeriesDeltaFloat(obs, completeDeltaSum, connectedComplete)
+		if !ok {
+			return 0
+		}
+		totalDelta += d
+	}
+	if math.IsNaN(totalDelta) || math.IsInf(totalDelta, 0) || totalDelta < 0 {
 		return 0
 	}
-	return delta
+	return int64(math.Round(totalDelta))
 }
 // deduplicateIndependentCounterClusters groups unmatched local children that scraped an
 // independent Prometheus counter by canonical URL, partitions each counter's runs into
@@ -1263,17 +1377,11 @@ func RunHeadlessParallelSuite(ctx context.Context, sceneIDs []string, opts Suite
 		}
 	}
 	var deltaPrompt, deltaGen int64
-	if metricsBefore.OK && metricsAfter.OK {
-		if metricsBefore.HasPrompt && metricsAfter.HasPrompt && metricsAfter.PromptTokens >= metricsBefore.PromptTokens {
-			if dp := int64(math.Round(metricsAfter.PromptTokens - metricsBefore.PromptTokens)); dp > 0 {
-				deltaPrompt = dp
-			}
-		}
-		if metricsBefore.HasGen && metricsAfter.HasGen && metricsAfter.GenTokens >= metricsBefore.GenTokens {
-			if dg := int64(math.Round(metricsAfter.GenTokens - metricsBefore.GenTokens)); dg > 0 {
-				deltaGen = dg
-			}
-		}
+	if dp, ok := runner.ComputeSnapshotFamilyDelta(metricsBefore, metricsAfter, false); ok && dp > 0 {
+		deltaPrompt = dp
+	}
+	if dg, ok := runner.ComputeSnapshotFamilyDelta(metricsBefore, metricsAfter, true); ok && dg > 0 {
+		deltaGen = dg
 	}
 
 	energyAlloc := make([]int64, len(results))

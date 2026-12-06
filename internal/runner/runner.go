@@ -26,29 +26,37 @@ import (
 // child worker to <suiteDir>/<scene>.telemetry.json for its parent orchestrator.
 // None of these fields are ever persisted into meta.json, <scene>.json, or suite.json.
 type SuiteChildTelemetry struct {
-	SuiteMetricsMatched     bool    `json:"suite_metrics_matched"`
-	MetricsURL              string  `json:"metrics_url,omitempty"`
-	MetricsBeforeOK         bool    `json:"metrics_before_ok,omitempty"`
-	MetricsAfterOK          bool    `json:"metrics_after_ok,omitempty"`
-	MetricsBeforeHasPrompt  bool    `json:"metrics_before_has_prompt,omitempty"`
-	MetricsBeforeHasGen     bool    `json:"metrics_before_has_gen,omitempty"`
-	MetricsAfterHasPrompt   bool    `json:"metrics_after_has_prompt,omitempty"`
-	MetricsAfterHasGen      bool    `json:"metrics_after_has_gen,omitempty"`
-	MetricsBeforePrompt     float64 `json:"metrics_before_prompt,omitempty"`
-	MetricsBeforeGen        float64 `json:"metrics_before_gen,omitempty"`
-	MetricsAfterPrompt      float64 `json:"metrics_after_prompt,omitempty"`
-	MetricsAfterGen         float64 `json:"metrics_after_gen,omitempty"`
-	MetricsStartUnixNS      int64   `json:"metrics_start_unix_ns,omitempty"`
-	MetricsEndUnixNS        int64   `json:"metrics_end_unix_ns,omitempty"`
-	MetricsBeforeStartNS    int64   `json:"metrics_before_start_unix_ns,omitempty"`
-	MetricsBeforeEndNS      int64   `json:"metrics_before_end_unix_ns,omitempty"`
-	MetricsAfterStartNS     int64   `json:"metrics_after_start_unix_ns,omitempty"`
-	MetricsAfterEndNS       int64   `json:"metrics_after_end_unix_ns,omitempty"`
-	DirectInputTokens       int64   `json:"direct_input_tokens,omitempty"`
-	DirectCachedInputTokens int64   `json:"direct_cached_input_tokens,omitempty"`
-	DirectOutputTokens      int64   `json:"direct_output_tokens,omitempty"`
-	DirectTotalTokens       int64   `json:"direct_total_tokens,omitempty"`
-	UsedMetricsFallback     bool    `json:"used_metrics_fallback,omitempty"`
+	SuiteMetricsMatched        bool               `json:"suite_metrics_matched"`
+	MetricsURL                 string             `json:"metrics_url,omitempty"`
+	MetricsBeforeOK            bool               `json:"metrics_before_ok,omitempty"`
+	MetricsAfterOK             bool               `json:"metrics_after_ok,omitempty"`
+	MetricsBeforeHasPrompt     bool               `json:"metrics_before_has_prompt,omitempty"`
+	MetricsBeforeHasGen        bool               `json:"metrics_before_has_gen,omitempty"`
+	MetricsAfterHasPrompt      bool               `json:"metrics_after_has_prompt,omitempty"`
+	MetricsAfterHasGen         bool               `json:"metrics_after_has_gen,omitempty"`
+	MetricsBeforePromptInvalid bool               `json:"metrics_before_prompt_invalid,omitempty"`
+	MetricsBeforeGenInvalid    bool               `json:"metrics_before_gen_invalid,omitempty"`
+	MetricsAfterPromptInvalid  bool               `json:"metrics_after_prompt_invalid,omitempty"`
+	MetricsAfterGenInvalid     bool               `json:"metrics_after_gen_invalid,omitempty"`
+	MetricsBeforePrompt        float64            `json:"metrics_before_prompt,omitempty"`
+	MetricsBeforeGen           float64            `json:"metrics_before_gen,omitempty"`
+	MetricsAfterPrompt         float64            `json:"metrics_after_prompt,omitempty"`
+	MetricsAfterGen            float64            `json:"metrics_after_gen,omitempty"`
+	MetricsBeforePromptSeries  map[string]float64 `json:"metrics_before_prompt_series,omitempty"`
+	MetricsBeforeGenSeries     map[string]float64 `json:"metrics_before_gen_series,omitempty"`
+	MetricsAfterPromptSeries   map[string]float64 `json:"metrics_after_prompt_series,omitempty"`
+	MetricsAfterGenSeries      map[string]float64 `json:"metrics_after_gen_series,omitempty"`
+	MetricsStartUnixNS         int64              `json:"metrics_start_unix_ns,omitempty"`
+	MetricsEndUnixNS           int64              `json:"metrics_end_unix_ns,omitempty"`
+	MetricsBeforeStartNS       int64              `json:"metrics_before_start_unix_ns,omitempty"`
+	MetricsBeforeEndNS         int64              `json:"metrics_before_end_unix_ns,omitempty"`
+	MetricsAfterStartNS        int64              `json:"metrics_after_start_unix_ns,omitempty"`
+	MetricsAfterEndNS          int64              `json:"metrics_after_end_unix_ns,omitempty"`
+	DirectInputTokens          int64              `json:"direct_input_tokens,omitempty"`
+	DirectCachedInputTokens    int64              `json:"direct_cached_input_tokens,omitempty"`
+	DirectOutputTokens         int64              `json:"direct_output_tokens,omitempty"`
+	DirectTotalTokens          int64              `json:"direct_total_tokens,omitempty"`
+	UsedMetricsFallback        bool               `json:"used_metrics_fallback,omitempty"`
 }
 
 type RunRequest struct {
@@ -411,30 +419,56 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 		}
 		beforeOK := !skipChildMetrics && scrapedURL != "" && vllmBefore.ok
 		afterOK := !skipChildMetrics && scrapedURL != "" && vllmAfter.ok
+		var (
+			beforePromptSeries map[string]float64
+			beforeGenSeries    map[string]float64
+			afterPromptSeries  map[string]float64
+			afterGenSeries     map[string]float64
+		)
+		if beforeOK && vllmBefore.hasPrompt {
+			beforePromptSeries = cloneSeriesMap(vllmBefore.promptSeries)
+		}
+		if beforeOK && vllmBefore.hasGen {
+			beforeGenSeries = cloneSeriesMap(vllmBefore.genSeries)
+		}
+		if afterOK && vllmAfter.hasPrompt {
+			afterPromptSeries = cloneSeriesMap(vllmAfter.promptSeries)
+		}
+		if afterOK && vllmAfter.hasGen {
+			afterGenSeries = cloneSeriesMap(vllmAfter.genSeries)
+		}
 		*req.SuiteTelemetry = SuiteChildTelemetry{
-			SuiteMetricsMatched:     suiteMetricsMatched,
-			MetricsURL:              scrapedURL,
-			MetricsBeforeOK:         beforeOK,
-			MetricsAfterOK:          afterOK,
-			MetricsBeforeHasPrompt:  beforeOK && vllmBefore.hasPrompt,
-			MetricsBeforeHasGen:     beforeOK && vllmBefore.hasGen,
-			MetricsAfterHasPrompt:   afterOK && vllmAfter.hasPrompt,
-			MetricsAfterHasGen:      afterOK && vllmAfter.hasGen,
-			MetricsBeforePrompt:     vllmBefore.promptTokens,
-			MetricsBeforeGen:        vllmBefore.genTokens,
-			MetricsAfterPrompt:      vllmAfter.promptTokens,
-			MetricsAfterGen:         vllmAfter.genTokens,
-			MetricsStartUnixNS:      metricsStartNS,
-			MetricsEndUnixNS:        metricsEndNS,
-			MetricsBeforeStartNS:    metricsBeforeStartNS,
-			MetricsBeforeEndNS:      metricsBeforeEndNS,
-			MetricsAfterStartNS:     metricsAfterStartNS,
-			MetricsAfterEndNS:       metricsAfterEndNS,
-			DirectInputTokens:       directMeta.directInputTokens,
-			DirectCachedInputTokens: directMeta.directCachedInputTokens,
-			DirectOutputTokens:      directMeta.directOutputTokens,
-			DirectTotalTokens:       directMeta.directTotalTokens,
-			UsedMetricsFallback:     directMeta.usedMetricsFallback,
+			SuiteMetricsMatched:        suiteMetricsMatched,
+			MetricsURL:                 scrapedURL,
+			MetricsBeforeOK:            beforeOK,
+			MetricsAfterOK:             afterOK,
+			MetricsBeforeHasPrompt:     beforeOK && vllmBefore.hasPrompt,
+			MetricsBeforeHasGen:        beforeOK && vllmBefore.hasGen,
+			MetricsAfterHasPrompt:      afterOK && vllmAfter.hasPrompt,
+			MetricsAfterHasGen:         afterOK && vllmAfter.hasGen,
+			MetricsBeforePromptInvalid: beforeOK && vllmBefore.promptInvalid,
+			MetricsBeforeGenInvalid:    beforeOK && vllmBefore.genInvalid,
+			MetricsAfterPromptInvalid:  afterOK && vllmAfter.promptInvalid,
+			MetricsAfterGenInvalid:     afterOK && vllmAfter.genInvalid,
+			MetricsBeforePrompt:        vllmBefore.promptTokens,
+			MetricsBeforeGen:           vllmBefore.genTokens,
+			MetricsAfterPrompt:         vllmAfter.promptTokens,
+			MetricsAfterGen:            vllmAfter.genTokens,
+			MetricsBeforePromptSeries:  beforePromptSeries,
+			MetricsBeforeGenSeries:     beforeGenSeries,
+			MetricsAfterPromptSeries:   afterPromptSeries,
+			MetricsAfterGenSeries:      afterGenSeries,
+			MetricsStartUnixNS:         metricsStartNS,
+			MetricsEndUnixNS:           metricsEndNS,
+			MetricsBeforeStartNS:       metricsBeforeStartNS,
+			MetricsBeforeEndNS:         metricsBeforeEndNS,
+			MetricsAfterStartNS:        metricsAfterStartNS,
+			MetricsAfterEndNS:          metricsAfterEndNS,
+			DirectInputTokens:          directMeta.directInputTokens,
+			DirectCachedInputTokens:    directMeta.directCachedInputTokens,
+			DirectOutputTokens:         directMeta.directOutputTokens,
+			DirectTotalTokens:          directMeta.directTotalTokens,
+			UsedMetricsFallback:        directMeta.usedMetricsFallback,
 		}
 	}
 
