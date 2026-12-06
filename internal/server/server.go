@@ -124,9 +124,10 @@ func (s *Server) Handler() http.Handler {
 	return withCORS(mux)
 }
 
-// publicBundle returns a sanitized copy of b for HTTP responses: host-neutral meta and the
-// run's public ID projected into meta.id, eval.run_id and judge.run_id. b itself, and the
-// eval and judge reports it points to, are never mutated.
+// publicBundle returns a sanitized copy of b for HTTP responses: host-neutral meta, the run's
+// public ID projected into meta.id, eval.run_id and judge.run_id, and the same path-free
+// failure summary the leaderboard shows in eval.failure_reason. b itself, and the eval and
+// judge reports it points to, are never mutated.
 func publicBundle(b *runstore.RunBundle) *runstore.RunBundle {
 	if b == nil {
 		return nil
@@ -138,6 +139,9 @@ func publicBundle(b *runstore.RunBundle) *runstore.RunBundle {
 	if cp.Eval != nil {
 		ev := *cp.Eval
 		ev.RunID = pubID
+		if !b.Eval.Passed || b.Eval.FailureReason != "" {
+			ev.FailureReason = summarizePublicFailure(b.Eval)
+		}
 		cp.Eval = &ev
 	}
 	if cp.Judge != nil {
@@ -810,13 +814,13 @@ type SceneScore struct {
 const maxFailureReasonLen = 140
 
 // Public failure-summary patterns. Evaluator operation failures (serve, build, install,
-// tests, Chrome, video capture, rail.json, browser eval, config files) collapse to a fixed
-// operation summary before any free text is examined, so subprocess commands and output never
-// reach the public. Remaining free text has URLs and numeric ratios shielded behind \x00
-// placeholders, then every quoted or absolute path (Go path errors, UNC and Windows drive
-// paths with spaces or parentheses, Unix and home roots, file: URLs) becomes "<path>". No path
-// pattern can match \x00, so shielded URLs and ratios are never consumed. A final check falls
-// back to a generic summary if any path marker survives.
+// tests, Chrome, video capture, rail.json, browser eval, config files, the off-rail camera
+// probe) collapse to a fixed operation summary before any free text is examined, so subprocess
+// commands and output never reach the public. In the remaining free text only HTTP(S) URLs and
+// numeric ratios are shielded behind \x00 placeholders, and a Go path error
+// ("stat <path>: <err>") has its path replaced. If any path marker is then left in the
+// unshielded text (a "/", "\", "file:", "~/" or drive letter), the reason is not published:
+// only the operation-level fallback is, so no fragment of an ambiguous path can ever leak.
 var (
 	failureServeTimeout   = regexp.MustCompile(`^serve did not reach HTTP 200\s*(?:\(status=(-?\d+))?`)
 	failureServeOp        = regexp.MustCompile(`^(?:start serve|pick port|serve failed)\s*(?::|$)`)
@@ -826,20 +830,16 @@ var (
 	failureVideoCapture   = regexp.MustCompile(`^video capture failed\s*(?::|$)`)
 	failureParseRail      = regexp.MustCompile(`^parse rail\.json\s*(?::|$)`)
 	failureBrowserEval    = regexp.MustCompile(`^browser eval error\s*(?::|$)`)
+	failureCameraProbe    = regexp.MustCompile(`^off-rail setCamera/getCamera probe failed\s*(?::|$)`)
 	failureConfigFile     = regexp.MustCompile(`(?i)\b(?:lmark|realism)\.json\b`)
 	failureMissingPattern = regexp.MustCompile(`(?i)no such file|cannot find the (?:file|path)|does not exist`)
 	failurePagePrefix     = regexp.MustCompile(`^(?:uncaught )?page error\b`)
 	failureConsolePrefix  = regexp.MustCompile(`^console error\b`)
 
-	failureURLPattern  = regexp.MustCompile(`https?://[^\s"'<>\x00]+`)
-	failureRatio       = regexp.MustCompile(`\b\d+\s*/\s*\d+\b`)
-	failureQuoted      = regexp.MustCompile(`(^|[^\w])("[^"\r\n]*"|'[^'\r\n]*')`)
-	failureFileURL     = regexp.MustCompile(`(?i)\bfile:/+[^\s"'<>\x00]*`)
-	failureGoPathErr   = regexp.MustCompile(`(open|stat|lstat|read|readdir|chdir|mkdir|remove|rename|create)\s+((?:[A-Za-z]:[\\/]|\\\\|~/|/)[^:\r\n\x00]+)`)
-	failureUNCPath     = regexp.MustCompile(`\\\\[^\\\r\n"'<>|:,\[\]\x00]+\\[^:\r\n"'<>|,;\[\]\x00]+`)
-	failureWindowsPath = regexp.MustCompile(`\b[A-Za-z]:[\\/][^:\r\n"'<>|,;\[\]\x00]+`)
-	failureUnixPath    = regexp.MustCompile(`(^|[^\w./~:-])(?:/[A-Za-z0-9._-]+(?:/[^\s"'<>|:;,()\[\]\x00]*)*|~/[^\s"'<>|:;,()\[\]\x00]*)`)
-	failureResidual    = regexp.MustCompile(`\\|:/|~/|(?:^|[^\w./~:-])/[A-Za-z0-9._-]`)
+	failureURLPattern = regexp.MustCompile(`\bhttps?://[^\s"'<>\x00]+`)
+	failureRatio      = regexp.MustCompile(`\b\d+\s*/\s*\d+\b`)
+	failureGoPathErr  = regexp.MustCompile(`\b(open|stat|lstat|read|readdir|chdir|mkdir|remove|rename|create)\s+(?:[A-Za-z]:[\\/]|\\\\|~/|/)[^:\r\n\x00]+:(\s|$)`)
+	failureUnsafe     = regexp.MustCompile(`(?i)file:|[/\\]|~/|(?:^|[^A-Za-z0-9_])[A-Za-z]:`)
 )
 
 // summarizePublicFailure builds a single-line, path-free failure summary for public scene
@@ -902,6 +902,8 @@ func publicOperationFailure(reason string) (string, bool) {
 		return "invalid rail.json", true
 	case failureBrowserEval.MatchString(reason):
 		return "browser eval error", true
+	case failureCameraProbe.MatchString(reason):
+		return "off-rail setCamera/getCamera probe failed", true
 	}
 	if failureConfigFile.MatchString(reason) {
 		if failureMissingPattern.MatchString(reason) {
@@ -936,16 +938,10 @@ func shieldRatios(text string, ratios *[]string) string {
 	return b.String()
 }
 
-// replaceKeepTrailingSpace replaces every match of re with repl, keeping any whitespace the
-// match swallowed at its end (a path with spaces may run into the following word).
-func replaceKeepTrailingSpace(re *regexp.Regexp, text, repl string) string {
-	return re.ReplaceAllStringFunc(text, func(m string) string {
-		return repl + m[len(strings.TrimRight(m, " \t")):]
-	})
-}
-
 // sanitizeFailureText scrubs a free-text eval failure reason for public display, then
 // collapses it to one line of at most maxFailureReasonLen runes, ending in "…" when cut.
+// Beyond shielded URLs and ratios and Go path errors, any path marker left in the text makes
+// it return the operation-level fallback instead of attempting partial path redaction.
 func sanitizeFailureText(reason string) string {
 	reason = strings.TrimSpace(strings.ReplaceAll(reason, "\x00", ""))
 	if summary, ok := publicOperationFailure(reason); ok {
@@ -965,21 +961,9 @@ func sanitizeFailureText(reason string) string {
 		return fmt.Sprintf("\x00U%d\x00", len(urls)-1)
 	})
 	reason = shieldRatios(reason, &ratios)
-	reason = failureQuoted.ReplaceAllStringFunc(reason, func(q string) string {
-		sub := failureQuoted.FindStringSubmatch(q)
-		if strings.ContainsAny(sub[2][1:len(sub[2])-1], `/\`) {
-			return sub[1] + `"<path>"`
-		}
-		return q
-	})
-	reason = failureFileURL.ReplaceAllString(reason, "<path>")
-	reason = failureGoPathErr.ReplaceAllString(reason, "${1} <path>")
-	reason = replaceKeepTrailingSpace(failureUNCPath, reason, "<path>")
-	reason = replaceKeepTrailingSpace(failureWindowsPath, reason, "<path>")
-	reason = failureUnixPath.ReplaceAllString(reason, "${1}<path>")
-	// Final safety net: any surviving backslash, drive or scheme separator, home or root path
-	// marker means a path end was ambiguous, so publish only the generic summary.
-	if failureResidual.MatchString(reason) {
+	reason = failureGoPathErr.ReplaceAllString(reason, "${1} <path>:${2}")
+	// Strict invariant: the unshielded text must hold no path marker at all.
+	if failureUnsafe.MatchString(reason) {
 		return fallback
 	}
 	for i, u := range urls {
@@ -3032,7 +3016,7 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":     true,
-			"run_id": b.Meta.ID,
+			"run_id": runstore.PublicRunID(b.Meta),
 			"recipe": b.Meta.Recipe,
 		})
 		return
@@ -3069,10 +3053,14 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}
+		// The stored report keeps the raw run ID; the response projects the public one.
+		pubID := runstore.PublicRunID(b.Meta)
+		jrOut := jr
+		jrOut.RunID = pubID
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":     true,
-			"run_id": b.Meta.ID,
-			"judge":  jr,
+			"run_id": pubID,
+			"judge":  jrOut,
 		})
 		return
 	}
@@ -3204,30 +3192,45 @@ func (s *Server) handleMedia(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid media path")
 		return
 	}
-	fp := filepath.Join(s.opts.Store.RunsDir(), filepath.FromSlash(rel))
-	if st, err := os.Stat(fp); err != nil || st.IsDir() {
-		// Not a stored path: resolve "<task>/<public-run-id>/<asset>" to the run's directory.
-		parts := strings.SplitN(strings.Trim(rel, "/"), "/", 3)
-		if len(parts) != 3 || parts[2] == "" {
-			writeErr(w, http.StatusNotFound, "media not found")
-			return
-		}
-		b, lerr := s.loadRun(parts[0] + "/" + parts[1])
-		if lerr != nil {
-			writeErr(w, http.StatusNotFound, "media not found")
-			return
-		}
-		fp = filepath.Join(b.Dir, filepath.FromSlash(parts[2]))
-		if relp, rerr := filepath.Rel(b.Dir, fp); rerr != nil || relp == "." || strings.HasPrefix(relp, "..") {
-			writeErr(w, http.StatusBadRequest, "invalid media path")
-			return
-		}
-		if st, err := os.Stat(fp); err != nil || st.IsDir() {
-			writeErr(w, http.StatusNotFound, "media not found")
-			return
-		}
+	if serveRootFile(w, r, s.opts.Store.RunsDir(), rel) {
+		return
 	}
-	http.ServeFile(w, r, fp)
+	// Not a stored path: resolve "<task>/<public-run-id>/<asset>" to the run's directory.
+	parts := strings.SplitN(strings.Trim(rel, "/"), "/", 3)
+	if len(parts) != 3 || parts[2] == "" {
+		writeErr(w, http.StatusNotFound, "media not found")
+		return
+	}
+	b, err := s.loadRun(parts[0] + "/" + parts[1])
+	if err != nil || !serveRootFile(w, r, b.Dir, parts[2]) {
+		writeErr(w, http.StatusNotFound, "media not found")
+	}
+}
+
+// serveRootFile serves relPath from inside baseDir through an os.Root, which confines the
+// lookup at the OS level: "..", absolute paths and symlinks resolving outside baseDir are
+// refused. It reports false, writing nothing, when the file cannot be opened or is a directory.
+func serveRootFile(w http.ResponseWriter, r *http.Request, baseDir, relPath string) bool {
+	relPath = strings.Trim(relPath, "/")
+	if relPath == "" {
+		return false
+	}
+	root, err := os.OpenRoot(baseDir)
+	if err != nil {
+		return false
+	}
+	defer root.Close()
+	f, err := root.Open(filepath.FromSlash(relPath))
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || st.IsDir() {
+		return false
+	}
+	http.ServeContent(w, r, st.Name(), st.ModTime(), f)
+	return true
 }
 
 func (s *Server) spaHandler() http.Handler {

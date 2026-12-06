@@ -393,7 +393,7 @@ func TestPublicRunIDHidesPreUpgradeHostSlugs(t *testing.T) {
 	pre := RunMeta{ID: "r-rain-window/20261205-223208_manual_test-rack-weights", Task: "r-rain-window",
 		Model: "local/route", Recipe: &RecipeInfo{ID: "rack/w", Model: "test-rack/Weights"}}
 	pub := PublicRunID(pre)
-	if !strings.HasPrefix(pub, "r-rain-window/20261205-223208_manual_local-weights-") || strings.Contains(pub, "test-rack") || len(pub) != len("r-rain-window/20261205-223208_manual_local-weights-")+6 {
+	if !strings.HasPrefix(pub, "r-rain-window/20261205-223208_manual_run-") || strings.Contains(pub, "test-rack") || len(pub) != len("r-rain-window/20261205-223208_manual_run-")+10 {
 		t.Fatalf("PublicRunID = %q", pub)
 	}
 	if PublicRunID(pre) != pub {
@@ -405,8 +405,19 @@ func TestPublicRunIDHidesPreUpgradeHostSlugs(t *testing.T) {
 		t.Fatalf("PublicRunID(sanitized) = %q, want %q", PublicRunID(sm), pub)
 	}
 
+	// The alias depends only on the immutable stored ID: updating the recipe (as PATCH /recipe
+	// does) never changes a published public ID.
+	for _, model := range []string{"Qwen/Weights", "local/Other", "", "test-rack/Weights", "openai/gpt-6"} {
+		patched := pre
+		patched.Recipe = &RecipeInfo{ID: "rack/w", Model: model, HardwareGPUs: "1x GPU"}
+		patched.Recipe = SanitizeMetaForPublic(patched).Recipe
+		if got := PublicRunID(patched); got != pub {
+			t.Fatalf("PublicRunID after recipe model %q = %q, want %q", model, got, pub)
+		}
+	}
+
 	hidden := RunMeta{ID: "r-rain-window/20261101-101010_omp_ryzen-qwen-qwen4-35b-a3b", Model: "ryzen/Qwen/Qwen4-35B-A3B", Usage: &UsageInfo{IsLocal: true}}
-	if got := PublicRunID(hidden); strings.Contains(got, "ryzen") || !strings.Contains(got, "_omp_qwen-qwen4-35b-a3b-") {
+	if got := PublicRunID(hidden); strings.Contains(got, "ryzen") || !strings.Contains(got, "_omp_run-") {
 		t.Fatalf("PublicRunID(hidden) = %q", got)
 	}
 	knownButPrivate := RunMeta{ID: "t/20261101-101010_omp_local-ryzen-weights", Model: "local/route", Recipe: &RecipeInfo{Model: "ryzen/Weights"}}

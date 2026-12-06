@@ -321,62 +321,67 @@ func slugHasToken(slug, tok string) bool {
 // PublicRunID returns the host-neutral identifier under which a run is published. Run IDs
 // minted before host-alias stripping embed the raw model slug (e.g.
 // "r-rain-window/20261205-223208_manual_test-rack-weights"); such an ID is rewritten to
-// "<task>/<ts>_<harness>_<public-model-slug>-<sha256(id)[:6]>". IDs that already carry the
-// public model slug (every ID minted by the current runner and server), that start with a known
-// public provider/runtime prefix and contain no private segment of the declared models, or that
-// are not runner-shaped at all, are returned unchanged. The mapping is deterministic, so the
-// server resolves a public ID back to its run by recomputing it over the task's runs.
+// "<task>/<ts>_<harness>_run-<sha256(id)[:10]>". The alias is derived from the immutable stored
+// ID alone, never from the mutable recipe, so a published link survives PATCH /recipe and
+// PATCH /judge. An ID is returned unchanged only when its slug is already host-neutral: it
+// equals the public model slug (optionally with a "-N" collision suffix), as every ID minted by
+// the current runner and server does, or it starts with a known public provider/runtime prefix;
+// and in either case it carries no segment of the declared models that the public identity
+// dropped as a private host alias. IDs that are not runner-shaped are returned unchanged. The
+// mapping is deterministic, so the server resolves a public ID back to its run by recomputing
+// it over the task's runs.
 func PublicRunID(m RunMeta) string {
 	sm := runnerRunIDPattern.FindStringSubmatch(m.ID)
 	if sm == nil {
 		return m.ID
 	}
 	task, ts, harness, modelSlug := sm[1], sm[2], sm[3], sm[4]
-	pub := m.PublicModel()
-	pubSlug := cleanSlug(pub)
-	if modelSlug == pubSlug {
-		return m.ID
-	}
-	if collision := strings.TrimPrefix(modelSlug, pubSlug+"-"); collision != modelSlug && collision != "" && strings.Trim(collision, "0123456789") == "" {
-		return m.ID
-	}
-	public := false
-	for _, p := range knownPublicSlugPrefixes {
-		if modelSlug == p || strings.HasPrefix(modelSlug, p+"-") {
-			public = true
-			break
-		}
-	}
-	if public {
-		// A known public prefix still hides a private alias when the slug carries any segment
-		// of the declared models that the public identity dropped (e.g. "local-ryzen-weights").
-		pubParts := map[string]bool{}
-		for _, p := range splitModelParts(pub) {
-			pubParts[strings.ToLower(p)] = true
-		}
-		raw := []string{m.Model}
-		if m.Recipe != nil {
-			raw = append(raw, m.Recipe.Model)
-		}
-	scan:
-		for _, r := range raw {
-			for _, p := range splitModelParts(r) {
-				lp := strings.ToLower(p)
-				if knownPublicModelPrefixes[lp] || pubParts[lp] {
-					continue
-				}
-				if tok := cleanSlug(p); tok != "default" && slugHasToken(modelSlug, tok) {
-					public = false
-					break scan
-				}
-			}
-		}
-	}
-	if public {
+	if runSlugIsPublic(m, modelSlug) {
 		return m.ID
 	}
 	sum := sha256.Sum256([]byte(m.ID))
-	return fmt.Sprintf("%s/%s_%s_%s-%s", task, ts, harness, pubSlug, hex.EncodeToString(sum[:])[:6])
+	return fmt.Sprintf("%s/%s_%s_run-%s", task, ts, harness, hex.EncodeToString(sum[:])[:10])
+}
+
+// runSlugIsPublic reports whether a run-ID model slug is already host-neutral for m.
+func runSlugIsPublic(m RunMeta, modelSlug string) bool {
+	pub := m.PublicModel()
+	pubSlug := cleanSlug(pub)
+	public := modelSlug == pubSlug
+	if collision := strings.TrimPrefix(modelSlug, pubSlug+"-"); !public && collision != modelSlug && collision != "" && strings.Trim(collision, "0123456789") == "" {
+		public = true
+	}
+	for _, p := range knownPublicSlugPrefixes {
+		if public {
+			break
+		}
+		public = modelSlug == p || strings.HasPrefix(modelSlug, p+"-")
+	}
+	if !public {
+		return false
+	}
+	// A matching or known-prefix slug still hides a private alias when it carries any segment
+	// of the declared models that the public identity dropped (e.g. "local-ryzen-weights").
+	pubParts := map[string]bool{}
+	for _, p := range splitModelParts(pub) {
+		pubParts[strings.ToLower(p)] = true
+	}
+	raw := []string{m.Model}
+	if m.Recipe != nil {
+		raw = append(raw, m.Recipe.Model)
+	}
+	for _, r := range raw {
+		for _, p := range splitModelParts(r) {
+			lp := strings.ToLower(p)
+			if knownPublicModelPrefixes[lp] || pubParts[lp] {
+				continue
+			}
+			if tok := cleanSlug(p); tok != "default" && slugHasToken(modelSlug, tok) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // SystemKey uniquely identifies the evaluated configuration for leaderboard grouping.

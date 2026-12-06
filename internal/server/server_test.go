@@ -1571,8 +1571,8 @@ func TestSceneScoreFailureReasonScrubsPaths(t *testing.T) {
 			if !ss.Evaluated || ss.Passed {
 				t.Fatalf("expected evaluated failing scene, got %+v", ss)
 			}
-			if model != "deepseek/deepseek-flash" && !strings.Contains(ss.FailureReason, "<path>") {
-				t.Fatalf("expected <path> placeholder in %q", ss.FailureReason)
+			if want := map[string]string{"openai/gpt-6.2-sol": "page error", "google/gemini-4-pro": "evaluation check failed"}[model]; want != "" && ss.FailureReason != want {
+				t.Fatalf("%s failure_reason = %q, want %q", model, ss.FailureReason, want)
 			}
 			for _, f := range forbidden {
 				if strings.Contains(ss.FailureReason, f) {
@@ -1680,13 +1680,13 @@ func TestSummarizePublicFailureNeverLeaksPathsOrCommands(t *testing.T) {
 		{
 			name:      "windows path with parentheses",
 			ev:        runstore.EvalReport{FailureReason: `page error: exec C:\Program Files (x86)\Review Tools\viewer.exe: denied`},
-			want:      "page error: exec <path>: denied",
+			want:      "page error",
 			forbidden: []string{"(x86)", "Review Tools", "viewer.exe", "Program", `\`},
 		},
 		{
 			name:      "unquoted windows path followed by url",
 			ev:        runstore.EvalReport{FailureReason: `page error: C:\Users\Alice\app.js see https://example.org/x?next=/home/help`},
-			want:      "page error: <path> https://example.org/x?next=/home/help",
+			want:      "page error",
 			forbidden: []string{"Alice", "app.js", `C:\`},
 		},
 		{
@@ -1695,9 +1695,9 @@ func TestSummarizePublicFailureNeverLeaksPathsOrCommands(t *testing.T) {
 			want: `console error: rendered "30/60" frames at ratio "1 / 2"`,
 		},
 		{
-			name:      "file url scrubbed",
+			name:      "file url falls back",
 			ev:        runstore.EvalReport{FailureReason: "page error: failed to load file:///home/alice/scene/index.html"},
-			want:      "page error: failed to load <path>",
+			want:      "page error",
 			forbidden: []string{"alice", "file:"},
 		},
 		{
@@ -1715,13 +1715,13 @@ func TestSummarizePublicFailureNeverLeaksPathsOrCommands(t *testing.T) {
 		{
 			name:      "windows path with spaces",
 			ev:        runstore.EvalReport{FailureReason: `browser error: exec C:\Program Files\Jane Doe\chrome.exe failed`},
-			want:      "browser error: exec <path>",
+			want:      "evaluation check failed",
 			forbidden: []string{"Jane", "Doe", "Program"},
 		},
 		{
 			name:      "unc path",
 			ev:        runstore.EvalReport{FailureReason: `copy from \\fileserver\share\dir\file failed`},
-			want:      "copy from <path>",
+			want:      "evaluation check failed",
 			forbidden: []string{"fileserver", "share"},
 		},
 		{
@@ -1739,13 +1739,13 @@ func TestSummarizePublicFailureNeverLeaksPathsOrCommands(t *testing.T) {
 		{
 			name:      "quoted unix path with spaces",
 			ev:        runstore.EvalReport{FailureReason: `failed to parse "/tmp/Foo Workspace/scene.js"`},
-			want:      `failed to parse "<path>"`,
+			want:      "evaluation check failed",
 			forbidden: []string{"Foo Workspace", "scene.js"},
 		},
 		{
 			name:      "single component unix root",
 			ev:        runstore.EvalReport{FailureReason: "cannot access /scratch"},
-			want:      "cannot access <path>",
+			want:      "evaluation check failed",
 			forbidden: []string{"scratch"},
 		},
 		{
@@ -1792,6 +1792,51 @@ func TestSummarizePublicFailureNeverLeaksPathsOrCommands(t *testing.T) {
 			name: "dependency violation",
 			ev:   runstore.EvalReport{HTTPStatus: 200, DepViolations: []string{"/home/u/scene/node_modules/evil"}, FailureReason: "dep /home/u/scene/node_modules/evil"},
 			want: "dependency policy violation",
+		},
+		{
+			name:      "windows viewer with bracketed name",
+			ev:        runstore.EvalReport{FailureReason: `page error: exec C:\Program Files (x86)\Review Tools\viewer [debug].exe: denied`},
+			want:      "page error",
+			forbidden: []string{"[debug]", ".exe", "Review Tools", "Program", `\`},
+		},
+		{
+			name:      "file url with spaces",
+			ev:        runstore.EvalReport{FailureReason: "page error: failed to load file:///C:/Program Files/Review Tools/viewer.exe"},
+			want:      "page error",
+			forbidden: []string{"Files", "Review Tools", "viewer.exe", "file:"},
+		},
+		{
+			name:      "file url without spaces",
+			ev:        runstore.EvalReport{FailureReason: "page error: failed to load file:///home/alice/scene.js"},
+			want:      "page error",
+			forbidden: []string{"alice", "scene.js", "file:"},
+		},
+		{
+			name:      "relative path",
+			ev:        runstore.EvalReport{FailureReason: "page error: failed to load dist/assets/scene.js"},
+			want:      "page error",
+			forbidden: []string{"dist", "assets", "scene.js"},
+		},
+		{
+			name:      "unix go path error with spaces",
+			ev:        runstore.EvalReport{FailureReason: "stat /tmp/Foo Workspace/x: access denied"},
+			want:      "stat <path>: access denied",
+			forbidden: []string{"Foo", "Workspace", "/tmp"},
+		},
+		{
+			name: "off-rail camera probe phrase preserved",
+			ev:   runstore.EvalReport{FailureReason: "off-rail setCamera/getCamera probe failed"},
+			want: "off-rail setCamera/getCamera probe failed",
+		},
+		{
+			name: "url preserved after see",
+			ev:   runstore.EvalReport{FailureReason: "See https://example.org/x?next=/home/help"},
+			want: "See https://example.org/x?next=/home/help",
+		},
+		{
+			name: "quoted ratios with apostrophe preserved",
+			ev:   runstore.EvalReport{FailureReason: `Ratio "30/60" and "1 / 2" can't pass`},
+			want: `Ratio "30/60" and "1 / 2" can't pass`,
 		},
 		{
 			name: "url preserved",
@@ -2200,7 +2245,7 @@ func TestPreUpgradeRunIDIsHostNeutralAndResolvable(t *testing.T) {
 		t.Fatal(err)
 	}
 	pubID := runstore.PublicRunID(meta)
-	if pubID == rawID || strings.Contains(pubID, "test-rack") || !strings.Contains(pubID, "local-weights") {
+	if pubID == rawID || strings.Contains(pubID, "test-rack") || !strings.HasPrefix(pubID, "r-rain-window/20261205-223208_manual_run-") {
 		t.Fatalf("public ID = %q", pubID)
 	}
 
@@ -2290,5 +2335,210 @@ func TestPreUpgradeRunIDIsHostNeutralAndResolvable(t *testing.T) {
 	b, err := st.Load(rawID)
 	if err != nil || b.Meta.ID != rawID || b.Eval.RunID != rawID || b.Judge.RunID != rawID {
 		t.Fatalf("stored run mutated: err=%v meta=%q eval=%q judge=%q", err, b.Meta.ID, b.Eval.RunID, b.Judge.RunID)
+	}
+}
+
+// seedPreUpgradeRun stores a run whose ID was minted before host aliases were stripped, with a
+// screenshot, the given eval report and a judge report, and returns its raw ID, dir and image.
+func seedPreUpgradeRun(t *testing.T, st *runstore.Store, ev runstore.EvalReport) (string, string, []byte) {
+	t.Helper()
+	rawID := "r-rain-window/20261205-223208_manual_test-rack-weights"
+	dir := filepath.Join(st.RunsDir(), filepath.FromSlash(rawID))
+	if err := os.MkdirAll(filepath.Join(dir, "screenshots"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	png := []byte("\x89PNG\r\n\x1a\nfake")
+	if err := os.WriteFile(filepath.Join(dir, "screenshots", "cp_0.png"), png, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	meta := runstore.RunMeta{ID: rawID, Task: "r-rain-window", SuiteVersion: "2.0", User: "tester", Harness: "manual",
+		Model: "local/route", Recipe: &runstore.RecipeInfo{ID: "rack/w", Model: "test-rack/Weights"},
+		StartedAt: time.Now().UTC(), EndedAt: time.Now().UTC(), WallSeconds: 300}
+	if err := st.SaveMeta(dir, meta); err != nil {
+		t.Fatal(err)
+	}
+	ev.RunID, ev.Task, ev.SuiteVersion = rawID, "r-rain-window", "2.0"
+	if err := st.SaveEval(dir, ev); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveJudge(dir, runstore.JudgeReport{RunID: rawID, JudgeModel: "judge", Overall: 80}); err != nil {
+		t.Fatal(err)
+	}
+	return rawID, dir, png
+}
+
+func httpDo(t *testing.T, method, url, body string) (int, []byte) {
+	t.Helper()
+	req, err := http.NewRequest(method, url, strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if body != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var buf bytes.Buffer
+	_, _ = buf.ReadFrom(resp.Body)
+	return resp.StatusCode, buf.Bytes()
+}
+
+func TestRunEndpointsSanitizeStoredEvalFailureReason(t *testing.T) {
+	st, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawDir := filepath.Join(st.RunsDir(), "r-rain-window", "20261205-223208_manual_test-rack-weights")
+	reason := "invalid realism.json/lmark.json: open " + filepath.Join(rawDir, "workspace", "lmark.json") + ": no such file or directory"
+	rawID, _, _ := seedPreUpgradeRun(t, st, runstore.EvalReport{Passed: false, FailureReason: reason})
+	b, err := st.Load(rawID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubID := runstore.PublicRunID(b.Meta)
+
+	srv := server.New(server.Options{Store: st})
+	defer srv.Close()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	forbidden := []string{"test-rack", "workspace/lmark.json", "/workspace", rawDir, st.RunsDir(), "no such file"}
+	for _, path := range []string{"/api/v1/runs", "/api/v1/runs/" + pubID} {
+		code, body := httpDo(t, http.MethodGet, ts.URL+path, "")
+		if code != http.StatusOK {
+			t.Fatalf("GET %s status=%d body=%s", path, code, body)
+		}
+		for _, f := range forbidden {
+			if bytes.Contains(body, []byte(f)) {
+				t.Fatalf("GET %s leaks %q: %s", path, f, body)
+			}
+		}
+		if !bytes.Contains(body, []byte(`"failure_reason":"missing lmark.json"`)) {
+			t.Fatalf("GET %s missing public failure summary: %s", path, body)
+		}
+	}
+	// The stored report is never rewritten.
+	if b, err := st.Load(rawID); err != nil || b.Eval.FailureReason != reason {
+		t.Fatalf("stored eval mutated: err=%v reason=%q", err, b.Eval.FailureReason)
+	}
+}
+
+func TestPublicRunIDStableAcrossJudgeAndRecipePatch(t *testing.T) {
+	st, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt := true
+	rawID, _, png := seedPreUpgradeRun(t, st, runstore.EvalReport{Passed: true, AvgFPS: 60, Realtime: &rt})
+
+	srv := server.New(server.Options{Store: st, AllowSubmit: true})
+	defer srv.Close()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	latest := func() string {
+		t.Helper()
+		for _, row := range getLeaderboard(t, ts.URL+"/api/v1/leaderboard?suite=2.0") {
+			if !row.IsReality {
+				return row.LatestRunID
+			}
+		}
+		t.Fatal("expected a leaderboard row")
+		return ""
+	}
+	pubID := latest()
+	if pubID == "" || pubID == rawID || strings.Contains(pubID, "test-rack") {
+		t.Fatalf("leaderboard public ID = %q", pubID)
+	}
+	checkResolves := func(stage string) {
+		t.Helper()
+		if code, body := httpDo(t, http.MethodGet, ts.URL+"/api/v1/runs/"+pubID, ""); code != http.StatusOK || bytes.Contains(body, []byte("test-rack")) {
+			t.Fatalf("%s: GET run status=%d body=%s", stage, code, body)
+		}
+		if code, body := httpDo(t, http.MethodGet, ts.URL+"/media/"+pubID+"/screenshots/cp_0.png", ""); code != http.StatusOK || !bytes.Equal(body, png) {
+			t.Fatalf("%s: GET media status=%d body=%q", stage, code, body)
+		}
+		if got := latest(); got != pubID {
+			t.Fatalf("%s: leaderboard latest_run_id = %q, want %q", stage, got, pubID)
+		}
+	}
+	checkResolves("before PATCH")
+
+	code, body := httpDo(t, http.MethodPatch, ts.URL+"/api/v1/submissions/"+pubID+"/judge", `{"judge_model":"judge-2","overall":70,"summary":"ok"}`)
+	if code != http.StatusOK || bytes.Contains(body, []byte("test-rack")) {
+		t.Fatalf("PATCH judge status=%d body=%s", code, body)
+	}
+	var jresp struct {
+		RunID string               `json:"run_id"`
+		Judge runstore.JudgeReport `json:"judge"`
+	}
+	if err := json.Unmarshal(body, &jresp); err != nil {
+		t.Fatal(err)
+	}
+	if jresp.RunID != pubID || jresp.Judge.RunID != pubID {
+		t.Fatalf("PATCH judge run_id=%q judge.run_id=%q, want %q", jresp.RunID, jresp.Judge.RunID, pubID)
+	}
+	checkResolves("after PATCH judge")
+
+	code, body = httpDo(t, http.MethodPatch, ts.URL+"/api/v1/submissions/"+pubID+"/recipe", `{"id":"rack/w","model":"Qwen/Weights"}`)
+	if code != http.StatusOK || bytes.Contains(body, []byte("test-rack")) {
+		t.Fatalf("PATCH recipe status=%d body=%s", code, body)
+	}
+	var rresp struct {
+		RunID string `json:"run_id"`
+	}
+	if err := json.Unmarshal(body, &rresp); err != nil {
+		t.Fatal(err)
+	}
+	if rresp.RunID != pubID {
+		t.Fatalf("PATCH recipe run_id=%q, want %q", rresp.RunID, pubID)
+	}
+	checkResolves("after PATCH recipe")
+
+	// Stored records keep the raw run ID.
+	b, err := st.Load(rawID)
+	if err != nil || b.Meta.ID != rawID || b.Judge == nil || b.Judge.RunID != rawID || b.Meta.Recipe == nil || b.Meta.Recipe.Model != "Qwen/Weights" {
+		t.Fatalf("stored run: err=%v meta=%q judge=%+v recipe=%+v", err, b.Meta.ID, b.Judge, b.Meta.Recipe)
+	}
+}
+
+func TestMediaRefusesSymlinkEscape(t *testing.T) {
+	st, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt := true
+	rawID, dir, png := seedPreUpgradeRun(t, st, runstore.EvalReport{Passed: true, AvgFPS: 60, Realtime: &rt})
+	b, err := st.Load(rawID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubID := runstore.PublicRunID(b.Meta)
+
+	secret := filepath.Join(t.TempDir(), "secret.txt")
+	if err := os.WriteFile(secret, []byte("TOP-SECRET-OUTSIDE-STORE"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(secret, filepath.Join(dir, "screenshots", "escape.png")); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := server.New(server.Options{Store: st})
+	defer srv.Close()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	for _, id := range []string{pubID, rawID} {
+		code, body := httpDo(t, http.MethodGet, ts.URL+"/media/"+id+"/screenshots/escape.png", "")
+		if code != http.StatusNotFound || bytes.Contains(body, []byte("TOP-SECRET")) {
+			t.Fatalf("symlink escape via %s: status=%d body=%q", id, code, body)
+		}
+		code, body = httpDo(t, http.MethodGet, ts.URL+"/media/"+id+"/screenshots/cp_0.png", "")
+		if code != http.StatusOK || !bytes.Equal(body, png) {
+			t.Fatalf("legitimate media via %s: status=%d body=%q", id, code, body)
+		}
 	}
 }
