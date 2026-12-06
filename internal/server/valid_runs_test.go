@@ -1405,3 +1405,364 @@ func TestSubmitStoreFailureDoesNotLeakPathsInHTTP500(t *testing.T) {
 		})
 	}
 }
+
+func TestBlindChallengesAndPairsRevalidateRunsOnVideoAndVote(t *testing.T) {
+	rt := true
+	seedPassingRun := func(t *testing.T, st *runstore.Store, harness, model, videoBytes string, avgFPS float64) (string, string) {
+		t.Helper()
+		id, dir, err := st.NewRunDir("r-rain-window", harness, model)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.SaveMeta(dir, runstore.RunMeta{
+			ID: id, Task: "r-rain-window", SuiteVersion: "2.0", User: "demo", Harness: harness, Model: model,
+			StartedAt: time.Now().UTC(), EndedAt: time.Now().UTC(), WallSeconds: 180,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.SaveEval(dir, runstore.EvalReport{
+			RunID: id, Task: "r-rain-window", SuiteVersion: "2.0", Passed: true, AvgFPS: avgFPS, Realtime: &rt, VideoFile: "showcase.mp4",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "showcase.mp4"), []byte(videoBytes), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return id, dir
+	}
+
+	getVideo := func(t *testing.T, endpoint string) (int, http.Header, []byte) {
+		t.Helper()
+		resp, err := http.Get(endpoint)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp.StatusCode, resp.Header, body
+	}
+
+	t.Run("reality challenge fails closed after eval overwritten to passed=false", func(t *testing.T) {
+		st, err := runstore.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		const videoPayload = "REALITY-VIDEO-PAYLOAD-1"
+		runID, runDir := seedPassingRun(t, st, "claude", "claude-opus-4-6", videoPayload, 60)
+
+		srv := server.New(server.Options{Store: st, ValidRunsOnly: true})
+		defer srv.Close()
+		ts := httptest.NewServer(srv.Handler())
+		defer ts.Close()
+
+		code, raw := httpDo(t, http.MethodGet, ts.URL+"/api/v1/reality/next?suite=2.0", "")
+		if code != http.StatusOK {
+			t.Fatalf("reality next status=%d body=%s", code, raw)
+		}
+		var ch struct {
+			Available   bool   `json:"available"`
+			ChallengeID string `json:"challenge_id"`
+			VideoURL    string `json:"video_url"`
+		}
+		if err := json.Unmarshal(raw, &ch); err != nil || !ch.Available || ch.ChallengeID == "" || ch.VideoURL == "" {
+			t.Fatalf("unexpected reality challenge response: %+v err=%v raw=%s", ch, err, raw)
+		}
+
+		// Re-evaluate the run as failing after challenge issuance.
+		if err := st.SaveEval(runDir, runstore.EvalReport{
+			RunID: runID, Task: "r-rain-window", SuiteVersion: "2.0", Passed: false, FailureReason: "failed re-eval", VideoFile: "showcase.mp4",
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		vCode, vHdr, vBody := getVideo(t, ts.URL+ch.VideoURL)
+		if vCode != http.StatusNotFound {
+			t.Fatalf("reality video after passed=false: status=%d body=%q, want 404", vCode, string(vBody))
+		}
+		if got := vHdr.Get("Cache-Control"); got != "no-store" {
+			t.Fatalf("reality video Cache-Control=%q, want no-store", got)
+		}
+		if strings.Contains(string(vBody), videoPayload) {
+			t.Fatalf("reality video leaked video bytes after passed=false")
+		}
+
+		voteBody, _ := json.Marshal(map[string]any{
+			"challenge_id": ch.ChallengeID,
+			"guess":        "ai",
+			"voter":        "judge-1",
+		})
+		code, raw = httpDo(t, http.MethodPost, ts.URL+"/api/v1/reality/vote", string(voteBody))
+		if code != http.StatusNotFound {
+			t.Fatalf("reality vote after passed=false: status=%d body=%s, want 404", code, raw)
+		}
+		if strings.Contains(string(raw), "claude-opus-4-6") || strings.Contains(string(raw), runID) || strings.Contains(string(raw), `"recorded":true`) {
+			t.Fatalf("reality vote leaked run/model or recorded vote: %s", raw)
+		}
+		votes, err := st.ListRealityVotes("")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(votes) != 0 {
+			t.Fatalf("expected 0 reality votes on disk, got %d: %+v", len(votes), votes)
+		}
+		// Ensure ch.Voted was not flipped to true (a retry still returns 404, not 409).
+		code, raw = httpDo(t, http.MethodPost, ts.URL+"/api/v1/reality/vote", string(voteBody))
+		if code != http.StatusNotFound {
+			t.Fatalf("second reality vote after passed=false: status=%d body=%s, want 404 (not 409)", code, raw)
+		}
+	})
+
+	t.Run("reality challenge fails closed after eval.json removed", func(t *testing.T) {
+		st, err := runstore.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		const videoPayload = "REALITY-VIDEO-PAYLOAD-2"
+		runID, runDir := seedPassingRun(t, st, "claude", "claude-opus-4-6", videoPayload, 60)
+
+		srv := server.New(server.Options{Store: st, ValidRunsOnly: true})
+		defer srv.Close()
+		ts := httptest.NewServer(srv.Handler())
+		defer ts.Close()
+
+		code, raw := httpDo(t, http.MethodGet, ts.URL+"/api/v1/reality/next?suite=2.0", "")
+		if code != http.StatusOK {
+			t.Fatalf("reality next status=%d body=%s", code, raw)
+		}
+		var ch struct {
+			Available   bool   `json:"available"`
+			ChallengeID string `json:"challenge_id"`
+			VideoURL    string `json:"video_url"`
+		}
+		if err := json.Unmarshal(raw, &ch); err != nil || !ch.Available || ch.ChallengeID == "" {
+			t.Fatalf("unexpected reality challenge response: %+v err=%v", ch, err)
+		}
+
+		// Remove eval.json after challenge issuance.
+		if err := os.Remove(filepath.Join(runDir, "eval.json")); err != nil {
+			t.Fatal(err)
+		}
+
+		vCode, vHdr, vBody := getVideo(t, ts.URL+ch.VideoURL)
+		if vCode != http.StatusNotFound {
+			t.Fatalf("reality video after eval.json removed: status=%d body=%q, want 404", vCode, string(vBody))
+		}
+		if got := vHdr.Get("Cache-Control"); got != "no-store" {
+			t.Fatalf("reality video Cache-Control=%q, want no-store", got)
+		}
+		if strings.Contains(string(vBody), videoPayload) {
+			t.Fatalf("reality video leaked video bytes after eval.json removed")
+		}
+
+		voteBody, _ := json.Marshal(map[string]any{
+			"challenge_id": ch.ChallengeID,
+			"guess":        "ai",
+			"voter":        "judge-2",
+		})
+		code, raw = httpDo(t, http.MethodPost, ts.URL+"/api/v1/reality/vote", string(voteBody))
+		if code != http.StatusNotFound {
+			t.Fatalf("reality vote after eval.json removed: status=%d body=%s, want 404", code, raw)
+		}
+		if strings.Contains(string(raw), "claude-opus-4-6") || strings.Contains(string(raw), runID) || strings.Contains(string(raw), `"recorded":true`) {
+			t.Fatalf("reality vote leaked run/model after eval.json removed: %s", raw)
+		}
+		votes, err := st.ListRealityVotes("")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(votes) != 0 {
+			t.Fatalf("expected 0 reality votes on disk, got %d: %+v", len(votes), votes)
+		}
+	})
+
+	t.Run("arena pair fails closed on both sides when one run fails re-eval", func(t *testing.T) {
+		st, err := runstore.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		const videoA = "ARENA-VIDEO-PAYLOAD-A"
+		const videoB = "ARENA-VIDEO-PAYLOAD-B"
+		id1, dir1 := seedPassingRun(t, st, "claude", "claude-opus-4-6", videoA, 60)
+		id2, _ := seedPassingRun(t, st, "codex", "gpt-5.4", videoB, 58)
+
+		srv := server.New(server.Options{Store: st, ValidRunsOnly: true})
+		defer srv.Close()
+		ts := httptest.NewServer(srv.Handler())
+		defer ts.Close()
+
+		code, raw := httpDo(t, http.MethodGet, ts.URL+"/api/v1/arena/pair?suite=2.0", "")
+		if code != http.StatusOK {
+			t.Fatalf("arena pair status=%d body=%s", code, raw)
+		}
+		var pair struct {
+			Available bool   `json:"available"`
+			PairID    string `json:"pair_id"`
+			SideA     struct {
+				VideoURL string `json:"video_url"`
+			} `json:"side_a"`
+			SideB struct {
+				VideoURL string `json:"video_url"`
+			} `json:"side_b"`
+		}
+		if err := json.Unmarshal(raw, &pair); err != nil || !pair.Available || pair.PairID == "" {
+			t.Fatalf("unexpected arena pair response: %+v err=%v raw=%s", pair, err, raw)
+		}
+
+		// Invalidate only one side of the issued pair.
+		if err := st.SaveEval(dir1, runstore.EvalReport{
+			RunID: id1, Task: "r-rain-window", SuiteVersion: "2.0", Passed: false, FailureReason: "failed re-eval", VideoFile: "showcase.mp4",
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// BOTH /a and /b must return 404 with Cache-Control: no-store and zero video bytes.
+		for _, u := range []string{pair.SideA.VideoURL, pair.SideB.VideoURL} {
+			vCode, vHdr, vBody := getVideo(t, ts.URL+u)
+			if vCode != http.StatusNotFound {
+				t.Fatalf("GET %s after one side failed re-eval: status=%d body=%q, want 404", u, vCode, string(vBody))
+			}
+			if got := vHdr.Get("Cache-Control"); got != "no-store" {
+				t.Fatalf("GET %s Cache-Control=%q, want no-store", u, got)
+			}
+			if strings.Contains(string(vBody), videoA) || strings.Contains(string(vBody), videoB) {
+				t.Fatalf("GET %s leaked video bytes after invalidation", u)
+			}
+		}
+
+		voteBody, _ := json.Marshal(map[string]any{
+			"pair_id": pair.PairID,
+			"outcome": "A",
+			"voter":   "judge-1",
+		})
+		code, raw = httpDo(t, http.MethodPost, ts.URL+"/api/v1/arena/vote", string(voteBody))
+		if code != http.StatusNotFound {
+			t.Fatalf("arena vote after one side failed re-eval: status=%d body=%s, want 404", code, raw)
+		}
+		for _, forbidden := range []string{"claude-opus-4-6", "gpt-5.4", id1, id2, "reveal_a", "reveal_b", `"recorded":true`} {
+			if strings.Contains(string(raw), forbidden) {
+				t.Fatalf("arena vote leaked %q after invalidation: %s", forbidden, raw)
+			}
+		}
+		votes, err := st.ListVotes("")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(votes) != 0 {
+			t.Fatalf("expected 0 arena votes on disk, got %d: %+v", len(votes), votes)
+		}
+		// Ensure p.Voted was not flipped to true (a retry still returns 404, not 409).
+		code, raw = httpDo(t, http.MethodPost, ts.URL+"/api/v1/arena/vote", string(voteBody))
+		if code != http.StatusNotFound {
+			t.Fatalf("second arena vote after invalidation: status=%d body=%s, want 404 (not 409)", code, raw)
+		}
+	})
+
+	t.Run("positive control returns fresh EvalReport on re-evaluated passing runs", func(t *testing.T) {
+		st, err := runstore.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		const videoA = "FRESH-VIDEO-A"
+		const videoB = "FRESH-VIDEO-B"
+		id1, dir1 := seedPassingRun(t, st, "claude", "claude-opus-4-6", videoA, 60)
+		id2, dir2 := seedPassingRun(t, st, "codex", "gpt-5.4", videoB, 58)
+
+		srv := server.New(server.Options{Store: st, ValidRunsOnly: true})
+		defer srv.Close()
+		ts := httptest.NewServer(srv.Handler())
+		defer ts.Close()
+
+		// Issue both a reality challenge and an arena pair while AvgFPS is 60 / 58.
+		code, raw := httpDo(t, http.MethodGet, ts.URL+"/api/v1/reality/next?suite=2.0", "")
+		if code != http.StatusOK {
+			t.Fatalf("reality next status=%d body=%s", code, raw)
+		}
+		var ch struct {
+			Available   bool   `json:"available"`
+			ChallengeID string `json:"challenge_id"`
+			VideoURL    string `json:"video_url"`
+		}
+		if err := json.Unmarshal(raw, &ch); err != nil || !ch.Available {
+			t.Fatalf("unexpected reality challenge: %+v err=%v", ch, err)
+		}
+
+		code, raw = httpDo(t, http.MethodGet, ts.URL+"/api/v1/arena/pair?suite=2.0", "")
+		if code != http.StatusOK {
+			t.Fatalf("arena pair status=%d body=%s", code, raw)
+		}
+		var pair struct {
+			Available bool   `json:"available"`
+			PairID    string `json:"pair_id"`
+			SideA     struct {
+				VideoURL string `json:"video_url"`
+			} `json:"side_a"`
+			SideB struct {
+				VideoURL string `json:"video_url"`
+			} `json:"side_b"`
+		}
+		if err := json.Unmarshal(raw, &pair); err != nil || !pair.Available {
+			t.Fatalf("unexpected arena pair: %+v err=%v", pair, err)
+		}
+
+		// Re-evaluate BOTH runs as still passing with updated AvgFPS values.
+		if err := st.SaveEval(dir1, runstore.EvalReport{
+			RunID: id1, Task: "r-rain-window", SuiteVersion: "2.0", Passed: true, AvgFPS: 81.5, Realtime: &rt, VideoFile: "showcase.mp4",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.SaveEval(dir2, runstore.EvalReport{
+			RunID: id2, Task: "r-rain-window", SuiteVersion: "2.0", Passed: true, AvgFPS: 92.5, Realtime: &rt, VideoFile: "showcase.mp4",
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Reality video succeeds (200) and reality vote reveals the fresh AvgFPS (not 60/58).
+		vCode, vHdr, vBody := getVideo(t, ts.URL+ch.VideoURL)
+		if vCode != http.StatusOK || vHdr.Get("Cache-Control") != "no-store" || (string(vBody) != videoA && string(vBody) != videoB) {
+			t.Fatalf("reality video positive control: status=%d cc=%q body=%q", vCode, vHdr.Get("Cache-Control"), string(vBody))
+		}
+		rvReq, _ := json.Marshal(map[string]any{"challenge_id": ch.ChallengeID, "guess": "ai", "voter": "judge-ok"})
+		code, raw = httpDo(t, http.MethodPost, ts.URL+"/api/v1/reality/vote", string(rvReq))
+		if code != http.StatusOK {
+			t.Fatalf("reality vote positive control: status=%d body=%s, want 200", code, raw)
+		}
+		var rvResp struct {
+			Recorded bool                `json:"recorded"`
+			Run      *runstore.RunBundle `json:"run"`
+		}
+		if err := json.Unmarshal(raw, &rvResp); err != nil || !rvResp.Recorded || rvResp.Run == nil || rvResp.Run.Eval == nil {
+			t.Fatalf("reality vote reveal missing run/eval: %+v err=%v raw=%s", rvResp, err, raw)
+		}
+		if rvResp.Run.Eval.AvgFPS != 81.5 && rvResp.Run.Eval.AvgFPS != 92.5 {
+			t.Fatalf("reality vote returned stale AvgFPS=%v, want fresh 81.5 or 92.5", rvResp.Run.Eval.AvgFPS)
+		}
+
+		// Arena videos succeed (200) and arena vote reveals both fresh AvgFPS values (81.5 & 92.5).
+		for _, u := range []string{pair.SideA.VideoURL, pair.SideB.VideoURL} {
+			vCode, vHdr, vBody := getVideo(t, ts.URL+u)
+			if vCode != http.StatusOK || vHdr.Get("Cache-Control") != "no-store" || (string(vBody) != videoA && string(vBody) != videoB) {
+				t.Fatalf("arena video %s positive control: status=%d cc=%q body=%q", u, vCode, vHdr.Get("Cache-Control"), string(vBody))
+			}
+		}
+		avReq, _ := json.Marshal(map[string]any{"pair_id": pair.PairID, "outcome": "A", "voter": "judge-ok"})
+		code, raw = httpDo(t, http.MethodPost, ts.URL+"/api/v1/arena/vote", string(avReq))
+		if code != http.StatusOK {
+			t.Fatalf("arena vote positive control: status=%d body=%s, want 200", code, raw)
+		}
+		var avResp struct {
+			Recorded bool                `json:"recorded"`
+			RevealA  *runstore.RunBundle `json:"reveal_a"`
+			RevealB  *runstore.RunBundle `json:"reveal_b"`
+		}
+		if err := json.Unmarshal(raw, &avResp); err != nil || !avResp.Recorded || avResp.RevealA == nil || avResp.RevealA.Eval == nil || avResp.RevealB == nil || avResp.RevealB.Eval == nil {
+			t.Fatalf("arena vote reveal missing runs/evals: %+v err=%v raw=%s", avResp, err, raw)
+		}
+		fpsA, fpsB := avResp.RevealA.Eval.AvgFPS, avResp.RevealB.Eval.AvgFPS
+		if !((fpsA == 81.5 && fpsB == 92.5) || (fpsA == 92.5 && fpsB == 81.5)) {
+			t.Fatalf("arena vote returned stale AvgFPS=(%v, %v), want fresh {81.5, 92.5}", fpsA, fpsB)
+		}
+	})
+}

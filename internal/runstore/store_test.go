@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -746,6 +747,38 @@ func TestNewRunIDsForDoubleDotModelRoundTrip(t *testing.T) {
 	if err := st.SaveMeta(stageDir, RunMeta{ID: runID, Task: "r-rain-window", Model: "version..two"}); err != nil {
 		t.Fatal(err)
 	}
+	if !atomicNoReplaceSupported {
+		err := st.PublishStagedRunDir(stageDir, finalDir)
+		if !errors.Is(err, errors.ErrUnsupported) {
+			t.Fatalf("PublishStagedRunDir err = %v, want errors.ErrUnsupported", err)
+		}
+		assertPathMissing(t, finalDir)
+		if fi, err := os.Lstat(stageDir); err != nil || !fi.IsDir() {
+			t.Fatalf("staged dir not intact after unsupported publish: fi=%v err=%v", fi, err)
+		}
+		if fi, err := os.Lstat(filepath.Join(stageDir, "meta.json")); err != nil || !fi.Mode().IsRegular() {
+			t.Fatalf("staged meta.json not intact after unsupported publish: fi=%v err=%v", fi, err)
+		}
+		directID, directDir, err := st.NewRunDir("r-rain-window", "manual", "version..two")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(directID, "..") || !strings.HasSuffix(directID, "_manual_version-two") {
+			t.Fatalf("NewRunDir ID = %q, want a clean version-two slug", directID)
+		}
+		if err := st.SaveMeta(directDir, RunMeta{ID: directID, Task: "r-rain-window", Model: "version..two"}); err != nil {
+			t.Fatal(err)
+		}
+		listed, err := st.List("")
+		if err != nil || len(listed) != 1 || listed[0].Meta.ID != directID {
+			t.Fatalf("List = %+v, %v; want 1 run (%q)", listed, err, directID)
+		}
+		got, err := st.Load(directID)
+		if err != nil || got.Meta.ID != directID || got.Dir != directDir {
+			t.Fatalf("Load(%q) = %+v %v", directID, got.Meta, err)
+		}
+		return
+	}
 	if err := st.PublishStagedRunDir(stageDir, finalDir); err != nil {
 		t.Fatal(err)
 	}
@@ -890,10 +923,10 @@ func TestRunDirReservationReturnsLookupErrors(t *testing.T) {
 	newDir := func(task string) func() error {
 		return func() error { _, _, err := st.NewRunDir(task, "omp", "m"); return err }
 	}
-	if err := within("ReserveStagingRunDir(locked)", reserve("locked")); !errors.Is(err, os.ErrPermission) {
+	if err := within("ReserveStagingRunDir(locked)", reserve("locked")); err == nil || (runtime.GOOS != "js" && !errors.Is(err, os.ErrPermission)) {
 		t.Fatalf("ReserveStagingRunDir on an inaccessible task folder: %v, want permission error", err)
 	}
-	if err := within("NewRunDir(locked)", newDir("locked")); !errors.Is(err, os.ErrPermission) {
+	if err := within("NewRunDir(locked)", newDir("locked")); err == nil || (runtime.GOOS != "js" && !errors.Is(err, os.ErrPermission)) {
 		t.Fatalf("NewRunDir on an inaccessible task folder: %v, want permission error", err)
 	}
 	if err := within("ReserveStagingRunDir(file)", reserve("file")); err == nil {
@@ -948,22 +981,42 @@ func TestReserveStagingRunDirIsPrivateAndUnique(t *testing.T) {
 		t.Fatalf("second reservation reused the leaf: %q %q %v", id2, stage2, err)
 	}
 
-	if err := st.PublishStagedRunDir(stageDir, finalDir); err != nil {
-		t.Fatal(err)
-	}
-	if fi, err := os.Lstat(finalDir); err != nil || fi.Mode().Perm() != 0o755 {
-		t.Fatalf("published run dir: %v %v", fi, err)
-	}
-	if b, err := st.Load(runID); err != nil || b.Meta.ID != runID {
-		t.Fatalf("published run not loadable: %+v %v", b.Meta, err)
-	}
-	// Nor a leaf that is already published.
-	if id3, _, _, err := st.ReserveStagingRunDir("t", "omp", "m"); err != nil || id3 == runID || id3 == id2 {
-		t.Fatalf("third reservation reused a leaf: %q %v", id3, err)
-	}
-	// Publishing never replaces an existing run.
-	if err := st.PublishStagedRunDir(stage2, finalDir); err == nil {
-		t.Fatal("publish replaced an existing run directory")
+	if !atomicNoReplaceSupported {
+		err := st.PublishStagedRunDir(stageDir, finalDir)
+		if !errors.Is(err, errors.ErrUnsupported) {
+			t.Fatalf("PublishStagedRunDir err = %v, want errors.ErrUnsupported", err)
+		}
+		assertPathMissing(t, finalDir)
+		if fi, err := os.Lstat(stageDir); err != nil || !fi.IsDir() || fi.Mode().Perm() != 0o700 {
+			t.Fatalf("staged dir not intact at 0700 after unsupported publish: fi=%v err=%v", fi, err)
+		}
+		if fi, err := os.Lstat(filepath.Join(stageDir, "meta.json")); err != nil || !fi.Mode().IsRegular() {
+			t.Fatalf("staged meta.json not intact after unsupported publish: fi=%v err=%v", fi, err)
+		}
+		if _, err := st.Load(runID); err == nil {
+			t.Fatal("unpublished staged run became loadable")
+		}
+		if got, err := st.List(""); err != nil || len(got) != 0 {
+			t.Fatalf("List after unsupported publish = %d runs, %v; want 0", len(got), err)
+		}
+	} else {
+		if err := st.PublishStagedRunDir(stageDir, finalDir); err != nil {
+			t.Fatal(err)
+		}
+		if fi, err := os.Lstat(finalDir); err != nil || fi.Mode().Perm() != 0o755 {
+			t.Fatalf("published run dir: %v %v", fi, err)
+		}
+		if b, err := st.Load(runID); err != nil || b.Meta.ID != runID {
+			t.Fatalf("published run not loadable: %+v %v", b.Meta, err)
+		}
+		// Nor a leaf that is already published.
+		if id3, _, _, err := st.ReserveStagingRunDir("t", "omp", "m"); err != nil || id3 == runID || id3 == id2 {
+			t.Fatalf("third reservation reused a leaf: %q %v", id3, err)
+		}
+		// Publishing never replaces an existing run.
+		if err := st.PublishStagedRunDir(stage2, finalDir); err == nil {
+			t.Fatal("publish replaced an existing run directory")
+		}
 	}
 	for _, bad := range []string{"", ".x", "a/b", "../t"} {
 		if _, _, _, err := st.ReserveStagingRunDir(bad, "omp", "m"); err == nil {

@@ -285,6 +285,34 @@ func (s *Server) loadExactPublicRun(id string) (runstore.RunBundle, error) {
 	return runstore.RunBundle{}, errors.New("run not found")
 }
 
+// resolveBlindRun re-validates an AI blind side against current on-disk state when ValidRunsOnly
+// is enabled, ensuring a run that was later re-evaluated to failing or removed can no longer be
+// streamed, voted on, or revealed. Real takes return (nil, true); local view mode preserves the
+// issued RunBundle.
+func (s *Server) resolveBlindRun(side arenaSide) (*runstore.RunBundle, bool) {
+	if side.IsReal {
+		return nil, true
+	}
+	if side.Run == nil {
+		return nil, false
+	}
+	if !s.opts.ValidRunsOnly {
+		return side.Run, true
+	}
+	runID := side.Run.Meta.ID
+	if runID == "" {
+		runID = side.ClipID
+	}
+	b, err := s.loadExactPublicRun(runID)
+	if err != nil {
+		return nil, false
+	}
+	if b.Meta.ID != runID || (side.Run.Dir != "" && b.Dir != side.Run.Dir) {
+		return nil, false
+	}
+	return &b, true
+}
+
 // loadRun resolves a run by its stored ID first (keeping direct and raw IDs working), then by
 // the host-neutral public ID that runstore.PublicRunID projects for runs minted before host
 // aliases were stripped from IDs.
@@ -825,6 +853,11 @@ func (s *Server) handleRealityVote(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusConflict, "challenge already judged")
 		return
 	}
+	liveRun, ok := s.resolveBlindRun(ch.Clip)
+	if !ok {
+		writeErr(w, http.StatusNotFound, "challenge expired or not found")
+		return
+	}
 
 	voter := strings.TrimSpace(req.Voter)
 	if voter == "" {
@@ -876,8 +909,8 @@ func (s *Server) handleRealityVote(w http.ResponseWriter, r *http.Request) {
 		"voter_tier":   vid.tier,
 		"is_real":      ch.Clip.IsReal,
 		"correct":      correct,
-		"clip_id":      publicClipID(ch.Clip.ClipID, ch.Clip.Run),
-		"run":          publicBundle(ch.Clip.Run),
+		"clip_id":      publicClipID(ch.Clip.ClipID, liveRun),
+		"run":          publicBundle(liveRun),
 		"real_take":    ch.Clip.RealTake,
 	})
 }
@@ -3087,6 +3120,16 @@ func (s *Server) handleArenaMedia(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "side must be a or b")
 		return
 	}
+	if _, ok := s.resolveBlindRun(p.SideA); !ok {
+		w.Header().Set("Cache-Control", "no-store")
+		writeErr(w, http.StatusNotFound, "video unavailable")
+		return
+	}
+	if _, ok := s.resolveBlindRun(p.SideB); !ok {
+		w.Header().Set("Cache-Control", "no-store")
+		writeErr(w, http.StatusNotFound, "video unavailable")
+		return
+	}
 	s.serveBlindVideo(w, r, side)
 }
 
@@ -3131,6 +3174,12 @@ func (s *Server) handleArenaVote(w http.ResponseWriter, r *http.Request) {
 	}
 	if voted {
 		writeErr(w, http.StatusConflict, "pair already voted")
+		return
+	}
+	liveRunA, okA := s.resolveBlindRun(p.SideA)
+	liveRunB, okB := s.resolveBlindRun(p.SideB)
+	if !okA || !okB {
+		writeErr(w, http.StatusNotFound, "pair expired or not found")
 		return
 	}
 
@@ -3184,8 +3233,8 @@ func (s *Server) handleArenaVote(w http.ResponseWriter, r *http.Request) {
 		"fooled_b":    vote.FooledB,
 		"is_real_a":   p.SideA.IsReal,
 		"is_real_b":   p.SideB.IsReal,
-		"reveal_a":    publicBundle(p.SideA.Run),
-		"reveal_b":    publicBundle(p.SideB.Run),
+		"reveal_a":    publicBundle(liveRunA),
+		"reveal_b":    publicBundle(liveRunB),
 		"real_take_a": p.SideA.RealTake,
 		"real_take_b": p.SideB.RealTake,
 	})
@@ -4031,11 +4080,12 @@ func (s *Server) serveBlindVideo(w http.ResponseWriter, r *http.Request, side ar
 		}
 		f, _, err = s.openRealTakeVideoNoFollow(*side.RealTake, side.VideoRel)
 	} else {
-		if side.Run == nil {
+		run, ok := s.resolveBlindRun(side)
+		if !ok || run == nil {
 			notFound()
 			return
 		}
-		f, _, err = s.openRunVideoNoFollow(*side.Run, side.VideoRel)
+		f, _, err = s.openRunVideoNoFollow(*run, side.VideoRel)
 	}
 	if err != nil {
 		notFound()
