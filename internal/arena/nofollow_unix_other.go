@@ -1,4 +1,4 @@
-//go:build unix && !freebsd && !netbsd
+//go:build unix && !dragonfly && !freebsd && !netbsd
 
 package arena
 
