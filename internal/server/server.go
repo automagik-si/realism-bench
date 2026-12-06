@@ -804,15 +804,27 @@ const (
 )
 
 // decodeVoteBody decodes a vote POST body of at most maxVoteBodyBytes into v, or writes 413 (too
-// large) / 400 (invalid JSON) and returns false.
+// large) / 400 (invalid JSON) and returns false. The whole body is read before decoding, so a
+// valid object padded past the limit (trailing whitespace included) is still 413, and anything
+// but whitespace after the one JSON value is 400.
 func decodeVoteBody(w http.ResponseWriter, r *http.Request, v any) bool {
 	r.Body = http.MaxBytesReader(w, r.Body, maxVoteBodyBytes)
-	if err := json.NewDecoder(r.Body).Decode(v); err != nil {
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
 		var tooBig *http.MaxBytesError
 		if errors.As(err, &tooBig) {
 			writeErr(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("vote body exceeds %d bytes", maxVoteBodyBytes))
 			return false
 		}
+		writeErr(w, http.StatusBadRequest, "unreadable request body")
+		return false
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if err := dec.Decode(v); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON")
+		return false
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
 		writeErr(w, http.StatusBadRequest, "invalid JSON")
 		return false
 	}

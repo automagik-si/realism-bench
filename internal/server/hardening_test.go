@@ -1,6 +1,10 @@
 package server_test
 
 import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"strings"
@@ -230,5 +234,116 @@ func TestPairAndChallengeAreNotCacheable(t *testing.T) {
 	code, h, _ := call(t, "GET", ts.URL+"/api/v1/arena/pair", nil, rawAuth("Bearer x"))
 	if code != 401 || h.Get("Cache-Control") != "no-store" {
 		t.Fatalf("pair auth failure: %d %q", code, h.Get("Cache-Control"))
+	}
+}
+
+// postRaw POSTs body as-is. With chunked set the request carries no Content-Length, so the
+// server only learns the size while reading.
+func postRaw(t *testing.T, url string, body []byte, chunked bool) (int, []byte) {
+	t.Helper()
+	var rd io.Reader = bytes.NewReader(body)
+	if chunked {
+		rd = io.MultiReader(bytes.NewReader(body)) // hides the length from net/http
+	}
+	req, err := http.NewRequest("POST", url, rd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if chunked {
+		req.ContentLength = -1
+	} else if req.ContentLength != int64(len(body)) {
+		t.Fatalf("want known Content-Length %d, got %d", len(body), req.ContentLength)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	out, _ := io.ReadAll(resp.Body)
+	if chunked && resp.Request.ContentLength != -1 {
+		t.Fatalf("expected an unknown-length request")
+	}
+	return resp.StatusCode, out
+}
+
+// padJSON marshals v and pads it with trailing spaces (valid JSON whitespace) to exactly n bytes.
+func padJSON(t *testing.T, v any, n int) []byte {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(b) > n {
+		t.Fatalf("payload %d bytes exceeds %d", len(b), n)
+	}
+	return append(b, bytes.Repeat([]byte(" "), n-len(b))...)
+}
+
+// The vote body limit counts every byte, trailing whitespace included, with or without a
+// Content-Length, and nothing but whitespace may follow the JSON value.
+func TestVoteBodyLimitCountsWholeBody(t *testing.T) {
+	const limit = 16 << 10
+	st, ts := votingServer(t, server.Options{})
+	ledger := func() (int, int) {
+		votes, err := st.ListVotes("")
+		if err != nil {
+			t.Fatal(err)
+		}
+		rvs, err := st.ListRealityVotes("")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(votes), len(rvs)
+	}
+	endpoints := []struct {
+		name, path string
+		body       func() map[string]any
+	}{
+		{"arena", "/api/v1/arena/vote", func() map[string]any {
+			_, _, b := call(t, "GET", ts.URL+"/api/v1/arena/pair?task=dusk-regatta&allow_repeats=1", nil)
+			return map[string]any{"pair_id": decode[pairResp](t, b).PairID, "outcome": "A"}
+		}},
+		{"reality", "/api/v1/reality/vote", func() map[string]any {
+			_, _, b := call(t, "GET", ts.URL+"/api/v1/reality/next?task=solo-clip&allow_repeats=1", nil)
+			return map[string]any{"challenge_id": decode[challengeResp](t, b).ChallengeID, "guess": "ai"}
+		}},
+	}
+	for _, ep := range endpoints {
+		for _, chunked := range []bool{false, true} {
+			name := fmt.Sprintf("%s chunked=%v", ep.name, chunked)
+
+			a0, r0 := ledger()
+			code, out := postRaw(t, ts.URL+ep.path, padJSON(t, ep.body(), limit+1), chunked)
+			if code != http.StatusRequestEntityTooLarge {
+				t.Fatalf("%s: %d-byte body: want 413, got %d %s", name, limit+1, code, out)
+			}
+			if a, r := ledger(); a != a0 || r != r0 {
+				t.Fatalf("%s: oversized vote changed the ledger: arena %d->%d, reality %d->%d", name, a0, a, r0, r)
+			}
+
+			code, out = postRaw(t, ts.URL+ep.path, padJSON(t, ep.body(), limit), chunked)
+			if code != http.StatusOK {
+				t.Fatalf("%s: %d-byte body: want 200, got %d %s", name, limit, code, out)
+			}
+			if a, r := ledger(); a+r != a0+r0+1 {
+				t.Fatalf("%s: accepted vote must be recorded once: arena %d->%d, reality %d->%d", name, a0, a, r0, r)
+			}
+
+			for _, trailer := range []string{" {}", "x", " null", "}"} {
+				a0, r0 = ledger()
+				b, err := json.Marshal(ep.body())
+				if err != nil {
+					t.Fatal(err)
+				}
+				code, out = postRaw(t, ts.URL+ep.path, append(b, trailer...), chunked)
+				if code != http.StatusBadRequest {
+					t.Fatalf("%s: trailing %q: want 400, got %d %s", name, trailer, code, out)
+				}
+				if a, r := ledger(); a != a0 || r != r0 {
+					t.Fatalf("%s: trailing %q changed the ledger", name, trailer)
+				}
+			}
+		}
 	}
 }

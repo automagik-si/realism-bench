@@ -85,10 +85,15 @@ func registerServeFlags(fs *flag.FlagSet) *serveFlags {
 
 // resolve applies the environment fallbacks once fs has been parsed and checks that the
 // verified-voting configuration is either entirely absent or complete. A flag the operator set
-// wins over the environment, even when set to an empty value. It never echoes a secret.
+// wins over the environment. An Automagik ID flag passed explicitly with an empty or whitespace
+// value is refused, so a blank override can never fall back to anonymous mode; only --token may
+// be set empty, to disable an environment token. It never echoes a secret.
 func (f *serveFlags) resolve(getenv func(string) string) (submitToken string, auth serveAuthConfig, err error) {
 	set := map[string]bool{}
 	f.fs.Visit(func(fl *flag.Flag) { set[fl.Name] = true })
+	if err := checkNoBlankAuthFlags(f.fs, set); err != nil {
+		return "", serveAuthConfig{}, err
+	}
 	supplied := map[string]bool{}
 
 	pick := func(name string, val *string, secret bool, envs ...string) string {
@@ -138,6 +143,25 @@ func (f *serveFlags) resolve(getenv func(string) string) (submitToken string, au
 		return "", serveAuthConfig{}, err
 	}
 	return submitToken, auth, nil
+}
+
+// checkNoBlankAuthFlags refuses any Automagik ID string flag in set whose value is empty or only
+// whitespace. Boolean flags (--require-verified-votes) are not strings and are skipped. The error
+// names the flag only.
+func checkNoBlankAuthFlags(fs *flag.FlagSet, set map[string]bool) error {
+	for _, name := range slices.Concat(serveBearerFlags, serveOAuthFlags) {
+		if !set[name] {
+			continue
+		}
+		fl := fs.Lookup(name)
+		if bf, ok := fl.Value.(interface{ IsBoolFlag() bool }); ok && bf.IsBoolFlag() {
+			continue
+		}
+		if strings.TrimSpace(fl.Value.String()) == "" {
+			return fmt.Errorf("--%s must not be empty", name)
+		}
+	}
+	return nil
 }
 
 // checkServeAuthComplete fails closed on a partial override. With nothing supplied the server

@@ -303,3 +303,41 @@ func TestServeOAuthFailsClosed(t *testing.T) {
 		t.Fatalf("loopback redirect: %v %v", oc, err)
 	}
 }
+
+// An Automagik ID flag passed explicitly as empty or whitespace is refused before listening; it
+// must never resolve to local anonymous mode (vote_tier=all). The error names the flag only.
+func TestServeExplicitBlankAuthFlagsRejected(t *testing.T) {
+	names := []string{
+		flagOIDCIssuer, flagOIDCJWKSURL, flagOIDCAudiences, flagVoterSalt,
+		flagOIDCClientID, flagOIDCClientSecret, flagOIDCAuthorizeURL, flagOIDCTokenURL, flagOIDCRedirectURI,
+	}
+	complete := []string{"--oidc-client-id", "realism-bench", "--oidc-client-secret", testClientSecret, "--voter-salt", testVoterSalt}
+	for _, name := range names {
+		for _, blank := range []string{"", "   ", "\t"} {
+			for label, args := range map[string][]string{
+				"alone":             {"--" + name + "=" + blank},
+				"separate arg":      {"--" + name, blank},
+				"with complete bff": append(append([]string{}, complete...), "--"+name+"="+blank),
+			} {
+				_, c, err := resolveServe(t, args, nil)
+				want := "--" + name + " must not be empty"
+				if err == nil || err.Error() != want {
+					t.Fatalf("--%s=%q (%s): want %q, got err=%v config=%+v", name, blank, label, want, err, c)
+				}
+			}
+		}
+	}
+	// A blank flag wins over a valid environment value; it is still refused.
+	if _, _, err := resolveServe(t, []string{"--oidc-jwks-url="}, map[string]string{"REALISM_BENCH_OIDC_JWKS_URL": "https://id.example.test/jwks"}); err == nil {
+		t.Fatal("blank --oidc-jwks-url over env must be refused")
+	}
+	// --token may still be set empty to disable an environment token.
+	if tok, c := mustResolve(t, []string{"--token="}, map[string]string{"REALISM_BENCH_SUBMIT_TOKEN": "rb-tok"}); tok != "" || len(c.supplied) != 0 {
+		t.Fatalf("empty --token must stay allowed: %q %+v", tok, c)
+	}
+	// No auth settings at all is still local anonymous mode.
+	_, c := mustResolve(t, nil, nil)
+	if v, oc, err := buildServeAuth(c); err != nil || v != nil || oc != nil {
+		t.Fatalf("unconfigured must be local anonymous mode: %v %v %v", v, oc, err)
+	}
+}

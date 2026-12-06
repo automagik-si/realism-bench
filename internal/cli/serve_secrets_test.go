@@ -110,3 +110,21 @@ func TestServePartialOIDCConfigFailsBeforeListening(t *testing.T) {
 		assertNoSyntheticSecret(t, name+" stderr", stderr)
 	}
 }
+
+// An explicitly blank Automagik ID flag fails before the server listens, never in anonymous mode.
+func TestServeBlankAuthFlagFailsBeforeListening(t *testing.T) {
+	for _, name := range []string{
+		"oidc-issuer", "oidc-jwks-url", "oidc-audiences", "voter-salt", "oidc-client-id",
+		"oidc-client-secret", "oidc-authorize-url", "oidc-token-url", "oidc-redirect-uri",
+	} {
+		for _, blank := range []string{"", "   "} {
+			args := []string{"serve", "--addr", "127.0.0.1:0", "--" + name + "=" + blank}
+			stdout, stderr, code := runCLI(t, syntheticSecrets, args...)
+			if code == 0 || !strings.Contains(stderr, "--"+name+" must not be empty") || strings.Contains(stdout, "http://") {
+				t.Fatalf("%v: want a fail-closed exit before listening, got %d\nstdout: %s\nstderr: %s", args, code, stdout, stderr)
+			}
+			assertNoSyntheticSecret(t, name+" stdout", stdout)
+			assertNoSyntheticSecret(t, name+" stderr", stderr)
+		}
+	}
+}
