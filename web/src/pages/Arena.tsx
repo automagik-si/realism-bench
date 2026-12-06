@@ -25,7 +25,7 @@ export function Arena({ initialTask, onOpenRun, onOpenLeaderboard, onOpenReality
   const vidB = useRef<HTMLVideoElement>(null);
 
   useEffect(() => {
-    fetch("/api/v1/tasks")
+    fetch("/api/v1/tasks?suite=2.0")
       .then((r) => r.json())
       .then((d) => setTasks(d.tasks || []))
       .catch(() => {});

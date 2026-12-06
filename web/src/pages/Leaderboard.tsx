@@ -78,7 +78,7 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
   }
 
   useEffect(() => {
-    fetch("/api/v1/tasks")
+    fetch("/api/v1/tasks?suite=2.0")
       .then((r) => r.json())
       .then((d) => setTasks(d.tasks || []))
       .catch(() => {});
@@ -248,6 +248,11 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
                   const foolN = r.fooling_total ?? r.reality_votes ?? 0;
                   const scDone = r.scenes_completed ?? 0;
                   const scTotal = r.scenes_total ?? scenesDenom;
+                  const scPassed = (r.scene_scores || []).filter((sc) => sc.completed && sc.passed).length;
+                  const timePowerParts: string[] = [];
+                  if (r.has_energy && r.avg_energy_wh) timePowerParts.push(`⚡ ${formatWh(r.avg_energy_wh)}`);
+                  if (r.has_cost && r.avg_cost_usd) timePowerParts.push(formatUSD(r.avg_cost_usd));
+                  if (r.effective_tok_per_s) timePowerParts.push(`${r.effective_tok_per_s.toFixed(0)} tok/s`);
                   const dotColor = inferenceColor(r, colorByStack, idx);
                   const displayRank = sortBy === "score" ? r.rank : idx + 1;
 
@@ -385,6 +390,7 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
                                 if ((sc.judge_score ?? 0) > 0) tipParts.push(`Rubric ${sc.judge_score!.toFixed(1)}/100`);
                                 if (sc.avg_fps) tipParts.push(`${Math.round(sc.avg_fps)} fps`);
                                 if (sc.wall_s) tipParts.push(formatMinutes(sc.wall_s));
+                                if (!sc.passed) tipParts.push(sc.failure_reason ? `Failed: ${sc.failure_reason}` : "Failed checks");
                               } else {
                                 tipParts.push("not tested yet");
                               }
@@ -411,9 +417,9 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
                               );
                             })}
                           </div>
-                          {!r.is_reality && scDone < scTotal && (
+                          {!r.is_reality && scTotal > 0 && (
                             <div className="muted" style={{ marginTop: 4 }}>
-                              {scDone} of {scTotal} scenes
+                              {scPassed} passed · {scDone}/{scTotal} completed
                             </div>
                           )}
                         </td>
@@ -448,13 +454,7 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
                               <strong>{formatMinutes(r.avg_wall_s)}</strong>
                             </div>
                             <div className="muted">
-                              {r.has_energy
-                                ? `⚡ ${formatWh(r.avg_energy_wh)}`
-                                : r.has_cost
-                                  ? formatUSD(r.avg_cost_usd)
-                                  : r.effective_tok_per_s
-                                    ? `${r.effective_tok_per_s.toFixed(0)} tok/s`
-                                    : "—"}
+                              {timePowerParts.length > 0 ? timePowerParts.join(" · ") : "—"}
                             </div>
                           </div>
                         )}

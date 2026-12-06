@@ -312,6 +312,7 @@ export interface SceneScore {
   judge_model?: string;
   runs: number;
   run_id?: string;
+  failure_reason?: string;
 }
 
 export interface LeaderboardRow {

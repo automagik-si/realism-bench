@@ -160,25 +160,18 @@ var knownPublicModelPrefixes = map[string]bool{
 // local provider/host prefixes (e.g. "<host-alias>/Qwen/Qwen4-35B-A3B" -> "Qwen/Qwen4-35B-A3B",
 // or "<host-alias>/Qwen4-35B-A3B" on a local run -> "local/Qwen4-35B-A3B").
 func CanonicalModel(model string, recipe *RecipeInfo, isLocal bool) string {
+	// An attached recipe's declared model is the authoritative public identity: the run's
+	// own model string is often a LiteLLM route alias (e.g. "local/alex-swarm") that says
+	// nothing about the weights served behind it.
+	if recipe != nil && strings.TrimSpace(recipe.Model) != "" {
+		return CanonicalModel(recipe.Model, nil, false)
+	}
+
 	m := strings.Trim(strings.TrimSpace(model), "/")
 	if m == "" {
 		return "default"
 	}
 	parts := strings.Split(m, "/")
-	tail := parts[len(parts)-1]
-
-	// Prefer canonical model ID from an attached RecipeInfo when the model leaf matches.
-	if recipe != nil {
-		if rm := strings.Trim(strings.TrimSpace(recipe.Model), "/"); rm != "" {
-			rParts := strings.Split(rm, "/")
-			if strings.EqualFold(rParts[len(rParts)-1], tail) {
-				if len(rParts) >= 3 {
-					return strings.Join(rParts[len(rParts)-2:], "/")
-				}
-				return rm
-			}
-		}
-	}
 
 	// 3+ slash-separated segments (e.g. "<private-host>/<org>/<model>"):
 	// preserve known public runtime/provider prefixes (e.g. "local/Qwen/Qwen4-35B-A3B"),

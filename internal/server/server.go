@@ -164,16 +164,36 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// handleTasks lists the canonical tasks with per-task run and real-take counts.
+// ?suite=2.0|1.0|all scopes the counts to one suite version; it defaults to the
+// active suite ("2.0") when omitted so retired v1.0 runs do not inflate v2.0 counts.
 func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
+	suiteFilter := strings.TrimSpace(r.URL.Query().Get("suite"))
+	if suiteFilter == "" {
+		suiteFilter = tasks.SuiteVersionV2
+	}
+	inSuite := func(v string) bool {
+		return suiteFilter == "all" || v == suiteFilter
+	}
 	list, _ := tasks.List()
 	runs, _ := s.opts.Store.List("")
 	realTakes, _ := s.opts.Store.ListRealTakes("")
 	counts := map[string]int{}
+	customSuite := map[string]string{}
 	for _, run := range runs {
+		if !inSuite(run.Meta.SuiteVersion) {
+			continue
+		}
 		counts[run.Meta.Task]++
+		if _, ok := customSuite[run.Meta.Task]; !ok {
+			customSuite[run.Meta.Task] = run.Meta.SuiteVersion
+		}
 	}
 	realCounts := map[string]int{}
 	for _, rt := range realTakes {
+		if !inSuite(rt.SuiteVersion) {
+			continue
+		}
 		realCounts[rt.Task]++
 	}
 	type item struct {
@@ -210,11 +230,11 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 	}
 	for id, c := range counts {
 		if !seen[id] {
-			out = append(out, item{ID: id, Title: id, Kind: "custom", SuiteVersion: "1.0", Runs: c, RealTakes: realCounts[id]})
+			out = append(out, item{ID: id, Title: id, Kind: "custom", SuiteVersion: customSuite[id], Runs: c, RealTakes: realCounts[id]})
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"suite_version": "1.0",
+		"suite_version": suiteFilter,
 		"tasks":         out,
 	})
 }
@@ -689,6 +709,21 @@ type SceneScore struct {
 	JudgeModel           string  `json:"judge_model,omitempty"`
 	Runs                 int     `json:"runs"`
 	RunID                string  `json:"run_id,omitempty"`
+	FailureReason        string  `json:"failure_reason,omitempty"`
+}
+
+// maxFailureReasonLen caps SceneScore.FailureReason so scene-chip tooltips stay readable.
+const maxFailureReasonLen = 140
+
+// summarizeFailureReason collapses an eval failure reason to a single line of at most
+// maxFailureReasonLen runes, ending in an ellipsis when it had to be cut.
+func summarizeFailureReason(reason string) string {
+	line := strings.Join(strings.Fields(reason), " ")
+	runes := []rune(line)
+	if len(runes) <= maxFailureReasonLen {
+		return line
+	}
+	return strings.TrimSpace(string(runes[:maxFailureReasonLen-1])) + "…"
 }
 
 type LeaderboardRow struct {
@@ -1498,6 +1533,9 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 					ss.ScoreGate = gate
 					ss.ScorePerf = perf
 					ss.AvgFPS = math.Round(fps*10) / 10
+					if !ss.Passed && sa.bestRun.Eval != nil {
+						ss.FailureReason = summarizeFailureReason(sa.bestRun.Eval.FailureReason)
+					}
 					if sa.bestRun.Eval != nil && sa.bestRun.Eval.Realtime != nil && *sa.bestRun.Eval.Realtime {
 						ss.Realtime = true
 					}

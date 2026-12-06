@@ -1221,3 +1221,221 @@ func TestJudgePatchAttachAndLeaderboardAvg(t *testing.T) {
 		t.Fatalf("judge.json must never inflate human craft/human score: craft=%d human=%d", lb.Rows[0].ScoreCraft, lb.Rows[0].ScoreHuman)
 	}
 }
+
+// seedSuiteRun stores a minimal run (meta + eval) for task in the given suite version.
+func seedSuiteRun(t *testing.T, st *runstore.Store, task, suite, model string, rec *runstore.RecipeInfo, usage *runstore.UsageInfo, ev runstore.EvalReport) string {
+	t.Helper()
+	id, dir, err := st.NewRunDir(task, "omp", model)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveMeta(dir, runstore.RunMeta{
+		ID:           id,
+		Task:         task,
+		SuiteVersion: suite,
+		User:         "tester",
+		Harness:      "omp",
+		Model:        model,
+		StartedAt:    time.Now().UTC(),
+		EndedAt:      time.Now().UTC(),
+		WallSeconds:  300,
+		Usage:        usage,
+		Recipe:       rec,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ev.RunID = id
+	ev.Task = task
+	ev.SuiteVersion = suite
+	if err := st.SaveEval(dir, ev); err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+func TestTasksEndpointSuiteFilter(t *testing.T) {
+	st, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const task = "r-rain-window"
+	for i := 0; i < 2; i++ {
+		seedSuiteRun(t, st, task, "2.0", "Qwen/Qwen4-35B-A3B", nil, nil, runstore.EvalReport{Passed: true})
+	}
+	for i := 0; i < 3; i++ {
+		seedSuiteRun(t, st, task, "1.0", "Qwen/Qwen4-35B-A3B", nil, nil, runstore.EvalReport{Passed: true})
+	}
+	for i, suite := range []string{"2.0", "1.0"} {
+		rtDir := filepath.Join(st.RealTakesDir(), "take-"+suite)
+		if err := os.MkdirAll(rtDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		take, _ := json.Marshal(runstore.RealTake{ID: "take-" + suite, SuiteVersion: suite, Task: task, VideoFile: "take.mp4", AddedAt: time.Now().UTC().Add(time.Duration(i) * time.Second)})
+		if err := os.WriteFile(filepath.Join(rtDir, "take.json"), take, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	srv := server.New(server.Options{Store: st})
+	defer srv.Close()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	type tasksResp struct {
+		SuiteVersion string `json:"suite_version"`
+		Tasks        []struct {
+			ID        string `json:"id"`
+			Runs      int    `json:"runs"`
+			RealTakes int    `json:"real_takes"`
+		} `json:"tasks"`
+	}
+	cases := []struct {
+		query     string
+		wantSuite string
+		wantRuns  int
+		wantTakes int
+	}{
+		{"", "2.0", 2, 1},
+		{"?suite=2.0", "2.0", 2, 1},
+		{"?suite=1.0", "1.0", 3, 1},
+		{"?suite=all", "all", 5, 2},
+	}
+	for _, tc := range cases {
+		resp, err := http.Get(ts.URL + "/api/v1/tasks" + tc.query)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got tasksResp
+		if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if got.SuiteVersion != tc.wantSuite {
+			t.Fatalf("tasks%s: suite_version = %q, want %q", tc.query, got.SuiteVersion, tc.wantSuite)
+		}
+		found := false
+		for _, it := range got.Tasks {
+			if it.ID != task {
+				continue
+			}
+			found = true
+			if it.Runs != tc.wantRuns || it.RealTakes != tc.wantTakes {
+				t.Fatalf("tasks%s: %s runs=%d real_takes=%d, want runs=%d real_takes=%d", tc.query, task, it.Runs, it.RealTakes, tc.wantRuns, tc.wantTakes)
+			}
+		}
+		if !found {
+			t.Fatalf("tasks%s: task %s missing from %+v", tc.query, task, got.Tasks)
+		}
+	}
+}
+
+func TestLeaderboardRecipeModelCanonicalizesRouteAliases(t *testing.T) {
+	st, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt := true
+	usage := &runstore.UsageInfo{IsLocal: true}
+	pass := runstore.EvalReport{Passed: true, AvgFPS: 60, Realtime: &rt}
+	swarm := &runstore.RecipeInfo{ID: "qwen4/alex-swarm", Model: "Qwen/Qwen4-35B-A3B", Engine: "Strata"}
+	bench := &runstore.RecipeInfo{ID: "qwen4/strata-fp16", Model: "Qwen/Qwen4-35B-A3B", Engine: "Strata"}
+	seedSuiteRun(t, st, "r-rain-window", "2.0", "local/alex-swarm", swarm, usage, pass)
+	seedSuiteRun(t, st, "r-rain-window", "2.0", "local/qwen4-bench-strata-fp16", bench, usage, pass)
+
+	srv := server.New(server.Options{Store: st})
+	defer srv.Close()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	resp, err := http.Get(ts.URL + "/api/v1/leaderboard?suite=2.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lb struct {
+		Rows []server.LeaderboardRow `json:"rows"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&lb); err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+
+	recipes := map[string]bool{}
+	for _, row := range lb.Rows {
+		if row.IsReality {
+			continue
+		}
+		if row.Model != "Qwen/Qwen4-35B-A3B" || row.Provider != "Alibaba" {
+			t.Fatalf("expected Qwen/Qwen4-35B-A3B by Alibaba, got model=%q provider=%q (%s)", row.Model, row.Provider, row.SystemKey)
+		}
+		if strings.Contains(row.SystemKey, "alex-swarm /") || strings.Contains(row.SystemKey, "qwen4-bench") {
+			t.Fatalf("route alias leaked into system key: %q", row.SystemKey)
+		}
+		if row.Recipe == nil {
+			t.Fatalf("expected recipe on row %q", row.SystemKey)
+		}
+		recipes[row.Recipe.ID] = true
+	}
+	if len(recipes) != 2 || !recipes[swarm.ID] || !recipes[bench.ID] {
+		t.Fatalf("expected one row per recipe (%s, %s), got %+v", swarm.ID, bench.ID, lb.Rows)
+	}
+}
+
+func TestSceneScoreFailureReason(t *testing.T) {
+	st, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt := true
+	longReason := "build failed:\n  " + strings.Repeat("npm ERR! missing peer dependency three@0.170 ", 6) + "\nsee log"
+	failID := seedSuiteRun(t, st, "r-rain-window", "2.0", "deepseek/deepseek-flash", nil, nil,
+		runstore.EvalReport{Passed: false, FailureReason: longReason})
+	passID := seedSuiteRun(t, st, "r-rain-window", "2.0", "openai/gpt-6.2-sol", nil, nil,
+		runstore.EvalReport{Passed: true, AvgFPS: 60, Realtime: &rt, FailureReason: "stale reason that must not surface"})
+
+	srv := server.New(server.Options{Store: st})
+	defer srv.Close()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	resp, err := http.Get(ts.URL + "/api/v1/leaderboard?suite=2.0&task=r-rain-window")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lb struct {
+		Rows []server.LeaderboardRow `json:"rows"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&lb); err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+
+	seen := map[string]bool{}
+	for _, row := range lb.Rows {
+		for _, ss := range row.SceneScores {
+			switch ss.RunID {
+			case failID:
+				seen[failID] = true
+				if ss.Passed {
+					t.Fatalf("expected failing scene for %s", failID)
+				}
+				if ss.FailureReason == "" || strings.Contains(ss.FailureReason, "\n") {
+					t.Fatalf("expected single-line failure_reason, got %q", ss.FailureReason)
+				}
+				if n := len([]rune(ss.FailureReason)); n > 140 {
+					t.Fatalf("failure_reason has %d runes, want <= 140: %q", n, ss.FailureReason)
+				}
+				if !strings.HasPrefix(ss.FailureReason, "build failed: npm ERR!") || !strings.HasSuffix(ss.FailureReason, "…") {
+					t.Fatalf("unexpected failure_reason summary %q", ss.FailureReason)
+				}
+			case passID:
+				seen[passID] = true
+				if !ss.Passed || ss.FailureReason != "" {
+					t.Fatalf("passing scene must not carry failure_reason: %+v", ss)
+				}
+			}
+		}
+	}
+	if !seen[failID] || !seen[passID] {
+		t.Fatalf("expected scene scores for both runs, got %+v", lb.Rows)
+	}
+}
