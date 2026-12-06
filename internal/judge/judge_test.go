@@ -1,6 +1,9 @@
 package judge
 
 import (
+	"encoding/json"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -37,7 +40,7 @@ func TestApplyDefaults(t *testing.T) {
 	}{
 		{"empty", Request{}, "agy", "gemini-4-neon-medium", "medium"},
 		{"agy alone", Request{JudgeHarness: " agy "}, "agy", "gemini-4-neon-medium", "medium"},
-		{"agy upper case", Request{JudgeHarness: "AGY"}, "AGY", "gemini-4-neon-medium", "medium"},
+		{"agy upper case", Request{JudgeHarness: "AGY"}, "agy", "gemini-4-neon-medium", "medium"},
 		{"agy explicit overrides", Request{JudgeHarness: "agy", JudgeModel: "gemini-4-neon-high", Effort: "high"}, "agy", "gemini-4-neon-high", "high"},
 		{"agy explicit model only", Request{JudgeHarness: "agy", JudgeModel: " gemini-4-neon-high "}, "agy", "gemini-4-neon-high", "medium"},
 		{"claude", Request{JudgeHarness: "claude"}, "claude", "", ""},
@@ -74,13 +77,95 @@ func TestBuildJudgePromptIncludesOffrail(t *testing.T) {
 }
 
 func TestDefaultHeadlessJudgeCommand(t *testing.T) {
-	req := ApplyDefaults(Request{Yolo: true, Headless: true})
-	argv, err := harness.BuildCommand(launchOpts(req, "judge it", "/tmp/JUDGE_PROMPT.md"))
-	if err != nil {
-		t.Fatal(err)
+	base := []string{"agy", "--model", "gemini-4-neon-medium", "--effort", "medium"}
+	for _, tc := range []struct {
+		yolo bool
+		want []string
+	}{
+		{false, append(append([]string{}, base...), "--print", "judge it")},
+		{true, append(append([]string{}, base...), "--dangerously-skip-permissions", "--print", "judge it")},
+	} {
+		req := ApplyDefaults(Request{Yolo: tc.yolo, Headless: true})
+		argv, err := harness.BuildCommand(launchOpts(req, "judge it", "/tmp/JUDGE_PROMPT.md"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(argv, tc.want) {
+			t.Fatalf("Yolo %v: argv = %q, want %q", tc.yolo, argv, tc.want)
+		}
 	}
-	want := []string{"agy", "--model", "gemini-4-neon-medium", "--effort", "medium", "--dangerously-skip-permissions", "--print", "judge it"}
-	if !reflect.DeepEqual(argv, want) {
-		t.Fatalf("argv = %q, want %q", argv, want)
+}
+
+func TestValidateRequestRejectsDshHeadlessNamedProfile(t *testing.T) {
+	_, err := validateRequest(ApplyDefaults(Request{JudgeHarness: "dsh", Headless: true, JudgeModel: "named-profile"}))
+	want := `dsh headless judge uses the "headless" profile; omit --model or pass --model headless`
+	if err == nil || err.Error() != want {
+		t.Fatalf("err = %v, want %q", err, want)
+	}
+}
+
+// TestLaunchedProfileMatchesStampedModel launches nothing: it builds the argv Run would launch and
+// stamps a judge.json that omits judge_model, then checks both carry the same identity.
+func TestLaunchedProfileMatchesStampedModel(t *testing.T) {
+	cases := []struct {
+		name           string
+		in             Request
+		wantArgv       []string
+		harness, model string
+	}{
+		{"dsh headless no model", Request{JudgeHarness: "dsh", Headless: true},
+			[]string{"dsh", "--profile", "headless", "judge it"}, "dsh", "headless"},
+		{"dsh headless model headless", Request{JudgeHarness: "dsh", Headless: true, JudgeModel: "headless"},
+			[]string{"dsh", "--profile", "headless", "judge it"}, "dsh", "headless"},
+		{"dsh interactive named profile", Request{JudgeHarness: "dsh", JudgeModel: "named-profile"},
+			[]string{"dsh", "--profile", "named-profile", "--", "judge it"}, "dsh", "named-profile"},
+		{"AGY upper case", Request{JudgeHarness: "AGY", Headless: true},
+			[]string{"agy", "--model", "gemini-4-neon-medium", "--effort", "medium", "--print", "judge it"}, "agy", "gemini-4-neon-medium"},
+	}
+	for _, tc := range cases {
+		req, err := validateRequest(ApplyDefaults(tc.in))
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		argv, err := harness.BuildCommand(launchOpts(req, "judge it", "/tmp/JUDGE_PROMPT.md"))
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if !reflect.DeepEqual(argv, tc.wantArgv) {
+			t.Fatalf("%s: argv = %q, want %q", tc.name, argv, tc.wantArgv)
+		}
+
+		root := t.TempDir()
+		store, err := runstore.Open(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dir := filepath.Join(root, "runs", "run-1")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		out := filepath.Join(dir, "judge.json")
+		raw := `{"overall": 80, "summary": "ok", "criteria": [{"id": "c", "score": 8, "notes": "n"}]}`
+		if err := os.WriteFile(out, []byte(raw), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		bundle := runstore.RunBundle{Dir: dir, Meta: runstore.RunMeta{ID: "run-1"}}
+		if _, err := LoadAndValidate(bundle, out, req.JudgeHarness, req.JudgeModel, store); err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		var saved runstore.JudgeReport
+		data, err := os.ReadFile(out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(data, &saved); err != nil {
+			t.Fatal(err)
+		}
+		if saved.JudgeHarness != tc.harness || saved.JudgeModel != tc.model || saved.JudgeHarness != argv[0] {
+			t.Fatalf("%s: saved %q/%q, want %q/%q (argv %q)", tc.name, saved.JudgeHarness, saved.JudgeModel, tc.harness, tc.model, argv)
+		}
+		if argv[0] == "dsh" && argv[2] != saved.JudgeModel {
+			t.Fatalf("%s: launched profile %q, stamped judge_model %q", tc.name, argv[2], saved.JudgeModel)
+		}
 	}
 }

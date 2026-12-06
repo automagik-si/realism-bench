@@ -41,9 +41,12 @@ type Request struct {
 // default judge preset. A custom command only gets the "custom" harness name. Otherwise an empty
 // harness becomes DefaultJudgeHarness, and only for that harness are an empty model and effort
 // filled with DefaultJudgeModel and DefaultJudgeEffort; explicit values are never replaced, and
-// other harnesses keep their own defaults.
+// other harnesses keep their own defaults. Any casing of DefaultJudgeHarness is stored lowercase.
 func ApplyDefaults(req Request) Request {
 	req.JudgeHarness = strings.TrimSpace(req.JudgeHarness)
+	if strings.EqualFold(req.JudgeHarness, DefaultJudgeHarness) {
+		req.JudgeHarness = DefaultJudgeHarness
+	}
 	req.JudgeModel = strings.TrimSpace(req.JudgeModel)
 	req.Effort = strings.TrimSpace(req.Effort)
 	req.CustomCmd = strings.TrimSpace(req.CustomCmd)
@@ -65,6 +68,22 @@ func ApplyDefaults(req Request) Request {
 		}
 	}
 	return req
+}
+
+// dshHeadlessProfile is the profile dsh always launches in headless mode.
+const dshHeadlessProfile = "headless"
+
+// validateRequest refuses a resolved request whose launch would not match its recorded identity.
+// Headless dsh always runs the "headless" profile, so another --model is rejected before launch
+// and an empty one becomes "headless", keeping the launched profile and judge_model in step.
+func validateRequest(req Request) (Request, error) {
+	if strings.EqualFold(req.JudgeHarness, "dsh") && req.Headless && req.CustomCmd == "" {
+		if req.JudgeModel != "" && !strings.EqualFold(req.JudgeModel, dshHeadlessProfile) {
+			return req, fmt.Errorf("dsh headless judge uses the %q profile; omit --model or pass --model %s", dshHeadlessProfile, dshHeadlessProfile)
+		}
+		req.JudgeModel = dshHeadlessProfile
+	}
+	return req, nil
 }
 
 // launchOpts maps a resolved judge request onto the harness launch options.
@@ -111,7 +130,10 @@ const judgeSchemaJSON = `{
 // Run creates JUDGE_PROMPT.md in the run directory, launches the chosen judge agent harness
 // attached to the user's terminal, and validates the resulting judge.json.
 func Run(ctx context.Context, store *runstore.Store, req Request) (runstore.JudgeReport, error) {
-	req = ApplyDefaults(req)
+	req, err := validateRequest(ApplyDefaults(req))
+	if err != nil {
+		return runstore.JudgeReport{}, err
+	}
 	bundle, err := store.Load(req.RunID)
 	if err != nil {
 		return runstore.JudgeReport{}, err

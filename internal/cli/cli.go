@@ -575,8 +575,8 @@ func (f judgeFlags) checkNonInteractive(interactive bool) error {
 }
 
 // resolveJudgeRequest turns the judge flags into a judge request with the default preset applied.
-// --cmd names the custom harness, --headless defaults to judge.DefaultJudgeHarness and implies
-// --yolo, and otherwise an empty --harness is asked of pick, which needs a terminal.
+// --cmd names the custom harness, --headless defaults to judge.DefaultJudgeHarness (--yolo stays
+// the caller's choice), and otherwise an empty --harness is asked of pick, which needs a terminal.
 func resolveJudgeRequest(ctx context.Context, runID string, f judgeFlags, interactive bool, pick func(context.Context) (string, error)) (judge.Request, error) {
 	if err := f.checkNonInteractive(interactive); err != nil {
 		return judge.Request{}, err
@@ -601,7 +601,7 @@ func resolveJudgeRequest(ctx context.Context, runID string, f judgeFlags, intera
 		JudgeHarness: h,
 		JudgeModel:   f.Model,
 		Effort:       f.Effort,
-		Yolo:         f.Yolo || f.Headless,
+		Yolo:         f.Yolo,
 		CustomCmd:    f.Cmd,
 		DisableHUD:   f.NoHUD,
 		Headless:     f.Headless,
@@ -613,7 +613,7 @@ func cmdJudge(ctx context.Context, args []string) error {
 	harnessID := fs.String("harness", "", "judge agent harness (agy, claude, codex, omp, dsh, custom); default agy")
 	model := fs.String("model", "", "judge model (default gemini-4-neon-medium for agy; harness default otherwise)")
 	effort := fs.String("effort", "", "judge reasoning effort (default medium for agy; harness default otherwise)")
-	yolo := fs.Bool("yolo", false, "auto-approve judge agent tool calls (implied by --headless)")
+	yolo := fs.Bool("yolo", false, "auto-approve judge agent tool calls")
 	headless := fs.Bool("headless", false, "run judge non-interactively in headless/print mode (defaults to agy / gemini-4-neon-medium / medium)")
 	customCmd := fs.String("cmd", "", "custom judge command template")
 	noHUD := fs.Bool("no-hud", false, "disable PTY HUD")

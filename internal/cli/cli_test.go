@@ -124,16 +124,26 @@ func TestResolveJudgeRequestHeadlessNonTTY(t *testing.T) {
 		t.Fatal("interactive picker called for --headless")
 		return "", nil
 	}
-	req, err := resolveJudgeRequest(context.Background(), "run-1", judgeFlags{Headless: true}, false, pick)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if req.RunID != "run-1" || req.JudgeHarness != "agy" || req.JudgeModel != "gemini-4-neon-medium" ||
-		req.Effort != "medium" || !req.Headless || !req.Yolo {
-		t.Fatalf("req = %+v", req)
+	// --headless never implies --yolo: omitted and --yolo=false both parse to Yolo false.
+	for _, tc := range []struct {
+		name string
+		yolo bool
+	}{
+		{"--headless", false},
+		{"--headless --yolo=false", false},
+		{"--headless --yolo", true},
+	} {
+		req, err := resolveJudgeRequest(context.Background(), "run-1", judgeFlags{Headless: true, Yolo: tc.yolo}, false, pick)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if req.RunID != "run-1" || req.JudgeHarness != "agy" || req.JudgeModel != "gemini-4-neon-medium" ||
+			req.Effort != "medium" || !req.Headless || req.Yolo != tc.yolo {
+			t.Fatalf("%s: req = %+v, want Yolo %v", tc.name, req, tc.yolo)
+		}
 	}
 
-	req, err = resolveJudgeRequest(context.Background(), "run-1", judgeFlags{Headless: true, Harness: "claude"}, false, pick)
+	req, err := resolveJudgeRequest(context.Background(), "run-1", judgeFlags{Headless: true, Harness: "claude"}, false, pick)
 	if err != nil {
 		t.Fatal(err)
 	}
