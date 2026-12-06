@@ -1,13 +1,16 @@
 package runner
 
 import (
+	"bufio"
 	"fmt"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -1156,9 +1159,10 @@ func TestWHATWGLocalHyphensAndEscapedMetricsPath(t *testing.T) {
 		})
 	}
 
-	// CanonicalMetricsURL matches equivalent normalized endpoints and preserves escaped path segments.
-	if got := CanonicalMetricsURL("http://127.1:80/tenant%2Fblue/metrics/"); got != "http://127.0.0.1/tenant%2Fblue/metrics" {
-		t.Fatalf("CanonicalMetricsURL = %q, want http://127.0.0.1/tenant%%2Fblue/metrics", got)
+	// CanonicalMetricsURL matches equivalent normalized endpoints and preserves escaped path segments
+	// and significant trailing slashes.
+	if got := CanonicalMetricsURL("http://127.1:80/tenant%2Fblue/metrics/"); got != "http://127.0.0.1/tenant%2Fblue/metrics/" {
+		t.Fatalf("CanonicalMetricsURL = %q, want http://127.0.0.1/tenant%%2Fblue/metrics/", got)
 	}
 	if CanonicalMetricsURL("http://127.1:8000/metrics") != CanonicalMetricsURL("http://127.0.0.1:8000/metrics") {
 		t.Fatal("CanonicalMetricsURL should match abbreviated and canonical IPv4 hosts")
@@ -1210,14 +1214,14 @@ func TestFix8ExplicitMetricsAliasesAndWHATWGCanonicalization(t *testing.T) {
 			t.Fatalf("DetectLocalEndpoint(REALISM_VLLM_METRICS) = (%v, %q), want (true, http://127.0.0.1:18005/metrics)", isLocal, mURL)
 		}
 
-		// LMARK_VLLM_METRICS beats REALISM_VLLM_METRICS and user settings A.
+		// LMARK_VLLM_METRICS beats REALISM_VLLM_METRICS and user settings A, preserving trailing slash.
 		t.Setenv("LMARK_VLLM_METRICS", "http://127.0.0.1:018004/metrics/")
 		if got := ResolveExplicitMetricsURL(""); got != "http://127.0.0.1:018004/metrics/" {
 			t.Fatalf("ResolveExplicitMetricsURL(LMARK_VLLM_METRICS) = %q", got)
 		}
 		isLocal, mURL = DetectLocalEndpoint(TelemetryOpts{Harness: "qwen", Model: "m1"})
-		if !isLocal || mURL != "http://127.0.0.1:18004/metrics" {
-			t.Fatalf("DetectLocalEndpoint(LMARK_VLLM_METRICS) = (%v, %q), want (true, http://127.0.0.1:18004/metrics)", isLocal, mURL)
+		if !isLocal || mURL != "http://127.0.0.1:18004/metrics/" {
+			t.Fatalf("DetectLocalEndpoint(LMARK_VLLM_METRICS) = (%v, %q), want (true, http://127.0.0.1:18004/metrics/)", isLocal, mURL)
 		}
 
 		// REALISM_BENCH_VLLM_METRICS beats LMARK_VLLM_METRICS.
@@ -1273,12 +1277,12 @@ func TestFix8ExplicitMetricsAliasesAndWHATWGCanonicalization(t *testing.T) {
 			want string
 		}{
 			{"http://127.0.0.1:08000/metrics", "http://127.0.0.1:8000/metrics"},
-			{"http://127.0.0.1:0080/metrics/", "http://127.0.0.1/metrics"},
+			{"http://127.0.0.1:0080/metrics/", "http://127.0.0.1/metrics/"},
 			{"https://localhost:0443/metrics", "https://localhost/metrics"},
 			{"http://[::1]:08000/metrics", "http://[::1]:8000/metrics"},
 			{"http://[::1]:0080/metrics", "http://[::1]/metrics"},
 			{"http://localhost:8000/tenants/%2e%2e/metrics", "http://localhost:8000/metrics"},
-			{"http://localhost:8000/tenants/%2E%2e/sub/%2e/metrics/", "http://localhost:8000/sub/metrics"},
+			{"http://localhost:8000/tenants/%2E%2e/sub/%2e/metrics/", "http://localhost:8000/sub/metrics/"},
 			{"http://localhost:8000/tenant%2Fblue/metrics", "http://localhost:8000/tenant%2Fblue/metrics"},
 			{"http://localhost:8000/a/..%2F/metrics", "http://localhost:8000/a/..%2F/metrics"},
 		}
@@ -1302,8 +1306,8 @@ func TestFix9TelemetryAndWHATWGURLParity(t *testing.T) {
 			time.Now().Add(-time.Second),
 			time.Now(),
 			true,
-			vllmSnapshot{promptTokens: 200, genTokens: 0, ok: true},
-			vllmSnapshot{promptTokens: 0, genTokens: 100, ok: true},
+			vllmSnapshot{promptTokens: 200, genTokens: 0, hasPrompt: true, hasGen: true, ok: true},
+			vllmSnapshot{promptTokens: 0, genTokens: 100, hasPrompt: true, hasGen: true, ok: true},
 			nil,
 		)
 		if u == nil || u.InputTokens != 0 || u.OutputTokens != 100 || u.TotalTokens != 100 || !meta.usedMetricsFallback {
@@ -1316,8 +1320,8 @@ func TestFix9TelemetryAndWHATWGURLParity(t *testing.T) {
 			time.Now().Add(-time.Second),
 			time.Now(),
 			true,
-			vllmSnapshot{promptTokens: 0, genTokens: 100, ok: true},
-			vllmSnapshot{promptTokens: 200, genTokens: 0, ok: true},
+			vllmSnapshot{promptTokens: 0, genTokens: 100, hasPrompt: true, hasGen: true, ok: true},
+			vllmSnapshot{promptTokens: 200, genTokens: 0, hasPrompt: true, hasGen: true, ok: true},
 			nil,
 		)
 		if u == nil || u.InputTokens != 200 || u.OutputTokens != 0 || u.TotalTokens != 200 || !meta.usedMetricsFallback {
@@ -1341,8 +1345,8 @@ func TestFix9TelemetryAndWHATWGURLParity(t *testing.T) {
 			now.Add(-time.Second),
 			now.Add(time.Second),
 			true,
-			vllmSnapshot{promptTokens: 0, genTokens: 0, ok: true},
-			vllmSnapshot{promptTokens: 500, genTokens: 250, ok: true},
+			vllmSnapshot{promptTokens: 0, genTokens: 0, hasPrompt: true, hasGen: true, ok: true},
+			vllmSnapshot{promptTokens: 500, genTokens: 250, hasPrompt: true, hasGen: true, ok: true},
 			nil,
 		)
 		if u == nil || u.InputTokens != 120 || u.CachedInputTokens != 80 || u.OutputTokens != 200 {
@@ -1367,8 +1371,8 @@ func TestFix9TelemetryAndWHATWGURLParity(t *testing.T) {
 			now.Add(-time.Second),
 			now.Add(time.Second),
 			true,
-			vllmSnapshot{promptTokens: 0, genTokens: 0, ok: true},
-			vllmSnapshot{promptTokens: 500, genTokens: 250, ok: true},
+			vllmSnapshot{promptTokens: 0, genTokens: 0, hasPrompt: true, hasGen: true, ok: true},
+			vllmSnapshot{promptTokens: 500, genTokens: 250, hasPrompt: true, hasGen: true, ok: true},
 			nil,
 		)
 		if u == nil || u.InputTokens != 0 || u.CachedInputTokens != 200 || u.OutputTokens != 0 || meta.usedMetricsFallback || meta.directCachedInputTokens != 200 {
@@ -1458,6 +1462,189 @@ func TestFix9TelemetryAndWHATWGURLParity(t *testing.T) {
 			}
 			if len(gotURIs) != 1 || gotURIs[0] != tc.wantURI {
 				t.Fatalf("ScrapeInferenceMetrics(%q) sent RequestURI=%v, want [%s]", tc.url, gotURIs, tc.wantURI)
+			}
+		}
+	})
+}
+
+func TestFix10HasPromptHasGenAndWHATWGWireFidelity(t *testing.T) {
+	t.Run("Finding 2: separate HasPrompt/HasGen presence prevents treating omitted series as zero", func(t *testing.T) {
+		snapPromptOnly := parsePrometheusTokenMetrics("vllm:prompt_tokens_total 10\n")
+		if !snapPromptOnly.OK || !snapPromptOnly.HasPrompt || snapPromptOnly.HasGen || snapPromptOnly.PromptTokens != 10 {
+			t.Fatalf("prompt-only parse = %+v, want OK=true HasPrompt=true HasGen=false Prompt=10", snapPromptOnly)
+		}
+		snapBoth := parsePrometheusTokenMetrics("vllm:prompt_tokens_total 30\nvllm:generation_tokens_total 40000\n")
+		if !snapBoth.OK || !snapBoth.HasPrompt || !snapBoth.HasGen || snapBoth.PromptTokens != 30 || snapBoth.GenTokens != 40000 {
+			t.Fatalf("both-series parse = %+v, want OK=true HasPrompt=true HasGen=true Prompt=30 Gen=40000", snapBoth)
+		}
+		snapGenOnly := parsePrometheusTokenMetrics("sglang:generation_tokens_total 75\n")
+		if !snapGenOnly.OK || snapGenOnly.HasPrompt || !snapGenOnly.HasGen || snapGenOnly.GenTokens != 75 {
+			t.Fatalf("gen-only parse = %+v, want OK=true HasPrompt=false HasGen=true Gen=75", snapGenOnly)
+		}
+
+		// Missing gen in before scrape -> OutputTokens MUST be 0 (NOT 40000), InputTokens = 20.
+		u, meta := collectUsageWithDirectMeta(
+			TelemetryOpts{Harness: "qwen", WorkDir: t.TempDir()},
+			time.Now().Add(-time.Second),
+			time.Now(),
+			true,
+			vllmSnapshot{promptTokens: 10, genTokens: 0, hasPrompt: true, hasGen: false, ok: true},
+			vllmSnapshot{promptTokens: 30, genTokens: 40000, hasPrompt: true, hasGen: true, ok: true},
+			nil,
+		)
+		if u == nil || u.InputTokens != 20 || u.OutputTokens != 0 || u.TotalTokens != 20 || !meta.usedMetricsFallback {
+			t.Fatalf("missinggen got usage=%+v meta=%+v, want in=20 out=0 total=20 fallback=true", u, meta)
+		}
+
+		// Missing prompt in before scrape -> InputTokens MUST be 0 (NOT 500), OutputTokens = 100.
+		u, meta = collectUsageWithDirectMeta(
+			TelemetryOpts{Harness: "qwen", WorkDir: t.TempDir()},
+			time.Now().Add(-time.Second),
+			time.Now(),
+			true,
+			vllmSnapshot{promptTokens: 0, genTokens: 20, hasPrompt: false, hasGen: true, ok: true},
+			vllmSnapshot{promptTokens: 500, genTokens: 120, hasPrompt: true, hasGen: true, ok: true},
+			nil,
+		)
+		if u == nil || u.InputTokens != 0 || u.OutputTokens != 100 || u.TotalTokens != 100 || !meta.usedMetricsFallback {
+			t.Fatalf("missingprompt got usage=%+v meta=%+v, want in=0 out=100 total=100 fallback=true", u, meta)
+		}
+	})
+
+	t.Run("Findings 3 & 4: WHATWG URL parsing, trailing slash preservation, and exact Opaque wire RequestURI", func(t *testing.T) {
+		deriveCases := []struct {
+			raw  string
+			want string
+		}{
+			{"http://127.0.0.1:8000/team|blue%2Ftwo/v1", "http://127.0.0.1:8000/team|blue%2Ftwo/metrics"},
+			{"http://127.0.0.1:8000/team^blue%2Ftwo/v1", "http://127.0.0.1:8000/team^blue%2Ftwo/metrics"},
+			{"http://127.0.0.1:8000/team\tblue%2Ftwo/v1", "http://127.0.0.1:8000/teamblue%2Ftwo/metrics"},
+			{"http://127.0.0.1:8000/team\nblue\r%2Ftwo/v1", "http://127.0.0.1:8000/teamblue%2Ftwo/metrics"},
+			{"http://127.0.0.1:8000/100%ready%2Fblue/v1", "http://127.0.0.1:8000/100%ready%2Fblue/metrics"},
+			{"http://127.0.0.1:8000/téam%2Fblue/v1", "http://127.0.0.1:8000/t%C3%A9am%2Fblue/metrics"},
+			{"http://127.0.0.1:8000/a b%2Fblue/v1", "http://127.0.0.1:8000/a%20b%2Fblue/metrics"},
+			{`http://127.0.0.1:8000/tenants\%2e%2e/v1`, "http://127.0.0.1:8000/metrics"},
+			{"http://127.0.0.1:8000/v1/", "http://127.0.0.1:8000/metrics"},
+			{"http://[::1]:08000/team|blue%2Ftwo/v1", "http://[::1]:8000/team|blue%2Ftwo/metrics"},
+		}
+		for _, tc := range deriveCases {
+			if got := deriveMetricsURL(tc.raw); got != tc.want {
+				t.Errorf("deriveMetricsURL(%q) = %q, want %q", tc.raw, got, tc.want)
+			}
+		}
+
+		canonCases := []struct {
+			raw  string
+			want string
+		}{
+			{"http://127.0.0.1:8000/tenant/metrics/?engine=B#local", "http://127.0.0.1:8000/tenant/metrics/?engine=B"},
+			{"http://127.0.0.1:08000/tenant/metrics/?a=1&a=2&p=x%2Fy+z#frag", "http://127.0.0.1:8000/tenant/metrics/?a=1&a=2&p=x%2Fy+z"},
+			{"http://127.0.0.1:8000/metrics?q=a'b c|d^e%ready#frag", "http://127.0.0.1:8000/metrics?q=a%27b%20c|d^e%ready"},
+			{"\x00\x1f http://127.0.0.1:08000/team\tblue/metrics/ \x01", "http://127.0.0.1:8000/teamblue/metrics/"},
+			{"http://127.0.0.1:8000/metrics/?", "http://127.0.0.1:8000/metrics/"},
+		}
+		for _, tc := range canonCases {
+			if got := CanonicalMetricsURL(tc.raw); got != tc.want {
+				t.Errorf("CanonicalMetricsURL(%q) = %q, want %q", tc.raw, got, tc.want)
+			}
+		}
+
+		// Raw TCP HTTP/1.1 server verifying exact raw wire Request-Target and Host header for ALL 8 routes
+		// (using net.Listen because Go's httptest.Server rejects literal lone '%' in Request-Target with 400
+		// before calling the handler, whereas Python/Node/uvicorn/vLLM servers accept it).
+		var mu sync.Mutex
+		var gotURIs []string
+		var gotHosts []string
+		allowed := map[string]bool{
+			"/team|blue%2Ftwo/metrics":  true,
+			"/team^blue%2Ftwo/metrics":  true,
+			"/teamblue%2Ftwo/metrics":   true,
+			"/100%ready%2Fblue/metrics": true,
+			"/t%C3%A9am%2Fblue/metrics": true,
+			"/a%20b%2Fblue/metrics":     true,
+			"/metrics":                  true,
+			"/tenant/metrics/?engine=B": true,
+		}
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		go func() {
+			for {
+				conn, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				go func(c net.Conn) {
+					defer c.Close()
+					br := bufio.NewReader(c)
+					reqLine, err := br.ReadString('\n')
+					if err != nil {
+						return
+					}
+					parts := strings.Fields(reqLine)
+					if len(parts) < 2 {
+						return
+					}
+					reqTarget := parts[1]
+					hostHdr := ""
+					for {
+						line, err := br.ReadString('\n')
+						if err != nil {
+							break
+						}
+						trimmed := strings.TrimRight(line, "\r\n")
+						if trimmed == "" {
+							break
+						}
+						if k, v, ok := strings.Cut(trimmed, ":"); ok && strings.EqualFold(strings.TrimSpace(k), "Host") {
+							hostHdr = strings.TrimSpace(v)
+						}
+					}
+					mu.Lock()
+					gotURIs = append(gotURIs, reqTarget)
+					gotHosts = append(gotHosts, hostHdr)
+					mu.Unlock()
+					if allowed[reqTarget] {
+						body := "vllm:prompt_tokens_total 50\nvllm:generation_tokens_total 100\n"
+						fmt.Fprintf(c, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(body), body)
+					} else {
+						fmt.Fprintf(c, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+					}
+				}(conn)
+			}
+		}()
+		srvURL := "http://" + ln.Addr().String()
+		wantHost := ln.Addr().String()
+
+		wireCases := []struct {
+			url     string
+			wantURI string
+		}{
+			{deriveMetricsURL(srvURL + "/team|blue%2Ftwo/v1"), "/team|blue%2Ftwo/metrics"},
+			{deriveMetricsURL(srvURL + "/team^blue%2Ftwo/v1"), "/team^blue%2Ftwo/metrics"},
+			{deriveMetricsURL(srvURL + "/team\tblue%2Ftwo/v1"), "/teamblue%2Ftwo/metrics"},
+			{deriveMetricsURL(srvURL + "/100%ready%2Fblue/v1"), "/100%ready%2Fblue/metrics"},
+			{deriveMetricsURL(srvURL + "/téam%2Fblue/v1"), "/t%C3%A9am%2Fblue/metrics"},
+			{deriveMetricsURL(srvURL + "/a b%2Fblue/v1"), "/a%20b%2Fblue/metrics"},
+			{deriveMetricsURL(srvURL + `/tenants\%2e%2e/v1`), "/metrics"},
+			{CanonicalMetricsURL(srvURL + "/tenant/metrics/?engine=B#local"), "/tenant/metrics/?engine=B"},
+		}
+		for _, tc := range wireCases {
+			mu.Lock()
+			gotURIs = nil
+			gotHosts = nil
+			mu.Unlock()
+			snap := ScrapeInferenceMetrics(tc.url)
+			if !snap.OK || !snap.HasPrompt || !snap.HasGen || snap.GenTokens != 100 {
+				t.Fatalf("ScrapeInferenceMetrics(%q) = %+v (uris=%v), want OK=true HasPrompt=true HasGen=true GenTokens=100", tc.url, snap, gotURIs)
+			}
+			if len(gotURIs) != 1 || gotURIs[0] != tc.wantURI {
+				t.Fatalf("ScrapeInferenceMetrics(%q) wire RequestURI=%v, want [%s]", tc.url, gotURIs, tc.wantURI)
+			}
+			if len(gotHosts) != 1 || gotHosts[0] != wantHost {
+				t.Fatalf("ScrapeInferenceMetrics(%q) wire Host=%v, want [%s]", tc.url, gotHosts, wantHost)
 			}
 		}
 	})

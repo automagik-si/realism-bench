@@ -30,12 +30,20 @@ type SuiteChildTelemetry struct {
 	MetricsURL              string  `json:"metrics_url,omitempty"`
 	MetricsBeforeOK         bool    `json:"metrics_before_ok,omitempty"`
 	MetricsAfterOK          bool    `json:"metrics_after_ok,omitempty"`
+	MetricsBeforeHasPrompt  bool    `json:"metrics_before_has_prompt,omitempty"`
+	MetricsBeforeHasGen     bool    `json:"metrics_before_has_gen,omitempty"`
+	MetricsAfterHasPrompt   bool    `json:"metrics_after_has_prompt,omitempty"`
+	MetricsAfterHasGen      bool    `json:"metrics_after_has_gen,omitempty"`
 	MetricsBeforePrompt     float64 `json:"metrics_before_prompt,omitempty"`
 	MetricsBeforeGen        float64 `json:"metrics_before_gen,omitempty"`
 	MetricsAfterPrompt      float64 `json:"metrics_after_prompt,omitempty"`
 	MetricsAfterGen         float64 `json:"metrics_after_gen,omitempty"`
 	MetricsStartUnixNS      int64   `json:"metrics_start_unix_ns,omitempty"`
 	MetricsEndUnixNS        int64   `json:"metrics_end_unix_ns,omitempty"`
+	MetricsBeforeStartNS    int64   `json:"metrics_before_start_unix_ns,omitempty"`
+	MetricsBeforeEndNS      int64   `json:"metrics_before_end_unix_ns,omitempty"`
+	MetricsAfterStartNS     int64   `json:"metrics_after_start_unix_ns,omitempty"`
+	MetricsAfterEndNS       int64   `json:"metrics_after_end_unix_ns,omitempty"`
 	DirectInputTokens       int64   `json:"direct_input_tokens,omitempty"`
 	DirectCachedInputTokens int64   `json:"direct_cached_input_tokens,omitempty"`
 	DirectOutputTokens      int64   `json:"direct_output_tokens,omitempty"`
@@ -298,12 +306,16 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 	skipChildMetrics := req.SkipMetrics || suiteMetricsMatched
 
 	var (
-		vllmBefore     vllmSnapshot
-		metricsStartNS int64
+		vllmBefore           vllmSnapshot
+		metricsStartNS       int64
+		metricsBeforeStartNS int64
+		metricsBeforeEndNS   int64
 	)
 	if !skipChildMetrics && childMetricsURL != "" {
-		metricsStartNS = time.Now().UnixNano()
+		metricsBeforeStartNS = time.Now().UnixNano()
+		metricsStartNS = metricsBeforeStartNS
 		vllmBefore = scrapeVLLMMetrics(childMetricsURL)
+		metricsBeforeEndNS = time.Now().UnixNano()
 	}
 	var energyMon *EnergyMonitor
 	if !req.SkipPower {
@@ -378,12 +390,16 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 	// ran in; the run is published only after its final meta.json is written.
 	energyInfo := energyMon.Stop(res.WallS)
 	var (
-		vllmAfter    vllmSnapshot
-		metricsEndNS int64
+		vllmAfter           vllmSnapshot
+		metricsEndNS        int64
+		metricsAfterStartNS int64
+		metricsAfterEndNS   int64
 	)
 	if !skipChildMetrics && childMetricsURL != "" {
+		metricsAfterStartNS = time.Now().UnixNano()
 		vllmAfter = scrapeVLLMMetrics(childMetricsURL)
-		metricsEndNS = time.Now().UnixNano()
+		metricsAfterEndNS = time.Now().UnixNano()
+		metricsEndNS = metricsAfterEndNS
 	}
 	usageInfo, directMeta := collectUsageWithDirectMeta(telOpts, res.StartedAt, res.EndedAt, effectiveIsLocal, vllmBefore, vllmAfter, energyInfo)
 	orchInfo := CollectOrchestration(telOpts, res.StartedAt, res.EndedAt, res.WallS, usageInfo, req.SuiteID, req.SuiteConcurrency)
@@ -393,17 +409,27 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 		if !skipChildMetrics && childMetricsURL != "" {
 			scrapedURL = childMetricsURL
 		}
+		beforeOK := !skipChildMetrics && scrapedURL != "" && vllmBefore.ok
+		afterOK := !skipChildMetrics && scrapedURL != "" && vllmAfter.ok
 		*req.SuiteTelemetry = SuiteChildTelemetry{
 			SuiteMetricsMatched:     suiteMetricsMatched,
 			MetricsURL:              scrapedURL,
-			MetricsBeforeOK:         !skipChildMetrics && scrapedURL != "" && vllmBefore.ok,
-			MetricsAfterOK:          !skipChildMetrics && scrapedURL != "" && vllmAfter.ok,
+			MetricsBeforeOK:         beforeOK,
+			MetricsAfterOK:          afterOK,
+			MetricsBeforeHasPrompt:  beforeOK && vllmBefore.hasPrompt,
+			MetricsBeforeHasGen:     beforeOK && vllmBefore.hasGen,
+			MetricsAfterHasPrompt:   afterOK && vllmAfter.hasPrompt,
+			MetricsAfterHasGen:      afterOK && vllmAfter.hasGen,
 			MetricsBeforePrompt:     vllmBefore.promptTokens,
 			MetricsBeforeGen:        vllmBefore.genTokens,
 			MetricsAfterPrompt:      vllmAfter.promptTokens,
 			MetricsAfterGen:         vllmAfter.genTokens,
 			MetricsStartUnixNS:      metricsStartNS,
 			MetricsEndUnixNS:        metricsEndNS,
+			MetricsBeforeStartNS:    metricsBeforeStartNS,
+			MetricsBeforeEndNS:      metricsBeforeEndNS,
+			MetricsAfterStartNS:     metricsAfterStartNS,
+			MetricsAfterEndNS:       metricsAfterEndNS,
 			DirectInputTokens:       directMeta.directInputTokens,
 			DirectCachedInputTokens: directMeta.directCachedInputTokens,
 			DirectOutputTokens:      directMeta.directOutputTokens,

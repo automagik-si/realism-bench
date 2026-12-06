@@ -1285,7 +1285,7 @@ func readBoundedRegularFileAtPath(filePath string, maxBytes int64) ([]byte, erro
 	if !ok {
 		return nil, fmt.Errorf("file %q is not a regular file", filePath)
 	}
-	return tasks.ReadBoundedRegularFileInDir(parentDir, leaf, maxBytes)
+	return tasks.ReadBoundedRegularFileLeafInDir(parentDir, leaf, maxBytes)
 }
 
 // GlobalQwenDir returns Qwen Code's global configuration directory: QWEN_HOME if set, else ~/.qwen.

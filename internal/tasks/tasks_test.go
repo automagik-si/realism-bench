@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -295,4 +296,55 @@ func TestListStarterFiles(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestReadBoundedRegularFileLeafInDir(t *testing.T) {
+	dir := t.TempDir()
+
+	// Portable starter reader MUST still reject backslashes on all platforms.
+	if _, err := ReadBoundedRegularFileInDir(dir, `team\options.json`, 4096); err == nil {
+		t.Fatal("ReadBoundedRegularFileInDir must continue to reject backslash in portable starter paths")
+	}
+
+	// Invalid leaf names must be rejected everywhere.
+	for _, bad := range []string{"", ".", "..", "a/b", "bad\x00name"} {
+		if _, err := ReadBoundedRegularFileLeafInDir(dir, bad, 4096); err == nil {
+			t.Fatalf("ReadBoundedRegularFileLeafInDir(%q) unexpectedly succeeded", bad)
+		}
+	}
+
+	if runtime.GOOS == "windows" {
+		if _, err := ReadBoundedRegularFileLeafInDir(dir, `team\options.json`, 4096); err == nil {
+			t.Fatal("ReadBoundedRegularFileLeafInDir must reject backslash on Windows")
+		}
+		return
+	}
+
+	// Legal Unix filename containing literal '\' must succeed via ReadBoundedRegularFileLeafInDir.
+	leaf := `team\options.json`
+	want := []byte(`{"ok":true}`)
+	if err := os.WriteFile(filepath.Join(dir, leaf), want, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ReadBoundedRegularFileLeafInDir(dir, leaf, 4096)
+	if err != nil {
+		t.Fatalf("ReadBoundedRegularFileLeafInDir(%q): %v", leaf, err)
+	}
+	if string(got) != string(want) {
+		t.Fatalf("got %q, want %q", string(got), string(want))
+	}
+
+	// Size bound must still be enforced.
+	if _, err := ReadBoundedRegularFileLeafInDir(dir, leaf, 4); err == nil {
+		t.Fatal("expected size limit error")
+	}
+
+	// Leaf symlink must still be rejected.
+	symLeaf := `sym\options.json`
+	if err := os.Symlink(filepath.Join(dir, leaf), filepath.Join(dir, symLeaf)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadBoundedRegularFileLeafInDir(dir, symLeaf, 4096); err == nil {
+		t.Fatal("expected symlink rejection on ReadBoundedRegularFileLeafInDir")
+	}
 }

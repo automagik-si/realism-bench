@@ -609,6 +609,254 @@ func attributeCounterCluster(children []parallelChildTelemetryState, members []i
 	return reservedGen + allocGenSum
 }
 
+type clusterCounterObs struct {
+	startNS  int64
+	endNS    int64
+	val      float64
+	isBefore bool
+	childIdx int
+}
+
+func obsStrictlyPrecedes(u, v clusterCounterObs) bool {
+	if u.childIdx == v.childIdx && u.isBefore && !v.isBefore {
+		return true
+	}
+	if u.startNS <= 0 || u.endNS <= 0 || v.startNS <= 0 || v.endNS <= 0 {
+		return false
+	}
+	if u.endNS < v.startNS {
+		return true
+	}
+	if u.endNS == v.startNS && (u.startNS < u.endNS || v.startNS < v.endNS) {
+		return true
+	}
+	return false
+}
+
+func obsIntervalsOverlap(u, v clusterCounterObs) bool {
+	if u.startNS <= 0 || u.endNS <= 0 || v.startNS <= 0 || v.endNS <= 0 {
+		return true
+	}
+	return !obsStrictlyPrecedes(u, v) && !obsStrictlyPrecedes(v, u)
+}
+
+func childBeforeScrapeWindow(t runner.SuiteChildTelemetry) (int64, int64) {
+	if t.MetricsBeforeStartNS > 0 || t.MetricsBeforeEndNS > 0 {
+		s, e := t.MetricsBeforeStartNS, t.MetricsBeforeEndNS
+		if s <= 0 {
+			s = e
+		}
+		if e < s {
+			e = s
+		}
+		return s, e
+	}
+	if t.MetricsStartUnixNS > 0 {
+		return t.MetricsStartUnixNS, t.MetricsStartUnixNS
+	}
+	return 0, 0
+}
+
+func childAfterScrapeWindow(t runner.SuiteChildTelemetry) (int64, int64) {
+	if t.MetricsAfterStartNS > 0 || t.MetricsAfterEndNS > 0 {
+		s, e := t.MetricsAfterStartNS, t.MetricsAfterEndNS
+		if s <= 0 {
+			s = e
+		}
+		if e < s {
+			e = s
+		}
+		return s, e
+	}
+	if t.MetricsEndUnixNS > 0 {
+		return t.MetricsEndUnixNS, t.MetricsEndUnixNS
+	}
+	return 0, 0
+}
+
+// evaluateClusterSeriesDelta evaluates a single Prometheus counter series (prompt or generation)
+// across an overlapping cluster of children in observation order. It suppresses fallback attribution
+// (returning 0, false) whenever a baseline/final sample is missing, a causally ordered decrease
+// occurred, a connected cover violates delta conservation, or incomplete-child overlapping boundary
+// samples make ordering uncertain.
+func evaluateClusterSeriesDelta(obs []clusterCounterObs, completeChildDeltaSum float64, allChildrenComplete bool) (int64, bool) {
+	if len(obs) == 0 {
+		return 0, false
+	}
+	distinctChildren := make(map[int]struct{}, len(obs))
+	var (
+		hasBefore, hasAfter bool
+		minBefore, maxAfter float64
+	)
+	for _, o := range obs {
+		if math.IsNaN(o.val) || math.IsInf(o.val, 0) {
+			return 0, false
+		}
+		distinctChildren[o.childIdx] = struct{}{}
+		if o.isBefore {
+			if !hasBefore || o.val < minBefore {
+				minBefore = o.val
+				hasBefore = true
+			}
+		} else {
+			if !hasAfter || o.val > maxAfter {
+				maxAfter = o.val
+				hasAfter = true
+			}
+		}
+	}
+	if !hasBefore || !hasAfter || maxAfter < minBefore {
+		return 0, false
+	}
+	multiChild := len(distinctChildren) > 1
+	if multiChild {
+		for _, o := range obs {
+			if o.startNS <= 0 || o.endNS <= 0 {
+				return 0, false
+			}
+		}
+	}
+
+	// Rule A: Strict causal monotonicity across ALL observations in the cluster.
+	for i := range obs {
+		for j := range obs {
+			if i == j {
+				continue
+			}
+			if obsStrictlyPrecedes(obs[i], obs[j]) && obs[j].val < obs[i].val {
+				return 0, false
+			}
+		}
+	}
+
+	// Rule B: Connected-cover conservation bound.
+	if allChildrenComplete && (maxAfter-minBefore) > completeChildDeltaSum+1e-6 {
+		return 0, false
+	}
+
+	// Rule C: Uncertain baseline/final ordering when any contributing child is incomplete.
+	if !allChildrenComplete && multiChild {
+		for i := range obs {
+			if obs[i].isBefore && obs[i].val == minBefore {
+				for j := range obs {
+					if i != j && obs[j].isBefore && obs[j].val > minBefore && obsIntervalsOverlap(obs[i], obs[j]) {
+						return 0, false
+					}
+				}
+			}
+			if !obs[i].isBefore && obs[i].val == maxAfter {
+				for j := range obs {
+					if i != j && !obs[j].isBefore && obs[j].val < maxAfter && obsIntervalsOverlap(obs[i], obs[j]) {
+						return 0, false
+					}
+				}
+			}
+		}
+	}
+
+	delta := int64(math.Round(maxAfter - minBefore))
+	if delta < 0 {
+		return 0, false
+	}
+	return delta, true
+}
+
+func collectClusterSeriesDelta(children []parallelChildTelemetryState, cluster []int, isGen bool) int64 {
+	type childSpan struct {
+		startNS int64
+		endNS   int64
+	}
+	obs := make([]clusterCounterObs, 0, len(cluster)*2)
+	spans := make([]childSpan, 0, len(cluster))
+	allContributingComplete := true
+	var completeDeltaSum float64
+
+	for _, idx := range cluster {
+		t := children[idx].telemetry
+		var hasBefore, hasAfter bool
+		var beforeVal, afterVal float64
+		if isGen {
+			hasBefore = t.MetricsBeforeOK && t.MetricsBeforeHasGen
+			hasAfter = t.MetricsAfterOK && t.MetricsAfterHasGen
+			beforeVal = t.MetricsBeforeGen
+			afterVal = t.MetricsAfterGen
+		} else {
+			hasBefore = t.MetricsBeforeOK && t.MetricsBeforeHasPrompt
+			hasAfter = t.MetricsAfterOK && t.MetricsAfterHasPrompt
+			beforeVal = t.MetricsBeforePrompt
+			afterVal = t.MetricsAfterPrompt
+		}
+		if !hasBefore && !hasAfter {
+			continue
+		}
+		bStart, bEnd := childBeforeScrapeWindow(t)
+		aStart, aEnd := childAfterScrapeWindow(t)
+		if hasBefore {
+			obs = append(obs, clusterCounterObs{
+				startNS:  bStart,
+				endNS:    bEnd,
+				val:      beforeVal,
+				isBefore: true,
+				childIdx: idx,
+			})
+		}
+		if hasAfter {
+			obs = append(obs, clusterCounterObs{
+				startNS:  aStart,
+				endNS:    aEnd,
+				val:      afterVal,
+				isBefore: false,
+				childIdx: idx,
+			})
+		}
+		if hasBefore && hasAfter {
+			if afterVal >= beforeVal {
+				completeDeltaSum += afterVal - beforeVal
+			}
+			spanStart := bStart
+			if spanStart <= 0 {
+				spanStart = t.MetricsStartUnixNS
+			}
+			spanEnd := aEnd
+			if spanEnd <= 0 {
+				spanEnd = t.MetricsEndUnixNS
+			}
+			spans = append(spans, childSpan{startNS: spanStart, endNS: spanEnd})
+		} else {
+			allContributingComplete = false
+		}
+	}
+
+	connectedComplete := allContributingComplete && len(spans) > 0
+	if connectedComplete && len(spans) > 1 {
+		sort.Slice(spans, func(i, j int) bool {
+			if spans[i].startNS != spans[j].startNS {
+				return spans[i].startNS < spans[j].startNS
+			}
+			return spans[i].endNS < spans[j].endNS
+		})
+		if spans[0].startNS <= 0 || spans[0].endNS <= 0 {
+			connectedComplete = false
+		} else {
+			maxEnd := spans[0].endNS
+			for _, sp := range spans[1:] {
+				if sp.startNS <= 0 || sp.endNS <= 0 || sp.startNS > maxEnd {
+					connectedComplete = false
+					break
+				}
+				if sp.endNS > maxEnd {
+					maxEnd = sp.endNS
+				}
+			}
+		}
+	}
+
+	delta, ok := evaluateClusterSeriesDelta(obs, completeDeltaSum, connectedComplete)
+	if !ok {
+		return 0
+	}
+	return delta
+}
 // deduplicateIndependentCounterClusters groups unmatched local children that scraped an
 // independent Prometheus counter by canonical URL, partitions each counter's runs into
 // overlapping time-window clusters, re-attributes multi-child overlapping clusters using the
@@ -671,64 +919,8 @@ func deduplicateIndependentCounterClusters(children []parallelChildTelemetryStat
 			clusters = append(clusters, curCluster)
 		}
 		for _, cluster := range clusters {
-			var (
-				hasBefore, hasAfter           bool
-				promptReset, genReset         bool
-				minBeforePrompt, minBeforeGen float64
-				maxAfterPrompt, maxAfterGen   float64
-			)
-			for _, idx := range cluster {
-				t := children[idx].telemetry
-				if t.MetricsBeforeOK {
-					if !hasBefore {
-						minBeforePrompt = t.MetricsBeforePrompt
-						minBeforeGen = t.MetricsBeforeGen
-						hasBefore = true
-					} else {
-						if t.MetricsBeforePrompt < minBeforePrompt {
-							minBeforePrompt = t.MetricsBeforePrompt
-						}
-						if t.MetricsBeforeGen < minBeforeGen {
-							minBeforeGen = t.MetricsBeforeGen
-						}
-					}
-				}
-				if t.MetricsAfterOK {
-					if !hasAfter {
-						maxAfterPrompt = t.MetricsAfterPrompt
-						maxAfterGen = t.MetricsAfterGen
-						hasAfter = true
-					} else {
-						if t.MetricsAfterPrompt > maxAfterPrompt {
-							maxAfterPrompt = t.MetricsAfterPrompt
-						}
-						if t.MetricsAfterGen > maxAfterGen {
-							maxAfterGen = t.MetricsAfterGen
-						}
-					}
-				}
-				if t.MetricsBeforeOK && t.MetricsAfterOK {
-					if t.MetricsAfterPrompt < t.MetricsBeforePrompt {
-						promptReset = true
-					}
-					if t.MetricsAfterGen < t.MetricsBeforeGen {
-						genReset = true
-					}
-				}
-			}
-			var clusterDeltaPrompt, clusterDeltaGen int64
-			if hasBefore && hasAfter && !promptReset && maxAfterPrompt >= minBeforePrompt {
-				clusterDeltaPrompt = int64(math.Round(maxAfterPrompt - minBeforePrompt))
-				if clusterDeltaPrompt < 0 {
-					clusterDeltaPrompt = 0
-				}
-			}
-			if hasBefore && hasAfter && !genReset && maxAfterGen >= minBeforeGen {
-				clusterDeltaGen = int64(math.Round(maxAfterGen - minBeforeGen))
-				if clusterDeltaGen < 0 {
-					clusterDeltaGen = 0
-				}
-			}
+			clusterDeltaPrompt := collectClusterSeriesDelta(children, cluster, false)
+			clusterDeltaGen := collectClusterSeriesDelta(children, cluster, true)
 			totalGen += attributeCounterCluster(children, cluster, clusterDeltaPrompt, clusterDeltaGen, explicitLocal, true)
 		}
 	}
@@ -1072,12 +1264,12 @@ func RunHeadlessParallelSuite(ctx context.Context, sceneIDs []string, opts Suite
 	}
 	var deltaPrompt, deltaGen int64
 	if metricsBefore.OK && metricsAfter.OK {
-		if metricsAfter.PromptTokens >= metricsBefore.PromptTokens {
+		if metricsBefore.HasPrompt && metricsAfter.HasPrompt && metricsAfter.PromptTokens >= metricsBefore.PromptTokens {
 			if dp := int64(math.Round(metricsAfter.PromptTokens - metricsBefore.PromptTokens)); dp > 0 {
 				deltaPrompt = dp
 			}
 		}
-		if metricsAfter.GenTokens >= metricsBefore.GenTokens {
+		if metricsBefore.HasGen && metricsAfter.HasGen && metricsAfter.GenTokens >= metricsBefore.GenTokens {
 			if dg := int64(math.Round(metricsAfter.GenTokens - metricsBefore.GenTokens)); dg > 0 {
 				deltaGen = dg
 			}
