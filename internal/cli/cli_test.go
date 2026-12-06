@@ -4,9 +4,12 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"automagik.si/lmark/internal/runstore"
 )
 
 func envFrom(m map[string]string) func(string) string {
@@ -172,4 +175,111 @@ func TestResolveJudgeRequestInteractivePick(t *testing.T) {
 	if req.JudgeHarness != "agy" || req.JudgeModel != "gemini-4-neon-medium" || req.Effort != "medium" || req.Headless || req.Yolo {
 		t.Fatalf("req = %+v", req)
 	}
+}
+
+const dshHeadlessProfileErr = `dsh headless judge uses the "headless" profile; omit --model or pass --model headless`
+
+// TestCmdJudgeRejectsDshHeadlessProfileBeforeStore omits the run ID with an invalid headless dsh
+// profile. The profile error must win over the run lookup: an empty store must not answer "no runs
+// found", and a populated store must not be listed, even when its runs or meta.json are unreadable.
+func TestCmdJudgeRejectsDshHeadlessProfileBeforeStore(t *testing.T) {
+	orig := stdinIsTTY
+	defer func() { stdinIsTTY = orig }()
+
+	stores := []struct {
+		name  string
+		setup func(t *testing.T, root string)
+	}{
+		{"missing store", func(*testing.T, string) {}},
+		{"empty store", func(t *testing.T, root string) {
+			if _, err := runstore.Open(root); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"populated store", func(t *testing.T, root string) { populateStore(t, root) }},
+		{"unreadable runs dir", func(t *testing.T, root string) {
+			populateStore(t, root)
+			lockPath(t, filepath.Join(root, "runs"))
+		}},
+		{"unreadable meta.json", func(t *testing.T, root string) {
+			lockPath(t, filepath.Join(populateStore(t, root), "meta.json"))
+		}},
+	}
+	for _, model := range []string{"HEADLESS", "named-profile"} {
+		for _, tty := range []bool{false, true} {
+			for _, st := range stores {
+				name := model + "/" + st.name
+				if tty {
+					name += "/tty"
+				}
+				t.Run(name, func(t *testing.T) {
+					stdinIsTTY = func() bool { return tty }
+					root := filepath.Join(t.TempDir(), "home")
+					t.Setenv("REALISM_BENCH_HOME", "")
+					t.Setenv("LMARK_HOME", root)
+					st.setup(t, root)
+
+					// A dsh on PATH would record a launch; none may happen.
+					bin := t.TempDir()
+					marker := filepath.Join(bin, "launched")
+					if err := os.WriteFile(filepath.Join(bin, "dsh"), []byte("#!/bin/sh\ntouch '"+marker+"'\n"), 0o755); err != nil {
+						t.Fatal(err)
+					}
+					t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+					err := cmdJudge(context.Background(), []string{"--headless", "--harness", "dsh", "--model", model})
+					if err == nil || err.Error() != dshHeadlessProfileErr {
+						t.Fatalf("tty=%v: err = %v, want %q", tty, err, dshHeadlessProfileErr)
+					}
+					if st.name == "missing store" {
+						if _, err := os.Stat(root); !os.IsNotExist(err) {
+							t.Fatalf("tty=%v: run store opened before validation (stat err %v)", tty, err)
+						}
+					}
+					if _, err := os.Stat(marker); !os.IsNotExist(err) {
+						t.Fatalf("tty=%v: dsh was launched (stat err %v)", tty, err)
+					}
+				})
+			}
+		}
+	}
+}
+
+// populateStore creates one run with meta.json in a store at root and returns its directory.
+func populateStore(t *testing.T, root string) string {
+	t.Helper()
+	store, err := runstore.Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runID, dir, err := store.NewRunDir("task", "agent", "model")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveMeta(dir, runstore.RunMeta{ID: runID, Task: "task"}); err != nil {
+		t.Fatal(err)
+	}
+	runs, err := store.List("")
+	if err != nil || len(runs) != 1 {
+		t.Fatalf("populated store lists %d runs (err %v), want 1", len(runs), err)
+	}
+	return dir
+}
+
+// lockPath removes all permissions from path and restores them on cleanup, before t.TempDir
+// removal runs, so no broken permissions are left behind.
+func lockPath(t *testing.T, path string) {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.Chmod(path, info.Mode().Perm()); err != nil {
+			t.Errorf("restore %s: %v", path, err)
+		}
+	})
 }

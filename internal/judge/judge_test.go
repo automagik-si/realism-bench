@@ -102,7 +102,7 @@ func TestDefaultHeadlessJudgeCommand(t *testing.T) {
 }
 
 func TestValidateRequestRejectsDshHeadlessNamedProfile(t *testing.T) {
-	_, err := validateRequest(ApplyDefaults(Request{JudgeHarness: "dsh", Headless: true, JudgeModel: "named-profile"}))
+	_, err := ValidateRequest(Request{JudgeHarness: "dsh", Headless: true, JudgeModel: "named-profile"})
 	want := `dsh headless judge uses the "headless" profile; omit --model or pass --model headless`
 	if err == nil || err.Error() != want {
 		t.Fatalf("err = %v, want %q", err, want)
@@ -154,7 +154,7 @@ func TestRunRejectsDshHeadlessModelCasingBeforeLaunch(t *testing.T) {
 
 func TestValidateRequestDshHeadlessStampsHeadless(t *testing.T) {
 	for _, model := range []string{"", "headless", " headless "} {
-		req, err := validateRequest(ApplyDefaults(Request{JudgeHarness: "dsh", Headless: true, JudgeModel: model}))
+		req, err := ValidateRequest(Request{JudgeHarness: "dsh", Headless: true, JudgeModel: model})
 		if err != nil {
 			t.Fatalf("%q: %v", model, err)
 		}
@@ -183,7 +183,7 @@ func TestLaunchedProfileMatchesStampedModel(t *testing.T) {
 			[]string{"agy", "--model", "gemini-4-neon-medium", "--effort", "medium", "--print", "judge it"}, "agy", "gemini-4-neon-medium"},
 	}
 	for _, tc := range cases {
-		req, err := validateRequest(ApplyDefaults(tc.in))
+		req, err := ValidateRequest(tc.in)
 		if err != nil {
 			t.Fatalf("%s: %v", tc.name, err)
 		}
@@ -405,5 +405,142 @@ func TestRunStampsLaunchIdentityOverSpoofedReport(t *testing.T) {
 		if saved.JudgeHarness != tc.bin {
 			t.Errorf("%s: saved judge_harness %q, launched %q", tc.name, saved.JudgeHarness, tc.bin)
 		}
+	}
+}
+
+// claudeVerdictJSON is an earlier, valid judge.json from a different judge than the default.
+const claudeVerdictJSON = `{
+  "run_id": "%s",
+  "judge_harness": "claude",
+  "judge_model": "claude-opus-5-5",
+  "judged_at": "2026-12-01T10:00:00Z",
+  "overall": 87,
+  "summary": "Earlier Claude verdict.",
+  "criteria": [{"id": "c", "score": 8.7, "notes": "n"}]
+}
+`
+
+// stagingDirs lists the .judge-run-* staging directories left in a run directory.
+func stagingDirs(t *testing.T, dir string) []string {
+	t.Helper()
+	matches, err := filepath.Glob(filepath.Join(dir, ".judge-run-*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return matches
+}
+
+// TestRunRejudgePreservesPreviousVerdict re-judges a run that already holds a Claude verdict with
+// the default headless agy judge. A rerun that writes nothing, writes invalid JSON or exits
+// non-zero without a verdict must fail and leave the earlier judge.json byte-for-byte; a rerun
+// that writes a valid verdict replaces it with the launched identity. No staging dir survives.
+func TestRunRejudgePreservesPreviousVerdict(t *testing.T) {
+	cases := []struct {
+		name    string
+		body    string // stub shell body after the shebang
+		wantErr string // substring; empty means success
+	}{
+		{"zero write", "exit 0\n", "judge did not produce "},
+		{"invalid json", "printf '{not json' > \"$LMARK_JUDGE_OUTPUT\"\nexit 0\n", "invalid judge.json: "},
+		{"schema invalid", "printf '{\"overall\": 92}' > \"$LMARK_JUDGE_OUTPUT\"\nexit 0\n", "invalid judge.json: "},
+		{"non-zero exit no write", "exit 3\n", "judge did not produce "},
+		{"valid rejudge", "cat > \"$LMARK_JUDGE_OUTPUT\" <<'JSON'\n" +
+			`{"judge_harness": "claude", "judge_model": "claude-opus-5-5", "overall": 92, "summary": "New verdict.", "criteria": [{"id": "c", "score": 9.2, "notes": "n"}]}` +
+			"\nJSON\nexit 0\n", ""},
+	}
+	for _, tc := range cases {
+		root := t.TempDir()
+		store, err := runstore.Open(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		runID, dir, err := store.NewRunDir("task", "agent", "model")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.SaveMeta(dir, runstore.RunMeta{ID: runID, Task: "task"}); err != nil {
+			t.Fatal(err)
+		}
+		judgePath := filepath.Join(dir, "judge.json")
+		original := []byte(strings.Replace(claudeVerdictJSON, "%s", runID, 1))
+		if err := os.WriteFile(judgePath, original, 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		bin := t.TempDir()
+		seen := filepath.Join(bin, "output-path")
+		script := "#!/bin/sh\nprintf '%s' \"$LMARK_JUDGE_OUTPUT\" > '" + seen + "'\n" + tc.body
+		if err := os.WriteFile(filepath.Join(bin, "agy"), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		rep, err := Run(context.Background(), store, Request{RunID: runID, Headless: true})
+
+		out, rerr := os.ReadFile(seen)
+		if rerr != nil {
+			t.Fatalf("%s: stub agy was not launched: %v", tc.name, rerr)
+		}
+		outPath := string(out)
+		if !filepath.IsAbs(outPath) || filepath.Base(outPath) != "judge.json" ||
+			!strings.HasPrefix(filepath.Base(filepath.Dir(outPath)), ".judge-run-") ||
+			filepath.Dir(filepath.Dir(outPath)) != dir {
+			t.Fatalf("%s: LMARK_JUDGE_OUTPUT = %q, want an absolute %s/.judge-run-*/judge.json", tc.name, outPath, dir)
+		}
+		prompt, perr := os.ReadFile(filepath.Join(dir, "JUDGE_PROMPT.md"))
+		if perr != nil || !strings.Contains(string(prompt), outPath) {
+			t.Fatalf("%s: JUDGE_PROMPT.md does not name the staging output %q (err %v)", tc.name, outPath, perr)
+		}
+		if left := stagingDirs(t, dir); len(left) != 0 {
+			t.Fatalf("%s: staging dirs left behind: %q", tc.name, left)
+		}
+
+		got, gerr := os.ReadFile(judgePath)
+		if gerr != nil {
+			t.Fatalf("%s: %v", tc.name, gerr)
+		}
+		if tc.wantErr != "" {
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("%s: err = %v, want containing %q", tc.name, err, tc.wantErr)
+			}
+			if string(got) != string(original) {
+				t.Fatalf("%s: judge.json changed:\n%s\nwant:\n%s", tc.name, got, original)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		saved := readSavedJudge(t, judgePath)
+		for _, r := range []runstore.JudgeReport{rep, saved} {
+			if r.Overall != 92 || r.JudgeHarness != "agy" || r.JudgeModel != "gemini-4-neon-medium" || r.RunID != runID {
+				t.Fatalf("%s: report %+v, want 92 by agy / gemini-4-neon-medium", tc.name, r)
+			}
+		}
+	}
+}
+
+// TestRunManualKeepsRunJudgePath checks the manual judge still names the run's own judge.json
+// and creates no staging dir.
+func TestRunManualKeepsRunJudgePath(t *testing.T) {
+	root := t.TempDir()
+	store, err := runstore.Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runID, dir, err := store.NewRunDir("task", "agent", "model")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveMeta(dir, runstore.RunMeta{ID: runID, Task: "task"}); err != nil {
+		t.Fatal(err)
+	}
+	_, err = Run(context.Background(), store, Request{RunID: runID, JudgeHarness: "manual"})
+	want := filepath.Join(dir, "judge.json")
+	if err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("err = %v, want it to name %s", err, want)
+	}
+	if left := stagingDirs(t, dir); len(left) != 0 {
+		t.Fatalf("staging dirs created for manual judge: %q", left)
 	}
 }

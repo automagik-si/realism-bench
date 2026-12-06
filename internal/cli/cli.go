@@ -565,18 +565,25 @@ type judgeFlags struct {
 
 var errJudgeNonInteractive = errors.New("judge requires --harness <name> (or --cmd) in non-interactive mode")
 
+// needsHarnessPicker reports whether the judge harness must come from the interactive picker:
+// no --harness, no --cmd and no --headless.
+func (f judgeFlags) needsHarnessPicker() bool {
+	return strings.TrimSpace(f.Harness) == "" && strings.TrimSpace(f.Cmd) == "" && !f.Headless
+}
+
 // checkNonInteractive refuses a judge that would need the interactive harness picker when there
-// is no terminal: no --harness, no --cmd and no --headless.
+// is no terminal.
 func (f judgeFlags) checkNonInteractive(interactive bool) error {
-	if strings.TrimSpace(f.Harness) == "" && f.Cmd == "" && !f.Headless && !interactive {
+	if f.needsHarnessPicker() && !interactive {
 		return errJudgeNonInteractive
 	}
 	return nil
 }
 
-// resolveJudgeRequest turns the judge flags into a judge request with the default preset applied.
-// --cmd names the custom harness, --headless defaults to judge.DefaultJudgeHarness (--yolo stays
-// the caller's choice), and otherwise an empty --harness is asked of pick, which needs a terminal.
+// resolveJudgeRequest turns the judge flags into a judge request with the default preset applied
+// and validated by judge.ValidateRequest. --cmd names the custom harness, --headless defaults to
+// judge.DefaultJudgeHarness (--yolo stays the caller's choice), and otherwise an empty --harness
+// is asked of pick, which needs a terminal.
 func resolveJudgeRequest(ctx context.Context, runID string, f judgeFlags, interactive bool, pick func(context.Context) (string, error)) (judge.Request, error) {
 	if err := f.checkNonInteractive(interactive); err != nil {
 		return judge.Request{}, err
@@ -584,7 +591,7 @@ func resolveJudgeRequest(ctx context.Context, runID string, f judgeFlags, intera
 	h := strings.TrimSpace(f.Harness)
 	if h == "" {
 		switch {
-		case f.Cmd != "":
+		case strings.TrimSpace(f.Cmd) != "":
 			h = "custom"
 		case f.Headless:
 			h = judge.DefaultJudgeHarness
@@ -596,7 +603,7 @@ func resolveJudgeRequest(ctx context.Context, runID string, f judgeFlags, intera
 			h = picked
 		}
 	}
-	return judge.ApplyDefaults(judge.Request{
+	return judge.ValidateRequest(judge.Request{
 		RunID:        runID,
 		JudgeHarness: h,
 		JudgeModel:   f.Model,
@@ -605,7 +612,7 @@ func resolveJudgeRequest(ctx context.Context, runID string, f judgeFlags, intera
 		CustomCmd:    f.Cmd,
 		DisableHUD:   f.NoHUD,
 		Headless:     f.Headless,
-	}), nil
+	})
 }
 
 func cmdJudge(ctx context.Context, args []string) error {
@@ -645,6 +652,17 @@ func cmdJudge(ctx context.Context, args []string) error {
 	} else if fs.NArg() > 0 {
 		runID = fs.Arg(0)
 	}
+	// Without the picker the request is fully determined by the flags: resolve and validate it
+	// before the run store is opened or listed, so a bad request is reported as itself. The
+	// picker case still looks for a run first, so an empty store never prompts.
+	var req judge.Request
+	resolved := !flags.needsHarnessPicker()
+	if resolved {
+		var err error
+		if req, err = resolveJudgeRequest(ctx, runID, flags, interactive, pickJudgeHarnessInteractive); err != nil {
+			return err
+		}
+	}
 	store, err := runstore.OpenDefault()
 	if err != nil {
 		return err
@@ -656,8 +674,9 @@ func cmdJudge(ctx context.Context, args []string) error {
 		}
 		runID = runs[0].Meta.ID
 	}
-	req, err := resolveJudgeRequest(ctx, runID, flags, interactive, pickJudgeHarnessInteractive)
-	if err != nil {
+	if resolved {
+		req.RunID = runID
+	} else if req, err = resolveJudgeRequest(ctx, runID, flags, interactive, pickJudgeHarnessInteractive); err != nil {
 		return err
 	}
 	rep, err := judge.Run(ctx, store, req)
