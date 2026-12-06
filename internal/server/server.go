@@ -3171,12 +3171,12 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 		}
 		// The lock covers only the load-validate-save sequence; the response is written
 		// after it is released, so a slow reader never delays PATCHes of other runs.
-		resp, code, msg := func() (map[string]any, int, string) {
+		savedMeta, code, msg := func() (runstore.RunMeta, int, string) {
 			s.patchMu.Lock()
 			defer s.patchMu.Unlock()
 			b, err := s.loadRun(runID)
 			if err != nil {
-				return nil, http.StatusNotFound, err.Error()
+				return runstore.RunMeta{}, http.StatusNotFound, err.Error()
 			}
 			// Pin the alias the run is published under before replacing the recipe: the
 			// derivation reads the declared models, so a new recipe could otherwise turn a
@@ -3204,23 +3204,25 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 			// self-judgment: refuse it before anything is saved.
 			if b.Judge != nil {
 				if err := validateJudgeReport(*b.Judge, b.Meta); err != nil {
-					return nil, http.StatusBadRequest, "recipe conflicts with the attached judge report: " + err.Error()
+					return runstore.RunMeta{}, http.StatusBadRequest, "recipe conflicts with the attached judge report: " + err.Error()
 				}
 			}
 			if err := s.opts.Store.SaveMeta(b.Dir, b.Meta); err != nil {
-				return nil, http.StatusInternalServerError, err.Error()
+				return runstore.RunMeta{}, http.StatusInternalServerError, err.Error()
 			}
-			return map[string]any{
-				"ok":     true,
-				"run_id": runstore.PublicRunID(b.Meta),
-				"recipe": b.Meta.Recipe,
-			}, http.StatusOK, ""
+			return b.Meta, http.StatusOK, ""
 		}()
 		if msg != "" {
 			writeErr(w, code, msg)
 			return
 		}
-		writeJSON(w, code, resp)
+		// The saved metadata is this request's own copy: the response is projected from it
+		// after the lock is released.
+		writeJSON(w, code, map[string]any{
+			"ok":     true,
+			"run_id": runstore.PublicRunID(savedMeta),
+			"recipe": savedMeta.Recipe,
+		})
 		return
 	}
 	if strings.HasSuffix(rest, "/judge") {
@@ -3248,38 +3250,38 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 		}
 		// The shape was validated above; under the lock only the stored-state independence
 		// check runs, and the response is written after the lock is released.
-		resp, code, msg := func() (map[string]any, int, string) {
+		savedMeta, savedJudge, code, msg := func() (runstore.RunMeta, runstore.JudgeReport, int, string) {
 			s.patchMu.Lock()
 			defer s.patchMu.Unlock()
 			b, err := s.loadRun(runID)
 			if err != nil {
-				return nil, http.StatusNotFound, err.Error()
+				return runstore.RunMeta{}, runstore.JudgeReport{}, http.StatusNotFound, err.Error()
 			}
 			if err := validateJudgeIndependence(jr, b.Meta); err != nil {
-				return nil, http.StatusBadRequest, err.Error()
+				return runstore.RunMeta{}, runstore.JudgeReport{}, http.StatusBadRequest, err.Error()
 			}
 			jr.RunID = b.Meta.ID
 			if jr.JudgedAt.IsZero() {
 				jr.JudgedAt = time.Now().UTC()
 			}
 			if err := s.opts.Store.SaveJudge(b.Dir, jr); err != nil {
-				return nil, http.StatusInternalServerError, err.Error()
+				return runstore.RunMeta{}, runstore.JudgeReport{}, http.StatusInternalServerError, err.Error()
 			}
-			// The stored report keeps the raw run ID; the response projects the public one.
-			pubID := runstore.PublicRunID(b.Meta)
-			jrOut := jr
-			jrOut.RunID = pubID
-			return map[string]any{
-				"ok":     true,
-				"run_id": pubID,
-				"judge":  jrOut,
-			}, http.StatusOK, ""
+			return b.Meta, jr, http.StatusOK, ""
 		}()
 		if msg != "" {
 			writeErr(w, code, msg)
 			return
 		}
-		writeJSON(w, code, resp)
+		// The stored report keeps the raw run ID; the response, built after the lock is
+		// released, projects the public one.
+		pubID := runstore.PublicRunID(savedMeta)
+		savedJudge.RunID = pubID
+		writeJSON(w, code, map[string]any{
+			"ok":     true,
+			"run_id": pubID,
+			"judge":  savedJudge,
+		})
 		return
 	}
 	if r.Method != http.MethodPost {

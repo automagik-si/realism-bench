@@ -3653,6 +3653,90 @@ func TestClientSubmitCarriesProducingRouteForLegacyAndModelLessRecipe(t *testing
 	}
 }
 
+// TestClientSubmitPreservesRouteWhenAttachingFirstRecipe uploads a run recorded before any
+// recipe (its route lives only in Model, with no ProducingRoute and no aliases) after its first
+// recipe is attached. The original model must survive as the producing route and an alias, so
+// judging with it is refused on POST and PATCH while an independent judge is accepted.
+func TestClientSubmitPreservesRouteWhenAttachingFirstRecipe(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	src, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, err := runner.Execute(context.Background(), src, runner.RunRequest{
+		Task:        tasks.Task{ID: "r-rain-window", Prompt: "build a scene", SuiteVersion: "2.0"},
+		User:        "tester",
+		Harness:     "custom",
+		Model:       "local/alex-swarm",
+		CustomCmd:   `echo '<canvas></canvas>' > index.html`,
+		DisableHUD:  true,
+		SkipPower:   true,
+		SkipMetrics: true,
+	})
+	if err != nil {
+		t.Fatalf("runner.Execute: %v", err)
+	}
+	older := base
+	older.Meta.Model = "local/alex-swarm"
+	older.Meta.ProducingRoute = ""
+	older.Meta.ModelAliases = nil
+	older.Meta.Recipe = &runstore.RecipeInfo{ID: "r1", Model: "Qwen/Updated"}
+
+	dst, ts := judgeTestServer(t)
+	noChunk := http.NewServeMux()
+	noChunk.HandleFunc("/api/v1/health", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+	srv := server.New(server.Options{Store: dst, AllowSubmit: true})
+	t.Cleanup(srv.Close)
+	noChunk.Handle("/", srv.Handler())
+	monoTS := httptest.NewServer(noChunk)
+	t.Cleanup(monoTS.Close)
+
+	for path, url := range map[string]string{"chunked": ts.URL, "multipart": monoTS.URL} {
+		t.Run(path, func(t *testing.T) {
+			before := countRunDirs(t, dst)
+			selfJudged := older
+			selfJudged.Judge = &runstore.JudgeReport{JudgeModel: "local/alex-swarm", Overall: 95, Summary: "mine"}
+			if _, err := client.Submit(url, "", selfJudged); err == nil || !strings.Contains(err.Error(), "HTTP 400") || !strings.Contains(err.Error(), "independent") {
+				t.Fatalf("POST judged by the producing route: err=%v, want HTTP 400 independent", err)
+			}
+			if n := countRunDirs(t, dst); n != before {
+				t.Fatalf("refused submission created %d run directories", n-before)
+			}
+			judged := older
+			judged.Judge = &runstore.JudgeReport{JudgeModel: "claude-opus-5-5", Overall: 80, Summary: "independent"}
+			if res, err := client.Submit(url, "", judged); err != nil || !res.OK || res.RunID == "" {
+				t.Fatalf("POST with an independent judge: err=%v res=%+v", err, res)
+			}
+
+			res, err := client.Submit(url, "", older)
+			if err != nil || !res.OK || res.RunID == "" {
+				t.Fatalf("submit: err=%v res=%+v", err, res)
+			}
+			got, err := dst.Load(res.RunID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			hasRoute := false
+			for _, a := range got.Meta.ModelAliases {
+				hasRoute = hasRoute || a == "local/alex-swarm"
+			}
+			if got.Meta.Model != "Qwen/Updated" || got.Meta.ProducingRoute != "local/alex-swarm" || !hasRoute {
+				t.Fatalf("stored model=%q producing_route=%q aliases=%v, want Qwen/Updated with route and alias local/alex-swarm", got.Meta.Model, got.Meta.ProducingRoute, got.Meta.ModelAliases)
+			}
+			judgeURL := url + "/api/v1/submissions/" + res.RunID + "/judge"
+			if code, body := httpDo(t, http.MethodPatch, judgeURL, `{"judge_model":"local/alex-swarm","overall":90,"summary":"mine"}`); code != http.StatusBadRequest || !strings.Contains(string(body), "independent") {
+				t.Fatalf("PATCH judge local/alex-swarm: status=%d body=%s, want 400", code, body)
+			}
+			if code, body := httpDo(t, http.MethodPatch, judgeURL, `{"judge_model":"claude-opus-5-5","overall":90,"summary":"independent"}`); code != http.StatusOK {
+				t.Fatalf("PATCH independent judge: status=%d body=%s, want 200", code, body)
+			}
+		})
+	}
+}
+
 // patchResult is one concurrent PATCH response.
 type patchResult struct {
 	code int
