@@ -368,6 +368,7 @@ func cmdRun(ctx context.Context, args []string) error {
 	shouldSubmit := !*noSubmit && (*autoSubmit || (strings.TrimSpace(cfg.CloudURL) != "" && strings.TrimSpace(cfg.CloudToken) != ""))
 	skipPower := os.Getenv("REALISM_BENCH_SKIP_POWER") == "1"
 	skipMetrics := os.Getenv("REALISM_BENCH_SKIP_METRICS") == "1"
+	suiteMetricsSourceID := runner.NormalizeMetricsSourceID(os.Getenv("REALISM_BENCH_SUITE_METRICS_SOURCE_ID"))
 	suiteMetricsURL := runner.TrimWHATWGURLSpace(os.Getenv("REALISM_BENCH_SUITE_METRICS_URL"))
 
 	trials := *runsCount
@@ -406,10 +407,11 @@ func cmdRun(ctx context.Context, args []string) error {
 				VLLMMetricsURL:   effMetricsURL,
 				SuiteID:          strings.TrimSpace(*suiteID),
 				SuiteConcurrency: *suiteConc,
-				SkipPower:        skipPower,
-				SkipMetrics:      skipMetrics,
-				SuiteMetricsURL:  suiteMetricsURL,
-				SuiteTelemetry:   &suiteTelemetry,
+				SkipPower:            skipPower,
+				SkipMetrics:          skipMetrics,
+				SuiteMetricsSourceID: suiteMetricsSourceID,
+				SuiteMetricsURL:      suiteMetricsURL,
+				SuiteTelemetry:       &suiteTelemetry,
 				Recipe:           resolvedRecipe,
 			})
 			writeAgentDoneIfActive(task.ID)

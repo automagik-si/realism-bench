@@ -24,12 +24,13 @@ import (
 
 // SuiteChildTelemetry carries local-only parallel suite coordination telemetry written by a
 // child worker to <suiteDir>/<scene>.telemetry.json for its parent orchestrator.
-// None of these fields are ever persisted into meta.json, <scene>.json, or suite.json.
+// Only opaque SHA-256 source identifiers (never raw URLs, credentials, or query strings) are
+// stored here, and none of these fields are ever persisted into meta.json, <scene>.json, or suite.json.
 type SuiteChildTelemetry struct {
 	SuiteMetricsMatched        bool               `json:"suite_metrics_matched"`
-	MetricsURL                 string             `json:"metrics_url,omitempty"`
-	MetricsBeforeEffectiveURL  string             `json:"metrics_before_effective_url,omitempty"`
-	MetricsAfterEffectiveURL   string             `json:"metrics_after_effective_url,omitempty"`
+	MetricsSourceID            string             `json:"metrics_source_id,omitempty"`
+	MetricsBeforeEffectiveID   string             `json:"metrics_before_effective_id,omitempty"`
+	MetricsAfterEffectiveID    string             `json:"metrics_after_effective_id,omitempty"`
 	MetricsBeforeOK            bool               `json:"metrics_before_ok,omitempty"`
 	MetricsAfterOK             bool               `json:"metrics_after_ok,omitempty"`
 	MetricsBeforeHasPrompt     bool               `json:"metrics_before_has_prompt,omitempty"`
@@ -80,10 +81,11 @@ type RunRequest struct {
 	VLLMMetricsURL   string
 	SuiteID          string
 	SuiteConcurrency int
-	SkipPower        bool
-	SkipMetrics      bool
-	SuiteMetricsURL  string               // optional canonical inferred suite metrics URL from parent orchestrator
-	SuiteTelemetry   *SuiteChildTelemetry // optional local-only coordination output for parallel suite parent
+	SkipPower            bool
+	SkipMetrics          bool
+	SuiteMetricsSourceID string               // optional opaque SHA-256 suite metrics source ID from parent orchestrator
+	SuiteMetricsURL      string               // optional legacy raw suite metrics URL (converted to opaque source ID)
+	SuiteTelemetry       *SuiteChildTelemetry // optional local-only coordination output for parallel suite parent
 	Recipe           *runstore.RecipeInfo
 }
 
@@ -130,6 +132,12 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 		return runstore.RunBundle{}, err
 	}
 	workDir := filepath.Join(runDir, "workspace")
+	scrubNeeded := true
+	defer func() {
+		if scrubNeeded && workDir != "" {
+			scrubWorkspaceRuntimeConfig(workDir)
+		}
+	}()
 
 	// Copy starter workspace & scene rail.json if declared
 	if req.Task.StarterDir != "" || len(req.Task.RailBytes) > 0 {
@@ -307,12 +315,18 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 		return runstore.RunBundle{}, err
 	}
 
-	suiteMetricsKey := RedactMetricsURL(req.SuiteMetricsURL)
+	suiteMetricsKey := NormalizeMetricsSourceID(req.SuiteMetricsSourceID)
 	if suiteMetricsKey == "" {
-		suiteMetricsKey = RedactMetricsURL(os.Getenv("REALISM_BENCH_SUITE_METRICS_URL"))
+		suiteMetricsKey = NormalizeMetricsSourceID(os.Getenv("REALISM_BENCH_SUITE_METRICS_SOURCE_ID"))
+	}
+	if suiteMetricsKey == "" {
+		suiteMetricsKey = MetricsSourceID(req.SuiteMetricsURL)
+	}
+	if suiteMetricsKey == "" {
+		suiteMetricsKey = MetricsSourceID(os.Getenv("REALISM_BENCH_SUITE_METRICS_URL"))
 	}
 	childMetricsURL := CanonicalMetricsURL(vllmMetricsURL)
-	childMetricsKey := RedactMetricsURL(childMetricsURL)
+	childMetricsKey := MetricsSourceID(childMetricsURL)
 	suiteMetricsMatched := !req.SkipMetrics && endpointIsLocal && childMetricsKey != "" && suiteMetricsKey != "" && childMetricsKey == suiteMetricsKey
 	skipChildMetrics := req.SkipMetrics || suiteMetricsMatched
 
@@ -381,6 +395,8 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 			if serr := secureRunDirAfterAgent(store, runDir, meta, seal); serr != nil {
 				return runstore.RunBundle{}, errors.Join(err, unpublishedRunError(runDir, serr))
 			}
+			scrubWorkspaceRuntimeConfig(workDir)
+			scrubNeeded = false
 			if perr := store.PublishStagedRunDir(runDir, finalDir); perr != nil {
 				return runstore.RunBundle{}, errors.Join(err, unpublishedRunError(runDir, perr))
 			}
@@ -416,19 +432,19 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 	orchInfo := CollectOrchestration(telOpts, res.StartedAt, res.EndedAt, res.WallS, usageInfo, req.SuiteID, req.SuiteConcurrency)
 
 	if req.SuiteTelemetry != nil {
-		scrapedURL := ""
-		if !skipChildMetrics && childMetricsURL != "" {
-			scrapedURL = RedactMetricsURL(childMetricsURL)
+		scrapedSourceID := ""
+		if !skipChildMetrics && childMetricsKey != "" {
+			scrapedSourceID = childMetricsKey
 		}
-		beforeOK := !skipChildMetrics && scrapedURL != "" && vllmBefore.ok
-		afterOK := !skipChildMetrics && scrapedURL != "" && vllmAfter.ok
-		beforeEffURL := ""
-		afterEffURL := ""
+		beforeOK := !skipChildMetrics && scrapedSourceID != "" && vllmBefore.ok
+		afterOK := !skipChildMetrics && scrapedSourceID != "" && vllmAfter.ok
+		beforeEffID := ""
+		afterEffID := ""
 		if beforeOK {
-			beforeEffURL = RedactMetricsURL(vllmBefore.effectiveURL)
+			beforeEffID = NormalizeMetricsSourceID(vllmBefore.effectiveSourceID)
 		}
 		if afterOK {
-			afterEffURL = RedactMetricsURL(vllmAfter.effectiveURL)
+			afterEffID = NormalizeMetricsSourceID(vllmAfter.effectiveSourceID)
 		}
 		var (
 			beforePromptSeries map[string]float64
@@ -450,9 +466,9 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 		}
 		*req.SuiteTelemetry = SuiteChildTelemetry{
 			SuiteMetricsMatched:        suiteMetricsMatched,
-			MetricsURL:                 scrapedURL,
-			MetricsBeforeEffectiveURL:  beforeEffURL,
-			MetricsAfterEffectiveURL:   afterEffURL,
+			MetricsSourceID:            scrapedSourceID,
+			MetricsBeforeEffectiveID:   beforeEffID,
+			MetricsAfterEffectiveID:    afterEffID,
 			MetricsBeforeOK:            beforeOK,
 			MetricsAfterOK:             afterOK,
 			MetricsBeforeHasPrompt:     beforeOK && vllmBefore.hasPrompt,
@@ -484,6 +500,9 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 			UsedMetricsFallback:        directMeta.usedMetricsFallback,
 		}
 	}
+
+	scrubWorkspaceRuntimeConfig(workDir)
+	scrubNeeded = false
 
 	files, loc, commits := collectWorkspaceStats(workDir)
 	meta.EndedAt = res.EndedAt.UTC()
@@ -650,11 +669,80 @@ func DetectHardware() runstore.HardwareInfo {
 	return hw
 }
 
+func isWorkspaceDotEnvName(name string) bool {
+	return name == ".env" || strings.HasPrefix(name, ".env.")
+}
+
+func removeNonDirEntrySafe(path string) {
+	st, err := os.Lstat(path)
+	if err != nil || st.IsDir() {
+		return
+	}
+	_ = os.Remove(path)
+}
+
+// scrubWorkspaceRuntimeConfig removes staged Qwen runtime config and dotenv files
+// (.qwen/settings.json, .qwen/.env*, .env, .env.*) from workDir after the agent and telemetry
+// complete so starter credentials are never retained in published run workspaces.
+func scrubWorkspaceRuntimeConfig(workDir string) {
+	st, err := os.Lstat(workDir)
+	if err != nil || !st.IsDir() {
+		return
+	}
+	if entries, err := os.ReadDir(workDir); err == nil {
+		for _, e := range entries {
+			if isWorkspaceDotEnvName(e.Name()) {
+				removeNonDirEntrySafe(filepath.Join(workDir, e.Name()))
+			}
+		}
+	}
+	qwenDir := filepath.Join(workDir, ".qwen")
+	qst, err := os.Lstat(qwenDir)
+	if err != nil {
+		return
+	}
+	if qst.Mode()&os.ModeSymlink != 0 {
+		_ = os.Remove(qwenDir)
+		return
+	}
+	if !qst.IsDir() {
+		return
+	}
+	if entries, err := os.ReadDir(qwenDir); err == nil {
+		for _, e := range entries {
+			name := e.Name()
+			if name == "settings.json" || isWorkspaceDotEnvName(name) {
+				removeNonDirEntrySafe(filepath.Join(qwenDir, name))
+			}
+		}
+	}
+	if remaining, err := os.ReadDir(qwenDir); err == nil && len(remaining) == 0 {
+		_ = os.Remove(qwenDir)
+	}
+}
+
+func writeWorkspaceGitExclude(dir string) {
+	infoDir := filepath.Join(dir, ".git", "info")
+	if err := os.MkdirAll(infoDir, 0o755); err != nil {
+		return
+	}
+	excludePath := filepath.Join(infoDir, "exclude")
+	existing, _ := os.ReadFile(excludePath)
+	var b strings.Builder
+	b.Write(existing)
+	if len(existing) > 0 && existing[len(existing)-1] != '\n' {
+		b.WriteByte('\n')
+	}
+	b.WriteString(".qwen/\n.qwen\n.env\n.env.*\n")
+	_ = os.WriteFile(excludePath, []byte(b.String()), 0o644)
+}
+
 func initGitRepo(dir string) {
 	runQuiet(dir, "git", "init", "-q")
+	writeWorkspaceGitExclude(dir)
 	runQuiet(dir, "git", "config", "user.name", "lmark")
 	runQuiet(dir, "git", "config", "user.email", "lmark@local")
-	runQuiet(dir, "git", "add", ".")
+	runQuiet(dir, "git", "add", "--", ".", ":(exclude).qwen", ":(exclude).qwen/**", ":(exclude).env", ":(exclude).env.*")
 	runQuiet(dir, "git", "commit", "-q", "-m", "lmark: initial workspace", "--allow-empty")
 }
 
@@ -674,10 +762,10 @@ func HasWorkspaceChanges(workDir string) bool {
 	isIgnored := func(p string) bool {
 		p = strings.Trim(strings.TrimSpace(p), `"`)
 		p = filepath.ToSlash(p)
-		if p == "" || p == "package-lock.json" || p == ".gitignore" {
+		if p == "" || p == "package-lock.json" || p == ".gitignore" || isWorkspaceDotEnvName(p) {
 			return true
 		}
-		for _, prefix := range []string{"node_modules/", "dist/", ".realism-bench/", ".git/"} {
+		for _, prefix := range []string{"node_modules/", "dist/", ".realism-bench/", ".git/", ".qwen/"} {
 			if strings.HasPrefix(p, prefix) || p == strings.TrimSuffix(prefix, "/") {
 				return true
 			}

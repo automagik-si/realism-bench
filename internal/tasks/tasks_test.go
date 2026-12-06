@@ -296,6 +296,36 @@ func TestListStarterFiles(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("excludes .qwen runtime directory and root .env files", func(t *testing.T) {
+		root := t.TempDir()
+		starter := filepath.Join(root, "starter")
+		for _, rel := range []string{
+			"index.html",
+			"src/main.js",
+			".qwen/settings.json",
+			".qwen/.env",
+			".env",
+			".env.local",
+		} {
+			full := filepath.Join(starter, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(full, []byte("x\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		task := Task{ID: "custom-qwen", Dir: root, StarterDir: "starter"}
+		got, err := task.ListStarterFiles()
+		if err != nil {
+			t.Fatalf("ListStarterFiles: %v", err)
+		}
+		wantFiles := []string{"index.html", "src/main.js"}
+		if len(got) != len(wantFiles) || got[0] != wantFiles[0] || got[1] != wantFiles[1] {
+			t.Fatalf("ListStarterFiles = %v, want %v", got, wantFiles)
+		}
+	})
 }
 
 func TestReadBoundedRegularFileLeafInDir(t *testing.T) {

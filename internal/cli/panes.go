@@ -66,7 +66,7 @@ func writePaneTelemetryIfActive(sceneID string, tel runner.SuiteChildTelemetry) 
 	if err != nil {
 		return
 	}
-	_ = os.WriteFile(filepath.Join(dir, sceneID+".telemetry.json"), raw, 0o644)
+	_ = os.WriteFile(filepath.Join(dir, sceneID+".telemetry.json"), raw, 0o600)
 }
 
 func readPaneTelemetry(suiteDir, sceneID string) (runner.SuiteChildTelemetry, bool) {
@@ -811,16 +811,16 @@ func collectClusterSeriesDelta(children []parallelChildTelemetryState, cluster [
 	spans := make([]childSpan, 0, len(cluster))
 	var (
 		refKeys                 map[string]struct{}
-		refEffectiveURL         string
+		refEffectiveID          string
 		sawNonEmptyEffective    bool
 		sawEmptyEffective       bool
 		hasAnyBefore            bool
 		hasAnyAfter             bool
 		allContributingComplete = true
 	)
-	checkEffectiveURL := func(raw string) bool {
-		u := runner.RedactMetricsURL(raw)
-		if u == "" {
+	checkEffectiveID := func(raw string) bool {
+		id := runner.NormalizeMetricsSourceID(raw)
+		if id == "" {
 			sawEmptyEffective = true
 			return !sawNonEmptyEffective
 		}
@@ -828,19 +828,19 @@ func collectClusterSeriesDelta(children []parallelChildTelemetryState, cluster [
 			return false
 		}
 		if !sawNonEmptyEffective {
-			refEffectiveURL = u
+			refEffectiveID = id
 			sawNonEmptyEffective = true
 			return true
 		}
-		return u == refEffectiveURL
+		return id == refEffectiveID
 	}
 
 	for _, idx := range cluster {
 		t := children[idx].telemetry
-		if t.MetricsBeforeOK && !checkEffectiveURL(t.MetricsBeforeEffectiveURL) {
+		if t.MetricsBeforeOK && !checkEffectiveID(t.MetricsBeforeEffectiveID) {
 			return 0
 		}
-		if t.MetricsAfterOK && !checkEffectiveURL(t.MetricsAfterEffectiveURL) {
+		if t.MetricsAfterOK && !checkEffectiveID(t.MetricsAfterEffectiveID) {
 			return 0
 		}
 		var (
@@ -996,76 +996,159 @@ func collectClusterSeriesDelta(children []parallelChildTelemetryState, cluster [
 	}
 	return int64(math.Round(totalDelta))
 }
+func childTelemetryWindow(t runner.SuiteChildTelemetry) (int64, int64) {
+	s, e := t.MetricsStartUnixNS, t.MetricsEndUnixNS
+	if s <= 0 {
+		s, _ = childBeforeScrapeWindow(t)
+	}
+	if e <= 0 {
+		_, e = childAfterScrapeWindow(t)
+	}
+	if e < s {
+		e = s
+	}
+	return s, e
+}
+
+func childWindowsOverlap(a, b runner.SuiteChildTelemetry) bool {
+	sa, ea := childTelemetryWindow(a)
+	sb, eb := childTelemetryWindow(b)
+	if sa <= 0 || ea <= 0 || sb <= 0 || eb <= 0 {
+		return true
+	}
+	return sa <= eb && sb <= ea
+}
+
+func childObservedEffectiveIDs(t runner.SuiteChildTelemetry) (beforeID, afterID string) {
+	if t.MetricsBeforeOK {
+		beforeID = runner.NormalizeMetricsSourceID(t.MetricsBeforeEffectiveID)
+	}
+	if t.MetricsAfterOK {
+		afterID = runner.NormalizeMetricsSourceID(t.MetricsAfterEffectiveID)
+	}
+	return beforeID, afterID
+}
+
+func childSelfRotatedSource(t runner.SuiteChildTelemetry) bool {
+	bID, aID := childObservedEffectiveIDs(t)
+	return bID != "" && aID != "" && bID != aID
+}
+
+func childSharesCounterSource(a, b runner.SuiteChildTelemetry) bool {
+	bA, aA := childObservedEffectiveIDs(a)
+	bB, aB := childObservedEffectiveIDs(b)
+	for _, idA := range []string{bA, aA} {
+		if idA == "" {
+			continue
+		}
+		for _, idB := range []string{bB, aB} {
+			if idB != "" && idA == idB {
+				return true
+			}
+		}
+	}
+	cfgA := runner.NormalizeMetricsSourceID(a.MetricsSourceID)
+	cfgB := runner.NormalizeMetricsSourceID(b.MetricsSourceID)
+	return cfgA != "" && cfgA == cfgB
+}
+
 // deduplicateIndependentCounterClusters groups unmatched local children that scraped an
-// independent Prometheus counter by canonical URL, partitions each counter's runs into
-// overlapping time-window clusters, re-attributes multi-child overlapping clusters using the
-// unified direct-usage reservation + apportionment helper, and returns the exact total
-// generated tokens across all unmatched local children.
+// independent Prometheus counter into connected overlapping clusters via union-find over
+// shared observed effective source IDs OR shared configured source IDs (catching both
+// converging redirect aliases and 503/failed-scrape siblings), suppresses self-rotated
+// children while preserving direct harness usage, enforces identical effective source IDs
+// inside every cluster, and returns the exact total generated tokens across all unmatched
+// local children.
 func deduplicateIndependentCounterClusters(children []parallelChildTelemetryState, explicitLocal bool) int64 {
-	indepByURL := map[string][]int{}
-	var indepURLs []string
-	var unmatchedOther []int
+	var (
+		rotatedIndices []int
+		clusterCand    []int
+		unmatchedOther []int
+	)
 	for i := range children {
 		c := &children[i]
 		if c.summary == nil || c.summary.RunID == "" || !c.isLocal || c.metricsMatched {
 			continue
 		}
-		if c.hasTelemetry && c.telemetry.MetricsURL != "" {
-			u := runner.RedactMetricsURL(c.telemetry.MetricsURL)
-			if u == "" {
-				u = runner.CanonicalMetricsURL(c.telemetry.MetricsURL)
+		cfgID := runner.NormalizeMetricsSourceID(c.telemetry.MetricsSourceID)
+		bEff, aEff := childObservedEffectiveIDs(c.telemetry)
+		if c.hasTelemetry && (cfgID != "" || bEff != "" || aEff != "") {
+			if childSelfRotatedSource(c.telemetry) {
+				rotatedIndices = append(rotatedIndices, i)
+			} else {
+				clusterCand = append(clusterCand, i)
 			}
-			if _, exists := indepByURL[u]; !exists {
-				indepURLs = append(indepURLs, u)
-			}
-			indepByURL[u] = append(indepByURL[u], i)
 		} else {
 			unmatchedOther = append(unmatchedOther, i)
 		}
 	}
-	sort.Strings(indepURLs)
 
 	var totalGen int64
-	for _, u := range indepURLs {
-		idxs := indepByURL[u]
-		sort.Slice(idxs, func(a, b int) bool {
-			ta := children[idxs[a]].telemetry
-			tb := children[idxs[b]].telemetry
-			if ta.MetricsStartUnixNS != tb.MetricsStartUnixNS {
-				return ta.MetricsStartUnixNS < tb.MetricsStartUnixNS
+	for _, idx := range rotatedIndices {
+		totalGen += attributeCounterCluster(children, []int{idx}, 0, 0, explicitLocal, true)
+	}
+
+	if len(clusterCand) > 0 {
+		parent := make([]int, len(clusterCand))
+		for i := range parent {
+			parent[i] = i
+		}
+		var find func(int) int
+		find = func(x int) int {
+			for parent[x] != x {
+				parent[x] = parent[parent[x]]
+				x = parent[x]
 			}
-			return idxs[a] < idxs[b]
-		})
-		var clusters [][]int
-		var curCluster []int
-		var clusterMaxEnd int64
-		for _, idx := range idxs {
-			t := children[idx].telemetry
-			if len(curCluster) == 0 {
-				curCluster = []int{idx}
-				clusterMaxEnd = t.MetricsEndUnixNS
-				continue
+			return x
+		}
+		union := func(a, b int) {
+			ra, rb := find(a), find(b)
+			if ra == rb {
+				return
 			}
-			if t.MetricsStartUnixNS <= clusterMaxEnd {
-				curCluster = append(curCluster, idx)
-				if t.MetricsEndUnixNS > clusterMaxEnd {
-					clusterMaxEnd = t.MetricsEndUnixNS
-				}
+			if ra < rb {
+				parent[rb] = ra
 			} else {
-				clusters = append(clusters, curCluster)
-				curCluster = []int{idx}
-				clusterMaxEnd = t.MetricsEndUnixNS
+				parent[ra] = rb
 			}
 		}
-		if len(curCluster) > 0 {
-			clusters = append(clusters, curCluster)
+		for i := 0; i < len(clusterCand); i++ {
+			ti := children[clusterCand[i]].telemetry
+			for j := i + 1; j < len(clusterCand); j++ {
+				tj := children[clusterCand[j]].telemetry
+				if childWindowsOverlap(ti, tj) && childSharesCounterSource(ti, tj) {
+					union(i, j)
+				}
+			}
 		}
-		for _, cluster := range clusters {
+
+		compMap := make(map[int][]int)
+		var compRoots []int
+		for i, childIdx := range clusterCand {
+			r := find(i)
+			if _, exists := compMap[r]; !exists {
+				compRoots = append(compRoots, r)
+			}
+			compMap[r] = append(compMap[r], childIdx)
+		}
+		sort.Ints(compRoots)
+
+		for _, root := range compRoots {
+			cluster := compMap[root]
+			sort.Slice(cluster, func(a, b int) bool {
+				sa, _ := childTelemetryWindow(children[cluster[a]].telemetry)
+				sb, _ := childTelemetryWindow(children[cluster[b]].telemetry)
+				if sa != sb {
+					return sa < sb
+				}
+				return cluster[a] < cluster[b]
+			})
 			clusterDeltaPrompt := collectClusterSeriesDelta(children, cluster, false)
 			clusterDeltaGen := collectClusterSeriesDelta(children, cluster, true)
 			totalGen += attributeCounterCluster(children, cluster, clusterDeltaPrompt, clusterDeltaGen, explicitLocal, true)
 		}
 	}
+
 	for _, idx := range unmatchedOther {
 		totalGen += childOutputTokens(&children[idx])
 	}
@@ -1190,7 +1273,7 @@ func RunHeadlessParallelSuite(ctx context.Context, sceneIDs []string, opts Suite
 	}
 	isLocal, metricsURL := runner.DetectLocalEndpoint(telOpts)
 	canonSuiteMetricsURL := runner.CanonicalMetricsURL(metricsURL)
-	redactedSuiteMetricsURL := runner.RedactMetricsURL(canonSuiteMetricsURL)
+	suiteMetricsSourceID := runner.MetricsSourceID(canonSuiteMetricsURL)
 	metricsBefore := runner.ScrapeInferenceMetrics(canonSuiteMetricsURL)
 	suiteEnergyMon := runner.StartEnergyMonitor(telOpts, isLocal)
 
@@ -1271,9 +1354,11 @@ func RunHeadlessParallelSuite(ctx context.Context, sceneIDs []string, opts Suite
 				env = append(env, "REALISM_BENCH_SKIP_POWER=1")
 			}
 			if explicitMetrics {
-				env = append(env, "REALISM_BENCH_SKIP_METRICS=1", "REALISM_BENCH_SUITE_METRICS_URL=")
-			} else if redactedSuiteMetricsURL != "" {
-				env = append(env, "REALISM_BENCH_SKIP_METRICS=", "REALISM_BENCH_SUITE_METRICS_URL="+redactedSuiteMetricsURL)
+				env = append(env, "REALISM_BENCH_SKIP_METRICS=1", "REALISM_BENCH_SUITE_METRICS_SOURCE_ID=", "REALISM_BENCH_SUITE_METRICS_URL=")
+			} else if suiteMetricsSourceID != "" {
+				env = append(env, "REALISM_BENCH_SKIP_METRICS=", "REALISM_BENCH_SUITE_METRICS_SOURCE_ID="+suiteMetricsSourceID, "REALISM_BENCH_SUITE_METRICS_URL=")
+			} else {
+				env = append(env, "REALISM_BENCH_SKIP_METRICS=", "REALISM_BENCH_SUITE_METRICS_SOURCE_ID=", "REALISM_BENCH_SUITE_METRICS_URL=")
 			}
 			var outFile *os.File
 			if lerr == nil {
@@ -1423,6 +1508,55 @@ func RunHeadlessParallelSuite(ctx context.Context, sceneIDs []string, opts Suite
 		}
 	}
 
+	// Check parent-vs-child alias convergence: if parent's own rig scrapes converged to a single
+	// consistent effective source ID, merge any unmatched local child whose observed effective
+	// source ID matches parent's effective source ID (and did not self-rotate) into parent's
+	// matched cluster so aliased parent/child URLs pointing to the same exporter never double-count.
+	parentBeforeEffID := ""
+	if metricsBefore.OK {
+		parentBeforeEffID = runner.NormalizeMetricsSourceID(metricsBefore.EffectiveSourceID)
+	}
+	parentAfterEffID := ""
+	if metricsAfter.OK {
+		parentAfterEffID = runner.NormalizeMetricsSourceID(metricsAfter.EffectiveSourceID)
+	}
+	if parentBeforeEffID != "" && parentBeforeEffID == parentAfterEffID {
+		mergedCfgIDs := map[string]bool{}
+		for i := range childInfo {
+			c := &childInfo[i]
+			if c.summary == nil || c.summary.RunID == "" || !c.isLocal || c.metricsMatched || !c.hasTelemetry {
+				continue
+			}
+			if childSelfRotatedSource(c.telemetry) {
+				continue
+			}
+			bEff, aEff := childObservedEffectiveIDs(c.telemetry)
+			if bEff == parentBeforeEffID || aEff == parentBeforeEffID {
+				c.metricsMatched = true
+				matchedIndices = append(matchedIndices, i)
+				if cfgID := runner.NormalizeMetricsSourceID(c.telemetry.MetricsSourceID); cfgID != "" {
+					mergedCfgIDs[cfgID] = true
+				}
+			}
+		}
+		if len(mergedCfgIDs) > 0 {
+			for i := range childInfo {
+				c := &childInfo[i]
+				if c.summary == nil || c.summary.RunID == "" || !c.isLocal || c.metricsMatched || !c.hasTelemetry {
+					continue
+				}
+				bEff, aEff := childObservedEffectiveIDs(c.telemetry)
+				if bEff != "" || aEff != "" {
+					continue
+				}
+				if cfgID := runner.NormalizeMetricsSourceID(c.telemetry.MetricsSourceID); cfgID != "" && mergedCfgIDs[cfgID] {
+					c.metricsMatched = true
+					matchedIndices = append(matchedIndices, i)
+				}
+			}
+		}
+	}
+
 	// Step 1: Backfill suite orchestration metadata and rig energy on every child bundle.
 	for i, r := range results {
 		if r == nil || r.RunID == "" || childInfo[i].bundle == nil {
@@ -1432,10 +1566,11 @@ func RunHeadlessParallelSuite(ctx context.Context, sceneIDs []string, opts Suite
 	}
 
 	// Step 2: Attribute parent counter delta across parent-matched children (reserving direct
-	// harness usage first), and deduplicate/re-attribute overlapping independent-counter clusters.
+	// harness usage first, and resetting any fallback tokens on alias-merged children), then
+	// deduplicate/re-attribute overlapping independent-counter clusters.
 	var matchedGen int64
 	if len(matchedIndices) > 0 {
-		matchedGen = attributeCounterCluster(childInfo, matchedIndices, deltaPrompt, deltaGen, explicitLocal, false)
+		matchedGen = attributeCounterCluster(childInfo, matchedIndices, deltaPrompt, deltaGen, explicitLocal, true)
 	}
 	unmatchedLocalGen := deduplicateIndependentCounterClusters(childInfo, explicitLocal)
 

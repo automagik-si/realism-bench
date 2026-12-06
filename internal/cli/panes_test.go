@@ -5,8 +5,10 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"flag"
 	"fmt"
+	"io/fs"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -155,7 +158,7 @@ func TestRunHeadlessParallelSuiteLocalityAndBackfill(t *testing.T) {
 			"REALISM_BENCH_POWER_CMD", "REALISM_BENCH_METRICS_URL",
 			"REALISM_BENCH_VLLM_METRICS", "REALISM_BENCH_SUITE_DIR",
 			"REALISM_BENCH_SKIP_POWER", "REALISM_BENCH_SKIP_METRICS",
-			"REALISM_BENCH_SUITE_METRICS_URL", "LMARK_VLLM_METRICS", "REALISM_VLLM_METRICS",
+			"REALISM_BENCH_SUITE_METRICS_URL", "REALISM_BENCH_SUITE_METRICS_SOURCE_ID", "LMARK_VLLM_METRICS", "REALISM_VLLM_METRICS",
 			"REALISM_BENCH_ACTIVE_RUN", "REALISM_BENCH_RUN_ID", "LMARK_RUN_ID",
 		} {
 			t.Setenv(k, "")
@@ -1224,7 +1227,7 @@ func TestRunHeadlessParallelSuiteLocalityAndBackfill(t *testing.T) {
 				wallS:   wallTenths,
 				hasTelemetry: true,
 				telemetry: runner.SuiteChildTelemetry{
-					MetricsURL:             urlStr,
+					MetricsSourceID:        runner.MetricsSourceID(urlStr),
 					MetricsBeforeOK:        true,
 					MetricsAfterOK:         true,
 					MetricsBeforeHasGen:    true,
@@ -1596,6 +1599,7 @@ func TestFix9ParallelSuiteAndSingleSceneIntegration(t *testing.T) {
 			"LMARK_VLLM_METRICS",
 			"REALISM_VLLM_METRICS",
 			"REALISM_BENCH_SUITE_METRICS_URL",
+			"REALISM_BENCH_SUITE_METRICS_SOURCE_ID",
 			"QWEN_HOME",
 			"QWEN_RUNTIME_DIR",
 			"QWEN_AUTH_TYPE",
@@ -2255,6 +2259,7 @@ func TestFix10ParallelSuiteAndSingleSceneIntegration(t *testing.T) {
 			"LMARK_VLLM_METRICS",
 			"REALISM_VLLM_METRICS",
 			"REALISM_BENCH_SUITE_METRICS_URL",
+			"REALISM_BENCH_SUITE_METRICS_SOURCE_ID",
 			"QWEN_HOME",
 			"QWEN_RUNTIME_DIR",
 			"QWEN_AUTH_TYPE",
@@ -2385,11 +2390,17 @@ func TestFix10ParallelSuiteAndSingleSceneIntegration(t *testing.T) {
 		// 2nd scrape (child 2 before): prompt=10, gen=4
 		// 3rd scrape (child 1 after):  prompt=30, gen=900
 		// 4th scrape (child 2 after):  prompt=30, gen=4
+		child1BaselineDone := make(chan struct{})
+		var closeBaselineOnce sync.Once
 		var scrapesB atomic.Int64
 		srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch scrapesB.Add(1) {
 			case 1:
 				fmt.Fprint(w, "vllm:prompt_tokens_total 10\nvllm:generation_tokens_total 900\n")
+				if fl, ok := w.(http.Flusher); ok {
+					fl.Flush()
+				}
+				closeBaselineOnce.Do(func() { close(child1BaselineDone) })
 			case 2:
 				fmt.Fprint(w, "vllm:prompt_tokens_total 10\nvllm:generation_tokens_total 4\n")
 			case 3:
@@ -2413,8 +2424,23 @@ func TestFix10ParallelSuiteAndSingleSceneIntegration(t *testing.T) {
 		t.Setenv("REALISM_BENCH_TASKS_DIR", tasksRoot)
 		t.Setenv("QWEN_HOME", qwenHome)
 		installChildHelper(t)
+		baseRunChild := runParallelChild
+		runParallelChild = func(ctx context.Context, exe string, args, env []string, logFile *os.File) error {
+			for _, a := range args {
+				if a == "scene-flat-2" {
+					select {
+					case <-child1BaselineDone:
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+					break
+				}
+			}
+			return baseRunChild(ctx, exe, args, env, logFile)
+		}
 
-		// Deterministic barrier: both baselines complete before either final starts, AND
+		// Deterministic barrier: child 1 completes baseline #1 (900) strictly before child 2 launches
+		// for baseline #2 (4), both baselines complete before either final starts, AND
 		// scene-flat-1 completes its final scrape (900) strictly before scene-flat-2 starts its final scrape (4).
 		suiteDir := filepath.Join(storeRoot, "suites", "suite-fix10-flatwindows")
 		customCmd := twoChildBarrierCmd(t, "scene-flat-1", "scene-flat-2", "", "", filepath.Join(suiteDir, "scene-flat-1.telemetry.json"))
@@ -2432,7 +2458,15 @@ func TestFix10ParallelSuiteAndSingleSceneIntegration(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("RunHeadlessParallelSuite(flatwindows): %v", err)
 		}
-		assertTwoChildScrapePhases(t, suiteDir, "scene-flat-1", "scene-flat-2", false, true)
+		t1, t2 := assertTwoChildScrapePhases(t, suiteDir, "scene-flat-1", "scene-flat-2", false, true)
+		if !t1.MetricsBeforeOK || !t1.MetricsAfterOK || t1.MetricsBeforeGen != 900 || t1.MetricsAfterGen != 900 || t1.MetricsBeforePrompt != 10 || t1.MetricsAfterPrompt != 30 {
+			t.Fatalf("scene-flat-1 telemetry = (prompt %v->%v, gen %v->%v), want (10->30, 900->900)",
+				t1.MetricsBeforePrompt, t1.MetricsAfterPrompt, t1.MetricsBeforeGen, t1.MetricsAfterGen)
+		}
+		if !t2.MetricsBeforeOK || !t2.MetricsAfterOK || t2.MetricsBeforeGen != 4 || t2.MetricsAfterGen != 4 || t2.MetricsBeforePrompt != 10 || t2.MetricsAfterPrompt != 30 {
+			t.Fatalf("scene-flat-2 telemetry = (prompt %v->%v, gen %v->%v), want (10->30, 4->4)",
+				t2.MetricsBeforePrompt, t2.MetricsAfterPrompt, t2.MetricsBeforeGen, t2.MetricsAfterGen)
+		}
 		raw, err := os.ReadFile(filepath.Join(suiteDir, "suite.json"))
 		if err != nil {
 			t.Fatal(err)
@@ -3657,10 +3691,12 @@ func TestFix10ParallelSuiteAndSingleSceneIntegration(t *testing.T) {
 		}
 		suiteDirI := filepath.Join(storeRoot, "suites", "suite-fix12-rotate-indep")
 		t1, t2 := assertTwoChildScrapePhases(t, suiteDirI, "scene-roti-direct", "scene-roti-fb", false, false)
-		if t1.MetricsBeforeEffectiveURL != srvB.URL+"/tenant/a" || t1.MetricsAfterEffectiveURL != srvB.URL+"/tenant/b" ||
-			t2.MetricsBeforeEffectiveURL != srvB.URL+"/tenant/a" || t2.MetricsAfterEffectiveURL != srvB.URL+"/tenant/b" {
-			t.Fatalf("unexpected rotate-indep effective URLs: t1=(%q -> %q) t2=(%q -> %q)",
-				t1.MetricsBeforeEffectiveURL, t1.MetricsAfterEffectiveURL, t2.MetricsBeforeEffectiveURL, t2.MetricsAfterEffectiveURL)
+		wantIDA := runner.MetricsSourceID(srvB.URL + "/tenant/a")
+		wantIDB := runner.MetricsSourceID(srvB.URL + "/tenant/b")
+		if t1.MetricsBeforeEffectiveID != wantIDA || t1.MetricsAfterEffectiveID != wantIDB ||
+			t2.MetricsBeforeEffectiveID != wantIDA || t2.MetricsAfterEffectiveID != wantIDB {
+			t.Fatalf("unexpected rotate-indep effective IDs: t1=(%q -> %q) t2=(%q -> %q), want (%q -> %q)",
+				t1.MetricsBeforeEffectiveID, t1.MetricsAfterEffectiveID, t2.MetricsBeforeEffectiveID, t2.MetricsAfterEffectiveID, wantIDA, wantIDB)
 		}
 		rawI, err := os.ReadFile(filepath.Join(suiteDirI, "suite.json"))
 		if err != nil {
@@ -3938,4 +3974,658 @@ func assertTwoChildScrapePhases(t *testing.T, suiteDir, scene1, scene2 string, r
 		t.Fatalf("expected %s final (%d..%d) to strictly precede %s final (%d..%d)", scene1, a1Start, a1End, scene2, a2Start, a2End)
 	}
 	return t1, t2
+}
+
+func TestFix13AstraParallelAndStorageIntegration(t *testing.T) {
+	clearSuiteEnv := func(t *testing.T) {
+		t.Helper()
+		for _, k := range []string{
+			"REALISM_BENCH_POWER_CMD",
+			"REALISM_BENCH_METRICS_URL",
+			"REALISM_BENCH_VLLM_METRICS",
+			"LMARK_VLLM_METRICS",
+			"REALISM_VLLM_METRICS",
+			"REALISM_BENCH_SUITE_METRICS_URL",
+			"REALISM_BENCH_SUITE_METRICS_SOURCE_ID",
+			"QWEN_HOME",
+			"QWEN_RUNTIME_DIR",
+			"QWEN_AUTH_TYPE",
+			"OPENAI_BASE_URL",
+			"OPENAI_MODEL",
+			"QWEN_MODEL",
+			"QWEN_CODE_SYSTEM_SETTINGS_PATH",
+			"QWEN_CODE_SYSTEM_DEFAULTS_PATH",
+			"QWEN_CODE_TRUSTED_FOLDERS_PATH",
+		} {
+			t.Setenv(k, "")
+		}
+	}
+
+	installChildHelper := func(t *testing.T) {
+		t.Helper()
+		orig := runParallelChild
+		t.Cleanup(func() { runParallelChild = orig })
+		runParallelChild = func(ctx context.Context, exe string, args, env []string, logFile *os.File) error {
+			helperArgs := append([]string{"-test.run=^TestParallelSuiteCLIHelper$", "--"}, args...)
+			cmd := exec.CommandContext(ctx, exe, helperArgs...)
+			cmd.Env = append(env, "LMARK_TEST_PARALLEL_HELPER=1")
+			if logFile != nil {
+				cmd.Stdout = logFile
+				cmd.Stderr = logFile
+			}
+			return cmd.Run()
+		}
+	}
+
+	makeScenes := func(t *testing.T, tasksRoot string, sceneSettings map[string]string) {
+		t.Helper()
+		for sceneID, wsSettings := range sceneSettings {
+			sceneDir := filepath.Join(tasksRoot, sceneID)
+			starterDir := filepath.Join(sceneDir, "starter")
+			if err := os.MkdirAll(filepath.Join(starterDir, "src"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(sceneDir, "task.json"), []byte(fmt.Sprintf(`{"id":%q,"title":%q,"starter_dir":"starter"}`, sceneID, sceneID)), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(sceneDir, "PROMPT.md"), []byte("build a scene\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(starterDir, "index.html"), []byte("<!doctype html>\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(starterDir, "src", "main.js"), []byte("export const starter = 1;\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if wsSettings != "" {
+				if err := os.MkdirAll(filepath.Join(starterDir, ".qwen"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(starterDir, ".qwen", "settings.json"), []byte(wsSettings), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	}
+
+	t.Run("Finding 1 (auth-matched): parent userA vs child userB on same host/path do not collide", func(t *testing.T) {
+		clearSuiteEnv(t)
+		home := t.TempDir()
+		storeRoot := t.TempDir()
+		qwenHome := filepath.Join(home, ".qwen")
+		_ = os.MkdirAll(qwenHome, 0o755)
+		tasksRoot := t.TempDir()
+
+		var hitsA, hitsB atomic.Int64
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			u, p, ok := r.BasicAuth()
+			if !ok {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			switch u + ":" + p {
+			case "userA:passA":
+				hitsA.Add(1)
+				fmt.Fprint(w, "vllm:prompt_tokens_total 10\nvllm:generation_tokens_total 500\n")
+			case "userB:passB":
+				n := hitsB.Add(1)
+				fmt.Fprintf(w, "vllm:prompt_tokens_total %d\nvllm:generation_tokens_total %d\n", 10+(n-1)*20, 500+(n-1)*100)
+			default:
+				http.Error(w, "forbidden", http.StatusForbidden)
+			}
+		}))
+		defer srv.Close()
+		host := strings.TrimPrefix(srv.URL, "http://")
+
+		_ = os.WriteFile(filepath.Join(qwenHome, "settings.json"), []byte(fmt.Sprintf(`{"modelProviders":{"openai":[{"id":"station/weights","baseUrl":"http://userA:passA@%s/v1"}]}}`, host)), 0o644)
+		wsCfgB := fmt.Sprintf(`{"modelProviders":{"openai":[{"id":"station/weights","baseUrl":"http://userB:passB@%s/v1"}]}}`, host)
+		makeScenes(t, tasksRoot, map[string]string{"scene-auth-child": wsCfgB})
+
+		t.Setenv("HOME", home)
+		t.Setenv("REALISM_BENCH_HOME", storeRoot)
+		t.Setenv("REALISM_BENCH_TASKS_DIR", tasksRoot)
+		t.Setenv("QWEN_HOME", qwenHome)
+		installChildHelper(t)
+
+		if err := RunHeadlessParallelSuite(context.Background(), []string{"scene-auth-child"}, SuitePaneOpts{
+			SuiteVersion: "1.0",
+			SuiteID:      "suite-fix13-auth-matched",
+			Concurrency:  1,
+			Harness:      "qwen",
+			Model:        "station/weights",
+			User:         "tester",
+			CustomCmd:    "true",
+			NoEval:       true,
+			NoSubmit:     true,
+		}); err != nil {
+			t.Fatalf("RunHeadlessParallelSuite(auth-matched): %v", err)
+		}
+
+		if hitsA.Load() != 2 || hitsB.Load() != 2 {
+			t.Fatalf("auth-matched hits=(A:%d, B:%d), want (2, 2)", hitsA.Load(), hitsB.Load())
+		}
+		suiteDir := filepath.Join(storeRoot, "suites", "suite-fix13-auth-matched")
+		telPath := filepath.Join(suiteDir, "scene-auth-child.telemetry.json")
+		if runtime.GOOS != "windows" {
+			if st, err := os.Stat(telPath); err != nil {
+				t.Fatal(err)
+			} else if st.Mode().Perm() != 0o600 {
+				t.Fatalf("telemetry.json mode = %#o, want 0600", st.Mode().Perm())
+			}
+		}
+		telRaw, err := os.ReadFile(telPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, forbidden := range []string{"userA", "passA", "userB", "passB", "http://", host} {
+			if strings.Contains(string(telRaw), forbidden) {
+				t.Fatalf("telemetry.json leaked %q: %s", forbidden, string(telRaw))
+			}
+		}
+		tel, ok := readPaneTelemetry(suiteDir, "scene-auth-child")
+		if !ok || tel.SuiteMetricsMatched {
+			t.Fatalf("expected SuiteMetricsMatched=false, got ok=%v tel=%+v", ok, tel)
+		}
+		rawSuite, err := os.ReadFile(filepath.Join(suiteDir, "suite.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var rep SuiteRunReport
+		if err := json.Unmarshal(rawSuite, &rep); err != nil {
+			t.Fatal(err)
+		}
+		if rep.AggregateGenTokens != 100 {
+			t.Fatalf("auth-matched AggregateGenTokens = %d, want 100", rep.AggregateGenTokens)
+		}
+		store, err := runstore.Open(storeRoot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := store.Load(rep.Results[0].RunID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if b.Meta.Usage == nil || b.Meta.Usage.OutputTokens != 100 || b.Meta.Usage.InputTokens != 20 {
+			t.Fatalf("auth-matched Usage = %+v, want 20/100", b.Meta.Usage)
+		}
+	})
+
+	t.Run("Finding 2 (aliases): converging redirect URLs cluster via effective source ID (independent + parent-child)", func(t *testing.T) {
+		clearSuiteEnv(t)
+		home := t.TempDir()
+		storeRoot := t.TempDir()
+		qwenHome := filepath.Join(home, ".qwen")
+		_ = os.MkdirAll(qwenHome, 0o755)
+		tasksRoot := t.TempDir()
+
+		srvParent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprint(w, "vllm:prompt_tokens_total 0\nvllm:generation_tokens_total 0\n")
+		}))
+		defer srvParent.Close()
+
+		// Two independent aliases (/alias1/metrics and /alias2/metrics) both redirect to /shared/metrics:
+		// baseline scrapes observe 10, 10; final scrapes observe 110, 110 -> total delta is 100 (NOT 200!).
+		var sharedHits atomic.Int64
+		srvShared := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/alias1/metrics", "/alias2/metrics":
+				http.Redirect(w, r, "/shared/metrics", http.StatusFound)
+			case "/shared/metrics":
+				n := sharedHits.Add(1)
+				if n <= 2 {
+					fmt.Fprint(w, "vllm:prompt_tokens_total 10\nvllm:generation_tokens_total 10\n")
+				} else {
+					fmt.Fprint(w, "vllm:prompt_tokens_total 30\nvllm:generation_tokens_total 110\n")
+				}
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srvShared.Close()
+
+		_ = os.WriteFile(filepath.Join(qwenHome, "settings.json"), []byte(fmt.Sprintf(`{"modelProviders":{"openai":[{"id":"station/weights","baseUrl":%q}]}}`, srvParent.URL+"/v1")), 0o644)
+		makeScenes(t, tasksRoot, map[string]string{
+			"scene-alias-1": fmt.Sprintf(`{"modelProviders":{"openai":[{"id":"station/weights","baseUrl":%q}]}}`, srvShared.URL+"/alias1/v1"),
+			"scene-alias-2": fmt.Sprintf(`{"modelProviders":{"openai":[{"id":"station/weights","baseUrl":%q}]}}`, srvShared.URL+"/alias2/v1"),
+		})
+
+		t.Setenv("HOME", home)
+		t.Setenv("REALISM_BENCH_HOME", storeRoot)
+		t.Setenv("REALISM_BENCH_TASKS_DIR", tasksRoot)
+		t.Setenv("QWEN_HOME", qwenHome)
+		installChildHelper(t)
+
+		customCmd := twoChildBarrierCmd(t, "scene-alias-1", "scene-alias-2", "", "", "")
+		if err := RunHeadlessParallelSuite(context.Background(), []string{"scene-alias-1", "scene-alias-2"}, SuitePaneOpts{
+			SuiteVersion: "1.0",
+			SuiteID:      "suite-fix13-aliases",
+			Concurrency:  2,
+			Harness:      "qwen",
+			Model:        "station/weights",
+			User:         "tester",
+			CustomCmd:    customCmd,
+			NoEval:       true,
+			NoSubmit:     true,
+		}); err != nil {
+			t.Fatalf("RunHeadlessParallelSuite(aliases): %v", err)
+		}
+
+		suiteDir := filepath.Join(storeRoot, "suites", "suite-fix13-aliases")
+		assertTwoChildScrapePhases(t, suiteDir, "scene-alias-1", "scene-alias-2", false, false)
+		rawSuite, err := os.ReadFile(filepath.Join(suiteDir, "suite.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var rep SuiteRunReport
+		if err := json.Unmarshal(rawSuite, &rep); err != nil {
+			t.Fatal(err)
+		}
+		if rep.AggregateGenTokens != 100 {
+			t.Fatalf("aliases AggregateGenTokens = %d, want 100 (NOT 200)", rep.AggregateGenTokens)
+		}
+		store, err := runstore.Open(storeRoot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var sumGen int64
+		for _, r := range rep.Results {
+			b, err := store.Load(r.RunID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if b.Meta.Usage == nil {
+				t.Fatalf("scene %s missing Usage", r.Scene)
+			}
+			sumGen += b.Meta.Usage.OutputTokens
+		}
+		if sumGen != 100 {
+			t.Fatalf("aliases bundle OutputTokens sum = %d, want 100 (NOT 200)", sumGen)
+		}
+
+		// Parent-vs-child alias convergence: parent /parent-alias -> /shared/metrics AND child /child-alias -> /shared/metrics.
+		var pcSharedHits atomic.Int64
+		srvPC := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/parent-alias/metrics", "/child-alias/metrics":
+				http.Redirect(w, r, "/shared/metrics", http.StatusFound)
+			case "/shared/metrics":
+				n := pcSharedHits.Add(1)
+				// 1: parent before (10), 2: child-alias before (10), 3: child-alias after (110), 4: parent after (110)
+				if n <= 2 {
+					fmt.Fprint(w, "vllm:prompt_tokens_total 10\nvllm:generation_tokens_total 10\n")
+				} else {
+					fmt.Fprint(w, "vllm:prompt_tokens_total 30\nvllm:generation_tokens_total 110\n")
+				}
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srvPC.Close()
+
+		_ = os.WriteFile(filepath.Join(qwenHome, "settings.json"), []byte(fmt.Sprintf(`{"modelProviders":{"openai":[{"id":"station/weights","baseUrl":%q}]}}`, srvPC.URL+"/parent-alias/v1")), 0o644)
+		makeScenes(t, tasksRoot, map[string]string{
+			"scene-pc-parent": "",
+			"scene-pc-child":  fmt.Sprintf(`{"modelProviders":{"openai":[{"id":"station/weights","baseUrl":%q}]}}`, srvPC.URL+"/child-alias/v1"),
+		})
+		if err := RunHeadlessParallelSuite(context.Background(), []string{"scene-pc-parent", "scene-pc-child"}, SuitePaneOpts{
+			SuiteVersion: "1.0",
+			SuiteID:      "suite-fix13-parent-child-alias",
+			Concurrency:  2,
+			Harness:      "qwen",
+			Model:        "station/weights",
+			User:         "tester",
+			CustomCmd:    twoChildBarrierCmd(t, "scene-pc-parent", "scene-pc-child", "", "", ""),
+			NoEval:       true,
+			NoSubmit:     true,
+		}); err != nil {
+			t.Fatalf("RunHeadlessParallelSuite(parent-child-alias): %v", err)
+		}
+		rawPC, err := os.ReadFile(filepath.Join(storeRoot, "suites", "suite-fix13-parent-child-alias", "suite.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var repPC SuiteRunReport
+		if err := json.Unmarshal(rawPC, &repPC); err != nil {
+			t.Fatal(err)
+		}
+		if repPC.AggregateGenTokens != 100 {
+			t.Fatalf("parent-child-alias AggregateGenTokens = %d, want 100 (NOT 200)", repPC.AggregateGenTokens)
+		}
+		var sumPC int64
+		for _, r := range repPC.Results {
+			b, err := store.Load(r.RunID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if b.Meta.Usage != nil {
+				sumPC += b.Meta.Usage.OutputTokens
+			}
+		}
+		if sumPC != 100 {
+			t.Fatalf("parent-child-alias bundle sum = %d, want 100 (NOT 200)", sumPC)
+		}
+	})
+
+	t.Run("Finding 3 (h2 subprocess): SSL_CERT_FILE negotiates HTTP/2 on TLS HTTP/2-only exporter", func(t *testing.T) {
+		clearSuiteEnv(t)
+		home := t.TempDir()
+		storeRoot := t.TempDir()
+		qwenHome := filepath.Join(home, ".qwen")
+		_ = os.MkdirAll(qwenHome, 0o755)
+		tasksRoot := t.TempDir()
+
+		var h2Hits, nonH2Hits atomic.Int64
+		srvH2 := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.ProtoMajor != 2 {
+				nonH2Hits.Add(1)
+				http.Error(w, "HTTP/2 required", http.StatusHTTPVersionNotSupported)
+				return
+			}
+			n := h2Hits.Add(1)
+			fmt.Fprintf(w, "vllm:prompt_tokens_total %d\nvllm:generation_tokens_total %d\n", 10+(n-1)*20, 500+(n-1)*100)
+		}))
+		srvH2.EnableHTTP2 = true
+		srvH2.StartTLS()
+		defer srvH2.Close()
+
+		certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srvH2.Certificate().Raw})
+		certFile := filepath.Join(t.TempDir(), "ca.pem")
+		if err := os.WriteFile(certFile, certPEM, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Parent points to remote so child runs its own TLS HTTP/2 scrapes in a fresh OS process with SSL_CERT_FILE!
+		_ = os.WriteFile(filepath.Join(qwenHome, "settings.json"), []byte(`{"modelProviders":{"openai":[{"id":"station/weights","baseUrl":"https://remote.example/v1"}]}}`), 0o644)
+		makeScenes(t, tasksRoot, map[string]string{
+			"scene-h2": fmt.Sprintf(`{"modelProviders":{"openai":[{"id":"station/weights","baseUrl":%q}]}}`, srvH2.URL+"/v1"),
+		})
+
+		t.Setenv("HOME", home)
+		t.Setenv("REALISM_BENCH_HOME", storeRoot)
+		t.Setenv("REALISM_BENCH_TASKS_DIR", tasksRoot)
+		t.Setenv("QWEN_HOME", qwenHome)
+		t.Setenv("SSL_CERT_FILE", certFile)
+		installChildHelper(t)
+
+		if err := RunHeadlessParallelSuite(context.Background(), []string{"scene-h2"}, SuitePaneOpts{
+			SuiteVersion: "1.0",
+			SuiteID:      "suite-fix13-h2",
+			Concurrency:  1,
+			Harness:      "qwen",
+			Model:        "station/weights",
+			User:         "tester",
+			CustomCmd:    "true",
+			NoEval:       true,
+			NoSubmit:     true,
+		}); err != nil {
+			t.Fatalf("RunHeadlessParallelSuite(h2): %v", err)
+		}
+		if h2Hits.Load() != 2 || nonH2Hits.Load() != 0 {
+			t.Fatalf("h2 subprocess hits=(h2:%d, nonH2:%d), want (2, 0)", h2Hits.Load(), nonH2Hits.Load())
+		}
+		rawSuite, err := os.ReadFile(filepath.Join(storeRoot, "suites", "suite-fix13-h2", "suite.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var rep SuiteRunReport
+		if err := json.Unmarshal(rawSuite, &rep); err != nil {
+			t.Fatal(err)
+		}
+		if rep.AggregateGenTokens != 100 {
+			t.Fatalf("h2 subprocess AggregateGenTokens = %d, want 100", rep.AggregateGenTokens)
+		}
+	})
+
+	t.Run("Finding 4 (query): redirect query credential never persisted to any JSON or .telemetry.json", func(t *testing.T) {
+		clearSuiteEnv(t)
+		home := t.TempDir()
+		storeRoot := t.TempDir()
+		qwenHome := filepath.Join(home, ".qwen")
+		_ = os.MkdirAll(qwenHome, 0o755)
+		tasksRoot := t.TempDir()
+
+		var hits atomic.Int64
+		srvQ := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/metrics":
+				http.Redirect(w, r, "/final?access_token=SECRET_MARKER_FIX13", http.StatusFound)
+			case "/final":
+				if r.URL.Query().Get("access_token") != "SECRET_MARKER_FIX13" {
+					http.Error(w, "missing token", http.StatusUnauthorized)
+					return
+				}
+				n := hits.Add(1)
+				fmt.Fprintf(w, "vllm:prompt_tokens_total %d\nvllm:generation_tokens_total %d\n", 10+(n-1)*20, 500+(n-1)*100)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srvQ.Close()
+
+		_ = os.WriteFile(filepath.Join(qwenHome, "settings.json"), []byte(`{"modelProviders":{"openai":[{"id":"station/weights","baseUrl":"https://remote.example/v1"}]}}`), 0o644)
+		makeScenes(t, tasksRoot, map[string]string{
+			"scene-query": fmt.Sprintf(`{"modelProviders":{"openai":[{"id":"station/weights","baseUrl":%q}]}}`, srvQ.URL+"/v1"),
+		})
+
+		t.Setenv("HOME", home)
+		t.Setenv("REALISM_BENCH_HOME", storeRoot)
+		t.Setenv("REALISM_BENCH_TASKS_DIR", tasksRoot)
+		t.Setenv("QWEN_HOME", qwenHome)
+		installChildHelper(t)
+
+		if err := RunHeadlessParallelSuite(context.Background(), []string{"scene-query"}, SuitePaneOpts{
+			SuiteVersion: "1.0",
+			SuiteID:      "suite-fix13-query",
+			Concurrency:  1,
+			Harness:      "qwen",
+			Model:        "station/weights",
+			User:         "tester",
+			CustomCmd:    "true",
+			NoEval:       true,
+			NoSubmit:     true,
+		}); err != nil {
+			t.Fatalf("RunHeadlessParallelSuite(query): %v", err)
+		}
+
+		suiteDir := filepath.Join(storeRoot, "suites", "suite-fix13-query")
+		rawSuite, err := os.ReadFile(filepath.Join(suiteDir, "suite.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var rep SuiteRunReport
+		if err := json.Unmarshal(rawSuite, &rep); err != nil {
+			t.Fatal(err)
+		}
+		if rep.AggregateGenTokens != 100 || hits.Load() != 2 {
+			t.Fatalf("query aggGen=%d hits=%d, want 100 / 2", rep.AggregateGenTokens, hits.Load())
+		}
+		store, err := runstore.Open(storeRoot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := store.Load(rep.Results[0].RunID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, p := range []string{
+			filepath.Join(suiteDir, "suite.json"),
+			filepath.Join(suiteDir, "scene-query.json"),
+			filepath.Join(suiteDir, "scene-query.telemetry.json"),
+			filepath.Join(b.Dir, "meta.json"),
+		} {
+			data, err := os.ReadFile(p)
+			if err != nil {
+				t.Fatalf("read %s: %v", p, err)
+			}
+			for _, secret := range []string{"access_token", "SECRET_MARKER_FIX13", srvQ.URL} {
+				if strings.Contains(string(data), secret) {
+					t.Fatalf("query secret %q leaked into %s: %s", secret, p, string(data))
+				}
+			}
+		}
+	})
+
+	t.Run("Finding 5 (basic-storage): starter .qwen/.env works live then scrubbed from saved workspace and git objects", func(t *testing.T) {
+		clearSuiteEnv(t)
+		home := t.TempDir()
+		storeRoot := t.TempDir()
+		qwenHome := filepath.Join(home, ".qwen")
+		_ = os.MkdirAll(qwenHome, 0o755)
+		tasksRoot := t.TempDir()
+
+		var hits atomic.Int64
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			u, p, ok := r.BasicAuth()
+			if !ok || u != "liveuser" || p != "livesecret" {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			n := hits.Add(1)
+			fmt.Fprintf(w, "vllm:prompt_tokens_total %d\nvllm:generation_tokens_total %d\n", 10+(n-1)*20, 500+(n-1)*100)
+		}))
+		defer srv.Close()
+		host := strings.TrimPrefix(srv.URL, "http://")
+
+		_ = os.WriteFile(filepath.Join(qwenHome, "settings.json"), []byte(`{"modelProviders":{"openai":[{"id":"station/weights","baseUrl":"https://remote.example/v1"}]}}`), 0o644)
+		wsCfg := fmt.Sprintf(`{"modelProviders":{"openai":[{"id":"station/weights","baseUrl":"http://liveuser:livesecret@%s/v1"}]}}`, host)
+		makeScenes(t, tasksRoot, map[string]string{"scene-basic-storage": wsCfg})
+		starterDir := filepath.Join(tasksRoot, "scene-basic-storage", "starter")
+		_ = os.WriteFile(filepath.Join(starterDir, ".qwen", ".env"), []byte("QWEN_TOKEN=qwenenvsecret\n"), 0o644)
+		_ = os.WriteFile(filepath.Join(starterDir, ".env"), []byte("ROOT_TOKEN=rootenvsecret\n"), 0o644)
+		_ = os.WriteFile(filepath.Join(starterDir, ".env.local"), []byte("LOCAL_TOKEN=localenvsecret\n"), 0o644)
+
+		t.Setenv("HOME", home)
+		t.Setenv("REALISM_BENCH_HOME", storeRoot)
+		t.Setenv("REALISM_BENCH_TASKS_DIR", tasksRoot)
+		t.Setenv("QWEN_HOME", qwenHome)
+
+		store, err := runstore.Open(storeRoot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		task, err := tasks.Load("scene-basic-storage")
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := runner.Execute(context.Background(), store, runner.RunRequest{
+			Task:       task,
+			User:       "tester",
+			Harness:    "qwen",
+			Model:      "station/weights",
+			CustomCmd:  "true",
+			DisableHUD: true,
+			SkipPower:  true,
+		})
+		if err != nil {
+			t.Fatalf("runner.Execute(basic-storage): %v", err)
+		}
+		if hits.Load() != 2 || b.Meta.Usage == nil || b.Meta.Usage.InputTokens != 20 || b.Meta.Usage.OutputTokens != 100 {
+			t.Fatalf("basic-storage hits=%d usage=%+v, want 2 / (20, 100)", hits.Load(), b.Meta.Usage)
+		}
+
+		workDir := filepath.Join(b.Dir, "workspace")
+		for _, removed := range []string{
+			filepath.Join(workDir, ".qwen", "settings.json"),
+			filepath.Join(workDir, ".qwen", ".env"),
+			filepath.Join(workDir, ".qwen"),
+			filepath.Join(workDir, ".env"),
+			filepath.Join(workDir, ".env.local"),
+		} {
+			if _, err := os.Lstat(removed); !os.IsNotExist(err) {
+				t.Fatalf("expected %s to be scrubbed before publish, stat err=%v", removed, err)
+			}
+		}
+
+		// Verify git HEAD does NOT contain .qwen/settings.json and git object database has zero secrets.
+		showCmd := exec.Command("git", "show", "HEAD:.qwen/settings.json")
+		showCmd.Dir = workDir
+		if out, err := showCmd.CombinedOutput(); err == nil {
+			t.Fatalf("HEAD:.qwen/settings.json unexpectedly exists in git history: %s", string(out))
+		}
+		catCmd := exec.Command("git", "cat-file", "--batch-all-objects", "--batch")
+		catCmd.Dir = workDir
+		catOut, err := catCmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git cat-file failed: %v (%s)", err, string(catOut))
+		}
+		secrets := []string{"liveuser", "livesecret", "qwenenvsecret", "rootenvsecret", "localenvsecret"}
+		for _, sec := range secrets {
+			if strings.Contains(string(catOut), sec) {
+				t.Fatalf("git object database leaked secret %q", sec)
+			}
+		}
+		// Scan every file in the entire saved run directory.
+		if err := filepath.WalkDir(b.Dir, func(p string, d fs.DirEntry, werr error) error {
+			if werr != nil || d.IsDir() {
+				return werr
+			}
+			raw, rerr := os.ReadFile(p)
+			if rerr != nil {
+				return rerr
+			}
+			for _, sec := range secrets {
+				if strings.Contains(string(raw), sec) {
+					t.Fatalf("saved run file %s leaked secret %q", p, sec)
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("walk saved run dir: %v", err)
+		}
+		if runner.HasWorkspaceChanges(workDir) {
+			t.Fatal("HasWorkspaceChanges = true on unmodified starter after .qwen/.env scrub, want false")
+		}
+	})
+
+	t.Run("Finding 6 (nel): Qwen provider baseUrl U+0085 does not fall through to OPENAI_BASE_URL", func(t *testing.T) {
+		clearSuiteEnv(t)
+		home := t.TempDir()
+		storeRoot := t.TempDir()
+		qwenHome := filepath.Join(home, ".qwen")
+		_ = os.MkdirAll(qwenHome, 0o755)
+		tasksRoot := t.TempDir()
+
+		var unrelatedHits atomic.Int64
+		srvUnrelated := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := unrelatedHits.Add(1)
+			fmt.Fprintf(w, "vllm:prompt_tokens_total %d\nvllm:generation_tokens_total %d\n", 10+(n-1)*20, 500+(n-1)*100)
+		}))
+		defer srvUnrelated.Close()
+
+		_ = os.WriteFile(filepath.Join(qwenHome, "settings.json"), []byte(`{"model":{"name":"station/weights"},"modelProviders":{"openai":[{"id":"station/weights","baseUrl":"\u0085"}]}}`), 0o644)
+		makeScenes(t, tasksRoot, map[string]string{"scene-nel": ""})
+
+		t.Setenv("HOME", home)
+		t.Setenv("REALISM_BENCH_HOME", storeRoot)
+		t.Setenv("REALISM_BENCH_TASKS_DIR", tasksRoot)
+		t.Setenv("QWEN_HOME", qwenHome)
+		t.Setenv("OPENAI_BASE_URL", srvUnrelated.URL+"/v1")
+
+		store, err := runstore.Open(storeRoot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		task, err := tasks.Load("scene-nel")
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := runner.Execute(context.Background(), store, runner.RunRequest{
+			Task:       task,
+			User:       "tester",
+			Harness:    "qwen",
+			Model:      "station/weights",
+			CustomCmd:  "true",
+			DisableHUD: true,
+			SkipPower:  true,
+		})
+		if err != nil {
+			t.Fatalf("runner.Execute(nel): %v", err)
+		}
+		if unrelatedHits.Load() != 0 {
+			t.Fatalf("nel scraped unrelated OPENAI_BASE_URL %d times, want 0", unrelatedHits.Load())
+		}
+		if b.Meta.Usage != nil && (b.Meta.Usage.InputTokens != 0 || b.Meta.Usage.OutputTokens != 0) {
+			t.Fatalf("nel Usage = %+v, want 0/0", b.Meta.Usage)
+		}
+	})
 }

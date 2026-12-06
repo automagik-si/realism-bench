@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -2348,6 +2349,97 @@ func TestQwen0295ResolveCliGenerationConfigAndPaths(t *testing.T) {
 		_, _, base, ok = ResolveQwenActiveEndpointWithCWD("", "")
 		if !ok || base != wantSec {
 			t.Fatalf("security.auth.baseUrl trailing U+00A0 got (%q, %v), want (%q, true)", base, ok, wantSec)
+		}
+	})
+}
+
+func TestFix13ECMAScriptWhiteSpaceAndNEL(t *testing.T) {
+	t.Run("exact ECMA-262 whitespace excludes U+0085 and includes U+FEFF and Zs", func(t *testing.T) {
+		if isECMAScriptWhiteSpace('\u0085') {
+			t.Fatal("U+0085 (NEL) MUST NOT be treated as ECMA-262 whitespace")
+		}
+		if !isQwenStringPresent("\u0085") {
+			t.Fatal("isQwenStringPresent(\"\\u0085\") = false, want true")
+		}
+		for _, ws := range []rune{'\t', '\n', '\v', '\f', '\r', ' ', '\u00A0', '\u1680', '\u2000', '\u200A', '\u2028', '\u2029', '\u202F', '\u205F', '\u3000', '\uFEFF'} {
+			if !isECMAScriptWhiteSpace(ws) {
+				t.Fatalf("U+%04X should be ECMA-262 whitespace", ws)
+			}
+			if isQwenStringPresent(string(ws)) {
+				t.Fatalf("isQwenStringPresent(U+%04X) = true, want false", ws)
+			}
+		}
+	})
+
+	t.Run("65536 BMP differential check against Node String.prototype.trim", func(t *testing.T) {
+		nodePath, err := exec.LookPath("node")
+		if err != nil {
+			t.Skip("node not installed")
+		}
+		out, err := exec.Command(nodePath, "-e", `
+const res = [];
+for (let cp = 0; cp <= 0xFFFF; cp++) {
+  if (cp >= 0xD800 && cp <= 0xDFFF) continue;
+  if (String.fromCodePoint(cp).trim() === "") res.push(cp);
+}
+process.stdout.write(res.join(","));
+`).Output()
+		if err != nil {
+			t.Fatalf("node BMP trim check failed: %v", err)
+		}
+		nodeWS := map[rune]bool{}
+		for _, tok := range strings.Split(strings.TrimSpace(string(out)), ",") {
+			if tok == "" {
+				continue
+			}
+			var cp int
+			if _, err := fmt.Sscanf(tok, "%d", &cp); err != nil {
+				t.Fatalf("parse node code point %q: %v", tok, err)
+			}
+			nodeWS[rune(cp)] = true
+		}
+		for cp := rune(0); cp <= 0xFFFF; cp++ {
+			if cp >= 0xD800 && cp <= 0xDFFF {
+				continue
+			}
+			got := isECMAScriptWhiteSpace(cp)
+			want := nodeWS[cp]
+			if got != want {
+				t.Fatalf("U+%04X: isECMAScriptWhiteSpace=%v, Node String.prototype.trim empty=%v", cp, got, want)
+			}
+		}
+	})
+
+	t.Run("nel-provider and nel env retain U+0085 without falling through to lower-priority baseUrl", func(t *testing.T) {
+		for _, k := range []string{
+			"QWEN_HOME", "QWEN_RUNTIME_DIR", "QWEN_AUTH_TYPE",
+			"OPENAI_BASE_URL", "OPENAI_MODEL", "QWEN_MODEL",
+			"ANTHROPIC_BASE_URL", "ANTHROPIC_MODEL",
+			"QWEN_CODE_SYSTEM_SETTINGS_PATH", "QWEN_CODE_SYSTEM_DEFAULTS_PATH", "QWEN_CODE_TRUSTED_FOLDERS_PATH",
+		} {
+			t.Setenv(k, "")
+		}
+		qHome := t.TempDir()
+		t.Setenv("QWEN_HOME", qHome)
+
+		// 1. Provider baseUrl = "\u0085" alongside OPENAI_BASE_URL -> retains "\u0085" (does NOT fall through!).
+		if err := os.WriteFile(filepath.Join(qHome, "settings.json"), []byte(`{"model":{"name":"m-nel"},"modelProviders":{"openai":[{"id":"m-nel","baseUrl":"\u0085"}]}}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("OPENAI_BASE_URL", "http://127.0.0.1:18080/v1")
+		_, mid, base, ok := ResolveQwenActiveEndpointWithCWD("", "")
+		if !ok || mid != "m-nel" || base != "\u0085" {
+			t.Fatalf("nel-provider got (%q, %q, %v), want (m-nel, \"\\u0085\", true)", mid, base, ok)
+		}
+
+		// 2. OPENAI_BASE_URL = "\u0085" alongside security.auth.baseUrl -> retains "\u0085".
+		if err := os.WriteFile(filepath.Join(qHome, "settings.json"), []byte(`{"model":{"name":"m-nel-env"},"security":{"auth":{"baseUrl":"http://127.0.0.1:18080/v1"}}}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("OPENAI_BASE_URL", "\u0085")
+		_, _, base, ok = ResolveQwenActiveEndpointWithCWD("", "")
+		if !ok || base != "\u0085" {
+			t.Fatalf("nel env got (%q, %v), want (\"\\u0085\", true)", base, ok)
 		}
 	})
 }

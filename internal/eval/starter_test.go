@@ -826,3 +826,52 @@ func TestCheckFailsFastOnUntouchedStarter(t *testing.T) {
 		t.Fatalf("unexpected FailureReason: %q", rep.FailureReason)
 	}
 }
+
+func TestStarterUnmodifiedWithScrubbedQwenAndDotEnv(t *testing.T) {
+	tasksRoot := t.TempDir()
+	taskID := "qwen-starter-scrub-check"
+	taskDir := filepath.Join(tasksRoot, taskID)
+	starterDir := filepath.Join(taskDir, "starter")
+	if err := os.MkdirAll(filepath.Join(starterDir, "src"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(starterDir, ".qwen"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(taskDir, "task.json"), []byte(`{"id":"qwen-starter-scrub-check","title":"Qwen Scrub","kind":"scene","starter_dir":"starter","scene":{"tier":"anchored","duration_s":8}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(taskDir, "PROMPT.md"), []byte("build scene\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(starterDir, "index.html"), []byte("<!doctype html><html><body><script type=\"module\" src=\"./src/main.js\"></script></body></html>\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(starterDir, "src", "main.js"), []byte("export const untouched = true;\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(starterDir, ".qwen", "settings.json"), []byte(`{"modelProviders":{"openai":[{"id":"m","baseUrl":"http://liveuser:livesecret@127.0.0.1:9999/v1"}]}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(starterDir, ".env"), []byte("SECRET_KEY=topsecret\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("REALISM_BENCH_TASKS_DIR", tasksRoot)
+	task, err := tasks.Load(taskID)
+	if err != nil {
+		t.Fatalf("tasks.Load: %v", err)
+	}
+	workDir := t.TempDir()
+	if err := task.CopyStarter(workDir); err != nil {
+		t.Fatalf("CopyStarter: %v", err)
+	}
+	// Simulate pre-publish scrub of .qwen/settings.json and .env.
+	_ = os.RemoveAll(filepath.Join(workDir, ".qwen"))
+	_ = os.Remove(filepath.Join(workDir, ".env"))
+
+	unmod, err := checkStarterSceneUnmodified(workDir, task, "", "", nil)
+	if err != nil || !unmod {
+		t.Fatalf("checkStarterSceneUnmodified after scrubbing .qwen/.env = (%v, %v), want (true, nil)", unmod, err)
+	}
+}

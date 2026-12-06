@@ -2223,12 +2223,25 @@ func resolveModelSelectionAuthType(selectedAuthType, resolvedModel string, resol
 	return preferred(candidates).authType, nil
 }
 
+// isECMAScriptWhiteSpace matches ECMA-262 §12.2 WhiteSpace and §12.3 LineTerminator
+// verbatim (the exact set stripped by JavaScript String.prototype.trim()). It includes
+// U+FEFF and all Unicode Space_Separator (Zs) code points, and explicitly excludes U+0085
+// (NEL), which Go's unicode.IsSpace treats as whitespace.
+func isECMAScriptWhiteSpace(r rune) bool {
+	switch r {
+	case '\t', '\n', '\v', '\f', '\r', ' ', '\u00A0', '\u2028', '\u2029', '\uFEFF':
+		return true
+	}
+	return unicode.Is(unicode.Zs, r)
+}
+
 // isQwenStringPresent matches Qwen Code 0.29.5's isValuePresent(value) helper
-// (typeof value === "string" && value.trim() !== ""), treating Unicode whitespace and U+FEFF
-// as blank while allowing callers to preserve the raw value (including trailing U+00A0) verbatim.
+// (typeof value === "string" && value.trim() !== ""), treating exact ECMA-262 whitespace
+// (including U+FEFF, excluding U+0085) as blank while allowing callers to preserve the raw
+// value (including trailing U+00A0 or U+0085) verbatim.
 func isQwenStringPresent(s string) bool {
 	for _, r := range s {
-		if r != '\uFEFF' && !unicode.IsSpace(r) {
+		if !isECMAScriptWhiteSpace(r) {
 			return true
 		}
 	}

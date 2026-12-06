@@ -313,7 +313,8 @@ func (t Task) ListStarterFiles() ([]string, error) {
 		return nil, nil
 	}
 	isExcluded := func(rel string) bool {
-		return rel == "rail.json" || rel == "package-lock.json"
+		return rel == "rail.json" || rel == "package-lock.json" ||
+			rel == ".env" || strings.HasPrefix(rel, ".env.")
 	}
 	if t.Dir != "" {
 		starterRoot := filepath.Clean(filepath.Join(t.Dir, t.StarterDir))
@@ -333,7 +334,7 @@ func (t Task) ListStarterFiles() ([]string, error) {
 				}
 				if d.IsDir() {
 					n := d.Name()
-					if n == "node_modules" || n == "dist" || n == ".git" {
+					if n == "node_modules" || n == "dist" || n == ".git" || n == ".qwen" {
 						return filepath.SkipDir
 					}
 					return nil
@@ -373,7 +374,7 @@ func (t Task) ListStarterFiles() ([]string, error) {
 					}
 					if d.IsDir() {
 						n := d.Name()
-						if n == "node_modules" || n == "dist" || n == ".git" {
+						if n == "node_modules" || n == "dist" || n == ".git" || n == ".qwen" {
 							return fs.SkipDir
 						}
 						return nil

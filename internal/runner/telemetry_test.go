@@ -2,6 +2,7 @@ package runner
 
 import (
 	"bufio"
+	"crypto/tls"
 	"encoding/base64"
 	"fmt"
 	"math"
@@ -2061,8 +2062,8 @@ func TestFix12AstraFindings(t *testing.T) {
 		if dg, ok := ComputeSnapshotFamilyDelta(s1, s2, true); ok || dg != 0 {
 			t.Fatalf("rotate gen delta = (%d, %v), want (0, false)", dg, ok)
 		}
-		v1 := vllmSnapshot{promptTokens: s1.PromptTokens, genTokens: s1.GenTokens, promptSeries: s1.PromptSeries, genSeries: s1.GenSeries, hasPrompt: s1.HasPrompt, hasGen: s1.HasGen, effectiveURL: s1.EffectiveURL, ok: s1.OK}
-		v2 := vllmSnapshot{promptTokens: s2.PromptTokens, genTokens: s2.GenTokens, promptSeries: s2.PromptSeries, genSeries: s2.GenSeries, hasPrompt: s2.HasPrompt, hasGen: s2.HasGen, effectiveURL: s2.EffectiveURL, ok: s2.OK}
+		v1 := vllmSnapshot{promptTokens: s1.PromptTokens, genTokens: s1.GenTokens, promptSeries: s1.PromptSeries, genSeries: s1.GenSeries, hasPrompt: s1.HasPrompt, hasGen: s1.HasGen, effectiveURL: s1.EffectiveURL, effectiveSourceID: s1.EffectiveSourceID, ok: s1.OK}
+		v2 := vllmSnapshot{promptTokens: s2.PromptTokens, genTokens: s2.GenTokens, promptSeries: s2.PromptSeries, genSeries: s2.GenSeries, hasPrompt: s2.HasPrompt, hasGen: s2.HasGen, effectiveURL: s2.EffectiveURL, effectiveSourceID: s2.EffectiveSourceID, ok: s2.OK}
 		now := time.Now()
 		u := CollectUsage(TelemetryOpts{Harness: "custom"}, now, now.Add(time.Second), true, v1, v2, nil)
 		if u == nil || u.InputTokens != 0 || u.OutputTokens != 0 {
@@ -2391,6 +2392,136 @@ func TestFix12AstraFindings(t *testing.T) {
 		excess := ScrapeInferenceMetrics(srvURL + "//tenant/excess")
 		if excess.OK {
 			t.Fatalf("excess (>5) 1xx responses should fail cleanly, got %+v", excess)
+		}
+	})
+}
+
+func TestFix13AstraFindings(t *testing.T) {
+	t.Run("Finding 1 & 4 (auth-rotate + query): opaque credential/query-sensitive MetricsSourceID and redacted EffectiveURL", func(t *testing.T) {
+		idA := MetricsSourceID("http://userA:passA@127.0.0.1:8080/metrics")
+		idB := MetricsSourceID("http://userB:passB@127.0.0.1:8080/metrics")
+		idNone := MetricsSourceID("http://127.0.0.1:8080/metrics")
+		idQ1 := MetricsSourceID("http://127.0.0.1:8080/metrics?access_token=SECRET_A")
+		idQ2 := MetricsSourceID("http://127.0.0.1:8080/metrics?access_token=SECRET_B")
+		idQ1Frag := MetricsSourceID("http://127.0.0.1:8080/metrics?access_token=SECRET_A#frag")
+
+		for name, id := range map[string]string{"idA": idA, "idB": idB, "idNone": idNone, "idQ1": idQ1, "idQ2": idQ2} {
+			if NormalizeMetricsSourceID(id) != id || !strings.HasPrefix(id, "sha256:") || len(id) != len("sha256:")+64 {
+				t.Fatalf("%s = %q, want valid sha256:<64 hex>", name, id)
+			}
+			for _, secret := range []string{"userA", "passA", "userB", "passB", "SECRET_A", "SECRET_B", "access_token", "127.0.0.1"} {
+				if strings.Contains(id, secret) {
+					t.Fatalf("%s leaked %q: %q", name, secret, id)
+				}
+			}
+		}
+		if idA == idB || idA == idNone || idB == idNone {
+			t.Fatalf("expected distinct MetricsSourceIDs for different credentials: A=%q B=%q none=%q", idA, idB, idNone)
+		}
+		if idQ1 == idQ2 || idQ1 == idNone {
+			t.Fatalf("expected distinct MetricsSourceIDs for different queries: Q1=%q Q2=%q none=%q", idQ1, idQ2, idNone)
+		}
+		if idQ1 != idQ1Frag {
+			t.Fatalf("expected fragment-stripped equality: Q1=%q Q1Frag=%q", idQ1, idQ1Frag)
+		}
+		red := RedactMetricsURL("http://userA:passA@127.0.0.1:8080/metrics?access_token=SECRET_A")
+		if red != "http://127.0.0.1:8080/metrics" {
+			t.Fatalf("RedactMetricsURL = %q, want userinfo and query stripped", red)
+		}
+
+		// Live auth-rotate: baseline redirects to userA (500), final redirects to userB (40500) on same path.
+		var rotHits atomic.Int64
+		var srv *httptest.Server
+		srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			host := strings.TrimPrefix(srv.URL, "http://")
+			switch r.URL.Path {
+			case "/start":
+				if rotHits.Add(1) == 1 {
+					http.Redirect(w, r, "http://userA:passA@"+host+"/metrics?access_token=TOK_A", http.StatusFound)
+				} else {
+					http.Redirect(w, r, "http://userB:passB@"+host+"/metrics?access_token=TOK_B", http.StatusFound)
+				}
+			case "/metrics":
+				u, p, ok := r.BasicAuth()
+				if !ok {
+					http.Error(w, "unauthorized", http.StatusUnauthorized)
+					return
+				}
+				switch u + ":" + p {
+				case "userA:passA":
+					fmt.Fprint(w, "vllm:prompt_tokens_total 10\nvllm:generation_tokens_total 500\n")
+				case "userB:passB":
+					fmt.Fprint(w, "vllm:prompt_tokens_total 30\nvllm:generation_tokens_total 40500\n")
+				default:
+					http.Error(w, "forbidden", http.StatusForbidden)
+				}
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		s1 := ScrapeInferenceMetrics(srv.URL + "/start")
+		s2 := ScrapeInferenceMetrics(srv.URL + "/start")
+		if !s1.OK || !s2.OK {
+			t.Fatalf("auth-rotate scrapes failed: s1=%+v s2=%+v", s1, s2)
+		}
+		if s1.EffectiveSourceID == "" || s2.EffectiveSourceID == "" || s1.EffectiveSourceID == s2.EffectiveSourceID {
+			t.Fatalf("expected distinct EffectiveSourceIDs for userA vs userB, got (%q, %q)", s1.EffectiveSourceID, s2.EffectiveSourceID)
+		}
+		if strings.Contains(s1.EffectiveURL, "userA") || strings.Contains(s1.EffectiveURL, "TOK_A") ||
+			strings.Contains(s2.EffectiveURL, "userB") || strings.Contains(s2.EffectiveURL, "TOK_B") {
+			t.Fatalf("EffectiveURL leaked credentials or query: s1=%q s2=%q", s1.EffectiveURL, s2.EffectiveURL)
+		}
+		if dp, ok := ComputeSnapshotFamilyDelta(s1, s2, false); ok || dp != 0 {
+			t.Fatalf("auth-rotate prompt delta = (%d, %v), want (0, false)", dp, ok)
+		}
+		if dg, ok := ComputeSnapshotFamilyDelta(s1, s2, true); ok || dg != 0 {
+			t.Fatalf("auth-rotate gen delta = (%d, %v), want (0, false)", dg, ok)
+		}
+		v1 := vllmSnapshot{promptTokens: s1.PromptTokens, genTokens: s1.GenTokens, promptSeries: s1.PromptSeries, genSeries: s1.GenSeries, hasPrompt: s1.HasPrompt, hasGen: s1.HasGen, effectiveURL: s1.EffectiveURL, effectiveSourceID: s1.EffectiveSourceID, ok: s1.OK}
+		v2 := vllmSnapshot{promptTokens: s2.PromptTokens, genTokens: s2.GenTokens, promptSeries: s2.PromptSeries, genSeries: s2.GenSeries, hasPrompt: s2.HasPrompt, hasGen: s2.HasGen, effectiveURL: s2.EffectiveURL, effectiveSourceID: s2.EffectiveSourceID, ok: s2.OK}
+		now := time.Now()
+		u := CollectUsage(TelemetryOpts{Harness: "custom"}, now, now.Add(time.Second), true, v1, v2, nil)
+		if u == nil || u.InputTokens != 0 || u.OutputTokens != 0 {
+			t.Fatalf("auth-rotate CollectUsage = %+v, want 0/0 (NOT 40000)", u)
+		}
+	})
+
+	t.Run("Finding 3 (h2): TLS HTTP/2-only exporter negotiates HTTP/2 via DefaultTransport.Clone()+ForceAttemptHTTP2", func(t *testing.T) {
+		var h2Hits atomic.Int64
+		var nonH2Hits atomic.Int64
+		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.ProtoMajor != 2 {
+				nonH2Hits.Add(1)
+				http.Error(w, "HTTP/2 required", http.StatusHTTPVersionNotSupported)
+				return
+			}
+			n := h2Hits.Add(1)
+			fmt.Fprintf(w, "vllm:prompt_tokens_total %d\nvllm:generation_tokens_total %d\n", 10+(n-1)*20, 500+(n-1)*100)
+		}))
+		srv.EnableHTTP2 = true
+		srv.StartTLS()
+		defer srv.Close()
+
+		// Trust the test TLS certificate on http.DefaultTransport while leaving HTTP/2 negotiation
+		// solely up to ScrapeInferenceMetrics' DefaultTransport.Clone()+ForceAttemptHTTP2 logic.
+		origDefault := http.DefaultTransport
+		baseTr := origDefault.(*http.Transport).Clone()
+		baseTr.TLSClientConfig = &tls.Config{RootCAs: srv.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs}
+		http.DefaultTransport = baseTr
+		t.Cleanup(func() { http.DefaultTransport = origDefault })
+
+		s1 := ScrapeInferenceMetrics(srv.URL + "/metrics")
+		s2 := ScrapeInferenceMetrics(srv.URL + "/metrics")
+		if !s1.OK || !s2.OK {
+			t.Fatalf("h2 scrapes failed: s1=%+v s2=%+v (h2Hits=%d nonH2Hits=%d)", s1, s2, h2Hits.Load(), nonH2Hits.Load())
+		}
+		if h2Hits.Load() != 2 || nonH2Hits.Load() != 0 {
+			t.Fatalf("h2 hits=(h2:%d, nonH2:%d), want (2, 0)", h2Hits.Load(), nonH2Hits.Load())
+		}
+		if dg, ok := ComputeSnapshotFamilyDelta(s1, s2, true); !ok || dg != 100 {
+			t.Fatalf("h2 gen delta = (%d, %v), want (100, true)", dg, ok)
 		}
 	})
 }

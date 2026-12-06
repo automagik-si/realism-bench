@@ -4,8 +4,10 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -891,14 +893,18 @@ func (p parsedWHATWGURL) String() string {
 	return base
 }
 
-// RedactedString returns the canonical URL without authority userinfo credentials so it can be
-// safely compared for source identity or stored in local coordination files without leaking secrets.
+// RedactedString returns the canonical URL without authority userinfo credentials or query
+// parameters so display-only URLs never leak Basic-auth userinfo or query secrets.
 func (p parsedWHATWGURL) RedactedString() string {
-	base := p.Scheme + "://" + p.HostPort + p.Path
-	if p.RawQuery != "" {
-		return base + "?" + p.RawQuery
-	}
-	return base
+	return p.Scheme + "://" + p.HostPort + p.Path
+}
+
+// sourceID returns an opaque, credential- and query-sensitive SHA-256 identifier over the full
+// canonical WHATWG URL (including scheme, canonical userinfo, host/port, path, and query, with
+// fragment stripped).
+func (p parsedWHATWGURL) sourceID() string {
+	sum := sha256.Sum256([]byte(p.String()))
+	return "sha256:" + hex.EncodeToString(sum[:])
 }
 
 // parseWHATWGHTTPURL parses raw as an http(s) URL per WHATWG URL Standard §4.3 without relying on
@@ -1147,8 +1153,7 @@ func CanonicalMetricsURL(raw string) string {
 }
 
 // RedactMetricsURL canonicalizes raw as an http(s) Prometheus /metrics URL and strips any
-// authority userinfo so Basic Auth credentials are never persisted to disk or passed in
-// coordination environment variables.
+// authority userinfo and query parameters so credentials/tokens are never persisted in display URLs.
 func RedactMetricsURL(raw string) string {
 	s := TrimWHATWGURLSpace(raw)
 	if s == "" {
@@ -1161,33 +1166,71 @@ func RedactMetricsURL(raw string) string {
 	return p.RedactedString()
 }
 
+// MetricsSourceID returns an opaque, credential- and query-sensitive SHA-256 identifier
+// ("sha256:<64 hex>") for an http(s) Prometheus /metrics URL so parent/child coordination and
+// cluster deduplication compare exact source identities (including Basic-auth credentials and
+// query parameters) without persisting raw URLs, credentials, or query strings to disk or env.
+func MetricsSourceID(raw string) string {
+	if TrimWHATWGURLSpace(raw) == "" {
+		return ""
+	}
+	p, ok := parseWHATWGHTTPURL(raw)
+	if !ok {
+		return ""
+	}
+	return p.sourceID()
+}
+
+// NormalizeMetricsSourceID validates and lowercases an opaque "sha256:<64 hex>" source identifier.
+// Returns "" for any value that is not a valid SHA-256 source ID.
+func NormalizeMetricsSourceID(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	const prefix = "sha256:"
+	if !strings.HasPrefix(s, prefix) {
+		return ""
+	}
+	h := s[len(prefix):]
+	if len(h) != 64 {
+		return ""
+	}
+	for i := 0; i < len(h); i++ {
+		c := h[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return ""
+		}
+	}
+	return s
+}
+
 // MetricsSnapshot holds cumulative token counters scraped from a local inference engine's
 // Prometheus /metrics endpoint (vLLM, SGLang, or llama.cpp / Strata).
 type MetricsSnapshot struct {
-	PromptTokens  float64
-	GenTokens     float64
-	PromptSeries  map[string]float64
-	GenSeries     map[string]float64
-	PromptInvalid bool
-	GenInvalid    bool
-	HasPrompt     bool
-	HasGen        bool
-	Engine        string // "vllm" | "sglang" | "llamacpp"
-	EffectiveURL  string // canonical post-redirect target URL (with userinfo stripped)
-	OK            bool
+	PromptTokens      float64
+	GenTokens         float64
+	PromptSeries      map[string]float64
+	GenSeries         map[string]float64
+	PromptInvalid     bool
+	GenInvalid        bool
+	HasPrompt         bool
+	HasGen            bool
+	Engine            string // "vllm" | "sglang" | "llamacpp"
+	EffectiveURL      string // display-only post-redirect target URL (userinfo & query stripped)
+	EffectiveSourceID string // opaque SHA-256 identity of final post-redirect target (incl. userinfo & query)
+	OK                bool
 }
 
 type vllmSnapshot struct {
-	promptTokens  float64
-	genTokens     float64
-	promptSeries  map[string]float64
-	genSeries     map[string]float64
-	promptInvalid bool
-	genInvalid    bool
-	hasPrompt     bool
-	hasGen        bool
-	effectiveURL  string
-	ok            bool
+	promptTokens      float64
+	genTokens         float64
+	promptSeries      map[string]float64
+	genSeries         map[string]float64
+	promptInvalid     bool
+	genInvalid        bool
+	hasPrompt         bool
+	hasGen            bool
+	effectiveURL      string
+	effectiveSourceID string
+	ok                bool
 }
 
 type connClosingReadCloser struct {
@@ -1438,12 +1481,18 @@ func ScrapeInferenceMetrics(metricsURL string) MetricsSnapshot {
 	const maxRedirects = 10
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	transport := &http.Transport{
-		Proxy:               http.ProxyFromEnvironment,
-		DisableKeepAlives:   true,
-		DialContext:         (&net.Dialer{Timeout: 2 * time.Second}).DialContext,
-		TLSHandshakeTimeout: 2 * time.Second,
+	var transport *http.Transport
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt != nil {
+		transport = dt.Clone()
+	} else {
+		transport = &http.Transport{
+			Proxy: http.ProxyFromEnvironment,
+		}
 	}
+	transport.DisableKeepAlives = true
+	transport.ForceAttemptHTTP2 = true
+	transport.DialContext = (&net.Dialer{Timeout: 2 * time.Second}).DialContext
+	transport.TLSHandshakeTimeout = 2 * time.Second
 	defer transport.CloseIdleConnections()
 
 	cur := parsed
@@ -1484,6 +1533,7 @@ func ScrapeInferenceMetrics(metricsURL string) MetricsSnapshot {
 		snap := parsePrometheusTokenMetrics(string(body))
 		if snap.OK {
 			snap.EffectiveURL = cur.RedactedString()
+			snap.EffectiveSourceID = cur.sourceID()
 		}
 		return snap
 	}
@@ -1930,7 +1980,12 @@ func ComputeSeriesFamilyDelta(before, after map[string]float64, beforeInvalid, a
 	return delta, true
 }
 
-func compatibleEffectiveURLs(beforeURL, afterURL string) bool {
+func compatibleEffectiveSources(beforeID, afterID, beforeURL, afterURL string) bool {
+	if beforeID != "" || afterID != "" {
+		b := NormalizeMetricsSourceID(beforeID)
+		a := NormalizeMetricsSourceID(afterID)
+		return b != "" && a != "" && b == a
+	}
 	if beforeURL == "" && afterURL == "" {
 		return true
 	}
@@ -1940,7 +1995,7 @@ func compatibleEffectiveURLs(beforeURL, afterURL string) bool {
 // ComputeSnapshotFamilyDelta evaluates the series-matched delta for prompt (isGen=false) or
 // generation (isGen=true) across two MetricsSnapshot scrapes from compatible effective targets.
 func ComputeSnapshotFamilyDelta(before, after MetricsSnapshot, isGen bool) (int64, bool) {
-	if !before.OK || !after.OK || !compatibleEffectiveURLs(before.EffectiveURL, after.EffectiveURL) {
+	if !before.OK || !after.OK || !compatibleEffectiveSources(before.EffectiveSourceID, after.EffectiveSourceID, before.EffectiveURL, after.EffectiveURL) {
 		return 0, false
 	}
 	if isGen {
@@ -1956,16 +2011,17 @@ func ComputeSnapshotFamilyDelta(before, after MetricsSnapshot, isGen bool) (int6
 func scrapeVLLMMetrics(metricsURL string) vllmSnapshot {
 	s := ScrapeInferenceMetrics(metricsURL)
 	return vllmSnapshot{
-		promptTokens:  s.PromptTokens,
-		genTokens:     s.GenTokens,
-		promptSeries:  s.PromptSeries,
-		genSeries:     s.GenSeries,
-		promptInvalid: s.PromptInvalid,
-		genInvalid:    s.GenInvalid,
-		hasPrompt:     s.HasPrompt,
-		hasGen:        s.HasGen,
-		effectiveURL:  s.EffectiveURL,
-		ok:            s.OK,
+		promptTokens:      s.PromptTokens,
+		genTokens:         s.GenTokens,
+		promptSeries:      s.PromptSeries,
+		genSeries:         s.GenSeries,
+		promptInvalid:     s.PromptInvalid,
+		genInvalid:        s.GenInvalid,
+		hasPrompt:         s.HasPrompt,
+		hasGen:            s.HasGen,
+		effectiveURL:      s.EffectiveURL,
+		effectiveSourceID: s.EffectiveSourceID,
+		ok:                s.OK,
 	}
 }
 
@@ -2022,7 +2078,7 @@ func collectUsageWithDirectMeta(opts TelemetryOpts, startedAt, endedAt time.Time
 	// Evaluate prompt and generation deltas independently with exact canonical series-identity
 	// matching so omitted, invalidated (NaN/Inf), or newly visible labeled series never produce
 	// bogus historical token deltas.
-	if u.InputTokens == 0 && u.CachedInputTokens == 0 && u.OutputTokens == 0 && u.TotalTokens == 0 && vllmBefore.ok && vllmAfter.ok && compatibleEffectiveURLs(vllmBefore.effectiveURL, vllmAfter.effectiveURL) {
+	if u.InputTokens == 0 && u.CachedInputTokens == 0 && u.OutputTokens == 0 && u.TotalTokens == 0 && vllmBefore.ok && vllmAfter.ok && compatibleEffectiveSources(vllmBefore.effectiveSourceID, vllmAfter.effectiveSourceID, vllmBefore.effectiveURL, vllmAfter.effectiveURL) {
 		var dp, dg int64
 		bPrompt := effectiveSeriesMap(vllmBefore.promptSeries, vllmBefore.hasPrompt, vllmBefore.promptInvalid, vllmBefore.promptTokens)
 		aPrompt := effectiveSeriesMap(vllmAfter.promptSeries, vllmAfter.hasPrompt, vllmAfter.promptInvalid, vllmAfter.promptTokens)
