@@ -3,12 +3,14 @@
 package eval
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"automagik.si/lmark/internal/runstore"
 	"automagik.si/lmark/internal/tasks"
 	"golang.org/x/sys/unix"
 )
@@ -36,7 +38,7 @@ func TestCheckStarterSceneUnmodifiedRejectsFIFOWithoutBlocking(t *testing.T) {
 	}
 	ch := make(chan result, 1)
 	go func() {
-		unmod, err := checkStarterSceneUnmodified(dir, task, "")
+		unmod, err := checkStarterSceneUnmodified(dir, task, "", "realism.json")
 		ch <- result{unmodified: unmod, err: err}
 	}()
 
@@ -53,5 +55,105 @@ func TestCheckStarterSceneUnmodifiedRejectsFIFOWithoutBlocking(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("checkStarterSceneUnmodified blocked on FIFO at src/main.js")
+	}
+}
+
+func TestEvalRunAndCheckRejectFIFOConfigAndRailWithoutBlocking(t *testing.T) {
+	task, err := tasks.Load("r-rain-window")
+	if err != nil {
+		t.Fatalf("load r-rain-window: %v", err)
+	}
+
+	replaceWithFIFO := func(t *testing.T, path string) {
+		t.Helper()
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("remove %s: %v", path, err)
+		}
+		if err := unix.Mkfifo(path, 0o600); err != nil {
+			t.Fatalf("mkfifo %s: %v", path, err)
+		}
+	}
+
+	for _, fifoRel := range []string{"realism.json", "rail.json"} {
+		t.Run("Check rejects FIFO at "+fifoRel, func(t *testing.T) {
+			workDir := t.TempDir()
+			if err := task.CopyStarter(workDir); err != nil {
+				t.Fatalf("CopyStarter: %v", err)
+			}
+			// Also place a valid lmark.json to prove realism.json FIFO does NOT fall through!
+			if fifoRel == "realism.json" {
+				if err := os.WriteFile(filepath.Join(workDir, "lmark.json"), []byte(`{"install":"true","build":"true","serve":"true","port":0,"entry":"/"}`), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			replaceWithFIFO(t, filepath.Join(workDir, fifoRel))
+
+			type res struct {
+				rep runstore.EvalReport
+				err error
+			}
+			ch := make(chan res, 1)
+			go func() {
+				rep, err := Check(context.Background(), workDir, CheckOptions{TaskID: "r-rain-window", NoBuild: true})
+				ch <- res{rep: rep, err: err}
+			}()
+
+			select {
+			case got := <-ch:
+				if got.err == nil && (got.rep.Passed || got.rep.FailureReason == "") {
+					t.Fatalf("expected Check to fail on FIFO at %s, got rep=%+v err=%v", fifoRel, got.rep, got.err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("Check blocked on FIFO at %s", fifoRel)
+			}
+		})
+
+		t.Run("Run rejects FIFO at "+fifoRel, func(t *testing.T) {
+			store, err := runstore.Open(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			runID, runDir, err := store.NewRunDir(task.ID, "qwen", "Qwen/Qwen4-35B-A3B")
+			if err != nil {
+				t.Fatal(err)
+			}
+			ws := filepath.Join(runDir, "workspace")
+			if err := task.CopyStarter(ws); err != nil {
+				t.Fatalf("CopyStarter: %v", err)
+			}
+			if fifoRel == "realism.json" {
+				if err := os.WriteFile(filepath.Join(ws, "lmark.json"), []byte(`{"install":"true","build":"true","serve":"true","port":0,"entry":"/"}`), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			replaceWithFIFO(t, filepath.Join(ws, fifoRel))
+			if err := store.SaveMeta(runDir, runstore.RunMeta{
+				ID: runID, Task: task.ID, SuiteVersion: task.SuiteVersion,
+				TaskVersion: task.TaskVersion, ProtocolVersion: task.ProtocolVersion,
+				User: "test", Harness: "qwen", Model: "Qwen/Qwen4-35B-A3B",
+				StartedAt: time.Now().UTC(), EndedAt: time.Now().UTC(),
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			type res struct {
+				rep runstore.EvalReport
+				err error
+			}
+			ch := make(chan res, 1)
+			go func() {
+				rep, err := Run(context.Background(), store, runID, Options{})
+				ch <- res{rep: rep, err: err}
+			}()
+
+			select {
+			case got := <-ch:
+				if got.err == nil && (got.rep.Passed || got.rep.FailureReason == "") {
+					t.Fatalf("expected eval.Run to fail on FIFO at %s, got rep=%+v err=%v", fifoRel, got.rep, got.err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("eval.Run blocked on FIFO at %s", fifoRel)
+			}
+		})
 	}
 }

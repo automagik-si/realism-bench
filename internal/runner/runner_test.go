@@ -685,7 +685,8 @@ func TestExecuteQwenEmptyModelRespectsRemoteDefaultOverLocalEnv(t *testing.T) {
 	t.Setenv("REALISM_BENCH_METRICS_URL", "")
 	t.Setenv("REALISM_BENCH_VLLM_METRICS", "")
 
-	settingsPath := filepath.Join(t.TempDir(), "settings.json")
+	qwenHome := t.TempDir()
+	settingsPath := filepath.Join(qwenHome, "settings.json")
 	settingsJSON := `{
   "modelProviders": {
     "openai": [
@@ -697,7 +698,7 @@ func TestExecuteQwenEmptyModelRespectsRemoteDefaultOverLocalEnv(t *testing.T) {
 	if err := os.WriteFile(settingsPath, []byte(settingsJSON), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("QWEN_SETTINGS_PATH", settingsPath)
+	t.Setenv("QWEN_HOME", qwenHome)
 
 	var metricsHits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -740,5 +741,98 @@ func TestExecuteQwenEmptyModelRespectsRemoteDefaultOverLocalEnv(t *testing.T) {
 	}
 	if bundle.Meta.Usage != nil && bundle.Meta.Usage.IsLocal {
 		t.Fatalf("expected bundle.Meta.Usage.IsLocal=false for remote default model, got %+v", bundle.Meta.Usage)
+	}
+}
+
+func TestExecuteQwenRemoteVLLMPrefixConsistencyAndLocalOverride(t *testing.T) {
+	home := t.TempDir()
+	qwenHome := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("QWEN_HOME", qwenHome)
+	t.Setenv("QWEN_RUNTIME_DIR", "")
+	t.Setenv("QWEN_AUTH_TYPE", "")
+	t.Setenv("OPENAI_MODEL", "")
+	t.Setenv("QWEN_MODEL", "")
+	t.Setenv("OPENAI_BASE_URL", "")
+	t.Setenv("REALISM_BENCH_METRICS_URL", "")
+	t.Setenv("REALISM_BENCH_VLLM_METRICS", "")
+
+	settingsJSON := `{
+  "modelProviders": {
+    "openai": [
+      {"id": "vllm/remote-model", "baseUrl": "https://api.example.com/v1"}
+    ]
+  }
+}`
+	if err := os.WriteFile(filepath.Join(qwenHome, "settings.json"), []byte(settingsJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	orig := runAgent
+	runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
+		now := time.Now()
+		return hud.Result{ExitCode: 0, StartedAt: now, EndedAt: now.Add(time.Second), WallS: 1.0}, nil
+	}
+	t.Cleanup(func() { runAgent = orig })
+
+	st, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Remote provider ID "vllm/remote-model" stays remote across telemetry, meta, and public sanitization.
+	bundle, err := Execute(context.Background(), st, RunRequest{
+		Task:        tasks.Task{ID: "r-rain-window", Prompt: "build a scene"},
+		User:        "tester",
+		Harness:     "qwen",
+		Model:       "vllm/remote-model",
+		Headless:    true,
+		DisableHUD:  true,
+		SkipPower:   true,
+		SkipMetrics: true,
+	})
+	if err != nil {
+		t.Fatalf("Execute(remote): %v", err)
+	}
+	if bundle.Meta.IsLocal {
+		t.Fatalf("expected stored meta.IsLocal=false for remote vllm/remote-model, got true")
+	}
+	if bundle.Meta.EndpointLocality != "remote" {
+		t.Fatalf("expected stored meta.EndpointLocality=remote, got %q", bundle.Meta.EndpointLocality)
+	}
+	if bundle.Meta.Usage != nil && bundle.Meta.Usage.IsLocal {
+		t.Fatalf("expected telemetry Usage.IsLocal=false, got true")
+	}
+	pub := runstore.SanitizeMetaForPublic(bundle.Meta)
+	if pub.IsLocal {
+		t.Fatalf("expected SanitizeMetaForPublic(meta).IsLocal=false, got true (%+v)", pub)
+	}
+	if pub.EndpointLocality != "remote" {
+		t.Fatalf("expected SanitizeMetaForPublic(meta).EndpointLocality=remote, got %q", pub.EndpointLocality)
+	}
+	if bundle.Meta.PublicModel() != "vllm/remote-model" || pub.Model != "vllm/remote-model" {
+		t.Fatalf("inconsistent public model: PublicModel=%q sanitized=%q", bundle.Meta.PublicModel(), pub.Model)
+	}
+
+	// 2. Explicit req.IsLocal=true override still sets IsLocal=true.
+	localBundle, err := Execute(context.Background(), st, RunRequest{
+		Task:        tasks.Task{ID: "r-rain-window", Prompt: "build a scene"},
+		User:        "tester",
+		Harness:     "qwen",
+		Model:       "vllm/remote-model",
+		IsLocal:     true,
+		Headless:    true,
+		DisableHUD:  true,
+		SkipPower:   true,
+		SkipMetrics: true,
+	})
+	if err != nil {
+		t.Fatalf("Execute(local override): %v", err)
+	}
+	if !localBundle.Meta.IsLocal {
+		t.Fatalf("expected explicit req.IsLocal=true override to set meta.IsLocal=true")
+	}
+	if !runstore.SanitizeMetaForPublic(localBundle.Meta).IsLocal {
+		t.Fatalf("expected SanitizeMetaForPublic to keep IsLocal=true for explicit override")
 	}
 }

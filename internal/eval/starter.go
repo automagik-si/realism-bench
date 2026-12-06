@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"html"
-	"net/url"
 	"os"
 	"path"
 	"strings"
@@ -43,10 +42,10 @@ func isDefaultIndexEntry(entry string) bool {
 }
 
 // checkStarterSceneUnmodified reports whether workDir still contains the untouched starter
-// template files, has no workspace lmark.json override, uses the default index.html entry, and
-// has not made non-inert changes to index.html. Non-ErrNotExist I/O, symlink, FIFO/non-regular,
-// and size-limit errors are returned explicitly so callers fail closed.
-func checkStarterSceneUnmodified(workDir string, task tasks.Task, entry string) (bool, error) {
+// template files, uses the starter config file and default index.html entry, and has not made
+// any non-inert changes to index.html. Non-ErrNotExist I/O, symlink, FIFO/non-regular, and
+// size-limit errors are returned explicitly so callers fail closed.
+func checkStarterSceneUnmodified(workDir string, task tasks.Task, entry, cfgFile string) (bool, error) {
 	if strings.TrimSpace(task.StarterDir) == "" {
 		return false, nil
 	}
@@ -69,14 +68,11 @@ func checkStarterSceneUnmodified(workDir string, task tasks.Task, entry string) 
 		return false, nil
 	}
 
-	// If the workspace introduced lmark.json when the starter template does not contain one,
-	// it may override build/serve/entry config — defer to normal evaluation.
-	if !hasStarterFile["lmark.json"] {
-		if _, err := tasks.ReadBoundedRegularFileInDir(workDir, "lmark.json", maxStarterFileBytes); err == nil {
-			return false, nil
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return false, fmt.Errorf("read workspace lmark.json: %w", err)
-		}
+	// If the starter template provides realism.json and the evaluator selected a different
+	// config file (e.g., lmark.json because realism.json was removed), defer to normal eval.
+	// An inactive stray lmark.json sitting alongside an intact realism.json is ignored.
+	if hasStarterFile["realism.json"] && cfgFile != "realism.json" {
+		return false, nil
 	}
 
 	for _, rel := range starterFiles {
@@ -125,180 +121,252 @@ func checkStarterSceneUnmodified(workDir string, task tasks.Task, entry string) 
 	normStarterIdx := normalizeCRLF(starterIdx)
 	normWorkIdx := normalizeCRLF(workIdx)
 	if !bytes.Equal(normWorkIdx, normStarterIdx) {
-		if indexHasNonInertChange(string(normWorkIdx)) {
+		if canonicalInertHTML(string(normWorkIdx)) != canonicalInertHTML(string(normStarterIdx)) {
 			return false, nil
 		}
 	}
 	return true, nil
 }
 
-type parsedHTMLAttr struct {
-	nameLower string
-	val       string
-	hasVal    bool
-}
-
-type parsedScriptTag struct {
-	hasSrc   bool
-	src      string
-	hasType  bool
-	typeAttr string
-	body     string
-}
-
-// indexHasNonInertChange inspects a modified index.html using ASCII-only case-folding
-// (preserving exact byte offsets across arbitrary UTF-8 content) and HTML entity decoding
-// on all attribute values. It returns true if the document introduces any inline on* event
-// handler, active/embedded structural element (iframe, object, embed, applet, frame, frameset,
-// svg, meta refresh, link stylesheet/preload/modulepreload), non-starter executable script,
-// non-empty inline executable script or importmap, or removes the starter /src/main.js script.
-func indexHasNonInertChange(htmlDoc string) bool {
+// canonicalInertHTML canonicalizes an HTML document using ASCII-only byte-index scanning,
+// normalizing ONLY four explicitly permitted inert edits:
+//  1. Strip HTML comments (<!-- ... -->) outside <style>, <script>, and <title> bodies.
+//  2. Normalize <title>...</title> inner text to <title></title> ONLY when <title> has zero
+//     attributes and is properly closed with </title>.
+//  3. Strip <script ...>...</script> ONLY when it has strictly one attribute ("type", decoded
+//     via html.UnescapeString, trimmed, MIME params stripped, ASCII-lowercased) with an
+//     explicitly non-executable data type (application/json, application/ld+json, text/plain)
+//     and is properly closed with </script>.
+//  4. Collapse pure ASCII whitespace strictly between tags (">" + ws + "<" -> "><") and trim
+//     leading/trailing ASCII whitespace, without altering <style>, <script>, visible text,
+//     attributes, or DOM elements.
+func canonicalInertHTML(doc string) string {
 	var (
-		hasBase  bool
-		baseHref string
-		scripts  []parsedScriptTag
+		out        strings.Builder
+		textBuf    strings.Builder
+		prevWasTag bool
 	)
+	out.Grow(len(doc))
+
+	flushText := func(nextIsTag bool) {
+		if textBuf.Len() == 0 {
+			return
+		}
+		s := textBuf.String()
+		textBuf.Reset()
+		if isAllASCIISpace(s) {
+			// Leading whitespace, trailing whitespace, or whitespace strictly between tags.
+			return
+		}
+		if !prevWasTag {
+			s = trimLeadingASCIISpace(s)
+		}
+		if !nextIsTag {
+			s = trimTrailingASCIISpace(s)
+		}
+		out.WriteString(s)
+		if len(s) > 0 {
+			prevWasTag = false
+		}
+	}
 
 	pos := 0
-	n := len(htmlDoc)
+	n := len(doc)
 	for pos < n {
-		relLT := strings.IndexByte(htmlDoc[pos:], '<')
+		relLT := strings.IndexByte(doc[pos:], '<')
 		if relLT < 0 {
+			textBuf.WriteString(doc[pos:])
 			break
+		}
+		if relLT > 0 {
+			textBuf.WriteString(doc[pos : pos+relLT])
 		}
 		i := pos + relLT
 
-		// Skip HTML comments <!-- ... -->
-		if strings.HasPrefix(htmlDoc[i:], "<!--") {
-			if end := strings.Index(htmlDoc[i+4:], "-->"); end >= 0 {
+		// 1. HTML comments outside <style>/<script>/<title>: strip only if properly closed.
+		if strings.HasPrefix(doc[i:], "<!--") {
+			if end := strings.Index(doc[i+4:], "-->"); end >= 0 {
 				pos = i + 4 + end + 3
 				continue
 			}
+			textBuf.WriteString(doc[i:])
+			pos = n
 			break
 		}
 
 		if i+1 >= n {
+			textBuf.WriteByte('<')
+			pos = n
 			break
 		}
-		next := htmlDoc[i+1]
-		if !isASCIIAlpha(next) {
-			pos = i + 1
-			continue
-		}
 
-		nameEnd := i + 1
-		for nameEnd < n && !isHTMLTagBoundary(htmlDoc[nameEnd]) {
-			nameEnd++
-		}
-		if nameEnd >= n {
-			break
-		}
-		tagLower := asciiLowerString(htmlDoc[i+1 : nameEnd])
-		openEnd := findHTMLTagEnd(htmlDoc, nameEnd)
-		if openEnd < 0 {
-			return true
-		}
+		next := doc[i+1]
 
-		attrsSlice := htmlDoc[nameEnd:openEnd]
-		attrs := parseHTMLAttrs(attrsSlice)
-
-		for _, a := range attrs {
-			if strings.HasPrefix(a.nameLower, "on") {
-				return true
+		// Start tag: <tagname ...>
+		if isASCIIAlpha(next) {
+			nameEnd := i + 1
+			for nameEnd < n && !isHTMLTagBoundary(doc[nameEnd]) {
+				nameEnd++
 			}
-		}
+			openEnd := findHTMLTagEnd(doc, nameEnd)
+			if openEnd < 0 {
+				textBuf.WriteString(doc[i:])
+				pos = n
+				break
+			}
+			tagLower := asciiLowerString(doc[i+1 : nameEnd])
+			attrsSlice := doc[nameEnd:openEnd]
 
-		switch tagLower {
-		case "iframe", "object", "embed", "applet", "frame", "frameset", "svg":
-			return true
+			switch tagLower {
+			case "style":
+				_, nextPos, _ := findRawTextCloseEnd(doc, openEnd+1, "style")
+				flushText(true)
+				out.WriteString(doc[i:nextPos])
+				prevWasTag = true
+				pos = nextPos
+				continue
 
-		case "meta":
-			if httpEquiv, ok := findParsedAttr(attrs, "http-equiv"); ok {
-				if asciiEqualFold(strings.TrimSpace(httpEquiv), "refresh") {
-					return true
+			case "script":
+				_, nextPos, closed := findRawTextCloseEnd(doc, openEnd+1, "script")
+				if closed && isInertDataScriptAttrs(attrsSlice) {
+					pos = nextPos
+					continue
 				}
-			}
+				flushText(true)
+				out.WriteString(doc[i:nextPos])
+				prevWasTag = true
+				pos = nextPos
+				continue
 
-		case "link":
-			if relVal, ok := findParsedAttr(attrs, "rel"); ok {
-				for _, tok := range strings.Fields(asciiLowerString(relVal)) {
-					if tok == "stylesheet" || tok == "modulepreload" || tok == "preload" {
-						return true
-					}
+			case "title":
+				_, nextPos, closed := findRawTextCloseEnd(doc, openEnd+1, "title")
+				flushText(true)
+				if closed && trimASCIISpace(attrsSlice) == "" {
+					out.WriteString("<title></title>")
+				} else {
+					out.WriteString(doc[i:nextPos])
 				}
+				prevWasTag = true
+				pos = nextPos
+				continue
+
+			default:
+				flushText(true)
+				out.WriteString(doc[i : openEnd+1])
+				prevWasTag = true
+				pos = openEnd + 1
+				continue
 			}
-
-		case "base":
-			if !hasBase {
-				if href, ok := findParsedAttr(attrs, "href"); ok {
-					hasBase = true
-					baseHref = strings.TrimSpace(href)
-				}
-			}
-
-		case "script":
-			selfClosing := strings.HasSuffix(strings.TrimSpace(attrsSlice), "/")
-			srcVal, hasSrc := findParsedAttr(attrs, "src")
-			typeVal, hasType := findParsedAttr(attrs, "type")
-
-			body := ""
-			nextPos := openEnd + 1
-			if !selfClosing {
-				var bodyEnd int
-				bodyEnd, nextPos = findRawTextCloseEnd(htmlDoc, openEnd+1, "script")
-				body = htmlDoc[openEnd+1 : bodyEnd]
-			}
-			scripts = append(scripts, parsedScriptTag{
-				hasSrc:   hasSrc,
-				src:      srcVal,
-				hasType:  hasType,
-				typeAttr: typeVal,
-				body:     body,
-			})
-			pos = nextPos
-			continue
-
-		case "style", "textarea", "title":
-			_, nextPos := findRawTextCloseEnd(htmlDoc, openEnd+1, tagLower)
-			pos = nextPos
-			continue
 		}
 
-		pos = openEnd + 1
+		// Closing tag: </tagname...>
+		if next == '/' && i+2 < n && isASCIIAlpha(doc[i+2]) {
+			if closeRel := strings.IndexByte(doc[i+2:], '>'); closeRel >= 0 {
+				endIdx := i + 2 + closeRel
+				flushText(true)
+				out.WriteString(doc[i : endIdx+1])
+				prevWasTag = true
+				pos = endIdx + 1
+				continue
+			}
+		}
+
+		// Declaration tag such as <!doctype html> (comments already handled above).
+		if next == '!' {
+			if tagEnd := findHTMLTagEnd(doc, i+2); tagEnd >= 0 {
+				flushText(true)
+				out.WriteString(doc[i : tagEnd+1])
+				prevWasTag = true
+				pos = tagEnd + 1
+				continue
+			}
+		}
+
+		// Any other '<' is preserved verbatim as text.
+		textBuf.WriteByte('<')
+		pos = i + 1
 	}
 
-	baseURL := &url.URL{Path: "/"}
-	invalidBase := false
-	if hasBase && baseHref != "" {
-		if parsed, err := url.Parse(baseHref); err != nil {
-			invalidBase = true
-		} else {
-			baseURL = baseURL.ResolveReference(parsed)
-		}
+	flushText(false)
+	return out.String()
+}
+
+// isInertDataScriptAttrs returns true ONLY when attrsSlice contains strictly one attribute,
+// named "type" (ASCII case-insensitive), with a value whose HTML-entity-decoded, trimmed,
+// MIME-parameter-stripped, ASCII-lowercased value is an explicitly non-executable data type
+// (application/json, application/ld+json, or text/plain), and zero other tokens or trailing "/".
+func isInertDataScriptAttrs(attrsSlice string) bool {
+	i := 0
+	n := len(attrsSlice)
+	for i < n && isHTMLSpace(attrsSlice[i]) {
+		i++
+	}
+	if i >= n {
+		return false
+	}
+	nameStart := i
+	for i < n && attrsSlice[i] != '=' && !isHTMLSpace(attrsSlice[i]) && attrsSlice[i] != '/' {
+		i++
+	}
+	if asciiLowerString(attrsSlice[nameStart:i]) != "type" {
+		return false
+	}
+	for i < n && isHTMLSpace(attrsSlice[i]) {
+		i++
+	}
+	if i >= n || attrsSlice[i] != '=' {
+		return false
+	}
+	i++
+	for i < n && isHTMLSpace(attrsSlice[i]) {
+		i++
+	}
+	if i >= n {
+		return false
 	}
 
-	sawStarterMain := false
-	for _, sc := range scripts {
-		mimeType := normalizeScriptMIMEType(sc.typeAttr, sc.hasType)
-		if mimeType == "importmap" {
-			if strings.TrimSpace(sc.body) != "" || sc.hasSrc {
-				return true
-			}
-			continue
+	var rawVal string
+	if attrsSlice[i] == '"' || attrsSlice[i] == '\'' {
+		q := attrsSlice[i]
+		i++
+		valStart := i
+		for i < n && attrsSlice[i] != q {
+			i++
 		}
-		if !isExecutableScriptMIME(mimeType) {
-			continue
+		if i >= n {
+			// Unclosed quote
+			return false
 		}
-		if sc.hasSrc {
-			if invalidBase || !isStarterMainScriptSrc(sc.src, baseURL) {
-				return true
-			}
-			sawStarterMain = true
-		} else if strings.TrimSpace(sc.body) != "" {
-			return true
+		rawVal = attrsSlice[valStart:i]
+		i++ // consume closing quote
+	} else {
+		valStart := i
+		for i < n && !isHTMLSpace(attrsSlice[i]) {
+			i++
 		}
+		rawVal = attrsSlice[valStart:i]
 	}
-	return !sawStarterMain
+
+	// Ensure zero additional attributes, tokens, or trailing "/" remain.
+	for i < n && isHTMLSpace(attrsSlice[i]) {
+		i++
+	}
+	if i != n {
+		return false
+	}
+
+	decoded := html.UnescapeString(rawVal)
+	mimeType := normalizeScriptMIMEType(decoded, true)
+	return isInertScriptDataMIME(mimeType)
+}
+
+func isInertScriptDataMIME(mt string) bool {
+	switch mt {
+	case "application/json", "application/ld+json", "text/plain":
+		return true
+	default:
+		return false
+	}
 }
 
 func isASCIIAlpha(b byte) bool {
@@ -333,18 +401,6 @@ func asciiHasPrefixFold(s, prefix string) bool {
 	return true
 }
 
-func asciiEqualFold(a, b string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := 0; i < len(a); i++ {
-		if asciiLowerByte(a[i]) != asciiLowerByte(b[i]) {
-			return false
-		}
-	}
-	return true
-}
-
 func asciiIndexFold(s, sub string) int {
 	if len(sub) == 0 {
 		return 0
@@ -366,32 +422,61 @@ func isHTMLSpace(c byte) bool {
 	return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f'
 }
 
+func isAllASCIISpace(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if !isHTMLSpace(s[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func trimLeadingASCIISpace(s string) string {
+	i := 0
+	for i < len(s) && isHTMLSpace(s[i]) {
+		i++
+	}
+	return s[i:]
+}
+
+func trimTrailingASCIISpace(s string) string {
+	j := len(s)
+	for j > 0 && isHTMLSpace(s[j-1]) {
+		j--
+	}
+	return s[:j]
+}
+
+func trimASCIISpace(s string) string {
+	return trimTrailingASCIISpace(trimLeadingASCIISpace(s))
+}
+
 func isHTMLTagBoundary(c byte) bool {
 	return c == '>' || c == '/' || isHTMLSpace(c)
 }
 
-func findRawTextCloseEnd(s string, from int, tagLower string) (bodyEnd int, nextPos int) {
+func findRawTextCloseEnd(s string, from int, tagLower string) (bodyEnd int, nextPos int, closed bool) {
 	closeTag := "</" + tagLower
 	i := from
 	for i < len(s) {
 		idx := asciiIndexFold(s[i:], closeTag)
 		if idx < 0 {
-			return len(s), len(s)
+			return len(s), len(s), false
 		}
 		cand := i + idx
 		after := cand + len(closeTag)
 		if after == len(s) {
-			return cand, len(s)
+			return cand, len(s), false
 		}
 		if isHTMLTagBoundary(s[after]) {
 			if gt := strings.IndexByte(s[after:], '>'); gt >= 0 {
-				return cand, after + gt + 1
+				return cand, after + gt + 1, true
 			}
-			return cand, len(s)
+			return cand, len(s), false
 		}
 		i = after
 	}
-	return len(s), len(s)
+	return len(s), len(s), false
 }
 
 func findHTMLTagEnd(s string, from int) int {
@@ -415,78 +500,6 @@ func findHTMLTagEnd(s string, from int) int {
 	return -1
 }
 
-// parseHTMLAttrs parses all HTML attributes from an attribute slice, lowercasing attribute names
-// with ASCII-only folding and decoding every attribute value via html.UnescapeString.
-func parseHTMLAttrs(attrs string) []parsedHTMLAttr {
-	var out []parsedHTMLAttr
-	i := 0
-	n := len(attrs)
-	for i < n {
-		for i < n && (isHTMLSpace(attrs[i]) || attrs[i] == '/') {
-			i++
-		}
-		if i >= n {
-			break
-		}
-		nameStart := i
-		for i < n && attrs[i] != '=' && !isHTMLSpace(attrs[i]) && attrs[i] != '/' {
-			i++
-		}
-		attrName := attrs[nameStart:i]
-		for i < n && isHTMLSpace(attrs[i]) {
-			i++
-		}
-		var val string
-		hasVal := false
-		if i < n && attrs[i] == '=' {
-			hasVal = true
-			i++
-			for i < n && isHTMLSpace(attrs[i]) {
-				i++
-			}
-			if i < n && (attrs[i] == '"' || attrs[i] == '\'') {
-				q := attrs[i]
-				i++
-				valStart := i
-				for i < n && attrs[i] != q {
-					i++
-				}
-				val = attrs[valStart:i]
-				if i < n {
-					i++
-				}
-			} else {
-				valStart := i
-				for i < n && !isHTMLSpace(attrs[i]) {
-					i++
-				}
-				val = attrs[valStart:i]
-			}
-			val = html.UnescapeString(val)
-		}
-		if attrName != "" {
-			out = append(out, parsedHTMLAttr{
-				nameLower: asciiLowerString(attrName),
-				val:       val,
-				hasVal:    hasVal,
-			})
-		}
-	}
-	return out
-}
-
-func findParsedAttr(attrs []parsedHTMLAttr, nameLower string) (string, bool) {
-	for _, a := range attrs {
-		if a.nameLower == nameLower {
-			if a.hasVal {
-				return a.val, true
-			}
-			return "", true
-		}
-	}
-	return "", false
-}
-
 func normalizeScriptMIMEType(rawType string, hasType bool) string {
 	if !hasType {
 		return ""
@@ -495,54 +508,5 @@ func normalizeScriptMIMEType(rawType string, hasType bool) string {
 	if semi := strings.IndexByte(s, ';'); semi >= 0 {
 		s = s[:semi]
 	}
-	return asciiLowerString(strings.TrimSpace(s))
-}
-
-// isExecutableScriptMIME matches all 16 WHATWG JavaScript MIME types
-// (https://mimesniff.spec.whatwg.org/#javascript-mime-type) plus omitted/empty and "module".
-func isExecutableScriptMIME(mt string) bool {
-	switch mt {
-	case "", "module",
-		"application/ecmascript",
-		"application/javascript",
-		"application/x-ecmascript",
-		"application/x-javascript",
-		"text/ecmascript",
-		"text/javascript",
-		"text/javascript1.0",
-		"text/javascript1.1",
-		"text/javascript1.2",
-		"text/javascript1.3",
-		"text/javascript1.4",
-		"text/javascript1.5",
-		"text/jscript",
-		"text/livescript",
-		"text/x-ecmascript",
-		"text/x-javascript":
-		return true
-	default:
-		return false
-	}
-}
-
-func isStarterMainScriptSrc(src string, baseURL *url.URL) bool {
-	s := strings.TrimSpace(src)
-	if s == "" || strings.ContainsRune(s, '\\') {
-		return false
-	}
-	u, err := url.Parse(s)
-	if err != nil {
-		return false
-	}
-	if u.Scheme != "" || u.Host != "" || u.Opaque != "" {
-		return false
-	}
-	if baseURL == nil {
-		baseURL = &url.URL{Path: "/"}
-	}
-	resolved := baseURL.ResolveReference(u)
-	if resolved.Scheme != "" || resolved.Host != "" || resolved.Opaque != "" {
-		return false
-	}
-	return path.Clean(resolved.Path) == "/src/main.js"
+	return asciiLowerString(trimASCIISpace(s))
 }

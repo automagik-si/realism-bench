@@ -2,6 +2,7 @@ package harness
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"slices"
@@ -263,9 +264,8 @@ func TestDetectQwenModels(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("QWEN_AUTH_TYPE", "")
-	t.Setenv("QWEN_HOME", "")
+	t.Setenv("QWEN_HOME", tmp)
 	t.Setenv("QWEN_MODEL", "")
-	t.Setenv("QWEN_SETTINGS_PATH", settingsPath)
 	t.Setenv("OPENAI_MODEL", "Qwen/Qwen4-EnvOverride")
 
 	got := DetectModels(context.Background(), "qwen-code")
@@ -285,7 +285,7 @@ func TestDetectQwenModels(t *testing.T) {
 	}
 
 	// Clean fallback when settings file does not exist and OPENAI_MODEL/QWEN_MODEL are unset.
-	t.Setenv("QWEN_SETTINGS_PATH", filepath.Join(tmp, "missing.json"))
+	t.Setenv("QWEN_HOME", filepath.Join(tmp, "missing-dir"))
 	t.Setenv("OPENAI_MODEL", "")
 	t.Setenv("QWEN_MODEL", "")
 	if empty := DetectModels(context.Background(), "qwen"); len(empty) != 0 {
@@ -322,7 +322,6 @@ func TestQwenHomeProviderProtocolAndRuntimeDir(t *testing.T) {
 
 	t.Setenv("HOME", home)
 	t.Setenv("QWEN_HOME", qwenHome)
-	t.Setenv("QWEN_SETTINGS_PATH", "")
 	t.Setenv("QWEN_RUNTIME_DIR", "")
 	t.Setenv("QWEN_AUTH_TYPE", "")
 	t.Setenv("OPENAI_MODEL", "")
@@ -347,7 +346,7 @@ func TestQwenHomeProviderProtocolAndRuntimeDir(t *testing.T) {
 		t.Fatalf("QwenRuntimeDir() = %q, want %q", gotRT, wantRuntime)
 	}
 
-	// 3. ResolveQwenActiveEndpoint: providerProtocol match, QWEN_MODEL, OPENAI_MODEL precedence, security.auth.baseUrl fallback
+	// 3. ResolveQwenActiveEndpoint: providerProtocol match, saved settings.model.name > env vars, security.auth.baseUrl fallback
 	cfg, err := ReadQwenSettings()
 	if err != nil {
 		t.Fatalf("ReadQwenSettings: %v", err)
@@ -361,14 +360,210 @@ func TestQwenHomeProviderProtocolAndRuntimeDir(t *testing.T) {
 	if !ok || base != "http://127.0.0.1:8080/v1" {
 		t.Fatalf("ResolveQwenActiveEndpoint(case mismatch) = (%q, %v), want security.auth.baseUrl", base, ok)
 	}
-	// Empty requestedModel resolves QWEN_MODEL ("env-qwen-model") before settings.model.name, and OPENAI_MODEL before QWEN_MODEL
-	_, mid, base, ok = ResolveQwenActiveEndpoint("", cfg)
-	if !ok || mid != "env-qwen-model" || base != "http://127.0.0.1:8080/v1" {
-		t.Fatalf("ResolveQwenActiveEndpoint(empty, QWEN_MODEL) = (%q, %q, %v)", mid, base, ok)
-	}
+	// Saved settings.model.name takes precedence over QWEN_MODEL and OPENAI_MODEL when no CLI --model is given
 	t.Setenv("OPENAI_MODEL", "custom/qwen-local")
 	_, mid, base, ok = ResolveQwenActiveEndpoint("", cfg)
-	if !ok || mid != "custom/qwen-local" || base != "http://127.0.0.1:8123/v1" {
-		t.Fatalf("ResolveQwenActiveEndpoint(empty, OPENAI_MODEL>QWEN_MODEL) = (%q, %q, %v)", mid, base, ok)
+	if !ok || mid != "settings-default" || base != "http://127.0.0.1:8080/v1" {
+		t.Fatalf("ResolveQwenActiveEndpoint(empty, saved>env) = (%q, %q, %v), want (settings-default, http://127.0.0.1:8080/v1, true)", mid, base, ok)
 	}
+	// When settings.model.name is empty, OPENAI_MODEL beats QWEN_MODEL
+	cfgNoSaved := cfg
+	cfgNoSaved.Model.Name = ""
+	_, mid, base, ok = ResolveQwenActiveEndpoint("", cfgNoSaved)
+	if !ok || mid != "custom/qwen-local" || base != "http://127.0.0.1:8123/v1" {
+		t.Fatalf("ResolveQwenActiveEndpoint(no saved, OPENAI_MODEL>QWEN_MODEL) = (%q, %q, %v)", mid, base, ok)
+	}
+	t.Setenv("OPENAI_MODEL", "")
+	_, mid, base, ok = ResolveQwenActiveEndpoint("", cfgNoSaved)
+	if !ok || mid != "env-qwen-model" || base != "http://127.0.0.1:8080/v1" {
+		t.Fatalf("ResolveQwenActiveEndpoint(no saved, QWEN_MODEL) = (%q, %q, %v)", mid, base, ok)
+	}
+}
+
+func TestQwen0295ResolveCliGenerationConfigAndPaths(t *testing.T) {
+	clearEnv := func(t *testing.T) {
+		t.Helper()
+		t.Setenv("HOME", t.TempDir())
+		t.Setenv("QWEN_HOME", "")
+		t.Setenv("QWEN_RUNTIME_DIR", "")
+		t.Setenv("QWEN_AUTH_TYPE", "")
+		t.Setenv("OPENAI_MODEL", "")
+		t.Setenv("QWEN_MODEL", "")
+		t.Setenv("OPENAI_BASE_URL", "")
+		t.Setenv("ANTHROPIC_BASE_URL", "")
+		t.Setenv("ANTHROPIC_MODEL", "")
+	}
+
+	t.Run("saved model with runtime snapshot prefix beats OPENAI_MODEL", func(t *testing.T) {
+		clearEnv(t)
+		var cfg QwenSettings
+		raw := `{
+  "modelProviders": {
+    "openai": [
+      {"id": "saved-cloud", "baseUrl": "https://api.example.com/v1"},
+      {"id": "env-local", "baseUrl": "http://127.0.0.1:8000/v1"}
+    ]
+  },
+  "model": {"name": "$runtime|snap1|$runtime|snap2|saved-cloud"}
+}`
+		if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("OPENAI_MODEL", "env-local")
+		t.Setenv("QWEN_MODEL", "env-local")
+
+		authType, mid, base, ok := ResolveQwenActiveEndpoint("", cfg)
+		if !ok || authType != "openai" || mid != "saved-cloud" || base != "https://api.example.com/v1" {
+			t.Fatalf("got (%q, %q, %q, %v), want (openai, saved-cloud, https://api.example.com/v1, true)", authType, mid, base, ok)
+		}
+		// Explicit CLI --model still beats saved model
+		authType, mid, base, ok = ResolveQwenActiveEndpoint("env-local", cfg)
+		if !ok || authType != "openai" || mid != "env-local" || base != "http://127.0.0.1:8000/v1" {
+			t.Fatalf("CLI override got (%q, %q, %q, %v)", authType, mid, base, ok)
+		}
+	})
+
+	t.Run("wireApi responses switches authType from openai to openai-responses", func(t *testing.T) {
+		clearEnv(t)
+		var cfg QwenSettings
+		raw := `{
+  "modelProviders": {
+    "openai": [
+      {"id": "resp-model", "wireApi": "responses", "baseUrl": "http://127.0.0.1:8400/v1"}
+    ]
+  },
+  "model": {"name": "resp-model"}
+}`
+		if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+			t.Fatal(err)
+		}
+		authType, mid, base, ok := ResolveQwenActiveEndpoint("", cfg)
+		if !ok || authType != "openai-responses" || mid != "resp-model" || base != "http://127.0.0.1:8400/v1" {
+			t.Fatalf("got (%q, %q, %q, %v), want (openai-responses, resp-model, http://127.0.0.1:8400/v1, true)", authType, mid, base, ok)
+		}
+	})
+
+	t.Run("duplicate model ID disambiguated by saved model.baseUrl", func(t *testing.T) {
+		clearEnv(t)
+		var cfg QwenSettings
+		raw := `{
+  "modelProviders": {
+    "openai": [
+      {"id": "shared-model", "baseUrl": "http://127.0.0.1:8000/v1"},
+      {"id": "shared-model", "baseUrl": "https://api.example.com/v1"}
+    ]
+  },
+  "model": {"name": "shared-model", "baseUrl": "https://api.example.com/v1"}
+}`
+		if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+			t.Fatal(err)
+		}
+		// From settings: saved model.baseUrl selects the second (remote) duplicate!
+		authType, mid, base, ok := ResolveQwenActiveEndpoint("", cfg)
+		if !ok || authType != "openai" || mid != "shared-model" || base != "https://api.example.com/v1" {
+			t.Fatalf("settings disambiguation got (%q, %q, %q, %v), want remote baseUrl", authType, mid, base, ok)
+		}
+		// From CLI --model: first entry in declaration order wins!
+		authType, mid, base, ok = ResolveQwenActiveEndpoint("shared-model", cfg)
+		if !ok || authType != "openai" || mid != "shared-model" || base != "http://127.0.0.1:8000/v1" {
+			t.Fatalf("CLI declaration order got (%q, %q, %q, %v), want first entry http://127.0.0.1:8000/v1", authType, mid, base, ok)
+		}
+	})
+
+	t.Run("exact JSON declaration order for modelProviders beats alphabetical order", func(t *testing.T) {
+		clearEnv(t)
+		var cfg QwenSettings
+		raw := `{
+  "providerProtocol": {
+    "z-first": "openai",
+    "a-second": "openai"
+  },
+  "modelProviders": {
+    "z-first": [
+      {"id": "dup-model", "baseUrl": "https://z-first.example.com/v1"}
+    ],
+    "a-second": [
+      {"id": "dup-model", "baseUrl": "http://127.0.0.1:8000/v1"}
+    ]
+  }
+}`
+		if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+			t.Fatal(err)
+		}
+		_, mid, base, ok := ResolveQwenActiveEndpoint("dup-model", cfg)
+		if !ok || mid != "dup-model" || base != "https://z-first.example.com/v1" {
+			t.Fatalf("declaration order got (%q, %q, %v), want z-first https://z-first.example.com/v1", mid, base, ok)
+		}
+	})
+
+	t.Run("built-in provider name overridden by explicit providerProtocol", func(t *testing.T) {
+		clearEnv(t)
+		var cfg QwenSettings
+		raw := `{
+  "providerProtocol": {
+    "openai": "anthropic"
+  },
+  "modelProviders": {
+    "openai": [
+      {"id": "override-model", "baseUrl": "https://anthropic.example.com/v1"}
+    ]
+  }
+}`
+		if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+			t.Fatal(err)
+		}
+		// Under default authType=openai, "openai" provider was remapped to "anthropic", so it must NOT match!
+		_, _, base, ok := ResolveQwenActiveEndpoint("override-model", cfg)
+		if ok || base != "" {
+			t.Fatalf("expected openai provider remapped to anthropic NOT to match authType=openai, got (%q, %v)", base, ok)
+		}
+		// Under authType=anthropic, it MUST match!
+		t.Setenv("QWEN_AUTH_TYPE", "anthropic")
+		authType, mid, base, ok := ResolveQwenActiveEndpoint("override-model", cfg)
+		if !ok || authType != "anthropic" || mid != "override-model" || base != "https://anthropic.example.com/v1" {
+			t.Fatalf("remapped anthropic got (%q, %q, %q, %v)", authType, mid, base, ok)
+		}
+	})
+
+	t.Run("tilde expansion and relative CWD resolution for QWEN_HOME, QWEN_RUNTIME_DIR, runtimeOutputDir", func(t *testing.T) {
+		clearEnv(t)
+		home := t.TempDir()
+		workDir := t.TempDir()
+		t.Setenv("HOME", home)
+
+		// 1. Tilde expansion for QWEN_RUNTIME_DIR
+		t.Setenv("QWEN_RUNTIME_DIR", "~/runtime")
+		if got := QwenRuntimeDirWithCWD(workDir); got != filepath.Join(home, "runtime") {
+			t.Fatalf("QWEN_RUNTIME_DIR=~/runtime -> %q, want %q", got, filepath.Join(home, "runtime"))
+		}
+
+		// 2. Relative QWEN_RUNTIME_DIR resolved against workDir
+		t.Setenv("QWEN_RUNTIME_DIR", "rel-runtime")
+		if got := QwenRuntimeDirWithCWD(workDir); got != filepath.Join(workDir, "rel-runtime") {
+			t.Fatalf("QWEN_RUNTIME_DIR=rel-runtime -> %q, want %q", got, filepath.Join(workDir, "rel-runtime"))
+		}
+
+		// 3. Relative QWEN_HOME and relative advanced.runtimeOutputDir resolved against workDir
+		t.Setenv("QWEN_RUNTIME_DIR", "")
+		t.Setenv("QWEN_HOME", "./rel-qwen")
+		qwenDir := filepath.Join(workDir, "rel-qwen")
+		if err := os.MkdirAll(qwenDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(qwenDir, "settings.json"), []byte(`{"advanced":{"runtimeOutputDir":"./rel-rt"}}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if got := GlobalQwenDirWithCWD(workDir); got != qwenDir {
+			t.Fatalf("GlobalQwenDirWithCWD = %q, want %q", got, qwenDir)
+		}
+		if got := QwenRuntimeDirWithCWD(workDir); got != filepath.Join(workDir, "rel-rt") {
+			t.Fatalf("advanced.runtimeOutputDir=./rel-rt -> %q, want %q", got, filepath.Join(workDir, "rel-rt"))
+		}
+
+		// 4. Tilde expansion for QWEN_HOME
+		t.Setenv("QWEN_HOME", "~/my-qwen")
+		if got := GlobalQwenDirWithCWD(workDir); got != filepath.Join(home, "my-qwen") {
+			t.Fatalf("QWEN_HOME=~/my-qwen -> %q, want %q", got, filepath.Join(home, "my-qwen"))
+		}
+	})
 }

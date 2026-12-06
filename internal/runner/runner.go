@@ -50,9 +50,23 @@ type RunRequest struct {
 var runAgent = hud.Run
 
 // localityHint reports whether a run is local before its run ID is minted: an explicit
-// flag, a local serving route (e.g. "local/route") or recipe-declared GPUs.
+// flag, recipe-declared GPUs, resolved local endpoint, or (when not explicitly remote) a local route hint.
 func localityHint(req RunRequest, modelLabel string) bool {
-	return req.IsLocal || runstore.IsLocalModelHint(modelLabel) || (req.Recipe != nil && strings.TrimSpace(req.Recipe.HardwareGPUs) != "")
+	recipeHasGPUs := req.Recipe != nil && strings.TrimSpace(req.Recipe.HardwareGPUs) != ""
+	endpointIsLocal, explicitRemote, _ := ResolveEndpointLocality(TelemetryOpts{
+		Harness:         req.Harness,
+		Profile:         req.Profile,
+		Model:           modelLabel,
+		RawModel:        strings.TrimSpace(req.Model),
+		RawModelSet:     true,
+		IsLocalOverride: req.IsLocal,
+		ManualCostUSD:   req.ManualCostUSD,
+		PowerCmd:        req.PowerCmd,
+		ManualWatts:     req.ManualWatts,
+		KWhRateUSD:      req.KWhRateUSD,
+		VLLMMetricsURL:  req.VLLMMetricsURL,
+	})
+	return req.IsLocal || recipeHasGPUs || endpointIsLocal || (!explicitRemote && runstore.IsLocalModelHint(modelLabel))
 }
 
 // Execute prepares a private staging run directory (outside the readable store), runs the agent
@@ -132,33 +146,6 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 		}
 	}
 
-	meta := runstore.RunMeta{
-		ID:              runID,
-		Task:            req.Task.ID,
-		SuiteVersion:    req.Task.SuiteVersion,
-		TaskVersion:     req.Task.TaskVersion,
-		ProtocolVersion: req.Task.ProtocolVersion,
-		User:            req.User,
-		Harness:         req.Harness,
-		HarnessVersion:  hVer,
-		Model:           publicModel,
-		ModelAliases:    modelAliases,
-		ProducingRoute:  producingRoute,
-		IsLocal:         hintLocal,
-		Effort:          effort,
-		StartedAt:       time.Now().UTC(),
-		Hardware:        hw,
-		Recipe:          req.Recipe,
-	}
-	if err := store.SaveMeta(runDir, meta); err != nil {
-		return runstore.RunBundle{}, err
-	}
-	// Seal what the runner wrote so an agent edit, replacement or hard link is detected later.
-	seal, err := sealMeta(filepath.Join(runDir, "meta.json"))
-	if err != nil {
-		return runstore.RunBundle{}, err
-	}
-
 	telOpts := TelemetryOpts{
 		Harness:         req.Harness,
 		Profile:         req.Profile,
@@ -173,7 +160,43 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 		KWhRateUSD:      req.KWhRateUSD,
 		VLLMMetricsURL:  req.VLLMMetricsURL,
 	}
-	isLocal, vllmMetricsURL := DetectLocalEndpoint(telOpts)
+	isLocal, finalExplicitRemote, vllmMetricsURL := ResolveEndpointLocality(telOpts)
+	metaIsLocal := isLocal || (req.Recipe != nil && strings.TrimSpace(req.Recipe.HardwareGPUs) != "")
+	endpointLocality := ""
+	if finalExplicitRemote && !metaIsLocal {
+		endpointLocality = "remote"
+	} else if isLocal {
+		endpointLocality = "local"
+	}
+
+	meta := runstore.RunMeta{
+		ID:               runID,
+		Task:             req.Task.ID,
+		SuiteVersion:     req.Task.SuiteVersion,
+		TaskVersion:      req.Task.TaskVersion,
+		ProtocolVersion:  req.Task.ProtocolVersion,
+		User:             req.User,
+		Harness:          req.Harness,
+		HarnessVersion:   hVer,
+		Model:            publicModel,
+		ModelAliases:     modelAliases,
+		ProducingRoute:   producingRoute,
+		IsLocal:          metaIsLocal,
+		EndpointLocality: endpointLocality,
+		Effort:           effort,
+		StartedAt:        time.Now().UTC(),
+		Hardware:         hw,
+		Recipe:           req.Recipe,
+	}
+	if err := store.SaveMeta(runDir, meta); err != nil {
+		return runstore.RunBundle{}, err
+	}
+	// Seal what the runner wrote so an agent edit, replacement or hard link is detected later.
+	seal, err := sealMeta(filepath.Join(runDir, "meta.json"))
+	if err != nil {
+		return runstore.RunBundle{}, err
+	}
+
 	var vllmBefore vllmSnapshot
 	if !req.SkipMetrics {
 		vllmBefore = scrapeVLLMMetrics(vllmMetricsURL)

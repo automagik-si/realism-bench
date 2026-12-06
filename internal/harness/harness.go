@@ -511,10 +511,9 @@ func detectClaudeModels() []ModelOption {
 	return out
 }
 
-// detectQwenModels reads configured models from QwenSettingsPath() (QWEN_SETTINGS_PATH,
-// QWEN_HOME/settings.json, or ~/.qwen/settings.json) respecting providerProtocol and
-// QWEN_AUTH_TYPE, plus auth-specific model env vars (e.g. OPENAI_MODEL / QWEN_MODEL),
-// without inventing static/hardcoded model versions.
+// detectQwenModels reads configured models from QwenSettingsPath() (QWEN_HOME/settings.json,
+// or ~/.qwen/settings.json) respecting providerProtocol and QWEN_AUTH_TYPE, plus auth-specific
+// model env vars (e.g. OPENAI_MODEL / QWEN_MODEL), without inventing static/hardcoded model versions.
 func detectQwenModels() []ModelOption {
 	seen := map[string]bool{}
 	var out []ModelOption
@@ -546,8 +545,8 @@ func detectQwenModels() []ModelOption {
 				add(m.ID, m.Name)
 			}
 		}
-		if cfg.Model.Name != "" {
-			add(cfg.Model.Name, "")
+		if saved := stripRuntimeSnapshotPrefix(cfg.Model.Name); saved != "" {
+			add(saved, "")
 		}
 	}
 

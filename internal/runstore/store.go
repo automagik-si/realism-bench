@@ -109,6 +109,7 @@ type RunMeta struct {
 	HarnessVersion   string             `json:"harness_version,omitempty"`
 	Model            string             `json:"model"`
 	IsLocal          bool               `json:"is_local,omitempty"`
+	EndpointLocality string             `json:"endpoint_locality,omitempty"` // "" (unset) | "local" | "remote"
 	Effort           string             `json:"effort,omitempty"`
 	TrialIndex       int                `json:"trial_index,omitempty"`
 	ShotsUsed        int                `json:"shots_used,omitempty"`
@@ -327,6 +328,18 @@ func (m RunMeta) isLocalMeta() bool {
 	if m.Usage != nil && m.Usage.IsLocal {
 		return true
 	}
+	if m.Energy != nil && m.Energy.EnergyWh > 0 {
+		return true
+	}
+	if m.Recipe != nil && strings.TrimSpace(m.Recipe.HardwareGPUs) != "" {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(m.EndpointLocality)) {
+	case "remote":
+		return false
+	case "local":
+		return true
+	}
 	if modelHintsLocal(m.Model) {
 		return true
 	}
@@ -334,12 +347,6 @@ func (m RunMeta) isLocalMeta() bool {
 		return true
 	}
 	if modelHintsLocal(m.ProducingRoute) {
-		return true
-	}
-	if m.Energy != nil && m.Energy.EnergyWh > 0 {
-		return true
-	}
-	if m.Recipe != nil && strings.TrimSpace(m.Recipe.HardwareGPUs) != "" {
 		return true
 	}
 	return false
@@ -360,6 +367,14 @@ func (m RunMeta) PublicModel() string {
 // resolved once from every signal (including hints the rewrite would reveal) and persisted, and
 // CanonicalModel is idempotent for a fixed locality.
 func SanitizeMetaForPublic(m RunMeta) RunMeta {
+	switch strings.ToLower(strings.TrimSpace(m.EndpointLocality)) {
+	case "local":
+		m.EndpointLocality = "local"
+	case "remote":
+		m.EndpointLocality = "remote"
+	default:
+		m.EndpointLocality = ""
+	}
 	isLocal := m.isLocalMeta()
 	m.IsLocal = isLocal
 	final := CanonicalModel(m.Model, m.Recipe, isLocal)

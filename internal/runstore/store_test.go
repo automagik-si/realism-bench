@@ -538,6 +538,43 @@ func TestSanitizeMetaForPublicRecordsSubmittedRouteAlias(t *testing.T) {
 	}
 }
 
+func TestSanitizeMetaForPublicPreservesExplicitRemoteLocality(t *testing.T) {
+	raw := RunMeta{
+		ID:               "r-remote-vllm",
+		Model:            "vllm/remote-model",
+		IsLocal:          false,
+		EndpointLocality: "  REMOTE ",
+	}
+	once := SanitizeMetaForPublic(raw)
+	if once.IsLocal {
+		t.Fatalf("expected explicit remote endpoint_locality to keep IsLocal=false, got %+v", once)
+	}
+	if once.EndpointLocality != "remote" {
+		t.Fatalf("EndpointLocality = %q, want remote", once.EndpointLocality)
+	}
+	if once.PublicModel() != "vllm/remote-model" {
+		t.Fatalf("PublicModel() = %q, want vllm/remote-model", once.PublicModel())
+	}
+	if twice := SanitizeMetaForPublic(once); !reflect.DeepEqual(once, twice) {
+		t.Fatalf("not idempotent:\n once=%+v\ntwice=%+v", once, twice)
+	}
+
+	// Explicit local signals still take precedence over EndpointLocality="remote".
+	explicitLocal := RunMeta{
+		ID:               "r-explicit-local",
+		Model:            "vllm/remote-model",
+		IsLocal:          true,
+		EndpointLocality: "remote",
+	}
+	sanLocal := SanitizeMetaForPublic(explicitLocal)
+	if !sanLocal.IsLocal {
+		t.Fatalf("expected explicit IsLocal=true to remain true, got %+v", sanLocal)
+	}
+	if twice := SanitizeMetaForPublic(sanLocal); !reflect.DeepEqual(sanLocal, twice) {
+		t.Fatalf("explicit local not idempotent:\n once=%+v\ntwice=%+v", sanLocal, twice)
+	}
+}
+
 // TestSaveMetaIsAtomicAndNeverWritesThroughLinks checks that SaveMeta replaces meta.json instead
 // of writing into it: a hard link or symlink planted as meta.json leaves its target untouched.
 func TestSaveMetaIsAtomicAndNeverWritesThroughLinks(t *testing.T) {

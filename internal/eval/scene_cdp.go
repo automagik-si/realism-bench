@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	"io"
@@ -536,7 +537,7 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 		}
 	}
 
-	cfg, cfgErr := loadSceneConfig(workDir)
+	cfg, cfgFile, cfgErr := loadSceneConfigBounded(workDir)
 	if cfgErr != nil {
 		rep.FailureReason = fmt.Sprintf("invalid realism.json/lmark.json: %v", cfgErr)
 		_ = store.SaveEval(bundle.Dir, rep)
@@ -544,7 +545,7 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 	}
 
 	if !isStarterHarness(bundle.Meta.Harness) {
-		unmodified, starterErr := checkStarterSceneUnmodified(workDir, task, cfg.Entry)
+		unmodified, starterErr := checkStarterSceneUnmodified(workDir, task, cfg.Entry, cfgFile)
 		if starterErr != nil {
 			rep.Passed = false
 			rep.FailureReason = fmt.Sprintf("starter verification failed: %v", starterErr)
@@ -613,7 +614,13 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 	// 5. Load canonical rail
 	railBytes := task.RailBytes
 	if len(railBytes) == 0 {
-		railBytes, _ = os.ReadFile(filepath.Join(workDir, "rail.json"))
+		var rReadErr error
+		railBytes, rReadErr = tasks.ReadBoundedRegularFileInDir(workDir, "rail.json", maxStarterFileBytes)
+		if rReadErr != nil {
+			rep.FailureReason = fmt.Sprintf("read rail.json: %v", rReadErr)
+			_ = store.SaveEval(bundle.Dir, rep)
+			return rep, nil
+		}
 	}
 	rail, rerr := ParseRail(railBytes)
 	if rerr != nil {
@@ -1662,7 +1669,7 @@ func Shot(ctx context.Context, workDir string, opts ShotOptions) (ShotResult, er
 	if opts.Height <= 0 {
 		opts.Height = 720
 	}
-	cfg, err := loadSceneConfig(workDir)
+	cfg, _, err := loadSceneConfigBounded(workDir)
 	if err != nil {
 		return ShotResult{}, err
 	}
@@ -1800,7 +1807,7 @@ func Check(ctx context.Context, workDir string, opts CheckOptions) (runstore.Eva
 		opts.Height = 540
 	}
 
-	railRaw, err := os.ReadFile(filepath.Join(workDir, "rail.json"))
+	railRaw, err := tasks.ReadBoundedRegularFileInDir(workDir, "rail.json", maxStarterFileBytes)
 	if err != nil {
 		return runstore.EvalReport{}, fmt.Errorf("read rail.json: %w", err)
 	}
@@ -1854,13 +1861,13 @@ func Check(ctx context.Context, workDir string, opts CheckOptions) (runstore.Eva
 		PageErrors:      []string{},
 	}
 
-	cfg, err := loadSceneConfig(workDir)
+	cfg, cfgFile, err := loadSceneConfigBounded(workDir)
 	if err != nil {
 		rep.FailureReason = err.Error()
 		return rep, nil
 	}
 	if !opts.AllowStarter {
-		unmodified, starterErr := checkStarterSceneUnmodified(workDir, task, cfg.Entry)
+		unmodified, starterErr := checkStarterSceneUnmodified(workDir, task, cfg.Entry, cfgFile)
 		if starterErr != nil {
 			rep.Passed = false
 			rep.FailureReason = fmt.Sprintf("starter verification failed: %v", starterErr)
@@ -1939,11 +1946,34 @@ func Check(ctx context.Context, workDir string, opts CheckOptions) (runstore.Eva
 
 // --- Shared Server & Math Helpers ---
 
-func loadSceneConfig(workDir string) (app.Config, error) {
-	if cfg, _, err := app.ReadConfig(workDir); err == nil {
-		return cfg, nil
+func loadSceneConfigBounded(workDir string) (app.Config, string, error) {
+	var (
+		raw          []byte
+		selectedName string
+	)
+	for _, name := range []string{"realism.json", "lmark.json"} {
+		b, err := tasks.ReadBoundedRegularFileInDir(workDir, name, maxStarterFileBytes)
+		if err == nil {
+			raw = b
+			selectedName = name
+			break
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return app.Config{}, "", fmt.Errorf("read %s: %w", name, err)
+		}
 	}
-	return readLenientConfig(workDir)
+	if selectedName == "" {
+		return app.Config{}, "", errors.New("workspace has no realism.json (or legacy lmark.json)")
+	}
+	if cfg, _, err := app.ParseConfig(raw); err == nil {
+		return cfg, selectedName, nil
+	} else {
+		lcfg, lerr := parseLenientConfig(raw)
+		if lerr != nil {
+			return app.Config{}, selectedName, err
+		}
+		return lcfg, selectedName, nil
+	}
 }
 
 func startSubmissionServer(ctx context.Context, workDir string, cfg app.Config) (*exec.Cmd, string, int, error) {

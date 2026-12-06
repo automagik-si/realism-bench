@@ -73,17 +73,12 @@ func Run(ctx context.Context, store *runstore.Store, runID string, opts Options)
 		PageErrors:    []string{},
 	}
 
-	cfg, _, cfgErr := app.ReadConfig(workDir)
+	cfg, _, cfgErr := loadSceneConfigBounded(workDir)
 	if cfgErr != nil {
-		// Allow empty install string in lmark.json (app.ParseConfig rejects empty strings on any key)
-		var fallbackErr error
-		cfg, fallbackErr = readLenientConfig(workDir)
-		if fallbackErr != nil {
-			rep.Passed = false
-			rep.FailureReason = fmt.Sprintf("invalid lmark.json: %v", cfgErr)
-			_ = store.SaveEval(bundle.Dir, rep)
-			return rep, nil
-		}
+		rep.Passed = false
+		rep.FailureReason = fmt.Sprintf("invalid lmark.json: %v", cfgErr)
+		_ = store.SaveEval(bundle.Dir, rep)
+		return rep, nil
 	}
 
 	// 1. Install (skip if empty or node_modules already present)
@@ -212,18 +207,7 @@ func Run(ctx context.Context, store *runstore.Store, runID string, opts Options)
 	return rep, nil
 }
 
-func readLenientConfig(workDir string) (app.Config, error) {
-	var raw []byte
-	var err error
-	for _, name := range []string{"realism.json", "lmark.json"} {
-		raw, err = os.ReadFile(filepath.Join(workDir, name))
-		if err == nil {
-			break
-		}
-	}
-	if err != nil {
-		return app.Config{}, err
-	}
+func parseLenientConfig(raw []byte) (app.Config, error) {
 	type rawCfg struct {
 		Install string `json:"install"`
 		Build   string `json:"build"`

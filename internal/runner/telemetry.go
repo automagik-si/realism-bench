@@ -353,10 +353,10 @@ func readLinuxHwmonWatts() (float64, bool) {
 	return sum, found
 }
 
-// DetectLocalEndpoint checks whether the harness/profile/model points to a local inference endpoint
-// and returns (isLocal, optional Prometheus /metrics URL for vLLM, SGLang, or llama.cpp).
-func DetectLocalEndpoint(opts TelemetryOpts) (bool, string) {
-	metricsURL := strings.TrimSpace(opts.VLLMMetricsURL)
+// ResolveEndpointLocality checks whether the harness/profile/model points to a local inference
+// endpoint or an explicitly verified remote endpoint, returning (isLocal, explicitRemote, metricsURL).
+func ResolveEndpointLocality(opts TelemetryOpts) (isLocal bool, explicitRemote bool, metricsURL string) {
+	metricsURL = strings.TrimSpace(opts.VLLMMetricsURL)
 	if metricsURL == "" {
 		metricsURL = strings.TrimSpace(os.Getenv("REALISM_BENCH_METRICS_URL"))
 	}
@@ -364,7 +364,7 @@ func DetectLocalEndpoint(opts TelemetryOpts) (bool, string) {
 		metricsURL = strings.TrimSpace(os.Getenv("REALISM_BENCH_VLLM_METRICS"))
 	}
 	if opts.IsLocalOverride || opts.PowerCmd != "" || opts.ManualWatts > 0 || metricsURL != "" {
-		return true, metricsURL
+		return true, false, metricsURL
 	}
 
 	h := strings.ToLower(strings.TrimSpace(opts.Harness))
@@ -373,22 +373,21 @@ func DetectLocalEndpoint(opts TelemetryOpts) (bool, string) {
 		if opts.RawModelSet {
 			reqModel = opts.RawModel
 		}
-		settings, _ := harness.ReadQwenSettings()
-		authType, _, baseURL, hasBaseURL := harness.ResolveQwenActiveEndpoint(reqModel, settings)
+		authType, _, baseURL, hasBaseURL := harness.ResolveQwenActiveEndpointWithCWD(reqModel, opts.WorkDir)
 		if authType == "qwen-oauth" || authType == "qwen-subscription" {
-			return false, ""
+			return false, true, ""
 		}
 		if hasBaseURL {
 			if isLocalBaseURL(baseURL) {
-				return true, deriveMetricsURL(baseURL)
+				return true, false, deriveMetricsURL(baseURL)
 			}
-			return false, ""
+			return false, true, ""
 		}
 		m := strings.ToLower(strings.TrimSpace(reqModel))
 		if strings.HasPrefix(m, "local/") || strings.HasPrefix(m, "ollama/") || strings.HasPrefix(m, "vllm/") || strings.HasPrefix(m, "mlx/") || strings.HasPrefix(m, "lmstudio/") {
-			return true, ""
+			return true, false, ""
 		}
-		return false, ""
+		return false, false, ""
 	}
 
 	m := strings.ToLower(strings.TrimSpace(opts.Model))
@@ -396,27 +395,34 @@ func DetectLocalEndpoint(opts TelemetryOpts) (bool, string) {
 		// Also try to discover harness baseUrl for local metrics scraping
 		if h == "alex" || h == "alex-harness" {
 			if baseURL := strings.TrimSpace(os.Getenv("ALEX_BASE_URL")); baseURL != "" && isLocalBaseURL(baseURL) {
-				return true, deriveMetricsURL(baseURL)
+				return true, false, deriveMetricsURL(baseURL)
 			}
 		}
 		if h == "omp" && opts.Profile != "" {
 			if baseURL, ok := findOmpProfileBaseURL(opts.Profile); ok && isLocalBaseURL(baseURL) {
-				return true, deriveMetricsURL(baseURL)
+				return true, false, deriveMetricsURL(baseURL)
 			}
 		}
-		return true, ""
+		return true, false, ""
 	}
 	if h == "alex" || h == "alex-harness" {
 		if baseURL := strings.TrimSpace(os.Getenv("ALEX_BASE_URL")); baseURL != "" && isLocalBaseURL(baseURL) {
-			return true, deriveMetricsURL(baseURL)
+			return true, false, deriveMetricsURL(baseURL)
 		}
 	}
 	if h == "omp" && opts.Profile != "" {
 		if baseURL, ok := findOmpProfileBaseURL(opts.Profile); ok && isLocalBaseURL(baseURL) {
-			return true, deriveMetricsURL(baseURL)
+			return true, false, deriveMetricsURL(baseURL)
 		}
 	}
-	return false, ""
+	return false, false, ""
+}
+
+// DetectLocalEndpoint checks whether the harness/profile/model points to a local inference endpoint
+// and returns (isLocal, optional Prometheus /metrics URL for vLLM, SGLang, or llama.cpp).
+func DetectLocalEndpoint(opts TelemetryOpts) (bool, string) {
+	isLocal, _, metricsURL := ResolveEndpointLocality(opts)
+	return isLocal, metricsURL
 }
 
 func findOmpProfileBaseURL(profile string) (string, bool) {
@@ -1159,7 +1165,7 @@ func findQwenSessionFiles(workDir string, startedAt, endedAt time.Time) (topFile
 	if strings.TrimSpace(workDir) == "" {
 		return nil, nil
 	}
-	runtimeDir := harness.QwenRuntimeDir()
+	runtimeDir := harness.QwenRuntimeDirWithCWD(workDir)
 	if runtimeDir == "" {
 		return nil, nil
 	}
@@ -1742,15 +1748,17 @@ func parseQwenOrchestration(workDir string, startedAt, endedAt time.Time) *runst
 					out.ToolCallsTotal++
 				}
 			}
+			if rec.AgentRound > 0 {
+				flushConsec()
+				if inRec > 0 {
+					roundCalls[childRoundKey{runID: rec.AgentRunID, round: rec.AgentRound}] += inRec
+				}
+				continue
+			}
 			if inRec == 0 {
 				continue
 			}
-			if rec.AgentRound > 0 {
-				flushConsec()
-				roundCalls[childRoundKey{runID: rec.AgentRunID, round: rec.AgentRound}] += inRec
-			} else {
-				consecCalls += inRec
-			}
+			consecCalls += inRec
 		}
 		flushConsec()
 		for _, count := range roundCalls {
