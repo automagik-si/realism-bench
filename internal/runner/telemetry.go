@@ -367,12 +367,22 @@ func DetectLocalEndpoint(opts TelemetryOpts) (bool, string) {
 	m := strings.ToLower(strings.TrimSpace(opts.Model))
 	if strings.HasPrefix(m, "local/") || strings.HasPrefix(m, "ollama/") || strings.HasPrefix(m, "vllm/") || strings.HasPrefix(m, "mlx/") || strings.HasPrefix(m, "lmstudio/") {
 		// Also try to discover omp baseUrl if omp profile is set
-		if h == "omp" && opts.Profile != "" {
+		if h == "alex" || h == "alex-harness" {
+		if baseURL := strings.TrimSpace(os.Getenv("ALEX_BASE_URL")); baseURL != "" && isLocalBaseURL(baseURL) {
+			return true, deriveMetricsURL(baseURL)
+		}
+	}
+	if h == "omp" && opts.Profile != "" {
 			if baseURL, ok := findOmpProfileBaseURL(opts.Profile); ok && isLocalBaseURL(baseURL) {
 				return true, deriveMetricsURL(baseURL)
 			}
 		}
 		return true, ""
+	}
+	if h == "alex" || h == "alex-harness" {
+		if baseURL := strings.TrimSpace(os.Getenv("ALEX_BASE_URL")); baseURL != "" && isLocalBaseURL(baseURL) {
+			return true, deriveMetricsURL(baseURL)
+		}
 	}
 	if h == "omp" && opts.Profile != "" {
 		if baseURL, ok := findOmpProfileBaseURL(opts.Profile); ok && isLocalBaseURL(baseURL) {
@@ -518,6 +528,8 @@ func scrapeVLLMMetrics(metricsURL string) vllmSnapshot {
 func CollectUsage(opts TelemetryOpts, startedAt, endedAt time.Time, isLocal bool, vllmBefore, vllmAfter vllmSnapshot, energy *runstore.EnergyInfo) *runstore.UsageInfo {
 	var u *runstore.UsageInfo
 	switch strings.ToLower(strings.TrimSpace(opts.Harness)) {
+	case "alex", "alex-harness":
+		u = parseAlexSessionUsage(opts.WorkDir, startedAt, endedAt)
 	case "omp":
 		u = parseOmpSessionUsage(opts.Profile, opts.WorkDir, startedAt, endedAt)
 	case "claude":
@@ -578,6 +590,16 @@ func CollectUsage(opts TelemetryOpts, startedAt, endedAt time.Time, isLocal bool
 	return u
 }
 
+// findAlexSessionFiles locates top-level alex-harness session JSONL files and nested subagent
+// JSONL files under ~/.alex-harness/sessions created/modified during [startedAt, endedAt].
+func findAlexSessionFiles(workDir string, startedAt, endedAt time.Time) (topFiles []string, subagentFiles []string) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil, nil
+	}
+	return findSessionFilesInBase(filepath.Join(home, ".alex-harness", "sessions"), workDir, startedAt, endedAt)
+}
+
 // findOmpSessionFiles locates top-level omp session JSONL files and nested subagent JSONL files
 // created/modified during [startedAt, endedAt] for workDir.
 func findOmpSessionFiles(profile, workDir string, startedAt, endedAt time.Time) (topFiles []string, subagentFiles []string) {
@@ -589,7 +611,14 @@ func findOmpSessionFiles(profile, workDir string, startedAt, endedAt time.Time) 
 	if strings.TrimSpace(profile) != "" {
 		base = filepath.Join(home, ".omp", "profiles", profile, "agent", "sessions")
 	}
-	// omp encodes paths relative to $HOME with leading "-" (e.g. "-.realism-bench-runs-<task>-<slug>-workspace").
+	return findSessionFilesInBase(base, workDir, startedAt, endedAt)
+}
+
+func findSessionFilesInBase(base, workDir string, startedAt, endedAt time.Time) (topFiles []string, subagentFiles []string) {
+	if strings.TrimSpace(workDir) == "" {
+		return nil, nil
+	}
+	// Session roots encode paths relative to $HOME with leading "-" (e.g. "-.realism-bench-runs-<task>-<slug>-workspace").
 	// Match "<task>-<slug>" so parallel panes launched in the same second never collide across scenes.
 	cleanWork := filepath.Clean(workDir)
 	runDir := filepath.Dir(cleanWork)
@@ -629,10 +658,19 @@ func findOmpSessionFiles(profile, workDir string, startedAt, endedAt time.Time) 
 	return topFiles, subagentFiles
 }
 
+// parseAlexSessionUsage reads alex-harness session JSONL files (parent + subagents) for workDir.
+func parseAlexSessionUsage(workDir string, startedAt, endedAt time.Time) *runstore.UsageInfo {
+	topFiles, subFiles := findAlexSessionFiles(workDir, startedAt, endedAt)
+	return parseOmpStyleUsageFiles(append(append([]string{}, topFiles...), subFiles...))
+}
+
 // parseOmpSessionUsage reads omp session JSONL files (parent + subagents) for workDir.
 func parseOmpSessionUsage(profile, workDir string, startedAt, endedAt time.Time) *runstore.UsageInfo {
 	topFiles, subFiles := findOmpSessionFiles(profile, workDir, startedAt, endedAt)
-	allFiles := append(append([]string{}, topFiles...), subFiles...)
+	return parseOmpStyleUsageFiles(append(append([]string{}, topFiles...), subFiles...))
+}
+
+func parseOmpStyleUsageFiles(allFiles []string) *runstore.UsageInfo {
 	if len(allFiles) == 0 {
 		return nil
 	}
@@ -1122,6 +1160,12 @@ func round5(v float64) float64 { return math.Round(v*100000) / 100000 }
 func CollectOrchestration(opts TelemetryOpts, startedAt, endedAt time.Time, wallS float64, usage *runstore.UsageInfo, suiteID string, suiteConc int) *runstore.OrchestrationInfo {
 	var out *runstore.OrchestrationInfo
 	switch strings.ToLower(strings.TrimSpace(opts.Harness)) {
+	case "alex", "alex-harness":
+		top, sub := findAlexSessionFiles(opts.WorkDir, startedAt, endedAt)
+		out = parseOmpOrchestrationFiles(top, sub)
+		if out != nil {
+			out.Source = "alex"
+		}
 	case "omp":
 		top, sub := findOmpSessionFiles(opts.Profile, opts.WorkDir, startedAt, endedAt)
 		out = parseOmpOrchestrationFiles(top, sub)

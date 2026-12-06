@@ -208,3 +208,37 @@ func TestParseOrchestrationAllHarnessesAndModules(t *testing.T) {
 		t.Fatalf("countModularFiles = %d, want 4", got)
 	}
 }
+
+func TestAlexHarnessSessionTelemetry(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	workDir := filepath.Join(home, ".realism-bench", "runs", "r-rain-window", "alex-run-1", "workspace")
+	sessDir := filepath.Join(home, ".alex-harness", "sessions", "-.realism-bench-runs-r-rain-window-alex-run-1-workspace")
+	subDir := filepath.Join(sessDir, "alex-1")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	parentJSONL := filepath.Join(sessDir, "alex-1.jsonl")
+	if err := os.WriteFile(parentJSONL, []byte(
+		`{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","name":"spawn_agent","arguments":{"tasks":[{"id":"sky","prompt":"a"},{"id":"rain","prompt":"b"},{"id":"glass","prompt":"c"}]}}],"usage":{"input":1000,"cacheRead":900,"output":120,"reasoningTokens":80}}}`+"\n",
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	subJSONL := filepath.Join(subDir, "sky.jsonl")
+	if err := os.WriteFile(subJSONL, []byte(
+		`{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","name":"write","arguments":{"path":"src/sky.js"}}],"usage":{"input":400,"cacheRead":300,"output":60,"reasoningTokens":25}}}`+"\n",
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now()
+	opts := TelemetryOpts{Harness: "alex", Model: "alex-swarm", WorkDir: workDir}
+	u := CollectUsage(opts, now.Add(-time.Minute), now.Add(time.Minute), false, vllmSnapshot{}, vllmSnapshot{}, nil)
+	if u == nil || u.InputTokens != 1400 || u.CachedInputTokens != 1200 || u.OutputTokens != 180 || u.ReasoningTokens != 105 {
+		t.Fatalf("unexpected alex usage: %+v", u)
+	}
+	o := CollectOrchestration(opts, now.Add(-time.Minute), now.Add(time.Minute), 10.0, u, "2.0", 1)
+	if o == nil || o.Source != "alex" || o.SubagentsSpawned != 3 || o.MaxParallelSubagents != 3 || o.ParallelToolBatches != 1 || o.ToolCallsTotal != 2 {
+		t.Fatalf("unexpected alex orchestration: %+v", o)
+	}
+}

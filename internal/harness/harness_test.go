@@ -104,6 +104,14 @@ func TestBuildCommandHeadless(t *testing.T) {
 			want: []string{"omp", "--model", "provider/model-omp", "--thinking", "high", "--auto-approve", "--approval-mode", "yolo", "-p", "go"},
 		},
 		{
+			opts: LaunchOpts{Harness: "alex", Model: "alex-swarm", Effort: "high", Yolo: true, Headless: true, PromptFile: "/tmp/PROMPT.md", Prompt: "go"},
+			want: []string{"alex-harness", "run", "--visual-qc", "--model", "alex-swarm", "--thinking", "high", "--yolo", "--headless", "--prompt-file", "/tmp/PROMPT.md"},
+		},
+		{
+			opts: LaunchOpts{Harness: "alex", Model: "alex-swarm", Effort: "low", Yolo: true, Headless: true, Prompt: "go"},
+			want: []string{"alex-harness", "run", "--visual-qc", "--model", "alex-swarm", "--thinking", "low", "--yolo", "--headless", "-p", "go"},
+		},
+		{
 			opts: LaunchOpts{Harness: "dsh", Profile: "dsh-tui", Yolo: true, Headless: true, Prompt: "go"},
 			want: []string{"dsh", "--profile", "headless", "--approval-policy", "never", "go"},
 		},
@@ -121,7 +129,7 @@ func TestBuildCommandHeadless(t *testing.T) {
 
 func TestDetectModelsNoFabricatedStatic(t *testing.T) {
 	ctx := context.Background()
-	for _, h := range []string{"agy", "omp", "codex", "claude", "dsh"} {
+	for _, h := range []string{"agy", "alex", "omp", "codex", "claude", "dsh"} {
 		ms := DetectModels(ctx, h)
 		t.Logf("%s: %d live models", h, len(ms))
 		for i, m := range ms {

@@ -47,6 +47,7 @@ type LaunchOpts struct {
 
 var known = []Info{
 	{ID: "agy", Name: "Antigravity CLI (agy)", Binary: "agy", Description: "Interactive Antigravity CLI (--prompt-interactive)"},
+	{ID: "alex", Name: "Alex Harness (alex-harness)", Binary: "alex-harness", Description: "Automagik-native Rust harness (Full-Think Qwen4 + Visual QC)"},
 	{ID: "claude", Name: "Claude Code (claude)", Binary: "claude", Description: "Interactive Claude Code CLI"},
 	{ID: "codex", Name: "Codex CLI (codex)", Binary: "codex", Description: "Interactive OpenAI Codex CLI"},
 	{ID: "omp", Name: "Oh-My-Pi (omp)", Binary: "omp", Description: "Interactive omp terminal coding agent"},
@@ -89,6 +90,8 @@ func DefaultEfforts(harnessID string) []string {
 	switch strings.ToLower(strings.TrimSpace(harnessID)) {
 	case "agy":
 		return []string{"low", "medium", "high", "xhigh", "max"}
+	case "alex", "alex-harness":
+		return []string{"off", "low", "medium", "high", "xhigh"}
 	case "omp":
 		return []string{"off", "minimal", "low", "medium", "high", "xhigh", "max", "auto"}
 	case "codex":
@@ -106,6 +109,8 @@ func DetectModels(ctx context.Context, harnessID string) []ModelOption {
 	switch strings.ToLower(strings.TrimSpace(harnessID)) {
 	case "agy":
 		return detectAgyModels(ctx)
+	case "alex", "alex-harness":
+		return detectAlexModels(ctx)
 	case "omp":
 		return detectOmpModels(ctx)
 	case "codex":
@@ -117,6 +122,33 @@ func DetectModels(ctx context.Context, harnessID string) []ModelOption {
 	default:
 		return nil
 	}
+}
+
+func detectAlexModels(ctx context.Context) []ModelOption {
+	bin, err := exec.LookPath("alex-harness")
+	if err != nil {
+		return nil
+	}
+	tctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(tctx, bin, "models").CombinedOutput()
+	if err != nil {
+		return nil
+	}
+	efforts := DefaultEfforts("alex")
+	var models []ModelOption
+	for _, rawLine := range strings.Split(string(out), "\n") {
+		id := strings.TrimSpace(rawLine)
+		if id == "" || strings.Contains(id, " ") || strings.HasPrefix(id, "Error") {
+			continue
+		}
+		models = append(models, ModelOption{
+			ID:      id,
+			Label:   id,
+			Efforts: efforts,
+		})
+	}
+	return models
 }
 
 func detectAgyModels(ctx context.Context) []ModelOption {
@@ -589,6 +621,27 @@ func BuildCommand(opts LaunchOpts) ([]string, error) {
 		}
 		if opts.Prompt != "" {
 			args = append(args, opts.Prompt)
+		}
+		return args, nil
+
+	case "alex", "alex-harness":
+		args := []string{"alex-harness", "run", "--visual-qc"}
+		if opts.Model != "" {
+			args = append(args, "--model", opts.Model)
+		}
+		if opts.Effort != "" {
+			args = append(args, "--thinking", opts.Effort)
+		}
+		if opts.Yolo {
+			args = append(args, "--yolo")
+		}
+		if opts.Headless {
+			args = append(args, "--headless")
+		}
+		if opts.PromptFile != "" {
+			args = append(args, "--prompt-file", opts.PromptFile)
+		} else if opts.Prompt != "" {
+			args = append(args, "-p", opts.Prompt)
 		}
 		return args, nil
 

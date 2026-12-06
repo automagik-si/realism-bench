@@ -19,11 +19,15 @@ Real camera takes compete in the same blind arena, encoded through the exact sam
 # Zero-install via npm (prebuilt native Go binary for Linux & macOS)
 npx realism-bench
 
+# Or install locally from checkout (or via curl) into ~/.local/bin/realism-bench
+./install.sh
+curl -fsSL https://raw.githubusercontent.com/automagik-si/realism-bench/dev/install.sh | bash
+
 # Run all 5 scenes in Suite v1.0 (Standard) or v2.0 (Parallel Swarm Orchestration)
-npx realism-bench run all --suite 2.0 --harness claude --headless
+realism-bench run all --suite 2.0 --harness alex --model alex-swarm --effort high --headless
 ```
 
-Or build from source:
+Or build manually from source:
 
 ```bash
 cd web && npm install && npm run build && cd ..
@@ -61,6 +65,7 @@ realism-bench shot --t 5.0 --offrail left   # render single PNG + console/shader
 realism-bench check                          # run full Zero-Asset + tile determinism + counterfactual gate
 
 # Run non-interactively (stages pinned three@0.187.0 starter + rail.json in ~/.realism-bench/runs/)
+realism-bench run r-rain-window --suite 2.0 --harness alex --model alex-swarm --effort high --yolo --headless
 realism-bench run r-rain-window --suite 2.0 --harness agy --model gemini-3-pro --effort high --yolo
 realism-bench run last-call     --harness custom --cmd 'my-agent --prompt {prompt}'
 
