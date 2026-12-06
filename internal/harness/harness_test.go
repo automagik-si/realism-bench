@@ -2,6 +2,8 @@ package harness
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 )
@@ -129,7 +131,7 @@ func TestBuildCommandHeadless(t *testing.T) {
 
 func TestDetectModelsNoFabricatedStatic(t *testing.T) {
 	ctx := context.Background()
-	for _, h := range []string{"agy", "alex", "omp", "codex", "claude", "dsh"} {
+	for _, h := range []string{"agy", "alex", "omp", "qwen", "codex", "claude", "dsh"} {
 		ms := DetectModels(ctx, h)
 		t.Logf("%s: %d live models", h, len(ms))
 		for i, m := range ms {
@@ -140,5 +142,111 @@ func TestDetectModelsNoFabricatedStatic(t *testing.T) {
 				t.Logf("  [%d] id=%q profile=%q efforts=%v", i, m.ID, m.Profile, m.Efforts)
 			}
 		}
+	}
+}
+
+func TestBuildCommandQwenAndLookupAliases(t *testing.T) {
+	t.Setenv("QWEN_AUTH_TYPE", "")
+
+	// 1. Headless + yolo + model + effort (effort must NOT produce --effort or --thinking)
+	argv, err := BuildCommand(LaunchOpts{
+		Harness:  "qwen",
+		Model:    "Qwen/Qwen4-35B-A3B",
+		Effort:   "high",
+		Yolo:     true,
+		Headless: true,
+		Prompt:   "Build r-rain-window",
+	})
+	if err != nil {
+		t.Fatalf("qwen headless BuildCommand: %v", err)
+	}
+	wantHeadless := []string{"qwen", "--auth-type", "openai", "--model", "Qwen/Qwen4-35B-A3B", "--approval-mode", "yolo", "-p", "Build r-rain-window"}
+	if !slices.Equal(argv, wantHeadless) {
+		t.Fatalf("qwen headless got %v, want %v", argv, wantHeadless)
+	}
+
+	// 2. Interactive + yolo via qwen-code alias
+	argv, err = BuildCommand(LaunchOpts{
+		Harness:  "qwen-code",
+		Model:    "local-qwen",
+		Effort:   "xhigh",
+		Yolo:     true,
+		Headless: false,
+		Prompt:   "Build dusk-regatta",
+	})
+	if err != nil {
+		t.Fatalf("qwen-code interactive BuildCommand: %v", err)
+	}
+	wantInteractive := []string{"qwen", "--auth-type", "openai", "--model", "local-qwen", "--approval-mode", "yolo", "-i", "Build dusk-regatta"}
+	if !slices.Equal(argv, wantInteractive) {
+		t.Fatalf("qwen-code interactive got %v, want %v", argv, wantInteractive)
+	}
+
+	// 3. QWEN_AUTH_TYPE override
+	t.Setenv("QWEN_AUTH_TYPE", "qwen-oauth")
+	argv, err = BuildCommand(LaunchOpts{
+		Harness:  "qwen",
+		Headless: true,
+		Prompt:   "hi",
+	})
+	if err != nil {
+		t.Fatalf("qwen auth override BuildCommand: %v", err)
+	}
+	wantOverride := []string{"qwen", "--auth-type", "qwen-oauth", "-p", "hi"}
+	if !slices.Equal(argv, wantOverride) {
+		t.Fatalf("qwen auth override got %v, want %v", argv, wantOverride)
+	}
+
+	// 4. Lookup normalizes aliases
+	if info, ok := Lookup("qwen-code"); !ok || info.ID != "qwen" || info.Binary != "qwen" {
+		t.Fatalf("Lookup(qwen-code) = (%+v, %v), want ID=qwen", info, ok)
+	}
+	if info, ok := Lookup("alex-harness"); !ok || info.ID != "alex" || info.Binary != "alex-harness" {
+		t.Fatalf("Lookup(alex-harness) = (%+v, %v), want ID=alex", info, ok)
+	}
+}
+
+func TestDetectQwenModels(t *testing.T) {
+	tmp := t.TempDir()
+	settingsPath := filepath.Join(tmp, "settings.json")
+	settingsJSON := `{
+  "modelProviders": {
+    "openai": [
+      {"id": "Qwen/Qwen4-35B-A3B", "name": "Qwen4 35B Local", "baseUrl": "http://127.0.0.1:8000/v1"},
+      {"id": "Qwen/Qwen4-Coder", "name": "Qwen4 Coder", "baseUrl": "http://localhost:8001/v1"},
+      {"id": "Qwen/Qwen4-35B-A3B", "name": "Duplicate Entry"}
+    ]
+  },
+  "model": {
+    "name": "Qwen/Qwen4-Default"
+  }
+}`
+	if err := os.WriteFile(settingsPath, []byte(settingsJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("QWEN_SETTINGS_PATH", settingsPath)
+	t.Setenv("OPENAI_MODEL", "Qwen/Qwen4-EnvOverride")
+
+	got := DetectModels(context.Background(), "qwen-code")
+	wantIDs := []string{
+		"Qwen/Qwen4-35B-A3B",
+		"Qwen/Qwen4-Coder",
+		"Qwen/Qwen4-Default",
+		"Qwen/Qwen4-EnvOverride",
+	}
+	if len(got) != len(wantIDs) {
+		t.Fatalf("DetectModels(qwen-code) returned %d models (%+v), want %d", len(got), got, len(wantIDs))
+	}
+	for i, id := range wantIDs {
+		if got[i].ID != id {
+			t.Fatalf("model[%d].ID = %q, want %q", i, got[i].ID, id)
+		}
+	}
+
+	// Clean fallback when settings file does not exist and OPENAI_MODEL is unset.
+	t.Setenv("QWEN_SETTINGS_PATH", filepath.Join(tmp, "missing.json"))
+	t.Setenv("OPENAI_MODEL", "")
+	if empty := DetectModels(context.Background(), "qwen"); len(empty) != 0 {
+		t.Fatalf("expected empty model list for missing settings, got %+v", empty)
 	}
 }

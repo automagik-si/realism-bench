@@ -66,6 +66,7 @@ realism-bench check                          # run full Zero-Asset + tile determ
 
 # Run non-interactively (stages pinned three@0.187.0 starter + rail.json in ~/.realism-bench/runs/)
 realism-bench run r-rain-window --suite 2.0 --harness alex --model alex-swarm --effort high --yolo --headless
+realism-bench run r-rain-window --suite 2.0 --harness qwen --model Qwen/Qwen4-35B-A3B --yolo --headless
 realism-bench run r-rain-window --suite 2.0 --harness agy --model gemini-3-pro --effort high --yolo
 realism-bench run last-call     --harness custom --cmd 'my-agent --prompt {prompt}'
 

@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -366,15 +367,20 @@ func DetectLocalEndpoint(opts TelemetryOpts) (bool, string) {
 	h := strings.ToLower(strings.TrimSpace(opts.Harness))
 	m := strings.ToLower(strings.TrimSpace(opts.Model))
 	if strings.HasPrefix(m, "local/") || strings.HasPrefix(m, "ollama/") || strings.HasPrefix(m, "vllm/") || strings.HasPrefix(m, "mlx/") || strings.HasPrefix(m, "lmstudio/") {
-		// Also try to discover omp baseUrl if omp profile is set
+		// Also try to discover harness baseUrl for local metrics scraping
 		if h == "alex" || h == "alex-harness" {
-		if baseURL := strings.TrimSpace(os.Getenv("ALEX_BASE_URL")); baseURL != "" && isLocalBaseURL(baseURL) {
-			return true, deriveMetricsURL(baseURL)
+			if baseURL := strings.TrimSpace(os.Getenv("ALEX_BASE_URL")); baseURL != "" && isLocalBaseURL(baseURL) {
+				return true, deriveMetricsURL(baseURL)
+			}
 		}
-	}
-	if h == "omp" && opts.Profile != "" {
+		if h == "omp" && opts.Profile != "" {
 			if baseURL, ok := findOmpProfileBaseURL(opts.Profile); ok && isLocalBaseURL(baseURL) {
 				return true, deriveMetricsURL(baseURL)
+			}
+		}
+		if h == "qwen" || h == "qwen-code" {
+			if mURL, ok := detectQwenLocalMetricsURL(opts.Model); ok {
+				return true, mURL
 			}
 		}
 		return true, ""
@@ -387,6 +393,11 @@ func DetectLocalEndpoint(opts TelemetryOpts) (bool, string) {
 	if h == "omp" && opts.Profile != "" {
 		if baseURL, ok := findOmpProfileBaseURL(opts.Profile); ok && isLocalBaseURL(baseURL) {
 			return true, deriveMetricsURL(baseURL)
+		}
+	}
+	if h == "qwen" || h == "qwen-code" {
+		if mURL, ok := detectQwenLocalMetricsURL(opts.Model); ok {
+			return true, mURL
 		}
 	}
 	return false, ""
@@ -410,6 +421,92 @@ func findOmpProfileBaseURL(profile string) (string, bool) {
 			if v != "" {
 				return v, true
 			}
+		}
+	}
+	return "", false
+}
+
+func qwenHomeDir() (string, error) {
+	if v := strings.TrimSpace(os.Getenv("QWEN_HOME")); v != "" {
+		return v, nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, ".qwen"), nil
+}
+
+func detectQwenLocalMetricsURL(model string) (string, bool) {
+	if baseURL := strings.TrimSpace(os.Getenv("OPENAI_BASE_URL")); baseURL != "" {
+		if isLocalBaseURL(baseURL) {
+			return deriveMetricsURL(baseURL), true
+		}
+	}
+	if baseURL, ok := findQwenSettingsBaseURL(model); ok && isLocalBaseURL(baseURL) {
+		return deriveMetricsURL(baseURL), true
+	}
+	return "", false
+}
+
+func findQwenSettingsBaseURL(model string) (string, bool) {
+	settingsPath := strings.TrimSpace(os.Getenv("QWEN_SETTINGS_PATH"))
+	if settingsPath == "" {
+		qh, err := qwenHomeDir()
+		if err != nil {
+			return "", false
+		}
+		settingsPath = filepath.Join(qh, "settings.json")
+	}
+	raw, err := os.ReadFile(settingsPath)
+	if err != nil {
+		return "", false
+	}
+	var cfg struct {
+		ModelProviders struct {
+			OpenAI []struct {
+				ID           string `json:"id"`
+				BaseURL      string `json:"baseUrl"`
+				BaseURLSnake string `json:"base_url"`
+			} `json:"openai"`
+		} `json:"modelProviders"`
+	}
+	if json.Unmarshal(raw, &cfg) != nil {
+		return "", false
+	}
+	entries := cfg.ModelProviders.OpenAI
+	if len(entries) == 0 {
+		return "", false
+	}
+	entryURL := func(i int) string {
+		if u := strings.TrimSpace(entries[i].BaseURL); u != "" {
+			return u
+		}
+		return strings.TrimSpace(entries[i].BaseURLSnake)
+	}
+	want := strings.TrimSpace(model)
+	if want != "" {
+		for i, e := range entries {
+			if strings.TrimSpace(e.ID) == want {
+				if u := entryURL(i); u != "" {
+					return u, true
+				}
+			}
+		}
+		// Fallback when opts.Model carries a "local/" prefix while settings.json stores the bare ID.
+		if trimmed := strings.TrimPrefix(want, "local/"); trimmed != want {
+			for i, e := range entries {
+				if strings.TrimSpace(e.ID) == trimmed {
+					if u := entryURL(i); u != "" {
+						return u, true
+					}
+				}
+			}
+		}
+	}
+	if want == "" || len(entries) == 1 {
+		if u := entryURL(0); u != "" {
+			return u, true
 		}
 	}
 	return "", false
@@ -532,6 +629,8 @@ func CollectUsage(opts TelemetryOpts, startedAt, endedAt time.Time, isLocal bool
 		u = parseAlexSessionUsage(opts.WorkDir, startedAt, endedAt)
 	case "omp":
 		u = parseOmpSessionUsage(opts.Profile, opts.WorkDir, startedAt, endedAt)
+	case "qwen", "qwen-code":
+		u = parseQwenSessionUsage(opts.WorkDir, startedAt, endedAt)
 	case "claude":
 		u = parseClaudeSessionUsage(opts.WorkDir, startedAt, endedAt)
 	case "codex":
@@ -1077,6 +1176,192 @@ func encodeClaudeDir(workDir string) string {
 	return strings.ReplaceAll(clean, ".", "-")
 }
 
+// encodeQwenDir encodes workDir to Qwen Code's ~/.qwen/projects/<encoded>/ directory naming
+// by replacing every rune outside [A-Za-z0-9-] with '-'.
+func encodeQwenDir(workDir string) string {
+	clean := filepath.Clean(workDir)
+	var b strings.Builder
+	b.Grow(len(clean))
+	for _, r := range clean {
+		if (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('-')
+		}
+	}
+	return b.String()
+}
+
+// findQwenSessionFiles locates top-level Qwen Code chat JSONL files and nested subagent JSONL
+// files under ~/.qwen/projects/<encoded>/ created/modified during [startedAt, endedAt].
+func findQwenSessionFiles(workDir string, startedAt, endedAt time.Time) (topFiles, subagentFiles []string) {
+	if strings.TrimSpace(workDir) == "" {
+		return nil, nil
+	}
+	qh, err := qwenHomeDir()
+	if err != nil {
+		return nil, nil
+	}
+	base := filepath.Join(qh, "projects")
+	cleanWork := filepath.Clean(workDir)
+	encoded := encodeQwenDir(cleanWork)
+
+	candidates, _ := filepath.Glob(filepath.Join(base, encoded, "chats", "*.jsonl"))
+	if len(candidates) == 0 {
+		runDir := filepath.Dir(cleanWork)
+		runSlug := filepath.Base(runDir)
+		taskSlug := filepath.Base(filepath.Dir(runDir))
+		if taskSlug != "" && taskSlug != "." && taskSlug != "/" && runSlug != "" && runSlug != "." && runSlug != "/" {
+			candidates, _ = filepath.Glob(filepath.Join(base, "*"+taskSlug+"-"+runSlug+"*", "chats", "*.jsonl"))
+		}
+		if len(candidates) == 0 && runSlug != "" && runSlug != "." && runSlug != "/" {
+			candidates, _ = filepath.Glob(filepath.Join(base, "*"+runSlug+"*", "chats", "*.jsonl"))
+		}
+	}
+	sort.Strings(candidates)
+
+	winStart := startedAt.Add(-10 * time.Second)
+	winEnd := endedAt.Add(30 * time.Second)
+	seenTop := map[string]bool{}
+	seenSub := map[string]bool{}
+	for _, fp := range candidates {
+		if seenTop[fp] || !strings.HasSuffix(fp, ".jsonl") {
+			continue
+		}
+		st, err := os.Stat(fp)
+		if err != nil || st.IsDir() || st.ModTime().Before(winStart) || st.ModTime().After(winEnd) {
+			continue
+		}
+		if !qwenSessionMatchesCWD(fp, cleanWork) {
+			continue
+		}
+		seenTop[fp] = true
+		topFiles = append(topFiles, fp)
+
+		chatsDir := filepath.Dir(fp)
+		projDir := filepath.Dir(chatsDir)
+		sid := strings.TrimSuffix(filepath.Base(fp), ".jsonl")
+		subDir := filepath.Join(projDir, "subagents", sid)
+		if entries, err := os.ReadDir(subDir); err == nil {
+			for _, e := range entries {
+				if e.IsDir() || !strings.HasSuffix(e.Name(), ".jsonl") {
+					continue
+				}
+				sf := filepath.Join(subDir, e.Name())
+				if !seenSub[sf] {
+					seenSub[sf] = true
+					subagentFiles = append(subagentFiles, sf)
+				}
+			}
+		}
+	}
+	sort.Strings(subagentFiles)
+	return topFiles, subagentFiles
+}
+
+func qwenSessionMatchesCWD(fp, cleanWork string) bool {
+	f, err := os.Open(fp)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	for sc.Scan() {
+		var rec struct {
+			CWD string `json:"cwd"`
+		}
+		if json.Unmarshal(sc.Bytes(), &rec) != nil {
+			continue
+		}
+		if strings.TrimSpace(rec.CWD) != "" {
+			return filepath.Clean(rec.CWD) == cleanWork
+		}
+	}
+	return true
+}
+
+// parseQwenSessionUsage reads Qwen Code assistant usageMetadata across top-level and subagent
+// JSONL files, deduplicating by uuid and avoiding cached-token double counting.
+func parseQwenSessionUsage(workDir string, startedAt, endedAt time.Time) *runstore.UsageInfo {
+	topFiles, subFiles := findQwenSessionFiles(workDir, startedAt, endedAt)
+	allFiles := append(append([]string{}, topFiles...), subFiles...)
+	if len(allFiles) == 0 {
+		return nil
+	}
+
+	type qwenUsage struct {
+		PromptTokenCount        int64 `json:"promptTokenCount"`
+		CandidatesTokenCount    int64 `json:"candidatesTokenCount"`
+		ThoughtsTokenCount      int64 `json:"thoughtsTokenCount"`
+		CachedContentTokenCount int64 `json:"cachedContentTokenCount"`
+		TotalTokenCount         int64 `json:"totalTokenCount"`
+	}
+
+	var out runstore.UsageInfo
+	matched := false
+	seenUUID := map[string]bool{}
+	for _, fp := range allFiles {
+		f, err := os.Open(fp)
+		if err != nil {
+			continue
+		}
+		sc := bufio.NewScanner(f)
+		sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
+		for sc.Scan() {
+			var rec struct {
+				Type          string     `json:"type"`
+				UUID          string     `json:"uuid"`
+				UsageMetadata *qwenUsage `json:"usageMetadata"`
+				Message       struct {
+					UsageMetadata *qwenUsage `json:"usageMetadata"`
+				} `json:"message"`
+			}
+			if json.Unmarshal(sc.Bytes(), &rec) != nil {
+				continue
+			}
+			if rec.Type != "assistant" {
+				continue
+			}
+			u := rec.UsageMetadata
+			if u == nil {
+				u = rec.Message.UsageMetadata
+			}
+			if u == nil {
+				continue
+			}
+			if u.PromptTokenCount == 0 && u.CandidatesTokenCount == 0 && u.ThoughtsTokenCount == 0 && u.CachedContentTokenCount == 0 && u.TotalTokenCount == 0 {
+				continue
+			}
+			if rec.UUID != "" {
+				if seenUUID[rec.UUID] {
+					continue
+				}
+				seenUUID[rec.UUID] = true
+			}
+			matched = true
+			cached := u.CachedContentTokenCount
+			if cached < 0 {
+				cached = 0
+			}
+			uncached := u.PromptTokenCount - cached
+			if uncached < 0 {
+				uncached = 0
+			}
+			out.InputTokens += uncached
+			out.CachedInputTokens += cached
+			out.OutputTokens += u.CandidatesTokenCount
+			out.ReasoningTokens += u.ThoughtsTokenCount
+		}
+		_ = f.Close()
+	}
+	if !matched {
+		return nil
+	}
+	out.TotalTokens = out.InputTokens + out.CachedInputTokens + out.OutputTokens
+	return &out
+}
+
 // EstimateCloudCostUSD computes an estimated API USD cost from token counts using published
 // list prices ($ per 1M tokens, aligned with worthit core/prices.json) when a harness
 // reports tokens without a direct dollar total.
@@ -1169,6 +1454,8 @@ func CollectOrchestration(opts TelemetryOpts, startedAt, endedAt time.Time, wall
 	case "omp":
 		top, sub := findOmpSessionFiles(opts.Profile, opts.WorkDir, startedAt, endedAt)
 		out = parseOmpOrchestrationFiles(top, sub)
+	case "qwen", "qwen-code":
+		out = parseQwenOrchestration(opts.WorkDir, startedAt, endedAt)
 	case "claude":
 		out = parseClaudeOrchestration(opts.WorkDir, startedAt, endedAt)
 	case "codex":
@@ -1306,6 +1593,111 @@ func parseOmpOrchestrationFiles(topFiles, subFiles []string) *runstore.Orchestra
 			inTurn := 0
 			for _, c := range rec.Message.Content {
 				if c.Type == "toolCall" {
+					inTurn++
+					out.ToolCallsTotal++
+				}
+			}
+			if inTurn >= 2 {
+				out.ParallelToolBatches++
+			}
+		}
+		_ = f.Close()
+	}
+
+	if len(subFiles) > out.SubagentsSpawned {
+		out.SubagentsSpawned = len(subFiles)
+		if out.MaxParallelSubagents == 0 {
+			out.MaxParallelSubagents = 1
+		}
+	}
+	return &out
+}
+
+func parseQwenOrchestration(workDir string, startedAt, endedAt time.Time) *runstore.OrchestrationInfo {
+	topFiles, subFiles := findQwenSessionFiles(workDir, startedAt, endedAt)
+	if len(topFiles) == 0 && len(subFiles) == 0 {
+		return nil
+	}
+	out := runstore.OrchestrationInfo{Source: "qwen"}
+	seenUUID := map[string]bool{}
+
+	type qwenRecord struct {
+		Type    string `json:"type"`
+		UUID    string `json:"uuid"`
+		Message struct {
+			Parts []struct {
+				FunctionCall *struct {
+					Name string          `json:"name"`
+					Args json.RawMessage `json:"args"`
+				} `json:"functionCall"`
+			} `json:"parts"`
+		} `json:"message"`
+	}
+
+	for _, fp := range topFiles {
+		f, err := os.Open(fp)
+		if err != nil {
+			continue
+		}
+		sc := bufio.NewScanner(f)
+		sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
+		for sc.Scan() {
+			var rec qwenRecord
+			if json.Unmarshal(sc.Bytes(), &rec) != nil || rec.Type != "assistant" {
+				continue
+			}
+			if rec.UUID != "" {
+				if seenUUID[rec.UUID] {
+					continue
+				}
+				seenUUID[rec.UUID] = true
+			}
+			toolCallsInTurn := 0
+			subagentsInTurn := 0
+			for _, part := range rec.Message.Parts {
+				if part.FunctionCall == nil {
+					continue
+				}
+				toolCallsInTurn++
+				out.ToolCallsTotal++
+				if isSubagentToolName(part.FunctionCall.Name) {
+					subagentsInTurn++
+				}
+			}
+			if subagentsInTurn > 0 {
+				out.SubagentsSpawned += subagentsInTurn
+				if subagentsInTurn > out.MaxParallelSubagents {
+					out.MaxParallelSubagents = subagentsInTurn
+				}
+			}
+			if toolCallsInTurn >= 2 || subagentsInTurn >= 2 {
+				out.ParallelToolBatches++
+			}
+		}
+		_ = f.Close()
+	}
+
+	for _, fp := range subFiles {
+		f, err := os.Open(fp)
+		if err != nil {
+			continue
+		}
+		sc := bufio.NewScanner(f)
+		sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
+		for sc.Scan() {
+			var rec qwenRecord
+			if json.Unmarshal(sc.Bytes(), &rec) != nil || rec.Type != "assistant" {
+				continue
+			}
+			if rec.UUID != "" {
+				if seenUUID[rec.UUID] {
+					continue
+				}
+				seenUUID[rec.UUID] = true
+			}
+			inTurn := 0
+			for _, part := range rec.Message.Parts {
+				if part.FunctionCall != nil {
 					inTurn++
 					out.ToolCallsTotal++
 				}

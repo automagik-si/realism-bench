@@ -242,3 +242,150 @@ func TestAlexHarnessSessionTelemetry(t *testing.T) {
 		t.Fatalf("unexpected alex orchestration: %+v", o)
 	}
 }
+
+func TestQwenSessionTelemetryAndLocalEndpoint(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("QWEN_HOME", "")
+	t.Setenv("QWEN_SETTINGS_PATH", "")
+	t.Setenv("OPENAI_BASE_URL", "")
+	t.Setenv("REALISM_BENCH_METRICS_URL", "")
+	t.Setenv("REALISM_BENCH_VLLM_METRICS", "")
+
+	// 1. Write synthetic ~/.qwen/settings.json with local baseUrl.
+	qwenDir := filepath.Join(home, ".qwen")
+	if err := os.MkdirAll(qwenDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	settings := `{
+  "modelProviders": {
+    "openai": [
+      {"id": "Qwen/Qwen4-35B-A3B", "name": "Local Qwen4", "baseUrl": "http://127.0.0.1:8000/v1"},
+      {"id": "cloud-model", "name": "Remote Model", "baseUrl": "https://api.example.com/v1"}
+    ]
+  }
+}`
+	if err := os.WriteFile(filepath.Join(qwenDir, "settings.json"), []byte(settings), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify DetectLocalEndpoint via settings.json (direct and local/ prefixed).
+	isLoc, mURL := DetectLocalEndpoint(TelemetryOpts{Harness: "qwen", Model: "Qwen/Qwen4-35B-A3B"})
+	if !isLoc || mURL != "http://127.0.0.1:8000/metrics" {
+		t.Fatalf("DetectLocalEndpoint(settings local) = (%v, %q), want (true, http://127.0.0.1:8000/metrics)", isLoc, mURL)
+	}
+	isLoc, mURL = DetectLocalEndpoint(TelemetryOpts{Harness: "qwen-code", Model: "local/Qwen/Qwen4-35B-A3B"})
+	if !isLoc || mURL != "http://127.0.0.1:8000/metrics" {
+		t.Fatalf("DetectLocalEndpoint(local/ prefix) = (%v, %q), want (true, http://127.0.0.1:8000/metrics)", isLoc, mURL)
+	}
+	isLoc, mURL = DetectLocalEndpoint(TelemetryOpts{Harness: "qwen", Model: "cloud-model"})
+	if isLoc || mURL != "" {
+		t.Fatalf("DetectLocalEndpoint(remote model) = (%v, %q), want (false, \"\")", isLoc, mURL)
+	}
+
+	// Verify OPENAI_BASE_URL takes precedence when set to a local endpoint.
+	t.Setenv("OPENAI_BASE_URL", "http://localhost:9000/v1/")
+	isLoc, mURL = DetectLocalEndpoint(TelemetryOpts{Harness: "qwen", Model: "cloud-model"})
+	if !isLoc || mURL != "http://localhost:9000/metrics" {
+		t.Fatalf("DetectLocalEndpoint(OPENAI_BASE_URL) = (%v, %q), want (true, http://localhost:9000/metrics)", isLoc, mURL)
+	}
+
+	// 2. Build synthetic Qwen Code project chat + subagent logs.
+	workDir := filepath.Join(home, ".realism-bench", "runs", "r-rain-window", "20261206-120000_qwen_model", "workspace")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	encoded := encodeQwenDir(workDir)
+	if encoded == "" || filepath.Base(encoded) != encoded {
+		t.Fatalf("unexpected encodeQwenDir(%q) = %q", workDir, encoded)
+	}
+	projDir := filepath.Join(qwenDir, "projects", encoded)
+	chatsDir := filepath.Join(projDir, "chats")
+	subDir := filepath.Join(projDir, "subagents", "sess-1")
+	if err := os.MkdirAll(chatsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Top-level chat JSONL:
+	// - Turn 1 (uuid u1): promptTokenCount=1000 (cached=400 -> uncached=600), candidates=200, thoughts=50, total=1200.
+	//   Calls 2 parallel subagents ("agent", "agent").
+	// - Duplicate record with same uuid u1 (must be deduplicated!).
+	// - Turn 2 (uuid u2): promptTokenCount=1500 (cached=1000 -> uncached=500), candidates=300, thoughts=70, total=1800.
+	//   Calls 2 parallel tools ("read_file", "write_file").
+	topChat := filepath.Join(chatsDir, "sess-1.jsonl")
+	topLines := fmt.Sprintf(
+		`{"type":"user","uuid":"u0","cwd":%q,"message":{"role":"user","parts":[{"text":"Build scene"}]}}`+"\n"+
+			`{"type":"assistant","uuid":"u1","cwd":%q,"message":{"role":"model","parts":[{"functionCall":{"name":"agent","args":{"task":"rain"}}},{"functionCall":{"name":"agent","args":{"task":"neon"}}}]},"usageMetadata":{"promptTokenCount":1000,"candidatesTokenCount":200,"thoughtsTokenCount":50,"cachedContentTokenCount":400,"totalTokenCount":1200}}`+"\n"+
+			`{"type":"assistant","uuid":"u1","cwd":%q,"message":{"role":"model","parts":[{"functionCall":{"name":"agent","args":{"task":"rain"}}},{"functionCall":{"name":"agent","args":{"task":"neon"}}}]},"usageMetadata":{"promptTokenCount":1000,"candidatesTokenCount":200,"thoughtsTokenCount":50,"cachedContentTokenCount":400,"totalTokenCount":1200}}`+"\n"+
+			`{"type":"assistant","uuid":"u2","cwd":%q,"message":{"role":"model","parts":[{"functionCall":{"name":"read_file","args":{}}},{"functionCall":{"name":"write_file","args":{}}}]},"usageMetadata":{"promptTokenCount":1500,"candidatesTokenCount":300,"thoughtsTokenCount":70,"cachedContentTokenCount":1000,"totalTokenCount":1800}}`+"\n",
+		workDir, workDir, workDir, workDir,
+	)
+	if err := os.WriteFile(topChat, []byte(topLines), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Another chat in the same project dir with a DIFFERENT cwd (must be excluded!).
+	otherChat := filepath.Join(chatsDir, "sess-other.jsonl")
+	if err := os.WriteFile(otherChat, []byte(
+		`{"type":"assistant","uuid":"u-other","cwd":"/some/other/workspace","message":{"role":"model","parts":[{"functionCall":{"name":"agent","args":{}}}]},"usageMetadata":{"promptTokenCount":99999,"candidatesTokenCount":9999,"thoughtsTokenCount":999,"cachedContentTokenCount":0,"totalTokenCount":109998}}`+"\n",
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Subagent valid .jsonl file:
+	// - Turn 1 (uuid s1): promptTokenCount=500 (cached=200 -> uncached=300), candidates=100, thoughts=30, total=600.
+	//   Calls 2 parallel tools ("read_file", "edit").
+	subJSONL := filepath.Join(subDir, "agent-1.jsonl")
+	if err := os.WriteFile(subJSONL, []byte(
+		`{"type":"assistant","uuid":"s1","message":{"role":"model","parts":[{"functionCall":{"name":"read_file","args":{}}},{"functionCall":{"name":"edit","args":{}}}]},"usageMetadata":{"promptTokenCount":500,"candidatesTokenCount":100,"thoughtsTokenCount":30,"cachedContentTokenCount":200,"totalTokenCount":600}}`+"\n",
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Subagent .jsonl.stream and .meta.json files (MUST be strictly ignored!).
+	if err := os.WriteFile(filepath.Join(subDir, "agent-1.jsonl.stream"), []byte(
+		`{"type":"assistant","uuid":"s-stream","message":{"role":"model","parts":[{"functionCall":{"name":"write","args":{}}}]},"usageMetadata":{"promptTokenCount":50000,"candidatesTokenCount":5000,"thoughtsTokenCount":500,"cachedContentTokenCount":0,"totalTokenCount":55000}}`+"\n",
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subDir, "agent-1.meta.json"), []byte(`{"id":"agent-1"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now()
+	opts := TelemetryOpts{Harness: "qwen", Model: "Qwen/Qwen4-35B-A3B", WorkDir: workDir}
+
+	// Expected usage totals:
+	// uncached input: (1000-400) + (1500-1000) + (500-200) = 600 + 500 + 300 = 1400
+	// cached input:   400 + 1000 + 200 = 1600
+	// output:         200 + 300 + 100 = 600
+	// reasoning:      50 + 70 + 30 = 150
+	// total:          1400 + 1600 + 600 = 3600 (matches 1200 + 1800 + 600 with zero double-counting!)
+	u := CollectUsage(opts, now.Add(-time.Minute), now.Add(time.Minute), true, vllmSnapshot{}, vllmSnapshot{}, nil)
+	if u == nil {
+		t.Fatal("expected non-nil qwen UsageInfo")
+	}
+	if u.InputTokens != 1400 || u.CachedInputTokens != 1600 || u.OutputTokens != 600 || u.ReasoningTokens != 150 || u.TotalTokens != 3600 {
+		t.Fatalf("unexpected qwen usage: %+v (want in=1400 cached=1600 out=600 reasoning=150 total=3600)", u)
+	}
+	if !u.IsLocal {
+		t.Fatalf("expected IsLocal=true on qwen usage")
+	}
+
+	// Expected orchestration totals:
+	// Source: "qwen"
+	// SubagentsSpawned: 2 (2 agent calls in turn 1; len(subFiles)=1)
+	// MaxParallelSubagents: 2
+	// ParallelToolBatches: 3 (top turn 1: 2 agents, top turn 2: 2 tools, sub turn 1: 2 tools)
+	// ToolCallsTotal: 6 (2 + 2 + 2)
+	o := CollectOrchestration(opts, now.Add(-time.Minute), now.Add(time.Minute), 10.0, u, "2.0", 1)
+	if o == nil {
+		t.Fatal("expected non-nil qwen OrchestrationInfo")
+	}
+	if o.Source != "qwen" || o.SubagentsSpawned != 2 || o.MaxParallelSubagents != 2 || o.ParallelToolBatches != 3 || o.ToolCallsTotal != 6 {
+		t.Fatalf("unexpected qwen orchestration: %+v", o)
+	}
+}

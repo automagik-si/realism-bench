@@ -51,6 +51,7 @@ var known = []Info{
 	{ID: "claude", Name: "Claude Code (claude)", Binary: "claude", Description: "Interactive Claude Code CLI"},
 	{ID: "codex", Name: "Codex CLI (codex)", Binary: "codex", Description: "Interactive OpenAI Codex CLI"},
 	{ID: "omp", Name: "Oh-My-Pi (omp)", Binary: "omp", Description: "Interactive omp terminal coding agent"},
+	{ID: "qwen", Name: "Qwen Code (qwen)", Binary: "qwen", Description: "Official Qwen Code CLI (--approval-mode yolo)"},
 	{ID: "dsh", Name: "Automagik / DSH (dsh)", Binary: "dsh", Description: "Automagik DSH harness"},
 	{ID: "gemini", Name: "Gemini CLI (gemini)", Binary: "gemini", Description: "Interactive Gemini CLI"},
 }
@@ -77,6 +78,12 @@ func Detect() []Info {
 
 func Lookup(id string) (Info, bool) {
 	id = strings.ToLower(strings.TrimSpace(id))
+	switch id {
+	case "qwen-code":
+		id = "qwen"
+	case "alex-harness":
+		id = "alex"
+	}
 	for _, k := range Detect() {
 		if k.ID == id {
 			return k, true
@@ -113,6 +120,8 @@ func DetectModels(ctx context.Context, harnessID string) []ModelOption {
 		return detectAlexModels(ctx)
 	case "omp":
 		return detectOmpModels(ctx)
+	case "qwen", "qwen-code":
+		return detectQwenModels()
 	case "codex":
 		return detectCodexModels()
 	case "claude":
@@ -500,6 +509,71 @@ func detectClaudeModels() []ModelOption {
 	return out
 }
 
+// detectQwenModels reads configured models from ~/.qwen/settings.json (or QWEN_SETTINGS_PATH)
+// and OPENAI_MODEL without inventing static/hardcoded model versions.
+func detectQwenModels() []ModelOption {
+	seen := map[string]bool{}
+	var out []ModelOption
+	add := func(id, name string) {
+		id = strings.TrimSpace(id)
+		if id == "" || seen[id] {
+			return
+		}
+		seen[id] = true
+		name = strings.TrimSpace(name)
+		label := id
+		if name != "" && name != id {
+			label = fmt.Sprintf("%-28s  %s", name, id)
+		}
+		out = append(out, ModelOption{ID: id, Label: label})
+	}
+
+	settingsPath := strings.TrimSpace(os.Getenv("QWEN_SETTINGS_PATH"))
+	if settingsPath == "" {
+		if qwenHome := strings.TrimSpace(os.Getenv("QWEN_HOME")); qwenHome != "" {
+			settingsPath = filepath.Join(qwenHome, "settings.json")
+		} else if home, err := os.UserHomeDir(); err == nil {
+			settingsPath = filepath.Join(home, ".qwen", "settings.json")
+		}
+	}
+	if settingsPath != "" {
+		if raw, err := os.ReadFile(settingsPath); err == nil {
+			var cfg struct {
+				ModelProviders struct {
+					OpenAI []struct {
+						ID   string `json:"id"`
+						Name string `json:"name"`
+					} `json:"openai"`
+				} `json:"modelProviders"`
+				Model json.RawMessage `json:"model"`
+			}
+			if json.Unmarshal(raw, &cfg) == nil {
+				for _, m := range cfg.ModelProviders.OpenAI {
+					add(m.ID, m.Name)
+				}
+				if len(cfg.Model) > 0 {
+					var mObj struct {
+						Name string `json:"name"`
+					}
+					if json.Unmarshal(cfg.Model, &mObj) == nil && mObj.Name != "" {
+						add(mObj.Name, "")
+					} else {
+						var mStr string
+						if json.Unmarshal(cfg.Model, &mStr) == nil && mStr != "" {
+							add(mStr, "")
+						}
+					}
+				}
+			}
+		}
+	}
+
+	if envModel := strings.TrimSpace(os.Getenv("OPENAI_MODEL")); envModel != "" {
+		add(envModel, "")
+	}
+	return out
+}
+
 func detectDshProfiles() []ModelOption {
 	var out []ModelOption
 	seen := map[string]bool{}
@@ -698,6 +772,28 @@ func BuildCommand(opts LaunchOpts) ([]string, error) {
 		}
 		if opts.Yolo {
 			args = append(args, "--yolo")
+		}
+		if opts.Prompt != "" {
+			if opts.Headless {
+				args = append(args, "-p", opts.Prompt)
+			} else {
+				args = append(args, "-i", opts.Prompt)
+			}
+		}
+		return args, nil
+
+	case "qwen", "qwen-code":
+		args := []string{"qwen"}
+		authType := strings.TrimSpace(os.Getenv("QWEN_AUTH_TYPE"))
+		if authType == "" {
+			authType = "openai"
+		}
+		args = append(args, "--auth-type", authType)
+		if opts.Model != "" {
+			args = append(args, "--model", opts.Model)
+		}
+		if opts.Yolo {
+			args = append(args, "--approval-mode", "yolo")
 		}
 		if opts.Prompt != "" {
 			if opts.Headless {

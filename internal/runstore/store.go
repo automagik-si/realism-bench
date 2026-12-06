@@ -65,7 +65,7 @@ type OrchestrationInfo struct {
 	ToolCallsTotal       int     `json:"tool_calls_total,omitempty"`
 	ModularFilesCreated  int     `json:"modular_files_created,omitempty"`
 	EffectiveTokPerSec   float64 `json:"effective_tok_per_s,omitempty"`
-	Source               string  `json:"source,omitempty"` // "omp" | "claude" | "codex" | "agy" | "workspace"
+	Source               string  `json:"source,omitempty"` // "omp" | "claude" | "codex" | "agy" | "alex" | "qwen" | "workspace"
 }
 
 // RecipeInfo records the exact reproducible inference stack (engine, quant, KV cache,
