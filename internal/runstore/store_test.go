@@ -5,7 +5,6 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -923,10 +922,10 @@ func TestRunDirReservationReturnsLookupErrors(t *testing.T) {
 	newDir := func(task string) func() error {
 		return func() error { _, _, err := st.NewRunDir(task, "omp", "m"); return err }
 	}
-	if err := within("ReserveStagingRunDir(locked)", reserve("locked")); err == nil || (runtime.GOOS != "js" && !errors.Is(err, os.ErrPermission)) {
+	if err := within("ReserveStagingRunDir(locked)", reserve("locked")); err == nil || !errors.Is(err, os.ErrPermission) {
 		t.Fatalf("ReserveStagingRunDir on an inaccessible task folder: %v, want permission error", err)
 	}
-	if err := within("NewRunDir(locked)", newDir("locked")); err == nil || (runtime.GOOS != "js" && !errors.Is(err, os.ErrPermission)) {
+	if err := within("NewRunDir(locked)", newDir("locked")); err == nil || !errors.Is(err, os.ErrPermission) {
 		t.Fatalf("NewRunDir on an inaccessible task folder: %v, want permission error", err)
 	}
 	if err := within("ReserveStagingRunDir(file)", reserve("file")); err == nil {

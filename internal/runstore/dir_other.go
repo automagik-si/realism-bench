@@ -58,9 +58,9 @@ func (d *dirHandle) openExistingDirNoFollow(name string) (*dirHandle, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !plainDirEntry(d.root, next, name) {
+	if err := verifyPlainDirEntry(d.root, next, name); err != nil {
 		_ = next.Close()
-		return nil, fmt.Errorf("%q is not a plain directory", name)
+		return nil, err
 	}
 	return &dirHandle{root: next}, nil
 }
@@ -122,11 +122,20 @@ func renameAtNoReplace(srcDir *dirHandle, srcName string, dstDir *dirHandle, dst
 	return &os.LinkError{Op: "rename", Old: srcName, New: dstName, Err: errors.ErrUnsupported}
 }
 
-func plainDirEntry(parent, opened *os.Root, seg string) bool {
+func verifyPlainDirEntry(parent, opened *os.Root, seg string) error {
 	lfi, err := parent.Lstat(seg)
-	if err != nil || lfi.Mode()&os.ModeSymlink != 0 || !lfi.IsDir() {
-		return false
+	if err != nil {
+		return err
+	}
+	if lfi.Mode()&os.ModeSymlink != 0 || !lfi.IsDir() {
+		return fmt.Errorf("%q is not a plain directory", seg)
 	}
 	ofi, err := opened.Stat(".")
-	return err == nil && ofi.IsDir() && os.SameFile(lfi, ofi)
+	if err != nil {
+		return err
+	}
+	if !ofi.IsDir() || !os.SameFile(lfi, ofi) {
+		return fmt.Errorf("%q is not a plain directory", seg)
+	}
+	return nil
 }
