@@ -350,6 +350,23 @@ func buildParallelChildOpts(opts SuitePaneOpts, suiteVer, suiteID string, conc i
 	return childOpts
 }
 
+func computeSuiteAggregateTelemetry(localCount int, deltaGen, localHarnessOutTokens, remoteHarnessOutTokens int64, codingWallS float64, suiteEnergy *runstore.EnergyInfo) (aggGen int64, aggTokS float64, reportEnergy *runstore.EnergyInfo) {
+	if localCount > 0 {
+		localGen := deltaGen
+		if localGen == 0 {
+			localGen = localHarnessOutTokens
+		}
+		aggGen = localGen + remoteHarnessOutTokens
+		reportEnergy = suiteEnergy
+	} else {
+		aggGen = remoteHarnessOutTokens
+	}
+	if aggGen > 0 && codingWallS > 0 {
+		aggTokS = math.Round((float64(aggGen)/codingWallS)*10) / 10
+	}
+	return aggGen, aggTokS, reportEnergy
+}
+
 func backfillParallelSuiteBundle(meta *runstore.RunMeta, r *paneResultSummary, suiteID string, conc int, codingWallS, share float64, explicitLocal bool, suiteEnergy *runstore.EnergyInfo, deltaPrompt, deltaGen int64) {
 	if meta.Orchestration == nil {
 		meta.Orchestration = &runstore.OrchestrationInfo{}
@@ -608,13 +625,49 @@ func RunHeadlessParallelSuite(ctx context.Context, sceneIDs []string, opts Suite
 		codingWallS = totalSuiteWallS
 	}
 
-	// Compute sum of per-scene coding wall seconds for speedup & fair rig energy apportionment.
+	// Compute per-child locality and pre-backfill token/wall-time sums across all scenes.
+	// Load each bundle once so local backfill shares and suite.json aggregates only attribute
+	// rig-wide local /metrics and energy to local children.
+	type childTelemetryInfo struct {
+		bundle  *runstore.RunBundle
+		isLocal bool
+		wallS   float64
+	}
+	childInfo := make([]childTelemetryInfo, len(results))
+
 	var sumSceneWallS float64
-	var harnessOutTokens int64
-	for _, r := range results {
-		if r != nil && r.RunID != "" && r.WallS > 0 {
+	var sumLocalWallS float64
+	var localCount int
+	var localHarnessOutTokens int64
+	var remoteHarnessOutTokens int64
+	for i, r := range results {
+		if r == nil || r.RunID == "" {
+			continue
+		}
+		if r.WallS > 0 {
 			sumSceneWallS += r.WallS
-			harnessOutTokens += r.OutputTokens
+		}
+		bundle, lerr := store.Load(r.RunID)
+		isLocal := explicitLocal
+		wallS := r.WallS
+		if lerr == nil {
+			b := bundle
+			childInfo[i].bundle = &b
+			isLocal = explicitLocal || b.Meta.EffectiveIsLocal()
+			if b.Meta.WallSeconds > 0 {
+				wallS = b.Meta.WallSeconds
+			}
+		}
+		childInfo[i].isLocal = isLocal
+		childInfo[i].wallS = wallS
+		if isLocal {
+			localCount++
+			if wallS > 0 {
+				sumLocalWallS += wallS
+			}
+			localHarnessOutTokens += r.OutputTokens
+		} else {
+			remoteHarnessOutTokens += r.OutputTokens
 		}
 	}
 	var deltaPrompt, deltaGen int64
@@ -628,17 +681,20 @@ func RunHeadlessParallelSuite(ctx context.Context, sceneIDs []string, opts Suite
 	}
 
 	// Backfill exact suite_wall_s, apportioned rig EnergyWh, and fallback engine tokens onto each run's meta.json.
-	for _, r := range results {
+	for i, r := range results {
 		if r == nil || r.RunID == "" {
 			continue
 		}
-		bundle, lerr := store.Load(r.RunID)
-		if lerr != nil {
+		bundle := childInfo[i].bundle
+		if bundle == nil {
 			continue
 		}
-		share := 1.0 / float64(len(results))
-		if sumSceneWallS > 0 && bundle.Meta.WallSeconds > 0 {
-			share = bundle.Meta.WallSeconds / sumSceneWallS
+		var share float64
+		if childInfo[i].isLocal && localCount > 0 {
+			share = 1.0 / float64(localCount)
+			if sumLocalWallS > 0 && childInfo[i].wallS > 0 {
+				share = childInfo[i].wallS / sumLocalWallS
+			}
 		}
 
 		backfillParallelSuiteBundle(&bundle.Meta, r, suiteID, conc, codingWallS, share, explicitLocal, suiteEnergy, deltaPrompt, deltaGen)
@@ -651,7 +707,7 @@ func RunHeadlessParallelSuite(ctx context.Context, sceneIDs []string, opts Suite
 			} else {
 				fmt.Printf("▶ Auto-submitting %s to %s…\n", bundle.Meta.ID, cfg.CloudURL)
 				bundle.Judge = nil
-				res, serr := client.Submit(cfg.CloudURL, cfg.CloudToken, bundle)
+				res, serr := client.Submit(cfg.CloudURL, cfg.CloudToken, *bundle)
 				if serr != nil {
 					fmt.Fprintf(os.Stderr, "WARN: auto-submit failed for %s: %v\n", bundle.Meta.ID, serr)
 				} else {
@@ -667,14 +723,9 @@ func RunHeadlessParallelSuite(ctx context.Context, sceneIDs []string, opts Suite
 		}
 	}
 
-	aggGen := deltaGen
-	if aggGen == 0 {
-		aggGen = harnessOutTokens
-	}
-	var aggTokS float64
-	if aggGen > 0 && codingWallS > 0 {
-		aggTokS = math.Round((float64(aggGen)/codingWallS)*10) / 10
-	}
+	aggGen, aggTokS, reportEnergy := computeSuiteAggregateTelemetry(
+		localCount, deltaGen, localHarnessOutTokens, remoteHarnessOutTokens, codingWallS, suiteEnergy,
+	)
 	var speedup float64
 	if sumSceneWallS > 0 && codingWallS > 0 {
 		speedup = math.Round((sumSceneWallS/codingWallS)*100) / 100
@@ -697,11 +748,11 @@ func RunHeadlessParallelSuite(ctx context.Context, sceneIDs []string, opts Suite
 		AggregateTokPerSec: aggTokS,
 		Results:            results,
 	}
-	if suiteEnergy != nil {
-		report.TotalEnergyWh = suiteEnergy.EnergyWh
-		report.AvgWatts = suiteEnergy.AvgWatts
-		report.PeakWatts = suiteEnergy.PeakWatts
-		report.EnergySource = suiteEnergy.Source
+	if reportEnergy != nil {
+		report.TotalEnergyWh = reportEnergy.EnergyWh
+		report.AvgWatts = reportEnergy.AvgWatts
+		report.PeakWatts = reportEnergy.PeakWatts
+		report.EnergySource = reportEnergy.Source
 	}
 	if raw, err := json.MarshalIndent(report, "", "  "); err == nil {
 		_ = os.WriteFile(filepath.Join(suiteDir, "suite.json"), append(raw, '\n'), 0o644)

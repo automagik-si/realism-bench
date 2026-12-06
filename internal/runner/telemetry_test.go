@@ -876,6 +876,28 @@ func TestClassifyEndpointURLAndLocality(t *testing.T) {
 		{raw: "http://999.1/v1", wantValid: false, wantLocal: false},
 		{raw: "https://api.example.com/$UNSET_PATH/v1", wantValid: false, wantLocal: false},
 		{raw: "https://api.example.com/${UNSET_PATH}/v1", wantValid: false, wantLocal: false},
+		// Finding 6: WHATWG domain-to-ASCII normalization before IPv4 parsing.
+		{raw: "http://１２７.１/v1", wantValid: true, wantLocal: true},
+		{raw: "http://127。1/v1", wantValid: true, wantLocal: true},
+		{raw: "http://127．1:8000/v1", wantValid: true, wantLocal: true},
+		{raw: "http://127｡1/v1", wantValid: true, wantLocal: true},
+		{raw: "http://０ｘ７ｆ。１:8000/v1", wantValid: true, wantLocal: true},
+		{raw: "http://２１３０７０６４３３/v1", wantValid: true, wantLocal: true},
+		{raw: "http://ｌｏｃａｌｈｏｓｔ:8000/v1", wantValid: true, wantLocal: true},
+		{raw: "http://sub。ｌｏｃａｌｈｏｓｔ/v1", wantValid: true, wantLocal: true},
+		{raw: "http://127%2e1/v1", wantValid: true, wantLocal: true},
+		{raw: "http://%31%32%37.1/v1", wantValid: true, wantLocal: true},
+		{raw: "http://%ef%bc%91%ef%bc%92%ef%bc%97.%ef%bc%91/v1", wantValid: true, wantLocal: true},
+		{raw: "http://127.1./v1", wantValid: true, wantLocal: true},
+		{raw: "http://127。1。/v1", wantValid: true, wantLocal: true},
+		{raw: "http://[::1]:8000/v1", wantValid: true, wantLocal: true},
+		{raw: "http://[::ffff:127.0.0.1]:8000/v1", wantValid: true, wantLocal: true},
+		{raw: "https://api.example.com/v1", wantValid: true, wantLocal: false},
+		{raw: "https://bücher.example/v1", wantValid: true, wantLocal: false},
+		{raw: "http://256.1/v1", wantValid: false, wantLocal: false},
+		{raw: "http://127.1.2.3.4/v1", wantValid: false, wantLocal: false},
+		{raw: "http://foo%20bar/v1", wantValid: false, wantLocal: false},
+		{raw: "http://foo%2fbar/v1", wantValid: false, wantLocal: false},
 	}
 	for _, tc := range urlCases {
 		valid, local := classifyEndpointURL(tc.raw)
@@ -884,26 +906,62 @@ func TestClassifyEndpointURLAndLocality(t *testing.T) {
 		}
 	}
 
+	// Finding 6: derived /metrics URLs must use the canonical normalized host.
+	metricsCases := []struct {
+		raw  string
+		want string
+	}{
+		{raw: "http://１２７.１:8000/v1", want: "http://127.0.0.1:8000/metrics"},
+		{raw: "http://127。1:8000/v1", want: "http://127.0.0.1:8000/metrics"},
+		{raw: "http://127．1:8000/v1/", want: "http://127.0.0.1:8000/metrics"},
+		{raw: "http://127｡1/v1", want: "http://127.0.0.1/metrics"},
+		{raw: "http://０ｘ７ｆ。１:8000/v1", want: "http://127.0.0.1:8000/metrics"},
+		{raw: "http://２１３０７０６４３３/v1", want: "http://127.0.0.1/metrics"},
+		{raw: "http://127.1:8000/v1", want: "http://127.0.0.1:8000/metrics"},
+		{raw: "http://0x7f.1:8000/v1", want: "http://127.0.0.1:8000/metrics"},
+		{raw: "http://ｌｏｃａｌｈｏｓｔ:8000/v1", want: "http://localhost:8000/metrics"},
+		{raw: "http://sub。ｌｏｃａｌｈｏｓｔ:8000/v1", want: "http://sub.localhost:8000/metrics"},
+		{raw: "http://127%2e1:8000/v1", want: "http://127.0.0.1:8000/metrics"},
+		{raw: "http://%31%32%37.1:8000/v1", want: "http://127.0.0.1:8000/metrics"},
+		{raw: "http://127.1./v1", want: "http://127.0.0.1/metrics"},
+		{raw: "http://127。1。/v1", want: "http://127.0.0.1/metrics"},
+		{raw: "http://[::1]:8000/v1", want: "http://[::1]:8000/metrics"},
+		{raw: "http://[::ffff:127.0.0.1]:8000/v1", want: "http://[::ffff:127.0.0.1]:8000/metrics"},
+		{raw: "https://bücher.example/v1", want: "https://xn--bcher-kva.example/metrics"},
+	}
+	for _, tc := range metricsCases {
+		if got := deriveMetricsURL(tc.raw); got != tc.want {
+			t.Errorf("deriveMetricsURL(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+
 	locCases := []struct {
 		name               string
 		baseURL            string
 		wantLocal          bool
 		wantExplicitRemote bool
+		wantMetricsURL     string
 	}{
-		{name: "127.0.0.2 is local", baseURL: "http://127.0.0.2:8000/v1", wantLocal: true, wantExplicitRemote: false},
-		{name: "fd00::1 is local", baseURL: "http://[fd00::1]:8000/v1", wantLocal: true, wantExplicitRemote: false},
-		{name: "100.64.0.5 CGNAT is local", baseURL: "http://100.64.0.5:8000/v1", wantLocal: true, wantExplicitRemote: false},
+		{name: "127.0.0.2 is local", baseURL: "http://127.0.0.2:8000/v1", wantLocal: true, wantExplicitRemote: false, wantMetricsURL: "http://127.0.0.2:8000/metrics"},
+		{name: "fd00::1 is local", baseURL: "http://[fd00::1]:8000/v1", wantLocal: true, wantExplicitRemote: false, wantMetricsURL: "http://[fd00::1]:8000/metrics"},
+		{name: "100.64.0.5 CGNAT is local", baseURL: "http://100.64.0.5:8000/v1", wantLocal: true, wantExplicitRemote: false, wantMetricsURL: "http://100.64.0.5:8000/metrics"},
 		{name: "100.example.com is remote", baseURL: "https://100.example.com/v1", wantLocal: false, wantExplicitRemote: true},
 		{name: "$UNSET_URL is unknown not explicitRemote", baseURL: "$UNSET_URL", wantLocal: false, wantExplicitRemote: false},
 		{name: "invalid port 99999 is unknown not explicitRemote", baseURL: "http://example.org:99999/v1", wantLocal: false, wantExplicitRemote: false},
-		{name: "WHATWG 127.1 is local", baseURL: "http://127.1/v1", wantLocal: true, wantExplicitRemote: false},
-		{name: "WHATWG 2130706433 is local", baseURL: "http://2130706433/v1", wantLocal: true, wantExplicitRemote: false},
+		{name: "WHATWG 127.1 is local", baseURL: "http://127.1/v1", wantLocal: true, wantExplicitRemote: false, wantMetricsURL: "http://127.0.0.1/metrics"},
+		{name: "WHATWG 2130706433 is local", baseURL: "http://2130706433/v1", wantLocal: true, wantExplicitRemote: false, wantMetricsURL: "http://127.0.0.1/metrics"},
+		{name: "WHATWG fullwidth １２７.１ is local with canonical metrics URL", baseURL: "http://１２７.１:8000/v1", wantLocal: true, wantExplicitRemote: false, wantMetricsURL: "http://127.0.0.1:8000/metrics"},
+		{name: "WHATWG ideographic dot 127。1 is local with canonical metrics URL", baseURL: "http://127。1:8000/v1", wantLocal: true, wantExplicitRemote: false, wantMetricsURL: "http://127.0.0.1:8000/metrics"},
+		{name: "WHATWG IDN remote bücher.example is explicitRemote", baseURL: "https://bücher.example/v1", wantLocal: false, wantExplicitRemote: true},
 		{name: "unresolved path placeholder is unknown not explicitRemote", baseURL: "https://api.example.com/$UNSET_PATH/v1", wantLocal: false, wantExplicitRemote: false},
 	}
 	for _, tc := range locCases {
 		t.Run(tc.name, func(t *testing.T) {
 			qwenHome := t.TempDir()
+			sysDir := t.TempDir()
 			t.Setenv("QWEN_HOME", qwenHome)
+			t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", filepath.Join(sysDir, "settings.json"))
+			t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", filepath.Join(sysDir, "system-defaults.json"))
 			t.Setenv("QWEN_RUNTIME_DIR", "")
 			t.Setenv("QWEN_AUTH_TYPE", "")
 			t.Setenv("OPENAI_MODEL", "")
@@ -921,14 +979,20 @@ func TestClassifyEndpointURLAndLocality(t *testing.T) {
 				t.Fatal(err)
 			}
 			opts := TelemetryOpts{Harness: "qwen", Model: "m1", RawModel: "m1", RawModelSet: true}
-			isLocal, explicitRemote, _ := ResolveEndpointLocality(opts)
+			isLocal, explicitRemote, metricsURL := ResolveEndpointLocality(opts)
 			if isLocal != tc.wantLocal || explicitRemote != tc.wantExplicitRemote {
-				t.Fatalf("ResolveEndpointLocality(%q) = (isLocal=%v, explicitRemote=%v), want (%v, %v)",
-					tc.baseURL, isLocal, explicitRemote, tc.wantLocal, tc.wantExplicitRemote)
+				t.Fatalf("ResolveEndpointLocality(%q) = (isLocal=%v, explicitRemote=%v, metrics=%q), want (%v, %v)",
+					tc.baseURL, isLocal, explicitRemote, metricsURL, tc.wantLocal, tc.wantExplicitRemote)
 			}
-			detLocal, _ := DetectLocalEndpoint(opts)
+			if tc.wantMetricsURL != "" && metricsURL != tc.wantMetricsURL {
+				t.Fatalf("ResolveEndpointLocality(%q) metricsURL = %q, want %q", tc.baseURL, metricsURL, tc.wantMetricsURL)
+			}
+			detLocal, detMetrics := DetectLocalEndpoint(opts)
 			if detLocal != tc.wantLocal {
 				t.Fatalf("DetectLocalEndpoint(%q) = %v, want %v", tc.baseURL, detLocal, tc.wantLocal)
+			}
+			if tc.wantMetricsURL != "" && detMetrics != tc.wantMetricsURL {
+				t.Fatalf("DetectLocalEndpoint(%q) metricsURL = %q, want %q", tc.baseURL, detMetrics, tc.wantMetricsURL)
 			}
 		})
 	}

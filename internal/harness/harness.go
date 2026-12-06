@@ -531,13 +531,15 @@ func detectQwenModels() []ModelOption {
 		out = append(out, ModelOption{ID: id, Label: label})
 	}
 
-	authType := strings.TrimSpace(os.Getenv("QWEN_AUTH_TYPE"))
+	cwd, _ := os.Getwd()
+	cfg, err := LoadEffectiveQwenSettings(cwd)
+	rawAuthType, _ := cfg.lookupEnv("QWEN_AUTH_TYPE")
+	authType := strings.TrimSpace(rawAuthType)
 	if authType == "" {
 		authType = "openai"
 	}
 
-	cwd, _ := os.Getwd()
-	if cfg, err := LoadEffectiveQwenSettings(cwd); err == nil {
+	if err == nil {
 		for _, m := range CollectQwenProviderModels(cfg, authType) {
 			add(m.ID, m.Name)
 		}
@@ -552,8 +554,10 @@ func detectQwenModels() []ModelOption {
 	}
 
 	for _, envKey := range qwenAuthEnvModelVars(authType) {
-		if envModel := strings.TrimSpace(os.Getenv(envKey)); envModel != "" {
-			add(envModel, "")
+		if rawModel, ok := cfg.lookupEnv(envKey); ok {
+			if envModel := strings.TrimSpace(rawModel); envModel != "" {
+				add(envModel, "")
+			}
 		}
 	}
 	return out

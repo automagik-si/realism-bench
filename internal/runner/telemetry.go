@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -20,6 +21,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
+
+	"golang.org/x/net/idna"
 
 	"automagik.si/lmark/internal/harness"
 	"automagik.si/lmark/internal/runstore"
@@ -34,6 +38,12 @@ const (
 var (
 	cgnatPrefix             = netip.MustParsePrefix("100.64.0.0/10")
 	unresolvedEnvVarPattern = regexp.MustCompile(`\$(?:(\w+)|\{([^}]+)\})`)
+	whatwgIDNAProfile       = idna.New(
+		idna.MapForLookup(),
+		idna.Transitional(false),
+		idna.StrictDomainName(false),
+		idna.VerifyDNSLength(false),
+	)
 )
 
 // TelemetryOpts configures optional cost, token, and power measurement for a run.
@@ -583,51 +593,226 @@ func isLocalIPAddr(addr netip.Addr) bool {
 	return addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() || cgnatPrefix.Contains(addr)
 }
 
+func hasWHATWGForbiddenHostCodePoint(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == 0x00 || c == '\t' || c == '\n' || c == '\r' || c == ' ' {
+			return true
+		}
+		switch c {
+		case '#', '/', ':', '<', '>', '?', '@', '[', '\\', ']', '^', '|':
+			return true
+		}
+	}
+	return false
+}
+
+func hasWHATWGForbiddenDomainCodePoint(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c <= 0x20 || c == 0x7f {
+			return true
+		}
+		switch c {
+		case '#', '%', '/', ':', '<', '>', '?', '@', '[', '\\', ']', '^', '|', '$', '{', '}':
+			return true
+		}
+	}
+	return false
+}
+
+func formatEndpointHostPort(host, port string) string {
+	if port != "" {
+		return net.JoinHostPort(host, port)
+	}
+	if strings.Contains(host, ":") {
+		return "[" + host + "]"
+	}
+	return host
+}
+
+func parseValidEndpointPort(portStr string) bool {
+	if portStr == "" {
+		return true
+	}
+	for i := 0; i < len(portStr); i++ {
+		if portStr[i] < '0' || portStr[i] > '9' {
+			return false
+		}
+	}
+	port, err := strconv.Atoi(portStr)
+	return err == nil && port >= 1 && port <= 65535
+}
+
+func hexVal(c byte) (byte, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return c - '0', true
+	case c >= 'a' && c <= 'f':
+		return c - 'a' + 10, true
+	case c >= 'A' && c <= 'F':
+		return c - 'A' + 10, true
+	default:
+		return 0, false
+	}
+}
+
+// whatwgPercentDecode decodes valid %XX byte sequences per WHATWG URL Standard §1.3,
+// leaving non-hex '%' bytes intact (which are subsequently rejected as forbidden domain code points).
+func whatwgPercentDecode(s string) []byte {
+	out := make([]byte, 0, len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '%' && i+2 < len(s) {
+			if hi, ok1 := hexVal(s[i+1]); ok1 {
+				if lo, ok2 := hexVal(s[i+2]); ok2 {
+					out = append(out, (hi<<4)|lo)
+					i += 2
+					continue
+				}
+			}
+		}
+		out = append(out, s[i])
+	}
+	return out
+}
+
+// normalizeEndpointURL parses raw as an http(s) endpoint URL using WHATWG host percent-decoding
+// and non-transitional UTS #46 domain-to-ASCII normalization BEFORE numeric IPv4 parsing,
+// canonicalizing IPv4/domain hosts consistently for both locality classification and derived
+// Prometheus /metrics URLs.
+// Invalid URLs, invalid ports (outside 1..65535), invalid numeric hosts, forbidden domain code
+// points, or unresolved $VAR/${VAR} placeholders anywhere in the URL return (nil, false, false).
+func normalizeEndpointURL(raw string) (normalized *url.URL, valid bool, isLocal bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" || unresolvedEnvVarPattern.MatchString(s) {
+		return nil, false, false
+	}
+
+	schemeEnd := strings.Index(s, "://")
+	if schemeEnd <= 0 {
+		return nil, false, false
+	}
+	scheme := strings.ToLower(s[:schemeEnd])
+	if scheme != "http" && scheme != "https" {
+		return nil, false, false
+	}
+	rest := s[schemeEnd+3:]
+	authEnd := strings.IndexAny(rest, "/?#")
+	authority := rest
+	tail := ""
+	if authEnd >= 0 {
+		authority = rest[:authEnd]
+		tail = rest[authEnd:]
+	}
+	userInfoPrefix := ""
+	hostPort := authority
+	if at := strings.LastIndexByte(authority, '@'); at >= 0 {
+		userInfoPrefix = authority[:at+1]
+		hostPort = authority[at+1:]
+	}
+	if hostPort == "" {
+		return nil, false, false
+	}
+
+	var (
+		canonHost string
+		portStr   string
+		local     bool
+	)
+
+	if strings.HasPrefix(hostPort, "[") {
+		// IPv6 host literal.
+		u, err := url.Parse(scheme + "://" + userInfoPrefix + hostPort + tail)
+		if err != nil {
+			return nil, false, false
+		}
+		portStr = u.Port()
+		if !parseValidEndpointPort(portStr) {
+			return nil, false, false
+		}
+		rawHost := u.Hostname()
+		if rawHost == "" {
+			return nil, false, false
+		}
+		ipStr := rawHost
+		if idx := strings.IndexByte(ipStr, '%'); idx >= 0 {
+			ipStr = ipStr[:idx]
+		}
+		addr, perr := netip.ParseAddr(ipStr)
+		if perr != nil || !addr.Is6() {
+			return nil, false, false
+		}
+		canonHost = addr.String()
+		if idx := strings.IndexByte(rawHost, '%'); idx >= 0 {
+			canonHost += rawHost[idx:]
+		}
+		u.Host = formatEndpointHostPort(canonHost, portStr)
+		return u, true, isLocalIPAddr(addr)
+	}
+
+	// Non-IPv6 host[:port].
+	rawHostPart := hostPort
+	if colon := strings.LastIndexByte(hostPort, ':'); colon >= 0 {
+		rawHostPart = hostPort[:colon]
+		portStr = hostPort[colon+1:]
+	}
+	if rawHostPart == "" {
+		return nil, false, false
+	}
+	if !parseValidEndpointPort(portStr) {
+		return nil, false, false
+	}
+
+	decodedBytes := whatwgPercentDecode(rawHostPart)
+	if !utf8.Valid(decodedBytes) {
+		return nil, false, false
+	}
+	decodedHost := string(decodedBytes)
+	if decodedHost == "" || hasWHATWGForbiddenHostCodePoint(decodedHost) {
+		return nil, false, false
+	}
+
+	asciiHost, ierr := whatwgIDNAProfile.ToASCII(decodedHost)
+	if ierr != nil {
+		return nil, false, false
+	}
+	asciiHost = strings.ToLower(asciiHost)
+	if asciiHost == "" || hasWHATWGForbiddenDomainCodePoint(asciiHost) {
+		return nil, false, false
+	}
+
+	if addr, perr := netip.ParseAddr(asciiHost); perr == nil {
+		canonHost = addr.String()
+		local = isLocalIPAddr(addr)
+	} else if addr, ok, invalidNum := parseWHATWGIPv4(asciiHost); ok {
+		canonHost = addr.String()
+		local = isLocalIPAddr(addr)
+	} else if invalidNum {
+		return nil, false, false
+	} else {
+		hostNoDot := strings.TrimSuffix(asciiHost, ".")
+		if hostNoDot == "" {
+			return nil, false, false
+		}
+		canonHost = asciiHost
+		local = hostNoDot == "localhost" || strings.HasSuffix(hostNoDot, ".localhost") || strings.HasSuffix(hostNoDot, ".local")
+	}
+
+	rebuilt := scheme + "://" + userInfoPrefix + formatEndpointHostPort(canonHost, portStr) + tail
+	u, err := url.Parse(rebuilt)
+	if err != nil {
+		return nil, false, false
+	}
+	return u, true, local
+}
+
 // classifyEndpointURL validates raw as an http(s) endpoint URL and classifies whether it targets
 // a local/private network address. Invalid URLs, invalid ports, invalid numeric hosts, or
 // unresolved $VAR/${VAR} placeholders anywhere in the URL return (false, false) so callers treat
 // locality as unknown rather than explicitRemote.
 func classifyEndpointURL(raw string) (valid bool, isLocal bool) {
-	s := strings.TrimSpace(raw)
-	if s == "" || unresolvedEnvVarPattern.MatchString(s) {
-		return false, false
-	}
-	u, err := url.Parse(s)
-	if err != nil {
-		return false, false
-	}
-	scheme := strings.ToLower(u.Scheme)
-	if scheme != "http" && scheme != "https" {
-		return false, false
-	}
-	if p := u.Port(); p != "" {
-		port, perr := strconv.Atoi(p)
-		if perr != nil || port < 1 || port > 65535 {
-			return false, false
-		}
-	}
-	rawHost := strings.ToLower(u.Hostname())
-	if rawHost == "" {
-		return false, false
-	}
-	ipStr := rawHost
-	if idx := strings.IndexByte(ipStr, '%'); idx >= 0 {
-		ipStr = ipStr[:idx]
-	}
-	if addr, err := netip.ParseAddr(ipStr); err == nil {
-		return true, isLocalIPAddr(addr)
-	}
-	if addr, ok, invalidNum := parseWHATWGIPv4(rawHost); ok {
-		return true, isLocalIPAddr(addr)
-	} else if invalidNum {
-		return false, false
-	}
-	host := strings.TrimSuffix(rawHost, ".")
-	if host == "" || strings.ContainsAny(host, "${} \t\r\n:") {
-		return false, false
-	}
-	local := host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local")
-	return true, local
+	_, valid, isLocal = normalizeEndpointURL(raw)
+	return valid, isLocal
 }
 
 func isLocalBaseURL(raw string) bool {
@@ -636,6 +821,15 @@ func isLocalBaseURL(raw string) bool {
 }
 
 func deriveMetricsURL(baseURL string) string {
+	if u, valid, _ := normalizeEndpointURL(baseURL); valid && u != nil {
+		p := strings.TrimRight(u.Path, "/")
+		p = strings.TrimSuffix(p, "/v1")
+		u.Path = p + "/metrics"
+		u.RawPath = ""
+		u.RawQuery = ""
+		u.Fragment = ""
+		return u.String()
+	}
 	trimmed := strings.TrimRight(baseURL, "/")
 	trimmed = strings.TrimSuffix(trimmed, "/v1")
 	return trimmed + "/metrics"

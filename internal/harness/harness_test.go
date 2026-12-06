@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -993,6 +994,469 @@ func TestQwen0295ResolveCliGenerationConfigAndPaths(t *testing.T) {
 		}
 		if gotRT := QwenRuntimeDirWithCWD(wsDir); gotRT != filepath.Join(wsDir, "workspace-logs") {
 			t.Fatalf("explicitly trusted workspace runtimeDir = %q, want %q", gotRT, filepath.Join(wsDir, "workspace-logs"))
+		}
+	})
+
+	t.Run("Finding 1: system settings & system defaults layers and folderTrust precedence", func(t *testing.T) {
+		clearEnv(t)
+		home := t.TempDir()
+		qwenHome := filepath.Join(home, ".qwen")
+		sysDir := t.TempDir()
+		wsDir := filepath.Join(t.TempDir(), "project")
+		for _, d := range []string{qwenHome, filepath.Join(wsDir, ".qwen")} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		sysSettingsPath := filepath.Join(sysDir, "settings.json")
+		sysDefaultsPath := filepath.Join(sysDir, "system-defaults.json")
+		t.Setenv("HOME", home)
+		t.Setenv("QWEN_HOME", qwenHome)
+		t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", sysSettingsPath)
+		t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", "")
+
+		// 1. System settings enabling folderTrust without trust grant blocks untrusted workspace model & providers.
+		sysTrustRaw := `{"security": {"folderTrust": {"enabled": true}}}`
+		userRaw := `{
+  "modelProviders": {"openai": [{"id": "global-model", "baseUrl": "https://global.example.com/v1"}]},
+  "model": {"name": "global-model"},
+  "advanced": {"runtimeOutputDir": "user-logs"}
+}`
+		wsRaw := `{
+  "modelProviders": {"openai": [{"id": "workspace-model", "baseUrl": "http://127.0.0.1:8088/v1"}]},
+  "model": {"name": "workspace-model"},
+  "advanced": {"runtimeOutputDir": "ws-logs"}
+}`
+		if err := os.WriteFile(sysSettingsPath, []byte(sysTrustRaw), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(qwenHome, "settings.json"), []byte(userRaw), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(wsDir, ".qwen", "settings.json"), []byte(wsRaw), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		authType, mid, base, ok := ResolveQwenActiveEndpointWithCWD("", wsDir)
+		if !ok || authType != "openai" || mid != "global-model" || base != "https://global.example.com/v1" {
+			t.Fatalf("system folderTrust untrusted got (%q, %q, %q, %v), want global-model", authType, mid, base, ok)
+		}
+		if gotRT := QwenRuntimeDirWithCWD(wsDir); gotRT != filepath.Join(wsDir, "user-logs") {
+			t.Fatalf("system folderTrust untrusted runtimeDir = %q, want %q", gotRT, filepath.Join(wsDir, "user-logs"))
+		}
+
+		// 2. System settings ALWAYS win over trusted workspace and user for model.name, security.auth.selectedType, modelProviders, runtimeOutputDir.
+		sysOverrideRaw := `{
+  "security": {"folderTrust": {"enabled": false}, "auth": {"selectedType": "anthropic"}},
+  "modelProviders": {"openai": [{"id": "sys-model", "baseUrl": "https://sys.example.com/v1"}]},
+  "model": {"name": "sys-model"},
+  "advanced": {"runtimeOutputDir": "sys-logs"}
+}`
+		if err := os.WriteFile(sysSettingsPath, []byte(sysOverrideRaw), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := LoadEffectiveQwenSettings(wsDir)
+		if err != nil {
+			t.Fatalf("LoadEffectiveQwenSettings: %v", err)
+		}
+		if cfg.Model.Name != "sys-model" || cfg.Security.Auth.SelectedType != "anthropic" || cfg.Advanced.RuntimeOutputDir != "sys-logs" {
+			t.Fatalf("system override got model=%q selectedType=%q runtimeDir=%q", cfg.Model.Name, cfg.Security.Auth.SelectedType, cfg.Advanced.RuntimeOutputDir)
+		}
+		_, mid, base, ok = ResolveQwenActiveEndpoint("", cfg)
+		if !ok || mid != "sys-model" || base != "https://sys.example.com/v1" {
+			t.Fatalf("system override endpoint got (%q, %q, %v), want sys-model / https://sys.example.com/v1", mid, base, ok)
+		}
+
+		// 3. System defaults (auto-discovered next to QWEN_CODE_SYSTEM_SETTINGS_PATH) supply baseUrl/provider/model when user & workspace omit them.
+		emptyQwenHome := t.TempDir()
+		emptyWS := t.TempDir()
+		t.Setenv("QWEN_HOME", emptyQwenHome)
+		t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", filepath.Join(sysDir, "nonexistent-settings.json"))
+		sysDefaultsRaw := `{
+  "modelProviders": {"openai": [{"id": "default-model", "baseUrl": "https://api.example.com/v1"}]},
+  "model": {"name": "default-model"},
+  "advanced": {"runtimeOutputDir": "default-logs"}
+}`
+		if err := os.WriteFile(sysDefaultsPath, []byte(sysDefaultsRaw), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, mid, base, ok = ResolveQwenActiveEndpointWithCWD("", emptyWS)
+		if !ok || mid != "default-model" || base != "https://api.example.com/v1" {
+			t.Fatalf("system-defaults fallback got (%q, %q, %v), want (default-model, https://api.example.com/v1, true)", mid, base, ok)
+		}
+		if gotRT := QwenRuntimeDirWithCWD(emptyWS); gotRT != filepath.Join(emptyWS, "default-logs") {
+			t.Fatalf("system-defaults runtimeDir = %q, want %q", gotRT, filepath.Join(emptyWS, "default-logs"))
+		}
+
+		// 4. Explicit QWEN_CODE_SYSTEM_DEFAULTS_PATH override + user overriding system defaults.
+		customDefaults := filepath.Join(t.TempDir(), "custom-defaults.json")
+		if err := os.WriteFile(customDefaults, []byte(`{
+  "security": {"folderTrust": {"enabled": true}},
+  "modelProviders": {"openai": [{"id": "custom-def", "baseUrl": "https://custom-default.example.com/v1"}]},
+  "model": {"name": "custom-def"}
+}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", customDefaults)
+		_, mid, base, ok = ResolveQwenActiveEndpointWithCWD("", emptyWS)
+		if !ok || mid != "custom-def" || base != "https://custom-default.example.com/v1" {
+			t.Fatalf("explicit QWEN_CODE_SYSTEM_DEFAULTS_PATH got (%q, %q, %v)", mid, base, ok)
+		}
+		// User disabling folderTrust overrides systemDefaults folderTrust=true, allowing workspace override.
+		if err := os.WriteFile(filepath.Join(emptyQwenHome, "settings.json"), []byte(`{"security": {"folderTrust": {"enabled": false}}}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(emptyWS, ".qwen"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(emptyWS, ".qwen", "settings.json"), []byte(`{"model": {"name": "ws-override"}, "modelProviders": {"openai": [{"id": "ws-override", "baseUrl": "http://127.0.0.1:8199/v1"}]}}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, mid, base, ok = ResolveQwenActiveEndpointWithCWD("", emptyWS)
+		if !ok || mid != "ws-override" || base != "http://127.0.0.1:8199/v1" {
+			t.Fatalf("user folderTrust=false overriding systemDefaults got (%q, %q, %v)", mid, base, ok)
+		}
+	})
+
+	t.Run("Finding 2: trusted workspace and system settings can clear inherited settings with empty string or null", func(t *testing.T) {
+		clearEnv(t)
+		home := t.TempDir()
+		qwenHome := filepath.Join(home, ".qwen")
+		sysDir := t.TempDir()
+		wsDir := filepath.Join(t.TempDir(), "project")
+		for _, d := range []string{qwenHome, filepath.Join(wsDir, ".qwen")} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		t.Setenv("HOME", home)
+		t.Setenv("QWEN_HOME", qwenHome)
+		t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", filepath.Join(sysDir, "settings.json"))
+		t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", filepath.Join(sysDir, "system-defaults.json"))
+
+		userRaw := `{
+  "modelProviders": {
+    "openai": [
+      {"id": "dup", "baseUrl": "https://first.example.com/v1"},
+      {"id": "dup", "baseUrl": "https://second.example.com/v1"}
+    ]
+  },
+  "model": {"name": "global-model", "baseUrl": "https://second.example.com/v1"},
+  "advanced": {"runtimeOutputDir": "user-logs"}
+}`
+		if err := os.WriteFile(filepath.Join(qwenHome, "settings.json"), []byte(userRaw), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. Trusted workspace clears model.name and advanced.runtimeOutputDir with "".
+		if err := os.WriteFile(filepath.Join(wsDir, ".qwen", "settings.json"), []byte(`{"model": {"name": ""}, "advanced": {"runtimeOutputDir": ""}}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := LoadEffectiveQwenSettings(wsDir)
+		if err != nil {
+			t.Fatalf("LoadEffectiveQwenSettings: %v", err)
+		}
+		if cfg.Model.Name != "" {
+			t.Fatalf("expected empty model.name after workspace \"\" clear, got %q", cfg.Model.Name)
+		}
+		if cfg.Advanced.RuntimeOutputDir != "" {
+			t.Fatalf("expected empty runtimeOutputDir after workspace \"\" clear, got %q", cfg.Advanced.RuntimeOutputDir)
+		}
+		if gotRT := QwenRuntimeDirWithCWD(wsDir); gotRT != qwenHome {
+			t.Fatalf("cleared runtimeOutputDir should fall back to globalQwenDir %q, got %q", qwenHome, gotRT)
+		}
+
+		// 2. Trusted workspace clears model.name and advanced.runtimeOutputDir with null.
+		if err := os.WriteFile(filepath.Join(wsDir, ".qwen", "settings.json"), []byte(`{"model": {"name": null}, "advanced": {"runtimeOutputDir": null}}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err = LoadEffectiveQwenSettings(wsDir)
+		if err != nil {
+			t.Fatalf("LoadEffectiveQwenSettings (null): %v", err)
+		}
+		if cfg.Model.Name != "" || cfg.Advanced.RuntimeOutputDir != "" {
+			t.Fatalf("expected empty after workspace null clear, got model=%q rt=%q", cfg.Model.Name, cfg.Advanced.RuntimeOutputDir)
+		}
+
+		// 3. Trusted workspace clearing model.baseUrl with "" vs null vs omitted.
+		if err := os.WriteFile(filepath.Join(wsDir, ".qwen", "settings.json"), []byte(`{"model": {"name": "dup", "baseUrl": ""}}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err = LoadEffectiveQwenSettings(wsDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !cfg.Model.BaseURL.Set || cfg.Model.BaseURL.Null || cfg.Model.BaseURL.Value != "" {
+			t.Fatalf("expected baseUrl Set=true Null=false Value=\"\", got %+v", cfg.Model.BaseURL)
+		}
+		_, _, base, ok := ResolveQwenActiveEndpoint("", cfg)
+		if !ok || base != "https://first.example.com/v1" {
+			t.Fatalf("empty baseUrl clear should pick first match, got (%q, %v)", base, ok)
+		}
+
+		if err := os.WriteFile(filepath.Join(wsDir, ".qwen", "settings.json"), []byte(`{"model": {"name": "dup", "baseUrl": null}}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err = LoadEffectiveQwenSettings(wsDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !cfg.Model.BaseURL.Set || !cfg.Model.BaseURL.Null {
+			t.Fatalf("expected baseUrl Set=true Null=true, got %+v", cfg.Model.BaseURL)
+		}
+
+		// Omitted baseUrl in workspace keeps inherited user baseUrl.
+		if err := os.WriteFile(filepath.Join(wsDir, ".qwen", "settings.json"), []byte(`{"model": {"name": "dup"}}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err = LoadEffectiveQwenSettings(wsDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _, base, ok = ResolveQwenActiveEndpoint("", cfg)
+		if !ok || base != "https://second.example.com/v1" {
+			t.Fatalf("omitted workspace baseUrl should preserve user baseUrl second.example.com, got (%q, %v)", base, ok)
+		}
+
+		// 4. System settings can override trusted workspace with explicit "".
+		if err := os.WriteFile(filepath.Join(sysDir, "settings.json"), []byte(`{"model": {"name": ""}, "advanced": {"runtimeOutputDir": ""}}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err = LoadEffectiveQwenSettings(wsDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Model.Name != "" || cfg.Advanced.RuntimeOutputDir != "" {
+			t.Fatalf("system \"\" override failed: model=%q rt=%q", cfg.Model.Name, cfg.Advanced.RuntimeOutputDir)
+		}
+	})
+
+	t.Run("Finding 3: strict wireApi and providerProtocol validation in discovery and selection", func(t *testing.T) {
+		clearEnv(t)
+		qwenHome := t.TempDir()
+		sysDir := t.TempDir()
+		t.Setenv("QWEN_HOME", qwenHome)
+		t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", filepath.Join(sysDir, "settings.json"))
+		t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", filepath.Join(sysDir, "system-defaults.json"))
+
+		// 1. Anthropic with wireApi="responses" and wireApi="chat-completions" -> excluded in discovery and rejected in selection.
+		anthropicRaw := `{
+  "modelProviders": {
+    "anthropic": [
+      {"id": "anth-resp", "wireApi": "responses", "baseUrl": "http://127.0.0.1:8000/v1"},
+      {"id": "anth-chat", "wireApi": "chat-completions", "baseUrl": "http://127.0.0.1:8001/v1"},
+      {"id": "anth-ok", "baseUrl": "http://127.0.0.1:8002/v1"}
+    ]
+  }
+}`
+		if err := os.WriteFile(filepath.Join(qwenHome, "settings.json"), []byte(anthropicRaw), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("QWEN_AUTH_TYPE", "anthropic")
+		anthModels := DetectModels(context.Background(), "qwen")
+		if len(anthModels) != 1 || anthModels[0].ID != "anth-ok" {
+			t.Fatalf("anthropic discovery got %+v, want only [anth-ok]", anthModels)
+		}
+		for _, badID := range []string{"anth-resp", "anth-chat"} {
+			if _, _, base, ok := ResolveQwenActiveEndpointWithCWD(badID, ""); ok || base != "" {
+				t.Fatalf("anthropic %s should be rejected in selection, got (%q, %v)", badID, base, ok)
+			}
+		}
+		if _, _, base, ok := ResolveQwenActiveEndpointWithCWD("anth-ok", ""); !ok || base != "http://127.0.0.1:8002/v1" {
+			t.Fatalf("anthropic anth-ok got (%q, %v), want 127.0.0.1:8002/v1", base, ok)
+		}
+
+		// 2. OpenAI with explicit wireApi "", null, 123, "chat" -> rejected; omitted, "chat-completions", "responses" -> accepted.
+		t.Setenv("QWEN_AUTH_TYPE", "openai")
+		openaiRaw := `{
+  "modelProviders": {
+    "openai": [
+      {"id": "o-empty", "wireApi": "", "baseUrl": "http://127.0.0.1:8100/v1"},
+      {"id": "o-null", "wireApi": null, "baseUrl": "http://127.0.0.1:8101/v1"},
+      {"id": "o-num", "wireApi": 123, "baseUrl": "http://127.0.0.1:8102/v1"},
+      {"id": "o-badstr", "wireApi": "chat", "baseUrl": "http://127.0.0.1:8103/v1"},
+      {"id": "o-omit", "baseUrl": "http://127.0.0.1:8104/v1"},
+      {"id": "o-cc", "wireApi": "chat-completions", "baseUrl": "http://127.0.0.1:8105/v1"},
+      {"id": "o-resp", "wireApi": "responses", "baseUrl": "http://127.0.0.1:8106/v1"}
+    ]
+  }
+}`
+		if err := os.WriteFile(filepath.Join(qwenHome, "settings.json"), []byte(openaiRaw), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		openaiModels := DetectModels(context.Background(), "qwen")
+		gotIDs := make([]string, 0, len(openaiModels))
+		for _, m := range openaiModels {
+			gotIDs = append(gotIDs, m.ID)
+		}
+		wantIDs := []string{"o-omit", "o-cc", "o-resp"}
+		if len(gotIDs) != len(wantIDs) || gotIDs[0] != wantIDs[0] || gotIDs[1] != wantIDs[1] || gotIDs[2] != wantIDs[2] {
+			t.Fatalf("openai discovery got %v, want %v", gotIDs, wantIDs)
+		}
+		for _, badID := range []string{"o-empty", "o-null", "o-num", "o-badstr"} {
+			if _, _, base, ok := ResolveQwenActiveEndpointWithCWD(badID, ""); ok || base != "" {
+				t.Fatalf("openai %s should be rejected in selection, got (%q, %v)", badID, base, ok)
+			}
+		}
+		if auth, _, base, ok := ResolveQwenActiveEndpointWithCWD("o-omit", ""); !ok || auth != "openai" || base != "http://127.0.0.1:8104/v1" {
+			t.Fatalf("o-omit got (%q, %q, %v)", auth, base, ok)
+		}
+		if auth, _, base, ok := ResolveQwenActiveEndpointWithCWD("o-cc", ""); !ok || auth != "openai" || base != "http://127.0.0.1:8105/v1" {
+			t.Fatalf("o-cc got (%q, %q, %v)", auth, base, ok)
+		}
+		if auth, _, base, ok := ResolveQwenActiveEndpointWithCWD("o-resp", ""); !ok || auth != "openai-responses" || base != "http://127.0.0.1:8106/v1" {
+			t.Fatalf("o-resp got (%q, %q, %v)", auth, base, ok)
+		}
+
+		// 3. Invalid providerProtocol values (null, "", "bogus", 123) reject even built-in providerId.
+		badPPRaw := `{
+  "providerProtocol": {"openai": null, "custom-empty": "", "custom-bad": "bogus", "custom-num": 123},
+  "modelProviders": {
+    "openai": [{"id": "m-null-pp", "baseUrl": "http://127.0.0.1:8200/v1"}],
+    "custom-empty": [{"id": "m-empty-pp", "baseUrl": "http://127.0.0.1:8201/v1"}],
+    "custom-bad": [{"id": "m-bad-pp", "baseUrl": "http://127.0.0.1:8202/v1"}],
+    "custom-num": [{"id": "m-num-pp", "baseUrl": "http://127.0.0.1:8203/v1"}]
+  }
+}`
+		if err := os.WriteFile(filepath.Join(qwenHome, "settings.json"), []byte(badPPRaw), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if models := DetectModels(context.Background(), "qwen"); len(models) != 0 {
+			t.Fatalf("expected 0 models with invalid providerProtocol entries, got %+v", models)
+		}
+		for _, badID := range []string{"m-null-pp", "m-empty-pp", "m-bad-pp", "m-num-pp"} {
+			if _, _, base, ok := ResolveQwenActiveEndpointWithCWD(badID, ""); ok || base != "" {
+				t.Fatalf("invalid providerProtocol model %s got (%q, %v), want rejected", badID, base, ok)
+			}
+		}
+	})
+
+	t.Run("Finding 4: effective .env values for runtime dir & endpoint + dotenv quoting parity", func(t *testing.T) {
+		clearEnv(t)
+		home := t.TempDir()
+		qwenHome := filepath.Join(home, ".qwen")
+		sysDir := t.TempDir()
+		wsDir := filepath.Join(t.TempDir(), "ws")
+		for _, d := range []string{qwenHome, wsDir} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		t.Setenv("HOME", home)
+		t.Setenv("QWEN_HOME", qwenHome)
+		t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", filepath.Join(sysDir, "settings.json"))
+		t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", filepath.Join(sysDir, "system-defaults.json"))
+
+		// 1. Plain QWEN_RUNTIME_DIR and OPENAI_BASE_URL/OPENAI_MODEL ONLY in home .env (no settings.json at all!).
+		dotenvContent := "QWEN_RUNTIME_DIR=runtime-from-home-env\nOPENAI_BASE_URL=http://127.0.0.1:8000/v1\nOPENAI_MODEL=dotenv-only-model\n"
+		if err := os.WriteFile(filepath.Join(qwenHome, ".env"), []byte(dotenvContent), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if gotRT := QwenRuntimeDirWithCWD(wsDir); gotRT != filepath.Join(wsDir, "runtime-from-home-env") {
+			t.Fatalf("home .env QWEN_RUNTIME_DIR got %q, want %q", gotRT, filepath.Join(wsDir, "runtime-from-home-env"))
+		}
+		auth, mid, base, ok := ResolveQwenActiveEndpointWithCWD("", wsDir)
+		if !ok || auth != "openai" || mid != "dotenv-only-model" || base != "http://127.0.0.1:8000/v1" {
+			t.Fatalf("home .env endpoint got (%q, %q, %q, %v), want (openai, dotenv-only-model, http://127.0.0.1:8000/v1, true)", auth, mid, base, ok)
+		}
+
+		// 2. Backtick-quoted QWEN_RUNTIME_DIR=`logs` in home .env resolves workspace/logs.
+		if err := os.WriteFile(filepath.Join(qwenHome, ".env"), []byte("QWEN_RUNTIME_DIR=`logs` # comment\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if gotRT := QwenRuntimeDirWithCWD(wsDir); gotRT != filepath.Join(wsDir, "logs") {
+			t.Fatalf("backtick QWEN_RUNTIME_DIR=`logs` got %q, want %q", gotRT, filepath.Join(wsDir, "logs"))
+		}
+
+		// 3. Process env takes precedence over home .env.
+		t.Setenv("QWEN_RUNTIME_DIR", "proc-logs")
+		t.Setenv("OPENAI_BASE_URL", "https://proc.example.com/v1")
+		if gotRT := QwenRuntimeDirWithCWD(wsDir); gotRT != filepath.Join(wsDir, "proc-logs") {
+			t.Fatalf("process env QWEN_RUNTIME_DIR should beat .env, got %q", gotRT)
+		}
+		_, _, base, ok = ResolveQwenActiveEndpointWithCWD("", wsDir)
+		if !ok || base != "https://proc.example.com/v1" {
+			t.Fatalf("process env OPENAI_BASE_URL should beat .env, got (%q, %v)", base, ok)
+		}
+		t.Setenv("QWEN_RUNTIME_DIR", "")
+		t.Setenv("OPENAI_BASE_URL", "")
+
+		// 4. All 7 protected env vars blocked from .env in both interpolation and direct lookup.
+		protectedDotEnv := strings.Join([]string{
+			"SESSION_ID=leaked1",
+			"QWEN_CODE_SESSION_ID=leaked2",
+			"QWEN_SERVER_TOKEN=leaked3",
+			"QWEN_DAEMON_TOKEN=leaked4",
+			"QWEN_CODE_EXTERNAL_TOOL_GUARD_TOKEN=leaked5",
+			"QWEN_MANAGED_RUNTIME_BROKER_TOKEN=leaked6",
+			"QWEN_CODE_PRIVATE_ACP_CAPABILITY=leaked7",
+		}, "\n") + "\n"
+		if err := os.WriteFile(filepath.Join(qwenHome, ".env"), []byte(protectedDotEnv), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		for _, k := range []string{
+			"SESSION_ID", "QWEN_CODE_SESSION_ID", "QWEN_SERVER_TOKEN", "QWEN_DAEMON_TOKEN",
+			"QWEN_CODE_EXTERNAL_TOOL_GUARD_TOKEN", "QWEN_MANAGED_RUNTIME_BROKER_TOKEN", "QWEN_CODE_PRIVATE_ACP_CAPABILITY",
+		} {
+			t.Setenv(k, "")
+			_ = os.Unsetenv(k)
+		}
+		cfg, _ := LoadEffectiveQwenSettings(wsDir)
+		for _, k := range []string{
+			"SESSION_ID", "QWEN_CODE_SESSION_ID", "QWEN_SERVER_TOKEN", "QWEN_DAEMON_TOKEN",
+			"QWEN_CODE_EXTERNAL_TOOL_GUARD_TOKEN", "QWEN_MANAGED_RUNTIME_BROKER_TOKEN", "QWEN_CODE_PRIVATE_ACP_CAPABILITY",
+		} {
+			if v, ok := cfg.lookupEnv(k); ok || v != "" {
+				t.Fatalf("protected var %s leaked from .env into effective env: (%q, %v)", k, v, ok)
+			}
+		}
+
+		// 5. Untrusted workspace .env must NOT leak OPENAI_BASE_URL; trusted workspace .env loads OPENAI_BASE_URL but never QWEN_RUNTIME_DIR.
+		if err := os.WriteFile(filepath.Join(qwenHome, ".env"), []byte(""), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(wsDir, ".env"), []byte("OPENAI_BASE_URL=http://127.0.0.1:8111/v1\nQWEN_RUNTIME_DIR=hijack-rt\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(qwenHome, "settings.json"), []byte(`{"security": {"folderTrust": {"enabled": true}}}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, base, ok := ResolveQwenActiveEndpointWithCWD("", wsDir); ok || base != "" {
+			t.Fatalf("untrusted workspace .env leaked OPENAI_BASE_URL: (%q, %v)", base, ok)
+		}
+		if err := os.WriteFile(filepath.Join(qwenHome, "settings.json"), []byte(`{"security": {"folderTrust": {"enabled": false}}}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, base, ok := ResolveQwenActiveEndpointWithCWD("", wsDir); !ok || base != "http://127.0.0.1:8111/v1" {
+			t.Fatalf("trusted workspace .env OPENAI_BASE_URL got (%q, %v), want 127.0.0.1:8111/v1", base, ok)
+		}
+		if gotRT := QwenRuntimeDirWithCWD(wsDir); gotRT != qwenHome {
+			t.Fatalf("trusted workspace .env must NOT hijack QWEN_RUNTIME_DIR, got %q want %q", gotRT, qwenHome)
+		}
+
+		// 6. Dotenv quoting parity unit assertions.
+		parsed := parseQwenDotEnv([]byte(
+			"# comment\n" +
+				"A=1 # inline\n" +
+				"B=\"line1\\nline2\\r\" # comment\n" +
+				"C='single\\n#kept' # comment\n" +
+				"D=`backtick#kept` # comment\n" +
+				"E=`multi\nline`\n" +
+				"export F=exported\n" +
+				"G: yaml_val\n",
+		))
+		wantDotEnv := map[string]string{
+			"A": "1",
+			"B": "line1\nline2\r",
+			"C": `single\n#kept`,
+			"D": "backtick#kept",
+			"E": "multi\nline",
+			"F": "exported",
+			"G": "yaml_val",
+		}
+		for k, want := range wantDotEnv {
+			if got := parsed[k]; got != want {
+				t.Fatalf("parseQwenDotEnv[%q] = %q, want %q", k, got, want)
+			}
 		}
 	})
 }

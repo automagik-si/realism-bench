@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"net/http"
@@ -367,6 +368,256 @@ func TestRunHeadlessParallelSuiteLocalityAndBackfill(t *testing.T) {
 		}
 		if meta.Usage != nil && (meta.Usage.IsLocal || meta.Usage.InputTokens > 0 || meta.Usage.OutputTokens > 0 || meta.Usage.TotalTokens > 0) {
 			t.Fatalf("remote child must NOT be backfilled with local parent /metrics usage, got %+v", meta.Usage)
+		}
+
+		// Finding 5: read back suite.json and verify remote-only suite does NOT report
+		// unrelated local /metrics generation tokens (250) or local rig energy.
+		suiteRaw, err := os.ReadFile(filepath.Join(storeRoot, "suites", "suite-inferred-local-remote-child", "suite.json"))
+		if err != nil {
+			t.Fatalf("read suite.json: %v", err)
+		}
+		var suiteRep SuiteRunReport
+		if err := json.Unmarshal(suiteRaw, &suiteRep); err != nil {
+			t.Fatalf("unmarshal suite.json: %v", err)
+		}
+		if suiteRep.AggregateGenTokens != 0 {
+			t.Fatalf("remote-only suite.json AggregateGenTokens = %d, want 0 (must not leak local /metrics delta)", suiteRep.AggregateGenTokens)
+		}
+		if suiteRep.AggregateTokPerSec != 0 {
+			t.Fatalf("remote-only suite.json AggregateTokPerSec = %v, want 0", suiteRep.AggregateTokPerSec)
+		}
+		if suiteRep.TotalEnergyWh != 0 || suiteRep.AvgWatts != 0 || suiteRep.PeakWatts != 0 || suiteRep.EnergySource != "" {
+			t.Fatalf("remote-only suite.json must not report local rig energy, got Wh=%v avg=%v peak=%v src=%q",
+				suiteRep.TotalEnergyWh, suiteRep.AvgWatts, suiteRep.PeakWatts, suiteRep.EnergySource)
+		}
+	})
+
+	t.Run("all-local suite reports local metrics delta and rig energy in suite.json", func(t *testing.T) {
+		clearSuiteEnv(t)
+		home := t.TempDir()
+		storeRoot := t.TempDir()
+		qwenHome := filepath.Join(home, ".qwen")
+		if err := os.MkdirAll(qwenHome, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		var scrapes atomic.Int64
+		metricsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := scrapes.Add(1)
+			fmt.Fprintf(w, "vllm:prompt_tokens_total %d\nvllm:generation_tokens_total %d\n", n*1000, n*250)
+		}))
+		defer metricsSrv.Close()
+
+		userSettings := fmt.Sprintf(`{
+  "modelProviders": {
+    "openai": [
+      {"id": "station/weights", "baseUrl": %q}
+    ]
+  }
+}`, metricsSrv.URL+"/v1")
+		if err := os.WriteFile(filepath.Join(qwenHome, "settings.json"), []byte(userSettings), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		tasksRoot := makeTaskDir(t, "test-scene-local", "")
+
+		t.Setenv("HOME", home)
+		t.Setenv("REALISM_BENCH_HOME", storeRoot)
+		t.Setenv("REALISM_BENCH_TASKS_DIR", tasksRoot)
+		t.Setenv("QWEN_HOME", qwenHome)
+		installChildHelper(t)
+
+		err := RunHeadlessParallelSuite(context.Background(), []string{"test-scene-local"}, SuitePaneOpts{
+			SuiteVersion: "1.0",
+			SuiteID:      "suite-all-local-metrics",
+			Concurrency:  1,
+			Harness:      "qwen",
+			Model:        "station/weights",
+			User:         "tester",
+			CustomCmd:    "true",
+			NoEval:       true,
+			NoSubmit:     true,
+			Watts:        200,
+			VLLMMetrics:  metricsSrv.URL + "/metrics",
+		})
+		if err != nil {
+			t.Fatalf("RunHeadlessParallelSuite: %v", err)
+		}
+
+		suiteRaw, err := os.ReadFile(filepath.Join(storeRoot, "suites", "suite-all-local-metrics", "suite.json"))
+		if err != nil {
+			t.Fatalf("read suite.json: %v", err)
+		}
+		var suiteRep SuiteRunReport
+		if err := json.Unmarshal(suiteRaw, &suiteRep); err != nil {
+			t.Fatalf("unmarshal suite.json: %v", err)
+		}
+		if suiteRep.AggregateGenTokens != 250 {
+			t.Fatalf("all-local suite.json AggregateGenTokens = %d, want 250", suiteRep.AggregateGenTokens)
+		}
+		if suiteRep.AggregateTokPerSec <= 0 {
+			t.Fatalf("all-local suite.json AggregateTokPerSec = %v, want > 0", suiteRep.AggregateTokPerSec)
+		}
+		if suiteRep.TotalEnergyWh <= 0 || suiteRep.AvgWatts != 200 || suiteRep.EnergySource == "" {
+			t.Fatalf("all-local suite.json energy = (Wh=%v, avg=%v, src=%q), want >0 / 200 / non-empty",
+				suiteRep.TotalEnergyWh, suiteRep.AvgWatts, suiteRep.EnergySource)
+		}
+	})
+
+	t.Run("mixed local and remote suite attributes local metrics solely to local child without remote dilution", func(t *testing.T) {
+		clearSuiteEnv(t)
+		home := t.TempDir()
+		storeRoot := t.TempDir()
+		qwenHome := filepath.Join(home, ".qwen")
+		if err := os.MkdirAll(qwenHome, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		var scrapes atomic.Int64
+		metricsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := scrapes.Add(1)
+			fmt.Fprintf(w, "vllm:prompt_tokens_total %d\nvllm:generation_tokens_total %d\n", n*1000, n*250)
+		}))
+		defer metricsSrv.Close()
+
+		userSettings := fmt.Sprintf(`{
+  "modelProviders": {
+    "openai": [
+      {"id": "station/weights", "baseUrl": %q}
+    ]
+  }
+}`, metricsSrv.URL+"/v1")
+		if err := os.WriteFile(filepath.Join(qwenHome, "settings.json"), []byte(userSettings), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// Create two scenes in one tasksRoot: scene-local (inherits local user settings)
+		// and scene-remote (workspace .qwen/settings.json overrides endpoint to remote).
+		tasksRoot := t.TempDir()
+		addScene := func(sceneID, wsSettingsJSON string) {
+			sceneDir := filepath.Join(tasksRoot, sceneID)
+			starterDir := filepath.Join(sceneDir, "starter")
+			if err := os.MkdirAll(starterDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(sceneDir, "task.json"), []byte(fmt.Sprintf(`{"id":%q,"title":%q,"starter_dir":"starter"}`, sceneID, sceneID)), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(sceneDir, "PROMPT.md"), []byte("build a scene\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(starterDir, "index.html"), []byte("<!doctype html>\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if wsSettingsJSON != "" {
+				qwenDir := filepath.Join(starterDir, ".qwen")
+				if err := os.MkdirAll(qwenDir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(qwenDir, "settings.json"), []byte(wsSettingsJSON), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		addScene("scene-local", "")
+		addScene("scene-remote", `{"modelProviders":{"openai":[{"id":"station/weights","baseUrl":"https://api.example.com/v1"}]}}`)
+
+		t.Setenv("HOME", home)
+		t.Setenv("REALISM_BENCH_HOME", storeRoot)
+		t.Setenv("REALISM_BENCH_TASKS_DIR", tasksRoot)
+		t.Setenv("QWEN_HOME", qwenHome)
+		installChildHelper(t)
+
+		err := RunHeadlessParallelSuite(context.Background(), []string{"scene-local", "scene-remote"}, SuitePaneOpts{
+			SuiteVersion: "1.0",
+			SuiteID:      "suite-mixed-local-remote",
+			Concurrency:  2,
+			Harness:      "qwen",
+			Model:        "station/weights",
+			User:         "tester",
+			CustomCmd:    "true",
+			NoEval:       true,
+			NoSubmit:     true,
+		})
+		if err != nil {
+			t.Fatalf("RunHeadlessParallelSuite: %v", err)
+		}
+
+		store, err := runstore.Open(storeRoot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		localBundles, err := store.List("scene-local")
+		if err != nil || len(localBundles) != 1 {
+			t.Fatalf("scene-local bundles = (%d, %v), want 1", len(localBundles), err)
+		}
+		remoteBundles, err := store.List("scene-remote")
+		if err != nil || len(remoteBundles) != 1 {
+			t.Fatalf("scene-remote bundles = (%d, %v), want 1", len(remoteBundles), err)
+		}
+
+		// Local child must receive 100% of the local /metrics delta (1000 prompt, 250 gen), NOT diluted by remote child!
+		lm := localBundles[0].Meta
+		if !lm.EffectiveIsLocal() {
+			t.Fatalf("expected scene-local to be local, got %+v", lm)
+		}
+		if lm.Usage == nil || lm.Usage.InputTokens != 1000 || lm.Usage.OutputTokens != 250 {
+			t.Fatalf("mixed suite local child should get full share (1000/250), got %+v", lm.Usage)
+		}
+
+		// Remote child must NOT receive local backfill.
+		rm := remoteBundles[0].Meta
+		if rm.EffectiveIsLocal() {
+			t.Fatalf("expected scene-remote to be remote, got %+v", rm)
+		}
+		if rm.Energy != nil || (rm.Usage != nil && (rm.Usage.InputTokens > 0 || rm.Usage.OutputTokens > 0)) {
+			t.Fatalf("mixed suite remote child must not receive local backfill: energy=%+v usage=%+v", rm.Energy, rm.Usage)
+		}
+
+		// suite.json reports the 250 local delta tokens.
+		suiteRaw, err := os.ReadFile(filepath.Join(storeRoot, "suites", "suite-mixed-local-remote", "suite.json"))
+		if err != nil {
+			t.Fatalf("read suite.json: %v", err)
+		}
+		var suiteRep SuiteRunReport
+		if err := json.Unmarshal(suiteRaw, &suiteRep); err != nil {
+			t.Fatalf("unmarshal suite.json: %v", err)
+		}
+		if suiteRep.AggregateGenTokens != 250 {
+			t.Fatalf("mixed suite.json AggregateGenTokens = %d, want 250", suiteRep.AggregateGenTokens)
+		}
+	})
+
+	t.Run("computeSuiteAggregateTelemetry handles remote-only, all-local, and mixed suites", func(t *testing.T) {
+		energy := &runstore.EnergyInfo{EnergyWh: 12.5, AvgWatts: 180, PeakWatts: 210, Source: "manual"}
+
+		// Remote-only: ignores deltaGen and suiteEnergy, uses remoteHarnessOutTokens only.
+		gen, tokS, repE := computeSuiteAggregateTelemetry(0, 250, 0, 90, 10.0, energy)
+		if gen != 90 || tokS != 9.0 || repE != nil {
+			t.Fatalf("remote-only got (%d, %v, %+v), want (90, 9.0, nil)", gen, tokS, repE)
+		}
+		gen, tokS, repE = computeSuiteAggregateTelemetry(0, 250, 0, 0, 10.0, energy)
+		if gen != 0 || tokS != 0 || repE != nil {
+			t.Fatalf("remote-only zero tokens got (%d, %v, %+v), want (0, 0, nil)", gen, tokS, repE)
+		}
+
+		// All-local: prefers deltaGen when > 0, falls back to localHarnessOutTokens when 0, preserves energy.
+		gen, tokS, repE = computeSuiteAggregateTelemetry(2, 500, 300, 0, 10.0, energy)
+		if gen != 500 || tokS != 50.0 || repE != energy {
+			t.Fatalf("all-local deltaGen got (%d, %v, %+v), want (500, 50.0, energy)", gen, tokS, repE)
+		}
+		gen, tokS, repE = computeSuiteAggregateTelemetry(2, 0, 300, 0, 10.0, energy)
+		if gen != 300 || tokS != 30.0 || repE != energy {
+			t.Fatalf("all-local fallback got (%d, %v, %+v), want (300, 30.0, energy)", gen, tokS, repE)
+		}
+
+		// Mixed: (deltaGen if > 0 else localHarnessOutTokens) + remoteHarnessOutTokens, preserves energy.
+		gen, tokS, repE = computeSuiteAggregateTelemetry(1, 250, 100, 400, 10.0, energy)
+		if gen != 650 || tokS != 65.0 || repE != energy {
+			t.Fatalf("mixed deltaGen+remote got (%d, %v, %+v), want (650, 65.0, energy)", gen, tokS, repE)
+		}
+		gen, tokS, repE = computeSuiteAggregateTelemetry(1, 0, 100, 400, 10.0, energy)
+		if gen != 500 || tokS != 50.0 || repE != energy {
+			t.Fatalf("mixed local+remote fallback got (%d, %v, %+v), want (500, 50.0, energy)", gen, tokS, repE)
 		}
 	})
 
