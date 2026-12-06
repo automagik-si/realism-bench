@@ -609,3 +609,149 @@ func TestLoadRefusesPathsInsideRunDirectories(t *testing.T) {
 		}
 	}
 }
+
+// seedStoreRun writes a loadable run (meta.json plus a judge report) at dir with the given ID.
+func seedStoreRun(t *testing.T, st *Store, dir, id string) {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveMeta(dir, RunMeta{ID: id, Task: strings.SplitN(id, "/", 2)[0], Model: "m"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "judge.json"), []byte(`{"judge_model":"self","overall":100}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestLoadAndListRefuseSymlinkedAndDotDirs checks that direct lookup, abbreviated lookup and
+// enumeration apply one rule: task and run folders must be real directories whose names do not
+// start with a dot. Symlinked and dot-prefixed task or run folders holding a complete run are
+// refused by all three.
+func TestLoadAndListRefuseSymlinkedAndDotDirs(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	runs := st.RunsDir()
+	// One genuine run, so the refusals below are not an empty store.
+	seedStoreRun(t, st, filepath.Join(runs, "real", "run-ok"), "real/run-ok")
+
+	// Run material outside the store that symlinks point at.
+	outsideTask := t.TempDir()
+	seedStoreRun(t, st, filepath.Join(outsideTask, "run-via-task-link"), "linktask/run-via-task-link")
+	outsideRun := filepath.Join(t.TempDir(), "run-target")
+	seedStoreRun(t, st, outsideRun, "real/run-link")
+
+	if err := os.Symlink(outsideTask, filepath.Join(runs, "linktask")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideRun, filepath.Join(runs, "real", "run-link")); err != nil {
+		t.Fatal(err)
+	}
+	seedStoreRun(t, st, filepath.Join(runs, ".hidden", "run1"), ".hidden/run1")
+	seedStoreRun(t, st, filepath.Join(runs, "task", ".hidden"), "task/.hidden")
+	// A real task folder that holds only a dot run must not resolve through it either.
+	seedStoreRun(t, st, filepath.Join(runs, "task", ".hidden2"), "task/hidden2-forged")
+
+	listed, err := st.List("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(listed) != 1 || listed[0].Meta.ID != "real/run-ok" {
+		ids := []string{}
+		for _, b := range listed {
+			ids = append(ids, b.Meta.ID)
+		}
+		t.Fatalf("List = %v, want only real/run-ok", ids)
+	}
+	for _, filter := range []string{"linktask", ".hidden", "task"} {
+		if got, _ := st.List(filter); len(got) != 0 {
+			t.Fatalf("List(%q) = %d runs, want 0", filter, len(got))
+		}
+	}
+	if b, err := st.Load("real/run-ok"); err != nil || b.Meta.ID != "real/run-ok" {
+		t.Fatalf("genuine run not loadable: %+v %v", b.Meta, err)
+	}
+	for _, id := range []string{
+		"linktask/run-via-task-link", // symlinked task folder, direct lookup
+		"run-via-task-link",          // symlinked task folder, abbreviated lookup
+		"real/run-link",              // symlinked run folder, direct lookup
+		"run-link",                   // symlinked run folder, abbreviated lookup
+		".hidden/run1",               // dot task folder
+		"task/.hidden",               // dot run folder
+		"hidden2-forged",             // abbreviated lookup of a dot run folder's meta ID
+	} {
+		if b, err := st.Load(id); err == nil {
+			t.Fatalf("Load(%q) = %+v (dir %s), want refusal", id, b.Meta, b.Dir)
+		}
+	}
+}
+
+// TestReserveStagingRunDirIsPrivateAndUnique checks that a staged run lives outside RunsDir in
+// a 0700 folder, is invisible to Load and List until published, never reuses a leaf already
+// published or staged, and that publishing moves it to the reserved final directory.
+func TestReserveStagingRunDirIsPrivateAndUnique(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	runID, stageDir, finalDir, err := st.ReserveStagingRunDir("t", "omp", "m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rel, err := filepath.Rel(st.StagingDir(), stageDir); err != nil || strings.HasPrefix(rel, "..") {
+		t.Fatalf("stage dir %s not under %s", stageDir, st.StagingDir())
+	}
+	if want := filepath.Join(st.RunsDir(), filepath.FromSlash(runID)); finalDir != want {
+		t.Fatalf("final dir = %s, want %s", finalDir, want)
+	}
+	for _, d := range []string{st.StagingDir(), filepath.Dir(stageDir), stageDir} {
+		if fi, err := os.Lstat(d); err != nil || !fi.IsDir() || fi.Mode().Perm() != 0o700 {
+			t.Fatalf("%s not a private 0700 directory: %v %v", d, fi, err)
+		}
+	}
+	for _, sub := range []string{"workspace", "screenshots", "offrail", "segments"} {
+		if !isValidStoreDir(filepath.Join(stageDir, sub)) {
+			t.Fatalf("staged %s missing", sub)
+		}
+	}
+	if err := st.SaveMeta(stageDir, RunMeta{ID: runID, Task: "t", Model: "m"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Load(runID); err == nil {
+		t.Fatal("staged run loadable before publish")
+	}
+	if got, _ := st.List(""); len(got) != 0 {
+		t.Fatalf("staged run listed before publish: %d", len(got))
+	}
+
+	// A second reservation in the same second never reuses the staged leaf.
+	id2, stage2, _, err := st.ReserveStagingRunDir("t", "omp", "m")
+	if err != nil || id2 == runID || stage2 == stageDir {
+		t.Fatalf("second reservation reused the leaf: %q %q %v", id2, stage2, err)
+	}
+
+	if err := st.PublishStagedRunDir(stageDir, finalDir); err != nil {
+		t.Fatal(err)
+	}
+	if fi, err := os.Lstat(finalDir); err != nil || fi.Mode().Perm() != 0o755 {
+		t.Fatalf("published run dir: %v %v", fi, err)
+	}
+	if b, err := st.Load(runID); err != nil || b.Meta.ID != runID {
+		t.Fatalf("published run not loadable: %+v %v", b.Meta, err)
+	}
+	// Nor a leaf that is already published.
+	if id3, _, _, err := st.ReserveStagingRunDir("t", "omp", "m"); err != nil || id3 == runID || id3 == id2 {
+		t.Fatalf("third reservation reused a leaf: %q %v", id3, err)
+	}
+	// Publishing never replaces an existing run.
+	if err := st.PublishStagedRunDir(stage2, finalDir); err == nil {
+		t.Fatal("publish replaced an existing run directory")
+	}
+	for _, bad := range []string{"", ".x", "a/b", "../t"} {
+		if _, _, _, err := st.ReserveStagingRunDir(bad, "omp", "m"); err == nil {
+			t.Fatalf("ReserveStagingRunDir(%q) accepted", bad)
+		}
+	}
+}

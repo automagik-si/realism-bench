@@ -1191,11 +1191,11 @@ func measureSceneRealtimeFPS(
 	rep *runstore.EvalReport,
 ) error {
 	seedURL := joinQuery(baseURL, fmt.Sprintf("?bench=1&seed=%d", evalSeed))
-	if _, gpu, err := navigateAndWaitContract(cdp, seedURL, 15*time.Second); err != nil {
+	// The renderer this attempt saw is only adopted by scoreRealtimeFPS once its samples pass
+	// validation, so a failed attempt never changes the report or the scoring of a retry.
+	_, measuredGPU, err := navigateAndWaitContract(cdp, seedURL, 15*time.Second)
+	if err != nil {
 		return fmt.Errorf("navigateAndWaitContract: %w", err)
-	} else if rep.GPUAdapter == "" && gpu != "" {
-		rep.GPUAdapter = gpu
-		rep.SoftwareGL = isSoftwareRenderer(gpu)
 	}
 
 	// Warm-up shader compilation on checkpoints
@@ -1264,15 +1264,36 @@ func measureSceneRealtimeFPS(
 	if err := cdp.evalJSONTimeout(`(window.__rbFps || []).map(s => s.map(v => Number.isFinite(v) ? v : 0))`, &samples, 5*time.Second); err != nil {
 		return fmt.Errorf("read rAF samples: %w", err)
 	}
-	return computeRealtimeFPS(ctx, samples, task, durS, pol, rep)
+	return scoreRealtimeFPS(ctx, samples, measuredGPU, task, durS, pol, rep)
+}
+
+// scoreRealtimeFPS scores one FPS attempt's samples into rep. When rep has no GPU adapter yet,
+// the renderer the attempt measured (measuredGPU) decides whether the scene ran on software GL,
+// but GPUAdapter and SoftwareGL are written only after computeRealtimeFPS accepts the samples:
+// a failed attempt (cancelled, too few frames, no positive interval) leaves rep untouched.
+func scoreRealtimeFPS(ctx context.Context, samples [][3]float64, measuredGPU string, task tasks.Task, durS float64, pol Policy, rep *runstore.EvalReport) error {
+	swGL := rep.SoftwareGL
+	adopt := rep.GPUAdapter == "" && measuredGPU != ""
+	if adopt {
+		swGL = isSoftwareRenderer(measuredGPU)
+	}
+	if err := computeRealtimeFPS(ctx, samples, task, durS, pol, swGL, rep); err != nil {
+		return err
+	}
+	if adopt {
+		rep.GPUAdapter = measuredGPU
+		rep.SoftwareGL = swGL
+	}
+	return nil
 }
 
 // computeRealtimeFPS scores rAF samples ([dtMs, simT, wallMs] each) into rep's AvgFPS,
-// P95FrameMs, FPSWindows and Realtime. It returns an error, leaving rep untouched, when ctx is
+// P95FrameMs, FPSWindows and Realtime; softwareGL marks a software renderer, which is never
+// real time. It returns an error, leaving rep untouched, when ctx is
 // done, when fewer than 4 samples were captured, or when no positive frame interval remains
 // after the startup frames, so the caller retries and reports the failure instead of storing a
 // zero FPS as a successful measurement.
-func computeRealtimeFPS(ctx context.Context, samples [][3]float64, task tasks.Task, durS float64, pol Policy, rep *runstore.EvalReport) error {
+func computeRealtimeFPS(ctx context.Context, samples [][3]float64, task tasks.Task, durS float64, pol Policy, softwareGL bool, rep *runstore.EvalReport) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -1307,7 +1328,7 @@ func computeRealtimeFPS(ctx context.Context, samples [][3]float64, task tasks.Ta
 	if !hasMatchingWindow {
 		windows = [][2]float64{{math.Min(0.25, durS*0.15), math.Max(0.5, durS*0.85)}}
 	}
-	allRealtime := !rep.SoftwareGL
+	allRealtime := !softwareGL
 	for _, w := range windows {
 		if w[0] >= durS {
 			continue

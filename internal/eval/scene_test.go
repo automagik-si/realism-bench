@@ -382,7 +382,7 @@ func fpsSamples(n int, dtMs float64) [][3]float64 {
 func TestComputeRealtimeFPSScoresSteadyFrames(t *testing.T) {
 	task := tasks.Task{Scene: &tasks.SceneSpec{}}
 	var rep runstore.EvalReport
-	if err := computeRealtimeFPS(context.Background(), fpsSamples(200, 1000.0/120), task, 1.5, DefaultPolicy(), &rep); err != nil {
+	if err := computeRealtimeFPS(context.Background(), fpsSamples(200, 1000.0/120), task, 1.5, DefaultPolicy(), rep.SoftwareGL, &rep); err != nil {
 		t.Fatalf("computeRealtimeFPS: %v", err)
 	}
 	if rep.AvgFPS < 119 || rep.AvgFPS > 121 || len(rep.FPSWindows) == 0 || rep.Realtime == nil {
@@ -400,7 +400,7 @@ func TestComputeRealtimeFPSZeroPositiveIntervals(t *testing.T) {
 		"all negative": fpsSamples(6, -5),
 	} {
 		rep := runstore.EvalReport{AvgFPS: 42, P95FrameMs: 7}
-		err := computeRealtimeFPS(context.Background(), samples, task, 1.5, DefaultPolicy(), &rep)
+		err := computeRealtimeFPS(context.Background(), samples, task, 1.5, DefaultPolicy(), rep.SoftwareGL, &rep)
 		if err == nil || !strings.Contains(err.Error(), "no positive frame intervals collected (samples=4)") {
 			t.Fatalf("%s: err = %v", name, err)
 		}
@@ -412,7 +412,7 @@ func TestComputeRealtimeFPSZeroPositiveIntervals(t *testing.T) {
 	var logs []string
 	_, err := runRealtimeFPSPass(context.Background(), 2, time.Millisecond, func(int) (float64, error) {
 		var rep runstore.EvalReport
-		if err := computeRealtimeFPS(context.Background(), fpsSamples(6, 0), task, 1.5, DefaultPolicy(), &rep); err != nil {
+		if err := computeRealtimeFPS(context.Background(), fpsSamples(6, 0), task, 1.5, DefaultPolicy(), rep.SoftwareGL, &rep); err != nil {
 			return 0, err
 		}
 		return rep.AvgFPS, nil
@@ -426,11 +426,67 @@ func TestComputeRealtimeFPSCancelledContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	rep := runstore.EvalReport{AvgFPS: 42}
-	err := computeRealtimeFPS(ctx, fpsSamples(200, 1000.0/120), tasks.Task{Scene: &tasks.SceneSpec{}}, 1.5, DefaultPolicy(), &rep)
+	err := computeRealtimeFPS(ctx, fpsSamples(200, 1000.0/120), tasks.Task{Scene: &tasks.SceneSpec{}}, 1.5, DefaultPolicy(), rep.SoftwareGL, &rep)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("err = %v, want context.Canceled", err)
 	}
 	if rep.AvgFPS != 42 || rep.FPSWindows != nil || rep.Realtime != nil {
 		t.Fatalf("report mutated after cancellation: %+v", rep)
+	}
+}
+
+// TestComputeRealtimeFPSStagesGPUAdapterUntilSamplesPass checks that the renderer an FPS
+// attempt measured is adopted only when its samples pass validation: a cancelled or zero-interval
+// attempt leaves GPUAdapter and SoftwareGL untouched, so it cannot decide how a retry is scored,
+// while a successful attempt records them and scores with the measured renderer.
+func TestComputeRealtimeFPSStagesGPUAdapterUntilSamplesPass(t *testing.T) {
+	task := tasks.Task{Scene: &tasks.SceneSpec{}}
+	const swiftShader = "ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero)), SwiftShader driver)"
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	for name, tc := range map[string]struct {
+		ctx     context.Context
+		samples [][3]float64
+	}{
+		"zero intervals":    {context.Background(), fpsSamples(6, 0)},
+		"cancelled context": {cancelled, fpsSamples(200, 1000.0/120)},
+		"too few frames":    {context.Background(), fpsSamples(3, 1000.0/120)},
+	} {
+		var rep runstore.EvalReport
+		if err := scoreRealtimeFPS(tc.ctx, tc.samples, swiftShader, task, 1.5, DefaultPolicy(), &rep); err == nil {
+			t.Fatalf("%s: want an error", name)
+		}
+		if rep.GPUAdapter != "" || rep.SoftwareGL || rep.Realtime != nil || rep.AvgFPS != 0 {
+			t.Fatalf("%s: failed attempt changed the report: gpu=%q software=%v realtime=%v avg=%v",
+				name, rep.GPUAdapter, rep.SoftwareGL, rep.Realtime, rep.AvgFPS)
+		}
+	}
+
+	// A retry after a failed software-GL attempt is scored with its own renderer only.
+	var rep runstore.EvalReport
+	_ = scoreRealtimeFPS(context.Background(), fpsSamples(6, 0), swiftShader, task, 1.5, DefaultPolicy(), &rep)
+	if err := scoreRealtimeFPS(context.Background(), fpsSamples(200, 1000.0/120), "NVIDIA GeForce RTX 5090", task, 1.5, DefaultPolicy(), &rep); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	if rep.GPUAdapter != "NVIDIA GeForce RTX 5090" || rep.SoftwareGL || rep.Realtime == nil || !*rep.Realtime {
+		t.Fatalf("retry scored with the failed attempt's renderer: gpu=%q software=%v realtime=%v", rep.GPUAdapter, rep.SoftwareGL, rep.Realtime)
+	}
+
+	// A successful software-GL attempt records the renderer and is never real time.
+	var sw runstore.EvalReport
+	if err := scoreRealtimeFPS(context.Background(), fpsSamples(200, 1000.0/120), swiftShader, task, 1.5, DefaultPolicy(), &sw); err != nil {
+		t.Fatal(err)
+	}
+	if sw.GPUAdapter != swiftShader || !sw.SoftwareGL || sw.Realtime == nil || *sw.Realtime {
+		t.Fatalf("software attempt: gpu=%q software=%v realtime=%v", sw.GPUAdapter, sw.SoftwareGL, sw.Realtime)
+	}
+
+	// An adapter already on the report is kept.
+	pre := runstore.EvalReport{GPUAdapter: "Apple M5", SoftwareGL: false}
+	if err := scoreRealtimeFPS(context.Background(), fpsSamples(200, 1000.0/120), swiftShader, task, 1.5, DefaultPolicy(), &pre); err != nil {
+		t.Fatal(err)
+	}
+	if pre.GPUAdapter != "Apple M5" || pre.SoftwareGL {
+		t.Fatalf("existing adapter overwritten: gpu=%q software=%v", pre.GPUAdapter, pre.SoftwareGL)
 	}
 }

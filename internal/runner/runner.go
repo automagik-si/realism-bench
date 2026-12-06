@@ -55,8 +55,11 @@ func localityHint(req RunRequest, modelLabel string) bool {
 	return req.IsLocal || runstore.IsLocalModelHint(modelLabel) || (req.Recipe != nil && strings.TrimSpace(req.Recipe.HardwareGPUs) != "")
 }
 
-// Execute prepares ~/.lmark/runs/<task>/<id>/workspace, runs the agent inside the HUD PTY,
-// collects workspace stats, and saves meta.json.
+// Execute prepares a private staging run directory (outside the readable store), runs the agent
+// inside the HUD PTY in its workspace, cleans up whatever the agent left beside the workspace,
+// collects workspace stats and saves meta.json. Only once that cleanup has succeeded is the run
+// published to ~/.lmark/runs/<task>/<id> with one rename; a run whose cleanup failed stays in
+// staging, where Store.Load and Store.List never see it.
 func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runstore.RunBundle, error) {
 	modelLabel := req.Model
 	if modelLabel == "" {
@@ -64,7 +67,14 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 	}
 	hintLocal := localityHint(req, modelLabel)
 	publicModel := runstore.CanonicalModel(modelLabel, req.Recipe, hintLocal)
-	runID, runDir, err := store.NewRunDir(req.Task.ID, req.Harness, publicModel)
+	// When a recipe's declared model replaces the route the run was produced through (e.g.
+	// "local/alex-swarm" serving Qwen weights), remember the route's host-neutral form so the
+	// submission can carry it and judge-independence checks still see it.
+	var modelAliases []string
+	if origRoute := runstore.CanonicalModel(modelLabel, nil, hintLocal); origRoute != "" && origRoute != "default" && origRoute != publicModel {
+		modelAliases = runstore.AddModelAliases(nil, origRoute)
+	}
+	runID, runDir, finalDir, err := store.ReserveStagingRunDir(req.Task.ID, req.Harness, publicModel)
 	if err != nil {
 		return runstore.RunBundle{}, err
 	}
@@ -121,6 +131,7 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 		Harness:         req.Harness,
 		HarnessVersion:  hVer,
 		Model:           publicModel,
+		ModelAliases:    modelAliases,
 		IsLocal:         hintLocal,
 		Effort:          req.Effort,
 		StartedAt:       time.Now().UTC(),
@@ -200,10 +211,14 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 		})
 		if err != nil {
 			_ = energyMon.Stop(0)
-			// Even a failed agent run leaves a run directory that eval or submit can load later,
-			// so it is cleaned up the same way; a cleanup failure is reported with the run error.
+			// Even a failed agent run is published so eval or submit can load it later, but only
+			// after the same cleanup; a cleanup failure is reported with the run error and the
+			// run stays unpublished in staging.
 			if serr := secureRunDirAfterAgent(store, runDir, meta, seal); serr != nil {
-				return runstore.RunBundle{}, errors.Join(err, serr)
+				return runstore.RunBundle{}, errors.Join(err, unpublishedRunError(runDir, serr))
+			}
+			if perr := store.PublishStagedRunDir(runDir, finalDir); perr != nil {
+				return runstore.RunBundle{}, errors.Join(err, unpublishedRunError(runDir, perr))
 			}
 			return runstore.RunBundle{}, err
 		}
@@ -214,9 +229,12 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 	// recorded.
 	if err := secureRunDirAfterAgent(store, runDir, meta, seal); err != nil {
 		_ = energyMon.Stop(0)
-		return runstore.RunBundle{}, err
+		return runstore.RunBundle{}, unpublishedRunError(runDir, err)
 	}
 
+	// Telemetry (harness session files are matched on the agent's working directory) and
+	// workspace stats are collected while the workspace is still at the staged path the agent
+	// ran in; the run is published only after its final meta.json is written.
 	energyInfo := energyMon.Stop(res.WallS)
 	var vllmAfter vllmSnapshot
 	if !req.SkipMetrics {
@@ -236,9 +254,18 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 	meta.Energy = energyInfo
 	meta.Orchestration = orchInfo
 	if err := store.SaveMeta(runDir, meta); err != nil {
-		return runstore.RunBundle{}, err
+		return runstore.RunBundle{}, unpublishedRunError(runDir, err)
 	}
-	return runstore.RunBundle{Meta: meta, Dir: runDir}, nil
+	if err := store.PublishStagedRunDir(runDir, finalDir); err != nil {
+		return runstore.RunBundle{}, unpublishedRunError(runDir, err)
+	}
+	return runstore.RunBundle{Meta: meta, Dir: finalDir}, nil
+}
+
+// unpublishedRunError reports that a run was kept in staging (never published to the readable
+// store) and where it is, so its leftovers can be inspected.
+func unpublishedRunError(stageDir string, err error) error {
+	return fmt.Errorf("run not published, left in %s: %w", stageDir, err)
 }
 
 // quarantineDirPrefix starts the name of the private folder (created fresh, mode 0700, by
@@ -246,8 +273,9 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 // it, so forged reports there are inert but kept as evidence.
 const quarantineDirPrefix = ".quarantine-"
 
-// runScaffoldDirs are the directories store.NewRunDir creates before the agent starts; they stay
-// in place while they are still empty real directories, because then the agent left them alone.
+// runScaffoldDirs are the directories store.ReserveStagingRunDir creates before the agent starts;
+// they stay in place while they are still empty real directories, because then the agent left
+// them alone.
 var runScaffoldDirs = map[string]bool{"screenshots": true, "offrail": true, "segments": true}
 
 // quarantineAgentEscapeArtifacts moves every entry directly inside runDir other than workspace/

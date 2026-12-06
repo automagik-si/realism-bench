@@ -4,6 +4,7 @@
 package server
 
 import (
+	"bytes"
 	crand "crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -76,6 +77,11 @@ type Server struct {
 	mu         sync.Mutex
 	pairs      map[string]*blindPair
 	challenges map[string]*realityChallenge
+
+	// patchMu serializes the load-validate-save sequence of PATCH /recipe and PATCH /judge, so
+	// two updates to one run (addressed by raw or public ID) can never both validate against
+	// the state before the other and together store a self-judging pair.
+	patchMu sync.Mutex
 }
 
 func New(opts Options) *Server {
@@ -3012,8 +3018,8 @@ var judgeEffortSuffixes = []string{"-minimal", "-low", "-medium", "-high", "-xhi
 
 // judgeModelKeys returns the comparable identities of a model route: its lowercased canonical
 // name and its leaf segment (after the last "/"), each with effort suffixes stripped. It returns
-// nil for an empty, whitespace-only, slash-only or "default" route, which names no particular
-// model.
+// nil for an empty, whitespace-only, slash-only or "default" route, and for any route whose leaf
+// is "default" ("local/default", "openai/default-high"), which names no particular model.
 func judgeModelKeys(model string) []string {
 	canon := strings.ToLower(runstore.CanonicalModel(model, nil, false))
 	if canon == "" || canon == "default" {
@@ -3035,7 +3041,7 @@ func judgeModelKeys(model string) []string {
 	if i := strings.LastIndex(canon, "/"); i >= 0 {
 		leaf = canon[i+1:]
 	}
-	if strip(canon) == "default" {
+	if strip(canon) == "default" || strip(leaf) == "default" {
 		return nil
 	}
 	return []string{strip(canon), strip(leaf)}
@@ -3121,13 +3127,21 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		runID := strings.TrimSuffix(rest, "/recipe")
+		// The body is read before the PATCH lock is taken, so a slow client never holds it.
+		body, err := io.ReadAll(io.LimitReader(r.Body, 256<<10))
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid recipe JSON: "+err.Error())
+			return
+		}
+		s.patchMu.Lock()
+		defer s.patchMu.Unlock()
 		b, err := s.loadRun(runID)
 		if err != nil {
 			writeErr(w, http.StatusNotFound, err.Error())
 			return
 		}
 		var rec runstore.RecipeInfo
-		if err := json.NewDecoder(io.LimitReader(r.Body, 256<<10)).Decode(&rec); err != nil {
+		if err := json.NewDecoder(bytes.NewReader(body)).Decode(&rec); err != nil {
 			writeErr(w, http.StatusBadRequest, "invalid recipe JSON: "+err.Error())
 			return
 		}
@@ -3182,12 +3196,20 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		runID := strings.TrimSuffix(rest, "/judge")
+		// The body is read before the PATCH lock is taken, so a slow client never holds it.
+		body, err := io.ReadAll(io.LimitReader(r.Body, 512<<10))
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid judge JSON: "+err.Error())
+			return
+		}
+		s.patchMu.Lock()
+		defer s.patchMu.Unlock()
 		b, err := s.loadRun(runID)
 		if err != nil {
 			writeErr(w, http.StatusNotFound, err.Error())
 			return
 		}
-		jr, err := decodeJudgeReport(io.LimitReader(r.Body, 512<<10))
+		jr, err := decodeJudgeReport(bytes.NewReader(body))
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return

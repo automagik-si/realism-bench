@@ -34,13 +34,27 @@ func Submit(cloudURL, token string, bundle runstore.RunBundle) (SubmitResult, er
 	if cloudURL == "" {
 		return SubmitResult{}, fmt.Errorf("cloud URL is required")
 	}
-	bundle.Meta = runstore.SanitizeMetaForPublic(bundle.Meta)
+	bundle.Meta = wireMeta(bundle.Meta)
 	httpClient := &http.Client{Timeout: 5 * time.Minute}
 
 	if supportsChunkedUpload(httpClient, cloudURL) {
 		return submitChunked(httpClient, cloudURL, token, bundle)
 	}
 	return submitMonolithic(httpClient, cloudURL, token, bundle)
+}
+
+// wireMeta returns the metadata both upload paths send: a sanitized copy of m. When an attached
+// recipe's declared model replaced the route the run was produced through, the route's
+// host-neutral form (kept in ModelAliases) is sent as the model and the aliases are left off, so
+// the server, which derives aliases itself and discards client-supplied ones, sees the producing
+// route and records it as an alias of the recipe model exactly as for a direct submission.
+func wireMeta(m runstore.RunMeta) runstore.RunMeta {
+	m = runstore.SanitizeMetaForPublic(m)
+	if m.Recipe != nil && strings.TrimSpace(m.Recipe.Model) != "" && len(m.ModelAliases) > 0 {
+		m.Model = m.ModelAliases[0]
+	}
+	m.ModelAliases = nil
+	return m
 }
 
 // AttachRecipe retroactively stamps or updates a run's RecipeInfo on an already-submitted

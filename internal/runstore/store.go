@@ -652,10 +652,15 @@ func (s *Store) RealityVotesPath() string {
 	return filepath.Join(s.Root, "votes_reality.jsonl")
 }
 
-func (s *Store) NewRunDir(taskID, harnessID, model string) (string, string, error) {
+// runSlugBase returns the leaf name a new run directory starts from: a timestamp, the harness
+// and the host-neutral model slug.
+func runSlugBase(harnessID, model string) string {
 	ts := time.Now().Format("20060102-150405")
-	canonModel := CanonicalModel(model, nil, false)
-	baseSlug := fmt.Sprintf("%s_%s_%s", ts, cleanSlug(harnessID), cleanSlug(canonModel))
+	return fmt.Sprintf("%s_%s_%s", ts, cleanSlug(harnessID), cleanSlug(CanonicalModel(model, nil, false)))
+}
+
+func (s *Store) NewRunDir(taskID, harnessID, model string) (string, string, error) {
+	baseSlug := runSlugBase(harnessID, model)
 	slug := baseSlug
 	dir := filepath.Join(s.RunsDir(), taskID, slug)
 	for i := 2; ; i++ {
@@ -674,10 +679,100 @@ func (s *Store) NewRunDir(taskID, harnessID, model string) (string, string, erro
 	return runID, dir, nil
 }
 
+// StagingDir is the private folder under the store root (outside RunsDir) where a run lives
+// while its agent works. Load and List never read it.
+func (s *Store) StagingDir() string {
+	return filepath.Join(s.Root, ".staging")
+}
+
+// ReserveStagingRunDir reserves a new run outside the readable store. It returns the run ID the
+// run will be published under, a fresh private staging directory (mode 0700, under StagingDir,
+// pre-populated with workspace, screenshots, offrail and segments) and the final directory
+// under RunsDir that PublishStagedRunDir moves it to. The leaf name is unique among both
+// published and staged runs of the task.
+func (s *Store) ReserveStagingRunDir(taskID, harnessID, model string) (runID, stageDir, finalDir string, err error) {
+	if taskID == "" || strings.ContainsAny(taskID, `/\`) || strings.HasPrefix(taskID, ".") || strings.TrimSpace(taskID) != taskID {
+		return "", "", "", fmt.Errorf("invalid task ID %q", taskID)
+	}
+	stageRoot := s.StagingDir()
+	stageTask := filepath.Join(stageRoot, taskID)
+	if err := os.MkdirAll(stageTask, 0o700); err != nil {
+		return "", "", "", err
+	}
+	for _, d := range []string{stageRoot, stageTask} {
+		if !isValidStoreDir(d) {
+			return "", "", "", fmt.Errorf("staging folder %s is not a real directory", d)
+		}
+		if err := os.Chmod(d, 0o700); err != nil {
+			return "", "", "", err
+		}
+	}
+	baseSlug := runSlugBase(harnessID, model)
+	slug := baseSlug
+	for i := 2; ; i++ {
+		finalDir = filepath.Join(s.RunsDir(), taskID, slug)
+		if _, lerr := os.Lstat(finalDir); errors.Is(lerr, os.ErrNotExist) {
+			stageDir = filepath.Join(stageTask, slug)
+			merr := os.Mkdir(stageDir, 0o700)
+			if merr == nil {
+				break
+			}
+			if !errors.Is(merr, os.ErrExist) {
+				return "", "", "", merr
+			}
+		}
+		slug = fmt.Sprintf("%s-%d", baseSlug, i)
+	}
+	for _, sub := range []string{"workspace", "screenshots", "offrail", "segments"} {
+		if err := os.Mkdir(filepath.Join(stageDir, sub), 0o755); err != nil {
+			return "", "", "", err
+		}
+	}
+	return taskID + "/" + slug, stageDir, finalDir, nil
+}
+
+// PublishStagedRunDir moves a staged run into the readable store at finalDir with one rename,
+// after giving it the permissions of an ordinary run directory. It refuses to replace anything
+// already at finalDir.
+func (s *Store) PublishStagedRunDir(stageDir, finalDir string) error {
+	parent := filepath.Dir(finalDir)
+	if err := os.MkdirAll(parent, 0o755); err != nil {
+		return err
+	}
+	if !isValidStoreDir(parent) {
+		return fmt.Errorf("task folder %s is not a real directory", parent)
+	}
+	if _, err := os.Lstat(finalDir); !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("publish run: %s already exists", finalDir)
+	}
+	if !isValidStoreDir(stageDir) {
+		return fmt.Errorf("publish run: staged run %s is not a real directory", stageDir)
+	}
+	if err := os.Chmod(stageDir, 0o755); err != nil {
+		return err
+	}
+	return os.Rename(stageDir, finalDir)
+}
+
+// isValidStoreDir reports whether path is a real directory, not a symlink to one. Store lookups
+// use it for every task and run root they resolve or enumerate.
+func isValidStoreDir(path string) bool {
+	fi, err := os.Lstat(path)
+	return err == nil && fi.Mode().IsDir() && fi.Mode()&os.ModeSymlink == 0
+}
+
+// isStoreEntryName reports whether name may be a task or run folder: non-empty and not
+// dot-prefixed (dot names hold quarantines, staging and other private state).
+func isStoreEntryName(name string) bool {
+	return name != "" && !strings.HasPrefix(name, ".")
+}
+
 // RunDir resolves a run ID to its directory. A run ID names a run root: "<task>/<run>" (two
 // segments) or a single segment matched against stored IDs. Empty, "." or ".."-bearing segments,
 // dot-prefixed segments (such as a run's .quarantine-* folder) and deeper paths are refused, so
-// nothing nested inside a run directory can be loaded as a run.
+// nothing nested inside a run directory can be loaded as a run. The task and run folders must be
+// real directories (not symlinks), the same rule List applies, so a direct lookup and an
+// abbreviated one (which goes through List) resolve the same set of runs.
 func (s *Store) RunDir(runID string) (string, error) {
 	runID = strings.Trim(filepath.ToSlash(strings.TrimSpace(runID)), "/")
 	if runID == "" || strings.Contains(runID, "..") {
@@ -693,8 +788,9 @@ func (s *Store) RunDir(runID string) (string, error) {
 		}
 	}
 	if len(segs) == 2 {
-		cand := filepath.Join(s.RunsDir(), segs[0], segs[1])
-		if st, err := os.Stat(cand); err == nil && st.IsDir() {
+		taskDir := filepath.Join(s.RunsDir(), segs[0])
+		cand := filepath.Join(taskDir, segs[1])
+		if isValidStoreDir(taskDir) && isValidStoreDir(cand) {
 			return cand, nil
 		}
 	}
@@ -760,6 +856,8 @@ func (s *Store) loadDir(dir string) (RunBundle, error) {
 	return b, nil
 }
 
+// List loads every run under RunsDir, newest first. Like RunDir it only admits task and run
+// folders that are real directories (not symlinks) with names that do not start with a dot.
 func (s *Store) List(taskFilter string) ([]RunBundle, error) {
 	root := s.RunsDir()
 	taskDirs, err := os.ReadDir(root)
@@ -771,21 +869,23 @@ func (s *Store) List(taskFilter string) ([]RunBundle, error) {
 	}
 	var out []RunBundle
 	for _, td := range taskDirs {
-		if !td.IsDir() {
+		if !isStoreEntryName(td.Name()) || (taskFilter != "" && td.Name() != taskFilter) {
 			continue
 		}
-		if taskFilter != "" && td.Name() != taskFilter {
+		taskDir := filepath.Join(root, td.Name())
+		if !isValidStoreDir(taskDir) {
 			continue
 		}
-		runDirs, err := os.ReadDir(filepath.Join(root, td.Name()))
+		runDirs, err := os.ReadDir(taskDir)
 		if err != nil {
 			continue
 		}
 		for _, rd := range runDirs {
-			if !rd.IsDir() {
+			runDir := filepath.Join(taskDir, rd.Name())
+			if !isStoreEntryName(rd.Name()) || !isValidStoreDir(runDir) {
 				continue
 			}
-			b, err := s.loadDir(filepath.Join(root, td.Name(), rd.Name()))
+			b, err := s.loadDir(runDir)
 			if err != nil {
 				continue
 			}

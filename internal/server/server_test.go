@@ -2,6 +2,7 @@ package server_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"mime/multipart"
 	"net/http"
@@ -9,12 +10,15 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"automagik.si/lmark/internal/client"
+	"automagik.si/lmark/internal/runner"
 	"automagik.si/lmark/internal/runstore"
 	"automagik.si/lmark/internal/server"
+	"automagik.si/lmark/internal/tasks"
 	"automagik.si/lmark/web"
 )
 
@@ -3363,5 +3367,238 @@ func TestJudgeFieldPresenceAndRequiredOverall(t *testing.T) {
 	}
 	if b, err := st.Load(sub.RunID); err != nil || b.Judge == nil || b.Judge.JudgeModel != "claude-sonnet-5-5" || b.Judge.Overall != 0 {
 		t.Fatalf("PATCH overall 0 not stored: %+v %v", b.Judge, err)
+	}
+}
+
+// TestRunnerToClientSubmitPreservesProducingRoute runs a real runner.Execute whose recipe
+// replaces the route it was produced through, then submits the bundle with client.Submit over
+// both upload paths. The server must see the producing route exactly as for a direct multipart
+// POST: a self-judge naming the route is refused on POST and on a later PATCH /judge.
+func TestRunnerToClientSubmitPreservesProducingRoute(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	src, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	recipe := &runstore.RecipeInfo{ID: "qwen4/5090", Model: "Qwen/Qwen4-35B-A3B"}
+	bundle, err := runner.Execute(context.Background(), src, runner.RunRequest{
+		Task:        tasks.Task{ID: "r-rain-window", Prompt: "build a scene", SuiteVersion: "2.0"},
+		User:        "tester",
+		Harness:     "custom",
+		Model:       "local/alex-swarm",
+		Recipe:      recipe,
+		CustomCmd:   `echo '<canvas></canvas>' > index.html`,
+		DisableHUD:  true,
+		SkipPower:   true,
+		SkipMetrics: true,
+	})
+	if err != nil {
+		t.Fatalf("runner.Execute: %v", err)
+	}
+	if bundle.Meta.Model != "Qwen/Qwen4-35B-A3B" || strings.Join(bundle.Meta.ModelAliases, ",") != "local/alex-swarm" {
+		t.Fatalf("runner meta model=%q aliases=%v", bundle.Meta.Model, bundle.Meta.ModelAliases)
+	}
+
+	// The reference: a direct multipart POST of the raw route plus recipe.
+	dst, ts := judgeTestServer(t)
+	rawMeta := runstore.RunMeta{Task: "r-rain-window", SuiteVersion: "2.0", User: "tester", Harness: "custom",
+		Model: "local/alex-swarm", Recipe: recipe, StartedAt: time.Now().UTC()}
+	code, body := postSubmission(t, ts, rawMeta, false, "")
+	if code != http.StatusCreated {
+		t.Fatalf("direct submit: status=%d body=%s", code, body)
+	}
+	var direct struct {
+		RunID string `json:"run_id"`
+	}
+	if err := json.Unmarshal([]byte(body), &direct); err != nil {
+		t.Fatal(err)
+	}
+	ref, err := dst.Load(direct.RunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// A server that does not advertise chunked uploads forces client.Submit's multipart path.
+	noChunk := http.NewServeMux()
+	noChunk.HandleFunc("/api/v1/health", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+	srv := server.New(server.Options{Store: dst, AllowSubmit: true})
+	t.Cleanup(srv.Close)
+	noChunk.Handle("/", srv.Handler())
+	monoTS := httptest.NewServer(noChunk)
+	t.Cleanup(monoTS.Close)
+
+	for path, url := range map[string]string{"chunked": ts.URL, "multipart": monoTS.URL} {
+		t.Run(path, func(t *testing.T) {
+			before := countRunDirs(t, dst)
+			for _, jm := range []string{"local/alex-swarm", "alex-swarm-high"} {
+				selfJudged := bundle
+				selfJudged.Judge = &runstore.JudgeReport{JudgeModel: jm, Overall: 95, Summary: "mine"}
+				if _, err := client.Submit(url, "", selfJudged); err == nil || !strings.Contains(err.Error(), "HTTP 400") || !strings.Contains(err.Error(), "independent") {
+					t.Fatalf("self-judged submit with %q: err=%v, want HTTP 400 independent", jm, err)
+				}
+			}
+			if n := countRunDirs(t, dst); n != before {
+				t.Fatalf("refused submissions created %d run directories", n-before)
+			}
+
+			res, err := client.Submit(url, "", bundle)
+			if err != nil || !res.OK || res.RunID == "" {
+				t.Fatalf("submit: err=%v res=%+v", err, res)
+			}
+			got, err := dst.Load(res.RunID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Meta.Model != ref.Meta.Model || got.Meta.IsLocal != ref.Meta.IsLocal || !got.Meta.IsLocal ||
+				strings.Join(got.Meta.ModelAliases, ",") != strings.Join(ref.Meta.ModelAliases, ",") ||
+				strings.Join(got.Meta.ModelAliases, ",") != "local/alex-swarm" ||
+				got.Meta.Recipe == nil || got.Meta.Recipe.Model != "Qwen/Qwen4-35B-A3B" {
+				t.Fatalf("client-submitted identity differs from direct POST:\n client model=%q local=%v aliases=%v recipe=%+v\n direct model=%q local=%v aliases=%v",
+					got.Meta.Model, got.Meta.IsLocal, got.Meta.ModelAliases, got.Meta.Recipe, ref.Meta.Model, ref.Meta.IsLocal, ref.Meta.ModelAliases)
+			}
+			patch := func(body string) (int, []byte) {
+				return httpDo(t, http.MethodPatch, url+"/api/v1/submissions/"+res.RunID+"/judge", body)
+			}
+			if code, body := patch(`{"judge_model":"local/alex-swarm","overall":90,"summary":"mine"}`); code != http.StatusBadRequest || !strings.Contains(string(body), "independent") {
+				t.Fatalf("PATCH judge local/alex-swarm: status=%d body=%s, want 400", code, body)
+			}
+			if code, body := patch(`{"judge_model":"claude-opus-5-5","overall":70,"summary":"ok"}`); code != http.StatusOK {
+				t.Fatalf("independent PATCH judge: status=%d body=%s", code, body)
+			}
+		})
+	}
+}
+
+// patchResult is one concurrent PATCH response.
+type patchResult struct {
+	code int
+	body string
+	err  error
+}
+
+// concurrentPatch sends a PATCH from a goroutine without calling t.Fatal there.
+func concurrentPatch(url, body string, start <-chan struct{}, out *patchResult, wg *sync.WaitGroup) {
+	defer wg.Done()
+	<-start
+	req, err := http.NewRequest(http.MethodPatch, url, strings.NewReader(body))
+	if err != nil {
+		out.err = err
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		out.err = err
+		return
+	}
+	defer resp.Body.Close()
+	var buf bytes.Buffer
+	_, _ = buf.ReadFrom(resp.Body)
+	out.code, out.body = resp.StatusCode, buf.String()
+}
+
+// TestConcurrentRecipeAndJudgePatchNeverStoreSelfJudgment races PATCH /recipe (declaring
+// claude-opus-5-5) against PATCH /judge (judging with claude-opus-5-5) on the same run, addressed
+// by raw ID and by public alias ID. Each update alone is valid; together they would make the
+// judge the evaluated model. Exactly one must fail with 400 and the stored pair must never be a
+// self-judgment.
+func TestConcurrentRecipeAndJudgePatchNeverStoreSelfJudgment(t *testing.T) {
+	const recipeBody = `{"id":"race/opus","model":"claude-opus-5-5"}`
+	const judgeBody = `{"judge_model":"claude-opus-5-5","overall":70,"summary":"race"}`
+	check := func(t *testing.T, st *runstore.Store, rawID string, recipe, judge patchResult) {
+		t.Helper()
+		for name, r := range map[string]patchResult{"recipe": recipe, "judge": judge} {
+			if r.err != nil {
+				t.Fatalf("%s PATCH: %v", name, r.err)
+			}
+			if r.code != http.StatusOK && r.code != http.StatusBadRequest {
+				t.Fatalf("%s PATCH: status=%d body=%s", name, r.code, r.body)
+			}
+		}
+		if (recipe.code == http.StatusOK) == (judge.code == http.StatusOK) {
+			t.Fatalf("want exactly one PATCH refused: recipe=%d %s judge=%d %s", recipe.code, recipe.body, judge.code, judge.body)
+		}
+		b, err := st.Load(rawID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		recipeStored := b.Meta.Recipe != nil && b.Meta.Recipe.Model == "claude-opus-5-5"
+		judgeStored := b.Judge != nil && b.Judge.JudgeModel == "claude-opus-5-5"
+		if recipeStored && judgeStored {
+			t.Fatalf("stored a self-judging pair: model=%q judge=%q", b.Meta.PublicModel(), b.Judge.JudgeModel)
+		}
+		if recipeStored != (recipe.code == http.StatusOK) || judgeStored != (judge.code == http.StatusOK) {
+			t.Fatalf("stored state disagrees with responses: recipe stored=%v (%d), judge stored=%v (%d)",
+				recipeStored, recipe.code, judgeStored, judge.code)
+		}
+	}
+	race := func(baseURL, recipeID, judgeID string) (patchResult, patchResult) {
+		var recipe, judge patchResult
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		wg.Add(2)
+		go concurrentPatch(baseURL+"/api/v1/submissions/"+recipeID+"/recipe", recipeBody, start, &recipe, &wg)
+		go concurrentPatch(baseURL+"/api/v1/submissions/"+judgeID+"/judge", judgeBody, start, &judge, &wg)
+		close(start)
+		wg.Wait()
+		return recipe, judge
+	}
+
+	t.Run("raw ID", func(t *testing.T) {
+		st, ts := judgeTestServer(t)
+		for i := 0; i < 25; i++ {
+			run := seedRun(t, st, "r-rain-window", "demo", "omp", "Qwen/Qwen4-35B-A3B", 60, 80)
+			recipe, judge := race(ts.URL, run.Meta.ID, run.Meta.ID)
+			check(t, st, run.Meta.ID, recipe, judge)
+		}
+	})
+	t.Run("raw and public alias ID", func(t *testing.T) {
+		for i := 0; i < 10; i++ {
+			st, ts := judgeTestServer(t)
+			rawID, _, _ := seedPreUpgradeRun(t, st, runstore.EvalReport{Passed: true})
+			b, err := st.Load(rawID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pubID := runstore.PublicRunID(b.Meta)
+			if pubID == rawID {
+				t.Fatalf("seed run has no distinct public ID")
+			}
+			recipeID, judgeID := rawID, pubID
+			if i%2 == 1 {
+				recipeID, judgeID = pubID, rawID
+			}
+			recipe, judge := race(ts.URL, recipeID, judgeID)
+			check(t, st, rawID, recipe, judge)
+		}
+	})
+}
+
+// TestJudgeRejectsProviderQualifiedDefaultLeaf covers judge routes whose leaf is "default"
+// behind a provider or host prefix: they name no concrete model and are refused on PATCH and
+// POST without creating a run.
+func TestJudgeRejectsProviderQualifiedDefaultLeaf(t *testing.T) {
+	st, ts := judgeTestServer(t)
+	run := seedRun(t, st, "r-rain-window", "demo", "omp", "Qwen/Qwen4-35B-A3B", 60, 80)
+	meta := runstore.RunMeta{Task: "r-rain-window", User: "demo", Harness: "omp", Model: "Qwen/Qwen4-35B-A3B"}
+	for _, jm := range []string{"local/default", "openai/default", "local/default-high", "OpenAI/Default", " local / default ", "privatehost/org/default-xhigh"} {
+		body := `{"judge_model":"` + jm + `","overall":70,"summary":"x"}`
+		code, resp := httpDo(t, http.MethodPatch, ts.URL+"/api/v1/submissions/"+run.Meta.ID+"/judge", body)
+		if code != http.StatusBadRequest || !strings.Contains(string(resp), "judge_model must identify a concrete model") {
+			t.Errorf("PATCH judge_model %q: status=%d body=%s, want 400 concrete model", jm, code, resp)
+		}
+		if code, resp := postSubmission(t, ts, meta, true, body); code != http.StatusBadRequest || !strings.Contains(resp, "judge_model must identify a concrete model") {
+			t.Errorf("POST judge_model %q: status=%d body=%s, want 400 concrete model", jm, code, resp)
+		}
+	}
+	if n := countRunDirs(t, st); n != 1 {
+		t.Fatalf("refused submissions created run directories: %d, want only the seed", n)
+	}
+	// A model that merely contains "default" in its leaf is still concrete.
+	if code, resp := httpDo(t, http.MethodPatch, ts.URL+"/api/v1/submissions/"+run.Meta.ID+"/judge", `{"judge_model":"acme/default-judge-v2","overall":70,"summary":"x"}`); code != http.StatusOK {
+		t.Fatalf("concrete judge with default in its name: status=%d body=%s", code, resp)
 	}
 }
