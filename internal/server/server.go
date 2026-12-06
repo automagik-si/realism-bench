@@ -124,13 +124,53 @@ func (s *Server) Handler() http.Handler {
 	return withCORS(mux)
 }
 
+// publicBundle returns a sanitized copy of b for HTTP responses: host-neutral meta and the
+// run's public ID projected into meta.id, eval.run_id and judge.run_id. b itself, and the
+// eval and judge reports it points to, are never mutated.
 func publicBundle(b *runstore.RunBundle) *runstore.RunBundle {
 	if b == nil {
 		return nil
 	}
 	cp := *b
+	pubID := runstore.PublicRunID(cp.Meta)
 	cp.Meta = runstore.SanitizeMetaForPublic(cp.Meta)
+	cp.Meta.ID = pubID
+	if cp.Eval != nil {
+		ev := *cp.Eval
+		ev.RunID = pubID
+		cp.Eval = &ev
+	}
+	if cp.Judge != nil {
+		jr := *cp.Judge
+		jr.RunID = pubID
+		cp.Judge = &jr
+	}
 	return &cp
+}
+
+// loadRun resolves a run by its stored ID first (keeping direct and raw IDs working), then by
+// the host-neutral public ID that runstore.PublicRunID projects for runs minted before host
+// aliases were stripped from IDs.
+func (s *Server) loadRun(id string) (runstore.RunBundle, error) {
+	b, err := s.opts.Store.Load(id)
+	if err == nil {
+		return b, nil
+	}
+	id = strings.Trim(strings.TrimSpace(id), "/")
+	task, _, ok := strings.Cut(id, "/")
+	if !ok || task == "" || strings.Contains(id, "..") {
+		return runstore.RunBundle{}, err
+	}
+	runs, lerr := s.opts.Store.List(task)
+	if lerr != nil {
+		return runstore.RunBundle{}, err
+	}
+	for _, c := range runs {
+		if runstore.PublicRunID(c.Meta) == id {
+			return c, nil
+		}
+	}
+	return runstore.RunBundle{}, err
 }
 
 func (s *Server) handleLegacyAlexandriaRedirect(w http.ResponseWriter, r *http.Request) {
@@ -676,10 +716,18 @@ func (s *Server) handleRealityVote(w http.ResponseWriter, r *http.Request) {
 		"realism_tier": tier,
 		"is_real":      ch.Clip.IsReal,
 		"correct":      correct,
-		"clip_id":      ch.Clip.ClipID,
+		"clip_id":      publicClipID(ch.Clip.ClipID, ch.Clip.Run),
 		"run":          publicBundle(ch.Clip.Run),
 		"real_take":    ch.Clip.RealTake,
 	})
+}
+
+// publicClipID projects an AI clip's run ID to its host-neutral public ID; real takes keep theirs.
+func publicClipID(clipID string, run *runstore.RunBundle) string {
+	if run != nil && run.Meta.ID == clipID {
+		return runstore.PublicRunID(run.Meta)
+	}
+	return clipID
 }
 
 // --- 3-Axis Versioned Leaderboard (/api/v1/leaderboard) ---
@@ -761,23 +809,37 @@ type SceneScore struct {
 // maxFailureReasonLen caps SceneScore.FailureReason so scene-chip tooltips stay readable.
 const maxFailureReasonLen = 140
 
-// Public failure-summary patterns. Operation-level failures collapse to their operation
-// (and exit code), never echoing subprocess commands or output. URLs are shielded before
-// paths are scrubbed so query strings such as "?next=/home/help" survive; every quoted or
-// absolute path (Go path errors, UNC and Windows drive paths with spaces, Unix roots)
-// becomes "<path>".
+// Public failure-summary patterns. Evaluator operation failures (serve, build, install,
+// tests, Chrome, video capture, rail.json, browser eval, config files) collapse to a fixed
+// operation summary before any free text is examined, so subprocess commands and output never
+// reach the public. Remaining free text has URLs and numeric ratios shielded behind \x00
+// placeholders, then every quoted or absolute path (Go path errors, UNC and Windows drive
+// paths with spaces or parentheses, Unix and home roots, file: URLs) becomes "<path>". No path
+// pattern can match \x00, so shielded URLs and ratios are never consumed. A final check falls
+// back to a generic summary if any path marker survives.
 var (
-	failureURLPattern     = regexp.MustCompile(`https?://[^\s"'<>]+`)
-	failureQuoted         = regexp.MustCompile(`(^|[^\w])("[^"\r\n]*"|'[^'\r\n]*')`)
-	failureQuotedPath     = regexp.MustCompile(`^.(?:.*[/\\]|[A-Za-z]:)`)
-	failureGoPathErr      = regexp.MustCompile(`(open|stat|lstat|read|readdir|chdir|mkdir|remove|rename|create)\s+((?:[A-Za-z]:[\\/]|\\\\|~/|/)[^:\r\n]+)`)
-	failureUNCPath        = regexp.MustCompile(`\\\\[^\\\r\n"'<>|:,()\[\]]+\\[^:\r\n"'<>|,;()\[\]]+`)
-	failureWindowsPath    = regexp.MustCompile(`\b[A-Za-z]:[\\/][^:\r\n"'<>|,;()\[\]]+`)
-	failureUnixPath       = regexp.MustCompile(`(^|[^\w./~:-])(?:/[A-Za-z0-9._-]+(?:/[^\s"'<>|:;,()\[\]]*)*|~/[^\s"'<>|:;,()\[\]]*)`)
-	failureOpPrefix       = regexp.MustCompile(`^((?:build|install|tests|serve) failed(?: \((?:exit )?-?\d+\))?|serve returned HTTP \d+|video capture failed)\s*(?::|$)`)
-	failureChromeLaunch   = regexp.MustCompile(`^chrome launch\s*(?::|$)`)
+	failureServeTimeout   = regexp.MustCompile(`^serve did not reach HTTP 200\s*(?:\(status=(-?\d+))?`)
+	failureServeOp        = regexp.MustCompile(`^(?:start serve|pick port|serve failed)\s*(?::|$)`)
+	failureServeStatus    = regexp.MustCompile(`^serve returned HTTP (\d+)\s*(?::|$)`)
+	failureOpPrefix       = regexp.MustCompile(`^(build|install|tests) failed(?: \((?:exit )?(-?\d+)\))?\s*(?::|$)`)
+	failureChromeLaunch   = regexp.MustCompile(`^chrome launch(?: failed)?\s*(?::|$)`)
+	failureVideoCapture   = regexp.MustCompile(`^video capture failed\s*(?::|$)`)
+	failureParseRail      = regexp.MustCompile(`^parse rail\.json\s*(?::|$)`)
+	failureBrowserEval    = regexp.MustCompile(`^browser eval error\s*(?::|$)`)
 	failureConfigFile     = regexp.MustCompile(`(?i)\b(?:lmark|realism)\.json\b`)
 	failureMissingPattern = regexp.MustCompile(`(?i)no such file|cannot find the (?:file|path)|does not exist`)
+	failurePagePrefix     = regexp.MustCompile(`^(?:uncaught )?page error\b`)
+	failureConsolePrefix  = regexp.MustCompile(`^console error\b`)
+
+	failureURLPattern  = regexp.MustCompile(`https?://[^\s"'<>\x00]+`)
+	failureRatio       = regexp.MustCompile(`\b\d+\s*/\s*\d+\b`)
+	failureQuoted      = regexp.MustCompile(`(^|[^\w])("[^"\r\n]*"|'[^'\r\n]*')`)
+	failureFileURL     = regexp.MustCompile(`(?i)\bfile:/+[^\s"'<>\x00]*`)
+	failureGoPathErr   = regexp.MustCompile(`(open|stat|lstat|read|readdir|chdir|mkdir|remove|rename|create)\s+((?:[A-Za-z]:[\\/]|\\\\|~/|/)[^:\r\n\x00]+)`)
+	failureUNCPath     = regexp.MustCompile(`\\\\[^\\\r\n"'<>|:,\[\]\x00]+\\[^:\r\n"'<>|,;\[\]\x00]+`)
+	failureWindowsPath = regexp.MustCompile(`\b[A-Za-z]:[\\/][^:\r\n"'<>|,;\[\]\x00]+`)
+	failureUnixPath    = regexp.MustCompile(`(^|[^\w./~:-])(?:/[A-Za-z0-9._-]+(?:/[^\s"'<>|:;,()\[\]\x00]*)*|~/[^\s"'<>|:;,()\[\]\x00]*)`)
+	failureResidual    = regexp.MustCompile(`\\|:/|~/|(?:^|[^\w./~:-])/[A-Za-z0-9._-]`)
 )
 
 // summarizePublicFailure builds a single-line, path-free failure summary for public scene
@@ -810,42 +872,121 @@ func summarizePublicFailure(ev *runstore.EvalReport) string {
 	return sanitizeFailureText(ev.FailureReason)
 }
 
-// sanitizeFailureText scrubs a free-text eval failure reason for public display, then
-// collapses it to one line of at most maxFailureReasonLen runes, ending in "…" when cut.
-func sanitizeFailureText(reason string) string {
-	reason = strings.TrimSpace(reason)
-	if m := failureOpPrefix.FindStringSubmatch(reason); m != nil {
-		return m[1]
+// publicOperationFailure maps an evaluator operation failure to its fixed public summary,
+// reporting false when reason is not an operation failure.
+func publicOperationFailure(reason string) (string, bool) {
+	if m := failureServeTimeout.FindStringSubmatch(reason); m != nil {
+		if code, err := strconv.Atoi(m[1]); err == nil && code > 0 && code != http.StatusOK {
+			return fmt.Sprintf("serve returned HTTP %d", code), true
+		}
+		return "serve failed", true
 	}
-	if failureChromeLaunch.MatchString(reason) {
-		return "chrome launch failed"
+	if m := failureServeStatus.FindStringSubmatch(reason); m != nil {
+		return "serve returned HTTP " + m[1], true
+	}
+	if failureServeOp.MatchString(reason) {
+		return "serve failed", true
+	}
+	if m := failureOpPrefix.FindStringSubmatch(reason); m != nil {
+		if m[2] != "" {
+			return fmt.Sprintf("%s failed (exit %s)", m[1], m[2]), true
+		}
+		return m[1] + " failed", true
+	}
+	switch {
+	case failureChromeLaunch.MatchString(reason):
+		return "chrome launch failed", true
+	case failureVideoCapture.MatchString(reason):
+		return "video capture failed", true
+	case failureParseRail.MatchString(reason):
+		return "invalid rail.json", true
+	case failureBrowserEval.MatchString(reason):
+		return "browser eval error", true
 	}
 	if failureConfigFile.MatchString(reason) {
 		if failureMissingPattern.MatchString(reason) {
-			return "missing lmark.json"
+			return "missing lmark.json", true
 		}
 		if strings.HasPrefix(strings.ToLower(reason), "invalid ") {
-			return "invalid lmark.json"
+			return "invalid lmark.json", true
 		}
 	}
-	var urls []string
+	return "", false
+}
+
+// shieldRatios replaces numeric ratios ("30/60", "1 / 2") with \x00R<n>\x00 placeholders,
+// skipping digit runs that are path segments (preceded by a path character or followed by a
+// separator, as in "/srv/2024/05/x").
+func shieldRatios(text string, ratios *[]string) string {
+	var b strings.Builder
+	last := 0
+	for _, loc := range failureRatio.FindAllStringIndex(text, -1) {
+		if loc[0] > 0 && strings.IndexByte(`/\.-~`, text[loc[0]-1]) >= 0 {
+			continue
+		}
+		if loc[1] < len(text) && strings.IndexByte(`/\`, text[loc[1]]) >= 0 {
+			continue
+		}
+		b.WriteString(text[last:loc[0]])
+		fmt.Fprintf(&b, "\x00R%d\x00", len(*ratios))
+		*ratios = append(*ratios, text[loc[0]:loc[1]])
+		last = loc[1]
+	}
+	b.WriteString(text[last:])
+	return b.String()
+}
+
+// replaceKeepTrailingSpace replaces every match of re with repl, keeping any whitespace the
+// match swallowed at its end (a path with spaces may run into the following word).
+func replaceKeepTrailingSpace(re *regexp.Regexp, text, repl string) string {
+	return re.ReplaceAllStringFunc(text, func(m string) string {
+		return repl + m[len(strings.TrimRight(m, " \t")):]
+	})
+}
+
+// sanitizeFailureText scrubs a free-text eval failure reason for public display, then
+// collapses it to one line of at most maxFailureReasonLen runes, ending in "…" when cut.
+func sanitizeFailureText(reason string) string {
+	reason = strings.TrimSpace(strings.ReplaceAll(reason, "\x00", ""))
+	if summary, ok := publicOperationFailure(reason); ok {
+		return summary
+	}
+	fallback := "evaluation check failed"
+	switch {
+	case failurePagePrefix.MatchString(reason):
+		fallback = "page error"
+	case failureConsolePrefix.MatchString(reason):
+		fallback = "console error"
+	}
+
+	var urls, ratios []string
 	reason = failureURLPattern.ReplaceAllStringFunc(reason, func(u string) string {
 		urls = append(urls, u)
-		return fmt.Sprintf("\x00%d\x00", len(urls)-1)
+		return fmt.Sprintf("\x00U%d\x00", len(urls)-1)
 	})
+	reason = shieldRatios(reason, &ratios)
 	reason = failureQuoted.ReplaceAllStringFunc(reason, func(q string) string {
 		sub := failureQuoted.FindStringSubmatch(q)
-		if failureQuotedPath.MatchString(sub[2]) {
+		if strings.ContainsAny(sub[2][1:len(sub[2])-1], `/\`) {
 			return sub[1] + `"<path>"`
 		}
 		return q
 	})
+	reason = failureFileURL.ReplaceAllString(reason, "<path>")
 	reason = failureGoPathErr.ReplaceAllString(reason, "${1} <path>")
-	reason = failureUNCPath.ReplaceAllString(reason, "<path>")
-	reason = failureWindowsPath.ReplaceAllString(reason, "<path>")
+	reason = replaceKeepTrailingSpace(failureUNCPath, reason, "<path>")
+	reason = replaceKeepTrailingSpace(failureWindowsPath, reason, "<path>")
 	reason = failureUnixPath.ReplaceAllString(reason, "${1}<path>")
+	// Final safety net: any surviving backslash, drive or scheme separator, home or root path
+	// marker means a path end was ambiguous, so publish only the generic summary.
+	if failureResidual.MatchString(reason) {
+		return fallback
+	}
 	for i, u := range urls {
-		reason = strings.Replace(reason, fmt.Sprintf("\x00%d\x00", i), u, 1)
+		reason = strings.Replace(reason, fmt.Sprintf("\x00U%d\x00", i), u, 1)
+	}
+	for i, q := range ratios {
+		reason = strings.Replace(reason, fmt.Sprintf("\x00R%d\x00", i), q, 1)
 	}
 	line := strings.Join(strings.Fields(reason), " ")
 	runes := []rune(line)
@@ -1141,7 +1282,7 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 				task:           b.Meta.Task,
 				meta:           b.Meta,
 				byScene:        map[string]*sceneAgg{},
-				latestID:       b.Meta.ID,
+				latestID:       runstore.PublicRunID(b.Meta),
 				giveawayCounts: map[string]int{},
 			}
 			bySys[sk] = agg
@@ -1620,7 +1761,7 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 					if sa.bestRun.Meta.SuiteVersion == tasks.SuiteVersionV2 {
 						sceneV2 = true
 					}
-					ss.RunID = sa.bestRun.Meta.ID
+					ss.RunID = runstore.PublicRunID(sa.bestRun.Meta)
 					ss.Evaluated = sa.bestRun.Eval != nil
 					ss.WallS = sa.bestRun.Meta.WallSeconds
 					if ss.WallS > 0 {
@@ -1968,10 +2109,11 @@ func (s *Server) handleRuns(w http.ResponseWriter, r *http.Request) {
 		}
 		runs = filtered
 	}
+	out := make([]runstore.RunBundle, len(runs))
 	for i := range runs {
-		runs[i].Meta = runstore.SanitizeMetaForPublic(runs[i].Meta)
+		out[i] = *publicBundle(&runs[i])
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"runs": runs})
+	writeJSON(w, http.StatusOK, map[string]any{"runs": out})
 }
 
 func (s *Server) handleRunDetail(w http.ResponseWriter, r *http.Request) {
@@ -1980,11 +2122,13 @@ func (s *Server) handleRunDetail(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "missing run id")
 		return
 	}
-	b, err := s.opts.Store.Load(id)
+	b, err := s.loadRun(id)
 	if err != nil {
 		writeErr(w, http.StatusNotFound, err.Error())
 		return
 	}
+	// Votes reference the stored ID; the public ID is only projected into the response.
+	pub := publicBundle(&b)
 	// Compute per-run Realism Score summary alongside meta/eval/judge
 	row := LeaderboardRow{Rating: 1000}
 	if b.Eval != nil {
@@ -2002,7 +2146,7 @@ func (s *Server) handleRunDetail(w http.ResponseWriter, r *http.Request) {
 	var tierSum float64
 	if rvs, err := s.opts.Store.ListRealityVotes(b.Meta.Task); err == nil {
 		for _, rv := range rvs {
-			if rv.ClipID == b.Meta.ID {
+			if rv.ClipID == b.Meta.ID || rv.ClipID == pub.Meta.ID {
 				tot++
 				if rv.RealismTier == 5 || (rv.RealismTier == 0 && rv.Guess == "real") {
 					fooled++
@@ -2016,7 +2160,7 @@ func (s *Server) handleRunDetail(w http.ResponseWriter, r *http.Request) {
 	}
 	if vs, err := s.opts.Store.ListVotes(b.Meta.Task); err == nil {
 		for _, v := range vs {
-			if v.RunA == b.Meta.ID {
+			if v.RunA == b.Meta.ID || v.RunA == pub.Meta.ID {
 				tot++
 				if v.FooledA {
 					fooled++
@@ -2030,7 +2174,7 @@ func (s *Server) handleRunDetail(w http.ResponseWriter, r *http.Request) {
 					row.Ties++
 				}
 				row.Votes++
-			} else if v.RunB == b.Meta.ID {
+			} else if v.RunB == b.Meta.ID || v.RunB == pub.Meta.ID {
 				tot++
 				if v.FooledB {
 					fooled++
@@ -2081,9 +2225,9 @@ func (s *Server) handleRunDetail(w http.ResponseWriter, r *http.Request) {
 		computeRealismScore(&row)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"meta":  runstore.SanitizeMetaForPublic(b.Meta),
-		"eval":  b.Eval,
-		"judge": b.Judge,
+		"meta":  pub.Meta,
+		"eval":  pub.Eval,
+		"judge": pub.Judge,
 		"score": map[string]any{
 			"total":            row.Score,
 			"human":            row.ScoreHuman,
@@ -2858,7 +3002,7 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		runID := strings.TrimSuffix(rest, "/recipe")
-		b, err := s.opts.Store.Load(runID)
+		b, err := s.loadRun(runID)
 		if err != nil {
 			writeErr(w, http.StatusNotFound, err.Error())
 			return
@@ -2899,7 +3043,7 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		runID := strings.TrimSuffix(rest, "/judge")
-		b, err := s.opts.Store.Load(runID)
+		b, err := s.loadRun(runID)
 		if err != nil {
 			writeErr(w, http.StatusNotFound, err.Error())
 			return
@@ -3041,7 +3185,7 @@ func (s *Server) handlePreview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := strings.TrimPrefix(r.URL.Path, "/api/v1/preview/")
-	b, err := s.opts.Store.Load(id)
+	b, err := s.loadRun(id)
 	if err != nil {
 		writeErr(w, http.StatusNotFound, err.Error())
 		return
@@ -3062,8 +3206,26 @@ func (s *Server) handleMedia(w http.ResponseWriter, r *http.Request) {
 	}
 	fp := filepath.Join(s.opts.Store.RunsDir(), filepath.FromSlash(rel))
 	if st, err := os.Stat(fp); err != nil || st.IsDir() {
-		writeErr(w, http.StatusNotFound, "media not found")
-		return
+		// Not a stored path: resolve "<task>/<public-run-id>/<asset>" to the run's directory.
+		parts := strings.SplitN(strings.Trim(rel, "/"), "/", 3)
+		if len(parts) != 3 || parts[2] == "" {
+			writeErr(w, http.StatusNotFound, "media not found")
+			return
+		}
+		b, lerr := s.loadRun(parts[0] + "/" + parts[1])
+		if lerr != nil {
+			writeErr(w, http.StatusNotFound, "media not found")
+			return
+		}
+		fp = filepath.Join(b.Dir, filepath.FromSlash(parts[2]))
+		if relp, rerr := filepath.Rel(b.Dir, fp); rerr != nil || relp == "." || strings.HasPrefix(relp, "..") {
+			writeErr(w, http.StatusBadRequest, "invalid media path")
+			return
+		}
+		if st, err := os.Stat(fp); err != nil || st.IsDir() {
+			writeErr(w, http.StatusNotFound, "media not found")
+			return
+		}
 	}
 	http.ServeFile(w, r, fp)
 }

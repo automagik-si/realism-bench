@@ -1631,9 +1631,86 @@ func TestSummarizePublicFailureNeverLeaksPathsOrCommands(t *testing.T) {
 		},
 		{
 			name:      "windows go path error with spaces",
-			ev:        runstore.EvalReport{FailureReason: `browser eval error: stat C:\Users\Jane Doe\My Projects\scene\dist\index.html: access denied`},
-			want:      "browser eval error: stat <path>: access denied",
+			ev:        runstore.EvalReport{FailureReason: `page error: stat C:\Users\Jane Doe\My Projects\scene\dist\index.html: access denied`},
+			want:      "page error: stat <path>: access denied",
 			forbidden: []string{"Jane", "Doe", "Projects"},
+		},
+		{
+			name:      "browser eval error collapses to operation",
+			ev:        runstore.EvalReport{FailureReason: `browser eval error: stat C:\Users\Jane Doe\My Projects\scene\dist\index.html: access denied`},
+			want:      "browser eval error",
+			forbidden: []string{"Jane", "Doe", "Projects"},
+		},
+		{
+			name:      "zero-status serve timeout",
+			ev:        runstore.EvalReport{FailureReason: "serve did not reach HTTP 200 (status=0, err=context deadline exceeded): npm run build --profile review-profile"},
+			want:      "serve failed",
+			forbidden: []string{"npm", "review-profile", "deadline"},
+		},
+		{
+			name:      "nonzero-status serve timeout without structured status",
+			ev:        runstore.EvalReport{FailureReason: "serve did not reach HTTP 200 (status=503, err=<nil>): node /srv/app/server.js --profile review-profile"},
+			want:      "serve returned HTTP 503",
+			forbidden: []string{"node", "review-profile"},
+		},
+		{
+			name:      "start serve",
+			ev:        runstore.EvalReport{FailureReason: `start serve: exec: "vite": executable file not found in $PATH`},
+			want:      "serve failed",
+			forbidden: []string{"vite", "PATH"},
+		},
+		{
+			name:      "pick port",
+			ev:        runstore.EvalReport{FailureReason: "pick port: listen tcp 127.0.0.1:0: socket: too many open files"},
+			want:      "serve failed",
+			forbidden: []string{"127.0.0.1", "socket"},
+		},
+		{
+			name:      "scene tests exit form",
+			ev:        runstore.EvalReport{FailureReason: "build failed (2): npx vite build --profile review-profile"},
+			want:      "build failed (exit 2)",
+			forbidden: []string{"vite", "review-profile"},
+		},
+		{
+			name:      "parse rail",
+			ev:        runstore.EvalReport{FailureReason: "parse rail.json: invalid character 'x' looking for beginning of value in /home/alice/rail.json"},
+			want:      "invalid rail.json",
+			forbidden: []string{"alice"},
+		},
+		{
+			name:      "windows path with parentheses",
+			ev:        runstore.EvalReport{FailureReason: `page error: exec C:\Program Files (x86)\Review Tools\viewer.exe: denied`},
+			want:      "page error: exec <path>: denied",
+			forbidden: []string{"(x86)", "Review Tools", "viewer.exe", "Program", `\`},
+		},
+		{
+			name:      "unquoted windows path followed by url",
+			ev:        runstore.EvalReport{FailureReason: `page error: C:\Users\Alice\app.js see https://example.org/x?next=/home/help`},
+			want:      "page error: <path> https://example.org/x?next=/home/help",
+			forbidden: []string{"Alice", "app.js", `C:\`},
+		},
+		{
+			name: "quoted ratios preserved",
+			ev:   runstore.EvalReport{FailureReason: `console error: rendered "30/60" frames at ratio "1 / 2"`},
+			want: `console error: rendered "30/60" frames at ratio "1 / 2"`,
+		},
+		{
+			name:      "file url scrubbed",
+			ev:        runstore.EvalReport{FailureReason: "page error: failed to load file:///home/alice/scene/index.html"},
+			want:      "page error: failed to load <path>",
+			forbidden: []string{"alice", "file:"},
+		},
+		{
+			name:      "ambiguous residual path falls back",
+			ev:        runstore.EvalReport{FailureReason: `page error: cannot open dist\index.html at line 12:/home/alice/x`},
+			want:      "page error",
+			forbidden: []string{"alice", "dist", `\`},
+		},
+		{
+			name:      "ambiguous residual path without known prefix",
+			ev:        runstore.EvalReport{FailureReason: `seek(1.00) failed: write xC:/Users/alice/tmp`},
+			want:      "evaluation check failed",
+			forbidden: []string{"alice"},
 		},
 		{
 			name:      "windows path with spaces",
@@ -1999,5 +2076,219 @@ func TestRouteOnlyLocalSubmitKeepsLocalityAcrossRecipePatch(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("expected a leaderboard row, got %+v", rows)
+	}
+}
+
+// TestDirectAndClientSubmitStoreIdenticalLocality submits the same raw run once as a direct
+// multipart POST (server sanitizes once) and once through client.Submit (client and server
+// each sanitize): both must store the same locality and public identity.
+func TestDirectAndClientSubmitStoreIdenticalLocality(t *testing.T) {
+	cases := []struct {
+		name        string
+		model       string
+		recipeModel string
+		wantModel   string
+	}{
+		{"default route with ollama recipe", "default", "ollama/Weights", "ollama/Weights"},
+		{"spaced local route", " / local / Weights / ", "", "local/Weights"},
+		{"host alias hiding local runtime", "default", "test-rack/local/Weights", "local/Weights"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var rec *runstore.RecipeInfo
+			if tc.recipeModel != "" {
+				rec = &runstore.RecipeInfo{ID: "rack/w", Model: tc.recipeModel}
+			}
+			dst, err := runstore.Open(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			srv := server.New(server.Options{Store: dst, AllowSubmit: true})
+			defer srv.Close()
+			ts := httptest.NewServer(srv.Handler())
+			defer ts.Close()
+
+			raw := runstore.RunMeta{Task: "r-rain-window", SuiteVersion: "2.0", User: "tester", Harness: "omp",
+				Model: tc.model, Recipe: rec, StartedAt: time.Now().UTC(), EndedAt: time.Now().UTC(), WallSeconds: 300}
+			var body bytes.Buffer
+			mw := multipart.NewWriter(&body)
+			mb, _ := json.Marshal(raw)
+			_ = mw.WriteField("meta", string(mb))
+			_ = mw.Close()
+			resp, err := http.Post(ts.URL+"/api/v1/submissions", mw.FormDataContentType(), &body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var direct struct {
+				RunID string `json:"run_id"`
+			}
+			_ = json.NewDecoder(resp.Body).Decode(&direct)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusCreated || direct.RunID == "" {
+				t.Fatalf("direct submit: status=%d run_id=%q", resp.StatusCode, direct.RunID)
+			}
+
+			src, err := runstore.Open(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			srcID := seedSuiteRun(t, src, "r-rain-window", "2.0", tc.model, rec, nil, runstore.EvalReport{Passed: true})
+			b, err := src.Load(srcID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			res, err := client.Submit(ts.URL, "", b)
+			if err != nil || !res.OK {
+				t.Fatalf("client submit: err=%v res=%+v", err, res)
+			}
+
+			d, err := dst.Load(direct.RunID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c, err := dst.Load(res.RunID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			recModel := func(m runstore.RunMeta) string {
+				if m.Recipe == nil {
+					return ""
+				}
+				return m.Recipe.Model
+			}
+			if !d.Meta.IsLocal || !c.Meta.IsLocal || d.Meta.Model != tc.wantModel || c.Meta.Model != tc.wantModel ||
+				recModel(d.Meta) != recModel(c.Meta) || d.Meta.SystemKey() != c.Meta.SystemKey() {
+				t.Fatalf("stored identity differs:\n direct is_local=%v model=%q recipe=%q key=%q\n client is_local=%v model=%q recipe=%q key=%q",
+					d.Meta.IsLocal, d.Meta.Model, recModel(d.Meta), d.Meta.SystemKey(),
+					c.Meta.IsLocal, c.Meta.Model, recModel(c.Meta), c.Meta.SystemKey())
+			}
+			if strings.Contains(d.Meta.SystemKey(), "test-rack") || strings.Contains(direct.RunID, "test-rack") || strings.Contains(res.RunID, "test-rack") {
+				t.Fatalf("host alias leaked: key=%q ids=%q,%q", d.Meta.SystemKey(), direct.RunID, res.RunID)
+			}
+		})
+	}
+}
+
+// TestPreUpgradeRunIDIsHostNeutralAndResolvable serves a run stored by a pre-upgrade runner,
+// whose ID embeds the private host slug, and checks that every public surface projects the
+// host-neutral ID and that the public ID resolves for run detail and media.
+func TestPreUpgradeRunIDIsHostNeutralAndResolvable(t *testing.T) {
+	st, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawID := "r-rain-window/20261205-223208_manual_test-rack-weights"
+	dir := filepath.Join(st.RunsDir(), filepath.FromSlash(rawID))
+	if err := os.MkdirAll(filepath.Join(dir, "screenshots"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	png := []byte("\x89PNG\r\n\x1a\nfake")
+	if err := os.WriteFile(filepath.Join(dir, "screenshots", "cp_0.png"), png, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rt := true
+	meta := runstore.RunMeta{ID: rawID, Task: "r-rain-window", SuiteVersion: "2.0", User: "tester", Harness: "manual",
+		Model: "local/route", Recipe: &runstore.RecipeInfo{ID: "rack/w", Model: "test-rack/Weights"},
+		StartedAt: time.Now().UTC(), EndedAt: time.Now().UTC(), WallSeconds: 300}
+	if err := st.SaveMeta(dir, meta); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveEval(dir, runstore.EvalReport{RunID: rawID, Task: "r-rain-window", SuiteVersion: "2.0", Passed: true, AvgFPS: 60, Realtime: &rt}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveJudge(dir, runstore.JudgeReport{RunID: rawID, JudgeModel: "judge", Overall: 80}); err != nil {
+		t.Fatal(err)
+	}
+	pubID := runstore.PublicRunID(meta)
+	if pubID == rawID || strings.Contains(pubID, "test-rack") || !strings.Contains(pubID, "local-weights") {
+		t.Fatalf("public ID = %q", pubID)
+	}
+
+	srv := server.New(server.Options{Store: st})
+	defer srv.Close()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	get := func(path string) (int, []byte) {
+		t.Helper()
+		resp, err := http.Get(ts.URL + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var buf bytes.Buffer
+		_, _ = buf.ReadFrom(resp.Body)
+		return resp.StatusCode, buf.Bytes()
+	}
+
+	found := false
+	for _, row := range getLeaderboard(t, ts.URL+"/api/v1/leaderboard?suite=2.0") {
+		if row.IsReality {
+			continue
+		}
+		found = true
+		if row.LatestRunID != pubID {
+			t.Fatalf("latest_run_id = %q, want %q", row.LatestRunID, pubID)
+		}
+		scenes := 0
+		for _, ss := range row.SceneScores {
+			if ss.RunID == "" {
+				continue
+			}
+			scenes++
+			if ss.RunID != pubID || strings.Contains(ss.RunID, "test-rack") {
+				t.Fatalf("scene %s run_id = %q, want %q", ss.ID, ss.RunID, pubID)
+			}
+		}
+		if scenes == 0 {
+			t.Fatalf("no scene run_id on row %+v", row)
+		}
+	}
+	if !found {
+		t.Fatal("expected a leaderboard row")
+	}
+	if code, body := get("/api/v1/leaderboard?suite=2.0"); code != http.StatusOK || bytes.Contains(body, []byte("test-rack")) {
+		t.Fatalf("leaderboard status=%d leaks host: %v", code, bytes.Contains(body, []byte("test-rack")))
+	}
+	if code, body := get("/api/v1/runs"); code != http.StatusOK || bytes.Contains(body, []byte("test-rack")) || !bytes.Contains(body, []byte(pubID)) {
+		t.Fatalf("runs status=%d body=%s", code, body)
+	}
+
+	code, body := get("/api/v1/runs/" + pubID)
+	if code != http.StatusOK || bytes.Contains(body, []byte("test-rack")) {
+		t.Fatalf("run detail status=%d body=%s", code, body)
+	}
+	var detail struct {
+		Meta  runstore.RunMeta     `json:"meta"`
+		Eval  runstore.EvalReport  `json:"eval"`
+		Judge runstore.JudgeReport `json:"judge"`
+	}
+	if err := json.Unmarshal(body, &detail); err != nil {
+		t.Fatal(err)
+	}
+	if detail.Meta.ID != pubID || detail.Eval.RunID != pubID || detail.Judge.RunID != pubID || detail.Meta.Model != "local/Weights" {
+		t.Fatalf("detail ids meta=%q eval=%q judge=%q model=%q, want %q", detail.Meta.ID, detail.Eval.RunID, detail.Judge.RunID, detail.Meta.Model, pubID)
+	}
+	if code, _ := get("/api/v1/runs/" + rawID); code != http.StatusOK {
+		t.Fatalf("raw ID no longer resolves: %d", code)
+	}
+
+	if code, body := get("/media/" + pubID + "/screenshots/cp_0.png"); code != http.StatusOK || !bytes.Equal(body, png) {
+		t.Fatalf("media via public ID: status=%d body=%q", code, body)
+	}
+	if code, _ := get("/media/" + rawID + "/screenshots/cp_0.png"); code != http.StatusOK {
+		t.Fatalf("media via raw ID: status=%d", code)
+	}
+	if code, _ := get("/media/" + pubID + "/screenshots/missing.png"); code != http.StatusNotFound {
+		t.Fatalf("missing media via public ID: status=%d", code)
+	}
+	if code, _ := get("/media/" + pubID + "/%2e%2e/%2e%2e/meta.json"); code == http.StatusOK {
+		t.Fatal("media traversal via public ID served a file")
+	}
+
+	// Projection never rewrites the stored run.
+	b, err := st.Load(rawID)
+	if err != nil || b.Meta.ID != rawID || b.Eval.RunID != rawID || b.Judge.RunID != rawID {
+		t.Fatalf("stored run mutated: err=%v meta=%q eval=%q judge=%q", err, b.Meta.ID, b.Eval.RunID, b.Judge.RunID)
 	}
 }

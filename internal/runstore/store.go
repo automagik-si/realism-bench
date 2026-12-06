@@ -3,11 +3,14 @@ package runstore
 
 import (
 	"bufio"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -164,18 +167,13 @@ func CanonicalModel(model string, recipe *RecipeInfo, isLocal bool) string {
 	// An attached recipe's declared model is the authoritative public identity: the run's
 	// own model string is often a LiteLLM route alias (e.g. "local/alex-swarm") that says
 	// nothing about the weights served behind it.
-	if recipe != nil && strings.TrimSpace(recipe.Model) != "" {
+	if recipe != nil && len(splitModelParts(recipe.Model)) > 0 {
 		return CanonicalModel(recipe.Model, nil, isLocal)
 	}
 
-	// Trim whitespace around every "/"-separated segment and drop empty segments, so outer
-	// slashes and spaces never survive into the identity (a first pass is already a fixed point).
-	var parts []string
-	for _, p := range strings.Split(model, "/") {
-		if p = strings.TrimSpace(p); p != "" {
-			parts = append(parts, p)
-		}
-	}
+	// Trim whitespace and slashes around every "/"-separated segment and drop empty segments,
+	// so outer slashes and spaces never survive into the identity (a first pass is a fixed point).
+	parts := splitModelParts(model)
 	if len(parts) == 0 {
 		return "default"
 	}
@@ -209,18 +207,41 @@ func CanonicalModel(model string, recipe *RecipeInfo, isLocal bool) string {
 	return m
 }
 
-// IsLocalModelHint reports whether a model route names a local serving runtime
-// (local/, ollama/, vllm/, mlx/ or lmstudio/), case-insensitively.
-func IsLocalModelHint(model string) bool {
-	m := strings.ToLower(strings.TrimSpace(model))
-	for _, p := range []string{"local/", "ollama/", "vllm/", "mlx/", "lmstudio/"} {
-		if strings.HasPrefix(m, p) {
-			return true
+// splitModelParts splits a model route on "/" after trimming whitespace and slashes from the
+// whole string and from every segment, dropping empty segments: " / local / Weights / " yields
+// ["local", "Weights"]. CanonicalModel and IsLocalModelHint share it so they agree on segments.
+func splitModelParts(model string) []string {
+	var parts []string
+	for _, p := range strings.Split(strings.Trim(strings.TrimSpace(model), "/"), "/") {
+		if p = strings.TrimSpace(p); p != "" {
+			parts = append(parts, p)
 		}
 	}
-	return false
+	return parts
 }
 
+// localRuntimePrefixes are the leading route segments that name a local serving runtime.
+var localRuntimePrefixes = map[string]bool{"local": true, "ollama": true, "vllm": true, "mlx": true, "lmstudio": true}
+
+// IsLocalModelHint reports whether a model route names a local serving runtime
+// (local/, ollama/, vllm/, mlx/ or lmstudio/ followed by a model), case-insensitively and
+// regardless of surrounding whitespace or slashes.
+func IsLocalModelHint(model string) bool {
+	parts := splitModelParts(model)
+	return len(parts) >= 2 && localRuntimePrefixes[strings.ToLower(parts[0])]
+}
+
+// modelHintsLocal reports whether a declared model names a local runtime either as written or
+// after host-alias stripping ("<host>/local/Weights" canonicalizes to "local/Weights"), so a
+// hint that sanitization would surface is already honoured on the first pass.
+func modelHintsLocal(model string) bool {
+	return IsLocalModelHint(model) || IsLocalModelHint(CanonicalModel(model, nil, false))
+}
+
+// isLocalMeta resolves locality from every signal that SanitizeMetaForPublic preserves or
+// rewrites: explicit flags, telemetry, and local runtime hints in both the run's model and the
+// recipe's declared model (as written and canonicalized). Because each model-derived hint is
+// also evaluated on its canonical form, sanitizing never reveals a hint the first pass missed.
 func (m RunMeta) isLocalMeta() bool {
 	if m.IsLocal {
 		return true
@@ -228,7 +249,10 @@ func (m RunMeta) isLocalMeta() bool {
 	if m.Usage != nil && m.Usage.IsLocal {
 		return true
 	}
-	if IsLocalModelHint(m.Model) {
+	if modelHintsLocal(m.Model) {
+		return true
+	}
+	if m.Recipe != nil && modelHintsLocal(m.Recipe.Model) {
 		return true
 	}
 	if m.Energy != nil && m.Energy.EnergyWh > 0 {
@@ -246,31 +270,113 @@ func (m RunMeta) PublicModel() string {
 }
 
 // SanitizeMetaForPublic returns a copy of RunMeta safe for public storage and HTTP APIs:
-// private local host aliases are stripped from Model and local CLI invocations are omitted from Command.
+// private local host aliases are stripped from Model and the recipe's declared model, and local
+// CLI invocations are omitted from Command. It is idempotent on the whole struct:
+// SanitizeMetaForPublic(SanitizeMetaForPublic(m)) == SanitizeMetaForPublic(m). Locality is
+// resolved once from every signal (including hints the rewrite would reveal) and persisted, and
+// CanonicalModel is idempotent for a fixed locality.
 func SanitizeMetaForPublic(m RunMeta) RunMeta {
 	isLocal := m.isLocalMeta()
-	// Persist locality before rewriting Model: a route-only local run ("local/route" plus a
-	// recipe) loses its local/ hint once Model becomes the recipe's declared weights.
 	m.IsLocal = isLocal
-	m.Model = m.PublicModel()
-	m.Command = ""
+	m.Model = CanonicalModel(m.Model, m.Recipe, isLocal)
 	m.Recipe = SanitizeRecipeForPublic(m.Recipe, isLocal)
+	m.Command = ""
 	return m
 }
 
 // SanitizeRecipeForPublic returns a copy of rec whose declared model is host-neutral.
-// A blank or whitespace-only declaration stays absent rather than becoming "default".
+// A blank, whitespace-only or slash-only declaration stays absent rather than becoming "default".
 func SanitizeRecipeForPublic(rec *RecipeInfo, isLocal bool) *RecipeInfo {
 	if rec == nil {
 		return nil
 	}
 	recCopy := *rec
-	if strings.TrimSpace(recCopy.Model) == "" {
+	if len(splitModelParts(recCopy.Model)) == 0 {
 		recCopy.Model = ""
 	} else {
 		recCopy.Model = CanonicalModel(recCopy.Model, nil, isLocal)
 	}
 	return &recCopy
+}
+
+// runnerRunIDPattern matches runner- and server-minted run IDs:
+// "<task>/<YYYYMMDD-HHMMSS>_<harness>_<modelSlug>" (the slug may carry a "-N" collision suffix).
+var runnerRunIDPattern = regexp.MustCompile(`^([^/]+)/(\d{8}-\d{6})_([a-z0-9.-]+)_([a-z0-9.-]+)$`)
+
+// knownPublicSlugPrefixes are knownPublicModelPrefixes in run-ID slug form.
+var knownPublicSlugPrefixes = func() []string {
+	out := make([]string, 0, len(knownPublicModelPrefixes))
+	for p := range knownPublicModelPrefixes {
+		out = append(out, cleanSlug(p))
+	}
+	sort.Strings(out)
+	return out
+}()
+
+// slugHasToken reports whether tok occurs in slug as a whole "-"-delimited token run.
+func slugHasToken(slug, tok string) bool {
+	return slug == tok || strings.HasPrefix(slug, tok+"-") || strings.HasSuffix(slug, "-"+tok) || strings.Contains(slug, "-"+tok+"-")
+}
+
+// PublicRunID returns the host-neutral identifier under which a run is published. Run IDs
+// minted before host-alias stripping embed the raw model slug (e.g.
+// "r-rain-window/20261205-223208_manual_test-rack-weights"); such an ID is rewritten to
+// "<task>/<ts>_<harness>_<public-model-slug>-<sha256(id)[:6]>". IDs that already carry the
+// public model slug (every ID minted by the current runner and server), that start with a known
+// public provider/runtime prefix and contain no private segment of the declared models, or that
+// are not runner-shaped at all, are returned unchanged. The mapping is deterministic, so the
+// server resolves a public ID back to its run by recomputing it over the task's runs.
+func PublicRunID(m RunMeta) string {
+	sm := runnerRunIDPattern.FindStringSubmatch(m.ID)
+	if sm == nil {
+		return m.ID
+	}
+	task, ts, harness, modelSlug := sm[1], sm[2], sm[3], sm[4]
+	pub := m.PublicModel()
+	pubSlug := cleanSlug(pub)
+	if modelSlug == pubSlug {
+		return m.ID
+	}
+	if collision := strings.TrimPrefix(modelSlug, pubSlug+"-"); collision != modelSlug && collision != "" && strings.Trim(collision, "0123456789") == "" {
+		return m.ID
+	}
+	public := false
+	for _, p := range knownPublicSlugPrefixes {
+		if modelSlug == p || strings.HasPrefix(modelSlug, p+"-") {
+			public = true
+			break
+		}
+	}
+	if public {
+		// A known public prefix still hides a private alias when the slug carries any segment
+		// of the declared models that the public identity dropped (e.g. "local-ryzen-weights").
+		pubParts := map[string]bool{}
+		for _, p := range splitModelParts(pub) {
+			pubParts[strings.ToLower(p)] = true
+		}
+		raw := []string{m.Model}
+		if m.Recipe != nil {
+			raw = append(raw, m.Recipe.Model)
+		}
+	scan:
+		for _, r := range raw {
+			for _, p := range splitModelParts(r) {
+				lp := strings.ToLower(p)
+				if knownPublicModelPrefixes[lp] || pubParts[lp] {
+					continue
+				}
+				if tok := cleanSlug(p); tok != "default" && slugHasToken(modelSlug, tok) {
+					public = false
+					break scan
+				}
+			}
+		}
+	}
+	if public {
+		return m.ID
+	}
+	sum := sha256.Sum256([]byte(m.ID))
+	return fmt.Sprintf("%s/%s_%s_%s-%s", task, ts, harness, pubSlug, hex.EncodeToString(sum[:])[:6])
 }
 
 // SystemKey uniquely identifies the evaluated configuration for leaderboard grouping.

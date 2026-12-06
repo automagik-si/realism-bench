@@ -1,6 +1,7 @@
 package runstore
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -283,5 +284,170 @@ func TestSanitizeMetaForPublicPersistsRouteOnlyLocality(t *testing.T) {
 	again := SanitizeMetaForPublic(pub)
 	if again.Recipe.Model != "local/Weights" || again.Model != "local/Weights" || !again.IsLocal {
 		t.Fatalf("after patch: model=%q recipe.model=%q is_local=%v", again.Model, again.Recipe.Model, again.IsLocal)
+	}
+}
+
+func TestIsLocalModelHintSplitsSegments(t *testing.T) {
+	for _, m := range []string{" / local / Weights / ", "ollama/Weights", "/VLLM/x/", " mlx / x", "lmstudio//x"} {
+		if !IsLocalModelHint(m) {
+			t.Fatalf("IsLocalModelHint(%q) = false", m)
+		}
+	}
+	for _, m := range []string{"local", " / local / ", "localhost/x", "test-rack/local", "", "openai/gpt-6"} {
+		if IsLocalModelHint(m) {
+			t.Fatalf("IsLocalModelHint(%q) = true", m)
+		}
+	}
+}
+
+// TestSanitizeMetaForPublicWholeStructFixedPoint checks that one sanitizing pass is a fixed
+// point of the whole RunMeta (not only Model), over named regressions and a cross product of
+// model routes, recipe declarations and locality evidence.
+func TestSanitizeMetaForPublicWholeStructFixedPoint(t *testing.T) {
+	named := []struct {
+		name      string
+		meta      RunMeta
+		wantLocal bool
+		wantModel string
+	}{
+		{"default route with ollama recipe, no telemetry",
+			RunMeta{Model: "default", Recipe: &RecipeInfo{ID: "r", Model: "ollama/Weights"}}, true, "ollama/Weights"},
+		{"spaced local route without recipe",
+			RunMeta{Model: " / local / Weights / "}, true, "local/Weights"},
+		{"host alias hiding a local runtime",
+			RunMeta{Model: "test-rack/local/Weights"}, true, "local/Weights"},
+		{"recipe host alias hiding a local runtime",
+			RunMeta{Model: "default", Recipe: &RecipeInfo{ID: "r", Model: "test-rack/ollama/Weights"}}, true, "ollama/Weights"},
+		{"trailing slash and space recipe",
+			RunMeta{Model: "local/route", Recipe: &RecipeInfo{ID: "r", Model: "test-rack/Weights /"}}, true, "local/Weights"},
+		{"three segment recipe",
+			RunMeta{Model: "local/route", Recipe: &RecipeInfo{ID: "r", Model: "test-rack/acme/Weights"}}, true, "local/acme/Weights"},
+		{"blank recipe model keeps route",
+			RunMeta{Model: "local/route", Recipe: &RecipeInfo{ID: "r", Model: "  "}}, true, "local/route"},
+		{"slash-only recipe model keeps route",
+			RunMeta{Model: "openai/gpt-6", Recipe: &RecipeInfo{ID: "r", Model: " / "}}, false, "openai/gpt-6"},
+		{"cloud model stays cloud",
+			RunMeta{Model: "test-rack/acme/Weights"}, false, "acme/Weights"},
+	}
+	for _, tc := range named {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.meta.ID, tc.meta.User, tc.meta.Harness, tc.meta.Command = "r1", "alice", "omp", "omp --profile secret"
+			once := SanitizeMetaForPublic(tc.meta)
+			twice := SanitizeMetaForPublic(once)
+			if !reflect.DeepEqual(once, twice) {
+				t.Fatalf("not a fixed point:\n once=%+v\ntwice=%+v", once, twice)
+			}
+			if once.IsLocal != tc.wantLocal || once.Model != tc.wantModel || once.Command != "" {
+				t.Fatalf("is_local=%v model=%q command=%q, want %v %q", once.IsLocal, once.Model, once.Command, tc.wantLocal, tc.wantModel)
+			}
+			if tc.meta.SystemKey() != once.SystemKey() || strings.Contains(once.SystemKey(), "test-rack") {
+				t.Fatalf("system key raw=%q once=%q", tc.meta.SystemKey(), once.SystemKey())
+			}
+		})
+	}
+
+	models := []string{"", "default", "local/route", " / local / Weights / ", "ollama/Weights", "test-rack/Weights /",
+		"test-rack/acme/Weights", "test-rack/local/Weights", "test-rack/qwen/Qwen4", "Qwen/Qwen4-35B-A3B", "openai/gpt-6", "x/y/z/w", "/"}
+	recipes := []*RecipeInfo{nil}
+	for _, rm := range append([]string{"   ", " / "}, models...) {
+		recipes = append(recipes, &RecipeInfo{ID: "rack/x", Model: rm})
+	}
+	recipes = append(recipes, &RecipeInfo{ID: "rack/gpu", Model: "test-rack/Weights", HardwareGPUs: "2x GPU"})
+	evidence := []func(*RunMeta){
+		func(*RunMeta) {},
+		func(m *RunMeta) { m.IsLocal = true },
+		func(m *RunMeta) { m.Usage = &UsageInfo{IsLocal: true} },
+		func(m *RunMeta) { m.Energy = &EnergyInfo{EnergyWh: 1} },
+	}
+	n := 0
+	for _, model := range models {
+		for _, rec := range recipes {
+			for _, ev := range evidence {
+				m := RunMeta{ID: "r1", User: "alice", Harness: "omp", Model: model, Effort: "high", Command: "secret"}
+				if rec != nil {
+					rc := *rec
+					m.Recipe = &rc
+				}
+				ev(&m)
+				once := SanitizeMetaForPublic(m)
+				twice := SanitizeMetaForPublic(once)
+				if !reflect.DeepEqual(once, twice) {
+					t.Fatalf("model=%q recipe=%+v: not a fixed point:\n once=%+v\ntwice=%+v", model, rec, once, twice)
+				}
+				if m.SystemKey() != once.SystemKey() || m.PublicModel() != once.Model {
+					t.Fatalf("model=%q recipe=%+v: key raw=%q once=%q, public raw=%q once=%q", model, rec, m.SystemKey(), once.SystemKey(), m.PublicModel(), once.Model)
+				}
+				if once.IsLocal && strings.Contains(once.Model, "test-rack") {
+					t.Fatalf("model=%q recipe=%+v: local public model leaks host: %q", model, rec, once.Model)
+				}
+				n++
+			}
+		}
+	}
+	if n < 500 {
+		t.Fatalf("cross product too small: %d", n)
+	}
+}
+
+func TestPublicRunIDHidesPreUpgradeHostSlugs(t *testing.T) {
+	pre := RunMeta{ID: "r-rain-window/20261205-223208_manual_test-rack-weights", Task: "r-rain-window",
+		Model: "local/route", Recipe: &RecipeInfo{ID: "rack/w", Model: "test-rack/Weights"}}
+	pub := PublicRunID(pre)
+	if !strings.HasPrefix(pub, "r-rain-window/20261205-223208_manual_local-weights-") || strings.Contains(pub, "test-rack") || len(pub) != len("r-rain-window/20261205-223208_manual_local-weights-")+6 {
+		t.Fatalf("PublicRunID = %q", pub)
+	}
+	if PublicRunID(pre) != pub {
+		t.Fatal("PublicRunID is not deterministic")
+	}
+	// Sanitizing the meta (as the server does before projecting) does not change the public ID.
+	sm := SanitizeMetaForPublic(pre)
+	if PublicRunID(sm) != pub {
+		t.Fatalf("PublicRunID(sanitized) = %q, want %q", PublicRunID(sm), pub)
+	}
+
+	hidden := RunMeta{ID: "r-rain-window/20261101-101010_omp_ryzen-qwen-qwen4-35b-a3b", Model: "ryzen/Qwen/Qwen4-35B-A3B", Usage: &UsageInfo{IsLocal: true}}
+	if got := PublicRunID(hidden); strings.Contains(got, "ryzen") || !strings.Contains(got, "_omp_qwen-qwen4-35b-a3b-") {
+		t.Fatalf("PublicRunID(hidden) = %q", got)
+	}
+	knownButPrivate := RunMeta{ID: "t/20261101-101010_omp_local-ryzen-weights", Model: "local/route", Recipe: &RecipeInfo{Model: "ryzen/Weights"}}
+	if got := PublicRunID(knownButPrivate); strings.Contains(got, "ryzen") {
+		t.Fatalf("PublicRunID(knownButPrivate) = %q", got)
+	}
+
+	unchanged := []RunMeta{
+		{ID: "r-rain-window/20261205-223208_manual_local-weights", Model: "local/route", Recipe: &RecipeInfo{Model: "test-rack/Weights"}},
+		{ID: "r-rain-window/20261205-223208_manual_local-weights-2", Model: "local/route", Recipe: &RecipeInfo{Model: "test-rack/Weights"}},
+		{ID: "r-rain-window/20261205-223208_omp_openai-gpt-6", Model: "openai/gpt-6"},
+		{ID: "r-rain-window/20261205-223208_omp_qwen-qwen4", Model: "local/route", Recipe: &RecipeInfo{Model: "Qwen/Qwen4"}, IsLocal: true},
+		{ID: "r-rain-window/custom-run", Model: "test-rack/Weights"},
+		{ID: "local-check", Model: "test-rack/Weights"},
+	}
+	for _, m := range unchanged {
+		if got := PublicRunID(m); got != m.ID {
+			t.Fatalf("PublicRunID(%q) = %q, want unchanged", m.ID, got)
+		}
+	}
+
+	// IDs minted by the current store from a public model are always their own public ID.
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range []RunMeta{
+		{Model: "local/route", Recipe: &RecipeInfo{Model: "test-rack/Weights"}},
+		{Model: "default", Recipe: &RecipeInfo{Model: "ollama/Weights"}},
+		{Model: "test-rack/acme/Weights", IsLocal: true},
+		{Model: "Qwen/Qwen4-35B-A3B-Instruct-2607-Thinking-FP8-Extended"},
+	} {
+		for i := 0; i < 2; i++ {
+			id, _, err := st.NewRunDir("t", "omp", SanitizeMetaForPublic(m).Model)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m.ID = id
+			if got := PublicRunID(m); got != id {
+				t.Fatalf("PublicRunID(%q) = %q, want unchanged", id, got)
+			}
+		}
 	}
 }
