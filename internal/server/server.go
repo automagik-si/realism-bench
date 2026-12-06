@@ -88,6 +88,9 @@ type realityChallenge struct {
 
 const defaultAlexandriaCalculatorURL = "https://github.com/automagik-si/alexandria"
 
+// canonicalPrivacyURL is the single Automagik privacy policy every product links to.
+const canonicalPrivacyURL = "https://automagik.si/privacy/"
+
 type Server struct {
 	opts       Options
 	preview    *preview.Manager
@@ -145,6 +148,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/calculator/", s.handleLegacyAlexandriaRedirect)
 	mux.HandleFunc("/economics", s.handleLegacyAlexandriaRedirect)
 	mux.HandleFunc("/economics/", s.handleLegacyAlexandriaRedirect)
+
+	// The privacy policy lives on automagik.si; never serve the SPA for it.
+	mux.HandleFunc("/privacy", handlePrivacyRedirect)
+	mux.HandleFunc("/privacy/", handlePrivacyRedirect)
 
 	// Homepage Single-Clip Reality Test (strictly blind until voted)
 	mux.HandleFunc("/api/v1/reality/next", s.handleRealityNext)
@@ -245,6 +252,10 @@ func (s *Server) handleLegacyAlexandriaRedirect(w http.ResponseWriter, r *http.R
 		target = defaultAlexandriaCalculatorURL
 	}
 	http.Redirect(w, r, target, http.StatusFound)
+}
+
+func handlePrivacyRedirect(w http.ResponseWriter, r *http.Request) {
+	http.Redirect(w, r, canonicalPrivacyURL, http.StatusFound)
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {

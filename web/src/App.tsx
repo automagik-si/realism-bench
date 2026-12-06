@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import oiTagSvg from "./assets/open-intelligence-tag.svg?raw";
 import { FamilyDrawer } from "./components/FamilyDrawer";
+import { PRIVACY_POLICY_URL, PrivacyToast } from "./components/PrivacyToast";
 import { Arena } from "./pages/Arena";
 import { Leaderboard } from "./pages/Leaderboard";
 import { Methodology } from "./pages/Methodology";
@@ -213,6 +214,9 @@ export function App() {
               <a href="https://github.com/automagik-si/realism-bench" target="_blank" rel="noreferrer">
                 GitHub
               </a>
+              <a href={PRIVACY_POLICY_URL} target="_blank" rel="noopener noreferrer">
+                Privacy
+              </a>
             </div>
             <a
               className="oi-tag"
@@ -225,6 +229,8 @@ export function App() {
           </div>
         </footer>
       </div>
+
+      <PrivacyToast hidden={drawerOpen} />
     </>
   );
 }

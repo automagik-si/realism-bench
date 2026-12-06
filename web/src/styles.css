@@ -412,6 +412,88 @@ a:hover { text-decoration: underline; }
 .oi-tag:hover { opacity: 1; }
 .oi-tag svg { display: block; width: 170px; height: 32px; }
 
+/* --- Privacy & AI notice: discreet bottom-right card, no overlay --- */
+.p-toast {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 40;
+  width: min(306px, calc(100vw - 28px));
+  padding: 12px 14px;
+  border-radius: 18px;
+  border: 1px solid var(--st-line-2);
+  background: color-mix(in srgb, var(--st-paper) 90%, transparent);
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+  box-shadow: var(--st-lift);
+  color: var(--bt-ink);
+  font-family: var(--sans);
+}
+.p-toast-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.p-toast-icon { flex: none; color: var(--bt-accent); }
+.p-toast-title {
+  flex: 1;
+  font-family: var(--head-font);
+  font-weight: var(--weight-strong);
+  font-size: 13px;
+  letter-spacing: 0.01em;
+}
+.p-toast-x {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  margin: -3px -5px -3px 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+}
+.p-toast-x:hover { color: var(--bt-ink); background: var(--bt-hover); }
+.p-toast-body {
+  margin: 7px 0 10px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+.p-toast-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.p-toast-link {
+  font-size: 12.5px;
+  color: var(--bt-accent);
+}
+.p-toast-ok {
+  border: 1px solid var(--st-line-2);
+  border-radius: 999px;
+  padding: 4px 12px;
+  background: var(--bt-hover);
+  color: var(--bt-ink);
+  font-family: var(--head-font);
+  font-weight: var(--weight-label);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.p-toast-ok:hover { background: var(--bt-active); }
+.p-toast-x:focus-visible,
+.p-toast-ok:focus-visible,
+.p-toast-link:focus-visible {
+  outline: 2px solid var(--st-ring);
+  outline-offset: 2px;
+}
+
 /* --- Cinema Reality Test Homepage (/) --- */
 .cinema-wrap {
   max-width: 1020px;

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io/fs"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -1032,6 +1033,66 @@ func TestLegacyEconomicsRedirectsToAlexandria(t *testing.T) {
 		_ = r.Body.Close()
 		if r.StatusCode != http.StatusNotFound {
 			t.Fatalf("GET %s: expected 404 after split, got %d", path, r.StatusCode)
+		}
+	}
+}
+
+func TestPrivacyRedirectAndToastBundle(t *testing.T) {
+	store, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	wfs, err := web.DistFS()
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := server.New(server.Options{Store: store, WebFS: wfs})
+	defer srv.Close()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	noFollow := &http.Client{
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	const want = "https://automagik.si/privacy/"
+	for _, path := range []string{"/privacy", "/privacy/"} {
+		resp, err := noFollow.Get(ts.URL + path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusFound {
+			t.Fatalf("GET %s: expected 302, got %d", path, resp.StatusCode)
+		}
+		if loc := resp.Header.Get("Location"); loc != want {
+			t.Fatalf("GET %s: unexpected redirect Location %q", path, loc)
+		}
+	}
+
+	// The embedded SPA bundle must ship the privacy toast and its policy link.
+	var bundle strings.Builder
+	err = fs.WalkDir(wfs, ".", func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() || !(strings.HasSuffix(path, ".js") || strings.HasSuffix(path, ".html")) {
+			return nil
+		}
+		b, err := fs.ReadFile(wfs, path)
+		if err != nil {
+			return err
+		}
+		bundle.Write(b)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, needle := range []string{"automagik_privacy_notice_v1", want} {
+		if !strings.Contains(bundle.String(), needle) {
+			t.Fatalf("embedded web bundle is missing %q", needle)
 		}
 	}
 }
