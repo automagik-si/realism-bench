@@ -3557,6 +3557,102 @@ func TestRunnerToClientSubmitKeepsProducingRouteAfterRecipeReplacement(t *testin
 	}
 }
 
+// TestClientSubmitCarriesProducingRouteForLegacyAndModelLessRecipe covers the two restamps that
+// once lost the producing route: a bundle from the preceding runner (no ProducingRoute, the route
+// as its sole alias) restamped with a new recipe model, and a current bundle restamped with a
+// recipe that declares no model. Over both transports the server must store the producing
+// route and refuse a judge matching any identity of the run on POST and on PATCH.
+func TestClientSubmitCarriesProducingRouteForLegacyAndModelLessRecipe(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	src, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, err := runner.Execute(context.Background(), src, runner.RunRequest{
+		Task:        tasks.Task{ID: "r-rain-window", Prompt: "build a scene", SuiteVersion: "2.0"},
+		User:        "tester",
+		Harness:     "custom",
+		Model:       "local/alex-swarm",
+		Recipe:      &runstore.RecipeInfo{ID: "qwen4/5090", Model: "Qwen/Qwen4"},
+		CustomCmd:   `echo '<canvas></canvas>' > index.html`,
+		DisableHUD:  true,
+		SkipPower:   true,
+		SkipMetrics: true,
+	})
+	if err != nil {
+		t.Fatalf("runner.Execute: %v", err)
+	}
+	legacy := base
+	legacy.Meta.ProducingRoute = ""
+	legacy.Meta.Model = "Qwen/Qwen4"
+	legacy.Meta.ModelAliases = []string{"local/alex-swarm"}
+	legacy.Meta.Recipe = &runstore.RecipeInfo{ID: "r2", Model: "Qwen/Updated"}
+	current := base
+	current.Meta.ProducingRoute = "local/alex-swarm"
+	current.Meta.Model = "Qwen/Qwen4"
+	current.Meta.Recipe = &runstore.RecipeInfo{ID: "custom", Model: ""}
+
+	dst, ts := judgeTestServer(t)
+	noChunk := http.NewServeMux()
+	noChunk.HandleFunc("/api/v1/health", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+	srv := server.New(server.Options{Store: dst, AllowSubmit: true})
+	t.Cleanup(srv.Close)
+	noChunk.Handle("/", srv.Handler())
+	monoTS := httptest.NewServer(noChunk)
+	t.Cleanup(monoTS.Close)
+
+	cases := []struct {
+		name      string
+		bundle    runstore.RunBundle
+		wantModel string
+		judges    []string
+	}{
+		{"legacy", legacy, "Qwen/Updated", []string{"local/alex-swarm"}},
+		{"model-less recipe", current, "Qwen/Qwen4", []string{"Qwen/Qwen4", "local/alex-swarm"}},
+	}
+	for _, tc := range cases {
+		for path, url := range map[string]string{"chunked": ts.URL, "multipart": monoTS.URL} {
+			t.Run(tc.name+"/"+path, func(t *testing.T) {
+				for _, jm := range tc.judges {
+					before := countRunDirs(t, dst)
+					selfJudged := tc.bundle
+					selfJudged.Judge = &runstore.JudgeReport{JudgeModel: jm, Overall: 95, Summary: "mine"}
+					if _, err := client.Submit(url, "", selfJudged); err == nil || !strings.Contains(err.Error(), "HTTP 400") || !strings.Contains(err.Error(), "independent") {
+						t.Fatalf("POST judged by %s: err=%v, want HTTP 400 independent", jm, err)
+					}
+					if n := countRunDirs(t, dst); n != before {
+						t.Fatalf("refused submission created %d run directories", n-before)
+					}
+				}
+				res, err := client.Submit(url, "", tc.bundle)
+				if err != nil || !res.OK || res.RunID == "" {
+					t.Fatalf("submit: err=%v res=%+v", err, res)
+				}
+				got, err := dst.Load(res.RunID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				hasRoute := false
+				for _, a := range got.Meta.ModelAliases {
+					hasRoute = hasRoute || a == "local/alex-swarm"
+				}
+				if got.Meta.Model != tc.wantModel || !hasRoute || got.Meta.ProducingRoute != "local/alex-swarm" {
+					t.Fatalf("stored model=%q aliases=%v producing_route=%q, want model %q with route local/alex-swarm", got.Meta.Model, got.Meta.ModelAliases, got.Meta.ProducingRoute, tc.wantModel)
+				}
+				for _, jm := range tc.judges {
+					code, body := httpDo(t, http.MethodPatch, url+"/api/v1/submissions/"+res.RunID+"/judge", `{"judge_model":"`+jm+`","overall":90,"summary":"mine"}`)
+					if code != http.StatusBadRequest || !strings.Contains(string(body), "independent") {
+						t.Fatalf("PATCH judge %s: status=%d body=%s, want 400", jm, code, body)
+					}
+				}
+			})
+		}
+	}
+}
+
 // patchResult is one concurrent PATCH response.
 type patchResult struct {
 	code int

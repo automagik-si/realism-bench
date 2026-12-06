@@ -812,6 +812,43 @@ func TestIssuedDoubleDotRunIDRoundTripsThroughListAndLoad(t *testing.T) {
 	}
 }
 
+// TestPaddedRunIDsNeverResolveToUnpaddedSibling checks that whitespace in a run ID is validated
+// as supplied: List skips padded task and run folders, and RunDir and Load refuse a leading-space
+// task, a trailing-space run and a padded abbreviation instead of resolving them to the unpadded
+// run.
+func TestPaddedRunIDsNeverResolveToUnpaddedSibling(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	runs := st.RunsDir()
+	const issued = "r-rain-window/20261206-000000_manual_version..two"
+	seedStoreRun(t, st, filepath.Join(runs, filepath.FromSlash(issued)), issued)
+	seedStoreRun(t, st, filepath.Join(runs, " r-rain-window", "20261206-000000_manual_version..two"), " r-rain-window/20261206-000000_manual_version..two")
+	seedStoreRun(t, st, filepath.Join(runs, "r-rain-window", "20261206-000000_manual_version..two "), "r-rain-window/20261206-000000_manual_version..two ")
+
+	listed, err := st.List("")
+	if err != nil || len(listed) != 1 || listed[0].Meta.ID != issued {
+		t.Fatalf("List = %+v %v, want only %s", listed, err, issued)
+	}
+	if b, err := st.Load(issued); err != nil || b.Dir != listed[0].Dir {
+		t.Fatalf("Load(%q) = %+v %v, want the listed run", issued, b.Meta, err)
+	}
+	for _, id := range []string{
+		" " + issued,
+		issued + " ",
+		" 20261206-000000_manual_version..two ",
+		"20261206-000000_manual_version..two ",
+	} {
+		if dir, err := st.RunDir(id); err == nil {
+			t.Fatalf("RunDir(%q) = %s, want refusal", id, dir)
+		}
+		if b, err := st.Load(id); err == nil {
+			t.Fatalf("Load(%q) = %+v (dir %s), want refusal", id, b.Meta, b.Dir)
+		}
+	}
+}
+
 // TestRunDirReservationReturnsLookupErrors checks that ReserveStagingRunDir and NewRunDir return
 // a lookup error that a different suffix cannot fix (an inaccessible task folder, or a task path
 // that is a file) promptly instead of trying further suffixes.

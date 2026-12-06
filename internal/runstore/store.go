@@ -817,7 +817,7 @@ func isValidStoreDir(path string) bool {
 // isStoreEntryName is the one component-validity rule for task and run folders, shared by
 // RunDir, Load and List: non-empty, not "." or "..", not dot-prefixed (dot names hold
 // quarantines, staging and other private state), free of "/", "\" and NUL, and without
-// surrounding whitespace (RunDir trims a run ID, so such a folder could never be looked up).
+// surrounding whitespace (so a padded ID or folder never stands for its unpadded sibling).
 // Internal dots, including "..", are allowed in a name: only a whole ".." component is a
 // path traversal.
 func isStoreEntryName(name string) bool {
@@ -832,7 +832,10 @@ func isStoreEntryName(name string) bool {
 // real directories (not symlinks), the same rule List applies, so a direct lookup and an
 // abbreviated one (which goes through List) resolve the same set of runs.
 func (s *Store) RunDir(runID string) (string, error) {
-	runID = strings.Trim(filepath.ToSlash(strings.TrimSpace(runID)), "/")
+	// Only surrounding slashes are normalized: whitespace is validated as supplied, so a
+	// padded ID is refused like the padded folder List skips, never resolved to its unpadded
+	// sibling.
+	runID = strings.Trim(filepath.ToSlash(runID), "/")
 	segs := strings.Split(runID, "/")
 	if len(segs) > 2 {
 		return "", fmt.Errorf("invalid run ID %q", runID)

@@ -2929,10 +2929,13 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 	if meta.SuiteVersion == "" {
 		meta.SuiteVersion = "1.0"
 	}
-	// Only the server derives comparison aliases and the producing route, from the
-	// transmitted model (and recipe) alone.
+	// Only the server derives comparison aliases, from the transmitted model, recipe and
+	// producing route. A client-supplied route is kept only as one more comparison identity
+	// (sanitizing canonicalizes it and adds it to the aliases); it never replaces the model.
 	meta.ModelAliases = nil
-	meta.ProducingRoute = meta.Model
+	if strings.TrimSpace(meta.ProducingRoute) == "" {
+		meta.ProducingRoute = meta.Model
+	}
 	rawMeta := meta
 	meta = runstore.SanitizeMetaForPublic(meta)
 	meta.PublicID = "" // only the server pins a public alias
@@ -3098,6 +3101,12 @@ func validateJudgeReport(jr runstore.JudgeReport, meta runstore.RunMeta) error {
 	if err := validateJudgeReportShape(jr); err != nil {
 		return err
 	}
+	return validateJudgeIndependence(jr, meta)
+}
+
+// validateJudgeIndependence reports whether the judge is one of the run's identities, for a
+// report whose shape validateJudgeReportShape already accepted.
+func validateJudgeIndependence(jr runstore.JudgeReport, meta runstore.RunMeta) error {
 	judgeKeys := judgeModelKeys(jr.JudgeModel)
 	runKeys := map[string]bool{}
 	add := func(keys []string) {
@@ -3160,52 +3169,58 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, "recipe must include id, badge, or engine")
 			return
 		}
-		s.patchMu.Lock()
-		defer s.patchMu.Unlock()
-		b, err := s.loadRun(runID)
-		if err != nil {
-			writeErr(w, http.StatusNotFound, err.Error())
+		// The lock covers only the load-validate-save sequence; the response is written
+		// after it is released, so a slow reader never delays PATCHes of other runs.
+		resp, code, msg := func() (map[string]any, int, string) {
+			s.patchMu.Lock()
+			defer s.patchMu.Unlock()
+			b, err := s.loadRun(runID)
+			if err != nil {
+				return nil, http.StatusNotFound, err.Error()
+			}
+			// Pin the alias the run is published under before replacing the recipe: the
+			// derivation reads the declared models, so a new recipe could otherwise turn a
+			// published link into 404 and reveal the host-bearing raw ID.
+			prevModel := b.Meta.PublicModel()
+			if prevPub := runstore.PublicRunID(b.Meta); prevPub != b.Meta.ID && strings.TrimSpace(b.Meta.PublicID) == "" {
+				b.Meta.PublicID = prevPub
+			}
+			b.Meta.Recipe = &rec
+			// Sanitize with the run's full locality (including the new recipe's GPUs) so a
+			// private host prefix in the declared model is never stored or returned.
+			b.Meta.Recipe = runstore.SanitizeMetaForPublic(b.Meta).Recipe
+			if strings.TrimSpace(rec.HardwareGPUs) != "" {
+				b.Meta.Hardware.GPU = strings.TrimSpace(rec.HardwareGPUs)
+				if rec.HardwareVRAMGiB > 0 {
+					b.Meta.Hardware.GPUVRAM = fmt.Sprintf("%d GiB", rec.HardwareVRAMGiB)
+				}
+			}
+			// The run keeps every identity it was known by, so a judge attached now or later
+			// is compared against the model it was evaluated as before this recipe, too.
+			if newModel := b.Meta.PublicModel(); prevModel != newModel && prevModel != "" && prevModel != "default" {
+				b.Meta.ModelAliases = runstore.AddModelAliases(b.Meta.ModelAliases, prevModel)
+			}
+			// A recipe that declares the attached judge's own model would make that report a
+			// self-judgment: refuse it before anything is saved.
+			if b.Judge != nil {
+				if err := validateJudgeReport(*b.Judge, b.Meta); err != nil {
+					return nil, http.StatusBadRequest, "recipe conflicts with the attached judge report: " + err.Error()
+				}
+			}
+			if err := s.opts.Store.SaveMeta(b.Dir, b.Meta); err != nil {
+				return nil, http.StatusInternalServerError, err.Error()
+			}
+			return map[string]any{
+				"ok":     true,
+				"run_id": runstore.PublicRunID(b.Meta),
+				"recipe": b.Meta.Recipe,
+			}, http.StatusOK, ""
+		}()
+		if msg != "" {
+			writeErr(w, code, msg)
 			return
 		}
-		// Pin the alias the run is published under before replacing the recipe: the
-		// derivation reads the declared models, so a new recipe could otherwise turn a
-		// published link into 404 and reveal the host-bearing raw ID.
-		prevModel := b.Meta.PublicModel()
-		if prevPub := runstore.PublicRunID(b.Meta); prevPub != b.Meta.ID && strings.TrimSpace(b.Meta.PublicID) == "" {
-			b.Meta.PublicID = prevPub
-		}
-		b.Meta.Recipe = &rec
-		// Sanitize with the run's full locality (including the new recipe's GPUs) so a
-		// private host prefix in the declared model is never stored or returned.
-		b.Meta.Recipe = runstore.SanitizeMetaForPublic(b.Meta).Recipe
-		if strings.TrimSpace(rec.HardwareGPUs) != "" {
-			b.Meta.Hardware.GPU = strings.TrimSpace(rec.HardwareGPUs)
-			if rec.HardwareVRAMGiB > 0 {
-				b.Meta.Hardware.GPUVRAM = fmt.Sprintf("%d GiB", rec.HardwareVRAMGiB)
-			}
-		}
-		// The run keeps every identity it was known by, so a judge attached now or later is
-		// compared against the model it was evaluated as before this recipe, too.
-		if newModel := b.Meta.PublicModel(); prevModel != newModel && prevModel != "" && prevModel != "default" {
-			b.Meta.ModelAliases = runstore.AddModelAliases(b.Meta.ModelAliases, prevModel)
-		}
-		// A recipe that declares the attached judge's own model would make that report a
-		// self-judgment: refuse it before anything is saved.
-		if b.Judge != nil {
-			if err := validateJudgeReport(*b.Judge, b.Meta); err != nil {
-				writeErr(w, http.StatusBadRequest, "recipe conflicts with the attached judge report: "+err.Error())
-				return
-			}
-		}
-		if err := s.opts.Store.SaveMeta(b.Dir, b.Meta); err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":     true,
-			"run_id": runstore.PublicRunID(b.Meta),
-			"recipe": b.Meta.Recipe,
-		})
+		writeJSON(w, code, resp)
 		return
 	}
 	if strings.HasSuffix(rest, "/judge") {
@@ -3231,34 +3246,40 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		s.patchMu.Lock()
-		defer s.patchMu.Unlock()
-		b, err := s.loadRun(runID)
-		if err != nil {
-			writeErr(w, http.StatusNotFound, err.Error())
+		// The shape was validated above; under the lock only the stored-state independence
+		// check runs, and the response is written after the lock is released.
+		resp, code, msg := func() (map[string]any, int, string) {
+			s.patchMu.Lock()
+			defer s.patchMu.Unlock()
+			b, err := s.loadRun(runID)
+			if err != nil {
+				return nil, http.StatusNotFound, err.Error()
+			}
+			if err := validateJudgeIndependence(jr, b.Meta); err != nil {
+				return nil, http.StatusBadRequest, err.Error()
+			}
+			jr.RunID = b.Meta.ID
+			if jr.JudgedAt.IsZero() {
+				jr.JudgedAt = time.Now().UTC()
+			}
+			if err := s.opts.Store.SaveJudge(b.Dir, jr); err != nil {
+				return nil, http.StatusInternalServerError, err.Error()
+			}
+			// The stored report keeps the raw run ID; the response projects the public one.
+			pubID := runstore.PublicRunID(b.Meta)
+			jrOut := jr
+			jrOut.RunID = pubID
+			return map[string]any{
+				"ok":     true,
+				"run_id": pubID,
+				"judge":  jrOut,
+			}, http.StatusOK, ""
+		}()
+		if msg != "" {
+			writeErr(w, code, msg)
 			return
 		}
-		if err := validateJudgeReport(jr, b.Meta); err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		jr.RunID = b.Meta.ID
-		if jr.JudgedAt.IsZero() {
-			jr.JudgedAt = time.Now().UTC()
-		}
-		if err := s.opts.Store.SaveJudge(b.Dir, jr); err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		// The stored report keeps the raw run ID; the response projects the public one.
-		pubID := runstore.PublicRunID(b.Meta)
-		jrOut := jr
-		jrOut.RunID = pubID
-		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":     true,
-			"run_id": pubID,
-			"judge":  jrOut,
-		})
+		writeJSON(w, code, resp)
 		return
 	}
 	if r.Method != http.MethodPost {
