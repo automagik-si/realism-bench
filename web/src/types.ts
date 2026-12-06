@@ -288,6 +288,7 @@ export interface SceneScore {
   label: string;
   tier?: string;
   completed: boolean;
+  evaluated?: boolean;
   score: number;
   score_human: number;
   score_craft?: number;

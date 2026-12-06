@@ -1265,12 +1265,16 @@ func TestTasksEndpointSuiteFilter(t *testing.T) {
 	for i := 0; i < 3; i++ {
 		seedSuiteRun(t, st, task, "1.0", "Qwen/Qwen4-35B-A3B", nil, nil, runstore.EvalReport{Passed: true})
 	}
-	for i, suite := range []string{"2.0", "1.0"} {
-		rtDir := filepath.Join(st.RealTakesDir(), "take-"+suite)
+	// A custom (non-catalog) task with only a 1.0 run and only a 2.0 real take.
+	const custom = "zz-custom-scene"
+	seedSuiteRun(t, st, custom, "1.0", "Qwen/Qwen4-35B-A3B", nil, nil, runstore.EvalReport{Passed: true})
+	takes := []struct{ id, suite, task string }{{"take-2.0", "2.0", task}, {"take-1.0", "1.0", task}, {"take-custom", "2.0", custom}}
+	for i, tk := range takes {
+		rtDir := filepath.Join(st.RealTakesDir(), tk.id)
 		if err := os.MkdirAll(rtDir, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		take, _ := json.Marshal(runstore.RealTake{ID: "take-" + suite, SuiteVersion: suite, Task: task, VideoFile: "take.mp4", AddedAt: time.Now().UTC().Add(time.Duration(i) * time.Second)})
+		take, _ := json.Marshal(runstore.RealTake{ID: tk.id, SuiteVersion: tk.suite, Task: tk.task, VideoFile: "take.mp4", AddedAt: time.Now().UTC().Add(time.Duration(i) * time.Second)})
 		if err := os.WriteFile(filepath.Join(rtDir, "take.json"), take, 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -1284,21 +1288,27 @@ func TestTasksEndpointSuiteFilter(t *testing.T) {
 	type tasksResp struct {
 		SuiteVersion string `json:"suite_version"`
 		Tasks        []struct {
-			ID        string `json:"id"`
-			Runs      int    `json:"runs"`
-			RealTakes int    `json:"real_takes"`
+			ID           string `json:"id"`
+			Kind         string `json:"kind"`
+			SuiteVersion string `json:"suite_version"`
+			Runs         int    `json:"runs"`
+			RealTakes    int    `json:"real_takes"`
 		} `json:"tasks"`
 	}
 	cases := []struct {
-		query     string
-		wantSuite string
-		wantRuns  int
-		wantTakes int
+		query           string
+		wantSuite       string
+		wantRuns        int
+		wantTakes       int
+		wantCustom      bool
+		wantCustomSuite string
+		wantCustomRuns  int
+		wantCustomTakes int
 	}{
-		{"", "2.0", 2, 1},
-		{"?suite=2.0", "2.0", 2, 1},
-		{"?suite=1.0", "1.0", 3, 1},
-		{"?suite=all", "all", 5, 2},
+		{"", "2.0", 2, 1, true, "2.0", 0, 1},
+		{"?suite=2.0", "2.0", 2, 1, true, "2.0", 0, 1},
+		{"?suite=1.0", "1.0", 3, 1, true, "1.0", 1, 0},
+		{"?suite=all", "all", 5, 2, true, "1.0", 1, 1},
 	}
 	for _, tc := range cases {
 		resp, err := http.Get(ts.URL + "/api/v1/tasks" + tc.query)
@@ -1313,8 +1323,21 @@ func TestTasksEndpointSuiteFilter(t *testing.T) {
 		if got.SuiteVersion != tc.wantSuite {
 			t.Fatalf("tasks%s: suite_version = %q, want %q", tc.query, got.SuiteVersion, tc.wantSuite)
 		}
-		found := false
+		found, foundCustom := false, false
 		for _, it := range got.Tasks {
+			if it.ID == custom {
+				foundCustom = true
+				if it.Kind != "custom" || it.SuiteVersion != tc.wantCustomSuite || it.Runs != tc.wantCustomRuns || it.RealTakes != tc.wantCustomTakes {
+					t.Fatalf("tasks%s: custom %+v, want suite=%q runs=%d real_takes=%d", tc.query, it, tc.wantCustomSuite, tc.wantCustomRuns, tc.wantCustomTakes)
+				}
+				continue
+			}
+			if it.Kind == "custom" {
+				continue
+			}
+			if it.SuiteVersion != tc.wantSuite {
+				t.Fatalf("tasks%s: item %s suite_version = %q, want %q", tc.query, it.ID, it.SuiteVersion, tc.wantSuite)
+			}
 			if it.ID != task {
 				continue
 			}
@@ -1325,6 +1348,9 @@ func TestTasksEndpointSuiteFilter(t *testing.T) {
 		}
 		if !found {
 			t.Fatalf("tasks%s: task %s missing from %+v", tc.query, task, got.Tasks)
+		}
+		if foundCustom != tc.wantCustom {
+			t.Fatalf("tasks%s: custom task present=%v, want %v (%+v)", tc.query, foundCustom, tc.wantCustom, got.Tasks)
 		}
 	}
 }
@@ -1437,5 +1463,112 @@ func TestSceneScoreFailureReason(t *testing.T) {
 	}
 	if !seen[failID] || !seen[passID] {
 		t.Fatalf("expected scene scores for both runs, got %+v", lb.Rows)
+	}
+}
+
+func TestLeaderboardModelFilterMatchesPublicModel(t *testing.T) {
+	st, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt := true
+	usage := &runstore.UsageInfo{IsLocal: true}
+	pass := runstore.EvalReport{Passed: true, AvgFPS: 60, Realtime: &rt}
+	swarm := &runstore.RecipeInfo{ID: "qwen4/alex-swarm", Model: "Qwen/Qwen4-35B-A3B", Engine: "Strata"}
+	seedSuiteRun(t, st, "r-rain-window", "2.0", "local/alex-swarm", swarm, usage, pass)
+	seedSuiteRun(t, st, "r-rain-window", "2.0", "deepseek/deepseek-flash", nil, nil, pass)
+
+	srv := server.New(server.Options{Store: st})
+	defer srv.Close()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	for _, q := range []string{"Qwen/Qwen4-35B-A3B", "alex-swarm"} {
+		resp, err := http.Get(ts.URL + "/api/v1/leaderboard?suite=2.0&model=" + q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var lb struct {
+			Rows []server.LeaderboardRow `json:"rows"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&lb); err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		n := 0
+		for _, row := range lb.Rows {
+			if row.IsReality {
+				continue
+			}
+			n++
+			if row.Model != "Qwen/Qwen4-35B-A3B" || row.Recipe == nil || row.Recipe.ID != swarm.ID {
+				t.Fatalf("model=%s: unexpected row model=%q recipe=%+v", q, row.Model, row.Recipe)
+			}
+		}
+		if n != 1 {
+			t.Fatalf("model=%s: expected exactly the recipe row, got %d rows: %+v", q, n, lb.Rows)
+		}
+	}
+}
+
+func TestSceneScoreFailureReasonScrubsPaths(t *testing.T) {
+	st, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	reasons := map[string]string{
+		"deepseek/deepseek-flash": "open /home/alice/.realism-bench/runs/r-rain-window/run-1/realism.json: no such file or directory",
+		"openai/gpt-6.2-sol":      "build failed: ENOENT: no such file or directory, open '/Users/bob/workspace/acme-game/dist/index.html'",
+		"google/gemini-4-pro":     `build failed in C:\Users\carol\workspace\scene\dist: exit 1 (log ~/build.log, tmp /tmp/vite-123/out.js)`,
+	}
+	ids := map[string]string{}
+	for model, reason := range reasons {
+		ids[seedSuiteRun(t, st, "r-rain-window", "2.0", model, nil, nil, runstore.EvalReport{Passed: false, FailureReason: reason})] = model
+	}
+
+	srv := server.New(server.Options{Store: st})
+	defer srv.Close()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	resp, err := http.Get(ts.URL + "/api/v1/leaderboard?suite=2.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lb struct {
+		Rows []server.LeaderboardRow `json:"rows"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&lb); err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+
+	forbidden := []string{"alice", "bob", "carol", "/home", "/Users", "Users", "workspace", ".realism-bench", "acme-game", "/tmp", "build.log", `C:\`}
+	seen := 0
+	for _, row := range lb.Rows {
+		for _, ss := range row.SceneScores {
+			model, ok := ids[ss.RunID]
+			if !ok {
+				continue
+			}
+			seen++
+			if model == "deepseek/deepseek-flash" && ss.FailureReason != "open <path>: no such file or directory" {
+				t.Fatalf("missing-config reason = %q", ss.FailureReason)
+			}
+			if !ss.Evaluated || ss.Passed {
+				t.Fatalf("expected evaluated failing scene, got %+v", ss)
+			}
+			if !strings.Contains(ss.FailureReason, "<path>") {
+				t.Fatalf("expected <path> placeholder in %q", ss.FailureReason)
+			}
+			for _, f := range forbidden {
+				if strings.Contains(ss.FailureReason, f) {
+					t.Fatalf("failure_reason leaks %q: %q", f, ss.FailureReason)
+				}
+			}
+		}
+	}
+	if seen != len(ids) {
+		t.Fatalf("expected %d failing scenes, saw %d", len(ids), seen)
 	}
 }

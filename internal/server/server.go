@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -175,7 +176,11 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 	inSuite := func(v string) bool {
 		return suiteFilter == "all" || v == suiteFilter
 	}
-	list, _ := tasks.List()
+	catalogSuite := suiteFilter
+	if suiteFilter == "all" {
+		catalogSuite = tasks.SuiteVersionV2
+	}
+	list, _ := tasks.ListForSuite(catalogSuite)
 	runs, _ := s.opts.Store.List("")
 	realTakes, _ := s.opts.Store.ListRealTakes("")
 	counts := map[string]int{}
@@ -195,6 +200,9 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		realCounts[rt.Task]++
+		if _, ok := customSuite[rt.Task]; !ok {
+			customSuite[rt.Task] = rt.SuiteVersion
+		}
 	}
 	type item struct {
 		ID           string  `json:"id"`
@@ -212,11 +220,15 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 	var out []item
 	for _, t := range list {
 		seen[t.ID] = true
+		itemSuite := t.SuiteVersion
+		if suiteFilter == "all" {
+			itemSuite = "all"
+		}
 		it := item{
 			ID:           t.ID,
 			Title:        t.Title,
 			Kind:         t.Kind,
-			SuiteVersion: t.SuiteVersion,
+			SuiteVersion: itemSuite,
 			Summary:      t.Summary,
 			Runs:         counts[t.ID],
 			RealTakes:    realCounts[t.ID],
@@ -228,10 +240,27 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 		}
 		out = append(out, it)
 	}
-	for id, c := range counts {
+	// Custom (non-catalog) tasks come from the union of in-suite runs and real takes.
+	var customIDs []string
+	for id := range counts {
 		if !seen[id] {
-			out = append(out, item{ID: id, Title: id, Kind: "custom", SuiteVersion: customSuite[id], Runs: c, RealTakes: realCounts[id]})
+			seen[id] = true
+			customIDs = append(customIDs, id)
 		}
+	}
+	for id := range realCounts {
+		if !seen[id] {
+			seen[id] = true
+			customIDs = append(customIDs, id)
+		}
+	}
+	sort.Strings(customIDs)
+	for _, id := range customIDs {
+		sv := customSuite[id]
+		if sv == "" && suiteFilter != "all" {
+			sv = suiteFilter
+		}
+		out = append(out, item{ID: id, Title: id, Kind: "custom", SuiteVersion: sv, Runs: counts[id], RealTakes: realCounts[id]})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"suite_version": suiteFilter,
@@ -685,6 +714,7 @@ type SceneScore struct {
 	Label                string  `json:"label"`
 	Tier                 string  `json:"tier,omitempty"`
 	Completed            bool    `json:"completed"`
+	Evaluated            bool    `json:"evaluated,omitempty"`
 	Score                int     `json:"score"`
 	ScoreHuman           int     `json:"score_human"`
 	ScoreCraft           int     `json:"score_craft"`
@@ -715,10 +745,24 @@ type SceneScore struct {
 // maxFailureReasonLen caps SceneScore.FailureReason so scene-chip tooltips stay readable.
 const maxFailureReasonLen = 140
 
-// summarizeFailureReason collapses an eval failure reason to a single line of at most
-// maxFailureReasonLen runes, ending in an ellipsis when it had to be cut.
+// failurePathPatterns match absolute filesystem paths (Unix roots, home-relative and
+// Windows drive paths) so public failure reasons never disclose account, home or workspace
+// directories. Unix patterns keep the preceding boundary character in group 1.
+var (
+	unixPathPattern    = regexp.MustCompile(`(^|[^\w./~-])(?:/(?:home|Users|tmp|var|opt|root|private|mnt|srv|usr|etc|run|data|workspace|Volumes)(?:/[^\s"'<>|:;,()\[\]]*|\b)|~/[^\s"'<>|:;,()\[\]]*)`)
+	windowsPathPattern = regexp.MustCompile(`\b[A-Za-z]:[\\/][^\s"'<>|:;,()\[\]]*`)
+)
+
+// scrubFailurePaths replaces absolute filesystem paths in an eval failure reason with "<path>".
+func scrubFailurePaths(reason string) string {
+	reason = windowsPathPattern.ReplaceAllString(reason, "<path>")
+	return unixPathPattern.ReplaceAllString(reason, "${1}<path>")
+}
+
+// summarizeFailureReason scrubs filesystem paths from an eval failure reason, then collapses
+// it to a single line of at most maxFailureReasonLen runes, ending in an ellipsis when cut.
 func summarizeFailureReason(reason string) string {
-	line := strings.Join(strings.Fields(reason), " ")
+	line := strings.Join(strings.Fields(scrubFailurePaths(reason)), " ")
 	runes := []rune(line)
 	if len(runes) <= maxFailureReasonLen {
 		return line
@@ -887,7 +931,8 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 		if userFilter != "" && !strings.Contains(strings.ToLower(b.Meta.User), userFilter) {
 			continue
 		}
-		if modelFilter != "" && !strings.Contains(strings.ToLower(b.Meta.Model), modelFilter) {
+		if modelFilter != "" && !strings.Contains(strings.ToLower(b.Meta.Model), modelFilter) &&
+			!strings.Contains(strings.ToLower(b.Meta.PublicModel()), modelFilter) {
 			continue
 		}
 		if realtimeOnly && (b.Eval == nil || b.Eval.Realtime == nil || !*b.Eval.Realtime) {
@@ -1489,6 +1534,7 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 						sceneV2 = true
 					}
 					ss.RunID = sa.bestRun.Meta.ID
+					ss.Evaluated = sa.bestRun.Eval != nil
 					ss.WallS = sa.bestRun.Meta.WallSeconds
 					if ss.WallS > 0 {
 						bestWallSum += ss.WallS

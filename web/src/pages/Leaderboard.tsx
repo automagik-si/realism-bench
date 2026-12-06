@@ -381,16 +381,19 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
                                 ? "reality"
                                 : !sc.completed
                                   ? "missing"
-                                  : sc.passed
-                                    ? "done"
-                                    : "fail";
+                                  : !sc.evaluated
+                                    ? "pending"
+                                    : sc.passed
+                                      ? "done"
+                                      : "fail";
                               const tipParts = [sceneFriendlyName(sc.id)];
                               if (sc.completed) {
                                 tipParts.push(`${sc.score.toLocaleString()} pts`);
                                 if ((sc.judge_score ?? 0) > 0) tipParts.push(`Rubric ${sc.judge_score!.toFixed(1)}/100`);
                                 if (sc.avg_fps) tipParts.push(`${Math.round(sc.avg_fps)} fps`);
                                 if (sc.wall_s) tipParts.push(formatMinutes(sc.wall_s));
-                                if (!sc.passed) tipParts.push(sc.failure_reason ? `Failed: ${sc.failure_reason}` : "Failed checks");
+                                if (!sc.evaluated) tipParts.push("Pending evaluation");
+                                else if (!sc.passed) tipParts.push(sc.failure_reason ? `Failed: ${sc.failure_reason}` : "Failed checks");
                               } else {
                                 tipParts.push("not tested yet");
                               }

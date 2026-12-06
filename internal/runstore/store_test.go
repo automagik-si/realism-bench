@@ -70,6 +70,34 @@ func TestCanonicalModelStripsPrivateHostPrefixes(t *testing.T) {
 			want:    "Qwen/Qwen4-35B-A3B",
 		},
 		{
+			name:    "local recipe model with two segment private prefix stripped",
+			model:   "local/alex-swarm",
+			recipe:  &RecipeInfo{ID: "rack/weights", Model: "internal-rack/Weights"},
+			isLocal: true,
+			want:    "local/Weights",
+		},
+		{
+			name:    "local recipe model with three segment private prefix stripped",
+			model:   "local/alex-swarm",
+			recipe:  &RecipeInfo{ID: "rack/weights", Model: "internal-rack/acme/Weights"},
+			isLocal: true,
+			want:    "acme/Weights",
+		},
+		{
+			name:    "local recipe model with public org prefix preserved",
+			model:   "local/alex-swarm",
+			recipe:  &RecipeInfo{ID: "qwen4/strata", Model: "Qwen/Qwen4-35B-A3B"},
+			isLocal: true,
+			want:    "Qwen/Qwen4-35B-A3B",
+		},
+		{
+			name:    "local recipe model with meta-llama prefix preserved",
+			model:   "local/llama-route",
+			recipe:  &RecipeInfo{ID: "llama/strata", Model: "meta-llama/Llama-5-70B"},
+			isLocal: true,
+			want:    "meta-llama/Llama-5-70B",
+		},
+		{
 			name:    "recipe with blank model falls back to run model",
 			model:   "local/alex-swarm",
 			recipe:  &RecipeInfo{ID: "qwen4/alex-swarm", Model: "   "},
@@ -139,5 +167,36 @@ func TestSanitizeMetaAndRunDirHostNeutral(t *testing.T) {
 	}
 	if strings.Contains(raw.SystemKey(), "privatebox") {
 		t.Fatalf("SystemKey leaked private host prefix: %q", raw.SystemKey())
+	}
+}
+
+func TestSanitizeMetaForPublicSanitizesNestedRecipeModel(t *testing.T) {
+	cases := []struct {
+		name   string
+		recipe string
+		want   string
+	}{
+		{"two segment private prefix", "internal-rack/Weights", "local/Weights"},
+		{"three segment private prefix", "internal-rack/acme/Weights", "acme/Weights"},
+		{"public org prefix", "Qwen/Qwen4-35B-A3B", "Qwen/Qwen4-35B-A3B"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := &RecipeInfo{ID: "rack/weights", Model: tc.recipe, HardwareGPUs: "1x GPU"}
+			raw := RunMeta{ID: "r1", Model: "local/alex-swarm", Recipe: rec}
+			pub := SanitizeMetaForPublic(raw)
+			if pub.Recipe == nil || pub.Recipe.Model != tc.want {
+				t.Fatalf("recipe.model = %+v, want %q", pub.Recipe, tc.want)
+			}
+			if pub.Model != tc.want {
+				t.Fatalf("model = %q, want %q", pub.Model, tc.want)
+			}
+			if rec.Model != tc.recipe {
+				t.Fatalf("SanitizeMetaForPublic mutated the caller's recipe: %q", rec.Model)
+			}
+			if strings.Contains(pub.Recipe.Model, "internal-rack") {
+				t.Fatalf("private host prefix leaked into recipe.model: %q", pub.Recipe.Model)
+			}
+		})
 	}
 }

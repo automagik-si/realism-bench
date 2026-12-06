@@ -164,7 +164,7 @@ func CanonicalModel(model string, recipe *RecipeInfo, isLocal bool) string {
 	// own model string is often a LiteLLM route alias (e.g. "local/alex-swarm") that says
 	// nothing about the weights served behind it.
 	if recipe != nil && strings.TrimSpace(recipe.Model) != "" {
-		return CanonicalModel(recipe.Model, nil, false)
+		return CanonicalModel(recipe.Model, nil, isLocal)
 	}
 
 	m := strings.Trim(strings.TrimSpace(model), "/")
@@ -215,8 +215,14 @@ func (m RunMeta) PublicModel() string {
 // SanitizeMetaForPublic returns a copy of RunMeta safe for public storage and HTTP APIs:
 // private local host aliases are stripped from Model and local CLI invocations are omitted from Command.
 func SanitizeMetaForPublic(m RunMeta) RunMeta {
+	isLocal := m.isLocalMeta()
 	m.Model = m.PublicModel()
 	m.Command = ""
+	if m.Recipe != nil && m.Recipe.Model != "" {
+		recCopy := *m.Recipe
+		recCopy.Model = CanonicalModel(recCopy.Model, nil, isLocal)
+		m.Recipe = &recCopy
+	}
 	return m
 }
 
