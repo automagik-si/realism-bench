@@ -7,6 +7,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -530,5 +531,507 @@ func TestLocalViewModeStillServesFailedRunsWithSanitizedFailureReason(t *testing
 	// Media is served in local view mode
 	if code, body := httpDo(t, http.MethodGet, ts.URL+"/media/"+failID+"/showcase.mp4", ""); code != http.StatusOK {
 		t.Fatalf("local view media status=%d body=%s, want 200", code, body)
+	}
+}
+
+type multipartField struct {
+	name  string
+	value string
+}
+
+func postMultipartWithQuery(t *testing.T, ts *httptest.Server, rawQuery string, fields []multipartField) (int, string) {
+	t.Helper()
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	for _, f := range fields {
+		if err := mw.WriteField(f.name, f.value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := mw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	endpoint := ts.URL + "/api/v1/submissions"
+	if rawQuery != "" {
+		endpoint += "?" + rawQuery
+	}
+	resp, err := http.Post(endpoint, mw.FormDataContentType(), &body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(raw)
+}
+
+func TestSubmitRejectsDuplicateAndQueryStringEvalAndMeta(t *testing.T) {
+	st, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := server.New(server.Options{Store: st, AllowSubmit: true})
+	defer srv.Close()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	validMeta := runstore.RunMeta{
+		Task:         "r-rain-window",
+		SuiteVersion: "2.0",
+		User:         "demo",
+		Harness:      "omp",
+		Model:        "Qwen/Qwen4-35B-A3B",
+		StartedAt:    time.Now().UTC(),
+		EndedAt:      time.Now().UTC(),
+	}
+	validMetaJSON, _ := json.Marshal(validMeta)
+	passEvalQuery := "eval=" + url.QueryEscape(`{"passed":true}`)
+	metaQuery := "meta=" + url.QueryEscape(string(validMetaJSON))
+
+	cases := []struct {
+		name     string
+		query    string
+		fields   []multipartField
+		wantCode int
+	}{
+		{
+			name: "duplicate multipart eval failing then passing",
+			fields: []multipartField{
+				{"meta", string(validMetaJSON)},
+				{"eval", `{"passed":false}`},
+				{"eval", `{"passed":true}`},
+			},
+			wantCode: http.StatusUnprocessableEntity,
+		},
+		{
+			name: "duplicate multipart eval passing then failing",
+			fields: []multipartField{
+				{"meta", string(validMetaJSON)},
+				{"eval", `{"passed":true}`},
+				{"eval", `{"passed":false}`},
+			},
+			wantCode: http.StatusUnprocessableEntity,
+		},
+		{
+			name:  "query eval with missing multipart eval",
+			query: passEvalQuery,
+			fields: []multipartField{
+				{"meta", string(validMetaJSON)},
+			},
+			wantCode: http.StatusUnprocessableEntity,
+		},
+		{
+			name:  "query eval with failing multipart eval",
+			query: passEvalQuery,
+			fields: []multipartField{
+				{"meta", string(validMetaJSON)},
+				{"eval", `{"passed":false}`},
+			},
+			wantCode: http.StatusUnprocessableEntity,
+		},
+		{
+			name:  "query eval alongside valid multipart eval",
+			query: passEvalQuery,
+			fields: []multipartField{
+				{"meta", string(validMetaJSON)},
+				{"eval", `{"passed":true}`},
+			},
+			wantCode: http.StatusUnprocessableEntity,
+		},
+		{
+			name: "trailing JSON in eval field",
+			fields: []multipartField{
+				{"meta", string(validMetaJSON)},
+				{"eval", `{"passed":true}{"passed":false}`},
+			},
+			wantCode: http.StatusUnprocessableEntity,
+		},
+		{
+			name:  "query meta with valid multipart meta",
+			query: metaQuery,
+			fields: []multipartField{
+				{"meta", string(validMetaJSON)},
+				{"eval", `{"passed":true}`},
+			},
+			wantCode: http.StatusBadRequest,
+		},
+		{
+			name: "duplicate multipart meta",
+			fields: []multipartField{
+				{"meta", string(validMetaJSON)},
+				{"meta", string(validMetaJSON)},
+				{"eval", `{"passed":true}`},
+			},
+			wantCode: http.StatusBadRequest,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			code, body := postMultipartWithQuery(t, ts, tc.query, tc.fields)
+			if code != tc.wantCode {
+				t.Fatalf("status=%d body=%s, want %d", code, body, tc.wantCode)
+			}
+			if n := countRunDirs(t, st); n != 0 {
+				t.Fatalf("rejected submission left %d run directories on disk", n)
+			}
+		})
+	}
+}
+
+func TestPatchRecipeRejectsPlaceholderModelsWithoutMutatingMeta(t *testing.T) {
+	st, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	passID, _, _, _ := seedValidRunsFixture(t, st)
+	srv := server.New(server.Options{Store: st, AllowSubmit: true, ValidRunsOnly: true})
+	defer srv.Close()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	runDir, err := st.RunDir(passID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	metaBefore, err := os.ReadFile(filepath.Join(runDir, "meta.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	badPayloads := []string{
+		`{"id":"r/bad","model":"default"}`,
+		`{"id":"r/bad","model":"local/n/a-high"}`,
+		`{"id":"r/bad","model":"n/a-fast"}`,
+		`{"id":"r/bad","model":"///"}`,
+	}
+	for _, payload := range badPayloads {
+		code, body := httpDo(t, http.MethodPatch, ts.URL+"/api/v1/submissions/"+passID+"/recipe", payload)
+		if code != http.StatusUnprocessableEntity {
+			t.Fatalf("PATCH %s: status=%d body=%s, want 422", payload, code, body)
+		}
+		if !strings.Contains(string(body), "placeholder") {
+			t.Fatalf("PATCH %s: unexpected body=%s", payload, body)
+		}
+		metaAfter, err := os.ReadFile(filepath.Join(runDir, "meta.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(metaAfter) != string(metaBefore) {
+			t.Fatalf("PATCH %s mutated meta.json on disk", payload)
+		}
+	}
+
+	// Concrete model recipe still succeeds.
+	code, body := httpDo(t, http.MethodPatch, ts.URL+"/api/v1/submissions/"+passID+"/recipe", `{"id":"r/ok","model":"Qwen/Qwen4-35B-A3B"}`)
+	if code != http.StatusOK {
+		t.Fatalf("valid recipe PATCH: status=%d body=%s, want 200", code, body)
+	}
+}
+
+func TestBlindArenaAndRealityVideoConfinement(t *testing.T) {
+	st, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt := true
+
+	// Seed a hidden failed run whose video must never be leaked via traversal or symlink.
+	secretID, secretDir, err := st.NewRunDir("r-rain-window", "claude", "claude-opus-4-6")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveMeta(secretDir, runstore.RunMeta{
+		ID: secretID, Task: "r-rain-window", SuiteVersion: "2.0", User: "demo", Harness: "claude", Model: "claude-opus-4-6",
+		StartedAt: time.Now().UTC(), EndedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveEval(secretDir, runstore.EvalReport{
+		RunID: secretID, Task: "r-rain-window", SuiteVersion: "2.0", Passed: false, VideoFile: "showcase.mp4",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	secretVideo := filepath.Join(secretDir, "showcase.mp4")
+	if err := os.WriteFile(secretVideo, []byte("SECRET-HIDDEN-VIDEO"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed passing run 1 with a traversal VideoFile pointing into secretDir.
+	travID, travDir, err := st.NewRunDir("r-rain-window", "omp", "Qwen/Qwen4-35B-A3B")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveMeta(travDir, runstore.RunMeta{
+		ID: travID, Task: "r-rain-window", SuiteVersion: "2.0", User: "demo", Harness: "omp", Model: "Qwen/Qwen4-35B-A3B",
+		StartedAt: time.Now().UTC(), EndedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	travRel := "../" + filepath.Base(secretDir) + "/showcase.mp4"
+	if err := st.SaveEval(travDir, runstore.EvalReport{
+		RunID: travID, Task: "r-rain-window", SuiteVersion: "2.0", Passed: true, AvgFPS: 60, Realtime: &rt,
+		VideoFile: travRel,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed passing run 2 with showcase.mp4 as a symlink to secretVideo.
+	symID, symDir, err := st.NewRunDir("r-rain-window", "codex", "gpt-5.4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveMeta(symDir, runstore.RunMeta{
+		ID: symID, Task: "r-rain-window", SuiteVersion: "2.0", User: "demo", Harness: "codex", Model: "gpt-5.4",
+		StartedAt: time.Now().UTC(), EndedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveEval(symDir, runstore.EvalReport{
+		RunID: symID, Task: "r-rain-window", SuiteVersion: "2.0", Passed: true, AvgFPS: 60, Realtime: &rt,
+		VideoFile: "showcase.mp4",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(secretVideo, filepath.Join(symDir, "showcase.mp4")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed a real take with a traversal VideoFile pointing outside real_takes.
+	badRTDir := filepath.Join(st.RealTakesDir(), "bad-take")
+	if err := os.MkdirAll(badRTDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	badRTJSON, _ := json.Marshal(runstore.RealTake{
+		ID: "bad-take", SuiteVersion: "2.0", Task: "r-rain-window",
+		VideoFile: "../../runs/" + secretID + "/showcase.mp4",
+		AddedAt:   time.Now().UTC(),
+	})
+	if err := os.WriteFile(filepath.Join(badRTDir, "take.json"), badRTJSON, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := server.New(server.Options{Store: st, ValidRunsOnly: true})
+	defer srv.Close()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// Neither /api/v1/arena/pair nor /api/v1/reality/next should admit traversal or symlink clips.
+	code, raw := httpDo(t, http.MethodGet, ts.URL+"/api/v1/arena/pair?suite=2.0", "")
+	if code != http.StatusOK {
+		t.Fatalf("arena pair status=%d body=%s", code, raw)
+	}
+	var pairResp struct {
+		Available  bool   `json:"available"`
+		TotalPairs int    `json:"total_pairs"`
+		PairID     string `json:"pair_id"`
+		SideA      struct {
+			VideoURL string `json:"video_url"`
+		} `json:"side_a"`
+		SideB struct {
+			VideoURL string `json:"video_url"`
+		} `json:"side_b"`
+	}
+	if err := json.Unmarshal(raw, &pairResp); err != nil {
+		t.Fatal(err)
+	}
+	if pairResp.Available || pairResp.TotalPairs != 0 {
+		t.Fatalf("traversal/symlink runs admitted into arena: %+v", pairResp)
+	}
+
+	code, raw = httpDo(t, http.MethodGet, ts.URL+"/api/v1/reality/next?suite=2.0", "")
+	if code != http.StatusOK {
+		t.Fatalf("reality next status=%d body=%s", code, raw)
+	}
+	var realResp struct {
+		Available   bool   `json:"available"`
+		TotalClips  int    `json:"total_clips"`
+		ChallengeID string `json:"challenge_id"`
+		VideoURL    string `json:"video_url"`
+	}
+	if err := json.Unmarshal(raw, &realResp); err != nil {
+		t.Fatal(err)
+	}
+	if realResp.Available || realResp.TotalClips != 0 {
+		t.Fatalf("traversal/symlink runs admitted into reality: %+v", realResp)
+	}
+
+	// Now seed two valid passing runs and test post-issue symlink swap on arena and reality video endpoints.
+	goodID1, goodDir1, err := st.NewRunDir("r-rain-window", "agy", "gemini-4-neon-high")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveMeta(goodDir1, runstore.RunMeta{
+		ID: goodID1, Task: "r-rain-window", SuiteVersion: "2.0", User: "demo", Harness: "agy", Model: "gemini-4-neon-high",
+		StartedAt: time.Now().UTC(), EndedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveEval(goodDir1, runstore.EvalReport{
+		RunID: goodID1, Task: "r-rain-window", SuiteVersion: "2.0", Passed: true, AvgFPS: 60, Realtime: &rt,
+		VideoFile: "showcase.mp4",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(goodDir1, "showcase.mp4"), []byte("GOOD-VIDEO-1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	goodID2, goodDir2, err := st.NewRunDir("r-rain-window", "dsh", "deepseek/deepseek-r2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveMeta(goodDir2, runstore.RunMeta{
+		ID: goodID2, Task: "r-rain-window", SuiteVersion: "2.0", User: "demo", Harness: "dsh", Model: "deepseek/deepseek-r2",
+		StartedAt: time.Now().UTC(), EndedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveEval(goodDir2, runstore.EvalReport{
+		RunID: goodID2, Task: "r-rain-window", SuiteVersion: "2.0", Passed: true, AvgFPS: 59, Realtime: &rt,
+		VideoFile: "showcase.mp4",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(goodDir2, "showcase.mp4"), []byte("GOOD-VIDEO-2"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Issue a blind pair and a reality challenge while both files are regular files.
+	code, raw = httpDo(t, http.MethodGet, ts.URL+"/api/v1/arena/pair?suite=2.0", "")
+	if code != http.StatusOK {
+		t.Fatalf("valid arena pair status=%d body=%s", code, raw)
+	}
+	pairResp = struct {
+		Available  bool   `json:"available"`
+		TotalPairs int    `json:"total_pairs"`
+		PairID     string `json:"pair_id"`
+		SideA      struct {
+			VideoURL string `json:"video_url"`
+		} `json:"side_a"`
+		SideB struct {
+			VideoURL string `json:"video_url"`
+		} `json:"side_b"`
+	}{}
+	if err := json.Unmarshal(raw, &pairResp); err != nil || !pairResp.Available || pairResp.TotalPairs != 1 {
+		t.Fatalf("expected 1 valid arena pair, got %+v err=%v", pairResp, err)
+	}
+
+	// Verify response headers on valid blind video stream.
+	resp, err := http.Get(ts.URL + pairResp.SideA.VideoURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("valid arena video status=%d, want 200", resp.StatusCode)
+	}
+	if got := resp.Header.Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("arena video Cache-Control=%q, want no-store", got)
+	}
+	if got := resp.Header.Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Fatalf("arena video X-Content-Type-Options=%q, want nosniff", got)
+	}
+	if got := resp.Header.Get("Last-Modified"); got != "" {
+		t.Fatalf("arena video leaked Last-Modified=%q", got)
+	}
+
+	code, raw = httpDo(t, http.MethodGet, ts.URL+"/api/v1/reality/next?suite=2.0", "")
+	if code != http.StatusOK {
+		t.Fatalf("valid reality next status=%d body=%s", code, raw)
+	}
+	realResp = struct {
+		Available   bool   `json:"available"`
+		TotalClips  int    `json:"total_clips"`
+		ChallengeID string `json:"challenge_id"`
+		VideoURL    string `json:"video_url"`
+	}{}
+	if err := json.Unmarshal(raw, &realResp); err != nil || !realResp.Available || realResp.TotalClips != 2 {
+		t.Fatalf("expected 2 valid reality clips, got %+v err=%v", realResp, err)
+	}
+
+	// Swap BOTH good runs' showcase.mp4 to symlinks pointing to secretVideo AFTER issuance.
+	for _, dir := range []string{goodDir1, goodDir2} {
+		vp := filepath.Join(dir, "showcase.mp4")
+		if err := os.Remove(vp); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(secretVideo, vp); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, u := range []string{pairResp.SideA.VideoURL, pairResp.SideB.VideoURL, realResp.VideoURL} {
+		code, body := httpDo(t, http.MethodGet, ts.URL+u, "")
+		if code != http.StatusNotFound {
+			t.Fatalf("post-swap GET %s: status=%d body=%q, want 404", u, code, string(body))
+		}
+		if strings.Contains(string(body), "SECRET-HIDDEN-VIDEO") {
+			t.Fatalf("post-swap GET %s leaked secret video bytes", u)
+		}
+	}
+}
+
+func TestPreviewReturns404ForHiddenRawAndPublicIDsWhenValidRunsOnly(t *testing.T) {
+	st, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	passID, _, _, _ := seedValidRunsFixture(t, st)
+
+	// Seed a hidden failed run with a host-bearing raw ID so rawID != PublicRunID(meta).
+	rawID := "r-glass-counter/20261205-223208_manual_test-rack-weights"
+	hiddenDir := filepath.Join(st.RunsDir(), "r-glass-counter", "20261205-223208_manual_test-rack-weights")
+	if err := os.MkdirAll(hiddenDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	hiddenMeta := runstore.RunMeta{
+		ID:           rawID,
+		Task:         "r-glass-counter",
+		SuiteVersion: "2.0",
+		User:         "demo",
+		Harness:      "manual",
+		Model:        "test-rack/Weights",
+		IsLocal:      true,
+		StartedAt:    time.Now().UTC(),
+		EndedAt:      time.Now().UTC(),
+	}
+	if err := st.SaveMeta(hiddenDir, hiddenMeta); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveEval(hiddenDir, runstore.EvalReport{
+		RunID: rawID, Task: "r-glass-counter", SuiteVersion: "2.0", Passed: false, FailureReason: "blank",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pubID := runstore.PublicRunID(hiddenMeta)
+	if pubID == rawID {
+		t.Fatalf("expected masked public ID to differ from raw ID %q", rawID)
+	}
+
+	srv := server.New(server.Options{
+		Store:         st,
+		EnableLive:    false,
+		ValidRunsOnly: true,
+	})
+	defer srv.Close()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	for _, id := range []string{rawID, pubID, "r-glass-counter/nonexistent-run"} {
+		for _, method := range []string{http.MethodGet, http.MethodPost} {
+			code, body := httpDo(t, method, ts.URL+"/api/v1/preview/"+id, "")
+			if code != http.StatusNotFound {
+				t.Fatalf("%s /api/v1/preview/%s: status=%d body=%s, want 404", method, id, code, body)
+			}
+		}
+	}
+
+	// Visible passing run still hits EnableLive=false -> 403 on POST (and 405 on GET).
+	if code, body := httpDo(t, http.MethodPost, ts.URL+"/api/v1/preview/"+passID, ""); code != http.StatusForbidden {
+		t.Fatalf("POST /api/v1/preview/%s: status=%d body=%s, want 403", passID, code, body)
+	}
+	if code, body := httpDo(t, http.MethodGet, ts.URL+"/api/v1/preview/"+passID, ""); code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET /api/v1/preview/%s: status=%d body=%s, want 405", passID, code, body)
 	}
 }

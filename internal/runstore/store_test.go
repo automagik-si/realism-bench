@@ -1059,3 +1059,47 @@ func TestReadJSONLHandlesHugeAndUnterminatedLines(t *testing.T) {
 		t.Fatalf("a missing ledger is empty: %v %v", votes, err)
 	}
 }
+
+func TestIsPlaceholderModelEffortSuffixOrder(t *testing.T) {
+	placeholders := []string{
+		"",
+		"   ",
+		"///",
+		"default",
+		"DEFAULT",
+		"local/default",
+		"openai/default-high",
+		"unknown",
+		"local/unknown-medium",
+		"none",
+		"null",
+		"n/a",
+		"N/A",
+		"local/n/a",
+		"local/n/a-high",
+		"n/a-fast",
+		"local/n/a-ultra-fast",
+		"host/local/N/A-max",
+		"provider/n/a-minimal",
+		"provider/n/a-xhigh",
+	}
+	for _, m := range placeholders {
+		if !IsPlaceholderModel(m) {
+			t.Errorf("IsPlaceholderModel(%q) = false, want true", m)
+		}
+	}
+
+	concrete := []string{
+		"Qwen/Qwen4-35B-A3B",
+		"Qwen/Qwen4-35B-A3B-high",
+		"claude-opus-4-6-fast",
+		"openai/gpt-5.4-xhigh",
+		"local/banana-high",
+		"n/a-model",
+	}
+	for _, m := range concrete {
+		if IsPlaceholderModel(m) {
+			t.Errorf("IsPlaceholderModel(%q) = true, want false", m)
+		}
+	}
+}

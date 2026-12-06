@@ -59,7 +59,7 @@ type Options struct {
 type arenaSide struct {
 	IsReal   bool
 	ClipID   string
-	VideoAbs string
+	VideoRel string
 	Run      *runstore.RunBundle
 	RealTake *runstore.RealTake
 }
@@ -243,6 +243,18 @@ func (s *Server) filterVisibleRuns(runs []runstore.RunBundle) []runstore.RunBund
 		}
 	}
 	return out
+}
+
+// loadPublicRun loads a run by raw or public ID and enforces the server's ValidRunsOnly visibility policy.
+func (s *Server) loadPublicRun(id string) (runstore.RunBundle, error) {
+	b, err := s.loadRun(id)
+	if err != nil {
+		return runstore.RunBundle{}, err
+	}
+	if !s.isRunVisible(b) {
+		return runstore.RunBundle{}, errors.New("run not found")
+	}
+	return b, nil
 }
 
 // loadRun resolves a run by its stored ID first (keeping direct and raw IDs working), then by
@@ -478,8 +490,7 @@ func (s *Server) handleRealityNext(w http.ResponseWriter, r *http.Request) {
 		if b.Eval == nil || b.Eval.VideoFile == "" {
 			continue
 		}
-		abs := filepath.Join(b.Dir, filepath.FromSlash(b.Eval.VideoFile))
-		if st, err := os.Stat(abs); err != nil || st.Size() == 0 {
+		if !s.hasValidRunVideo(b, b.Eval.VideoFile) {
 			continue
 		}
 		passed, gate, perf, fps := evalTechScore(b.Eval)
@@ -515,13 +526,12 @@ func (s *Server) handleRealityNext(w http.ResponseWriter, r *http.Request) {
 		addedSeg := false
 		if len(b.Eval.SegmentVideos) > 0 {
 			for idx, segRel := range b.Eval.SegmentVideos {
-				abs := filepath.Join(b.Dir, filepath.FromSlash(segRel))
-				if st, err := os.Stat(abs); err == nil && st.Size() > 0 {
+				if s.hasValidRunVideo(b, segRel) {
 					segDur := dur
 					if tm, ok := taskMeta[b.Meta.Task]; ok && tm.Scene != nil && idx < len(tm.Scene.ArenaSegmentsS) {
 						segDur = tm.Scene.ArenaSegmentsS[idx][1] - tm.Scene.ArenaSegmentsS[idx][0]
 					}
-					segName := strings.TrimSuffix(filepath.Base(segRel), filepath.Ext(segRel))
+					segName := strings.TrimSuffix(path.Base(segRel), path.Ext(segRel))
 					bCopy := b
 					allAI = append(allAI, cand{
 						key:     b.Meta.ID + "|" + segName,
@@ -532,7 +542,7 @@ func (s *Server) handleRealityNext(w http.ResponseWriter, r *http.Request) {
 						side: arenaSide{
 							IsReal:   false,
 							ClipID:   b.Meta.ID,
-							VideoAbs: abs,
+							VideoRel: segRel,
 							Run:      &bCopy,
 						},
 					})
@@ -541,8 +551,7 @@ func (s *Server) handleRealityNext(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if !addedSeg {
-			abs := filepath.Join(b.Dir, filepath.FromSlash(b.Eval.VideoFile))
-			if st, err := os.Stat(abs); err == nil && st.Size() > 0 {
+			if s.hasValidRunVideo(b, b.Eval.VideoFile) {
 				bCopy := b
 				allAI = append(allAI, cand{
 					key:     b.Meta.ID + "|full",
@@ -553,7 +562,7 @@ func (s *Server) handleRealityNext(w http.ResponseWriter, r *http.Request) {
 					side: arenaSide{
 						IsReal:   false,
 						ClipID:   b.Meta.ID,
-						VideoAbs: abs,
+						VideoRel: b.Eval.VideoFile,
 						Run:      &bCopy,
 					},
 				})
@@ -565,8 +574,7 @@ func (s *Server) handleRealityNext(w http.ResponseWriter, r *http.Request) {
 		if suiteFilter != "" && suiteFilter != "all" && rt.SuiteVersion != suiteFilter {
 			continue
 		}
-		abs := filepath.Join(rt.Dir, filepath.FromSlash(rt.VideoFile))
-		if st, err := os.Stat(abs); err == nil && st.Size() > 0 {
+		if s.hasValidRealTakeVideo(rt) {
 			rtCopy := rt
 			dur := 10.0
 			if tm, ok := taskMeta[rt.Task]; ok && tm.Scene != nil {
@@ -586,7 +594,7 @@ func (s *Server) handleRealityNext(w http.ResponseWriter, r *http.Request) {
 				side: arenaSide{
 					IsReal:   true,
 					ClipID:   clipID,
-					VideoAbs: abs,
+					VideoRel: rt.VideoFile,
 					RealTake: &rtCopy,
 				},
 			})
@@ -720,12 +728,11 @@ func (s *Server) handleRealityVideo(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	ch, ok := s.challenges[cid]
 	s.mu.Unlock()
-	if !ok || ch.Clip.VideoAbs == "" {
+	if !ok {
 		writeErr(w, http.StatusNotFound, "clip not found or expired")
 		return
 	}
-	w.Header().Set("Cache-Control", "no-store")
-	http.ServeFile(w, r, ch.Clip.VideoAbs)
+	s.serveBlindVideo(w, r, ch.Clip)
 }
 
 func (s *Server) handleRealityVote(w http.ResponseWriter, r *http.Request) {
@@ -2793,7 +2800,7 @@ func (s *Server) handleArenaPair(w http.ResponseWriter, r *http.Request) {
 		if b.Eval == nil || b.Eval.VideoFile == "" {
 			continue
 		}
-		if st, err := os.Stat(filepath.Join(b.Dir, filepath.FromSlash(b.Eval.VideoFile))); err != nil || st.Size() == 0 {
+		if !s.hasValidRunVideo(b, b.Eval.VideoFile) {
 			continue
 		}
 		passed, gate, perf, fps := evalTechScore(b.Eval)
@@ -2820,7 +2827,7 @@ func (s *Server) handleArenaPair(w http.ResponseWriter, r *http.Request) {
 		if suiteFilter != "" && suiteFilter != "all" && rt.SuiteVersion != suiteFilter {
 			continue
 		}
-		if st, err := os.Stat(filepath.Join(rt.Dir, filepath.FromSlash(rt.VideoFile))); err == nil && st.Size() > 0 {
+		if s.hasValidRealTakeVideo(rt) {
 			byTaskReal[rt.Task] = append(byTaskReal[rt.Task], rt)
 		}
 	}
@@ -2848,18 +2855,21 @@ func (s *Server) handleArenaPair(w http.ResponseWriter, r *http.Request) {
 		for i := 0; i < len(aiRuns); i++ {
 			for j := i + 1; j < len(aiRuns); j++ {
 				a, b := aiRuns[i], aiRuns[j]
-				segs := sharedSegments(a, b)
+				segs := s.sharedSegments(a, b)
 				for _, seg := range segs {
-					vidA, segA := pickRunVideo(a, seg)
-					vidB, _ := pickRunVideo(b, seg)
+					vidA, segA := s.pickRunVideo(a, seg)
+					vidB, _ := s.pickRunVideo(b, seg)
+					if vidA == "" || vidB == "" {
+						continue
+					}
 					aCopy, bCopy := a, b
 					allCands = append(allCands, pairCand{
 						key:      canonicalPairKey(tid, segA, a.Meta.SystemKey(), b.Meta.SystemKey()),
 						suiteVer: a.Meta.SuiteVersion,
 						task:     tid,
 						seg:      segA,
-						sideA:    arenaSide{IsReal: false, ClipID: aCopy.Meta.ID, VideoAbs: vidA, Run: &aCopy},
-						sideB:    arenaSide{IsReal: false, ClipID: bCopy.Meta.ID, VideoAbs: vidB, Run: &bCopy},
+						sideA:    arenaSide{IsReal: false, ClipID: aCopy.Meta.ID, VideoRel: vidA, Run: &aCopy},
+						sideB:    arenaSide{IsReal: false, ClipID: bCopy.Meta.ID, VideoRel: vidB, Run: &bCopy},
 					})
 				}
 			}
@@ -2870,15 +2880,18 @@ func (s *Server) handleArenaPair(w http.ResponseWriter, r *http.Request) {
 			for _, ai := range aiRuns {
 				aiCopy := ai
 				rtCopy := rt
-				aiVid, seg := pickRunVideo(ai, rt.Segment)
+				aiVid, seg := s.pickRunVideo(ai, rt.Segment)
+				if aiVid == "" {
+					continue
+				}
 				realClipID := "real:" + rtCopy.ID
 				allCands = append(allCands, pairCand{
 					key:      canonicalPairKey(tid, seg, ai.Meta.SystemKey(), realClipID),
 					suiteVer: ai.Meta.SuiteVersion,
 					task:     tid,
 					seg:      seg,
-					sideA:    arenaSide{IsReal: true, ClipID: realClipID, VideoAbs: filepath.Join(rtCopy.Dir, filepath.FromSlash(rtCopy.VideoFile)), RealTake: &rtCopy},
-					sideB:    arenaSide{IsReal: false, ClipID: aiCopy.Meta.ID, VideoAbs: aiVid, Run: &aiCopy},
+					sideA:    arenaSide{IsReal: true, ClipID: realClipID, VideoRel: rtCopy.VideoFile, RealTake: &rtCopy},
+					sideB:    arenaSide{IsReal: false, ClipID: aiCopy.Meta.ID, VideoRel: aiVid, Run: &aiCopy},
 				})
 			}
 		}
@@ -2976,16 +2989,22 @@ func (s *Server) handleArenaPair(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func sharedSegments(a, b runstore.RunBundle) []string {
+func (s *Server) sharedSegments(a, b runstore.RunBundle) []string {
 	if a.Eval != nil && b.Eval != nil && len(a.Eval.SegmentVideos) > 0 && len(b.Eval.SegmentVideos) > 0 {
 		setB := map[string]bool{}
 		for _, rel := range b.Eval.SegmentVideos {
-			base := strings.TrimSuffix(filepath.Base(rel), filepath.Ext(rel))
+			if !s.hasValidRunVideo(b, rel) {
+				continue
+			}
+			base := strings.TrimSuffix(path.Base(rel), path.Ext(rel))
 			setB[base] = true
 		}
 		var shared []string
 		for _, rel := range a.Eval.SegmentVideos {
-			base := strings.TrimSuffix(filepath.Base(rel), filepath.Ext(rel))
+			if !s.hasValidRunVideo(a, rel) {
+				continue
+			}
+			base := strings.TrimSuffix(path.Base(rel), path.Ext(rel))
 			if setB[base] {
 				shared = append(shared, base)
 			}
@@ -2997,19 +3016,22 @@ func sharedSegments(a, b runstore.RunBundle) []string {
 	return []string{""}
 }
 
-func pickRunVideo(b runstore.RunBundle, wantSeg string) (string, string) {
+func (s *Server) pickRunVideo(b runstore.RunBundle, wantSeg string) (string, string) {
 	if wantSeg != "" && b.Eval != nil {
 		for _, rel := range b.Eval.SegmentVideos {
-			base := strings.TrimSuffix(filepath.Base(rel), filepath.Ext(rel))
+			if !s.hasValidRunVideo(b, rel) {
+				continue
+			}
+			base := strings.TrimSuffix(path.Base(rel), path.Ext(rel))
 			if base == wantSeg {
-				abs := filepath.Join(b.Dir, filepath.FromSlash(rel))
-				if st, err := os.Stat(abs); err == nil && st.Size() > 0 {
-					return abs, base
-				}
+				return rel, base
 			}
 		}
 	}
-	return filepath.Join(b.Dir, filepath.FromSlash(b.Eval.VideoFile)), "full"
+	if b.Eval != nil && s.hasValidRunVideo(b, b.Eval.VideoFile) {
+		return b.Eval.VideoFile, "full"
+	}
+	return "", ""
 }
 
 func (s *Server) handleArenaMedia(w http.ResponseWriter, r *http.Request) {
@@ -3019,7 +3041,7 @@ func (s *Server) handleArenaMedia(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid arena video path")
 		return
 	}
-	pairID, side := parts[0], parts[1]
+	pairID, sideName := parts[0], parts[1]
 	s.mu.Lock()
 	p, ok := s.pairs[pairID]
 	s.mu.Unlock()
@@ -3027,22 +3049,17 @@ func (s *Server) handleArenaMedia(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "pair not found")
 		return
 	}
-	var fp string
-	switch side {
+	var side arenaSide
+	switch sideName {
 	case "a":
-		fp = p.SideA.VideoAbs
+		side = p.SideA
 	case "b":
-		fp = p.SideB.VideoAbs
+		side = p.SideB
 	default:
 		writeErr(w, http.StatusBadRequest, "side must be a or b")
 		return
 	}
-	if fp == "" {
-		writeErr(w, http.StatusNotFound, "video unavailable")
-		return
-	}
-	w.Header().Set("Cache-Control", "no-store")
-	http.ServeFile(w, r, fp)
+	s.serveBlindVideo(w, r, side)
 }
 
 func (s *Server) handleArenaVote(w http.ResponseWriter, r *http.Request) {
@@ -3166,13 +3183,26 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid multipart form: "+err.Error())
 		return
 	}
-	metaRaw := r.FormValue("meta")
-	if metaRaw == "" {
+	query := r.URL.Query()
+	if query.Has("meta") {
+		writeErr(w, http.StatusBadRequest, "meta must be sent as a single multipart form field")
+		return
+	}
+	var metaVals []string
+	if r.MultipartForm != nil {
+		metaVals = r.MultipartForm.Value["meta"]
+	}
+	if len(metaVals) == 0 || strings.TrimSpace(metaVals[0]) == "" {
 		writeErr(w, http.StatusBadRequest, "missing meta JSON")
 		return
 	}
+	if len(metaVals) != 1 {
+		writeErr(w, http.StatusBadRequest, "meta must be sent as a single multipart form field")
+		return
+	}
+	metaRaw := metaVals[0]
 	var meta runstore.RunMeta
-	if err := json.Unmarshal([]byte(metaRaw), &meta); err != nil || meta.Task == "" || meta.User == "" || meta.Harness == "" {
+	if err := decodeSingleJSON(metaRaw, &meta); err != nil || meta.Task == "" || meta.User == "" || meta.Harness == "" {
 		writeErr(w, http.StatusBadRequest, "meta must include task, user, harness, and model")
 		return
 	}
@@ -3191,14 +3221,27 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 	meta.PublicID = "" // only the server pins a public alias
 
 	// Fail-closed publication gate: reject placeholder/unresolved model names and any missing,
-	// malformed, or failing eval report before touching disk (zero orphan run directories).
+	// duplicate, query-string, malformed, or failing eval report before touching disk (zero orphan
+	// run directories).
 	if !isPublishableModel(rawMeta, meta) {
 		writeErr(w, http.StatusUnprocessableEntity, "submission rejected: model must name a specific model, not a placeholder")
 		return
 	}
-	evalRaw := strings.TrimSpace(r.FormValue("eval"))
+	if query.Has("eval") {
+		writeErr(w, http.StatusUnprocessableEntity, "submission rejected: only valid passing runs (eval.passed=true) may be published")
+		return
+	}
+	var evalVals []string
+	if r.MultipartForm != nil {
+		evalVals = r.MultipartForm.Value["eval"]
+	}
+	if len(evalVals) != 1 {
+		writeErr(w, http.StatusUnprocessableEntity, "submission rejected: only valid passing runs (eval.passed=true) may be published")
+		return
+	}
+	evalRaw := strings.TrimSpace(evalVals[0])
 	var ev runstore.EvalReport
-	if evalRaw == "" || json.Unmarshal([]byte(evalRaw), &ev) != nil || !ev.Passed {
+	if evalRaw == "" || decodeSingleJSON(evalRaw, &ev) != nil || !ev.Passed {
 		writeErr(w, http.StatusUnprocessableEntity, "submission rejected: only valid passing runs (eval.passed=true) may be published")
 		return
 	}
@@ -3278,6 +3321,19 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 		"url":            "/runs/" + runID,
 		"chunked_upload": true,
 	})
+}
+
+// decodeSingleJSON decodes exactly one JSON value from raw into dst, rejecting any trailing
+// non-whitespace tokens.
+func decodeSingleJSON(raw string, dst any) error {
+	dec := json.NewDecoder(strings.NewReader(raw))
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return errors.New("trailing data after JSON value")
+	}
+	return nil
 }
 
 // isPublishableModel reports whether a submission's model identifies a concrete, non-placeholder
@@ -3462,10 +3518,16 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 			if prevPub := runstore.PublicRunID(b.Meta); prevPub != b.Meta.ID && strings.TrimSpace(b.Meta.PublicID) == "" {
 				b.Meta.PublicID = prevPub
 			}
-			b.Meta.Recipe = &rec
+			proposedRaw := b.Meta
+			recCopy := rec
+			proposedRaw.Recipe = &recCopy
 			// Sanitize with the run's full locality (including the new recipe's GPUs) so a
 			// private host prefix in the declared model is never stored or returned.
-			b.Meta.Recipe = runstore.SanitizeMetaForPublic(b.Meta).Recipe
+			proposedSanitized := runstore.SanitizeMetaForPublic(proposedRaw)
+			if !isPublishableModel(proposedRaw, proposedSanitized) {
+				return runstore.RunMeta{}, http.StatusUnprocessableEntity, "recipe rejected: model must name a specific model, not a placeholder"
+			}
+			b.Meta.Recipe = proposedSanitized.Recipe
 			if strings.TrimSpace(rec.HardwareGPUs) != "" {
 				b.Meta.Hardware.GPU = strings.TrimSpace(rec.HardwareGPUs)
 				if rec.HardwareVRAMGiB > 0 {
@@ -3661,6 +3723,20 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePreview(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimPrefix(r.URL.Path, "/api/v1/preview/")
+	var (
+		b      runstore.RunBundle
+		loaded bool
+	)
+	if s.opts.ValidRunsOnly {
+		var err error
+		b, err = s.loadPublicRun(id)
+		if err != nil {
+			writeErr(w, http.StatusNotFound, "run not found")
+			return
+		}
+		loaded = true
+	}
 	if r.Method != http.MethodPost {
 		writeErr(w, http.StatusMethodNotAllowed, "POST required")
 		return
@@ -3669,15 +3745,13 @@ func (s *Server) handlePreview(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusForbidden, "live previews are only available in local realism-bench view mode")
 		return
 	}
-	id := strings.TrimPrefix(r.URL.Path, "/api/v1/preview/")
-	b, err := s.loadRun(id)
-	if err != nil || !s.isRunVisible(b) {
+	if !loaded {
+		var err error
+		b, err = s.loadPublicRun(id)
 		if err != nil {
 			writeErr(w, http.StatusNotFound, err.Error())
-		} else {
-			writeErr(w, http.StatusNotFound, "run not found")
+			return
 		}
-		return
 	}
 	inst, err := s.preview.Start(b.Meta.ID, filepath.Join(b.Dir, "workspace"))
 	if err != nil {
@@ -3785,15 +3859,156 @@ func isAllowedPublicMediaAsset(assetRel string) bool {
 	return false
 }
 
+// isAllowedVideoAsset reports whether assetRel, relative to a run or real-take directory,
+// names an allowlisted video file: a top-level .mp4/.webm (e.g. showcase.mp4 or take.mp4) or a
+// segments/<name>.mp4/.webm. Paths with "..", backslashes, leading/trailing slashes, empty
+// segments, or dot-prefixed segments are refused.
+func isAllowedVideoAsset(assetRel string) bool {
+	if !isAllowedPublicMediaAsset(assetRel) {
+		return false
+	}
+	segs := strings.Split(assetRel, "/")
+	switch len(segs) {
+	case 1:
+		return true
+	case 2:
+		return segs[0] == "segments"
+	default:
+		return false
+	}
+}
+
+func videoContentType(rel string) string {
+	switch strings.ToLower(path.Ext(rel)) {
+	case ".webm":
+		return "video/webm"
+	default:
+		return "video/mp4"
+	}
+}
+
+// relDirUnder returns targetDir relative to rootDir, refusing any directory that does not lie
+// strictly inside rootDir.
+func relDirUnder(rootDir, targetDir string) (string, error) {
+	rel, err := filepath.Rel(rootDir, targetDir)
+	if err != nil || rel == "" || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("directory %q is outside root %q", targetDir, rootDir)
+	}
+	return rel, nil
+}
+
 // relRunDir returns runDir relative to the store's runs root, refusing a run directory that
 // does not lie strictly inside Store.RunsDir().
 func (s *Server) relRunDir(runDir string) (string, error) {
-	runsDir := s.opts.Store.RunsDir()
-	relRunDir, err := filepath.Rel(runsDir, runDir)
-	if err != nil || relRunDir == "" || relRunDir == "." || relRunDir == ".." || strings.HasPrefix(relRunDir, ".."+string(filepath.Separator)) || filepath.IsAbs(relRunDir) {
-		return "", fmt.Errorf("run directory %q is outside the runs root", runDir)
+	return relDirUnder(s.opts.Store.RunsDir(), runDir)
+}
+
+// relRealTakeDir returns rtDir relative to the store's real_takes root, refusing a directory
+// that does not lie strictly inside Store.RealTakesDir().
+func (s *Server) relRealTakeDir(rtDir string) (string, error) {
+	return relDirUnder(s.opts.Store.RealTakesDir(), rtDir)
+}
+
+// openRunVideoNoFollow opens a run's video asset strictly under Store.RunsDir() via
+// openMediaNoFollow after validating videoRel against the video allowlist.
+func (s *Server) openRunVideoNoFollow(b runstore.RunBundle, videoRel string) (*os.File, os.FileInfo, error) {
+	if !isAllowedVideoAsset(videoRel) {
+		return nil, nil, fmt.Errorf("disallowed run video path %q", videoRel)
 	}
-	return relRunDir, nil
+	relRunDir, err := s.relRunDir(b.Dir)
+	if err != nil {
+		return nil, nil, err
+	}
+	f, err := openMediaNoFollow(s.opts.Store.RunsDir(), relRunDir, videoRel)
+	if err != nil {
+		return nil, nil, err
+	}
+	st, err := f.Stat()
+	if err != nil || !st.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, nil, fmt.Errorf("video %q is not a regular file", videoRel)
+	}
+	return f, st, nil
+}
+
+// openRealTakeVideoNoFollow opens a real camera take's video strictly under
+// Store.RealTakesDir() via openMediaNoFollow after validating videoRel against the video allowlist.
+func (s *Server) openRealTakeVideoNoFollow(rt runstore.RealTake, videoRel string) (*os.File, os.FileInfo, error) {
+	if !isAllowedVideoAsset(videoRel) {
+		return nil, nil, fmt.Errorf("disallowed real take video path %q", videoRel)
+	}
+	relRTDir, err := s.relRealTakeDir(rt.Dir)
+	if err != nil {
+		return nil, nil, err
+	}
+	f, err := openMediaNoFollow(s.opts.Store.RealTakesDir(), relRTDir, videoRel)
+	if err != nil {
+		return nil, nil, err
+	}
+	st, err := f.Stat()
+	if err != nil || !st.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, nil, fmt.Errorf("real take video %q is not a regular file", videoRel)
+	}
+	return f, st, nil
+}
+
+func (s *Server) hasValidRunVideo(b runstore.RunBundle, videoRel string) bool {
+	f, st, err := s.openRunVideoNoFollow(b, videoRel)
+	if err != nil {
+		return false
+	}
+	_ = f.Close()
+	return st.Size() > 0
+}
+
+func (s *Server) hasValidRealTakeVideo(rt runstore.RealTake) bool {
+	f, st, err := s.openRealTakeVideoNoFollow(rt, rt.VideoFile)
+	if err != nil {
+		return false
+	}
+	_ = f.Close()
+	return st.Size() > 0
+}
+
+// serveBlindVideo streams a blind arena or reality clip through descriptor-pinned
+// openMediaNoFollow confinement with zero Last-Modified, Cache-Control: no-store, and nosniff.
+func (s *Server) serveBlindVideo(w http.ResponseWriter, r *http.Request, side arenaSide) {
+	notFound := func() {
+		w.Header().Set("Cache-Control", "no-store")
+		writeErr(w, http.StatusNotFound, "video unavailable")
+	}
+	if side.VideoRel == "" {
+		notFound()
+		return
+	}
+	var (
+		f   *os.File
+		err error
+	)
+	if side.IsReal {
+		if side.RealTake == nil {
+			notFound()
+			return
+		}
+		f, _, err = s.openRealTakeVideoNoFollow(*side.RealTake, side.VideoRel)
+	} else {
+		if side.Run == nil {
+			notFound()
+			return
+		}
+		f, _, err = s.openRunVideoNoFollow(*side.Run, side.VideoRel)
+	}
+	if err != nil {
+		notFound()
+		return
+	}
+	defer f.Close()
+	h := w.Header()
+	h.Set("Content-Type", videoContentType(side.VideoRel))
+	h.Set("Cache-Control", "no-store")
+	h.Set("X-Content-Type-Options", "nosniff")
+	http.ServeContent(noStoreResponseWriter{w}, r, "", time.Time{}, f)
 }
 
 // mediaComponents splits the run directory and media path into the directory steps below the

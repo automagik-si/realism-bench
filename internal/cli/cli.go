@@ -820,13 +820,6 @@ func cmdSubmit(args []string) error {
 	if err != nil {
 		return err
 	}
-	var resolvedRecipe *runstore.RecipeInfo
-	if strings.TrimSpace(*recipeSpec) != "" {
-		resolvedRecipe, err = recipe.Resolve(*recipeSpec)
-		if err != nil {
-			return fmt.Errorf("resolve --recipe: %w", err)
-		}
-	}
 	url := strings.TrimSpace(*cloudURL)
 	if url == "" {
 		url = cfg.CloudURL
@@ -836,8 +829,23 @@ func cmdSubmit(args []string) error {
 		tok = cfg.CloudToken
 	}
 
+	resolveRecipe := func() (*runstore.RecipeInfo, error) {
+		if strings.TrimSpace(*recipeSpec) == "" {
+			return nil, nil
+		}
+		rec, err := recipe.Resolve(*recipeSpec)
+		if err != nil {
+			return nil, fmt.Errorf("resolve --recipe: %w", err)
+		}
+		return rec, nil
+	}
+
 	// Direct cloud-only patch mode when --patch --cloud-run <id> is specified without a local run
 	if *patchOnly && strings.TrimSpace(*cloudRunID) != "" && runID == "" {
+		resolvedRecipe, err := resolveRecipe()
+		if err != nil {
+			return err
+		}
 		if resolvedRecipe == nil {
 			return fmt.Errorf("--patch without a local run ID requires --recipe")
 		}
@@ -861,6 +869,16 @@ func cmdSubmit(args []string) error {
 	if err != nil {
 		return err
 	}
+
+	// Full submit: check eval eligibility before resolving --recipe URLs or modifying local meta.json.
+	if !*patchOnly && (bundle.Eval == nil || !bundle.Eval.Passed) {
+		return fmt.Errorf("cannot publish failed or unevaluated run; only valid passing runs (eval.passed=true) may be published")
+	}
+
+	resolvedRecipe, err := resolveRecipe()
+	if err != nil {
+		return err
+	}
 	if resolvedRecipe != nil {
 		bundle.Meta.Recipe = resolvedRecipe
 		if strings.TrimSpace(resolvedRecipe.HardwareGPUs) != "" {
@@ -869,12 +887,14 @@ func cmdSubmit(args []string) error {
 				bundle.Meta.Hardware.GPUVRAM = fmt.Sprintf("%d GiB", resolvedRecipe.HardwareVRAMGiB)
 			}
 		}
-		if err := store.SaveMeta(bundle.Dir, bundle.Meta); err != nil {
-			return fmt.Errorf("save local meta with recipe: %w", err)
-		}
-		fmt.Printf("✓ Stamped recipe %s onto local run %s\n", resolvedRecipe.ID, bundle.Meta.ID)
 	}
 	if *patchOnly {
+		if resolvedRecipe != nil {
+			if err := store.SaveMeta(bundle.Dir, bundle.Meta); err != nil {
+				return fmt.Errorf("save local meta with recipe: %w", err)
+			}
+			fmt.Printf("✓ Stamped recipe %s onto local run %s\n", resolvedRecipe.ID, bundle.Meta.ID)
+		}
 		targetID := strings.TrimSpace(*cloudRunID)
 		if targetID == "" {
 			targetID = extractCloudRunID(bundle.Meta.SubmittedURL)
@@ -909,6 +929,12 @@ func cmdSubmit(args []string) error {
 
 	if err := client.ValidatePublishable(bundle); err != nil {
 		return err
+	}
+	if resolvedRecipe != nil {
+		if err := store.SaveMeta(bundle.Dir, bundle.Meta); err != nil {
+			return fmt.Errorf("save local meta with recipe: %w", err)
+		}
+		fmt.Printf("✓ Stamped recipe %s onto local run %s\n", resolvedRecipe.ID, bundle.Meta.ID)
 	}
 
 	fmt.Printf("▶ Submitting %s (%s / %s / %s) to %s...\n",

@@ -427,6 +427,131 @@ func TestCmdSubmitRefusesFailedUnevaluatedAndPlaceholderRuns(t *testing.T) {
 	}
 }
 
+func TestCmdSubmitChecksEligibilityBeforeFetchingRecipeOrMutatingMeta(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "home")
+	t.Setenv("REALISM_BENCH_HOME", root)
+	t.Setenv("LMARK_HOME", "")
+
+	store, err := runstore.Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Failed run
+	failID, failDir, err := store.NewRunDir("r-rain-window", "omp", "Qwen/Qwen4-35B-A3B")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveMeta(failDir, runstore.RunMeta{
+		ID: failID, Task: "r-rain-window", User: "demo", Harness: "omp", Model: "Qwen/Qwen4-35B-A3B",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveEval(failDir, runstore.EvalReport{RunID: failID, Passed: false, FailureReason: "blank frame"}); err != nil {
+		t.Fatal(err)
+	}
+	failMetaBefore, err := os.ReadFile(filepath.Join(failDir, "meta.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Unevaluated run
+	unevalID, unevalDir, err := store.NewRunDir("r-rain-window", "omp", "Qwen/Qwen4-35B-A3B")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveMeta(unevalDir, runstore.RunMeta{
+		ID: unevalID, Task: "r-rain-window", User: "demo", Harness: "omp", Model: "Qwen/Qwen4-35B-A3B",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	unevalMetaBefore, err := os.ReadFile(filepath.Join(unevalDir, "meta.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Passing run with concrete model (used to verify placeholder recipe does not mutate meta.json)
+	passID, passDir, err := store.NewRunDir("r-rain-window", "omp", "Qwen/Qwen4-35B-A3B")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveMeta(passDir, runstore.RunMeta{
+		ID: passID, Task: "r-rain-window", User: "demo", Harness: "omp", Model: "Qwen/Qwen4-35B-A3B",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveEval(passDir, runstore.EvalReport{RunID: passID, Passed: true}); err != nil {
+		t.Fatal(err)
+	}
+	passMetaBefore, err := os.ReadFile(filepath.Join(passDir, "meta.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var recipeHits atomic.Int32
+	recipeTS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		recipeHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"r/bad","model":"local/n/a-high","hardware_gpus":"RTX 5090"}`))
+	}))
+	defer recipeTS.Close()
+
+	var cloudHits atomic.Int32
+	cloudTS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cloudHits.Add(1)
+		http.Error(w, "should not be called", http.StatusInternalServerError)
+	}))
+	defer cloudTS.Close()
+
+	// Failed run with --recipe <url>: must fail before hitting recipe server or mutating meta.json.
+	err = cmdSubmit([]string{failID, "--recipe", recipeTS.URL + "/recipe.json", "--cloud", cloudTS.URL, "--token", "tok"})
+	if err == nil || !strings.Contains(err.Error(), "eval.passed=true") {
+		t.Fatalf("failed run with --recipe: err = %v, want eval.passed=true error", err)
+	}
+	if got := recipeHits.Load(); got != 0 {
+		t.Fatalf("failed run fetched recipe URL %d times, want 0", got)
+	}
+	failMetaAfter, err := os.ReadFile(filepath.Join(failDir, "meta.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(failMetaAfter) != string(failMetaBefore) {
+		t.Fatalf("failed run meta.json was mutated:\nbefore:\n%s\nafter:\n%s", failMetaBefore, failMetaAfter)
+	}
+
+	// Unevaluated run with --recipe <url>: must also fail with 0 recipe requests and unchanged meta.json.
+	err = cmdSubmit([]string{unevalID, "--recipe", recipeTS.URL + "/recipe.json", "--cloud", cloudTS.URL, "--token", "tok"})
+	if err == nil || !strings.Contains(err.Error(), "eval.passed=true") {
+		t.Fatalf("unevaluated run with --recipe: err = %v, want eval.passed=true error", err)
+	}
+	if got := recipeHits.Load(); got != 0 {
+		t.Fatalf("unevaluated run fetched recipe URL %d times, want 0", got)
+	}
+	unevalMetaAfter, err := os.ReadFile(filepath.Join(unevalDir, "meta.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(unevalMetaAfter) != string(unevalMetaBefore) {
+		t.Fatalf("unevaluated run meta.json was mutated")
+	}
+
+	// Passing run with a placeholder-model recipe: must fail ValidatePublishable BEFORE saving meta.json or hitting cloud.
+	err = cmdSubmit([]string{passID, "--recipe", recipeTS.URL + "/recipe.json", "--cloud", cloudTS.URL, "--token", "tok"})
+	if err == nil || !strings.Contains(err.Error(), "placeholder") {
+		t.Fatalf("passing run with placeholder recipe: err = %v, want placeholder error", err)
+	}
+	passMetaAfter, err := os.ReadFile(filepath.Join(passDir, "meta.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(passMetaAfter) != string(passMetaBefore) {
+		t.Fatalf("passing run meta.json was mutated despite rejected placeholder recipe:\nbefore:\n%s\nafter:\n%s", passMetaBefore, passMetaAfter)
+	}
+	if got := cloudHits.Load(); got != 0 {
+		t.Fatalf("expected 0 cloud requests across all rejected submits, got %d", got)
+	}
+}
+
 func TestBuildServeOptionsValidRunsOnly(t *testing.T) {
 	serveOpts := buildServeOptions(nil, nil, "tok", false, nil, serveAuthConfig{}, nil)
 	if !serveOpts.ValidRunsOnly {

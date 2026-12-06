@@ -273,7 +273,9 @@ func IsPlaceholderModel(model string) bool {
 		return true
 	}
 	joined := strings.ToLower(strings.Join(parts, "/"))
-	if placeholderModelNames[joined] || strings.HasSuffix(joined, "/n/a") || placeholderModelNames[stripModelEffortSuffixes(joined)] {
+	strippedJoined := stripModelEffortSuffixes(joined)
+	if placeholderModelNames[joined] || placeholderModelNames[strippedJoined] ||
+		strings.HasSuffix(joined, "/n/a") || strings.HasSuffix(strippedJoined, "/n/a") {
 		return true
 	}
 	rawLeaf := strings.ToLower(parts[len(parts)-1])
@@ -281,14 +283,16 @@ func IsPlaceholderModel(model string) bool {
 		return true
 	}
 	canon := strings.ToLower(CanonicalModel(model, nil, false))
-	if placeholderModelNames[canon] || strings.HasSuffix(canon, "/n/a") {
+	strippedCanon := stripModelEffortSuffixes(canon)
+	if placeholderModelNames[canon] || placeholderModelNames[strippedCanon] ||
+		strings.HasSuffix(canon, "/n/a") || strings.HasSuffix(strippedCanon, "/n/a") {
 		return true
 	}
 	leaf := canon
 	if i := strings.LastIndex(canon, "/"); i >= 0 {
 		leaf = canon[i+1:]
 	}
-	if placeholderModelNames[stripModelEffortSuffixes(canon)] || placeholderModelNames[stripModelEffortSuffixes(leaf)] {
+	if placeholderModelNames[stripModelEffortSuffixes(leaf)] {
 		return true
 	}
 	return false
