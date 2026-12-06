@@ -2249,6 +2249,7 @@ func TestDirectAndClientSubmitStoreIdenticalLocality(t *testing.T) {
 			mw := multipart.NewWriter(&body)
 			mb, _ := json.Marshal(raw)
 			_ = mw.WriteField("meta", string(mb))
+			_ = mw.WriteField("eval", `{"passed":true}`)
 			_ = mw.Close()
 			resp, err := http.Post(ts.URL+"/api/v1/submissions", mw.FormDataContentType(), &body)
 			if err != nil {
@@ -3198,6 +3199,7 @@ func TestSubmitValidatesJudgeBeforeCreatingRun(t *testing.T) {
 		var body bytes.Buffer
 		mw := multipart.NewWriter(&body)
 		_ = mw.WriteField("meta", string(mb))
+		_ = mw.WriteField("eval", `{"passed":true}`)
 		if judge != "" {
 			_ = mw.WriteField("judge", judge)
 		}
@@ -3268,6 +3270,7 @@ func postSubmission(t *testing.T, ts *httptest.Server, meta runstore.RunMeta, wi
 	var body bytes.Buffer
 	mw := multipart.NewWriter(&body)
 	_ = mw.WriteField("meta", string(mb))
+	_ = mw.WriteField("eval", `{"passed":true}`)
 	if withJudge {
 		_ = mw.WriteField("judge", judge)
 	}
@@ -3484,6 +3487,7 @@ func TestRunnerToClientSubmitPreservesProducingRoute(t *testing.T) {
 	if bundle.Meta.Model != "Qwen/Qwen4-35B-A3B" || strings.Join(bundle.Meta.ModelAliases, ",") != "local/alex-swarm" {
 		t.Fatalf("runner meta model=%q aliases=%v", bundle.Meta.Model, bundle.Meta.ModelAliases)
 	}
+	bundle.Eval = &runstore.EvalReport{Passed: true}
 
 	// The reference: a direct multipart POST of the raw route plus recipe.
 	dst, ts := judgeTestServer(t)
@@ -3586,6 +3590,7 @@ func TestRunnerToClientSubmitKeepsProducingRouteAfterRecipeReplacement(t *testin
 	if bundle.Meta.ProducingRoute != "local/alex-swarm" {
 		t.Fatalf("runner producing route = %q", bundle.Meta.ProducingRoute)
 	}
+	bundle.Eval = &runstore.EvalReport{Passed: true}
 	// submit --recipe replaces the local recipe before upload.
 	bundle.Meta.Recipe = &runstore.RecipeInfo{ID: "qwen-updated/5090", Model: "Qwen/Updated"}
 
@@ -3668,6 +3673,7 @@ func TestClientSubmitCarriesProducingRouteForLegacyAndModelLessRecipe(t *testing
 	if err != nil {
 		t.Fatalf("runner.Execute: %v", err)
 	}
+	base.Eval = &runstore.EvalReport{Passed: true}
 	legacy := base
 	legacy.Meta.ProducingRoute = ""
 	legacy.Meta.Model = "Qwen/Qwen4"
@@ -3762,6 +3768,7 @@ func TestClientSubmitPreservesRouteWhenAttachingFirstRecipe(t *testing.T) {
 	if err != nil {
 		t.Fatalf("runner.Execute: %v", err)
 	}
+	base.Eval = &runstore.EvalReport{Passed: true}
 	older := base
 	older.Meta.Model = "local/alex-swarm"
 	older.Meta.ProducingRoute = ""

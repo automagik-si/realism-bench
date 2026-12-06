@@ -608,14 +608,19 @@ func RunHeadlessParallelSuite(ctx context.Context, sceneIDs []string, opts Suite
 		_ = store.SaveMeta(bundle.Dir, bundle.Meta)
 
 		if shouldSubmit && r.Error == "" {
-			fmt.Printf("▶ Auto-submitting %s to %s…\n", bundle.Meta.ID, cfg.CloudURL)
-			res, serr := client.Submit(cfg.CloudURL, cfg.CloudToken, bundle)
-			if serr != nil {
-				fmt.Fprintf(os.Stderr, "WARN: auto-submit failed for %s: %v\n", bundle.Meta.ID, serr)
+			if bundle.Eval == nil || !bundle.Eval.Passed {
+				fmt.Printf("SKIP auto-submit: run did not pass eval (%s)\n", bundle.Meta.ID)
 			} else {
-				bundle.Meta.SubmittedURL = res.URL
-				_ = store.SaveMeta(bundle.Dir, bundle.Meta)
-				r.SubmittedURL = res.URL
+				fmt.Printf("▶ Auto-submitting %s to %s…\n", bundle.Meta.ID, cfg.CloudURL)
+				bundle.Judge = nil
+				res, serr := client.Submit(cfg.CloudURL, cfg.CloudToken, bundle)
+				if serr != nil {
+					fmt.Fprintf(os.Stderr, "WARN: auto-submit failed for %s: %v\n", bundle.Meta.ID, serr)
+				} else {
+					bundle.Meta.SubmittedURL = res.URL
+					_ = store.SaveMeta(bundle.Dir, bundle.Meta)
+					r.SubmittedURL = res.URL
+				}
 			}
 		}
 		// Refresh summary JSON on disk with backfilled values

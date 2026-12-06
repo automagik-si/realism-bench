@@ -236,6 +236,64 @@ func splitModelParts(model string) []string {
 	return parts
 }
 
+var placeholderModelNames = map[string]bool{
+	"":        true,
+	"default": true,
+	"unknown": true,
+	"none":    true,
+	"null":    true,
+	"n/a":     true,
+}
+
+var modelEffortSuffixes = []string{"-minimal", "-low", "-medium", "-high", "-xhigh", "-max", "-ultra", "-fast"}
+
+func stripModelEffortSuffixes(v string) string {
+	for changed := true; changed; {
+		changed = false
+		for _, suf := range modelEffortSuffixes {
+			if len(v) > len(suf) && strings.HasSuffix(v, suf) {
+				v = strings.TrimSuffix(v, suf)
+				changed = true
+			}
+		}
+	}
+	return v
+}
+
+// IsPlaceholderModel reports whether model is empty, whitespace-only, slash-only, or names a
+// non-specific placeholder ("default", "unknown", "none", "null", "n/a") either directly or as
+// the leaf segment of a route (ignoring case and effort/speed suffixes).
+func IsPlaceholderModel(model string) bool {
+	trimmed := strings.ToLower(strings.TrimSpace(model))
+	if placeholderModelNames[trimmed] {
+		return true
+	}
+	parts := splitModelParts(model)
+	if len(parts) == 0 {
+		return true
+	}
+	joined := strings.ToLower(strings.Join(parts, "/"))
+	if placeholderModelNames[joined] || strings.HasSuffix(joined, "/n/a") || placeholderModelNames[stripModelEffortSuffixes(joined)] {
+		return true
+	}
+	rawLeaf := strings.ToLower(parts[len(parts)-1])
+	if placeholderModelNames[rawLeaf] || placeholderModelNames[stripModelEffortSuffixes(rawLeaf)] {
+		return true
+	}
+	canon := strings.ToLower(CanonicalModel(model, nil, false))
+	if placeholderModelNames[canon] || strings.HasSuffix(canon, "/n/a") {
+		return true
+	}
+	leaf := canon
+	if i := strings.LastIndex(canon, "/"); i >= 0 {
+		leaf = canon[i+1:]
+	}
+	if placeholderModelNames[stripModelEffortSuffixes(canon)] || placeholderModelNames[stripModelEffortSuffixes(leaf)] {
+		return true
+	}
+	return false
+}
+
 // localRuntimePrefixes are the leading route segments that name a local serving runtime.
 var localRuntimePrefixes = map[string]bool{"local": true, "ollama": true, "vllm": true, "mlx": true, "lmstudio": true}
 

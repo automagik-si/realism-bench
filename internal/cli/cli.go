@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"os"
 	"os/signal"
@@ -21,6 +22,7 @@ import (
 	"automagik.si/lmark/internal/client"
 	"automagik.si/lmark/internal/config"
 	"automagik.si/lmark/internal/eval"
+	"automagik.si/lmark/internal/idauth"
 	"automagik.si/lmark/internal/judge"
 	"automagik.si/lmark/internal/recipe"
 	"automagik.si/lmark/internal/runner"
@@ -484,23 +486,27 @@ func cmdRun(ctx context.Context, args []string) error {
 			}
 
 			if shouldSubmit {
-				fmt.Printf("▶ Auto-submitting %s to %s…\n", bundle.Meta.ID, cfg.CloudURL)
-				// A run's auto-submit never carries a judge report: judging is a separate,
-				// independent step (`judge --submit`), never something from the authoring phase.
-				bundle.Judge = nil
-				res, err := client.Submit(cfg.CloudURL, cfg.CloudToken, bundle)
-				if err != nil {
-					if *autoSubmit {
-						summary.Error = err.Error()
-						writePaneSummaryIfActive(summary)
-						return err
-					}
-					fmt.Fprintf(os.Stderr, "WARN: auto-submit failed: %v (retry with `realism-bench submit %s`)\n", err, bundle.Meta.ID)
+				if bundle.Eval == nil || !bundle.Eval.Passed {
+					fmt.Printf("SKIP auto-submit: run did not pass eval (%s)\n", bundle.Meta.ID)
 				} else {
-					bundle.Meta.SubmittedURL = res.URL
-					_ = store.SaveMeta(bundle.Dir, bundle.Meta)
-					summary.SubmittedURL = res.URL
-					fmt.Printf("✓ Submitted to cloud: %s\n", res.URL)
+					fmt.Printf("▶ Auto-submitting %s to %s…\n", bundle.Meta.ID, cfg.CloudURL)
+					// A run's auto-submit never carries a judge report: judging is a separate,
+					// independent step (`judge --submit`), never something from the authoring phase.
+					bundle.Judge = nil
+					res, err := client.Submit(cfg.CloudURL, cfg.CloudToken, bundle)
+					if err != nil {
+						if *autoSubmit {
+							summary.Error = err.Error()
+							writePaneSummaryIfActive(summary)
+							return err
+						}
+						fmt.Fprintf(os.Stderr, "WARN: auto-submit failed: %v (retry with `realism-bench submit %s`)\n", err, bundle.Meta.ID)
+					} else {
+						bundle.Meta.SubmittedURL = res.URL
+						_ = store.SaveMeta(bundle.Dir, bundle.Meta)
+						summary.SubmittedURL = res.URL
+						fmt.Printf("✓ Submitted to cloud: %s\n", res.URL)
+					}
 				}
 			}
 			writePaneSummaryIfActive(summary)
@@ -748,17 +754,7 @@ func cmdServe(ctx context.Context, binName string, args []string, localView bool
 	if err != nil {
 		return err
 	}
-	srv := server.New(server.Options{
-		Store:       store,
-		WebFS:       wfs,
-		AllowSubmit: true,
-		SubmitToken: submitToken,
-		EnableLive:  localView,
-
-		IDVerifier:           idVerifier,
-		RequireVerifiedVotes: auth.RequireVerified,
-		OAuth:                oauthClient,
-	})
+	srv := server.New(buildServeOptions(store, wfs, submitToken, localView, idVerifier, auth, oauthClient))
 	defer srv.Close()
 
 	httpSrv := &http.Server{Addr: *addr, Handler: srv.Handler()}
@@ -781,6 +777,21 @@ func cmdServe(ctx context.Context, binName string, args []string, localView bool
 		return err
 	}
 	return nil
+}
+
+func buildServeOptions(store *runstore.Store, wfs fs.FS, submitToken string, localView bool, idVerifier *idauth.Verifier, auth serveAuthConfig, oauthClient *idauth.OAuthClient) server.Options {
+	return server.Options{
+		Store:         store,
+		WebFS:         wfs,
+		AllowSubmit:   true,
+		SubmitToken:   submitToken,
+		EnableLive:    localView,
+		ValidRunsOnly: !localView,
+
+		IDVerifier:           idVerifier,
+		RequireVerifiedVotes: auth.RequireVerified,
+		OAuth:                oauthClient,
+	}
 }
 
 func cmdSubmit(args []string) error {
@@ -894,6 +905,10 @@ func cmdSubmit(args []string) error {
 			fmt.Printf("✓ Recipe attached to cloud run: %s\n", targetID)
 		}
 		return nil
+	}
+
+	if err := client.ValidatePublishable(bundle); err != nil {
+		return err
 	}
 
 	fmt.Printf("▶ Submitting %s (%s / %s / %s) to %s...\n",

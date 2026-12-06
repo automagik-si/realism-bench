@@ -29,10 +29,34 @@ type SubmitResult struct {
 	ChunkedUpload bool   `json:"chunked_upload,omitempty"`
 }
 
+// ValidatePublishable checks that a run bundle is eligible for publication to a Realism-Bench
+// server: it must have a passing evaluation (eval.passed == true) and a concrete non-placeholder
+// model identifier (after canonicalizing any attached recipe model).
+func ValidatePublishable(b runstore.RunBundle) error {
+	if b.Eval == nil || !b.Eval.Passed {
+		return fmt.Errorf("cannot publish failed or unevaluated run; only valid passing runs (eval.passed=true) may be published")
+	}
+	sanitized := runstore.SanitizeMetaForPublic(b.Meta)
+	if runstore.IsPlaceholderModel(sanitized.Model) {
+		return fmt.Errorf("cannot publish run with placeholder model %q; model must name a specific model", sanitized.Model)
+	}
+	if b.Meta.Recipe != nil && strings.TrimSpace(b.Meta.Recipe.Model) != "" {
+		if runstore.IsPlaceholderModel(b.Meta.Recipe.Model) {
+			return fmt.Errorf("cannot publish run with placeholder model %q; model must name a specific model", b.Meta.Recipe.Model)
+		}
+	} else if runstore.IsPlaceholderModel(b.Meta.Model) {
+		return fmt.Errorf("cannot publish run with placeholder model %q; model must name a specific model", b.Meta.Model)
+	}
+	return nil
+}
+
 func Submit(cloudURL, token string, bundle runstore.RunBundle) (SubmitResult, error) {
 	cloudURL = strings.TrimRight(strings.TrimSpace(cloudURL), "/")
 	if cloudURL == "" {
 		return SubmitResult{}, fmt.Errorf("cloud URL is required")
+	}
+	if err := ValidatePublishable(bundle); err != nil {
+		return SubmitResult{}, err
 	}
 	bundle.Meta = wireMeta(bundle.Meta)
 	httpClient := &http.Client{Timeout: 5 * time.Minute}

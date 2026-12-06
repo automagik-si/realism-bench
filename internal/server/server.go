@@ -34,11 +34,12 @@ import (
 )
 
 type Options struct {
-	Store       *runstore.Store
-	WebFS       fs.FS
-	AllowSubmit bool
-	SubmitToken string // optional bearer token for POST /api/v1/submissions
-	EnableLive  bool   // allow launching local live previews from workspace/
+	Store         *runstore.Store
+	WebFS         fs.FS
+	AllowSubmit   bool
+	SubmitToken   string // optional bearer token for POST /api/v1/submissions
+	EnableLive    bool   // allow launching local live previews from workspace/
+	ValidRunsOnly bool   // public mode: expose only evaluated passing runs (eval.passed=true)
 
 	// IDVerifier verifies Automagik ID passkey tokens for verified human voting. Nil disables
 	// verified voting: Bearer tokens on judging routes are refused and votes stay unverified.
@@ -221,6 +222,29 @@ func publicBundle(b *runstore.RunBundle) *runstore.RunBundle {
 	return &cp
 }
 
+// isRunVisible reports whether b may be exposed by read endpoints. When ValidRunsOnly is enabled
+// (the public `serve` mode), only evaluated passing runs are visible.
+func (s *Server) isRunVisible(b runstore.RunBundle) bool {
+	if !s.opts.ValidRunsOnly {
+		return true
+	}
+	return b.Eval != nil && b.Eval.Passed
+}
+
+// filterVisibleRuns returns the subset of runs visible under the server's ValidRunsOnly policy.
+func (s *Server) filterVisibleRuns(runs []runstore.RunBundle) []runstore.RunBundle {
+	if !s.opts.ValidRunsOnly {
+		return runs
+	}
+	out := make([]runstore.RunBundle, 0, len(runs))
+	for _, b := range runs {
+		if b.Eval != nil && b.Eval.Passed {
+			out = append(out, b)
+		}
+	}
+	return out
+}
+
 // loadRun resolves a run by its stored ID first (keeping direct and raw IDs working), then by
 // the host-neutral public ID that runstore.PublicRunID projects for runs minted before host
 // aliases were stripped from IDs.
@@ -301,6 +325,7 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	runs, _ := s.opts.Store.List("")
+	runs = s.filterVisibleRuns(runs)
 	realTakes, _ := s.opts.Store.ListRealTakes("")
 	counts := map[string]int{}
 	customSuite := map[string]string{}
@@ -410,6 +435,7 @@ func (s *Server) handleRealityNext(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	runs = s.filterVisibleRuns(runs)
 	realTakes, _ := s.opts.Store.ListRealTakes(taskFilter)
 	existingVotes, _ := s.opts.Store.ListRealityVotes(taskFilter)
 
@@ -1244,6 +1270,7 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	allRuns = s.filterVisibleRuns(allRuns)
 	taskTiers := map[string]string{}
 	if tList, err := tasks.List(); err == nil {
 		for _, t := range tList {
@@ -2289,6 +2316,7 @@ func (s *Server) handleRuns(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	runs = s.filterVisibleRuns(runs)
 	if suiteFilter != "" && suiteFilter != "all" {
 		var filtered []runstore.RunBundle
 		for _, b := range runs {
@@ -2312,8 +2340,12 @@ func (s *Server) handleRunDetail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	b, err := s.loadRun(id)
-	if err != nil {
-		writeErr(w, http.StatusNotFound, err.Error())
+	if err != nil || !s.isRunVisible(b) {
+		if err != nil {
+			writeErr(w, http.StatusNotFound, err.Error())
+		} else {
+			writeErr(w, http.StatusNotFound, "run not found")
+		}
 		return
 	}
 	// Votes reference the stored ID; the public ID is only projected into the response.
@@ -2709,6 +2741,7 @@ func (s *Server) handleArenaPair(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	runs = s.filterVisibleRuns(runs)
 	realTakes, _ := s.opts.Store.ListRealTakes(taskFilter)
 	allVotes, _ := s.opts.Store.ListVotes(taskFilter)
 
@@ -3139,7 +3172,7 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var meta runstore.RunMeta
-	if err := json.Unmarshal([]byte(metaRaw), &meta); err != nil || meta.Task == "" || meta.User == "" || meta.Harness == "" || meta.Model == "" {
+	if err := json.Unmarshal([]byte(metaRaw), &meta); err != nil || meta.Task == "" || meta.User == "" || meta.Harness == "" {
 		writeErr(w, http.StatusBadRequest, "meta must include task, user, harness, and model")
 		return
 	}
@@ -3156,6 +3189,19 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 	rawMeta := meta
 	meta = runstore.SanitizeMetaForPublic(meta)
 	meta.PublicID = "" // only the server pins a public alias
+
+	// Fail-closed publication gate: reject placeholder/unresolved model names and any missing,
+	// malformed, or failing eval report before touching disk (zero orphan run directories).
+	if !isPublishableModel(rawMeta, meta) {
+		writeErr(w, http.StatusUnprocessableEntity, "submission rejected: model must name a specific model, not a placeholder")
+		return
+	}
+	evalRaw := strings.TrimSpace(r.FormValue("eval"))
+	var ev runstore.EvalReport
+	if evalRaw == "" || json.Unmarshal([]byte(evalRaw), &ev) != nil || !ev.Passed {
+		writeErr(w, http.StatusUnprocessableEntity, "submission rejected: only valid passing runs (eval.passed=true) may be published")
+		return
+	}
 
 	// Validate an attached judge report before anything touches disk, so a malformed or
 	// self-judging report is refused without leaving an orphan run directory. A judge field
@@ -3192,12 +3238,10 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if evalRaw := r.FormValue("eval"); evalRaw != "" {
-		var ev runstore.EvalReport
-		if json.Unmarshal([]byte(evalRaw), &ev) == nil {
-			ev.RunID = runID
-			_ = s.opts.Store.SaveEval(dir, ev)
-		}
+	ev.RunID = runID
+	if err := s.opts.Store.SaveEval(dir, ev); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
 	}
 	if judge != nil {
 		judge.RunID = runID
@@ -3234,6 +3278,22 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 		"url":            "/runs/" + runID,
 		"chunked_upload": true,
 	})
+}
+
+// isPublishableModel reports whether a submission's model identifies a concrete, non-placeholder
+// model both after sanitization and in its authoritative raw source (Recipe.Model when declared,
+// otherwise rawMeta.Model).
+func isPublishableModel(rawMeta, sanitizedMeta runstore.RunMeta) bool {
+	isConcrete := func(model string) bool {
+		return judgeModelKeys(model) != nil && !runstore.IsPlaceholderModel(model)
+	}
+	if !isConcrete(sanitizedMeta.Model) {
+		return false
+	}
+	if rawMeta.Recipe != nil && strings.TrimSpace(rawMeta.Recipe.Model) != "" {
+		return isConcrete(rawMeta.Recipe.Model)
+	}
+	return isConcrete(rawMeta.Model)
 }
 
 // judgeEffortSuffixes are reasoning-effort or speed suffixes that name the same weights: every
@@ -3611,8 +3671,12 @@ func (s *Server) handlePreview(w http.ResponseWriter, r *http.Request) {
 	}
 	id := strings.TrimPrefix(r.URL.Path, "/api/v1/preview/")
 	b, err := s.loadRun(id)
-	if err != nil {
-		writeErr(w, http.StatusNotFound, err.Error())
+	if err != nil || !s.isRunVisible(b) {
+		if err != nil {
+			writeErr(w, http.StatusNotFound, err.Error())
+		} else {
+			writeErr(w, http.StatusNotFound, "run not found")
+		}
 		return
 	}
 	inst, err := s.preview.Start(b.Meta.ID, filepath.Join(b.Dir, "workspace"))
@@ -3652,7 +3716,7 @@ func (s *Server) handleMedia(w http.ResponseWriter, r *http.Request) {
 	}
 	reqID := parts[0] + "/" + parts[1]
 	b, err := s.loadRun(reqID)
-	if err != nil || (b.Meta.ID != reqID && runstore.PublicRunID(b.Meta) != reqID) {
+	if err != nil || !s.isRunVisible(b) || (b.Meta.ID != reqID && runstore.PublicRunID(b.Meta) != reqID) {
 		notFound()
 		return
 	}

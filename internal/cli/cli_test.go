@@ -3,9 +3,12 @@ package cli
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -319,5 +322,125 @@ func TestWizardJudgeDefaults(t *testing.T) {
 		if d.placeholder != "default" || d.effort != "" || d.description != "Leave blank for harness default" {
 			t.Fatalf("%q defaults = %+v, want default placeholder, empty effort", jh, d)
 		}
+	}
+}
+
+func TestCmdSubmitRefusesFailedUnevaluatedAndPlaceholderRuns(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "home")
+	t.Setenv("REALISM_BENCH_HOME", root)
+	t.Setenv("LMARK_HOME", "")
+
+	store, err := runstore.Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Failed run
+	failID, failDir, err := store.NewRunDir("r-rain-window", "omp", "Qwen/Qwen4-35B-A3B")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveMeta(failDir, runstore.RunMeta{
+		ID: failID, Task: "r-rain-window", User: "demo", Harness: "omp", Model: "Qwen/Qwen4-35B-A3B",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveEval(failDir, runstore.EvalReport{RunID: failID, Passed: false, FailureReason: "blank frame"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Unevaluated run
+	unevalID, unevalDir, err := store.NewRunDir("r-rain-window", "omp", "Qwen/Qwen4-35B-A3B")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveMeta(unevalDir, runstore.RunMeta{
+		ID: unevalID, Task: "r-rain-window", User: "demo", Harness: "omp", Model: "Qwen/Qwen4-35B-A3B",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Passing run with placeholder model
+	phID, phDir, err := store.NewRunDir("r-rain-window", "omp", "default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveMeta(phDir, runstore.RunMeta{
+		ID: phID, Task: "r-rain-window", User: "demo", Harness: "omp", Model: "default",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveEval(phDir, runstore.EvalReport{RunID: phID, Passed: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	var hits atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		t.Errorf("unexpected HTTP request %s %s", r.Method, r.URL.Path)
+		http.Error(w, "should not be called", http.StatusInternalServerError)
+	}))
+	defer ts.Close()
+
+	for _, tc := range []struct {
+		name    string
+		runID   string
+		wantSub string
+	}{
+		{"failed run", failID, "eval.passed=true"},
+		{"unevaluated run", unevalID, "eval.passed=true"},
+		{"placeholder model", phID, "placeholder"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := cmdSubmit([]string{tc.runID, "--cloud", ts.URL, "--token", "tok"})
+			if err == nil {
+				t.Fatalf("expected error for %s, got nil", tc.name)
+			}
+			if !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("err = %q, want substring %q", err.Error(), tc.wantSub)
+			}
+		})
+	}
+	if n := hits.Load(); n != 0 {
+		t.Fatalf("expected 0 HTTP requests from refused cmdSubmit calls, got %d", n)
+	}
+
+	// Verify --patch --judge flow still hits PATCH endpoint for an existing submitted run
+	var patchPath string
+	patchTS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		patchPath = r.Method + " " + r.URL.Path
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer patchTS.Close()
+
+	if err := store.SaveJudge(failDir, runstore.JudgeReport{
+		RunID: failID, JudgeHarness: "agy", JudgeModel: "gemini-4-neon-medium", Overall: 85, Summary: "ok",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmdSubmit([]string{failID, "--patch", "--judge", "--cloud", patchTS.URL, "--token", "tok"}); err != nil {
+		t.Fatalf("cmdSubmit --patch --judge failed: %v", err)
+	}
+	if patchPath != "PATCH /api/v1/submissions/"+failID+"/judge" {
+		t.Fatalf("patch request = %q, want PATCH /api/v1/submissions/%s/judge", patchPath, failID)
+	}
+}
+
+func TestBuildServeOptionsValidRunsOnly(t *testing.T) {
+	serveOpts := buildServeOptions(nil, nil, "tok", false, nil, serveAuthConfig{}, nil)
+	if !serveOpts.ValidRunsOnly {
+		t.Fatalf("public serve mode must set ValidRunsOnly=true, got %+v", serveOpts)
+	}
+	if serveOpts.EnableLive {
+		t.Fatalf("public serve mode must set EnableLive=false, got %+v", serveOpts)
+	}
+
+	viewOpts := buildServeOptions(nil, nil, "tok", true, nil, serveAuthConfig{}, nil)
+	if viewOpts.ValidRunsOnly {
+		t.Fatalf("local view mode must set ValidRunsOnly=false, got %+v", viewOpts)
+	}
+	if !viewOpts.EnableLive {
+		t.Fatalf("local view mode must set EnableLive=true, got %+v", viewOpts)
 	}
 }

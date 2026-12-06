@@ -99,6 +99,7 @@ func (s *Server) visualRealismSummary() (arenaSummary, error) {
 	if err != nil {
 		return arenaSummary{}, err
 	}
+	runs = s.filterVisibleRuns(runs)
 	votes, err := s.opts.Store.ListVotes("")
 	if err != nil {
 		return arenaSummary{}, err
