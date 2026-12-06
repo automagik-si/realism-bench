@@ -44,6 +44,12 @@ type RunRequest struct {
 	Recipe           *runstore.RecipeInfo
 }
 
+// localityHint reports whether a run is local before its run ID is minted: an explicit
+// flag, a local serving route (e.g. "local/route") or recipe-declared GPUs.
+func localityHint(req RunRequest, modelLabel string) bool {
+	return req.IsLocal || runstore.IsLocalModelHint(modelLabel) || (req.Recipe != nil && strings.TrimSpace(req.Recipe.HardwareGPUs) != "")
+}
+
 // Execute prepares ~/.lmark/runs/<task>/<id>/workspace, runs the agent inside the HUD PTY,
 // collects workspace stats, and saves meta.json.
 func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runstore.RunBundle, error) {
@@ -51,7 +57,7 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 	if modelLabel == "" {
 		modelLabel = "default"
 	}
-	hintLocal := req.IsLocal || (req.Recipe != nil && strings.TrimSpace(req.Recipe.HardwareGPUs) != "")
+	hintLocal := localityHint(req, modelLabel)
 	publicModel := runstore.CanonicalModel(modelLabel, req.Recipe, hintLocal)
 	runID, runDir, err := store.NewRunDir(req.Task.ID, req.Harness, publicModel)
 	if err != nil {
@@ -110,6 +116,7 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 		Harness:         req.Harness,
 		HarnessVersion:  hVer,
 		Model:           publicModel,
+		IsLocal:         hintLocal,
 		Effort:          req.Effort,
 		StartedAt:       time.Now().UTC(),
 		Hardware:        hw,

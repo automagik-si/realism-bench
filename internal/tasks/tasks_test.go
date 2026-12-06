@@ -85,7 +85,9 @@ func TestNormalizeSuiteVersion(t *testing.T) {
 			t.Fatalf("NormalizeSuiteVersion(%q) = (%q, %v), want (%q, nil)", in, got, err, want)
 		}
 	}
-	if _, err := NormalizeSuiteVersion("3.0"); err == nil {
-		t.Fatalf("expected error for unsupported suite 3.0")
+	for _, in := range []string{"3.0", "v", "V", " v "} {
+		if _, err := NormalizeSuiteVersion(in); err == nil {
+			t.Fatalf("expected error for unsupported suite %q", in)
+		}
 	}
 }

@@ -25,9 +25,12 @@ const (
 // into "1.0" or "2.0".
 func NormalizeSuiteVersion(v string) (string, error) {
 	s := strings.ToLower(strings.TrimSpace(v))
+	if s == "" {
+		return SuiteVersionV1, nil
+	}
 	s = strings.TrimPrefix(s, "v")
 	switch s {
-	case "", "1", "1.0":
+	case "1", "1.0":
 		return SuiteVersionV1, nil
 	case "2", "2.0":
 		return SuiteVersionV2, nil

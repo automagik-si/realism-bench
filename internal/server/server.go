@@ -761,16 +761,21 @@ type SceneScore struct {
 // maxFailureReasonLen caps SceneScore.FailureReason so scene-chip tooltips stay readable.
 const maxFailureReasonLen = 140
 
-// Public failure-summary patterns. URLs are shielded before paths are scrubbed so query
-// strings such as "?next=/home/help" survive; every absolute path (Go path errors with
-// spaces, UNC, Windows drive and Unix roots) becomes "<path>".
+// Public failure-summary patterns. Operation-level failures collapse to their operation
+// (and exit code), never echoing subprocess commands or output. URLs are shielded before
+// paths are scrubbed so query strings such as "?next=/home/help" survive; every quoted or
+// absolute path (Go path errors, UNC and Windows drive paths with spaces, Unix roots)
+// becomes "<path>".
 var (
 	failureURLPattern     = regexp.MustCompile(`https?://[^\s"'<>]+`)
+	failureQuoted         = regexp.MustCompile(`(^|[^\w])("[^"\r\n]*"|'[^'\r\n]*')`)
+	failureQuotedPath     = regexp.MustCompile(`^.(?:.*[/\\]|[A-Za-z]:)`)
 	failureGoPathErr      = regexp.MustCompile(`(open|stat|lstat|read|readdir|chdir|mkdir|remove|rename|create)\s+((?:[A-Za-z]:[\\/]|\\\\|~/|/)[^:\r\n]+)`)
-	failureUNCPath        = regexp.MustCompile(`\\\\[^\\\s"'<>|]+\\[^\s"'<>|;,()\[\]]+`)
-	failureWindowsPath    = regexp.MustCompile(`[A-Za-z]:[\\/][^\s"'<>|;,()\[\]]+(?:\s+[^\s"'<>|;,()\[\]]*[\\/][^\s"'<>|;,()\[\]]*)*`)
-	failureUnixPath       = regexp.MustCompile(`(^|[^\w./~:-])(?:/[A-Za-z0-9._-]+/[^\s"'<>|:;,()\[\]]*|~/[^\s"'<>|:;,()\[\]]*)`)
-	failureExitPrefix     = regexp.MustCompile(`^((?:build|install|tests) failed \((?:exit )?-?\d+\))\s*:`)
+	failureUNCPath        = regexp.MustCompile(`\\\\[^\\\r\n"'<>|:,()\[\]]+\\[^:\r\n"'<>|,;()\[\]]+`)
+	failureWindowsPath    = regexp.MustCompile(`\b[A-Za-z]:[\\/][^:\r\n"'<>|,;()\[\]]+`)
+	failureUnixPath       = regexp.MustCompile(`(^|[^\w./~:-])(?:/[A-Za-z0-9._-]+(?:/[^\s"'<>|:;,()\[\]]*)*|~/[^\s"'<>|:;,()\[\]]*)`)
+	failureOpPrefix       = regexp.MustCompile(`^((?:build|install|tests|serve) failed(?: \((?:exit )?-?\d+\))?|serve returned HTTP \d+|video capture failed)\s*(?::|$)`)
+	failureChromeLaunch   = regexp.MustCompile(`^chrome launch\s*(?::|$)`)
 	failureConfigFile     = regexp.MustCompile(`(?i)\b(?:lmark|realism)\.json\b`)
 	failureMissingPattern = regexp.MustCompile(`(?i)no such file|cannot find the (?:file|path)|does not exist`)
 )
@@ -809,8 +814,11 @@ func summarizePublicFailure(ev *runstore.EvalReport) string {
 // collapses it to one line of at most maxFailureReasonLen runes, ending in "…" when cut.
 func sanitizeFailureText(reason string) string {
 	reason = strings.TrimSpace(reason)
-	if m := failureExitPrefix.FindStringSubmatch(reason); m != nil {
-		reason = m[1]
+	if m := failureOpPrefix.FindStringSubmatch(reason); m != nil {
+		return m[1]
+	}
+	if failureChromeLaunch.MatchString(reason) {
+		return "chrome launch failed"
 	}
 	if failureConfigFile.MatchString(reason) {
 		if failureMissingPattern.MatchString(reason) {
@@ -824,6 +832,13 @@ func sanitizeFailureText(reason string) string {
 	reason = failureURLPattern.ReplaceAllStringFunc(reason, func(u string) string {
 		urls = append(urls, u)
 		return fmt.Sprintf("\x00%d\x00", len(urls)-1)
+	})
+	reason = failureQuoted.ReplaceAllStringFunc(reason, func(q string) string {
+		sub := failureQuoted.FindStringSubmatch(q)
+		if failureQuotedPath.MatchString(sub[2]) {
+			return sub[1] + `"<path>"`
+		}
+		return q
 	})
 	reason = failureGoPathErr.ReplaceAllString(reason, "${1} <path>")
 	reason = failureUNCPath.ReplaceAllString(reason, "<path>")
@@ -1158,7 +1173,7 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 			agg.elecUSDSum += b.Meta.Energy.ElectricityUSD
 			agg.energyN++
 		}
-		if runstore.IsLocalModelHint(b.Meta.Model) {
+		if b.Meta.IsLocal || runstore.IsLocalModelHint(b.Meta.Model) {
 			agg.isLocal = true
 		}
 		if b.Meta.Recipe != nil {

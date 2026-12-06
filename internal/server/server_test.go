@@ -1313,13 +1313,15 @@ func TestTasksEndpointSuiteFilter(t *testing.T) {
 		{"?suite=all", "all", 5, 2, true, "all", 1, 1},
 		{"?suite=ALL", "all", 5, 2, true, "all", 1, 1},
 	}
-	bad, err := http.Get(ts.URL + "/api/v1/tasks?suite=9.9")
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = bad.Body.Close()
-	if bad.StatusCode != http.StatusBadRequest {
-		t.Fatalf("tasks?suite=9.9: status %d, want 400", bad.StatusCode)
+	for _, q := range []string{"9.9", "v", "V"} {
+		bad, err := http.Get(ts.URL + "/api/v1/tasks?suite=" + q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = bad.Body.Close()
+		if bad.StatusCode != http.StatusBadRequest {
+			t.Fatalf("tasks?suite=%s: status %d, want 400", q, bad.StatusCode)
+		}
 	}
 	for _, tc := range cases {
 		resp, err := http.Get(ts.URL + "/api/v1/tasks" + tc.query)
@@ -1423,7 +1425,7 @@ func TestSceneScoreFailureReason(t *testing.T) {
 		t.Fatal(err)
 	}
 	rt := true
-	longReason := "build failed:\n  " + strings.Repeat("npm ERR! missing peer dependency three@0.170 ", 6) + "\nsee log"
+	longReason := "build failed (exit 1):\n  " + strings.Repeat("npm ERR! missing peer dependency three@0.170 ", 6) + "\nsee log"
 	failID := seedSuiteRun(t, st, "r-rain-window", "2.0", "deepseek/deepseek-flash", nil, nil,
 		runstore.EvalReport{Passed: false, FailureReason: longReason})
 	passID := seedSuiteRun(t, st, "r-rain-window", "2.0", "openai/gpt-6.2-sol", nil, nil,
@@ -1461,7 +1463,7 @@ func TestSceneScoreFailureReason(t *testing.T) {
 				if n := len([]rune(ss.FailureReason)); n > 140 {
 					t.Fatalf("failure_reason has %d runes, want <= 140: %q", n, ss.FailureReason)
 				}
-				if !strings.HasPrefix(ss.FailureReason, "build failed: npm ERR!") || !strings.HasSuffix(ss.FailureReason, "…") {
+				if ss.FailureReason != "build failed (exit 1)" {
 					t.Fatalf("unexpected failure_reason summary %q", ss.FailureReason)
 				}
 			case passID:
@@ -1529,7 +1531,7 @@ func TestSceneScoreFailureReasonScrubsPaths(t *testing.T) {
 	}
 	reasons := map[string]string{
 		"deepseek/deepseek-flash": "open /home/alice/.realism-bench/runs/r-rain-window/run-1/realism.json: no such file or directory",
-		"openai/gpt-6.2-sol":      "build failed: ENOENT: no such file or directory, open '/Users/bob/workspace/acme-game/dist/index.html'",
+		"openai/gpt-6.2-sol":      "page error: ENOENT: no such file or directory, open '/Users/bob/workspace/acme-game/dist/index.html'",
 		"google/gemini-4-pro":     `build failed in C:\Users\carol\workspace\scene\dist: exit 1 (log ~/build.log, tmp /tmp/vite-123/out.js)`,
 	}
 	ids := map[string]string{}
@@ -1635,21 +1637,62 @@ func TestSummarizePublicFailureNeverLeaksPathsOrCommands(t *testing.T) {
 		},
 		{
 			name:      "windows path with spaces",
-			ev:        runstore.EvalReport{FailureReason: `chrome launch: exec C:\Program Files\Jane Doe\chrome.exe failed`},
-			want:      "chrome launch: exec <path> failed",
+			ev:        runstore.EvalReport{FailureReason: `browser error: exec C:\Program Files\Jane Doe\chrome.exe failed`},
+			want:      "browser error: exec <path>",
 			forbidden: []string{"Jane", "Doe", "Program"},
 		},
 		{
 			name:      "unc path",
 			ev:        runstore.EvalReport{FailureReason: `copy from \\fileserver\share\dir\file failed`},
-			want:      "copy from <path> failed",
+			want:      "copy from <path>",
 			forbidden: []string{"fileserver", "share"},
 		},
 		{
 			name:      "scratch path",
 			ev:        runstore.EvalReport{FailureReason: "chrome launch: profile /scratch/work/file locked"},
-			want:      "chrome launch: profile <path> locked",
+			want:      "chrome launch failed",
+			forbidden: []string{"scratch", "profile"},
+		},
+		{
+			name:      "unc path with spaces",
+			ev:        runstore.EvalReport{FailureReason: `cannot read \\fileserver\My Share\file.txt: denied`},
+			want:      "cannot read <path>: denied",
+			forbidden: []string{"fileserver", "My Share", "file.txt"},
+		},
+		{
+			name:      "quoted unix path with spaces",
+			ev:        runstore.EvalReport{FailureReason: `failed to parse "/tmp/Foo Workspace/scene.js"`},
+			want:      `failed to parse "<path>"`,
+			forbidden: []string{"Foo Workspace", "scene.js"},
+		},
+		{
+			name:      "single component unix root",
+			ev:        runstore.EvalReport{FailureReason: "cannot access /scratch"},
+			want:      "cannot access <path>",
 			forbidden: []string{"scratch"},
+		},
+		{
+			name: "ratios are not paths",
+			ev:   runstore.EvalReport{FailureReason: "rendered 30/60 frames, ratio 1 / 2"},
+			want: "rendered 30/60 frames, ratio 1 / 2",
+		},
+		{
+			name:      "build failure text without exit code",
+			ev:        runstore.EvalReport{FailureReason: "build failed: npm run build --profile review-profile"},
+			want:      "build failed",
+			forbidden: []string{"npm", "review-profile"},
+		},
+		{
+			name:      "serve failure text",
+			ev:        runstore.EvalReport{FailureReason: "serve failed: vite preview --profile review-profile"},
+			want:      "serve failed",
+			forbidden: []string{"vite", "review-profile"},
+		},
+		{
+			name:      "video capture failure text",
+			ev:        runstore.EvalReport{FailureReason: "video capture failed: ffmpeg -i /home/u/cap.mp4"},
+			want:      "video capture failed",
+			forbidden: []string{"ffmpeg", "cap.mp4"},
 		},
 		{
 			name:      "build failure with command and profile args",
@@ -1893,5 +1936,68 @@ func TestRealityChipsEvaluatedAndCustomOnlyPassedCount(t *testing.T) {
 	}
 	if !sawReality || !sawCustom {
 		t.Fatalf("expected reality and custom rows (reality=%v custom=%v)", sawReality, sawCustom)
+	}
+}
+
+func TestRouteOnlyLocalSubmitKeepsLocalityAcrossRecipePatch(t *testing.T) {
+	src, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt := true
+	srcID := seedSuiteRun(t, src, "r-rain-window", "2.0", "local/route",
+		&runstore.RecipeInfo{ID: "rack/qwen", Model: "Qwen/Qwen4-35B-A3B"}, nil,
+		runstore.EvalReport{Passed: true, AvgFPS: 60, Realtime: &rt})
+	b, err := src.Load(srcID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dst, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := server.New(server.Options{Store: dst, AllowSubmit: true, SubmitToken: "tok"})
+	defer srv.Close()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	res, err := client.Submit(ts.URL, "tok", b)
+	if err != nil || !res.OK || res.RunID == "" {
+		t.Fatalf("submit failed: err=%v res=%+v", err, res)
+	}
+
+	req, _ := http.NewRequest(http.MethodPatch, ts.URL+"/api/v1/submissions/"+res.RunID+"/recipe",
+		strings.NewReader(`{"id":"rack/weights","model":"test-rack/Weights"}`))
+	req.Header.Set("Authorization", "Bearer tok")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var patched struct {
+		Recipe runstore.RecipeInfo `json:"recipe"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&patched)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || patched.Recipe.Model != "local/Weights" {
+		t.Fatalf("PATCH recipe: status=%d recipe.model=%q", resp.StatusCode, patched.Recipe.Model)
+	}
+
+	rows := getLeaderboard(t, ts.URL+"/api/v1/leaderboard?suite=2.0&task=r-rain-window")
+	found := false
+	for _, row := range rows {
+		if row.IsReality {
+			continue
+		}
+		found = true
+		if !row.IsLocal || row.Model != "local/Weights" || row.Recipe == nil || row.Recipe.Model != "local/Weights" {
+			t.Fatalf("row is_local=%v model=%q recipe=%+v", row.IsLocal, row.Model, row.Recipe)
+		}
+		if strings.Contains(row.SystemKey, "test-rack") || strings.Contains(row.SystemKey, "local/route") {
+			t.Fatalf("system key not host-neutral: %q", row.SystemKey)
+		}
+	}
+	if !found {
+		t.Fatalf("expected a leaderboard row, got %+v", rows)
 	}
 }

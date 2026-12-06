@@ -3,7 +3,10 @@ package runner
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"automagik.si/lmark/internal/runstore"
 )
 
 func TestHasWorkspaceChanges(t *testing.T) {
@@ -92,5 +95,28 @@ func TestEnsureIsolatedCLIHidesSourceDir(t *testing.T) {
 	binDir2, binPath2 := ensureIsolatedCLI(storeRoot, fakeRepoBin)
 	if binDir2 != wantDir || binPath2 != wantPath {
 		t.Fatalf("second call mismatch: (%q, %q)", binDir2, binPath2)
+	}
+}
+
+func TestRouteOnlyLocalRunIDNeverEmbedsPrivateHost(t *testing.T) {
+	req := RunRequest{Model: "local/route", Recipe: &runstore.RecipeInfo{Model: "test-rack/Weights"}}
+	hintLocal := localityHint(req, req.Model)
+	if !hintLocal {
+		t.Fatalf("expected local/route to hint a local run")
+	}
+	publicModel := runstore.CanonicalModel(req.Model, req.Recipe, hintLocal)
+	if publicModel != "local/Weights" {
+		t.Fatalf("public model = %q, want local/Weights", publicModel)
+	}
+	st, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	runID, _, err := st.NewRunDir("r-rain-window", "omp", publicModel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(runID, "test-rack") {
+		t.Fatalf("run ID leaks private host: %q", runID)
 	}
 }

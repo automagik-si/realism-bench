@@ -103,6 +103,7 @@ type RunMeta struct {
 	Harness          string             `json:"harness"`
 	HarnessVersion   string             `json:"harness_version,omitempty"`
 	Model            string             `json:"model"`
+	IsLocal          bool               `json:"is_local,omitempty"`
 	Effort           string             `json:"effort,omitempty"`
 	TrialIndex       int                `json:"trial_index,omitempty"`
 	ShotsUsed        int                `json:"shots_used,omitempty"`
@@ -167,11 +168,18 @@ func CanonicalModel(model string, recipe *RecipeInfo, isLocal bool) string {
 		return CanonicalModel(recipe.Model, nil, isLocal)
 	}
 
-	m := strings.Trim(strings.TrimSpace(model), "/")
-	if m == "" {
+	// Trim whitespace around every "/"-separated segment and drop empty segments, so outer
+	// slashes and spaces never survive into the identity (a first pass is already a fixed point).
+	var parts []string
+	for _, p := range strings.Split(model, "/") {
+		if p = strings.TrimSpace(p); p != "" {
+			parts = append(parts, p)
+		}
+	}
+	if len(parts) == 0 {
 		return "default"
 	}
-	parts := strings.Split(m, "/")
+	m := strings.Join(parts, "/")
 
 	// 3+ slash-separated segments (e.g. "<private-host>/<org>/<model>"):
 	// preserve known public runtime/provider prefixes (e.g. "local/Qwen/Qwen4-35B-A3B"),
@@ -214,6 +222,9 @@ func IsLocalModelHint(model string) bool {
 }
 
 func (m RunMeta) isLocalMeta() bool {
+	if m.IsLocal {
+		return true
+	}
 	if m.Usage != nil && m.Usage.IsLocal {
 		return true
 	}
@@ -238,6 +249,9 @@ func (m RunMeta) PublicModel() string {
 // private local host aliases are stripped from Model and local CLI invocations are omitted from Command.
 func SanitizeMetaForPublic(m RunMeta) RunMeta {
 	isLocal := m.isLocalMeta()
+	// Persist locality before rewriting Model: a route-only local run ("local/route" plus a
+	// recipe) loses its local/ hint once Model becomes the recipe's declared weights.
+	m.IsLocal = isLocal
 	m.Model = m.PublicModel()
 	m.Command = ""
 	m.Recipe = SanitizeRecipeForPublic(m.Recipe, isLocal)

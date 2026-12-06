@@ -215,6 +215,8 @@ func TestSanitizeMetaForPublicIsIdempotent(t *testing.T) {
 		{"known public org", "local/alex-swarm", "Qwen/Qwen4-35B-A3B", &UsageInfo{IsLocal: true}, "Qwen/Qwen4-35B-A3B", "Qwen/Qwen4-35B-A3B"},
 		{"whitespace-only recipe model keeps route", "local/route", "   ", nil, "local/route", ""},
 		{"local hint without usage, energy or GPU", "local/route", "test-rack/acme/Weights", nil, "local/acme/Weights", "local/acme/Weights"},
+		{"trailing slash and space", "local/route", "test-rack/Weights /", nil, "local/Weights", "local/Weights"},
+		{"spaces around every segment", "local/route", " / test-rack / acme / Weights / ", nil, "local/acme/Weights", "local/acme/Weights"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -253,5 +255,33 @@ func TestLocalModelHintMarksRunLocal(t *testing.T) {
 	}
 	if strings.Contains(raw.SystemKey(), "test-rack") {
 		t.Fatalf("SystemKey leaked private prefix: %q", raw.SystemKey())
+	}
+}
+
+func TestCanonicalModelOuterSlashSpaceIsFixedPoint(t *testing.T) {
+	cases := map[string]string{
+		"test-rack/Weights /":              "local/Weights",
+		" / test-rack / acme / Weights / ": "local/acme/Weights",
+	}
+	for in, want := range cases {
+		once := CanonicalModel(in, nil, true)
+		if once != want || CanonicalModel(once, nil, true) != want {
+			t.Fatalf("CanonicalModel(%q) once=%q twice=%q, want %q", in, once, CanonicalModel(once, nil, true), want)
+		}
+	}
+}
+
+func TestSanitizeMetaForPublicPersistsRouteOnlyLocality(t *testing.T) {
+	raw := RunMeta{ID: "r1", User: "alice", Harness: "omp", Model: "local/route",
+		Recipe: &RecipeInfo{ID: "rack/qwen", Model: "Qwen/Qwen4-35B-A3B"}}
+	pub := SanitizeMetaForPublic(raw)
+	if pub.Model != "Qwen/Qwen4-35B-A3B" || !pub.IsLocal {
+		t.Fatalf("model=%q is_local=%v, want Qwen/Qwen4-35B-A3B and true", pub.Model, pub.IsLocal)
+	}
+	// A later recipe PATCH re-sanitizes the stored meta: locality must survive it.
+	pub.Recipe = &RecipeInfo{ID: "rack/weights", Model: "test-rack/Weights"}
+	again := SanitizeMetaForPublic(pub)
+	if again.Recipe.Model != "local/Weights" || again.Model != "local/Weights" || !again.IsLocal {
+		t.Fatalf("after patch: model=%q recipe.model=%q is_local=%v", again.Model, again.Recipe.Model, again.IsLocal)
 	}
 }
