@@ -986,6 +986,9 @@ func (s *Store) PublishStagedRunDir(stageDir, finalDir string) error {
 	if len(stageSegs) != 2 || stageSegs[0] != taskID || stageSegs[1] != slug || filepath.Clean(stageDir) != expectedStage {
 		return fmt.Errorf("publish run: staged run %s does not match destination %s", stageDir, finalDir)
 	}
+	if !atomicNoReplaceSupported {
+		return fmt.Errorf("publish run: atomic no-replace rename is unsupported on this platform: %w", errors.ErrUnsupported)
+	}
 
 	rootHandle, err := openStoreRoot(s.Root)
 	if err != nil {
