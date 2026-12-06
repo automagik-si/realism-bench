@@ -304,9 +304,103 @@ func (t Task) CopyStarter(workDir string) error {
 	return nil
 }
 
+// ListStarterFiles returns the sorted relative slash paths of all regular files in the task's
+// starter template, checking the on-disk starter directory first (when t.Dir is set) and falling
+// back to the embedded BuiltinFS. It excludes rail.json (overlaid per task by CopyStarter) and
+// package-lock.json (which may be rewritten by npm install).
+func (t Task) ListStarterFiles() ([]string, error) {
+	if strings.TrimSpace(t.StarterDir) == "" {
+		return nil, nil
+	}
+	isExcluded := func(rel string) bool {
+		return rel == "rail.json" || rel == "package-lock.json"
+	}
+	if t.Dir != "" {
+		starterRoot := filepath.Clean(filepath.Join(t.Dir, t.StarterDir))
+		st, err := os.Stat(starterRoot)
+		if err == nil {
+			if !st.IsDir() {
+				return nil, fmt.Errorf("starter directory %q is not a directory", starterRoot)
+			}
+			var files []string
+			err := filepath.WalkDir(starterRoot, func(p string, d os.DirEntry, walkErr error) error {
+				if walkErr != nil {
+					return walkErr
+				}
+				rel, err := filepath.Rel(starterRoot, p)
+				if err != nil || rel == "." {
+					return err
+				}
+				if d.IsDir() {
+					n := d.Name()
+					if n == "node_modules" || n == "dist" || n == ".git" {
+						return filepath.SkipDir
+					}
+					return nil
+				}
+				if !d.Type().IsRegular() {
+					return nil
+				}
+				slashRel := filepath.ToSlash(rel)
+				if isExcluded(slashRel) {
+					return nil
+				}
+				files = append(files, slashRel)
+				return nil
+			})
+			if err != nil {
+				return nil, err
+			}
+			sort.Strings(files)
+			return files, nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+	}
+	if bFS := builtintasks.BuiltinFS(); bFS != nil {
+		embRoot := strings.TrimPrefix(path.Clean(path.Join(t.ID, t.StarterDir)), "/")
+		if embRoot != "" && embRoot != "." && embRoot != ".." && !strings.HasPrefix(embRoot, "../") {
+			if _, err := fs.Stat(bFS, embRoot); err == nil {
+				sub, err := fs.Sub(bFS, embRoot)
+				if err != nil {
+					return nil, err
+				}
+				var files []string
+				err = fs.WalkDir(sub, ".", func(p string, d fs.DirEntry, walkErr error) error {
+					if walkErr != nil || p == "." {
+						return walkErr
+					}
+					if d.IsDir() {
+						n := d.Name()
+						if n == "node_modules" || n == "dist" || n == ".git" {
+							return fs.SkipDir
+						}
+						return nil
+					}
+					if !d.Type().IsRegular() {
+						return nil
+					}
+					if isExcluded(p) {
+						return nil
+					}
+					files = append(files, p)
+					return nil
+				})
+				if err != nil {
+					return nil, err
+				}
+				sort.Strings(files)
+				return files, nil
+			}
+		}
+	}
+	return nil, os.ErrNotExist
+}
+
 // ReadStarterFile reads a file at relPath from the task's starter template,
 // checking the on-disk starter directory first (when t.Dir is set, matching CopyStarter)
-// and falling back to the embedded BuiltinFS. On-disk reads are confined via os.OpenRoot,
+// and falling back to the embedded BuiltinFS. On-disk reads are root-relative, nonblocking,
 // require regular files (no symlinks/FIFOs/devices), and enforce maxStarterFileBytes.
 func (t Task) ReadStarterFile(relPath string) ([]byte, error) {
 	clean, err := validateStarterRelPath(relPath)
@@ -323,12 +417,7 @@ func (t Task) ReadStarterFile(relPath string) ([]byte, error) {
 			if !st.IsDir() {
 				return nil, fmt.Errorf("starter directory %q is not a directory", starterRoot)
 			}
-			root, err := os.OpenRoot(starterRoot)
-			if err != nil {
-				return nil, err
-			}
-			defer root.Close()
-			return readRegularFileInRoot(root, filepath.FromSlash(clean), maxStarterFileBytes)
+			return ReadBoundedRegularFileInDir(starterRoot, clean, maxStarterFileBytes)
 		}
 		if !errors.Is(err, os.ErrNotExist) {
 			return nil, err
@@ -344,39 +433,6 @@ func (t Task) ReadStarterFile(relPath string) ([]byte, error) {
 		}
 	}
 	return nil, os.ErrNotExist
-}
-
-func readRegularFileInRoot(root *os.Root, relPath string, maxBytes int64) ([]byte, error) {
-	fi, err := root.Lstat(relPath)
-	if err != nil {
-		return nil, err
-	}
-	if !fi.Mode().IsRegular() {
-		return nil, fmt.Errorf("starter file %q is not a regular file", relPath)
-	}
-	if fi.Size() > maxBytes {
-		return nil, fmt.Errorf("starter file %q exceeds %d byte limit (%d bytes)", relPath, maxBytes, fi.Size())
-	}
-	f, err := root.Open(relPath)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	fi2, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if !fi2.Mode().IsRegular() || !os.SameFile(fi, fi2) {
-		return nil, fmt.Errorf("starter file %q changed or is not a regular file", relPath)
-	}
-	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(data)) > maxBytes {
-		return nil, fmt.Errorf("starter file %q exceeds %d byte limit", relPath, maxBytes)
-	}
-	return data, nil
 }
 
 func readBoundedFSFile(fsys fs.FS, name string, maxBytes int64) ([]byte, error) {

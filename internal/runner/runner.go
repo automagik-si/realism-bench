@@ -163,6 +163,8 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 		Harness:         req.Harness,
 		Profile:         req.Profile,
 		Model:           modelLabel,
+		RawModel:        strings.TrimSpace(req.Model),
+		RawModelSet:     true,
 		WorkDir:         workDir,
 		IsLocalOverride: req.IsLocal,
 		ManualCostUSD:   req.ManualCostUSD,

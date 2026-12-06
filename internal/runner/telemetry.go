@@ -29,6 +29,8 @@ type TelemetryOpts struct {
 	Harness         string
 	Profile         string
 	Model           string
+	RawModel        string
+	RawModelSet     bool
 	WorkDir         string
 	IsLocalOverride bool
 	ManualCostUSD   float64
@@ -366,6 +368,29 @@ func DetectLocalEndpoint(opts TelemetryOpts) (bool, string) {
 	}
 
 	h := strings.ToLower(strings.TrimSpace(opts.Harness))
+	if h == "qwen" || h == "qwen-code" {
+		reqModel := opts.Model
+		if opts.RawModelSet {
+			reqModel = opts.RawModel
+		}
+		settings, _ := harness.ReadQwenSettings()
+		authType, _, baseURL, hasBaseURL := harness.ResolveQwenActiveEndpoint(reqModel, settings)
+		if authType == "qwen-oauth" || authType == "qwen-subscription" {
+			return false, ""
+		}
+		if hasBaseURL {
+			if isLocalBaseURL(baseURL) {
+				return true, deriveMetricsURL(baseURL)
+			}
+			return false, ""
+		}
+		m := strings.ToLower(strings.TrimSpace(reqModel))
+		if strings.HasPrefix(m, "local/") || strings.HasPrefix(m, "ollama/") || strings.HasPrefix(m, "vllm/") || strings.HasPrefix(m, "mlx/") || strings.HasPrefix(m, "lmstudio/") {
+			return true, ""
+		}
+		return false, ""
+	}
+
 	m := strings.ToLower(strings.TrimSpace(opts.Model))
 	if strings.HasPrefix(m, "local/") || strings.HasPrefix(m, "ollama/") || strings.HasPrefix(m, "vllm/") || strings.HasPrefix(m, "mlx/") || strings.HasPrefix(m, "lmstudio/") {
 		// Also try to discover harness baseUrl for local metrics scraping
@@ -376,11 +401,6 @@ func DetectLocalEndpoint(opts TelemetryOpts) (bool, string) {
 		}
 		if h == "omp" && opts.Profile != "" {
 			if baseURL, ok := findOmpProfileBaseURL(opts.Profile); ok && isLocalBaseURL(baseURL) {
-				return true, deriveMetricsURL(baseURL)
-			}
-		}
-		if h == "qwen" || h == "qwen-code" {
-			if baseURL, ok := findQwenBaseURL(opts.Model); ok && isLocalBaseURL(baseURL) {
 				return true, deriveMetricsURL(baseURL)
 			}
 		}
@@ -395,12 +415,6 @@ func DetectLocalEndpoint(opts TelemetryOpts) (bool, string) {
 		if baseURL, ok := findOmpProfileBaseURL(opts.Profile); ok && isLocalBaseURL(baseURL) {
 			return true, deriveMetricsURL(baseURL)
 		}
-	}
-	if h == "qwen" || h == "qwen-code" {
-		if baseURL, ok := findQwenBaseURL(opts.Model); ok && isLocalBaseURL(baseURL) {
-			return true, deriveMetricsURL(baseURL)
-		}
-		return false, ""
 	}
 	return false, ""
 }
@@ -423,77 +437,6 @@ func findOmpProfileBaseURL(profile string) (string, bool) {
 			if v != "" {
 				return v, true
 			}
-		}
-	}
-	return "", false
-}
-
-func qwenRuntimeDir() (string, error) {
-	if v := strings.TrimSpace(os.Getenv("QWEN_RUNTIME_DIR")); v != "" {
-		return v, nil
-	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(home, ".qwen"), nil
-}
-
-// findQwenBaseURL resolves Qwen Code's effective API baseUrl matching QwenLM/qwen-code's
-// modelConfigResolver order: matched modelProviders[authType] entry first, then OPENAI_BASE_URL
-// only when no matched provider supplied a baseUrl and authType is openai/openai-responses.
-func findQwenBaseURL(optsModel string) (string, bool) {
-	authType := strings.TrimSpace(os.Getenv("QWEN_AUTH_TYPE"))
-	if authType == "" {
-		authType = "openai"
-	}
-	settings, _ := harness.ReadQwenSettings()
-
-	model := strings.TrimSpace(optsModel)
-	if model == "" {
-		model = strings.TrimSpace(settings.Model.Name)
-	}
-	if model == "" && (authType == "openai" || authType == "openai-responses") {
-		model = strings.TrimSpace(os.Getenv("OPENAI_MODEL"))
-	}
-
-	if entries := settings.ModelProviders[authType]; len(entries) > 0 && model != "" {
-		candidates := []string{model}
-		lowerModel := strings.ToLower(model)
-		for _, pfx := range []string{"local/", "ollama/", "vllm/", "mlx/", "lmstudio/"} {
-			if strings.HasPrefix(lowerModel, pfx) {
-				if stripped := strings.TrimSpace(model[len(pfx):]); stripped != "" {
-					candidates = append(candidates, stripped)
-				}
-				break
-			}
-		}
-		for _, cand := range candidates {
-			for _, e := range entries {
-				if strings.TrimSpace(e.ID) == cand {
-					if u := strings.TrimSpace(e.BaseURL); u != "" {
-						return u, true
-					}
-					goto envFallback
-				}
-			}
-		}
-		for _, cand := range candidates {
-			for _, e := range entries {
-				if strings.EqualFold(strings.TrimSpace(e.ID), cand) {
-					if u := strings.TrimSpace(e.BaseURL); u != "" {
-						return u, true
-					}
-					goto envFallback
-				}
-			}
-		}
-	}
-
-envFallback:
-	if authType == "openai" || authType == "openai-responses" {
-		if envURL := strings.TrimSpace(os.Getenv("OPENAI_BASE_URL")); envURL != "" {
-			return envURL, true
 		}
 	}
 	return "", false
@@ -633,7 +576,7 @@ func CollectUsage(opts TelemetryOpts, startedAt, endedAt time.Time, isLocal bool
 	}
 
 	// Fallback / supplement local tokens from vLLM Prometheus /metrics delta
-	if u.InputTokens == 0 && u.OutputTokens == 0 && vllmBefore.ok && vllmAfter.ok {
+	if u.InputTokens == 0 && u.OutputTokens == 0 && u.TotalTokens == 0 && vllmBefore.ok && vllmAfter.ok {
 		dp := int64(math.Round(vllmAfter.promptTokens - vllmBefore.promptTokens))
 		dg := int64(math.Round(vllmAfter.genTokens - vllmBefore.genTokens))
 		if dp > 0 || dg > 0 {
@@ -1216,8 +1159,8 @@ func findQwenSessionFiles(workDir string, startedAt, endedAt time.Time) (topFile
 	if strings.TrimSpace(workDir) == "" {
 		return nil, nil
 	}
-	runtimeDir, err := qwenRuntimeDir()
-	if err != nil {
+	runtimeDir := harness.QwenRuntimeDir()
+	if runtimeDir == "" {
 		return nil, nil
 	}
 	projectsDir := filepath.Join(runtimeDir, "projects")
@@ -1779,8 +1722,11 @@ func parseQwenOrchestration(workDir string, startedAt, endedAt time.Time) *runst
 			if json.Unmarshal(sc.Bytes(), &rec) != nil {
 				continue
 			}
-			if rec.Type != "assistant" {
+			if rec.Type == "tool_result" || rec.Type == "user" {
 				flushConsec()
+				continue
+			}
+			if rec.Type != "assistant" {
 				continue
 			}
 			if rec.UUID != "" {

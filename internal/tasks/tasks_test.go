@@ -232,3 +232,67 @@ func TestReadStarterFile(t *testing.T) {
 		}
 	})
 }
+
+func TestListStarterFiles(t *testing.T) {
+	want := []string{
+		"index.html",
+		"package.json",
+		"realism.json",
+		"serve.mjs",
+		"src/main.js",
+		"src/realism/contract.js",
+		"src/realism/prng.js",
+		"src/realism/rail.js",
+		"vite.config.js",
+	}
+
+	t.Run("disk-backed starter lists all active files excluding rail.json and package-lock.json", func(t *testing.T) {
+		task, err := Load("r-rain-window")
+		if err != nil {
+			t.Fatalf("Load(r-rain-window): %v", err)
+		}
+		got, err := task.ListStarterFiles()
+		if err != nil {
+			t.Fatalf("ListStarterFiles: %v", err)
+		}
+		if len(got) != len(want) {
+			t.Fatalf("ListStarterFiles = %v (len %d), want %v (len %d)", got, len(got), want, len(want))
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("ListStarterFiles[%d] = %q, want %q (all=%v)", i, got[i], want[i], got)
+			}
+		}
+	})
+
+	t.Run("embedded starter lists identical active files", func(t *testing.T) {
+		origWD, err := os.Getwd()
+		if err != nil {
+			t.Fatal(err)
+		}
+		tmp := t.TempDir()
+		if err := os.Chdir(tmp); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = os.Chdir(origWD) }()
+		t.Setenv("REALISM_BENCH_TASKS_DIR", "")
+		t.Setenv("LMARK_TASKS_DIR", "")
+
+		task, err := Load("r-rain-window")
+		if err != nil {
+			t.Fatalf("Load(r-rain-window): %v", err)
+		}
+		got, err := task.ListStarterFiles()
+		if err != nil {
+			t.Fatalf("embedded ListStarterFiles: %v", err)
+		}
+		if len(got) != len(want) {
+			t.Fatalf("embedded ListStarterFiles = %v (len %d), want %v (len %d)", got, len(got), want, len(want))
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("embedded ListStarterFiles[%d] = %q, want %q", i, got[i], want[i])
+			}
+		}
+	})
+}

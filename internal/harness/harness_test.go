@@ -263,6 +263,8 @@ func TestDetectQwenModels(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("QWEN_AUTH_TYPE", "")
+	t.Setenv("QWEN_HOME", "")
+	t.Setenv("QWEN_MODEL", "")
 	t.Setenv("QWEN_SETTINGS_PATH", settingsPath)
 	t.Setenv("OPENAI_MODEL", "Qwen/Qwen4-EnvOverride")
 
@@ -282,10 +284,91 @@ func TestDetectQwenModels(t *testing.T) {
 		}
 	}
 
-	// Clean fallback when settings file does not exist and OPENAI_MODEL is unset.
+	// Clean fallback when settings file does not exist and OPENAI_MODEL/QWEN_MODEL are unset.
 	t.Setenv("QWEN_SETTINGS_PATH", filepath.Join(tmp, "missing.json"))
 	t.Setenv("OPENAI_MODEL", "")
+	t.Setenv("QWEN_MODEL", "")
 	if empty := DetectModels(context.Background(), "qwen"); len(empty) != 0 {
 		t.Fatalf("expected empty model list for missing settings, got %+v", empty)
+	}
+}
+
+func TestQwenHomeProviderProtocolAndRuntimeDir(t *testing.T) {
+	home := t.TempDir()
+	qwenHome := filepath.Join(t.TempDir(), "custom-qwen-home")
+	if err := os.MkdirAll(qwenHome, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	settingsJSON := `{
+  "providerProtocol": {
+    "my-custom-vllm": "openai",
+    "ignored-oauth": "qwen-oauth"
+  },
+  "modelProviders": {
+    "my-custom-vllm": [
+      {"id": "custom/qwen-local", "name": "Custom Local", "baseUrl": "http://127.0.0.1:8123/v1"}
+    ],
+    "ignored-oauth": [
+      {"id": "should-not-appear", "baseUrl": "http://127.0.0.1:9999/v1"}
+    ]
+  },
+  "model": {"name": "settings-default"},
+  "security": {"auth": {"baseUrl": "http://127.0.0.1:8080/v1"}},
+  "advanced": {"runtimeOutputDir": "~/qwen-runtime-out"}
+}`
+	if err := os.WriteFile(filepath.Join(qwenHome, "settings.json"), []byte(settingsJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("HOME", home)
+	t.Setenv("QWEN_HOME", qwenHome)
+	t.Setenv("QWEN_SETTINGS_PATH", "")
+	t.Setenv("QWEN_RUNTIME_DIR", "")
+	t.Setenv("QWEN_AUTH_TYPE", "")
+	t.Setenv("OPENAI_MODEL", "")
+	t.Setenv("QWEN_MODEL", "env-qwen-model")
+	t.Setenv("OPENAI_BASE_URL", "")
+
+	// 1. QWEN_HOME + providerProtocol + QWEN_MODEL discovered by DetectModels
+	got := DetectModels(context.Background(), "qwen")
+	wantIDs := []string{"custom/qwen-local", "settings-default", "env-qwen-model"}
+	if len(got) != len(wantIDs) {
+		t.Fatalf("DetectModels with QWEN_HOME + providerProtocol = %+v, want %v", got, wantIDs)
+	}
+	for i, id := range wantIDs {
+		if got[i].ID != id {
+			t.Fatalf("model[%d].ID = %q, want %q", i, got[i].ID, id)
+		}
+	}
+
+	// 2. QwenRuntimeDir honors advanced.runtimeOutputDir with ~/ expansion when QWEN_RUNTIME_DIR is unset
+	wantRuntime := filepath.Join(home, "qwen-runtime-out")
+	if gotRT := QwenRuntimeDir(); gotRT != wantRuntime {
+		t.Fatalf("QwenRuntimeDir() = %q, want %q", gotRT, wantRuntime)
+	}
+
+	// 3. ResolveQwenActiveEndpoint: providerProtocol match, QWEN_MODEL, OPENAI_MODEL precedence, security.auth.baseUrl fallback
+	cfg, err := ReadQwenSettings()
+	if err != nil {
+		t.Fatalf("ReadQwenSettings: %v", err)
+	}
+	_, mid, base, ok := ResolveQwenActiveEndpoint("custom/qwen-local", cfg)
+	if !ok || mid != "custom/qwen-local" || base != "http://127.0.0.1:8123/v1" {
+		t.Fatalf("ResolveQwenActiveEndpoint(custom/qwen-local) = (%q, %q, %v)", mid, base, ok)
+	}
+	// Exact case-sensitive match only: case mismatch does not match custom/qwen-local; falls through to security.auth.baseUrl
+	_, _, base, ok = ResolveQwenActiveEndpoint("CUSTOM/QWEN-LOCAL", cfg)
+	if !ok || base != "http://127.0.0.1:8080/v1" {
+		t.Fatalf("ResolveQwenActiveEndpoint(case mismatch) = (%q, %v), want security.auth.baseUrl", base, ok)
+	}
+	// Empty requestedModel resolves QWEN_MODEL ("env-qwen-model") before settings.model.name, and OPENAI_MODEL before QWEN_MODEL
+	_, mid, base, ok = ResolveQwenActiveEndpoint("", cfg)
+	if !ok || mid != "env-qwen-model" || base != "http://127.0.0.1:8080/v1" {
+		t.Fatalf("ResolveQwenActiveEndpoint(empty, QWEN_MODEL) = (%q, %q, %v)", mid, base, ok)
+	}
+	t.Setenv("OPENAI_MODEL", "custom/qwen-local")
+	_, mid, base, ok = ResolveQwenActiveEndpoint("", cfg)
+	if !ok || mid != "custom/qwen-local" || base != "http://127.0.0.1:8123/v1" {
+		t.Fatalf("ResolveQwenActiveEndpoint(empty, OPENAI_MODEL>QWEN_MODEL) = (%q, %q, %v)", mid, base, ok)
 	}
 }

@@ -3,11 +3,15 @@ package runner
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"automagik.si/lmark/internal/hud"
 	"automagik.si/lmark/internal/runstore"
@@ -667,5 +671,74 @@ func TestExecuteClearsUnsupportedQwenEffort(t *testing.T) {
 	}
 	if loaded.Meta.Effort != "" {
 		t.Fatalf("expected persisted meta.json Effort to be empty for qwen, got %q", loaded.Meta.Effort)
+	}
+}
+
+func TestExecuteQwenEmptyModelRespectsRemoteDefaultOverLocalEnv(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("QWEN_HOME", "")
+	t.Setenv("QWEN_RUNTIME_DIR", "")
+	t.Setenv("QWEN_AUTH_TYPE", "")
+	t.Setenv("OPENAI_MODEL", "")
+	t.Setenv("QWEN_MODEL", "")
+	t.Setenv("REALISM_BENCH_METRICS_URL", "")
+	t.Setenv("REALISM_BENCH_VLLM_METRICS", "")
+
+	settingsPath := filepath.Join(t.TempDir(), "settings.json")
+	settingsJSON := `{
+  "modelProviders": {
+    "openai": [
+      {"id": "cloud-default-model", "baseUrl": "https://api.example.com/v1"}
+    ]
+  },
+  "model": {"name": "cloud-default-model"}
+}`
+	if err := os.WriteFile(settingsPath, []byte(settingsJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("QWEN_SETTINGS_PATH", settingsPath)
+
+	var metricsHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		metricsHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("vllm:prompt_tokens_total 100\nvllm:generation_tokens_total 50\n"))
+	}))
+	defer srv.Close()
+	t.Setenv("OPENAI_BASE_URL", srv.URL+"/v1")
+
+	st, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	orig := runAgent
+	runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
+		now := time.Now()
+		return hud.Result{ExitCode: 0, StartedAt: now, EndedAt: now.Add(time.Second), WallS: 1.0}, nil
+	}
+	t.Cleanup(func() { runAgent = orig })
+
+	bundle, err := Execute(context.Background(), st, RunRequest{
+		Task:        tasks.Task{ID: "r-rain-window", Prompt: "build a scene"},
+		User:        "tester",
+		Harness:     "qwen",
+		Model:       "", // Empty req.Model becomes modelLabel="default" for display, must NOT mask settings.model.name!
+		Headless:    true,
+		DisableHUD:  true,
+		SkipPower:   true,
+		SkipMetrics: false,
+	})
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if metricsHits.Load() != 0 {
+		t.Fatalf("expected remote default model NOT to scrape local OPENAI_BASE_URL /metrics, got %d hits", metricsHits.Load())
+	}
+	if bundle.Meta.IsLocal {
+		t.Fatalf("expected bundle.Meta.IsLocal=false for remote default model")
+	}
+	if bundle.Meta.Usage != nil && bundle.Meta.Usage.IsLocal {
+		t.Fatalf("expected bundle.Meta.Usage.IsLocal=false for remote default model, got %+v", bundle.Meta.Usage)
 	}
 }

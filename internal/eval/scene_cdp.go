@@ -14,7 +14,6 @@ import (
 	"runtime"
 	"sort"
 	"strings"
-	"syscall"
 	"time"
 
 	"automagik.si/lmark/internal/app"
@@ -1958,7 +1957,7 @@ func startSubmissionServer(ctx context.Context, workDir string, cfg app.Config) 
 	}
 	srvCmd := exec.Command("sh", "-c", cfg.Serve)
 	srvCmd.Dir = workDir
-	srvCmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	setProcessGroup(srvCmd)
 	srvCmd.Env = append(os.Environ(), fmt.Sprintf("PORT=%d", port))
 	var srvLog bytes.Buffer
 	srvCmd.Stdout = &srvLog
@@ -1983,10 +1982,7 @@ func stopProcessGroup(cmd *exec.Cmd) {
 	if cmd == nil || cmd.Process == nil {
 		return
 	}
-	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
-	time.Sleep(150 * time.Millisecond)
-	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-	_ = cmd.Wait()
+	stopProcessGroupWithGrace(cmd, 150*time.Millisecond)
 }
 
 func meanFloat(xs []float64) float64 {

@@ -13,7 +13,6 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"automagik.si/lmark/internal/app"
@@ -135,7 +134,7 @@ func Run(ctx context.Context, store *runstore.Store, runID string, opts Options)
 	}
 	srvCmd := exec.Command("sh", "-c", cfg.Serve)
 	srvCmd.Dir = workDir
-	srvCmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	setProcessGroup(srvCmd)
 	srvCmd.Env = append(os.Environ(), fmt.Sprintf("PORT=%d", port))
 	var srvLog bytes.Buffer
 	srvCmd.Stdout = &srvLog
@@ -146,12 +145,7 @@ func Run(ctx context.Context, store *runstore.Store, runID string, opts Options)
 		return rep, nil
 	}
 	defer func() {
-		if srvCmd.Process != nil {
-			_ = syscall.Kill(-srvCmd.Process.Pid, syscall.SIGTERM)
-			time.Sleep(250 * time.Millisecond)
-			_ = syscall.Kill(-srvCmd.Process.Pid, syscall.SIGKILL)
-		}
-		_ = srvCmd.Wait()
+		stopProcessGroupWithGrace(srvCmd, 250*time.Millisecond)
 	}()
 
 	entry := cfg.Entry

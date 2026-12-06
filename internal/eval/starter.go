@@ -5,11 +5,10 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
-	"io"
+	"html"
 	"net/url"
 	"os"
 	"path"
-	"path/filepath"
 	"strings"
 
 	"automagik.si/lmark/internal/tasks"
@@ -20,55 +19,12 @@ const (
 	maxStarterFileBytes            = 4 << 20 // 4 MiB cap for starter/workspace reads
 )
 
-// starterRuntimeFiles are the starter runtime modules loaded by src/main.js plus Vite build config.
-// Editing any of these alters active scene execution and defers to full evaluation.
-var starterRuntimeFiles = []string{
-	"src/main.js",
-	"src/realism/contract.js",
-	"src/realism/prng.js",
-	"src/realism/rail.js",
-	"vite.config.js",
-}
-
 func isStarterHarness(harness string) bool {
 	return strings.EqualFold(strings.TrimSpace(harness), "starter")
 }
 
 func normalizeCRLF(b []byte) []byte {
 	return bytes.ReplaceAll(b, []byte("\r\n"), []byte("\n"))
-}
-
-func readRegularFileInRoot(root *os.Root, relPath string, maxBytes int64) ([]byte, error) {
-	fi, err := root.Lstat(relPath)
-	if err != nil {
-		return nil, err
-	}
-	if !fi.Mode().IsRegular() {
-		return nil, fmt.Errorf("file %q is not a regular file", relPath)
-	}
-	if fi.Size() > maxBytes {
-		return nil, fmt.Errorf("file %q exceeds %d byte limit (%d bytes)", relPath, maxBytes, fi.Size())
-	}
-	f, err := root.Open(relPath)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	fi2, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if !fi2.Mode().IsRegular() || !os.SameFile(fi, fi2) {
-		return nil, fmt.Errorf("file %q changed or is not a regular file", relPath)
-	}
-	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(data)) > maxBytes {
-		return nil, fmt.Errorf("file %q exceeds %d byte limit", relPath, maxBytes)
-	}
-	return data, nil
 }
 
 func isDefaultIndexEntry(entry string) bool {
@@ -86,9 +42,9 @@ func isDefaultIndexEntry(entry string) bool {
 	return cleaned == "/" || cleaned == "/index.html"
 }
 
-// checkStarterSceneUnmodified reports whether workDir still contains the untouched starter runtime
-// files, uses the default index.html entry, and has not redirected index.html to a different entry
-// script, importmap, or executable inline script. Non-ErrNotExist I/O, symlink, non-regular-file,
+// checkStarterSceneUnmodified reports whether workDir still contains the untouched starter
+// template files, has no workspace lmark.json override, uses the default index.html entry, and
+// has not made non-inert changes to index.html. Non-ErrNotExist I/O, symlink, FIFO/non-regular,
 // and size-limit errors are returned explicitly so callers fail closed.
 func checkStarterSceneUnmodified(workDir string, task tasks.Task, entry string) (bool, error) {
 	if strings.TrimSpace(task.StarterDir) == "" {
@@ -98,40 +54,46 @@ func checkStarterSceneUnmodified(workDir string, task tasks.Task, entry string) 
 		return false, nil
 	}
 
-	starterMain, err := task.ReadStarterFile("src/main.js")
+	starterFiles, err := task.ListStarterFiles()
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return false, nil
 		}
-		return false, fmt.Errorf("read starter src/main.js: %w", err)
+		return false, fmt.Errorf("list starter files: %w", err)
 	}
-
-	workRoot, err := os.OpenRoot(workDir)
-	if err != nil {
-		return false, fmt.Errorf("open workspace root: %w", err)
+	hasStarterFile := make(map[string]bool, len(starterFiles))
+	for _, rel := range starterFiles {
+		hasStarterFile[rel] = true
 	}
-	defer workRoot.Close()
-
-	workMain, err := readRegularFileInRoot(workRoot, filepath.FromSlash("src/main.js"), maxStarterFileBytes)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return false, nil
-		}
-		return false, fmt.Errorf("read workspace src/main.js: %w", err)
-	}
-	if sha256.Sum256(normalizeCRLF(starterMain)) != sha256.Sum256(normalizeCRLF(workMain)) {
+	if !hasStarterFile["src/main.js"] {
 		return false, nil
 	}
 
-	for _, rel := range starterRuntimeFiles[1:] {
+	// If the workspace introduced lmark.json when the starter template does not contain one,
+	// it may override build/serve/entry config — defer to normal evaluation.
+	if !hasStarterFile["lmark.json"] {
+		if _, err := tasks.ReadBoundedRegularFileInDir(workDir, "lmark.json", maxStarterFileBytes); err == nil {
+			return false, nil
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return false, fmt.Errorf("read workspace lmark.json: %w", err)
+		}
+	}
+
+	for _, rel := range starterFiles {
+		if rel == "index.html" {
+			continue
+		}
 		starterBytes, err := task.ReadStarterFile(rel)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
+				if rel == "src/main.js" {
+					return false, nil
+				}
 				continue
 			}
 			return false, fmt.Errorf("read starter %s: %w", rel, err)
 		}
-		workBytes, err := readRegularFileInRoot(workRoot, filepath.FromSlash(rel), maxStarterFileBytes)
+		workBytes, err := tasks.ReadBoundedRegularFileInDir(workDir, rel, maxStarterFileBytes)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				return false, nil
@@ -143,6 +105,9 @@ func checkStarterSceneUnmodified(workDir string, task tasks.Task, entry string) 
 		}
 	}
 
+	if !hasStarterFile["index.html"] {
+		return true, nil
+	}
 	starterIdx, sErr := task.ReadStarterFile("index.html")
 	if sErr != nil {
 		if !errors.Is(sErr, os.ErrNotExist) {
@@ -150,7 +115,7 @@ func checkStarterSceneUnmodified(workDir string, task tasks.Task, entry string) 
 		}
 		return true, nil
 	}
-	workIdx, wErr := readRegularFileInRoot(workRoot, "index.html", maxStarterFileBytes)
+	workIdx, wErr := tasks.ReadBoundedRegularFileInDir(workDir, "index.html", maxStarterFileBytes)
 	if wErr != nil {
 		if errors.Is(wErr, os.ErrNotExist) {
 			return false, nil
@@ -160,11 +125,17 @@ func checkStarterSceneUnmodified(workDir string, task tasks.Task, entry string) 
 	normStarterIdx := normalizeCRLF(starterIdx)
 	normWorkIdx := normalizeCRLF(workIdx)
 	if !bytes.Equal(normWorkIdx, normStarterIdx) {
-		if indexRedirectsOrHasInlineScript(string(normWorkIdx)) {
+		if indexHasNonInertChange(string(normWorkIdx)) {
 			return false, nil
 		}
 	}
 	return true, nil
+}
+
+type parsedHTMLAttr struct {
+	nameLower string
+	val       string
+	hasVal    bool
 }
 
 type parsedScriptTag struct {
@@ -175,11 +146,13 @@ type parsedScriptTag struct {
 	body     string
 }
 
-// indexRedirectsOrHasInlineScript inspects <base href> and <script> tags in htmlDoc using
-// ASCII-only case-folding (preserving exact byte offsets across arbitrary UTF-8 content)
-// and returns true if any executable <script> redirects away from /src/main.js, contains a
-// non-whitespace inline body, or if a non-empty <script type="importmap"> is present.
-func indexRedirectsOrHasInlineScript(htmlDoc string) bool {
+// indexHasNonInertChange inspects a modified index.html using ASCII-only case-folding
+// (preserving exact byte offsets across arbitrary UTF-8 content) and HTML entity decoding
+// on all attribute values. It returns true if the document introduces any inline on* event
+// handler, active/embedded structural element (iframe, object, embed, applet, frame, frameset,
+// svg, meta refresh, link stylesheet/preload/modulepreload), non-starter executable script,
+// non-empty inline executable script or importmap, or removes the starter /src/main.js script.
+func indexHasNonInertChange(htmlDoc string) bool {
 	var (
 		hasBase  bool
 		baseHref string
@@ -204,58 +177,94 @@ func indexRedirectsOrHasInlineScript(htmlDoc string) bool {
 			break
 		}
 
-		// Capture first <base href="...">
-		if asciiHasPrefixFold(htmlDoc[i:], "<base") {
-			after := i + len("<base")
-			if after < n && isHTMLTagBoundary(htmlDoc[after]) {
-				openEnd := findHTMLTagEnd(htmlDoc, after)
-				if openEnd < 0 {
-					break
+		if i+1 >= n {
+			break
+		}
+		next := htmlDoc[i+1]
+		if !isASCIIAlpha(next) {
+			pos = i + 1
+			continue
+		}
+
+		nameEnd := i + 1
+		for nameEnd < n && !isHTMLTagBoundary(htmlDoc[nameEnd]) {
+			nameEnd++
+		}
+		if nameEnd >= n {
+			break
+		}
+		tagLower := asciiLowerString(htmlDoc[i+1 : nameEnd])
+		openEnd := findHTMLTagEnd(htmlDoc, nameEnd)
+		if openEnd < 0 {
+			return true
+		}
+
+		attrsSlice := htmlDoc[nameEnd:openEnd]
+		attrs := parseHTMLAttrs(attrsSlice)
+
+		for _, a := range attrs {
+			if strings.HasPrefix(a.nameLower, "on") {
+				return true
+			}
+		}
+
+		switch tagLower {
+		case "iframe", "object", "embed", "applet", "frame", "frameset", "svg":
+			return true
+
+		case "meta":
+			if httpEquiv, ok := findParsedAttr(attrs, "http-equiv"); ok {
+				if asciiEqualFold(strings.TrimSpace(httpEquiv), "refresh") {
+					return true
 				}
-				if !hasBase {
-					if href, ok := extractHTMLAttr(htmlDoc[after:openEnd], "href"); ok {
-						hasBase = true
-						baseHref = strings.TrimSpace(href)
+			}
+
+		case "link":
+			if relVal, ok := findParsedAttr(attrs, "rel"); ok {
+				for _, tok := range strings.Fields(asciiLowerString(relVal)) {
+					if tok == "stylesheet" || tok == "modulepreload" || tok == "preload" {
+						return true
 					}
 				}
-				pos = openEnd + 1
-				continue
 			}
+
+		case "base":
+			if !hasBase {
+				if href, ok := findParsedAttr(attrs, "href"); ok {
+					hasBase = true
+					baseHref = strings.TrimSpace(href)
+				}
+			}
+
+		case "script":
+			selfClosing := strings.HasSuffix(strings.TrimSpace(attrsSlice), "/")
+			srcVal, hasSrc := findParsedAttr(attrs, "src")
+			typeVal, hasType := findParsedAttr(attrs, "type")
+
+			body := ""
+			nextPos := openEnd + 1
+			if !selfClosing {
+				var bodyEnd int
+				bodyEnd, nextPos = findRawTextCloseEnd(htmlDoc, openEnd+1, "script")
+				body = htmlDoc[openEnd+1 : bodyEnd]
+			}
+			scripts = append(scripts, parsedScriptTag{
+				hasSrc:   hasSrc,
+				src:      srcVal,
+				hasType:  hasType,
+				typeAttr: typeVal,
+				body:     body,
+			})
+			pos = nextPos
+			continue
+
+		case "style", "textarea", "title":
+			_, nextPos := findRawTextCloseEnd(htmlDoc, openEnd+1, tagLower)
+			pos = nextPos
+			continue
 		}
 
-		// Capture <script ...>...</script>
-		if asciiHasPrefixFold(htmlDoc[i:], "<script") {
-			after := i + len("<script")
-			if after < n && isHTMLTagBoundary(htmlDoc[after]) {
-				openEnd := findHTMLTagEnd(htmlDoc, after)
-				if openEnd < 0 {
-					break
-				}
-				attrs := htmlDoc[after:openEnd]
-				selfClosing := strings.HasSuffix(strings.TrimSpace(attrs), "/")
-				srcVal, hasSrc := extractHTMLAttr(attrs, "src")
-				typeVal, hasType := extractHTMLAttr(attrs, "type")
-
-				body := ""
-				nextPos := openEnd + 1
-				if !selfClosing {
-					var bodyEnd int
-					bodyEnd, nextPos = findScriptCloseEnd(htmlDoc, openEnd+1)
-					body = htmlDoc[openEnd+1 : bodyEnd]
-				}
-				scripts = append(scripts, parsedScriptTag{
-					hasSrc:   hasSrc,
-					src:      srcVal,
-					hasType:  hasType,
-					typeAttr: typeVal,
-					body:     body,
-				})
-				pos = nextPos
-				continue
-			}
-		}
-
-		pos = i + 1
+		pos = openEnd + 1
 	}
 
 	baseURL := &url.URL{Path: "/"}
@@ -268,10 +277,11 @@ func indexRedirectsOrHasInlineScript(htmlDoc string) bool {
 		}
 	}
 
+	sawStarterMain := false
 	for _, sc := range scripts {
 		mimeType := normalizeScriptMIMEType(sc.typeAttr, sc.hasType)
 		if mimeType == "importmap" {
-			if strings.TrimSpace(sc.body) != "" {
+			if strings.TrimSpace(sc.body) != "" || sc.hasSrc {
 				return true
 			}
 			continue
@@ -283,11 +293,16 @@ func indexRedirectsOrHasInlineScript(htmlDoc string) bool {
 			if invalidBase || !isStarterMainScriptSrc(sc.src, baseURL) {
 				return true
 			}
+			sawStarterMain = true
 		} else if strings.TrimSpace(sc.body) != "" {
 			return true
 		}
 	}
-	return false
+	return !sawStarterMain
+}
+
+func isASCIIAlpha(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
 }
 
 func asciiLowerByte(b byte) byte {
@@ -355,15 +370,16 @@ func isHTMLTagBoundary(c byte) bool {
 	return c == '>' || c == '/' || isHTMLSpace(c)
 }
 
-func findScriptCloseEnd(s string, from int) (bodyEnd int, nextPos int) {
+func findRawTextCloseEnd(s string, from int, tagLower string) (bodyEnd int, nextPos int) {
+	closeTag := "</" + tagLower
 	i := from
 	for i < len(s) {
-		idx := asciiIndexFold(s[i:], "</script")
+		idx := asciiIndexFold(s[i:], closeTag)
 		if idx < 0 {
 			return len(s), len(s)
 		}
 		cand := i + idx
-		after := cand + len("</script")
+		after := cand + len(closeTag)
 		if after == len(s) {
 			return cand, len(s)
 		}
@@ -399,8 +415,10 @@ func findHTMLTagEnd(s string, from int) int {
 	return -1
 }
 
-// extractHTMLAttr extracts an HTML attribute value (ASCII case-insensitive) from an attribute slice.
-func extractHTMLAttr(attrs, name string) (string, bool) {
+// parseHTMLAttrs parses all HTML attributes from an attribute slice, lowercasing attribute names
+// with ASCII-only folding and decoding every attribute value via html.UnescapeString.
+func parseHTMLAttrs(attrs string) []parsedHTMLAttr {
+	var out []parsedHTMLAttr
 	i := 0
 	n := len(attrs)
 	for i < n {
@@ -444,10 +462,24 @@ func extractHTMLAttr(attrs, name string) (string, bool) {
 				}
 				val = attrs[valStart:i]
 			}
+			val = html.UnescapeString(val)
 		}
-		if asciiEqualFold(attrName, name) {
-			if hasVal {
-				return val, true
+		if attrName != "" {
+			out = append(out, parsedHTMLAttr{
+				nameLower: asciiLowerString(attrName),
+				val:       val,
+				hasVal:    hasVal,
+			})
+		}
+	}
+	return out
+}
+
+func findParsedAttr(attrs []parsedHTMLAttr, nameLower string) (string, bool) {
+	for _, a := range attrs {
+		if a.nameLower == nameLower {
+			if a.hasVal {
+				return a.val, true
 			}
 			return "", true
 		}
@@ -466,15 +498,27 @@ func normalizeScriptMIMEType(rawType string, hasType bool) string {
 	return asciiLowerString(strings.TrimSpace(s))
 }
 
+// isExecutableScriptMIME matches all 16 WHATWG JavaScript MIME types
+// (https://mimesniff.spec.whatwg.org/#javascript-mime-type) plus omitted/empty and "module".
 func isExecutableScriptMIME(mt string) bool {
 	switch mt {
 	case "", "module",
-		"text/javascript", "application/javascript",
-		"text/ecmascript", "application/ecmascript",
-		"application/x-javascript", "text/x-javascript",
-		"text/javascript1.0", "text/javascript1.1", "text/javascript1.2",
-		"text/javascript1.3", "text/javascript1.4", "text/javascript1.5",
-		"text/jscript", "text/livescript", "text/x-ecmascript":
+		"application/ecmascript",
+		"application/javascript",
+		"application/x-ecmascript",
+		"application/x-javascript",
+		"text/ecmascript",
+		"text/javascript",
+		"text/javascript1.0",
+		"text/javascript1.1",
+		"text/javascript1.2",
+		"text/javascript1.3",
+		"text/javascript1.4",
+		"text/javascript1.5",
+		"text/jscript",
+		"text/livescript",
+		"text/x-ecmascript",
+		"text/x-javascript":
 		return true
 	default:
 		return false

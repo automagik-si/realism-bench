@@ -511,8 +511,10 @@ func detectClaudeModels() []ModelOption {
 	return out
 }
 
-// detectQwenModels reads configured models from ~/.qwen/settings.json (or QWEN_SETTINGS_PATH)
-// and OPENAI_MODEL without inventing static/hardcoded model versions.
+// detectQwenModels reads configured models from QwenSettingsPath() (QWEN_SETTINGS_PATH,
+// QWEN_HOME/settings.json, or ~/.qwen/settings.json) respecting providerProtocol and
+// QWEN_AUTH_TYPE, plus auth-specific model env vars (e.g. OPENAI_MODEL / QWEN_MODEL),
+// without inventing static/hardcoded model versions.
 func detectQwenModels() []ModelOption {
 	seen := map[string]bool{}
 	var out []ModelOption
@@ -530,21 +532,29 @@ func detectQwenModels() []ModelOption {
 		out = append(out, ModelOption{ID: id, Label: label})
 	}
 
+	authType := strings.TrimSpace(os.Getenv("QWEN_AUTH_TYPE"))
+	if authType == "" {
+		authType = "openai"
+	}
+
 	if cfg, err := ReadQwenSettings(); err == nil {
-		authType := strings.TrimSpace(os.Getenv("QWEN_AUTH_TYPE"))
-		if authType == "" {
-			authType = "openai"
-		}
-		for _, m := range cfg.ModelProviders[authType] {
+		for _, m := range CollectQwenProviderModels(cfg, authType) {
 			add(m.ID, m.Name)
+		}
+		if authType == "openai" {
+			for _, m := range CollectQwenProviderModels(cfg, "openai-responses") {
+				add(m.ID, m.Name)
+			}
 		}
 		if cfg.Model.Name != "" {
 			add(cfg.Model.Name, "")
 		}
 	}
 
-	if envModel := strings.TrimSpace(os.Getenv("OPENAI_MODEL")); envModel != "" {
-		add(envModel, "")
+	for _, envKey := range qwenAuthEnvModelVars(authType) {
+		if envModel := strings.TrimSpace(os.Getenv(envKey)); envModel != "" {
+			add(envModel, "")
+		}
 	}
 	return out
 }

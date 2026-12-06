@@ -332,6 +332,195 @@ func TestIsStarterSceneUnmodified(t *testing.T) {
 			t.Fatalf("expected (false, nil) for realism.json entry=%q, got (%v, %v)", cfg.Entry, unmodified, err)
 		}
 	})
+
+	t.Run("modifying package.json build script returns false", func(t *testing.T) {
+		dir := makeStarterWork(t)
+		pkgPath := filepath.Join(dir, "package.json")
+		raw, err := os.ReadFile(pkgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		edited := strings.Replace(string(raw), `"vite build"`, `"node custom-build.mjs"`, 1)
+		if edited == string(raw) {
+			t.Fatal("expected starter package.json to contain vite build")
+		}
+		if err := os.WriteFile(pkgPath, []byte(edited), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		unmodified, err := checkStarterSceneUnmodified(dir, task, "")
+		if err != nil || unmodified {
+			t.Fatalf("expected (false, nil) when package.json build changes, got (%v, %v)", unmodified, err)
+		}
+	})
+
+	t.Run("modifying realism.json serve command returns false", func(t *testing.T) {
+		dir := makeStarterWork(t)
+		cfgPath := filepath.Join(dir, "realism.json")
+		raw, err := os.ReadFile(cfgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var cfgMap map[string]any
+		if err := json.Unmarshal(raw, &cfgMap); err != nil {
+			t.Fatal(err)
+		}
+		cfgMap["serve"] = "node custom-serve.mjs --port {port}"
+		updated, err := json.Marshal(cfgMap)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(cfgPath, updated, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		unmodified, err := checkStarterSceneUnmodified(dir, task, "")
+		if err != nil || unmodified {
+			t.Fatalf("expected (false, nil) when realism.json serve changes, got (%v, %v)", unmodified, err)
+		}
+	})
+
+	t.Run("modifying serve.mjs returns false", func(t *testing.T) {
+		dir := makeStarterWork(t)
+		servePath := filepath.Join(dir, "serve.mjs")
+		raw, err := os.ReadFile(servePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(servePath, append(raw, []byte("\n// custom server behavior\n")...), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		unmodified, err := checkStarterSceneUnmodified(dir, task, "")
+		if err != nil || unmodified {
+			t.Fatalf("expected (false, nil) when serve.mjs changes, got (%v, %v)", unmodified, err)
+		}
+	})
+
+	t.Run("modifying vite.config.js returns false", func(t *testing.T) {
+		dir := makeStarterWork(t)
+		vitePath := filepath.Join(dir, "vite.config.js")
+		raw, err := os.ReadFile(vitePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(vitePath, append(raw, []byte("\n// custom vite alias\n")...), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		unmodified, err := checkStarterSceneUnmodified(dir, task, "")
+		if err != nil || unmodified {
+			t.Fatalf("expected (false, nil) when vite.config.js changes, got (%v, %v)", unmodified, err)
+		}
+	})
+
+	t.Run("adding workspace lmark.json returns false", func(t *testing.T) {
+		dir := makeStarterWork(t)
+		if err := os.WriteFile(filepath.Join(dir, "lmark.json"), []byte(`{"serve":"node alt.mjs"}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		unmodified, err := checkStarterSceneUnmodified(dir, task, "")
+		if err != nil || unmodified {
+			t.Fatalf("expected (false, nil) when workspace adds lmark.json, got (%v, %v)", unmodified, err)
+		}
+	})
+
+	t.Run("index.html inline onload event handler returns false", func(t *testing.T) {
+		dir := makeStarterWork(t)
+		idxPath := filepath.Join(dir, "index.html")
+		htmlDoc := `<!doctype html><html><head><title>Realism-Bench Scene</title></head><body onload="import('./src/scene.js')"><canvas id="scene"></canvas><script type="module" src="./src/main.js"></script></body></html>`
+		if err := os.WriteFile(idxPath, []byte(htmlDoc), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		unmodified, err := checkStarterSceneUnmodified(dir, task, "")
+		if err != nil || unmodified {
+			t.Fatalf("expected (false, nil) for <body onload=...>, got (%v, %v)", unmodified, err)
+		}
+	})
+
+	t.Run("index.html iframe element returns false", func(t *testing.T) {
+		dir := makeStarterWork(t)
+		idxPath := filepath.Join(dir, "index.html")
+		htmlDoc := `<!doctype html><html><head><title>Realism-Bench Scene</title></head><body><iframe src="./scene.html"></iframe><script type="module" src="./src/main.js"></script></body></html>`
+		if err := os.WriteFile(idxPath, []byte(htmlDoc), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		unmodified, err := checkStarterSceneUnmodified(dir, task, "")
+		if err != nil || unmodified {
+			t.Fatalf("expected (false, nil) for <iframe src=...>, got (%v, %v)", unmodified, err)
+		}
+	})
+
+	t.Run("index.html script type application/x-ecmascript returns false", func(t *testing.T) {
+		dir := makeStarterWork(t)
+		idxPath := filepath.Join(dir, "index.html")
+		htmlDoc := `<!doctype html><html><head><title>Realism-Bench Scene</title></head><body><script type="application/x-ecmascript" src="./src/scene.js"></script><script type="module" src="./src/main.js"></script></body></html>`
+		if err := os.WriteFile(idxPath, []byte(htmlDoc), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		unmodified, err := checkStarterSceneUnmodified(dir, task, "")
+		if err != nil || unmodified {
+			t.Fatalf("expected (false, nil) for application/x-ecmascript script, got (%v, %v)", unmodified, err)
+		}
+	})
+
+	t.Run("index.html HTML-entity encoded script type returns false", func(t *testing.T) {
+		dir := makeStarterWork(t)
+		idxPath := filepath.Join(dir, "index.html")
+		htmlDoc := `<!doctype html><html><head><title>Realism-Bench Scene</title></head><body><script type="&#x6d;odule" src="./src/scene.js"></script><script type="module" src="./src/main.js"></script></body></html>`
+		if err := os.WriteFile(idxPath, []byte(htmlDoc), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		unmodified, err := checkStarterSceneUnmodified(dir, task, "")
+		if err != nil || unmodified {
+			t.Fatalf("expected (false, nil) for entity-encoded script type &#x6d;odule, got (%v, %v)", unmodified, err)
+		}
+	})
+
+	t.Run("index.html meta refresh, link stylesheet, and svg return false", func(t *testing.T) {
+		cases := []struct {
+			name string
+			html string
+		}{
+			{
+				name: "meta refresh",
+				html: `<!doctype html><html><head><meta http-equiv="&#x72;efresh" content="0;url=./alt.html"></head><body><script type="module" src="./src/main.js"></script></body></html>`,
+			},
+			{
+				name: "link stylesheet",
+				html: `<!doctype html><html><head><link rel="stylesheet" href="./scene.css"></head><body><script type="module" src="./src/main.js"></script></body></html>`,
+			},
+			{
+				name: "link modulepreload",
+				html: `<!doctype html><html><head><link rel="modulepreload" href="./src/scene.js"></head><body><script type="module" src="./src/main.js"></script></body></html>`,
+			},
+			{
+				name: "svg element",
+				html: `<!doctype html><html><head></head><body><svg width="100" height="100"></svg><script type="module" src="./src/main.js"></script></body></html>`,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := makeStarterWork(t)
+				if err := os.WriteFile(filepath.Join(dir, "index.html"), []byte(tc.html), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				unmodified, err := checkStarterSceneUnmodified(dir, task, "")
+				if err != nil || unmodified {
+					t.Fatalf("expected (false, nil) for %s, got (%v, %v)", tc.name, unmodified, err)
+				}
+			})
+		}
+	})
+
+	t.Run("index.html inert title and application/json block still return true", func(t *testing.T) {
+		dir := makeStarterWork(t)
+		idxPath := filepath.Join(dir, "index.html")
+		htmlDoc := `<!doctype html><html><head><title>New Title</title></head><body><!-- harmless comment --><script type="application/json">{"x":1}</script><script type="module" src="./src/main.js"></script></body></html>`
+		if err := os.WriteFile(idxPath, []byte(htmlDoc), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		unmodified, err := checkStarterSceneUnmodified(dir, task, "")
+		if err != nil || !unmodified {
+			t.Fatalf("expected (true, nil) for inert title + application/json block, got (%v, %v)", unmodified, err)
+		}
+	})
 }
 
 func TestEvalRunFailsFastOnUntouchedStarterForNonStarterHarnesses(t *testing.T) {
