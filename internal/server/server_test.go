@@ -2681,3 +2681,80 @@ func testRecipePatchKeepsPublishedRunID(t *testing.T, model string) {
 		t.Fatalf("raw ID no longer resolves: %d", code)
 	}
 }
+
+
+// TestMediaServesOnlyPublicAssets covers a historical run whose stored meta.json carries the
+// raw, host-bearing ID, the pinned public_id and the recorded command: the media route must
+// refuse the stored records and workspace files through both ID forms, while the published
+// video, screenshot, off-rail and segment assets stay byte-identical.
+func TestMediaServesOnlyPublicAssets(t *testing.T) {
+	st, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawID := "r-rain-window/20261205-223208_manual_local-ryzen-weights"
+	dir := filepath.Join(st.RunsDir(), filepath.FromSlash(rawID))
+	for _, sub := range []string{"workspace", "screenshots", "offrail", "segments"} {
+		if err := os.MkdirAll(filepath.Join(dir, sub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	meta := runstore.RunMeta{ID: rawID, Task: "r-rain-window", SuiteVersion: "2.0", User: "tester", Harness: "manual",
+		Model: "local/ryzen/Weights", Recipe: &runstore.RecipeInfo{ID: "r1", Model: "ryzen/Weights"},
+		StartedAt: time.Now().UTC(), EndedAt: time.Now().UTC(), WallSeconds: 300}
+	pubID := runstore.PublicRunID(meta)
+	if pubID == rawID || strings.Contains(pubID, "ryzen") {
+		t.Fatalf("public ID = %q", pubID)
+	}
+	meta.PublicID = pubID
+	meta.Command = "lmark run --host ryzen"
+	rawMeta, err := json.Marshal(meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	private := map[string][]byte{
+		"meta.json":             rawMeta,
+		"eval.json":             []byte(`{"run_id":"` + rawID + `","public_id":"` + pubID + `","Command":"ryzen"}`),
+		"judge.json":            []byte(`{"run_id":"` + rawID + `","public_id":"` + pubID + `","Command":"ryzen"}`),
+		"workspace/lmark.json":  []byte(`{"run_id":"` + rawID + `","public_id":"` + pubID + `","Command":"ryzen"}`),
+		"screenshots/meta.json": rawMeta,
+	}
+	public := map[string][]byte{
+		"showcase.mp4":          []byte("\x00\x00\x00\x18ftypmp42showcase"),
+		"screenshots/cp_0.png":  []byte("\x89PNG\r\n\x1a\ncp0"),
+		"offrail/cp_0_left.png": []byte("\x89PNG\r\n\x1a\nleft"),
+		"segments/seg_0.mp4":    []byte("\x00\x00\x00\x18ftypmp42seg0"),
+	}
+	for _, files := range []map[string][]byte{private, public} {
+		for rel, data := range files {
+			if err := os.WriteFile(filepath.Join(dir, filepath.FromSlash(rel)), data, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	stored, err := os.ReadFile(filepath.Join(dir, "meta.json"))
+	if err != nil || !bytes.Contains(stored, []byte("ryzen")) || !bytes.Contains(stored, []byte(`"public_id":"`+pubID+`"`)) || !bytes.Contains(stored, []byte(`"command"`)) {
+		t.Fatalf("fixture meta.json lacks the private fields (err=%v): %s", err, stored)
+	}
+
+	srv := server.New(server.Options{Store: st})
+	defer srv.Close()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	for _, id := range []string{rawID, pubID} {
+		for rel := range private {
+			code, body := httpDo(t, http.MethodGet, ts.URL+"/media/"+id+"/"+rel, "")
+			lower := bytes.ToLower(body)
+			if code != http.StatusNotFound || bytes.Contains(lower, []byte("ryzen")) || bytes.Contains(lower, []byte("public_id")) || bytes.Contains(lower, []byte("command")) {
+				t.Fatalf("private %s via %s: status=%d body=%q", rel, id, code, body)
+			}
+		}
+		for rel, want := range public {
+			code, body := httpDo(t, http.MethodGet, ts.URL+"/media/"+id+"/"+rel, "")
+			if code != http.StatusOK || !bytes.Equal(body, want) {
+				t.Fatalf("public %s via %s: status=%d body=%q", rel, id, code, body)
+			}
+		}
+	}
+}

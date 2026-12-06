@@ -3207,6 +3207,12 @@ func (s *Server) handleMedia(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "media not found")
 		return
 	}
+	// Only published media assets are served; stored records (meta.json, eval.json,
+	// judge.json) and workspace files stay private for raw and public IDs alike.
+	if !isAllowedPublicMediaAsset(parts[2]) {
+		writeErr(w, http.StatusNotFound, "media not found")
+		return
+	}
 	reqID := parts[0] + "/" + parts[1]
 	b, err := s.loadRun(reqID)
 	if err != nil || (b.Meta.ID != reqID && runstore.PublicRunID(b.Meta) != reqID) {
@@ -3222,6 +3228,42 @@ func (s *Server) handleMedia(w http.ResponseWriter, r *http.Request) {
 	if !serveFromRoot(w, r, runRoot, parts[2]) {
 		writeErr(w, http.StatusNotFound, "media not found")
 	}
+}
+
+// isAllowedPublicMediaAsset reports whether assetRel, relative to a run directory, names a
+// public media asset: a top-level video (showcase.mp4), a screenshots/ or offrail/ image, or a
+// segments/ video. Everything else, including the stored run records, is refused.
+func isAllowedPublicMediaAsset(assetRel string) bool {
+	if assetRel == "" || strings.Contains(assetRel, "\\") || strings.Contains(assetRel, "..") {
+		return false
+	}
+	segs := strings.Split(assetRel, "/")
+	for _, seg := range segs {
+		if seg == "" || strings.HasPrefix(seg, ".") {
+			return false
+		}
+	}
+	hasExt := func(name string, exts ...string) bool {
+		lower := strings.ToLower(name)
+		for _, ext := range exts {
+			if strings.HasSuffix(lower, ext) {
+				return true
+			}
+		}
+		return false
+	}
+	switch len(segs) {
+	case 1:
+		return hasExt(segs[0], ".mp4", ".webm")
+	case 2:
+		switch segs[0] {
+		case "screenshots", "offrail":
+			return hasExt(segs[1], ".png", ".jpg", ".jpeg", ".webp")
+		case "segments":
+			return hasExt(segs[1], ".mp4", ".webm")
+		}
+	}
+	return false
 }
 
 // openRunRoot opens runDir as an os.Root nested under the store's runs root, so the run must
