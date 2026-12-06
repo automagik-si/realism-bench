@@ -1337,3 +1337,71 @@ func TestSubmitRejectsTraversalTaskNamesWithoutCreatingDirs(t *testing.T) {
 		})
 	}
 }
+
+func TestSubmitStoreFailureDoesNotLeakPathsInHTTP500(t *testing.T) {
+	const task = "r-rain-window"
+	validMeta := runstore.RunMeta{
+		Task:         task,
+		SuiteVersion: "2.0",
+		User:         "demo",
+		Harness:      "omp",
+		Model:        "Qwen/Qwen4-35B-A3B",
+		StartedAt:    time.Now().UTC(),
+		EndedAt:      time.Now().UTC(),
+	}
+	validMetaJSON, err := json.Marshal(validMeta)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name  string
+		setup func(t *testing.T, st *runstore.Store)
+	}{
+		{
+			name: "runs task is symlink",
+			setup: func(t *testing.T, st *runstore.Store) {
+				external := t.TempDir()
+				if err := os.Symlink(external, filepath.Join(st.RunsDir(), task)); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "runs task is regular file",
+			setup: func(t *testing.T, st *runstore.Store) {
+				if err := os.WriteFile(filepath.Join(st.RunsDir(), task), []byte("not-a-dir"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			st, err := runstore.Open(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.setup(t, st)
+			srv := server.New(server.Options{Store: st, AllowSubmit: true})
+			defer srv.Close()
+			ts := httptest.NewServer(srv.Handler())
+			defer ts.Close()
+
+			code, body := postRawSubmission(t, ts, map[string]string{
+				"meta": string(validMetaJSON),
+				"eval": `{"passed":true,"avg_fps":60}`,
+			})
+			if code != http.StatusInternalServerError {
+				t.Fatalf("status=%d body=%s, want 500", code, body)
+			}
+			if !strings.Contains(body, "failed to store submission") {
+				t.Fatalf("expected generic error message in body=%s", body)
+			}
+			if strings.Contains(body, st.Root) || strings.Contains(body, st.RunsDir()) || strings.Contains(body, "/") {
+				t.Fatalf("HTTP 500 body leaked filesystem path: %s", body)
+			}
+		})
+	}
+}

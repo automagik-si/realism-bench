@@ -3311,17 +3311,17 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 
 	runID, dir, err := s.opts.Store.NewRunDir(meta.Task, meta.Harness, meta.Model)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeErr(w, http.StatusInternalServerError, "failed to store submission")
 		return
 	}
 	meta.ID = runID
 	if err := s.opts.Store.SaveMeta(dir, meta); err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeErr(w, http.StatusInternalServerError, "failed to store submission")
 		return
 	}
 	ev.RunID = runID
 	if err := s.opts.Store.SaveEval(dir, ev); err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeErr(w, http.StatusInternalServerError, "failed to store submission")
 		return
 	}
 	if judge != nil {

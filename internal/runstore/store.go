@@ -964,9 +964,9 @@ func (s *Store) ReserveStagingRunDir(taskID, harnessID, model string) (runID, st
 	return taskID + "/" + slug, stageDir, finalDir, nil
 }
 
-// PublishStagedRunDir moves a staged run into the readable store at finalDir with one rename,
-// after giving it the permissions of an ordinary run directory. It refuses to replace anything
-// already at finalDir.
+// PublishStagedRunDir moves a staged run into the readable store at finalDir with one
+// descriptor-relative rename, after giving it the permissions of an ordinary run directory.
+// It refuses to follow symlinks on either side or to replace anything already at finalDir.
 func (s *Store) PublishStagedRunDir(stageDir, finalDir string) error {
 	rel, err := filepath.Rel(s.RunsDir(), finalDir)
 	if err != nil {
@@ -977,11 +977,42 @@ func (s *Store) PublishStagedRunDir(stageDir, finalDir string) error {
 		return fmt.Errorf("publish run: invalid destination %s", finalDir)
 	}
 	taskID, slug := segs[0], segs[1]
+	expectedStage := filepath.Join(s.StagingDir(), taskID, slug)
+	stageRel, err := filepath.Rel(s.StagingDir(), stageDir)
+	if err != nil {
+		return fmt.Errorf("publish run: invalid staged run %s: %w", stageDir, err)
+	}
+	stageSegs := strings.Split(filepath.ToSlash(stageRel), "/")
+	if len(stageSegs) != 2 || stageSegs[0] != taskID || stageSegs[1] != slug || filepath.Clean(stageDir) != expectedStage {
+		return fmt.Errorf("publish run: staged run %s does not match destination %s", stageDir, finalDir)
+	}
+
 	rootHandle, err := openStoreRoot(s.Root)
 	if err != nil {
 		return err
 	}
 	defer rootHandle.Close()
+
+	// Pin the staging chain (root -> .staging -> <taskID> -> <slug>) with O_NOFOLLOW before
+	// touching runs/ so a bad or symlinked staged run fails with zero destination side effects.
+	stagingHandle, err := rootHandle.openExistingDirNoFollow(".staging")
+	if err != nil {
+		return fmt.Errorf("publish run: staging folder %s is not a real directory: %w", s.StagingDir(), err)
+	}
+	defer stagingHandle.Close()
+	stageTaskHandle, err := stagingHandle.openExistingDirNoFollow(taskID)
+	if err != nil {
+		return fmt.Errorf("publish run: staging folder %s is not a real directory: %w", filepath.Join(s.StagingDir(), taskID), err)
+	}
+	defer stageTaskHandle.Close()
+	stageRunHandle, err := stageTaskHandle.openExistingDirNoFollow(slug)
+	if err != nil {
+		return fmt.Errorf("publish run: staged run %s is not a real directory: %w", stageDir, err)
+	}
+	defer stageRunHandle.Close()
+
+	// Pin the destination chain (root -> runs -> <taskID>) and check for collision BEFORE
+	// widening staged permissions, so any failure keeps the staged run private (0700).
 	runsHandle, err := rootHandle.ensureDirNoFollow("runs", 0o755)
 	if err != nil {
 		return fmt.Errorf("runs folder %s is not a real directory: %w", s.RunsDir(), err)
@@ -999,13 +1030,15 @@ func (s *Store) PublishStagedRunDir(stageDir, finalDir string) error {
 	if exists {
 		return fmt.Errorf("publish run: %s already exists", finalDir)
 	}
-	if !isValidStoreDir(stageDir) {
-		return fmt.Errorf("publish run: staged run %s is not a real directory", stageDir)
-	}
-	if err := os.Chmod(stageDir, 0o755); err != nil {
+
+	if err := stageRunHandle.chmod(0o755); err != nil {
 		return err
 	}
-	return os.Rename(stageDir, finalDir)
+	if err := renameAtNoReplace(stageTaskHandle, slug, taskHandle, slug); err != nil {
+		_ = stageRunHandle.chmod(0o700)
+		return err
+	}
+	return nil
 }
 
 // isValidStoreDir reports whether path is a real directory, not a symlink to one. Store lookups

@@ -6,10 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 )
 
 type dirHandle struct {
-	root *os.Root
+	root      *os.Root
+	storeRoot *os.Root
+	rel       string
 }
 
 // openStoreRoot opens root (the store trust anchor) as an os.Root handle, creating root first
@@ -29,7 +32,7 @@ func openStoreRoot(root string) (*dirHandle, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &dirHandle{root: r}, nil
+	return &dirHandle{root: r, storeRoot: r}, nil
 }
 
 func (d *dirHandle) Close() error {
@@ -60,7 +63,11 @@ func (d *dirHandle) openExistingDirNoFollow(name string) (*dirHandle, error) {
 		_ = next.Close()
 		return nil, fmt.Errorf("%q is not a plain directory", name)
 	}
-	return &dirHandle{root: next}, nil
+	nextRel := name
+	if d.rel != "" {
+		nextRel = filepath.Join(d.rel, name)
+	}
+	return &dirHandle{root: next, storeRoot: d.storeRoot, rel: nextRel}, nil
 }
 
 func (d *dirHandle) ensureDirNoFollow(name string, perm os.FileMode) (*dirHandle, error) {
@@ -106,6 +113,37 @@ func (d *dirHandle) entryExists(name string) (bool, error) {
 
 func (d *dirHandle) chmod(perm os.FileMode) error {
 	return d.root.Chmod(".", perm.Perm())
+}
+
+// renameAtNoReplace moves srcName under srcDir to dstName under dstDir through their shared
+// store os.Root handle, refusing symlinks and refusing to replace an existing destination.
+func renameAtNoReplace(srcDir *dirHandle, srcName string, dstDir *dirHandle, dstName string) error {
+	if err := validateDirComponent(srcName); err != nil {
+		return err
+	}
+	if err := validateDirComponent(dstName); err != nil {
+		return err
+	}
+	lfi, err := srcDir.root.Lstat(srcName)
+	if err != nil {
+		return err
+	}
+	if lfi.Mode()&os.ModeSymlink != 0 || !lfi.IsDir() {
+		return fmt.Errorf("%q is not a plain directory", srcName)
+	}
+	exists, err := dstDir.entryExists(dstName)
+	if err != nil {
+		return err
+	}
+	if exists {
+		return &os.LinkError{Op: "rename", Old: srcName, New: dstName, Err: os.ErrExist}
+	}
+	if srcDir.storeRoot == nil || srcDir.storeRoot != dstDir.storeRoot {
+		return fmt.Errorf("rename requires handles from the same store root")
+	}
+	oldRel := filepath.Join(srcDir.rel, srcName)
+	newRel := filepath.Join(dstDir.rel, dstName)
+	return srcDir.storeRoot.Rename(oldRel, newRel)
 }
 
 func plainDirEntry(parent, opened *os.Root, seg string) bool {

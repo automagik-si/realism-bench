@@ -1323,7 +1323,7 @@ func TestRunDirCreationRefusesSymlinksWithoutMutatingTargets(t *testing.T) {
 		assertDirEmpty(t, st.StagingDir())
 	})
 
-	t.Run("PublishStagedRunDir refuses symlinked runs/<task> and runs dir", func(t *testing.T) {
+	t.Run("PublishStagedRunDir refuses symlinked runs/<task> keeping stage private", func(t *testing.T) {
 		st, err := Open(t.TempDir())
 		if err != nil {
 			t.Fatal(err)
@@ -1340,5 +1340,65 @@ func TestRunDirCreationRefusesSymlinksWithoutMutatingTargets(t *testing.T) {
 			t.Fatalf("PublishStagedRunDir published through symlinked runs/<task>")
 		}
 		assertDirEmpty(t, external)
+		if fi, err := os.Lstat(stageDir); err != nil || !fi.IsDir() || fi.Mode().Perm() != 0o700 {
+			t.Fatalf("staged dir mode changed after failed publish: fi=%v err=%v", fi, err)
+		}
+	})
+
+	t.Run("PublishStagedRunDir refuses symlinked runs dir keeping stage private", func(t *testing.T) {
+		st, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, stageDir, finalDir, err := st.ReserveStagingRunDir(task, "omp", "Qwen/Qwen4-35B-A3B")
+		if err != nil {
+			t.Fatal(err)
+		}
+		external := t.TempDir()
+		if err := os.Remove(st.RunsDir()); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(external, st.RunsDir()); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.PublishStagedRunDir(stageDir, finalDir); err == nil {
+			t.Fatalf("PublishStagedRunDir published through symlinked runs dir")
+		}
+		assertDirEmpty(t, external)
+		if fi, err := os.Lstat(stageDir); err != nil || !fi.IsDir() || fi.Mode().Perm() != 0o700 {
+			t.Fatalf("staged dir mode changed after failed publish: fi=%v err=%v", fi, err)
+		}
+	})
+
+	t.Run("PublishStagedRunDir refuses replacing existing destination keeping stage private", func(t *testing.T) {
+		st, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, stageDir, finalDir, err := st.ReserveStagingRunDir(task, "omp", "Qwen/Qwen4-35B-A3B")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(stageDir, "staged.txt"), []byte("new-staged-data"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(finalDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		sentinelPath := filepath.Join(finalDir, "sentinel.txt")
+		if err := os.WriteFile(sentinelPath, []byte("keep-existing"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.PublishStagedRunDir(stageDir, finalDir); err == nil {
+			t.Fatalf("PublishStagedRunDir replaced existing destination %s", finalDir)
+		}
+		if fi, err := os.Lstat(stageDir); err != nil || !fi.IsDir() || fi.Mode().Perm() != 0o700 {
+			t.Fatalf("staged dir mode changed after collision: fi=%v err=%v", fi, err)
+		}
+		got, err := os.ReadFile(sentinelPath)
+		if err != nil || string(got) != "keep-existing" {
+			t.Fatalf("existing destination was modified: got=%q err=%v", string(got), err)
+		}
+		assertPathMissing(t, filepath.Join(finalDir, "staged.txt"))
 	})
 }
