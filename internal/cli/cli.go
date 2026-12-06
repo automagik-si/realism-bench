@@ -122,7 +122,7 @@ Usage:
   %s check [--dir .] [--task <id>]        run full Zero-Asset + tile determinism + counterfactual gate
   %s run <task|all> [flags]               run a scene or all 5 scenes (--suite 1.0|2.0, --parallel, --headless)
   %s eval <run-id> [flags]                run full gate, capture BT.709 showcase.mp4 + segments & FPS
-  %s judge <run-id> [flags]               run an independent agent rubric judge -> judge.json
+  %s judge <run-id> [flags]               run an independent agent rubric judge -> judge.json (default agy/gemini-4-neon-medium)
   %s view [--addr 127.0.0.1:4173]         open the local Reality Test, Blind Arena & Leaderboard UI
   %s submit <run-id> [--cloud URL]        upload evaluated run + media to Realism Mark server
   %s serve [--addr 0.0.0.0:8080]          host the Realism Mark server (Rankings + Compare + Rate Videos)
@@ -557,12 +557,64 @@ var stdinIsTTY = func() bool {
 	return term.IsTerminal(int(os.Stdin.Fd()))
 }
 
+// judgeFlags holds the `judge` command's harness-related flags.
+type judgeFlags struct {
+	Harness, Model, Effort, Cmd string
+	Yolo, NoHUD, Headless       bool
+}
+
+var errJudgeNonInteractive = errors.New("judge requires --harness <name> (or --cmd) in non-interactive mode")
+
+// checkNonInteractive refuses a judge that would need the interactive harness picker when there
+// is no terminal: no --harness, no --cmd and no --headless.
+func (f judgeFlags) checkNonInteractive(interactive bool) error {
+	if strings.TrimSpace(f.Harness) == "" && f.Cmd == "" && !f.Headless && !interactive {
+		return errJudgeNonInteractive
+	}
+	return nil
+}
+
+// resolveJudgeRequest turns the judge flags into a judge request with the default preset applied.
+// --cmd names the custom harness, --headless defaults to judge.DefaultJudgeHarness and implies
+// --yolo, and otherwise an empty --harness is asked of pick, which needs a terminal.
+func resolveJudgeRequest(ctx context.Context, runID string, f judgeFlags, interactive bool, pick func(context.Context) (string, error)) (judge.Request, error) {
+	if err := f.checkNonInteractive(interactive); err != nil {
+		return judge.Request{}, err
+	}
+	h := strings.TrimSpace(f.Harness)
+	if h == "" {
+		switch {
+		case f.Cmd != "":
+			h = "custom"
+		case f.Headless:
+			h = judge.DefaultJudgeHarness
+		default:
+			picked, err := pick(ctx)
+			if err != nil {
+				return judge.Request{}, err
+			}
+			h = picked
+		}
+	}
+	return judge.ApplyDefaults(judge.Request{
+		RunID:        runID,
+		JudgeHarness: h,
+		JudgeModel:   f.Model,
+		Effort:       f.Effort,
+		Yolo:         f.Yolo || f.Headless,
+		CustomCmd:    f.Cmd,
+		DisableHUD:   f.NoHUD,
+		Headless:     f.Headless,
+	}), nil
+}
+
 func cmdJudge(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("judge", flag.ExitOnError)
-	harnessID := fs.String("harness", "", "judge agent harness (agy, claude, codex, omp, dsh, custom)")
-	model := fs.String("model", "", "judge model")
-	effort := fs.String("effort", "", "judge reasoning effort")
-	yolo := fs.Bool("yolo", false, "auto-approve judge agent tool calls")
+	harnessID := fs.String("harness", "", "judge agent harness (agy, claude, codex, omp, dsh, custom); default agy")
+	model := fs.String("model", "", "judge model (default gemini-4-neon-medium for agy; harness default otherwise)")
+	effort := fs.String("effort", "", "judge reasoning effort (default medium for agy; harness default otherwise)")
+	yolo := fs.Bool("yolo", false, "auto-approve judge agent tool calls (implied by --headless)")
+	headless := fs.Bool("headless", false, "run judge non-interactively in headless/print mode (defaults to agy / gemini-4-neon-medium / medium)")
 	customCmd := fs.String("cmd", "", "custom judge command template")
 	noHUD := fs.Bool("no-hud", false, "disable PTY HUD")
 	autoSubmit := fs.Bool("submit", false, "patch judge.json onto the already-submitted cloud run after judging")
@@ -573,9 +625,19 @@ func cmdJudge(ctx context.Context, args []string) error {
 	if err := fs.Parse(flagArgs); err != nil {
 		return err
 	}
+	flags := judgeFlags{
+		Harness:  *harnessID,
+		Model:    *model,
+		Effort:   *effort,
+		Cmd:      *customCmd,
+		Yolo:     *yolo,
+		NoHUD:    *noHUD,
+		Headless: *headless,
+	}
 	// The harness picker needs a terminal; without one it would block forever on stdin.
-	if strings.TrimSpace(*harnessID) == "" && *customCmd == "" && !stdinIsTTY() {
-		return errors.New("judge requires --harness <name> (or --cmd) in non-interactive mode")
+	interactive := stdinIsTTY()
+	if err := flags.checkNonInteractive(interactive); err != nil {
+		return err
 	}
 	var runID string
 	if len(posArgs) > 0 {
@@ -594,27 +656,11 @@ func cmdJudge(ctx context.Context, args []string) error {
 		}
 		runID = runs[0].Meta.ID
 	}
-	h := strings.TrimSpace(*harnessID)
-	if h == "" {
-		if *customCmd != "" {
-			h = "custom"
-		} else {
-			picked, err := pickJudgeHarnessInteractive(ctx)
-			if err != nil {
-				return err
-			}
-			h = picked
-		}
+	req, err := resolveJudgeRequest(ctx, runID, flags, interactive, pickJudgeHarnessInteractive)
+	if err != nil {
+		return err
 	}
-	rep, err := judge.Run(ctx, store, judge.Request{
-		RunID:        runID,
-		JudgeHarness: h,
-		JudgeModel:   strings.TrimSpace(*model),
-		Effort:       strings.TrimSpace(*effort),
-		Yolo:         *yolo,
-		CustomCmd:    *customCmd,
-		DisableHUD:   *noHUD,
-	})
+	rep, err := judge.Run(ctx, store, req)
 	if err != nil {
 		return err
 	}

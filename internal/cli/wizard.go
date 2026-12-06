@@ -549,18 +549,24 @@ func runWizard(ctx context.Context, binName string) error {
 				fmt.Printf("%s  %v\n", styleFail.Render("WARN"), jerr)
 				continue
 			}
-			var jm string
+			var jm, je string
+			placeholder := "default"
+			if jh == judge.DefaultJudgeHarness {
+				placeholder = judge.DefaultJudgeModel
+				je = judge.DefaultJudgeEffort
+			}
 			_ = runForm(ctx, huh.NewGroup(
 				huh.NewInput().
 					Title("Judge model").
 					Description("Leave blank for harness default").
-					Placeholder("default").
+					Placeholder(placeholder).
 					Value(&jm),
 			))
 			jr, err := judge.Run(ctx, store, judge.Request{
 				RunID:        bundle.Meta.ID,
 				JudgeHarness: jh,
 				JudgeModel:   strings.TrimSpace(jm),
+				Effort:       je,
 				Yolo:         true,
 			})
 			if err != nil {
@@ -627,12 +633,19 @@ func pickJudgeHarnessInteractive(ctx context.Context) (string, error) {
 	var selected string
 	for _, h := range detected {
 		if h.Installed {
-			if selected == "" {
-				selected = h.ID
-			}
 			meta := h.Path
 			if h.Version != "" {
 				meta = h.Version
+			}
+			if h.ID == judge.DefaultJudgeHarness {
+				// The default judge harness is listed first and pre-selected when installed.
+				opt := huh.NewOption(fmt.Sprintf("%-10s  %s", h.ID, styleMuted.Render(meta+" (default)")), h.ID)
+				opts = append([]huh.Option[string]{opt}, opts...)
+				selected = h.ID
+				continue
+			}
+			if selected == "" {
+				selected = h.ID
 			}
 			opts = append(opts, huh.NewOption(fmt.Sprintf("%-10s  %s", h.ID, styleMuted.Render(meta)), h.ID))
 		}

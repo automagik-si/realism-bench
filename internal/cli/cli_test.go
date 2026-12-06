@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"os"
 	"strings"
 	"testing"
@@ -115,5 +116,50 @@ func TestStdinIsTTYFalseForDevNull(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("cmdJudge blocked with /dev/null on stdin")
+	}
+}
+
+func TestResolveJudgeRequestHeadlessNonTTY(t *testing.T) {
+	pick := func(context.Context) (string, error) {
+		t.Fatal("interactive picker called for --headless")
+		return "", nil
+	}
+	req, err := resolveJudgeRequest(context.Background(), "run-1", judgeFlags{Headless: true}, false, pick)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if req.RunID != "run-1" || req.JudgeHarness != "agy" || req.JudgeModel != "gemini-4-neon-medium" ||
+		req.Effort != "medium" || !req.Headless || !req.Yolo {
+		t.Fatalf("req = %+v", req)
+	}
+
+	req, err = resolveJudgeRequest(context.Background(), "run-1", judgeFlags{Headless: true, Harness: "claude"}, false, pick)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if req.JudgeHarness != "claude" || req.JudgeModel != "" || req.Effort != "" || !req.Headless {
+		t.Fatalf("explicit harness req = %+v", req)
+	}
+}
+
+func TestResolveJudgeRequestBareNonTTY(t *testing.T) {
+	pick := func(context.Context) (string, error) {
+		t.Fatal("interactive picker called without a TTY")
+		return "", nil
+	}
+	_, err := resolveJudgeRequest(context.Background(), "run-1", judgeFlags{}, false, pick)
+	if !errors.Is(err, errJudgeNonInteractive) || err.Error() != "judge requires --harness <name> (or --cmd) in non-interactive mode" {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestResolveJudgeRequestInteractivePick(t *testing.T) {
+	req, err := resolveJudgeRequest(context.Background(), "run-1", judgeFlags{}, true,
+		func(context.Context) (string, error) { return "agy", nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if req.JudgeHarness != "agy" || req.JudgeModel != "gemini-4-neon-medium" || req.Effort != "medium" || req.Headless || req.Yolo {
+		t.Fatalf("req = %+v", req)
 	}
 }

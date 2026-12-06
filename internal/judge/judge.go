@@ -19,6 +19,13 @@ import (
 	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 
+// Default judge preset: Gemini 4 Neon Medium through the Antigravity CLI (agy).
+const (
+	DefaultJudgeHarness = "agy"
+	DefaultJudgeModel   = "gemini-4-neon-medium"
+	DefaultJudgeEffort  = "medium"
+)
+
 type Request struct {
 	RunID        string
 	JudgeHarness string
@@ -27,6 +34,51 @@ type Request struct {
 	Yolo         bool
 	CustomCmd    string
 	DisableHUD   bool
+	Headless     bool // run the judge non-interactively (print/exec mode) and exit when done
+}
+
+// ApplyDefaults trims the request's harness, model, effort and custom command and fills the
+// default judge preset. A custom command only gets the "custom" harness name. Otherwise an empty
+// harness becomes DefaultJudgeHarness, and only for that harness are an empty model and effort
+// filled with DefaultJudgeModel and DefaultJudgeEffort; explicit values are never replaced, and
+// other harnesses keep their own defaults.
+func ApplyDefaults(req Request) Request {
+	req.JudgeHarness = strings.TrimSpace(req.JudgeHarness)
+	req.JudgeModel = strings.TrimSpace(req.JudgeModel)
+	req.Effort = strings.TrimSpace(req.Effort)
+	req.CustomCmd = strings.TrimSpace(req.CustomCmd)
+	if req.CustomCmd != "" {
+		if req.JudgeHarness == "" {
+			req.JudgeHarness = "custom"
+		}
+		return req
+	}
+	if req.JudgeHarness == "" {
+		req.JudgeHarness = DefaultJudgeHarness
+	}
+	if strings.EqualFold(req.JudgeHarness, DefaultJudgeHarness) {
+		if req.JudgeModel == "" {
+			req.JudgeModel = DefaultJudgeModel
+		}
+		if req.Effort == "" {
+			req.Effort = DefaultJudgeEffort
+		}
+	}
+	return req
+}
+
+// launchOpts maps a resolved judge request onto the harness launch options.
+func launchOpts(req Request, prompt, promptFile string) harness.LaunchOpts {
+	return harness.LaunchOpts{
+		Harness:    req.JudgeHarness,
+		Model:      req.JudgeModel,
+		Effort:     req.Effort,
+		Yolo:       req.Yolo,
+		Headless:   req.Headless,
+		Prompt:     prompt,
+		PromptFile: promptFile,
+		CustomCmd:  req.CustomCmd,
+	}
 }
 
 const judgeSchemaJSON = `{
@@ -59,12 +111,12 @@ const judgeSchemaJSON = `{
 // Run creates JUDGE_PROMPT.md in the run directory, launches the chosen judge agent harness
 // attached to the user's terminal, and validates the resulting judge.json.
 func Run(ctx context.Context, store *runstore.Store, req Request) (runstore.JudgeReport, error) {
+	req = ApplyDefaults(req)
 	bundle, err := store.Load(req.RunID)
 	if err != nil {
 		return runstore.JudgeReport{}, err
 	}
-	task, _ := tasks.Load(bundle.Meta.Task)
-	rubric := task.Rubric
+	rubric := loadTask(bundle.Meta).Rubric
 	if strings.TrimSpace(rubric) == "" {
 		rubric = "Score correctness, architecture, UX/visuals, and tests from 0 to 10 with file:line evidence."
 	}
@@ -76,15 +128,7 @@ func Run(ctx context.Context, store *runstore.Store, req Request) (runstore.Judg
 		return runstore.JudgeReport{}, err
 	}
 
-	argv, err := harness.BuildCommand(harness.LaunchOpts{
-		Harness:    req.JudgeHarness,
-		Model:      req.JudgeModel,
-		Effort:     req.Effort,
-		Yolo:       req.Yolo,
-		Prompt:     prompt,
-		PromptFile: promptFile,
-		CustomCmd:  req.CustomCmd,
-	})
+	argv, err := harness.BuildCommand(launchOpts(req, prompt, promptFile))
 	if err != nil {
 		return runstore.JudgeReport{}, err
 	}
@@ -103,7 +147,7 @@ func Run(ctx context.Context, store *runstore.Store, req Request) (runstore.Judg
 		Model:      req.JudgeModel,
 		Effort:     req.Effort,
 		RunID:      bundle.Meta.ID,
-		DisableHUD: req.DisableHUD,
+		DisableHUD: req.DisableHUD || req.Headless,
 		Env: []string{
 			"LMARK_JUDGE_OUTPUT=" + outPath,
 			"LMARK_PROMPT_FILE=" + promptFile,
@@ -115,6 +159,17 @@ func Run(ctx context.Context, store *runstore.Store, req Request) (runstore.Judg
 	}
 
 	return LoadAndValidate(bundle, outPath, req.JudgeHarness, req.JudgeModel, store)
+}
+
+// loadTask loads the run's task for the suite it was run under, falling back to the default suite.
+func loadTask(meta runstore.RunMeta) tasks.Task {
+	if meta.SuiteVersion != "" {
+		if t, err := tasks.LoadForSuite(meta.Task, meta.SuiteVersion); err == nil {
+			return t
+		}
+	}
+	t, _ := tasks.Load(meta.Task)
+	return t
 }
 
 // LoadAndValidate validates judge.json against the JSON Schema and stamps judge metadata.
@@ -179,6 +234,9 @@ func buildJudgePrompt(b runstore.RunBundle, rubric, outPath string) string {
 	sb.WriteString("- Task prompt: `./workspace/PROMPT.md`\n")
 	sb.WriteString("- Objective eval report: `./eval.json`\n")
 	sb.WriteString("- Screenshots: `./screenshots/`\n")
+	if b.Eval != nil && len(b.Eval.OffRailShots) > 0 {
+		sb.WriteString("- Off-rail 4-angle shots: `./offrail/`\n")
+	}
 	if b.Eval != nil && b.Eval.VideoFile != "" {
 		sb.WriteString("- Showcase video: `./" + b.Eval.VideoFile + "`\n")
 	}
