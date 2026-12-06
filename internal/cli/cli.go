@@ -368,6 +368,7 @@ func cmdRun(ctx context.Context, args []string) error {
 	shouldSubmit := !*noSubmit && (*autoSubmit || (strings.TrimSpace(cfg.CloudURL) != "" && strings.TrimSpace(cfg.CloudToken) != ""))
 	skipPower := os.Getenv("REALISM_BENCH_SKIP_POWER") == "1"
 	skipMetrics := os.Getenv("REALISM_BENCH_SKIP_METRICS") == "1"
+	suiteMetricsURL := strings.TrimSpace(os.Getenv("REALISM_BENCH_SUITE_METRICS_URL"))
 
 	trials := *runsCount
 	if trials < 1 {
@@ -385,28 +386,31 @@ func cmdRun(ctx context.Context, args []string) error {
 				Scene:        task.ID,
 				SuiteVersion: task.SuiteVersion,
 			}
+			var suiteMetricsMatched bool
 			bundle, err := runner.Execute(ctx, store, runner.RunRequest{
-				Task:             task,
-				User:             u,
-				Harness:          h,
-				Profile:          strings.TrimSpace(*profile),
-				Model:            strings.TrimSpace(*model),
-				Effort:           strings.TrimSpace(*effort),
-				Yolo:             *yolo,
-				Headless:         *headless,
-				CustomCmd:        *customCmd,
-				DisableHUD:       *noHUD,
-				IsLocal:          *isLocal,
-				ManualCostUSD:    *costUSD,
-				PowerCmd:         strings.TrimSpace(*powerCmd),
-				ManualWatts:      *manualWatts,
-				KWhRateUSD:       *kwhRate,
-				VLLMMetricsURL:   effMetricsURL,
-				SuiteID:          strings.TrimSpace(*suiteID),
-				SuiteConcurrency: *suiteConc,
-				SkipPower:        skipPower,
-				SkipMetrics:      skipMetrics,
-				Recipe:           resolvedRecipe,
+				Task:                task,
+				User:                u,
+				Harness:             h,
+				Profile:             strings.TrimSpace(*profile),
+				Model:               strings.TrimSpace(*model),
+				Effort:              strings.TrimSpace(*effort),
+				Yolo:                *yolo,
+				Headless:            *headless,
+				CustomCmd:           *customCmd,
+				DisableHUD:          *noHUD,
+				IsLocal:             *isLocal,
+				ManualCostUSD:       *costUSD,
+				PowerCmd:            strings.TrimSpace(*powerCmd),
+				ManualWatts:         *manualWatts,
+				KWhRateUSD:          *kwhRate,
+				VLLMMetricsURL:      effMetricsURL,
+				SuiteID:             strings.TrimSpace(*suiteID),
+				SuiteConcurrency:    *suiteConc,
+				SkipPower:           skipPower,
+				SkipMetrics:         skipMetrics,
+				SuiteMetricsURL:     suiteMetricsURL,
+				SuiteMetricsMatched: &suiteMetricsMatched,
+				Recipe:              resolvedRecipe,
 			})
 			writeAgentDoneIfActive(task.ID)
 			if err != nil {
@@ -416,6 +420,7 @@ func cmdRun(ctx context.Context, args []string) error {
 			}
 			summary.RunID = bundle.Meta.ID
 			summary.WallS = bundle.Meta.WallSeconds
+			summary.SuiteMetricsMatched = suiteMetricsMatched
 			if bundle.Meta.Usage != nil {
 				summary.OutputTokens = bundle.Meta.Usage.OutputTokens
 				summary.CostUSD = bundle.Meta.Usage.CostUSD

@@ -34,15 +34,17 @@ type ModelOption struct {
 }
 
 type LaunchOpts struct {
-	Harness    string
-	Profile    string
-	Model      string
-	Effort     string
-	Yolo       bool
-	Headless   bool // run non-interactively (-p / exec / headless) and exit when done
-	Prompt     string
-	PromptFile string
-	CustomCmd  string // e.g. "my-agent --prompt {prompt}"
+	Harness      string
+	Profile      string
+	Model        string
+	Effort       string
+	Yolo         bool
+	Headless     bool // run non-interactively (-p / exec / headless) and exit when done
+	Prompt       string
+	PromptFile   string
+	CustomCmd    string        // e.g. "my-agent --prompt {prompt}"
+	WorkDir      string        // optional target working directory for harness settings resolution
+	QwenSettings *QwenSettings // optional preloaded effective Qwen settings snapshot
 }
 
 var known = []Info{
@@ -533,11 +535,8 @@ func detectQwenModels() []ModelOption {
 
 	cwd, _ := os.Getwd()
 	cfg, err := LoadEffectiveQwenSettings(cwd)
-	rawAuthType, _ := cfg.lookupEnv("QWEN_AUTH_TYPE")
-	authType := strings.TrimSpace(rawAuthType)
-	if authType == "" {
-		authType = "openai"
-	}
+	authType := resolveQwenSelectedAuthType(cfg)
+	invalidIDs := invalidQwenProviderModelIDs(cfg)
 
 	if err == nil {
 		for _, m := range CollectQwenProviderModels(cfg, authType) {
@@ -548,14 +547,14 @@ func detectQwenModels() []ModelOption {
 				add(m.ID, m.Name)
 			}
 		}
-		if saved := stripRuntimeSnapshotPrefix(cfg.Model.Name); saved != "" {
+		if saved := stripRuntimeSnapshotPrefix(cfg.Model.Name); saved != "" && !invalidIDs[saved] {
 			add(saved, "")
 		}
 	}
 
 	for _, envKey := range qwenAuthEnvModelVars(authType) {
 		if rawModel, ok := cfg.lookupEnv(envKey); ok {
-			if envModel := strings.TrimSpace(rawModel); envModel != "" {
+			if envModel := strings.TrimSpace(rawModel); envModel != "" && !invalidIDs[envModel] {
 				add(envModel, "")
 			}
 		}
@@ -776,10 +775,17 @@ func BuildCommand(opts LaunchOpts) ([]string, error) {
 			return nil, fmt.Errorf("qwen headless mode requires a prompt")
 		}
 		args := []string{"qwen"}
-		authType := strings.TrimSpace(os.Getenv("QWEN_AUTH_TYPE"))
-		if authType == "" {
-			authType = "openai"
+		var cfg QwenSettings
+		if opts.QwenSettings != nil {
+			cfg = *opts.QwenSettings
+		} else {
+			workDir := strings.TrimSpace(opts.WorkDir)
+			if workDir == "" {
+				workDir, _ = os.Getwd()
+			}
+			cfg, _ = LoadEffectiveQwenSettings(workDir)
 		}
+		authType := resolveQwenSelectedAuthType(cfg)
 		args = append(args, "--auth-type="+authType)
 		if opts.Model != "" {
 			args = append(args, "--model="+opts.Model)

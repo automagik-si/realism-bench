@@ -38,11 +38,13 @@ const (
 var (
 	cgnatPrefix             = netip.MustParsePrefix("100.64.0.0/10")
 	unresolvedEnvVarPattern = regexp.MustCompile(`\$(?:(\w+)|\{([^}]+)\})`)
-	whatwgIDNAProfile       = idna.New(
+	whatwgIDNAProfile = idna.New(
 		idna.MapForLookup(),
 		idna.Transitional(false),
 		idna.StrictDomainName(false),
 		idna.VerifyDNSLength(false),
+		idna.CheckHyphens(false),
+		idna.BidiRule(),
 	)
 )
 
@@ -822,10 +824,16 @@ func isLocalBaseURL(raw string) bool {
 
 func deriveMetricsURL(baseURL string) string {
 	if u, valid, _ := normalizeEndpointURL(baseURL); valid && u != nil {
-		p := strings.TrimRight(u.Path, "/")
-		p = strings.TrimSuffix(p, "/v1")
-		u.Path = p + "/metrics"
-		u.RawPath = ""
+		escaped := strings.TrimRight(u.EscapedPath(), "/")
+		escaped = strings.TrimSuffix(escaped, "/v1")
+		newEscaped := escaped + "/metrics"
+		if unescaped, err := url.PathUnescape(newEscaped); err == nil {
+			u.Path = unescaped
+			u.RawPath = newEscaped
+		} else {
+			u.Path = newEscaped
+			u.RawPath = ""
+		}
 		u.RawQuery = ""
 		u.Fragment = ""
 		return u.String()
@@ -833,6 +841,39 @@ func deriveMetricsURL(baseURL string) string {
 	trimmed := strings.TrimRight(baseURL, "/")
 	trimmed = strings.TrimSuffix(trimmed, "/v1")
 	return trimmed + "/metrics"
+}
+
+// CanonicalMetricsURL normalizes a Prometheus /metrics URL for exact endpoint matching
+// across parent and child processes without altering escaped path segments.
+func CanonicalMetricsURL(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	u, valid, _ := normalizeEndpointURL(s)
+	if !valid || u == nil {
+		return s
+	}
+	host := u.Hostname()
+	port := u.Port()
+	if (u.Scheme == "http" && port == "80") || (u.Scheme == "https" && port == "443") {
+		port = ""
+	}
+	u.Host = formatEndpointHostPort(host, port)
+	escaped := strings.TrimRight(u.EscapedPath(), "/")
+	if escaped == "" {
+		escaped = "/"
+	}
+	if unescaped, err := url.PathUnescape(escaped); err == nil {
+		u.Path = unescaped
+		u.RawPath = escaped
+	} else {
+		u.Path = escaped
+		u.RawPath = ""
+	}
+	u.RawQuery = ""
+	u.Fragment = ""
+	return u.String()
 }
 
 // MetricsSnapshot holds cumulative token counters scraped from a local inference engine's

@@ -1282,3 +1282,89 @@ func TestExecuteTrustedAndUntrustedWorkspaceQwenSettingsMerge(t *testing.T) {
 		t.Fatalf("untrusted workspace expected TotalTokens=111 from user-logs, got %+v", untrustedBundle.Meta.Usage)
 	}
 }
+
+func TestExecuteQwenLaunchAuthTypeMatchesPostStagingTelemetry(t *testing.T) {
+	home := t.TempDir()
+	qwenHome := filepath.Join(home, ".qwen")
+	if err := os.MkdirAll(qwenHome, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("QWEN_HOME", qwenHome)
+	t.Setenv("QWEN_RUNTIME_DIR", "")
+	t.Setenv("QWEN_AUTH_TYPE", "")
+	_ = os.Unsetenv("QWEN_AUTH_TYPE")
+	t.Setenv("OPENAI_BASE_URL", "")
+	t.Setenv("ANTHROPIC_BASE_URL", "")
+	t.Setenv("REALISM_BENCH_METRICS_URL", "")
+	t.Setenv("REALISM_BENCH_VLLM_METRICS", "")
+	t.Setenv("REALISM_BENCH_POWER_CMD", "")
+
+	// Home .env selects anthropic (remote), while settings.json has a loopback OpenAI entry.
+	if err := os.WriteFile(filepath.Join(home, ".env"), []byte("QWEN_AUTH_TYPE=anthropic\nANTHROPIC_BASE_URL=https://api.anthropic.example/v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	settingsJSON := `{
+  "model": {"name": "station/weights"},
+  "modelProviders": {
+    "openai": [
+      {"id": "station/weights", "baseUrl": "http://127.0.0.1:8000/v1"}
+    ]
+  }
+}`
+	if err := os.WriteFile(filepath.Join(qwenHome, "settings.json"), []byte(settingsJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	taskDir := t.TempDir()
+	starterDir := filepath.Join(taskDir, "starter")
+	if err := os.MkdirAll(starterDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(starterDir, "index.html"), []byte("<!doctype html>\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var capturedArgv []string
+	origRunAgent := runAgent
+	runAgent = func(_ context.Context, argv []string, _ hud.Options) (hud.Result, error) {
+		capturedArgv = append([]string(nil), argv...)
+		now := time.Now()
+		return hud.Result{ExitCode: 0, StartedAt: now, EndedAt: now.Add(100 * time.Millisecond), WallS: 0.1}, nil
+	}
+	t.Cleanup(func() { runAgent = origRunAgent })
+
+	st, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	bundle, err := Execute(context.Background(), st, RunRequest{
+		Task:        tasks.Task{ID: "r-rain-window", Dir: taskDir, StarterDir: "starter", Prompt: "build a scene"},
+		User:        "tester",
+		Harness:     "qwen",
+		Model:       "station/weights",
+		Headless:    true,
+		DisableHUD:  true,
+		SkipPower:   true,
+		SkipMetrics: true,
+	})
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if bundle.Meta.IsLocal || bundle.Meta.EndpointLocality != "remote" {
+		t.Fatalf("expected remote metadata (IsLocal=false, EndpointLocality=remote), got (IsLocal=%v, EndpointLocality=%q)",
+			bundle.Meta.IsLocal, bundle.Meta.EndpointLocality)
+	}
+	foundAnthropic := false
+	for _, a := range capturedArgv {
+		if a == "--auth-type=anthropic" {
+			foundAnthropic = true
+		}
+		if a == "--auth-type=openai" {
+			t.Fatalf("runner emitted --auth-type=openai while telemetry resolved anthropic: argv=%v", capturedArgv)
+		}
+	}
+	if !foundAnthropic {
+		t.Fatalf("expected --auth-type=anthropic in runner argv, got %v", capturedArgv)
+	}
+}

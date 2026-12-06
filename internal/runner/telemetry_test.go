@@ -997,3 +997,173 @@ func TestClassifyEndpointURLAndLocality(t *testing.T) {
 		})
 	}
 }
+
+func TestWHATWGLocalHyphensAndEscapedMetricsPath(t *testing.T) {
+	urlCases := []struct {
+		name               string
+		baseURL            string
+		wantValid          bool
+		wantLocal          bool
+		wantExplicitRemote bool
+		wantMetricsURL     string
+	}{
+		{
+			name:           "double_hyphen_local",
+			baseURL:        "http://ab--cd.local/v1",
+			wantValid:      true,
+			wantLocal:      true,
+			wantMetricsURL: "http://ab--cd.local/metrics",
+		},
+		{
+			name:           "trailing_hyphen_localhost",
+			baseURL:        "http://foo-.localhost/v1",
+			wantValid:      true,
+			wantLocal:      true,
+			wantMetricsURL: "http://foo-.localhost/metrics",
+		},
+		{
+			name:           "leading_hyphen_localhost",
+			baseURL:        "http://-foo.localhost/v1",
+			wantValid:      true,
+			wantLocal:      true,
+			wantMetricsURL: "http://-foo.localhost/metrics",
+		},
+		{
+			name:           "non_transitional_sharp_s_local",
+			baseURL:        "http://faß.local/v1",
+			wantValid:      true,
+			wantLocal:      true,
+			wantMetricsURL: "http://xn--fa-hia.local/metrics",
+		},
+		{
+			name:           "fullwidth_ipv4",
+			baseURL:        "http://１２７.１/v1",
+			wantValid:      true,
+			wantLocal:      true,
+			wantMetricsURL: "http://127.0.0.1/metrics",
+		},
+		{
+			name:           "ideographic_dot_ipv4",
+			baseURL:        "http://127。1/v1",
+			wantValid:      true,
+			wantLocal:      true,
+			wantMetricsURL: "http://127.0.0.1/metrics",
+		},
+		{
+			name:           "percent_encoded_dot_ipv4",
+			baseURL:        "http://127%2e1/v1",
+			wantValid:      true,
+			wantLocal:      true,
+			wantMetricsURL: "http://127.0.0.1/metrics",
+		},
+		{
+			name:           "ipv6_loopback",
+			baseURL:        "http://[::1]:8000/v1",
+			wantValid:      true,
+			wantLocal:      true,
+			wantMetricsURL: "http://[::1]:8000/metrics",
+		},
+		{
+			name:               "double_hyphen_remote",
+			baseURL:            "https://ab--cd.example.com/v1",
+			wantValid:          true,
+			wantLocal:          false,
+			wantExplicitRemote: true,
+		},
+		{
+			name:      "invalid_punycode_overflow",
+			baseURL:   "http://xn--99999999999999999999/v1",
+			wantValid: false,
+			wantLocal: false,
+		},
+		{
+			name:           "escaped_slash_in_path",
+			baseURL:        "http://localhost:8000/tenant%2Fblue/v1",
+			wantValid:      true,
+			wantLocal:      true,
+			wantMetricsURL: "http://localhost:8000/tenant%2Fblue/metrics",
+		},
+		{
+			name:           "escaped_slash_with_trailing_slash",
+			baseURL:        "http://localhost:8000/tenant%2Fblue/v1/",
+			wantValid:      true,
+			wantLocal:      true,
+			wantMetricsURL: "http://localhost:8000/tenant%2Fblue/metrics",
+		},
+		{
+			name:           "fullwidth_host_with_escaped_slash",
+			baseURL:        "http://１２７.１:8000/tenant%2Fblue/v1",
+			wantValid:      true,
+			wantLocal:      true,
+			wantMetricsURL: "http://127.0.0.1:8000/tenant%2Fblue/metrics",
+		},
+		{
+			name:           "double_hyphen_host_with_escaped_space",
+			baseURL:        "http://ab--cd.local:8000/a%20b/v1",
+			wantValid:      true,
+			wantLocal:      true,
+			wantMetricsURL: "http://ab--cd.local:8000/a%20b/metrics",
+		},
+		{
+			name:           "plain_v1",
+			baseURL:        "http://localhost:8000/v1",
+			wantValid:      true,
+			wantLocal:      true,
+			wantMetricsURL: "http://localhost:8000/metrics",
+		},
+		{
+			name:           "no_path",
+			baseURL:        "http://localhost:8000",
+			wantValid:      true,
+			wantLocal:      true,
+			wantMetricsURL: "http://localhost:8000/metrics",
+		},
+	}
+
+	for _, tc := range urlCases {
+		t.Run(tc.name, func(t *testing.T) {
+			valid, local := classifyEndpointURL(tc.baseURL)
+			if valid != tc.wantValid || local != tc.wantLocal {
+				t.Fatalf("classifyEndpointURL(%q) = (valid=%v, local=%v), want (%v, %v)",
+					tc.baseURL, valid, local, tc.wantValid, tc.wantLocal)
+			}
+
+			home := t.TempDir()
+			qwenHome := filepath.Join(home, ".qwen")
+			if err := os.MkdirAll(qwenHome, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("HOME", home)
+			t.Setenv("QWEN_HOME", qwenHome)
+			t.Setenv("QWEN_AUTH_TYPE", "")
+			t.Setenv("OPENAI_BASE_URL", "")
+			t.Setenv("REALISM_BENCH_POWER_CMD", "")
+			t.Setenv("REALISM_BENCH_METRICS_URL", "")
+			t.Setenv("REALISM_BENCH_VLLM_METRICS", "")
+			cfg := fmt.Sprintf(`{"modelProviders":{"openai":[{"id":"m1","baseUrl":%q}]},"model":{"name":"m1"}}`, tc.baseURL)
+			if err := os.WriteFile(filepath.Join(qwenHome, "settings.json"), []byte(cfg), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			opts := TelemetryOpts{Harness: "qwen", Model: "m1", RawModel: "m1", RawModelSet: true}
+			isLocal, explicitRemote, metricsURL := ResolveEndpointLocality(opts)
+			if isLocal != tc.wantLocal || explicitRemote != tc.wantExplicitRemote {
+				t.Fatalf("ResolveEndpointLocality(%q) = (local=%v, explicitRemote=%v, metrics=%q), want (%v, %v)",
+					tc.baseURL, isLocal, explicitRemote, metricsURL, tc.wantLocal, tc.wantExplicitRemote)
+			}
+			if tc.wantMetricsURL != "" && metricsURL != tc.wantMetricsURL {
+				t.Fatalf("ResolveEndpointLocality(%q) metricsURL = %q, want %q", tc.baseURL, metricsURL, tc.wantMetricsURL)
+			}
+		})
+	}
+
+	// CanonicalMetricsURL matches equivalent normalized endpoints and preserves escaped path segments.
+	if got := CanonicalMetricsURL("http://127.1:80/tenant%2Fblue/metrics/"); got != "http://127.0.0.1/tenant%2Fblue/metrics" {
+		t.Fatalf("CanonicalMetricsURL = %q, want http://127.0.0.1/tenant%%2Fblue/metrics", got)
+	}
+	if CanonicalMetricsURL("http://127.1:8000/metrics") != CanonicalMetricsURL("http://127.0.0.1:8000/metrics") {
+		t.Fatal("CanonicalMetricsURL should match abbreviated and canonical IPv4 hosts")
+	}
+	if CanonicalMetricsURL("http://127.0.0.1:8000/metrics") == CanonicalMetricsURL("http://127.0.0.1:8001/metrics") {
+		t.Fatal("CanonicalMetricsURL must distinguish different ports")
+	}
+}

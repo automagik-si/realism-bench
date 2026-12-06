@@ -39,11 +39,13 @@ type RunRequest struct {
 	ManualWatts      float64
 	KWhRateUSD       float64
 	VLLMMetricsURL   string
-	SuiteID          string
-	SuiteConcurrency int
-	SkipPower        bool
-	SkipMetrics      bool
-	Recipe           *runstore.RecipeInfo
+	SuiteID             string
+	SuiteConcurrency    int
+	SkipPower           bool
+	SkipMetrics         bool
+	SuiteMetricsURL     string // optional canonical inferred suite metrics URL from parent orchestrator
+	SuiteMetricsMatched *bool  // optional output set true when child resolved the same local metrics URL as SuiteMetricsURL
+	Recipe              *runstore.RecipeInfo
 }
 
 // runAgent launches the agent inside the HUD; tests replace it to simulate a failing HUD.
@@ -210,7 +212,7 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 		effort = ""
 	}
 
-	argv, err := harness.BuildCommand(harness.LaunchOpts{
+	launchOpts := harness.LaunchOpts{
 		Harness:    req.Harness,
 		Profile:    req.Profile,
 		Model:      req.Model,
@@ -220,7 +222,12 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 		Prompt:     req.Task.Prompt,
 		PromptFile: promptFile,
 		CustomCmd:  req.CustomCmd,
-	})
+		WorkDir:    workDir,
+	}
+	if isQwenHarness {
+		launchOpts.QwenSettings = &qwenSettingsSnap
+	}
+	argv, err := harness.BuildCommand(launchOpts)
 	if err != nil {
 		return runstore.RunBundle{}, err
 	}
@@ -261,8 +268,19 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 		return runstore.RunBundle{}, err
 	}
 
+	suiteMetricsURL := CanonicalMetricsURL(req.SuiteMetricsURL)
+	if suiteMetricsURL == "" {
+		suiteMetricsURL = CanonicalMetricsURL(os.Getenv("REALISM_BENCH_SUITE_METRICS_URL"))
+	}
+	childMetricsURL := CanonicalMetricsURL(vllmMetricsURL)
+	suiteMetricsMatched := !req.SkipMetrics && endpointIsLocal && childMetricsURL != "" && suiteMetricsURL != "" && childMetricsURL == suiteMetricsURL
+	if req.SuiteMetricsMatched != nil {
+		*req.SuiteMetricsMatched = suiteMetricsMatched
+	}
+	skipChildMetrics := req.SkipMetrics || suiteMetricsMatched
+
 	var vllmBefore vllmSnapshot
-	if !req.SkipMetrics {
+	if !skipChildMetrics {
 		vllmBefore = scrapeVLLMMetrics(vllmMetricsURL)
 	}
 	var energyMon *EnergyMonitor
@@ -338,7 +356,7 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 	// ran in; the run is published only after its final meta.json is written.
 	energyInfo := energyMon.Stop(res.WallS)
 	var vllmAfter vllmSnapshot
-	if !req.SkipMetrics {
+	if !skipChildMetrics {
 		vllmAfter = scrapeVLLMMetrics(vllmMetricsURL)
 	}
 	usageInfo := CollectUsage(telOpts, res.StartedAt, res.EndedAt, effectiveIsLocal, vllmBefore, vllmAfter, energyInfo)

@@ -261,8 +261,8 @@ type QwenModelProvider struct {
 	BaseURL        string `json:"baseUrl"`
 	EnvKey         string `json:"envKey"`
 	WireAPI        string `json:"wireApi"`
-	WireAPISet     bool   `json:"-"` // true when wireApi/wire_api key was explicitly present in JSON
-	WireAPIInvalid bool   `json:"-"` // true when wireApi/wire_api was present as null or non-string
+	WireAPISet     bool   `json:"-"` // true when wireApi key was explicitly present in JSON
+	WireAPIInvalid bool   `json:"-"` // true when wireApi was present as null or non-string
 }
 
 func decodeOptionalJSONString(raw json.RawMessage) (val string, present bool, validString bool) {
@@ -280,18 +280,17 @@ func decodeOptionalJSONString(raw json.RawMessage) (val string, present bool, va
 	return s, true, true
 }
 
-// UnmarshalJSON accepts both camelCase (baseUrl/envKey/wireApi) and snake_case (base_url/env_key/wire_api) fields,
-// preserving tri-state presence for wireApi (omitted vs null/non-string vs string including "").
+// UnmarshalJSON decodes Qwen 0.29.5's exact camelCase model provider properties
+// (id, name, baseUrl, envKey, wireApi), preserving tri-state presence for wireApi
+// (omitted vs null/non-string vs string including ""). Snake-case aliases such as
+// wire_api are ignored, matching installed Qwen Code 0.29.5.
 func (p *QwenModelProvider) UnmarshalJSON(data []byte) error {
 	var raw struct {
-		ID           json.RawMessage `json:"id"`
-		Name         json.RawMessage `json:"name"`
-		BaseURL      json.RawMessage `json:"baseUrl"`
-		BaseURLSnake json.RawMessage `json:"base_url"`
-		EnvKey       json.RawMessage `json:"envKey"`
-		EnvKeySnake  json.RawMessage `json:"env_key"`
-		WireAPI      json.RawMessage `json:"wireApi"`
-		WireAPISnake json.RawMessage `json:"wire_api"`
+		ID      json.RawMessage `json:"id"`
+		Name    json.RawMessage `json:"name"`
+		BaseURL json.RawMessage `json:"baseUrl"`
+		EnvKey  json.RawMessage `json:"envKey"`
+		WireAPI json.RawMessage `json:"wireApi"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
@@ -299,28 +298,11 @@ func (p *QwenModelProvider) UnmarshalJSON(data []byte) error {
 	p.ID, _, _ = decodeOptionalJSONString(raw.ID)
 	p.Name, _, _ = decodeOptionalJSONString(raw.Name)
 	p.BaseURL, _, _ = decodeOptionalJSONString(raw.BaseURL)
-	if strings.TrimSpace(p.BaseURL) == "" {
-		if snake, _, ok := decodeOptionalJSONString(raw.BaseURLSnake); ok {
-			p.BaseURL = snake
-		}
-	}
 	p.EnvKey, _, _ = decodeOptionalJSONString(raw.EnvKey)
-	if strings.TrimSpace(p.EnvKey) == "" {
-		if snake, _, ok := decodeOptionalJSONString(raw.EnvKeySnake); ok {
-			p.EnvKey = snake
-		}
-	}
 	p.WireAPI = ""
 	p.WireAPISet = false
 	p.WireAPIInvalid = false
 	if val, present, ok := decodeOptionalJSONString(raw.WireAPI); present {
-		p.WireAPISet = true
-		if ok {
-			p.WireAPI = val
-		} else {
-			p.WireAPIInvalid = true
-		}
-	} else if val, present, ok := decodeOptionalJSONString(raw.WireAPISnake); present {
 		p.WireAPISet = true
 		if ok {
 			p.WireAPI = val
@@ -557,9 +539,9 @@ func (s *QwenSettings) UnmarshalJSON(data []byte) error {
 	}
 	s.Security.FolderTrust.Enabled = false
 	if len(raw.Security.FolderTrust.Enabled) > 0 {
-		var enabled bool
-		if json.Unmarshal(raw.Security.FolderTrust.Enabled, &enabled) == nil {
-			s.Security.FolderTrust.Enabled = enabled
+		var enabledVal any
+		if json.Unmarshal(raw.Security.FolderTrust.Enabled, &enabledVal) == nil {
+			s.Security.FolderTrust.Enabled = jsTruthyValue(enabledVal)
 		}
 	}
 	s.Advanced.RuntimeOutputDir, _, _ = decodeOptionalJSONString(raw.Advanced.RuntimeOutputDir)
@@ -988,6 +970,30 @@ func marshalOrderedJSON(obj *orderedJSONObj) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
+// jsTruthyValue matches JavaScript Boolean(v) semantics used by Qwen 0.29.5's
+// isFolderTrustEnabled / isWorkspaceTrusted predicates (e.g. interpolated string "true" is truthy).
+func jsTruthyValue(v any) bool {
+	switch tv := v.(type) {
+	case nil:
+		return false
+	case bool:
+		return tv
+	case string:
+		return tv != ""
+	case float64:
+		return tv != 0 && !math.IsNaN(tv)
+	case json.Number:
+		f, err := tv.Float64()
+		return err == nil && f != 0 && !math.IsNaN(f)
+	case *orderedJSONObj:
+		return tv != nil
+	case map[string]any, []any:
+		return true
+	default:
+		return false
+	}
+}
+
 func folderTrustEnabledFromJSON(obj *orderedJSONObj) bool {
 	if obj == nil {
 		return false
@@ -1012,8 +1018,7 @@ func folderTrustEnabledFromJSON(obj *orderedJSONObj) bool {
 	if !ok {
 		return false
 	}
-	b, ok := enVal.(bool)
-	return ok && b
+	return jsTruthyValue(enVal)
 }
 
 // --- Path & environment helpers ---
@@ -1079,8 +1084,12 @@ func resolveGlobalQwenDirFromEnv(env map[string]string, cwd string) string {
 // getQwenSystemSettingsPath matches Qwen 0.29.5 getSystemSettingsPath:
 // honors QWEN_CODE_SYSTEM_SETTINGS_PATH from process env, else OS-specific default path.
 func getQwenSystemSettingsPath(procEnv map[string]string) string {
-	if configured := procEnv["QWEN_CODE_SYSTEM_SETTINGS_PATH"]; configured != "" {
-		return configured
+	return getQwenSystemSettingsPathWithCWD(procEnv, "")
+}
+
+func getQwenSystemSettingsPathWithCWD(procEnv map[string]string, cwd string) string {
+	if configured := strings.TrimSpace(procEnv["QWEN_CODE_SYSTEM_SETTINGS_PATH"]); configured != "" {
+		return resolveQwenPath(configured, cwd)
 	}
 	switch runtime.GOOS {
 	case "darwin":
@@ -1094,12 +1103,16 @@ func getQwenSystemSettingsPath(procEnv map[string]string) string {
 
 // getQwenSystemDefaultsPath matches Qwen 0.29.5 getSystemDefaultsPath:
 // honors QWEN_CODE_SYSTEM_DEFAULTS_PATH from process env, else
-// filepath.Join(filepath.Dir(getQwenSystemSettingsPath(procEnv)), "system-defaults.json").
+// filepath.Join(filepath.Dir(getQwenSystemSettingsPathWithCWD(procEnv, cwd)), "system-defaults.json").
 func getQwenSystemDefaultsPath(procEnv map[string]string) string {
-	if configured := procEnv["QWEN_CODE_SYSTEM_DEFAULTS_PATH"]; configured != "" {
-		return configured
+	return getQwenSystemDefaultsPathWithCWD(procEnv, "")
+}
+
+func getQwenSystemDefaultsPathWithCWD(procEnv map[string]string, cwd string) string {
+	if configured := strings.TrimSpace(procEnv["QWEN_CODE_SYSTEM_DEFAULTS_PATH"]); configured != "" {
+		return resolveQwenPath(configured, cwd)
 	}
-	return filepath.Join(filepath.Dir(getQwenSystemSettingsPath(procEnv)), "system-defaults.json")
+	return filepath.Join(filepath.Dir(getQwenSystemSettingsPathWithCWD(procEnv, cwd)), "system-defaults.json")
 }
 
 func readBoundedRegularFileAtPath(filePath string, maxBytes int64) ([]byte, error) {
@@ -1152,7 +1165,8 @@ func QwenSettingsPathWithCWD(cwd string) string {
 
 // QwenRuntimeDir returns Qwen Code's runtime base directory using the current working directory.
 func QwenRuntimeDir() string {
-	return QwenRuntimeDirWithCWD("")
+	cwd, _ := os.Getwd()
+	return QwenRuntimeDirWithCWD(cwd)
 }
 
 // QwenRuntimeDirFromSettings resolves Qwen Code's runtime base directory from an already-loaded
@@ -1396,45 +1410,57 @@ func pathWithinOrEqual(target, prefix string) bool {
 	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
 }
 
-func isQwenWorkspaceTrustedWithEnv(workspaceDir, globalDir string, folderTrustEnabled bool, env map[string]string) bool {
-	if strings.TrimSpace(workspaceDir) == "" {
-		return false
+type qwenTrustDecision int
+
+const (
+	qwenTrustUndecided qwenTrustDecision = iota
+	qwenTrustAllowed
+	qwenTrustDenied
+)
+
+func evalQwenWorkspaceTrustWithEnv(targetDir, trustBaseCWD, globalDir string, folderTrustEnabled bool, env map[string]string) qwenTrustDecision {
+	if strings.TrimSpace(targetDir) == "" {
+		return qwenTrustUndecided
 	}
 	if !folderTrustEnabled {
-		return true
+		return qwenTrustAllowed
+	}
+	baseCWD := strings.TrimSpace(trustBaseCWD)
+	if baseCWD == "" {
+		baseCWD = targetDir
 	}
 	var (
 		raw []byte
 		err error
 	)
 	if envPath := strings.TrimSpace(env["QWEN_CODE_TRUSTED_FOLDERS_PATH"]); envPath != "" {
-		tfPath := resolveQwenPath(envPath, workspaceDir)
+		tfPath := resolveQwenPath(envPath, baseCWD)
 		if tfPath == "" {
-			return false
+			return qwenTrustUndecided
 		}
 		raw, err = tasks.ReadBoundedRegularFileInDir(filepath.Dir(tfPath), filepath.Base(tfPath), maxQwenSettingsFileBytes)
 	} else {
 		if globalDir == "" {
-			return false
+			return qwenTrustUndecided
 		}
 		raw, err = tasks.ReadBoundedRegularFileInDir(globalDir, "trustedFolders.json", maxQwenSettingsFileBytes)
 	}
 	if err != nil {
-		return false
+		return qwenTrustUndecided
 	}
 	var rules map[string]string
 	if err := json.Unmarshal(sanitizeJSONC(raw), &rules); err != nil {
-		return false
+		return qwenTrustUndecided
 	}
-	canonWS := canonicalQwenTrustPath(workspaceDir, "")
+	canonWS := canonicalQwenTrustPath(targetDir, "")
 	if canonWS == "" {
-		return false
+		return qwenTrustUndecided
 	}
 	bestLen := -1
 	bestMatched := false
 	bestTrusted := false
 	for rulePath, level := range rules {
-		canonRule := canonicalQwenTrustPath(rulePath, workspaceDir)
+		canonRule := canonicalQwenTrustPath(rulePath, baseCWD)
 		if canonRule == "" {
 			continue
 		}
@@ -1473,7 +1499,17 @@ func isQwenWorkspaceTrustedWithEnv(workspaceDir, globalDir string, folderTrustEn
 			}
 		}
 	}
-	return bestMatched && bestTrusted
+	if !bestMatched {
+		return qwenTrustUndecided
+	}
+	if bestTrusted {
+		return qwenTrustAllowed
+	}
+	return qwenTrustDenied
+}
+
+func isQwenWorkspaceTrustedWithEnv(workspaceDir, globalDir string, folderTrustEnabled bool, env map[string]string) bool {
+	return evalQwenWorkspaceTrustWithEnv(workspaceDir, workspaceDir, globalDir, folderTrustEnabled, env) == qwenTrustAllowed
 }
 
 // buildEffectiveQwenEnvOverlay matches Qwen 0.29.5 loadEnvironment / findEnvFiles / parseEnvFiles
@@ -1536,7 +1572,9 @@ func buildEffectiveQwenEnvOverlay(cfg QwenSettings, workspaceDir, globalQwenDir 
 		if wsCandidate == realStartDir {
 			return true
 		}
-		return isQwenWorkspaceTrustedWithEnv(wsCandidate, globalQwenDir, folderTrustEnabled, bootEnv)
+		// Match Qwen 0.29.5 findEnvFiles: once the starting workspace is trusted,
+		// ancestor directories are allowed unless explicitly denied (DO_NOT_TRUST).
+		return evalQwenWorkspaceTrustWithEnv(wsCandidate, workspaceDir, globalQwenDir, folderTrustEnabled, bootEnv) != qwenTrustDenied
 	}
 
 	pushCandidate := func(filePath string) bool {
@@ -1688,8 +1726,8 @@ func LoadEffectiveQwenSettings(workspaceDir string) (QwenSettings, error) {
 	globalDir := resolveGlobalQwenDirFromEnv(bootEnv, workspaceDir)
 	homeEnvFallback := loadQwenHomeEnvFallback(globalDir, bootEnv)
 
-	systemSettingsPath := getQwenSystemSettingsPath(procEnv)
-	systemDefaultsPath := getQwenSystemDefaultsPath(procEnv)
+	systemSettingsPath := getQwenSystemSettingsPathWithCWD(procEnv, workspaceDir)
+	systemDefaultsPath := getQwenSystemDefaultsPathWithCWD(procEnv, workspaceDir)
 	userSettingsPath := ""
 	if globalDir != "" {
 		userSettingsPath = filepath.Join(globalDir, "settings.json")
@@ -1801,15 +1839,11 @@ func isKnownQwenProtocol(p string) bool {
 	}
 }
 
-// resolveProviderProtocol checks explicit providerProtocol[providerID] FIRST; only if providerID
-// is not an explicit key in providerProtocol does it check whether providerID itself is a built-in auth type.
-func resolveProviderProtocol(providerID string, providerProtocol map[string]string) string {
+// resolveProviderProtocolRaw matches Qwen 0.29.5 resolveProviderProtocol verbatim,
+// returning the validated protocol for providerID (including qwen-oauth mappings).
+func resolveProviderProtocolRaw(providerID string, providerProtocol map[string]string) string {
 	if mapped, ok := providerProtocol[providerID]; ok {
 		if !isKnownQwenProtocol(mapped) {
-			return ""
-		}
-		// Qwen ignores custom providerProtocol mappings to qwen-oauth when providerID != "qwen-oauth".
-		if mapped == "qwen-oauth" && providerID != "qwen-oauth" {
 			return ""
 		}
 		return mapped
@@ -1820,6 +1854,44 @@ func resolveProviderProtocol(providerID string, providerProtocol map[string]stri
 	return ""
 }
 
+// resolveProviderProtocol checks explicit providerProtocol[providerID] FIRST; only if providerID
+// is not an explicit key in providerProtocol does it check whether providerID itself is a built-in auth type.
+func resolveProviderProtocol(providerID string, providerProtocol map[string]string) string {
+	mapped := resolveProviderProtocolRaw(providerID, providerProtocol)
+	if mapped == "" {
+		return ""
+	}
+	// Qwen ignores custom providerProtocol mappings to qwen-oauth when providerID != "qwen-oauth".
+	if mapped == "qwen-oauth" && providerID != "qwen-oauth" {
+		return ""
+	}
+	return mapped
+}
+
+// resolveModelProtocolStrict matches Qwen 0.29.5 resolveModelProtocol:
+// returns an error when wireApi is explicitly present with an invalid value or on a
+// non-OpenAI-compatible protocol.
+func resolveModelProtocolStrict(providerID string, model QwenModelProvider, providerProtocol map[string]string) (string, error) {
+	base := resolveProviderProtocolRaw(providerID, providerProtocol)
+	if base == "" {
+		return "", nil
+	}
+	wireSet := model.WireAPISet || model.WireAPI != ""
+	if !wireSet {
+		return base, nil
+	}
+	if model.WireAPIInvalid || (model.WireAPI != "chat-completions" && model.WireAPI != "responses") {
+		return "", fmt.Errorf("invalid wireApi for provider %q", providerID)
+	}
+	if base != "openai" && base != "openai-responses" {
+		return "", fmt.Errorf("wireApi is only supported for OpenAI-compatible models (provider %q uses %q)", providerID, base)
+	}
+	if model.WireAPI == "responses" {
+		return "openai-responses", nil
+	}
+	return "openai", nil
+}
+
 // tryResolveModelProtocol matches Qwen 0.29.5 tryResolveModelProtocol / resolveModelProtocol:
 //   - If protocol is unknown, returns "".
 //   - If wireApi is omitted (absent), returns protocol.
@@ -1827,24 +1899,41 @@ func resolveProviderProtocol(providerID string, providerProtocol map[string]stri
 //     "chat-completions" or "responses", AND protocol MUST be "openai" or "openai-responses".
 //   - Returns "openai-responses" for wireApi=="responses", else "openai".
 func tryResolveModelProtocol(providerID string, model QwenModelProvider, providerProtocol map[string]string) string {
-	base := resolveProviderProtocol(providerID, providerProtocol)
-	if base == "" {
+	if resolveProviderProtocol(providerID, providerProtocol) == "" {
 		return ""
 	}
-	wireSet := model.WireAPISet || model.WireAPI != ""
-	if !wireSet {
-		return base
-	}
-	if model.WireAPIInvalid || (model.WireAPI != "chat-completions" && model.WireAPI != "responses") {
+	proto, err := resolveModelProtocolStrict(providerID, model, providerProtocol)
+	if err != nil {
 		return ""
 	}
-	if base != "openai" && base != "openai-responses" {
-		return ""
+	return proto
+}
+
+// invalidQwenProviderModelIDs returns the set of model IDs in settings.ModelProviders whose
+// provider entry failed protocol validation (so discovery does not re-add a known-invalid saved model).
+func invalidQwenProviderModelIDs(settings QwenSettings) map[string]bool {
+	invalid := map[string]bool{}
+	for _, named := range settings.ModelProviders {
+		for _, m := range named.Models {
+			id := strings.TrimSpace(m.ID)
+			if id == "" {
+				continue
+			}
+			if tryResolveModelProtocol(named.ProviderID, m, settings.ProviderProtocol) == "" {
+				invalid[id] = true
+			}
+		}
 	}
-	if model.WireAPI == "responses" {
-		return "openai-responses"
+	return invalid
+}
+
+func resolveQwenSelectedAuthType(settings QwenSettings) string {
+	rawAuthType, _ := settings.lookupEnv("QWEN_AUTH_TYPE")
+	authType := strings.TrimSpace(rawAuthType)
+	if authType == "" {
+		return "openai"
 	}
-	return "openai"
+	return authType
 }
 
 // CollectQwenProviderModels returns all models in settings.ModelProviders whose resolved protocol
@@ -1906,9 +1995,9 @@ func stripRuntimeSnapshotPrefix(name string) string {
 	return strings.TrimSpace(s)
 }
 
-func resolveModelSelectionAuthType(selectedAuthType, resolvedModel string, resolvedFromSettings bool, settings QwenSettings) string {
+func resolveModelSelectionAuthType(selectedAuthType, resolvedModel string, resolvedFromSettings bool, settings QwenSettings) (string, error) {
 	if resolvedModel == "" || (selectedAuthType != "openai" && selectedAuthType != "openai-responses") {
-		return selectedAuthType
+		return selectedAuthType, nil
 	}
 	type candidate struct {
 		model    QwenModelProvider
@@ -1916,13 +2005,13 @@ func resolveModelSelectionAuthType(selectedAuthType, resolvedModel string, resol
 	}
 	var candidates []candidate
 	for _, named := range settings.ModelProviders {
-		providerProto := resolveProviderProtocol(named.ProviderID, settings.ProviderProtocol)
+		providerProto := resolveProviderProtocolRaw(named.ProviderID, settings.ProviderProtocol)
 		for _, m := range named.Models {
-			if m.ID != resolvedModel {
-				continue
+			protocol, err := resolveModelProtocolStrict(named.ProviderID, m, settings.ProviderProtocol)
+			if err != nil {
+				return "", err
 			}
-			protocol := tryResolveModelProtocol(named.ProviderID, m, settings.ProviderProtocol)
-			if protocol == "" {
+			if m.ID != resolvedModel || protocol == "" {
 				continue
 			}
 			wireSet := m.WireAPISet || m.WireAPI != ""
@@ -1934,7 +2023,7 @@ func resolveModelSelectionAuthType(selectedAuthType, resolvedModel string, resol
 		}
 	}
 	if len(candidates) == 0 {
-		return selectedAuthType
+		return selectedAuthType, nil
 	}
 	preferred := func(entries []candidate) candidate {
 		for _, e := range entries {
@@ -1953,10 +2042,10 @@ func resolveModelSelectionAuthType(selectedAuthType, resolvedModel string, resol
 			}
 		}
 		if len(exact) > 0 {
-			return preferred(exact).authType
+			return preferred(exact).authType, nil
 		}
 	}
-	return preferred(candidates).authType
+	return preferred(candidates).authType, nil
 }
 
 // ResolveQwenActiveEndpointWithCWD reads effective Qwen settings relative to cwd and resolves the active endpoint.
@@ -1970,16 +2059,13 @@ func ResolveQwenActiveEndpointWithCWD(requestedModel, cwd string) (authType, mod
 //   - selectedAuthType: QWEN_AUTH_TYPE (from effective env), else "openai".
 //   - qwen-oauth / qwen-subscription: fixed remote endpoint.
 //   - modelID: requestedModel (CLI --model) -> stripRuntimeSnapshotPrefix(settings.model.name) -> auth-specific env vars.
-//   - authType: resolveModelSelectionAuthType switches between openai and openai-responses when needed.
+//   - authType: resolveModelSelectionAuthType switches between openai and openai-responses when needed,
+//     failing fast without fallback if protocol validation throws on any provider entry.
 //   - provider lookup: exact case-sensitive entry.ID == modelID in JSON declaration order,
 //     disambiguating duplicates by saved settings.model.baseUrl when model came from settings.
 //   - baseURL: matched provider baseUrl -> auth-specific env baseUrl -> settings.security.auth.baseUrl.
 func ResolveQwenActiveEndpoint(requestedModel string, settings QwenSettings) (authType, modelID, baseURL string, hasBaseURL bool) {
-	rawAuthType, _ := settings.lookupEnv("QWEN_AUTH_TYPE")
-	selectedAuthType := strings.TrimSpace(rawAuthType)
-	if selectedAuthType == "" {
-		selectedAuthType = "openai"
-	}
+	selectedAuthType := resolveQwenSelectedAuthType(settings)
 	reqModel := strings.TrimSpace(requestedModel)
 	if selectedAuthType == "qwen-subscription" || selectedAuthType == "qwen-oauth" {
 		return selectedAuthType, reqModel, "https://qwen.aliyun.com", true
@@ -2004,7 +2090,10 @@ func ResolveQwenActiveEndpoint(requestedModel string, settings QwenSettings) (au
 		}
 	}
 
-	authType = resolveModelSelectionAuthType(selectedAuthType, modelID, resolvedFromSettings, settings)
+	authType, err := resolveModelSelectionAuthType(selectedAuthType, modelID, resolvedFromSettings, settings)
+	if err != nil {
+		return "", "", "", false
+	}
 
 	if modelID != "" {
 		providers := CollectQwenProviderModels(settings, authType)
