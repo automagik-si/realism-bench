@@ -4,14 +4,17 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -212,7 +215,7 @@ func TestAuthMe(t *testing.T) {
 	}
 	assertNoPII(t, "auth/me", body)
 	got := decode[map[string]any](t, body)
-	if len(got) != 4 || got["verified"] != true || got["tier"] != "public-passkey" || got["issuer"] != authIssuer {
+	if len(got) != 5 || got["verified"] != true || got["tier"] != "public-passkey" || got["issuer"] != authIssuer || got["auth_method"] != "bearer" {
 		t.Fatalf("unexpected auth/me payload: %s", body)
 	}
 	if _, err := time.Parse(time.RFC3339, got["expires_at"].(string)); err != nil {
@@ -249,6 +252,11 @@ func TestCORSOriginAllowlist(t *testing.T) {
 		{"OPTIONS", "/api/v1/arena/vote", "POST", false},
 		{"GET", "/api/v1/auth/me", "", false},
 		{"OPTIONS", "/api/v1/auth/me", "GET", false},
+		{"POST", "/api/v1/reality/vote", "", false},
+		{"OPTIONS", "/api/v1/reality/vote", "POST", false},
+		{"POST", "/api/v1/auth/logout", "", false},
+		{"OPTIONS", "/api/v1/auth/logout", "POST", false},
+		{"GET", "/api/v1/auth/login", "", false},
 	}
 	for _, pr := range probes {
 		for _, o := range allowed {
@@ -676,5 +684,410 @@ func TestLeaderboardVoteTierSeparation(t *testing.T) {
 	}
 	if code, _ := get(verified, "?tier=anchored"); code != 200 {
 		t.Fatalf("scene tier filter must keep working, got %d", code)
+	}
+}
+
+// --- Automagik ID backend-for-frontend login ---
+
+const (
+	bffClientID     = "realism-bench"
+	bffClientSecret = "bff-client-secret-never-leak"
+	bffRedirectURI  = "http://127.0.0.1:4173/api/v1/auth/callback"
+	trustedOrigin   = "https://automagik.si"
+)
+
+// bff is a mock Automagik ID that also runs the token endpoint: it checks client_secret_basic
+// and the S256 PKCE verifier, and mints a passkey ID token carrying the login's nonce.
+type bff struct {
+	*idp
+	ts     *httptest.Server
+	offset atomic.Int64 // seconds added to the verifier's clock
+	mu     sync.Mutex
+	codes  map[string]bffGrant
+}
+
+type bffGrant struct {
+	challenge, nonce, sub string
+	amr                   []string
+}
+
+func newBFF(t *testing.T) *bff {
+	t.Helper()
+	b := &bff{idp: newIDP(t), codes: map[string]bffGrant{}}
+	mux := http.NewServeMux()
+	mux.Handle("/api/auth/jwks", b.idp.ts.Config.Handler)
+	mux.HandleFunc("/api/auth/oauth2/token", func(w http.ResponseWriter, r *http.Request) {
+		id, secret, ok := r.BasicAuth()
+		if !ok || id != bffClientID || secret != bffClientSecret || r.ParseForm() != nil {
+			http.Error(w, `{"error":"invalid_client"}`, http.StatusUnauthorized)
+			return
+		}
+		b.mu.Lock()
+		g, found := b.codes[r.PostForm.Get("code")]
+		delete(b.codes, r.PostForm.Get("code"))
+		b.mu.Unlock()
+		sum := sha256.Sum256([]byte(r.PostForm.Get("code_verifier")))
+		if !found || base64.RawURLEncoding.EncodeToString(sum[:]) != g.challenge || r.PostForm.Get("redirect_uri") != bffRedirectURI {
+			http.Error(w, `{"error":"invalid_grant"}`, http.StatusBadRequest)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"id_token": b.mint(t, g)})
+	})
+	b.ts = httptest.NewServer(mux)
+	t.Cleanup(b.ts.Close)
+	return b
+}
+
+func (b *bff) mint(t *testing.T, g bffGrant) string {
+	enc := func(v any) string {
+		raw, _ := json.Marshal(v)
+		return base64.RawURLEncoding.EncodeToString(raw)
+	}
+	claims := map[string]any{
+		"iss": authIssuer, "sub": g.sub, "aud": bffClientID, "azp": bffClientID, "nonce": g.nonce,
+		"exp": time.Now().Add(10 * time.Minute).Unix(), "iat": time.Now().Unix(), "amr": g.amr,
+		"email": "person@example.test", "name": "Private Person",
+	}
+	signing := enc(map[string]any{"alg": "EdDSA", "kid": "test-key", "typ": "JWT"}) + "." + enc(claims)
+	return signing + "." + base64.RawURLEncoding.EncodeToString(ed25519.Sign(b.priv, []byte(signing)))
+}
+
+func (b *bff) now() time.Time { return time.Now().Add(time.Duration(b.offset.Load()) * time.Second) }
+
+// options returns server options whose Bearer verifier and BFF client share one salt.
+func (b *bff) options(t *testing.T) server.Options {
+	t.Helper()
+	v, err := idauth.NewVerifier(idauth.Config{
+		Issuer: authIssuer, JWKSURL: b.ts.URL + "/api/auth/jwks",
+		Audiences: []string{authAudience, bffClientID}, VoterSalt: authSalt, Now: b.now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oc, err := idauth.NewOAuthClient(idauth.OAuthConfig{
+		Verifier: v, ClientID: bffClientID, ClientSecret: bffClientSecret,
+		AuthorizeURL: b.ts.URL + "/api/auth/oauth2/authorize",
+		TokenURL:     b.ts.URL + "/api/auth/oauth2/token",
+		RedirectURI:  bffRedirectURI,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return server.Options{IDVerifier: v, OAuth: oc}
+}
+
+var noRedirect = &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+
+func withCookie(c *http.Cookie) reqOpt { return func(r *http.Request) { r.AddCookie(c) } }
+
+func rawGet(t *testing.T, url string, opts ...reqOpt) *http.Response {
+	t.Helper()
+	req, err := http.NewRequest("GET", url, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, o := range opts {
+		o(req)
+	}
+	resp, err := noRedirect.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { resp.Body.Close() })
+	return resp
+}
+
+func cookieNamed(resp *http.Response, name string) *http.Cookie {
+	for _, c := range resp.Cookies() {
+		if c.Name == name {
+			return c
+		}
+	}
+	return nil
+}
+
+// startLogin hits /auth/login and has the mock IdP authorize sub with amr; it returns the
+// callback URL (on ts) and the flow cookie the browser holds.
+func (b *bff) startLogin(t *testing.T, ts *httptest.Server, returnTo, sub string, amr []string) (string, *http.Cookie) {
+	t.Helper()
+	resp := rawGet(t, ts.URL+"/api/v1/auth/login?return_to="+url.QueryEscape(returnTo))
+	if resp.StatusCode != http.StatusFound || resp.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("login: %d %v", resp.StatusCode, resp.Header)
+	}
+	loc, err := url.Parse(resp.Header.Get("Location"))
+	if err != nil || !strings.HasPrefix(loc.String(), b.ts.URL+"/api/auth/oauth2/authorize?") {
+		t.Fatalf("login must redirect to the IdP, got %q", resp.Header.Get("Location"))
+	}
+	q := loc.Query()
+	if q.Get("client_id") != bffClientID || q.Get("code_challenge_method") != "S256" || q.Get("redirect_uri") != bffRedirectURI || q.Has("client_secret") {
+		t.Fatalf("bad authorize query %v", q)
+	}
+	flow := cookieNamed(resp, idauth.DefaultFlowCookieName)
+	if flow == nil || !flow.HttpOnly || flow.Path != idauth.FlowCookiePath || flow.SameSite != http.SameSiteLaxMode {
+		t.Fatalf("bad flow cookie %+v", flow)
+	}
+	code := "code-" + q.Get("state")[:10]
+	b.mu.Lock()
+	b.codes[code] = bffGrant{challenge: q.Get("code_challenge"), nonce: q.Get("nonce"), sub: sub, amr: amr}
+	b.mu.Unlock()
+	return ts.URL + "/api/v1/auth/callback?code=" + code + "&state=" + url.QueryEscape(q.Get("state")), flow
+}
+
+// signIn runs the full login and returns the voter session cookie.
+func (b *bff) signIn(t *testing.T, ts *httptest.Server, sub string) *http.Cookie {
+	t.Helper()
+	cb, flow := b.startLogin(t, ts, "", sub, []string{"webauthn"})
+	resp := rawGet(t, cb, withCookie(flow))
+	sess := cookieNamed(resp, idauth.DefaultSessionCookieName)
+	if resp.StatusCode != http.StatusFound || sess == nil {
+		body, _ := io.ReadAll(resp.Body)
+		t.Fatalf("callback: %d %s", resp.StatusCode, body)
+	}
+	return sess
+}
+
+func TestBFFLoginCookieVoteLogout(t *testing.T) {
+	b := newBFF(t)
+	st, ts := votingServer(t, b.options(t))
+
+	if resp := rawGet(t, ts.URL+"/api/v1/auth/login?return_to="+url.QueryEscape("https://evil.com/")); resp.StatusCode != 400 {
+		t.Fatalf("open redirect return_to must be 400, got %d", resp.StatusCode)
+	}
+
+	returnTo := "https://automagik.si/alexandria/benchmarks/"
+	cb, flow := b.startLogin(t, ts, returnTo, authSubject, []string{"webauthn"})
+	resp := rawGet(t, cb, withCookie(flow))
+	if resp.StatusCode != http.StatusFound || resp.Header.Get("Location") != returnTo || resp.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("callback: %d %v", resp.StatusCode, resp.Header)
+	}
+	sess := cookieNamed(resp, idauth.DefaultSessionCookieName)
+	clear := cookieNamed(resp, idauth.DefaultFlowCookieName)
+	if sess == nil || !sess.HttpOnly || sess.Path != "/api/v1/" || sess.SameSite != http.SameSiteLaxMode || sess.MaxAge != int(idauth.DefaultSessionTTL.Seconds()) {
+		t.Fatalf("bad session cookie %+v", sess)
+	}
+	if clear == nil || clear.MaxAge != -1 {
+		t.Fatalf("callback must clear the flow cookie: %+v", clear)
+	}
+	assertNoPII(t, "session cookie", []byte(sess.Value))
+	if strings.Contains(sess.Value, bffClientSecret) {
+		t.Fatal("session cookie leaks the client secret")
+	}
+
+	// Replaying the callback fails closed and reflects only a fixed code.
+	replay := rawGet(t, cb, withCookie(flow))
+	body, _ := io.ReadAll(replay.Body)
+	if replay.StatusCode != 401 || decode[map[string]any](t, body)["error"] != "replayed_state" || cookieNamed(replay, idauth.DefaultSessionCookieName) != nil {
+		t.Fatalf("replayed callback: %d %s", replay.StatusCode, body)
+	}
+
+	code, h, body := call(t, "GET", ts.URL+"/api/v1/auth/me", nil, withCookie(sess))
+	if code != 200 || h.Get("Cache-Control") != "no-store" {
+		t.Fatalf("auth/me via cookie: %d %s", code, body)
+	}
+	assertNoPII(t, "auth/me", body)
+	me := decode[map[string]any](t, body)
+	if me["auth_method"] != "cookie" || me["tier"] != "public-passkey" || me["verified"] != true || bytes.Contains(body, []byte(sess.Value)) {
+		t.Fatalf("unexpected auth/me: %s", body)
+	}
+
+	code, _, body = call(t, "GET", ts.URL+"/api/v1/arena/pair?task=dusk-regatta", nil, withCookie(sess))
+	pr := decode[pairResp](t, body)
+	if code != 200 || !pr.Available {
+		t.Fatalf("pair: %d %s", code, body)
+	}
+	code, _, body = call(t, "POST", ts.URL+"/api/v1/arena/vote", map[string]any{"pair_id": pr.PairID, "outcome": "A", "voter": "spoofed"},
+		withCookie(sess), origin(trustedOrigin))
+	if code != 200 {
+		t.Fatalf("cookie vote: %d %s", code, body)
+	}
+	assertNoPII(t, "vote response", body)
+	votes, _ := st.ListVotes("")
+	want := b.options(t).IDVerifier.VoterHash("visual-realism", idauth.VerifiedIdentity{Issuer: authIssuer, Subject: authSubject})
+	if len(votes) != 1 || votes[0].VoterTier != runstore.VoterTierPublicPasskey || votes[0].Voter != want {
+		t.Fatalf("cookie vote must persist the salted hash at public-passkey tier: %+v", votes)
+	}
+
+	code, h, body = call(t, "POST", ts.URL+"/api/v1/auth/logout", nil, withCookie(sess), origin(trustedOrigin))
+	if code != 200 || h.Get("Cache-Control") != "no-store" || decode[map[string]any](t, body)["logged_out"] != true {
+		t.Fatalf("logout: %d %s", code, body)
+	}
+	cleared := false
+	for _, line := range h.Values("Set-Cookie") {
+		if strings.HasPrefix(line, idauth.DefaultSessionCookieName+"=;") && strings.Contains(line, "Max-Age=0") && strings.Contains(line, "Path=/api/v1/") {
+			cleared = true
+		}
+	}
+	if !cleared {
+		t.Fatalf("logout must clear the session cookie: %v", h.Values("Set-Cookie"))
+	}
+}
+
+func TestBFFCookieMutationsRequireTrustedOrigin(t *testing.T) {
+	b := newBFF(t)
+	st, ts := votingServer(t, b.options(t))
+	sess := b.signIn(t, ts, authSubject)
+
+	_, _, body := call(t, "GET", ts.URL+"/api/v1/arena/pair?task=dusk-regatta", nil, withCookie(sess))
+	pairID := decode[pairResp](t, body).PairID
+	_, _, body = call(t, "GET", ts.URL+"/api/v1/reality/next?task=solo-clip", nil, withCookie(sess))
+	chID := decode[challengeResp](t, body).ChallengeID
+
+	for name, opts := range map[string][]reqOpt{
+		"missing origin":   {withCookie(sess)},
+		"untrusted origin": {withCookie(sess), origin("https://evil.com")},
+		"lookalike origin": {withCookie(sess), origin("https://automagik.si.evil.com")},
+		"null origin":      {withCookie(sess), origin("null")},
+	} {
+		if code, _, body := call(t, "POST", ts.URL+"/api/v1/arena/vote", map[string]any{"pair_id": pairID, "outcome": "A"}, opts...); code != 403 {
+			t.Fatalf("%s arena vote: want 403, got %d %s", name, code, body)
+		}
+		if code, _, body := call(t, "POST", ts.URL+"/api/v1/reality/vote", map[string]any{"challenge_id": chID, "guess": "ai"}, opts...); code != 403 {
+			t.Fatalf("%s reality vote: want 403, got %d %s", name, code, body)
+		}
+		code, h, body := call(t, "POST", ts.URL+"/api/v1/auth/logout", nil, opts...)
+		if code != 403 || len(h.Values("Set-Cookie")) != 0 {
+			t.Fatalf("%s logout: want 403 without Set-Cookie, got %d %s", name, code, body)
+		}
+	}
+	votes, _ := st.ListVotes("")
+	rvs, _ := st.ListRealityVotes("")
+	if len(votes) != 0 || len(rvs) != 0 {
+		t.Fatalf("cross-site requests must not record votes: %d %d", len(votes), len(rvs))
+	}
+	// The refused requests did not consume the pair or challenge.
+	if code, _, body := call(t, "POST", ts.URL+"/api/v1/arena/vote", map[string]any{"pair_id": pairID, "outcome": "A"}, withCookie(sess), origin("https://realism.automagik.si")); code != 200 {
+		t.Fatalf("same-site arena vote: %d %s", code, body)
+	}
+	if code, _, body := call(t, "POST", ts.URL+"/api/v1/reality/vote", map[string]any{"challenge_id": chID, "guess": "ai"}, withCookie(sess), origin(trustedOrigin)); code != 200 {
+		t.Fatalf("same-site reality vote: %d %s", code, body)
+	}
+}
+
+func TestBFFAndBearerShareOneVoterHash(t *testing.T) {
+	b := newBFF(t)
+	st, ts := votingServer(t, b.options(t))
+	tok := b.passkey(t, authSubject)
+	sess := b.signIn(t, ts, authSubject)
+
+	_, _, body := call(t, "GET", ts.URL+"/api/v1/arena/pair?task=dusk-regatta&allow_repeats=1", nil, bearer(tok))
+	if code, _, body := call(t, "POST", ts.URL+"/api/v1/arena/vote", map[string]any{"pair_id": decode[pairResp](t, body).PairID, "outcome": "A"}, bearer(tok)); code != 200 {
+		t.Fatalf("bearer vote: %d %s", code, body)
+	}
+	_, _, body = call(t, "GET", ts.URL+"/api/v1/arena/pair?task=dusk-regatta&allow_repeats=1", nil, withCookie(sess))
+	if code, _, body := call(t, "POST", ts.URL+"/api/v1/arena/vote", map[string]any{"pair_id": decode[pairResp](t, body).PairID, "outcome": "B"},
+		withCookie(sess), origin(trustedOrigin)); code != 409 {
+		t.Fatalf("same human via cookie must be 409, got %d %s", code, body)
+	}
+
+	_, _, body = call(t, "GET", ts.URL+"/api/v1/reality/next?task=solo-clip&allow_repeats=1", nil, withCookie(sess))
+	if code, _, body := call(t, "POST", ts.URL+"/api/v1/reality/vote", map[string]any{"challenge_id": decode[challengeResp](t, body).ChallengeID, "guess": "ai"},
+		withCookie(sess), origin(trustedOrigin)); code != 200 {
+		t.Fatalf("cookie reality vote: %d %s", code, body)
+	}
+	_, _, body = call(t, "GET", ts.URL+"/api/v1/reality/next?task=solo-clip&allow_repeats=1", nil, bearer(tok))
+	if code, _, body := call(t, "POST", ts.URL+"/api/v1/reality/vote", map[string]any{"challenge_id": decode[challengeResp](t, body).ChallengeID, "guess": "real"}, bearer(tok)); code != 409 {
+		t.Fatalf("same human via bearer must be 409, got %d %s", code, body)
+	}
+	votes, _ := st.ListVotes("")
+	rvs, _ := st.ListRealityVotes("")
+	if len(votes) != 1 || len(rvs) != 1 {
+		t.Fatalf("want one arena and one reality vote, got %d and %d", len(votes), len(rvs))
+	}
+}
+
+func TestBFFBadSessionNeverDowngrades(t *testing.T) {
+	b := newBFF(t)
+	opts := b.options(t)
+	opts.RequireVerifiedVotes = false
+	st, ts := votingServer(t, opts)
+	sess := b.signIn(t, ts, authSubject)
+	_, _, body := call(t, "GET", ts.URL+"/api/v1/arena/pair?task=dusk-regatta", nil)
+	pairID := decode[pairResp](t, body).PairID
+
+	tampered := *sess
+	tampered.Value = sess.Value[:len(sess.Value)-6] + "AAAAAA"
+	for name, c := range map[string]*http.Cookie{"tampered": &tampered, "garbage": {Name: idauth.DefaultSessionCookieName, Value: "x"}} {
+		code, h, body := call(t, "POST", ts.URL+"/api/v1/arena/vote", map[string]any{"pair_id": pairID, "outcome": "A"}, withCookie(c), origin(trustedOrigin))
+		if code != 401 {
+			t.Fatalf("%s session on vote: want 401, got %d %s", name, code, body)
+		}
+		if !strings.Contains(strings.Join(h.Values("Set-Cookie"), "\n"), idauth.DefaultSessionCookieName+"=;") {
+			t.Fatalf("%s session: a rejected cookie should be cleared: %v", name, h.Values("Set-Cookie"))
+		}
+		if code, _, _ := call(t, "GET", ts.URL+"/api/v1/auth/me", nil, withCookie(c)); code != 401 {
+			t.Fatalf("%s session on auth/me: want 401, got %d", name, code)
+		}
+		if code, _, _ := call(t, "GET", ts.URL+"/api/v1/arena/pair?task=dusk-regatta", nil, withCookie(c)); code != 401 {
+			t.Fatalf("%s session on pair: want 401, got %d", name, code)
+		}
+	}
+
+	// Precedence: a bad Authorization header is never rescued by a valid cookie.
+	if code, _, _ := call(t, "GET", ts.URL+"/api/v1/auth/me", nil, withCookie(sess), rawAuth("Bearer bad")); code != 401 {
+		t.Fatalf("valid cookie + bad bearer on auth/me: want 401, got %d", code)
+	}
+	if code, _, _ := call(t, "POST", ts.URL+"/api/v1/arena/vote", map[string]any{"pair_id": pairID, "outcome": "A"}, withCookie(sess), rawAuth("Bearer bad"), origin(trustedOrigin)); code != 401 {
+		t.Fatalf("valid cookie + bad bearer on vote: want 401, got %d", code)
+	}
+
+	// Expired: past the session TTL the cookie is refused, not downgraded.
+	b.offset.Store(int64((idauth.DefaultSessionTTL + time.Minute).Seconds()))
+	if code, _, body := call(t, "POST", ts.URL+"/api/v1/arena/vote", map[string]any{"pair_id": pairID, "outcome": "A"}, withCookie(sess), origin(trustedOrigin)); code != 401 {
+		t.Fatalf("expired session on vote: want 401, got %d %s", code, body)
+	}
+	if votes, _ := st.ListVotes(""); len(votes) != 0 {
+		t.Fatalf("no vote may be recorded: %+v", votes)
+	}
+}
+
+func TestBFFLoginFailures(t *testing.T) {
+	b := newBFF(t)
+	_, ts := votingServer(t, b.options(t))
+
+	cb, flow := b.startLogin(t, ts, "", authSubject, []string{"whatsapp"})
+	resp := rawGet(t, cb, withCookie(flow))
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != 403 || decode[map[string]any](t, body)["error"] != "passkey_required" || cookieNamed(resp, idauth.DefaultSessionCookieName) != nil {
+		t.Fatalf("non-passkey login: want 403 passkey_required without session, got %d %s", resp.StatusCode, body)
+	}
+	if c := cookieNamed(resp, idauth.DefaultFlowCookieName); c == nil || c.MaxAge != -1 {
+		t.Fatal("failed callback must still clear the flow cookie")
+	}
+
+	resp = rawGet(t, ts.URL+"/api/v1/auth/callback?error=access_denied&error_description=%3Cb%3Epwned%3C%2Fb%3E")
+	body, _ = io.ReadAll(resp.Body)
+	if resp.StatusCode != 401 || bytes.Contains(body, []byte("pwned")) || decode[map[string]any](t, body)["error"] != "access_denied" {
+		t.Fatalf("IdP error: %d %s", resp.StatusCode, body)
+	}
+
+	cb, _ = b.startLogin(t, ts, "", authSubject, []string{"webauthn"})
+	_, otherFlow := b.startLogin(t, ts, "", authSubject, []string{"webauthn"})
+	if resp := rawGet(t, cb, withCookie(otherFlow)); resp.StatusCode != 401 {
+		t.Fatalf("state from another login: want 401, got %d", resp.StatusCode)
+	}
+
+	// Without OAuth configured the BFF routes answer 503 and logout still needs a trusted Origin.
+	_, plain := votingServer(t, server.Options{})
+	if resp := rawGet(t, plain.URL+"/api/v1/auth/login"); resp.StatusCode != 503 || resp.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("unconfigured login: %d", resp.StatusCode)
+	}
+	resp = rawGet(t, plain.URL+"/api/v1/auth/callback?code=x&state=y")
+	if c := cookieNamed(resp, idauth.DefaultFlowCookieName); resp.StatusCode != 503 || c == nil || c.MaxAge != -1 {
+		t.Fatalf("unconfigured callback: %d %+v", resp.StatusCode, c)
+	}
+	if code, _, _ := call(t, "POST", plain.URL+"/api/v1/auth/logout", nil); code != 403 {
+		t.Fatalf("unconfigured logout without Origin: want 403, got %d", code)
+	}
+	if code, _, _ := call(t, "POST", plain.URL+"/api/v1/auth/logout", nil, origin(trustedOrigin)); code != 200 {
+		t.Fatalf("unconfigured logout: want 200, got %d", code)
+	}
+	if code, _, _ := call(t, "GET", plain.URL+"/api/v1/auth/logout", nil, origin(trustedOrigin)); code != 405 {
+		t.Fatalf("GET logout: want 405, got %d", code)
+	}
+	// Session cookies are ignored entirely when OAuth is off: votes stay unverified.
+	_, _, body = call(t, "GET", plain.URL+"/api/v1/arena/pair?task=dusk-regatta", nil)
+	if code, _, body := call(t, "POST", plain.URL+"/api/v1/arena/vote", map[string]any{"pair_id": decode[pairResp](t, body).PairID, "outcome": "A"},
+		withCookie(&http.Cookie{Name: idauth.DefaultSessionCookieName, Value: "x"})); code != 200 {
+		t.Fatalf("cookie without OAuth: %d %s", code, body)
 	}
 }

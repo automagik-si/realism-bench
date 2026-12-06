@@ -741,10 +741,19 @@ func cmdServe(ctx context.Context, binName string, args []string, localView bool
 	fs.StringVar(&auth.Audiences, "oidc-audiences", authDefaults.Audiences, "comma-separated OAuth client IDs accepted as token audience; enables verified voting (env REALISM_BENCH_OIDC_AUDIENCES)")
 	fs.StringVar(&auth.VoterSalt, "voter-salt", authDefaults.VoterSalt, "secret salt (>= 16 bytes) for per-arena voter hashes; prefer env REALISM_BENCH_VOTER_SALT")
 	fs.BoolVar(&auth.RequireVerified, "require-verified-votes", authDefaults.RequireVerified, "refuse vote submissions without a verified passkey token (env REALISM_BENCH_REQUIRE_VERIFIED_VOTES)")
+	fs.StringVar(&auth.ClientID, "oidc-client-id", authDefaults.ClientID, "confidential OAuth client ID for browser sign-in (BFF login); also the default token audience (env REALISM_BENCH_OIDC_CLIENT_ID)")
+	fs.StringVar(&auth.ClientSecret, "oidc-client-secret", authDefaults.ClientSecret, "OAuth client secret (client_secret_basic); prefer env REALISM_BENCH_OIDC_CLIENT_SECRET")
+	fs.StringVar(&auth.AuthorizeURL, "oidc-authorize-url", authDefaults.AuthorizeURL, "Automagik ID authorization endpoint (env REALISM_BENCH_OIDC_AUTHORIZE_URL)")
+	fs.StringVar(&auth.TokenURL, "oidc-token-url", authDefaults.TokenURL, "Automagik ID token endpoint (env REALISM_BENCH_OIDC_TOKEN_URL)")
+	fs.StringVar(&auth.RedirectURI, "oidc-redirect-uri", authDefaults.RedirectURI, "registered OAuth redirect URI served by this server (env REALISM_BENCH_OIDC_REDIRECT_URI)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	idVerifier, err := newServeIDVerifier(auth)
+	if err != nil {
+		return err
+	}
+	oauthClient, err := newServeOAuthClient(auth, idVerifier)
 	if err != nil {
 		return err
 	}
@@ -765,6 +774,7 @@ func cmdServe(ctx context.Context, binName string, args []string, localView bool
 
 		IDVerifier:           idVerifier,
 		RequireVerifiedVotes: auth.RequireVerified,
+		OAuth:                oauthClient,
 	})
 	defer srv.Close()
 
@@ -780,6 +790,9 @@ func cmdServe(ctx context.Context, binName string, args []string, localView bool
 	fmt.Printf("%s (%s)\n  http://%s\n  Store: %s\n", binName, mode, *addr, store.Root)
 	if idVerifier != nil {
 		fmt.Printf("  Verified voting: Automagik ID passkeys (%s), required: %t\n", idVerifier.Issuer(), auth.RequireVerified)
+	}
+	if oauthClient != nil {
+		fmt.Printf("  Browser sign-in: /api/v1/auth/login (client %s, redirect %s)\n", auth.ClientID, auth.RedirectURI)
 	}
 	if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		return err

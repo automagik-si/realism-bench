@@ -43,6 +43,11 @@ type Options struct {
 	IDVerifier *idauth.Verifier
 	// RequireVerifiedVotes refuses vote submissions that carry no Authorization header.
 	RequireVerifiedVotes bool
+	// OAuth runs the Automagik ID backend-for-frontend login and verifies voter session cookies.
+	// Nil disables /api/v1/auth/login and /callback (503) and ignores session cookies.
+	// Voter hashes of both Bearer and cookie logins are keyed by IDVerifier (else OAuth's own
+	// verifier), so one human dedups across both methods.
+	OAuth *idauth.OAuthClient
 	// AllowedOrigins replaces the default credentialed-CORS allowlist (automagik.si, its
 	// subdomains and loopback http) with an explicit list of exact origins.
 	AllowedOrigins []string
@@ -122,6 +127,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/v1/runs", s.handleRuns)
 	mux.HandleFunc("/api/v1/runs/", s.handleRunDetail)
 	mux.HandleFunc("/api/v1/auth/me", s.handleAuthMe)
+	mux.HandleFunc("/api/v1/auth/login", s.handleAuthLogin)
+	mux.HandleFunc("/api/v1/auth/callback", s.handleAuthCallback)
+	mux.HandleFunc("/api/v1/auth/logout", s.handleAuthLogout)
 
 	// Legacy GPU economics routes absorbed by Alexandria (redirect cleanly).
 	mux.HandleFunc("/gpu", s.handleLegacyAlexandriaRedirect)

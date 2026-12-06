@@ -84,6 +84,8 @@ type VerifiedIdentity struct {
 	Audience  string // the configured audience the token matched
 	ExpiresAt time.Time
 	AMR       []string
+	// Nonce is the token's optional OIDC nonce claim; empty when the token carries none.
+	Nonce string `json:"-"`
 }
 
 // Verifier verifies Automagik ID tokens against a cached JWKS. It is safe for concurrent use.
@@ -229,10 +231,19 @@ type jwtClaims struct {
 	Exp json.RawMessage `json:"exp"`
 	Nbf json.RawMessage `json:"nbf"`
 	AMR json.RawMessage `json:"amr"`
+	Azp *string         `json:"azp"`
+	// Nonce is optional; when present it must be a JSON string.
+	Nonce json.RawMessage `json:"nonce"`
 }
 
 // VerifyPasskey verifies rawToken's signature and claims and requires a WebAuthn login.
 func (v *Verifier) VerifyPasskey(ctx context.Context, rawToken string) (VerifiedIdentity, error) {
+	return v.verify(ctx, rawToken, "")
+}
+
+// verify implements VerifyPasskey. A non-empty clientID additionally requires the token to be
+// issued to that client: clientID must be one of its audiences, and azp, when present, must equal it.
+func (v *Verifier) verify(ctx context.Context, rawToken, clientID string) (VerifiedIdentity, error) {
 	if len(rawToken) == 0 || len(rawToken) > maxTokenBytes {
 		return VerifiedIdentity{}, invalid("token size out of bounds")
 	}
@@ -296,6 +307,13 @@ func (v *Verifier) VerifyPasskey(ctx context.Context, rawToken string) (Verified
 	}
 	matched := ""
 	for _, a := range c.Aud {
+		if clientID != "" {
+			if a == clientID && v.audiences[a] {
+				matched = a
+				break
+			}
+			continue
+		}
 		if v.audiences[a] {
 			matched = a
 			break
@@ -303,6 +321,15 @@ func (v *Verifier) VerifyPasskey(ctx context.Context, rawToken string) (Verified
 	}
 	if matched == "" {
 		return VerifiedIdentity{}, invalid("audience mismatch")
+	}
+	if clientID != "" && c.Azp != nil && *c.Azp != clientID {
+		return VerifiedIdentity{}, invalid("authorized party mismatch")
+	}
+	nonce := ""
+	if raw := bytes.TrimSpace(c.Nonce); len(raw) != 0 {
+		if raw[0] != '"' || json.Unmarshal(raw, &nonce) != nil {
+			return VerifiedIdentity{}, invalid("malformed nonce")
+		}
 	}
 	now := v.now()
 	if len(c.Exp) == 0 {
@@ -337,6 +364,7 @@ func (v *Verifier) VerifyPasskey(ctx context.Context, rawToken string) (Verified
 		Audience:  matched,
 		ExpiresAt: exp,
 		AMR:       amr,
+		Nonce:     nonce,
 	}, nil
 }
 

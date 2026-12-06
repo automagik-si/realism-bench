@@ -27,6 +27,13 @@ var (
 	errAuthInvalid      = errors.New("invalid or expired id token")
 	errAuthPasskey      = errors.New("passkey (WebAuthn) sign-in required")
 	errAuthRequired     = errors.New("a verified passkey sign-in is required to vote")
+	errSessionInvalid   = errors.New("invalid or expired voter session: sign in again")
+	errCSRFOrigin       = errors.New("cross-site request refused: Origin header missing or not allowed")
+)
+
+const (
+	authMethodBearer = "bearer"
+	authMethodCookie = "cookie"
 )
 
 // voterIdentity is who a vote request speaks for. A verified voter is known only by the salted
@@ -37,6 +44,7 @@ type voterIdentity struct {
 	verified  bool
 	issuer    string
 	expiresAt time.Time
+	method    string // authMethodBearer | authMethodCookie when verified
 }
 
 // bearerIdentity verifies the request's Authorization header. present reports whether the
@@ -53,10 +61,11 @@ func (s *Server) bearerIdentity(r *http.Request) (id idauth.VerifiedIdentity, pr
 	if !ok || !strings.EqualFold(scheme, "Bearer") || tok == "" || strings.ContainsAny(tok, " \t\r\n") {
 		return idauth.VerifiedIdentity{}, true, errAuthMalformed
 	}
-	if s.opts.IDVerifier == nil {
+	v := s.idVerifier()
+	if v == nil {
 		return idauth.VerifiedIdentity{}, true, errAuthUnconfigured
 	}
-	id, err = s.opts.IDVerifier.VerifyPasskey(r.Context(), tok)
+	id, err = v.VerifyPasskey(r.Context(), tok)
 	if errors.Is(err, idauth.ErrPasskeyRequired) {
 		return idauth.VerifiedIdentity{}, true, errAuthPasskey
 	}
@@ -66,13 +75,73 @@ func (s *Server) bearerIdentity(r *http.Request) (id idauth.VerifiedIdentity, pr
 	return id, true, nil
 }
 
-// resolveVoter returns the voter a judging request speaks for, or writes 401 and returns false.
-// A request with an Authorization header must carry a valid passkey token; a request without one
-// is unverified, and refused outright on vote submission when RequireVerifiedVotes is set.
-func (s *Server) resolveVoter(w http.ResponseWriter, r *http.Request, submittingVote bool) (voterIdentity, bool) {
-	id, present, err := s.bearerIdentity(r)
+// idVerifier is the verifier whose salt keys voter hashes: IDVerifier, else the OAuth client's.
+func (s *Server) idVerifier() *idauth.Verifier {
+	if s.opts.IDVerifier != nil {
+		return s.opts.IDVerifier
+	}
+	if s.opts.OAuth != nil {
+		return s.opts.OAuth.Verifier()
+	}
+	return nil
+}
+
+func isMutatingMethod(m string) bool {
+	return m != http.MethodGet && m != http.MethodHead && m != http.MethodOptions
+}
+
+// authenticate resolves who r speaks for, in strict precedence:
+//  1. an Authorization header must carry a valid passkey Bearer token (never falls back to a cookie);
+//  2. else a voter session cookie, which on a mutating method also needs an allowlisted Origin;
+//  3. else nobody (present=false).
+//
+// On failure it returns the status to answer with (401, or 403 for a cross-site cookie request).
+func (s *Server) authenticate(r *http.Request) (id idauth.VerifiedIdentity, method string, present bool, status int, err error) {
+	id, present, err = s.bearerIdentity(r)
+	if present {
+		if err != nil {
+			return idauth.VerifiedIdentity{}, "", true, http.StatusUnauthorized, err
+		}
+		return id, authMethodBearer, true, http.StatusOK, nil
+	}
+	if s.opts.OAuth == nil {
+		return idauth.VerifiedIdentity{}, "", false, http.StatusOK, nil
+	}
+	if _, err := r.Cookie(s.opts.OAuth.CookieName()); err != nil {
+		return idauth.VerifiedIdentity{}, "", false, http.StatusOK, nil
+	}
+	if isMutatingMethod(r.Method) && !s.isAllowedOrigin(r.Header.Get("Origin")) {
+		return idauth.VerifiedIdentity{}, "", true, http.StatusForbidden, errCSRFOrigin
+	}
+	id, _, err = s.opts.OAuth.VerifySessionCookie(r)
 	if err != nil {
-		writeUnauthorized(w, err)
+		return idauth.VerifiedIdentity{}, "", true, http.StatusUnauthorized, errSessionInvalid
+	}
+	return id, authMethodCookie, true, http.StatusOK, nil
+}
+
+// writeAuthFailure answers a failed authenticate call.
+func (s *Server) writeAuthFailure(w http.ResponseWriter, status int, err error) {
+	if status == http.StatusForbidden {
+		w.Header().Set("Cache-Control", "no-store")
+		writeErr(w, http.StatusForbidden, err.Error())
+		return
+	}
+	if errors.Is(err, errSessionInvalid) && s.opts.OAuth != nil {
+		http.SetCookie(w, s.opts.OAuth.ClearSessionCookie())
+	}
+	writeUnauthorized(w, err)
+}
+
+// resolveVoter returns the voter a judging request speaks for, or writes 401/403 and returns
+// false. A request with an Authorization header must carry a valid passkey token; otherwise a
+// voter session cookie must be valid (and, on a vote, come from an allowlisted Origin). A request
+// with neither is unverified, and refused outright on vote submission when RequireVerifiedVotes
+// is set. A bad credential is always an error, never a silent downgrade to unverified.
+func (s *Server) resolveVoter(w http.ResponseWriter, r *http.Request, submittingVote bool) (voterIdentity, bool) {
+	id, method, present, status, err := s.authenticate(r)
+	if err != nil {
+		s.writeAuthFailure(w, status, err)
 		return voterIdentity{}, false
 	}
 	if !present {
@@ -83,11 +152,12 @@ func (s *Server) resolveVoter(w http.ResponseWriter, r *http.Request, submitting
 		return voterIdentity{tier: runstore.VoterTierUnverified}, true
 	}
 	return voterIdentity{
-		voter:     s.opts.IDVerifier.VoterHash(votingArenaID, id),
+		voter:     s.idVerifier().VoterHash(votingArenaID, id),
 		tier:      runstore.VoterTierPublicPasskey,
 		verified:  true,
 		issuer:    id.Issuer,
 		expiresAt: id.ExpiresAt,
+		method:    method,
 	}, true
 }
 
@@ -104,31 +174,115 @@ func writeUnauthorized(w http.ResponseWriter, err error) {
 	writeErr(w, http.StatusUnauthorized, err.Error())
 }
 
-// handleAuthMe reports whether the bearer token is a valid passkey login. It never returns the
-// subject or any profile data.
+// handleAuthMe reports whether the request carries a valid passkey login, by Bearer token or
+// voter session cookie. It never returns the subject, the cookie or any profile data.
 func (s *Server) handleAuthMe(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		writeErr(w, http.StatusMethodNotAllowed, "GET required")
 		return
 	}
-	id, present, err := s.bearerIdentity(r)
+	id, method, present, status, err := s.authenticate(r)
 	if err == nil && !present {
-		err = errors.New("missing bearer token")
-		if s.opts.IDVerifier == nil {
+		status, err = http.StatusUnauthorized, errors.New("not signed in: missing bearer token or voter session")
+		if s.idVerifier() == nil {
 			err = errAuthUnconfigured
 		}
 	}
 	if err != nil {
-		writeUnauthorized(w, err)
+		s.writeAuthFailure(w, status, err)
 		return
 	}
-	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, map[string]any{
-		"verified":   true,
-		"tier":       voteTierPublic,
-		"issuer":     id.Issuer,
-		"expires_at": id.ExpiresAt.UTC().Format(time.RFC3339),
+		"verified":    true,
+		"tier":        voteTierPublic,
+		"issuer":      id.Issuer,
+		"expires_at":  id.ExpiresAt.UTC().Format(time.RFC3339),
+		"auth_method": method,
 	})
+}
+
+// --- Automagik ID login (backend-for-frontend) ---
+
+// handleAuthLogin starts an Automagik ID passkey login and redirects the browser to the IdP.
+func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		writeErr(w, http.StatusMethodNotAllowed, "GET required")
+		return
+	}
+	if s.opts.OAuth == nil {
+		writeErr(w, http.StatusServiceUnavailable, "sign-in is not configured on this server")
+		return
+	}
+	authURL, flow, err := s.opts.OAuth.StartLogin(r.URL.Query().Get("return_to"))
+	if errors.Is(err, idauth.ErrInvalidReturnTo) {
+		writeErr(w, http.StatusBadRequest, "return_to is not an allowed url")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "could not start sign-in")
+		return
+	}
+	http.SetCookie(w, flow)
+	http.Redirect(w, r, authURL, http.StatusFound)
+}
+
+// handleAuthCallback finishes a login on the registered redirect URI, sets the voter session
+// cookie and returns the browser to the page it came from. Errors carry a fixed code only.
+func (s *Server) handleAuthCallback(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		writeErr(w, http.StatusMethodNotAllowed, "GET required")
+		return
+	}
+	if s.opts.OAuth == nil {
+		http.SetCookie(w, &http.Cookie{
+			Name: idauth.DefaultFlowCookieName, Path: idauth.FlowCookiePath, MaxAge: -1,
+			HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode,
+		})
+		writeErr(w, http.StatusServiceUnavailable, "sign-in is not configured on this server")
+		return
+	}
+	returnTo, session, clearFlow, status, err := s.opts.OAuth.CompleteCallback(r.Context(), r)
+	http.SetCookie(w, clearFlow)
+	if err != nil {
+		code := "sign_in_failed"
+		var ce *idauth.CallbackError
+		if errors.As(err, &ce) {
+			code = ce.Code
+		}
+		if status < 400 {
+			status = http.StatusUnauthorized
+		}
+		writeErr(w, status, code)
+		return
+	}
+	http.SetCookie(w, session)
+	http.Redirect(w, r, returnTo, http.StatusFound)
+}
+
+// handleAuthLogout clears the voter session cookie. Cookies ride along on cross-site form posts,
+// so it requires an allowlisted Origin like every other cookie-authenticated mutation.
+func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	if !s.isAllowedOrigin(r.Header.Get("Origin")) {
+		writeErr(w, http.StatusForbidden, errCSRFOrigin.Error())
+		return
+	}
+	if s.opts.OAuth != nil {
+		http.SetCookie(w, s.opts.OAuth.ClearSessionCookie())
+	} else {
+		http.SetCookie(w, &http.Cookie{
+			Name: idauth.DefaultSessionCookieName, Path: idauth.SessionCookiePath, MaxAge: -1,
+			HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"logged_out": true})
 }
 
 // --- One verified human, one vote ---
@@ -211,7 +365,7 @@ func (s *Server) verifiedRealityDuplicate(voter string, ch *realityChallenge) (b
 // tier filter (anchored | cinema | holdout); ?vote_tier= sets the vote tier explicitly.
 func (s *Server) parseLeaderboardTiers(q url.Values) (voteTier, sceneTier string, err error) {
 	voteTier = voteTierAll
-	if s.opts.IDVerifier != nil {
+	if s.idVerifier() != nil {
 		voteTier = voteTierPublic
 	}
 	switch t := strings.ToLower(strings.TrimSpace(q.Get("tier"))); t {
@@ -253,7 +407,7 @@ func (s *Server) withCORS(next http.Handler) http.Handler {
 			}
 		}
 		switch {
-		case origin != "" && s.originAllowed(origin):
+		case origin != "" && s.isAllowedOrigin(origin):
 			h.Set("Access-Control-Allow-Origin", origin)
 			h.Set("Access-Control-Allow-Credentials", "true")
 			h.Set("Access-Control-Allow-Methods", "GET, POST, PATCH, OPTIONS")
@@ -271,7 +425,9 @@ func (s *Server) withCORS(next http.Handler) http.Handler {
 	})
 }
 
-func (s *Server) originAllowed(origin string) bool {
+// isAllowedOrigin reports whether origin may make credentialed requests: it gates CORS and the
+// Origin check that protects cookie-authenticated mutations against cross-site request forgery.
+func (s *Server) isAllowedOrigin(origin string) bool {
 	if len(s.allowedOrigins) > 0 {
 		return s.allowedOrigins[origin]
 	}
