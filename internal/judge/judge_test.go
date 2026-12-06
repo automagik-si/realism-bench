@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"automagik.si/lmark/internal/harness"
 	"automagik.si/lmark/internal/runstore"
@@ -430,93 +431,276 @@ func stagingDirs(t *testing.T, dir string) []string {
 	return matches
 }
 
+// seedJudgedRun creates a run that already holds an earlier Claude verdict (score 87) and
+// returns the store, run ID, run directory and the exact judge.json bytes.
+func seedJudgedRun(t *testing.T) (*runstore.Store, string, string, []byte) {
+	t.Helper()
+	root := t.TempDir()
+	store, err := runstore.Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runID, dir, err := store.NewRunDir("task", "agent", "model")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveMeta(dir, runstore.RunMeta{ID: runID, Task: "task"}); err != nil {
+		t.Fatal(err)
+	}
+	original := []byte(strings.Replace(claudeVerdictJSON, "%s", runID, 1))
+	if err := os.WriteFile(filepath.Join(dir, "judge.json"), original, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return store, runID, dir, original
+}
+
+// assertJudgeUnchanged fails unless the run's judge.json still holds exactly want.
+func assertJudgeUnchanged(t *testing.T, name, dir string, want []byte) {
+	t.Helper()
+	got, err := os.ReadFile(filepath.Join(dir, "judge.json"))
+	if err != nil {
+		t.Fatalf("%s: %v", name, err)
+	}
+	if string(got) != string(want) {
+		t.Fatalf("%s: judge.json changed:\n%s\nwant:\n%s", name, got, want)
+	}
+}
+
+// assertStagedPair checks that a launched judge's prompt file and output path are absolute
+// siblings inside one .judge-run-* staging dir directly under the run directory.
+func assertStagedPair(t *testing.T, name, dir, promptFile, outPath string) {
+	t.Helper()
+	stage := filepath.Dir(outPath)
+	if !filepath.IsAbs(outPath) || filepath.Base(outPath) != "judge.json" ||
+		!strings.HasPrefix(filepath.Base(stage), ".judge-run-") || filepath.Dir(stage) != dir {
+		t.Fatalf("%s: LMARK_JUDGE_OUTPUT = %q, want an absolute %s/.judge-run-*/judge.json", name, outPath, dir)
+	}
+	if promptFile != filepath.Join(stage, "JUDGE_PROMPT.md") {
+		t.Fatalf("%s: LMARK_PROMPT_FILE = %q, want %s", name, promptFile, filepath.Join(stage, "JUDGE_PROMPT.md"))
+	}
+}
+
+// writeStub installs an executable shell script named name in bin.
+func writeStub(t *testing.T, bin, name, body string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"+body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // TestRunRejudgePreservesPreviousVerdict re-judges a run that already holds a Claude verdict with
 // the default headless agy judge. A rerun that writes nothing, writes invalid JSON or exits
-// non-zero without a verdict must fail and leave the earlier judge.json byte-for-byte; a rerun
-// that writes a valid verdict replaces it with the launched identity. No staging dir survives.
+// non-zero must fail and leave the earlier judge.json byte-for-byte; a rerun that writes a valid
+// verdict replaces it with the launched identity. The prompt file lives beside the output in the
+// staging dir, none is written at the run root, and no staging dir survives.
 func TestRunRejudgePreservesPreviousVerdict(t *testing.T) {
 	cases := []struct {
 		name    string
-		body    string // stub shell body after the shebang
+		body    string // stub shell body after the recording lines
 		wantErr string // substring; empty means success
 	}{
 		{"zero write", "exit 0\n", "judge did not produce "},
 		{"invalid json", "printf '{not json' > \"$LMARK_JUDGE_OUTPUT\"\nexit 0\n", "invalid judge.json: "},
 		{"schema invalid", "printf '{\"overall\": 92}' > \"$LMARK_JUDGE_OUTPUT\"\nexit 0\n", "invalid judge.json: "},
-		{"non-zero exit no write", "exit 3\n", "judge did not produce "},
+		{"non-zero exit no write", "exit 3\n", `judge harness "agy" exited with status 3`},
 		{"valid rejudge", "cat > \"$LMARK_JUDGE_OUTPUT\" <<'JSON'\n" +
 			`{"judge_harness": "claude", "judge_model": "claude-opus-5-5", "overall": 92, "summary": "New verdict.", "criteria": [{"id": "c", "score": 9.2, "notes": "n"}]}` +
 			"\nJSON\nexit 0\n", ""},
 	}
 	for _, tc := range cases {
-		root := t.TempDir()
-		store, err := runstore.Open(root)
-		if err != nil {
-			t.Fatal(err)
-		}
-		runID, dir, err := store.NewRunDir("task", "agent", "model")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := store.SaveMeta(dir, runstore.RunMeta{ID: runID, Task: "task"}); err != nil {
-			t.Fatal(err)
-		}
-		judgePath := filepath.Join(dir, "judge.json")
-		original := []byte(strings.Replace(claudeVerdictJSON, "%s", runID, 1))
-		if err := os.WriteFile(judgePath, original, 0o644); err != nil {
-			t.Fatal(err)
-		}
+		store, runID, dir, original := seedJudgedRun(t)
 
 		bin := t.TempDir()
-		seen := filepath.Join(bin, "output-path")
-		script := "#!/bin/sh\nprintf '%s' \"$LMARK_JUDGE_OUTPUT\" > '" + seen + "'\n" + tc.body
-		if err := os.WriteFile(filepath.Join(bin, "agy"), []byte(script), 0o755); err != nil {
-			t.Fatal(err)
-		}
+		seenOut := filepath.Join(bin, "output-path")
+		seenPrompt := filepath.Join(bin, "prompt-path")
+		promptCopy := filepath.Join(bin, "prompt-copy")
+		writeStub(t, bin, "agy", "printf '%s' \"$LMARK_JUDGE_OUTPUT\" > '"+seenOut+"'\n"+
+			"printf '%s' \"$LMARK_PROMPT_FILE\" > '"+seenPrompt+"'\n"+
+			"cat \"$LMARK_PROMPT_FILE\" > '"+promptCopy+"'\n"+tc.body)
 		t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 
 		rep, err := Run(context.Background(), store, Request{RunID: runID, Headless: true})
 
-		out, rerr := os.ReadFile(seen)
+		out, rerr := os.ReadFile(seenOut)
 		if rerr != nil {
 			t.Fatalf("%s: stub agy was not launched: %v", tc.name, rerr)
 		}
-		outPath := string(out)
-		if !filepath.IsAbs(outPath) || filepath.Base(outPath) != "judge.json" ||
-			!strings.HasPrefix(filepath.Base(filepath.Dir(outPath)), ".judge-run-") ||
-			filepath.Dir(filepath.Dir(outPath)) != dir {
-			t.Fatalf("%s: LMARK_JUDGE_OUTPUT = %q, want an absolute %s/.judge-run-*/judge.json", tc.name, outPath, dir)
+		pf, perr := os.ReadFile(seenPrompt)
+		if perr != nil {
+			t.Fatalf("%s: %v", tc.name, perr)
 		}
-		prompt, perr := os.ReadFile(filepath.Join(dir, "JUDGE_PROMPT.md"))
-		if perr != nil || !strings.Contains(string(prompt), outPath) {
-			t.Fatalf("%s: JUDGE_PROMPT.md does not name the staging output %q (err %v)", tc.name, outPath, perr)
+		outPath := string(out)
+		assertStagedPair(t, tc.name, dir, string(pf), outPath)
+		prompt, cerr := os.ReadFile(promptCopy)
+		if cerr != nil || !strings.Contains(string(prompt), outPath) {
+			t.Fatalf("%s: $LMARK_PROMPT_FILE does not name the staging output %q (err %v)", tc.name, outPath, cerr)
+		}
+		if _, serr := os.Stat(filepath.Join(dir, "JUDGE_PROMPT.md")); !os.IsNotExist(serr) {
+			t.Fatalf("%s: launched judge wrote %s (stat err %v)", tc.name, filepath.Join(dir, "JUDGE_PROMPT.md"), serr)
 		}
 		if left := stagingDirs(t, dir); len(left) != 0 {
 			t.Fatalf("%s: staging dirs left behind: %q", tc.name, left)
 		}
 
-		got, gerr := os.ReadFile(judgePath)
-		if gerr != nil {
-			t.Fatalf("%s: %v", tc.name, gerr)
-		}
 		if tc.wantErr != "" {
 			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 				t.Fatalf("%s: err = %v, want containing %q", tc.name, err, tc.wantErr)
 			}
-			if string(got) != string(original) {
-				t.Fatalf("%s: judge.json changed:\n%s\nwant:\n%s", tc.name, got, original)
-			}
+			assertJudgeUnchanged(t, tc.name, dir, original)
 			continue
 		}
 		if err != nil {
 			t.Fatalf("%s: %v", tc.name, err)
 		}
-		saved := readSavedJudge(t, judgePath)
+		saved := readSavedJudge(t, filepath.Join(dir, "judge.json"))
 		for _, r := range []runstore.JudgeReport{rep, saved} {
 			if r.Overall != 92 || r.JudgeHarness != "agy" || r.JudgeModel != "gemini-4-neon-medium" || r.RunID != runID {
 				t.Fatalf("%s: report %+v, want 92 by agy / gemini-4-neon-medium", tc.name, r)
 			}
 		}
+	}
+}
+
+// TestRunRejectsNonZeroExitAfterValidVerdict launches a default agy judge that writes a valid
+// verdict (92) and then exits 7. hud.Run reports that exit in its result rather than as an
+// error, so Run must check it: the earlier verdict (87) stays byte-for-byte and no staging dir
+// survives.
+func TestRunRejectsNonZeroExitAfterValidVerdict(t *testing.T) {
+	store, runID, dir, original := seedJudgedRun(t)
+	bin := t.TempDir()
+	writeStub(t, bin, "agy", "cat > \"$LMARK_JUDGE_OUTPUT\" <<'JSON'\n"+
+		`{"overall": 92, "summary": "Valid verdict, failed judge.", "criteria": [{"id": "c", "score": 9.2, "notes": "n"}]}`+
+		"\nJSON\nexit 7\n")
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	rep, err := Run(context.Background(), store, Request{RunID: runID, Headless: true})
+	if err == nil || !strings.Contains(err.Error(), "exited with status 7") {
+		t.Fatalf("err = %v (report %+v), want an exit status 7 error", err, rep)
+	}
+	if left := stagingDirs(t, dir); len(left) != 0 {
+		t.Fatalf("staging dirs left behind: %q", left)
+	}
+	assertJudgeUnchanged(t, "exit 7", dir, original)
+}
+
+// waitForFile waits up to 10s for path to exist.
+func waitForFile(t *testing.T, path string) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if _, err := os.Stat(path); err == nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", path)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// shWaitFor is a shell function a stub uses to wait up to 10s for a file to exist.
+const shWaitFor = `wait_for() { i=0; while [ ! -e "$1" ]; do i=$((i+1)); [ "$i" -gt 1000 ] && exit 9; sleep 0.01; done; }
+`
+
+// TestRunOverlappingJudgesKeepOwnPrompts overlaps two judges on one run. A custom --cmd judge
+// starts first, waits until the default agy judge has started and written its prompt, then
+// reads its own {prompt_file} and writes a verdict (64) to the path that prompt names. The agy
+// judge writes nothing and exits 0. Each judge must get its own prompt file in its own staging
+// dir, so the custom judge's verdict never lands in agy's staging output: agy fails without
+// publishing 64 as agy / gemini-4-neon-medium and the earlier judge.json stays byte-for-byte.
+// Once released, the custom judge publishes its own verdict under its own identity.
+func TestRunOverlappingJudgesKeepOwnPrompts(t *testing.T) {
+	store, runID, dir, original := seedJudgedRun(t)
+	bin := t.TempDir()
+	sig := func(name string) string { return filepath.Join(bin, name) }
+
+	writeStub(t, bin, "custom-judge", shWaitFor+
+		"printf '%s' \"$1\" > '"+sig("custom-prompt")+"'\n"+
+		"printf '%s' \"$LMARK_JUDGE_OUTPUT\" > '"+sig("custom-out")+"'\n"+
+		": > '"+sig("custom-started")+"'\n"+
+		"wait_for '"+sig("agy-started")+"'\n"+
+		"out=$(sed -n 's/^## Required Output (.\\(.*\\).)$/\\1/p' \"$1\")\n"+
+		"[ -n \"$out\" ] || exit 8\n"+
+		"printf '%s' \"$out\" > '"+sig("custom-followed")+"'\n"+
+		"cat > \"$out\" <<'JSON'\n"+
+		`{"overall": 64, "summary": "Custom verdict.", "criteria": [{"id": "c", "score": 6.4, "notes": "n"}]}`+
+		"\nJSON\n"+
+		": > '"+sig("custom-wrote")+"'\n"+
+		"wait_for '"+sig("release")+"'\n"+
+		"exit 0\n")
+	writeStub(t, bin, "agy", shWaitFor+
+		"printf '%s' \"$LMARK_PROMPT_FILE\" > '"+sig("agy-prompt")+"'\n"+
+		"printf '%s' \"$LMARK_JUDGE_OUTPUT\" > '"+sig("agy-out")+"'\n"+
+		": > '"+sig("agy-started")+"'\n"+
+		"wait_for '"+sig("custom-wrote")+"'\n"+
+		"exit 0\n")
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	type result struct {
+		rep runstore.JudgeReport
+		err error
+	}
+	customDone := make(chan result, 1)
+	released := false
+	release := func() {
+		if !released {
+			released = true
+			_ = os.WriteFile(sig("release"), nil, 0o644)
+		}
+	}
+	defer func() { release(); <-customDone }()
+	go func() {
+		rep, err := Run(context.Background(), store, Request{
+			RunID:     runID,
+			CustomCmd: "sh '" + sig("custom-judge") + "' '{prompt_file}'",
+			Headless:  true,
+		})
+		customDone <- result{rep, err}
+	}()
+	waitForFile(t, sig("custom-started"))
+
+	_, agyErr := Run(context.Background(), store, Request{RunID: runID, Headless: true})
+	if agyErr == nil || !strings.Contains(agyErr.Error(), "judge did not produce ") {
+		t.Fatalf("agy err = %v, want a missing-verdict error", agyErr)
+	}
+	assertJudgeUnchanged(t, "after agy", dir, original)
+	if saved := readSavedJudge(t, filepath.Join(dir, "judge.json")); saved.Overall == 64 || saved.JudgeHarness == "agy" {
+		t.Fatalf("agy published %+v", saved)
+	}
+
+	read := func(name string) string {
+		b, err := os.ReadFile(sig(name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	customPrompt, customOut := read("custom-prompt"), read("custom-out")
+	agyPrompt, agyOut := read("agy-prompt"), read("agy-out")
+	assertStagedPair(t, "custom", dir, customPrompt, customOut)
+	assertStagedPair(t, "agy", dir, agyPrompt, agyOut)
+	if filepath.Dir(customPrompt) == filepath.Dir(agyPrompt) {
+		t.Fatalf("judges shared staging dir %s", filepath.Dir(agyPrompt))
+	}
+	if followed := read("custom-followed"); followed != customOut {
+		t.Fatalf("custom judge followed %q from its prompt, want its own output %q", followed, customOut)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "JUDGE_PROMPT.md")); !os.IsNotExist(err) {
+		t.Fatalf("launched judges wrote a shared JUDGE_PROMPT.md (stat err %v)", err)
+	}
+
+	release()
+	res := <-customDone
+	customDone <- res // let the deferred receive return
+	if res.err != nil {
+		t.Fatalf("custom judge: %v", res.err)
+	}
+	saved := readSavedJudge(t, filepath.Join(dir, "judge.json"))
+	if saved.Overall != 64 || saved.JudgeHarness != "custom" || saved.JudgeModel != "default" {
+		t.Fatalf("custom verdict saved as %+v, want 64 by custom / default", saved)
+	}
+	if left := stagingDirs(t, dir); len(left) != 0 {
+		t.Fatalf("staging dirs left behind: %q", left)
 	}
 }
 

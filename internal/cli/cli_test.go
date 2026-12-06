@@ -283,3 +283,41 @@ func lockPath(t *testing.T, path string) {
 		}
 	})
 }
+
+// TestFinishEvalReportsOnlyRealInterruptions checks the wizard's post-eval check: a completed
+// evaluation is not an interruption even though finishEval cancels its context, while a context
+// already cancelled by Ctrl+C is reported as context.Canceled. Both leave the context cancelled.
+func TestFinishEvalReportsOnlyRealInterruptions(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	if err := finishEval(ctx, cancel); err != nil {
+		t.Fatalf("completed eval: finishEval = %v, want nil", err)
+	}
+	if ctx.Err() == nil {
+		t.Fatal("completed eval: finishEval did not release the context")
+	}
+
+	ctx, cancel = context.WithCancel(context.Background())
+	cancel() // the interrupt arrived during evaluation
+	if err := finishEval(ctx, cancel); !errors.Is(err, context.Canceled) {
+		t.Fatalf("interrupted eval: finishEval = %v, want context.Canceled", err)
+	}
+}
+
+// TestWizardJudgeDefaults checks the wizard's judge model prompt: the default agy judge shows
+// and uses gemini-4-neon-medium at medium effort; any other harness shows "default" and passes
+// no effort, so it keeps its own defaults.
+func TestWizardJudgeDefaults(t *testing.T) {
+	agy := wizardJudgeDefaultsFor("agy")
+	if agy.placeholder != "gemini-4-neon-medium" || agy.effort != "medium" {
+		t.Fatalf("agy defaults = %+v, want gemini-4-neon-medium / medium", agy)
+	}
+	if !strings.Contains(agy.description, "gemini-4-neon-medium") {
+		t.Fatalf("agy description %q does not name the default model", agy.description)
+	}
+	for _, jh := range []string{"claude", "codex", "dsh", "omp", ""} {
+		d := wizardJudgeDefaultsFor(jh)
+		if d.placeholder != "default" || d.effort != "" || d.description != "Leave blank for harness default" {
+			t.Fatalf("%q defaults = %+v, want default placeholder, empty effort", jh, d)
+		}
+	}
+}

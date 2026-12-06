@@ -882,8 +882,10 @@ func (s *Store) SaveEval(dir string, e EvalReport) error {
 	return writeJSON(filepath.Join(dir, "eval.json"), e)
 }
 
+// SaveJudge replaces dir/judge.json atomically: a save that fails part way (a full disk, a file
+// size limit) leaves the earlier verdict byte-for-byte and no temp file behind.
 func (s *Store) SaveJudge(dir string, j JudgeReport) error {
-	return writeJSON(filepath.Join(dir, "judge.json"), j)
+	return writeJSONAtomic(dir, "judge.json", j)
 }
 
 func (s *Store) Load(runID string) (RunBundle, error) {

@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
@@ -488,9 +489,8 @@ func runWizard(ctx context.Context, binName string) error {
 			fmt.Printf("  %s %s\n", styleAccent.Render("•"), msg)
 		},
 	})
-	evalCancel()
-	if evalCtx.Err() != nil {
-		return evalCtx.Err()
+	if err := finishEval(evalCtx, evalCancel); err != nil {
+		return err
 	}
 
 	if evErr != nil {
@@ -549,19 +549,21 @@ func runWizard(ctx context.Context, binName string) error {
 				fmt.Printf("%s  %v\n", styleFail.Render("WARN"), jerr)
 				continue
 			}
-			var jm, je string
-			placeholder := "default"
-			if jh == judge.DefaultJudgeHarness {
-				placeholder = judge.DefaultJudgeModel
-				je = judge.DefaultJudgeEffort
-			}
-			_ = runForm(ctx, huh.NewGroup(
+			var jm string
+			jd := wizardJudgeDefaultsFor(jh)
+			je := jd.effort
+			if ferr := runForm(ctx, huh.NewGroup(
 				huh.NewInput().
 					Title("Judge model").
-					Description("Leave blank for harness default").
-					Placeholder(placeholder).
+					Description(jd.description).
+					Placeholder(jd.placeholder).
 					Value(&jm),
-			))
+			)); ferr != nil {
+				if errors.Is(ferr, huh.ErrUserAborted) {
+					continue
+				}
+				return ferr
+			}
 			jr, err := judge.Run(ctx, store, judge.Request{
 				RunID:        bundle.Meta.ID,
 				JudgeHarness: jh,
@@ -593,6 +595,38 @@ func runWizard(ctx context.Context, binName string) error {
 		case "done":
 			return nil
 		}
+	}
+}
+
+// finishEval reports whether the automatic evaluation was interrupted, then releases its signal
+// context. The interruption is read before cancel runs: cancel itself cancels evalCtx, so checking
+// afterwards would treat every completed evaluation as a Ctrl+C.
+func finishEval(evalCtx context.Context, cancel context.CancelFunc) error {
+	err := evalCtx.Err()
+	cancel()
+	return err
+}
+
+// wizardJudgeDefaults is what the wizard's judge model prompt shows for a chosen harness.
+type wizardJudgeDefaults struct {
+	placeholder string // shown in the empty model input
+	effort      string // effort passed to the judge
+	description string // help line under the model input
+}
+
+// wizardJudgeDefaultsFor returns the model prompt defaults for judge harness jh. The default judge
+// harness shows and uses the default judge model and effort; any other harness keeps its own.
+func wizardJudgeDefaultsFor(jh string) wizardJudgeDefaults {
+	if jh == judge.DefaultJudgeHarness {
+		return wizardJudgeDefaults{
+			placeholder: judge.DefaultJudgeModel,
+			effort:      judge.DefaultJudgeEffort,
+			description: fmt.Sprintf("Leave blank for %s (effort %s)", judge.DefaultJudgeModel, judge.DefaultJudgeEffort),
+		}
+	}
+	return wizardJudgeDefaults{
+		placeholder: "default",
+		description: "Leave blank for harness default",
 	}
 }
 

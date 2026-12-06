@@ -128,13 +128,15 @@ const judgeSchemaJSON = `{
   }
 }`
 
-// Run creates JUDGE_PROMPT.md in the run directory, launches the chosen judge agent harness
-// attached to the user's terminal, and validates the resulting judge.json.
+// Run writes JUDGE_PROMPT.md, launches the chosen judge agent harness attached to the user's
+// terminal, and validates the resulting judge.json.
 //
-// A launched judge writes its verdict into a fresh per-invocation staging directory inside the
-// run directory (the judge's working directory, so workspace-sandboxed harnesses can reach it).
-// Only a verdict this invocation wrote and that passes validation replaces the run's judge.json;
-// a judge that writes nothing, writes invalid JSON or fails leaves an earlier judge.json as it was.
+// A launched judge reads its prompt from, and writes its verdict into, a fresh per-invocation
+// staging directory inside the run directory (the judge's working directory, so
+// workspace-sandboxed harnesses can reach it). Only a verdict this invocation wrote, from a judge
+// that exited with status 0, and that passes validation replaces the run's judge.json; a judge
+// that writes nothing, writes invalid JSON or fails leaves an earlier judge.json as it was. The
+// manual judge keeps JUDGE_PROMPT.md and judge.json at the run directory root.
 func Run(ctx context.Context, store *runstore.Store, req Request) (runstore.JudgeReport, error) {
 	req, err := ValidateRequest(req)
 	if err != nil {
@@ -149,19 +151,25 @@ func Run(ctx context.Context, store *runstore.Store, req Request) (runstore.Judg
 		rubric = "Score correctness, architecture, UX/visuals, and tests from 0 to 10 with file:line evidence."
 	}
 
+	// The manual judge works on the run directory itself. Every launched judge gets its own
+	// staging directory holding both its prompt and its output, so judges overlapping on one run
+	// never read each other's prompt or follow each other's output path.
 	outPath := filepath.Join(bundle.Dir, "judge.json")
+	promptFile := filepath.Join(bundle.Dir, "JUDGE_PROMPT.md")
 	if req.JudgeHarness != "manual" {
 		tmpDir, err := os.MkdirTemp(bundle.Dir, ".judge-run-")
 		if err != nil {
 			return runstore.JudgeReport{}, fmt.Errorf("create judge staging dir: %w", err)
 		}
 		defer os.RemoveAll(tmpDir)
-		if outPath, err = filepath.Abs(filepath.Join(tmpDir, "judge.json")); err != nil {
+		absTmp, err := filepath.Abs(tmpDir)
+		if err != nil {
 			return runstore.JudgeReport{}, err
 		}
+		outPath = filepath.Join(absTmp, "judge.json")
+		promptFile = filepath.Join(absTmp, "JUDGE_PROMPT.md")
 	}
 	prompt := buildJudgePrompt(bundle, rubric, outPath)
-	promptFile := filepath.Join(bundle.Dir, "JUDGE_PROMPT.md")
 	if err := os.WriteFile(promptFile, []byte(prompt), 0o644); err != nil {
 		return runstore.JudgeReport{}, err
 	}
@@ -177,7 +185,7 @@ func Run(ctx context.Context, store *runstore.Store, req Request) (runstore.Judg
 		return runstore.JudgeReport{}, fmt.Errorf("manual judge: write %s and re-run validation", outPath)
 	}
 
-	_, err = hud.Run(ctx, argv, hud.Options{
+	res, err := hud.Run(ctx, argv, hud.Options{
 		WorkDir:    bundle.Dir,
 		Task:       "judge:" + bundle.Meta.Task,
 		User:       bundle.Meta.User,
@@ -194,6 +202,11 @@ func Run(ctx context.Context, store *runstore.Store, req Request) (runstore.Judg
 	})
 	if err != nil {
 		return runstore.JudgeReport{}, err
+	}
+	// hud.Run reports a normal non-zero exit in res.ExitCode, not err. A judge that failed is
+	// not trusted, even if it wrote a valid verdict first.
+	if res.ExitCode != 0 {
+		return runstore.JudgeReport{}, fmt.Errorf("judge harness %q exited with status %d", req.JudgeHarness, res.ExitCode)
 	}
 
 	return LoadAndValidate(bundle, outPath, req.JudgeHarness, req.JudgeModel, store)
