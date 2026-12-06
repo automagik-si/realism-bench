@@ -53,6 +53,7 @@ var runAgent = hud.Run
 // flag, recipe-declared GPUs, resolved local endpoint, or (when not explicitly remote) a local route hint.
 func localityHint(req RunRequest, modelLabel string) bool {
 	recipeHasGPUs := req.Recipe != nil && strings.TrimSpace(req.Recipe.HardwareGPUs) != ""
+	modelHintLocal := runstore.ModelHintsLocal(modelLabel) || (req.Recipe != nil && runstore.ModelHintsLocal(req.Recipe.Model))
 	endpointIsLocal, explicitRemote, _ := ResolveEndpointLocality(TelemetryOpts{
 		Harness:         req.Harness,
 		Profile:         req.Profile,
@@ -66,7 +67,7 @@ func localityHint(req RunRequest, modelLabel string) bool {
 		KWhRateUSD:      req.KWhRateUSD,
 		VLLMMetricsURL:  req.VLLMMetricsURL,
 	})
-	return req.IsLocal || recipeHasGPUs || endpointIsLocal || (!explicitRemote && runstore.IsLocalModelHint(modelLabel))
+	return req.IsLocal || recipeHasGPUs || endpointIsLocal || (!explicitRemote && modelHintLocal)
 }
 
 // Execute prepares a private staging run directory (outside the readable store), runs the agent
@@ -110,8 +111,25 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 		KWhRateUSD:      req.KWhRateUSD,
 		VLLMMetricsURL:  req.VLLMMetricsURL,
 	}
-	endpointIsLocal, explicitRemote, vllmMetricsURL := ResolveEndpointLocality(telOpts)
-	effectiveIsLocal := req.IsLocal || recipeLocal || endpointIsLocal || (!explicitRemote && runstore.IsLocalModelHint(modelLabel))
+	modelHintLocal := runstore.ModelHintsLocal(modelLabel) || (req.Recipe != nil && runstore.ModelHintsLocal(req.Recipe.Model))
+	hLower := strings.ToLower(strings.TrimSpace(req.Harness))
+	isQwenHarness := hLower == "qwen" || hLower == "qwen-code"
+
+	var (
+		qwenSettingsSnap harness.QwenSettings
+		endpointIsLocal  bool
+		explicitRemote   bool
+		vllmMetricsURL   string
+	)
+	if isQwenHarness {
+		// Load effective Qwen settings ONCE after staging so endpoint locality, public model,
+		// run ID re-reservation, and QwenRuntimeDir all derive from a single snapshot.
+		qwenSettingsSnap, _ = harness.LoadEffectiveQwenSettings(workDir)
+		endpointIsLocal, explicitRemote, vllmMetricsURL = ResolveEndpointLocalityWithSettings(telOpts, qwenSettingsSnap)
+	} else {
+		endpointIsLocal, explicitRemote, vllmMetricsURL = ResolveEndpointLocality(telOpts)
+	}
+	effectiveIsLocal := req.IsLocal || recipeLocal || endpointIsLocal || (!explicitRemote && modelHintLocal)
 	endpointLocality := ""
 	if endpointIsLocal {
 		endpointLocality = "local"
@@ -120,12 +138,13 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 	}
 	finalPublicModel := runstore.CanonicalModel(modelLabel, req.Recipe, effectiveIsLocal)
 
-	// If child-workspace context (e.g., workspace-relative QWEN_HOME inside starter) changed
-	// the resolved public model identity, reserve a matching staging directory so runID,
-	// meta.Model, aliases, and telemetry all derive from the single child-context decision.
+	// If child-workspace context (e.g., trusted workspace .qwen/settings.json or workspace-relative
+	// QWEN_HOME inside starter) changed the resolved public model identity, reserve a matching
+	// staging directory while keeping the single pre-captured settings snapshot.
 	if finalPublicModel != initialPublicModel {
+		reservedPublicModel := finalPublicModel
 		oldRunDir := runDir
-		newRunID, newRunDir, newFinalDir, rerr := store.ReserveStagingRunDir(req.Task.ID, req.Harness, finalPublicModel)
+		newRunID, newRunDir, newFinalDir, rerr := store.ReserveStagingRunDir(req.Task.ID, req.Harness, reservedPublicModel)
 		if rerr != nil {
 			_ = os.RemoveAll(oldRunDir)
 			return runstore.RunBundle{}, rerr
@@ -141,15 +160,21 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 		_ = os.RemoveAll(oldRunDir)
 		runID, runDir, finalDir, workDir = newRunID, newRunDir, newFinalDir, newWorkDir
 		telOpts.WorkDir = workDir
-		endpointIsLocal, explicitRemote, vllmMetricsURL = ResolveEndpointLocality(telOpts)
-		effectiveIsLocal = req.IsLocal || recipeLocal || endpointIsLocal || (!explicitRemote && runstore.IsLocalModelHint(modelLabel))
-		endpointLocality = ""
-		if endpointIsLocal {
-			endpointLocality = "local"
-		} else if explicitRemote && !effectiveIsLocal {
-			endpointLocality = "remote"
+		if isQwenHarness {
+			endpointIsLocal, explicitRemote, vllmMetricsURL = ResolveEndpointLocalityWithSettings(telOpts, qwenSettingsSnap)
+			effectiveIsLocal = req.IsLocal || recipeLocal || endpointIsLocal || (!explicitRemote && modelHintLocal)
+			endpointLocality = ""
+			if endpointIsLocal {
+				endpointLocality = "local"
+			} else if explicitRemote && !effectiveIsLocal {
+				endpointLocality = "remote"
+			}
+			finalPublicModel = runstore.CanonicalModel(modelLabel, req.Recipe, effectiveIsLocal)
 		}
-		finalPublicModel = runstore.CanonicalModel(modelLabel, req.Recipe, effectiveIsLocal)
+		if finalPublicModel != reservedPublicModel {
+			_ = os.RemoveAll(runDir)
+			return runstore.RunBundle{}, fmt.Errorf("reserved public model %q drifted to %q", reservedPublicModel, finalPublicModel)
+		}
 	}
 
 	// When a recipe's declared model replaces the route the run was produced through (e.g.
@@ -171,7 +196,9 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 		return runstore.RunBundle{}, err
 	}
 	initGitRepo(workDir)
-	telOpts.QwenRuntimeDir = harness.QwenRuntimeDirWithCWD(workDir)
+	if isQwenHarness {
+		telOpts.QwenRuntimeDir = harness.QwenRuntimeDirFromSettings(qwenSettingsSnap, workDir)
+	}
 
 	var hVer string
 	if info, ok := harness.Lookup(req.Harness); ok {

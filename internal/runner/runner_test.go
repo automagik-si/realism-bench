@@ -1063,3 +1063,222 @@ func TestExecutePreCapturesQwenRuntimeDirBeforeAgentLaunch(t *testing.T) {
 		t.Fatalf("expected telemetry from pre-captured runtime dir (TotalTokens=150), got %+v", bundle.Meta.Usage)
 	}
 }
+
+func TestExecuteCanonicalizedLocalModelHintParity(t *testing.T) {
+	home := t.TempDir()
+	qwenHome := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("QWEN_HOME", qwenHome)
+	t.Setenv("QWEN_RUNTIME_DIR", "")
+	t.Setenv("QWEN_AUTH_TYPE", "")
+	t.Setenv("OPENAI_MODEL", "")
+	t.Setenv("QWEN_MODEL", "")
+	t.Setenv("OPENAI_BASE_URL", "")
+	t.Setenv("REALISM_BENCH_METRICS_URL", "")
+	t.Setenv("REALISM_BENCH_VLLM_METRICS", "")
+	t.Setenv("REALISM_BENCH_POWER_CMD", "")
+
+	orig := runAgent
+	runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
+		now := time.Now()
+		return hud.Result{ExitCode: 0, StartedAt: now, EndedAt: now.Add(time.Second), WallS: 1.0}, nil
+	}
+	t.Cleanup(func() { runAgent = orig })
+
+	st, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// No configured endpoint: "station/local/weights" canonicalizes to "local/weights"
+	// and must be recognized as local identically in Execute, telemetry, and SanitizeMetaForPublic.
+	bundle, err := Execute(context.Background(), st, RunRequest{
+		Task:        tasks.Task{ID: "r-rain-window", Prompt: "build a scene"},
+		User:        "tester",
+		Harness:     "qwen",
+		Model:       "station/local/weights",
+		Headless:    true,
+		DisableHUD:  true,
+		SkipPower:   true,
+		SkipMetrics: true,
+	})
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if bundle.Meta.Model != "local/weights" {
+		t.Fatalf("meta.Model = %q, want local/weights", bundle.Meta.Model)
+	}
+	if !bundle.Meta.IsLocal {
+		t.Fatalf("expected meta.IsLocal=true for station/local/weights, got false")
+	}
+	if !strings.Contains(bundle.Meta.ID, "_qwen_local-weights") || strings.Contains(bundle.Meta.ID, "station") {
+		t.Fatalf("unexpected run ID %q (want _qwen_local-weights without station)", bundle.Meta.ID)
+	}
+	if bundle.Meta.Usage == nil || !bundle.Meta.Usage.IsLocal {
+		t.Fatalf("expected telemetry Usage.IsLocal=true, got %+v", bundle.Meta.Usage)
+	}
+	pub := runstore.SanitizeMetaForPublic(bundle.Meta)
+	if pub.Model != "local/weights" || !pub.IsLocal {
+		t.Fatalf("SanitizeMetaForPublic = %+v, want Model=local/weights IsLocal=true", pub)
+	}
+
+	// Recipe with canonicalized local hint "station/local/weights" (no GPUs, no endpoint) is also local.
+	recBundle, err := Execute(context.Background(), st, RunRequest{
+		Task:    tasks.Task{ID: "r-rain-window", Prompt: "build a scene"},
+		User:    "tester",
+		Harness: "qwen",
+		Model:   "station/route",
+		Recipe: &runstore.RecipeInfo{
+			ID:    "rec-local-hint",
+			Model: "station/local/weights",
+		},
+		Headless:    true,
+		DisableHUD:  true,
+		SkipPower:   true,
+		SkipMetrics: true,
+	})
+	if err != nil {
+		t.Fatalf("Execute(recipe hint): %v", err)
+	}
+	if recBundle.Meta.Model != "local/weights" || !recBundle.Meta.IsLocal {
+		t.Fatalf("recipe hint meta = (Model=%q, IsLocal=%v), want (local/weights, true)", recBundle.Meta.Model, recBundle.Meta.IsLocal)
+	}
+	if recBundle.Meta.Usage == nil || !recBundle.Meta.Usage.IsLocal {
+		t.Fatalf("expected recipe hint Usage.IsLocal=true, got %+v", recBundle.Meta.Usage)
+	}
+}
+
+func TestExecuteTrustedAndUntrustedWorkspaceQwenSettingsMerge(t *testing.T) {
+	home := t.TempDir()
+	qwenHome := filepath.Join(home, ".qwen")
+	if err := os.MkdirAll(qwenHome, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("QWEN_HOME", qwenHome)
+	t.Setenv("QWEN_RUNTIME_DIR", "")
+	t.Setenv("QWEN_AUTH_TYPE", "")
+	t.Setenv("OPENAI_MODEL", "")
+	t.Setenv("QWEN_MODEL", "")
+	t.Setenv("OPENAI_BASE_URL", "")
+	t.Setenv("REALISM_BENCH_METRICS_URL", "")
+	t.Setenv("REALISM_BENCH_VLLM_METRICS", "")
+	t.Setenv("REALISM_BENCH_POWER_CMD", "")
+
+	taskDir := t.TempDir()
+	starterQwen := filepath.Join(taskDir, "starter", ".qwen")
+	if err := os.MkdirAll(starterQwen, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Workspace .qwen/settings.json overrides remote user endpoint -> loopback and runtimeOutputDir -> workspace-logs.
+	wsSettings := `{
+  "modelProviders": {
+    "openai": [
+      {"id": "station/weights", "baseUrl": "http://127.0.0.1:8088/v1"}
+    ]
+  },
+  "advanced": {"runtimeOutputDir": "workspace-logs"}
+}`
+	if err := os.WriteFile(filepath.Join(starterQwen, "settings.json"), []byte(wsSettings), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	writeChat := func(rtBase, workDir, uuid string, tokens int) error {
+		chatsDir := filepath.Join(rtBase, "projects", encodeQwenDir(workDir), "chats")
+		if err := os.MkdirAll(chatsDir, 0o755); err != nil {
+			return err
+		}
+		line := fmt.Sprintf(`{"type":"assistant","uuid":%q,"cwd":%q,"usageMetadata":{"promptTokenCount":%d,"candidatesTokenCount":0,"totalTokenCount":%d}}`+"\n",
+			uuid, workDir, tokens, tokens)
+		return os.WriteFile(filepath.Join(chatsDir, uuid+".jsonl"), []byte(line), 0o644)
+	}
+
+	orig := runAgent
+	runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
+		now := time.Now()
+		// Write distinct token counts into workspace-logs (222) and user-logs (111).
+		if err := writeChat(filepath.Join(opts.WorkDir, "workspace-logs"), opts.WorkDir, "ws-1", 222); err != nil {
+			return hud.Result{}, err
+		}
+		if err := writeChat(filepath.Join(opts.WorkDir, "user-logs"), opts.WorkDir, "usr-1", 111); err != nil {
+			return hud.Result{}, err
+		}
+		return hud.Result{ExitCode: 0, StartedAt: now, EndedAt: now.Add(time.Second), WallS: 1.0}, nil
+	}
+	t.Cleanup(func() { runAgent = orig })
+
+	st, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Default folderTrust.enabled=false (trusted workspace): workspace overrides remote -> local & workspace-logs!
+	userSettingsTrusted := `{
+  "modelProviders": {
+    "openai": [
+      {"id": "station/weights", "baseUrl": "https://api.example.com/v1"}
+    ]
+  },
+  "advanced": {"runtimeOutputDir": "user-logs"}
+}`
+	if err := os.WriteFile(filepath.Join(qwenHome, "settings.json"), []byte(userSettingsTrusted), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	trustedBundle, err := Execute(context.Background(), st, RunRequest{
+		Task:        tasks.Task{ID: "r-rain-window", Dir: taskDir, StarterDir: "starter", Prompt: "build a scene"},
+		User:        "tester",
+		Harness:     "qwen",
+		Model:       "station/weights",
+		Headless:    true,
+		DisableHUD:  true,
+		SkipPower:   true,
+		SkipMetrics: true,
+	})
+	if err != nil {
+		t.Fatalf("Execute(trusted): %v", err)
+	}
+	if trustedBundle.Meta.Model != "local/weights" || !trustedBundle.Meta.IsLocal || trustedBundle.Meta.EndpointLocality != "local" {
+		t.Fatalf("trusted workspace meta = (Model=%q, IsLocal=%v, EndpointLocality=%q), want (local/weights, true, local)",
+			trustedBundle.Meta.Model, trustedBundle.Meta.IsLocal, trustedBundle.Meta.EndpointLocality)
+	}
+	if !strings.Contains(trustedBundle.Meta.ID, "_qwen_local-weights") || strings.Contains(trustedBundle.Meta.ID, "station") {
+		t.Fatalf("trusted workspace runID = %q, want _qwen_local-weights without station", trustedBundle.Meta.ID)
+	}
+	if trustedBundle.Meta.Usage == nil || trustedBundle.Meta.Usage.TotalTokens != 222 {
+		t.Fatalf("trusted workspace expected TotalTokens=222 from workspace-logs, got %+v", trustedBundle.Meta.Usage)
+	}
+
+	// 2. security.folderTrust.enabled=true with no trust entry (untrusted workspace): ignores workspace settings!
+	userSettingsUntrusted := `{
+  "security": {"folderTrust": {"enabled": true}},
+  "modelProviders": {
+    "openai": [
+      {"id": "station/weights", "baseUrl": "https://api.example.com/v1"}
+    ]
+  },
+  "advanced": {"runtimeOutputDir": "user-logs"}
+}`
+	if err := os.WriteFile(filepath.Join(qwenHome, "settings.json"), []byte(userSettingsUntrusted), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	untrustedBundle, err := Execute(context.Background(), st, RunRequest{
+		Task:        tasks.Task{ID: "r-rain-window", Dir: taskDir, StarterDir: "starter", Prompt: "build a scene"},
+		User:        "tester",
+		Harness:     "qwen",
+		Model:       "station/weights",
+		Headless:    true,
+		DisableHUD:  true,
+		SkipPower:   true,
+		SkipMetrics: true,
+	})
+	if err != nil {
+		t.Fatalf("Execute(untrusted): %v", err)
+	}
+	if untrustedBundle.Meta.Model != "station/weights" || untrustedBundle.Meta.IsLocal || untrustedBundle.Meta.EndpointLocality != "remote" {
+		t.Fatalf("untrusted workspace meta = (Model=%q, IsLocal=%v, EndpointLocality=%q), want (station/weights, false, remote)",
+			untrustedBundle.Meta.Model, untrustedBundle.Meta.IsLocal, untrustedBundle.Meta.EndpointLocality)
+	}
+	if untrustedBundle.Meta.Usage == nil || untrustedBundle.Meta.Usage.TotalTokens != 111 {
+		t.Fatalf("untrusted workspace expected TotalTokens=111 from user-logs, got %+v", untrustedBundle.Meta.Usage)
+	}
+}

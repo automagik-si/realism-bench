@@ -536,7 +536,8 @@ func detectQwenModels() []ModelOption {
 		authType = "openai"
 	}
 
-	if cfg, err := ReadQwenSettings(); err == nil {
+	cwd, _ := os.Getwd()
+	if cfg, err := LoadEffectiveQwenSettings(cwd); err == nil {
 		for _, m := range CollectQwenProviderModels(cfg, authType) {
 			add(m.ID, m.Name)
 		}

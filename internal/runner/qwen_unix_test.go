@@ -95,4 +95,63 @@ func TestQwenTelemetryRejectsFIFOWithoutBlocking(t *testing.T) {
 			t.Fatal("CollectUsage/CollectOrchestration blocked on FIFO at Qwen chat .jsonl")
 		}
 	})
+
+	t.Run("FIFO at Qwen subagent .jsonl does not block and is not counted as spawned subagent", func(t *testing.T) {
+		runtimeDir := t.TempDir()
+		workDir := filepath.Join(t.TempDir(), "workspace")
+		if err := os.MkdirAll(workDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		projDir := filepath.Join(runtimeDir, "projects", encodeQwenDir(workDir))
+		chatsDir := filepath.Join(projDir, "chats")
+		subDir := filepath.Join(projDir, "subagents", "sess-sub-fifo")
+		for _, d := range []string{chatsDir, subDir} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		topChat := filepath.Join(chatsDir, "sess-sub-fifo.jsonl")
+		topLine := `{"type":"assistant","uuid":"top-1","cwd":"` + workDir + `","message":{"role":"model","parts":[{"functionCall":{"name":"read_file","args":{}}}]}}` + "\n"
+		if err := os.WriteFile(topChat, []byte(topLine), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := unix.Mkfifo(filepath.Join(subDir, "agent-fifo.jsonl"), 0o600); err != nil {
+			t.Fatalf("mkfifo subagent jsonl: %v", err)
+		}
+
+		now := time.Now()
+		type orchResult struct {
+			subagents int
+			maxPar    int
+			toolCalls int
+			nonNil    bool
+		}
+		resCh := make(chan orchResult, 1)
+		go func() {
+			opts := TelemetryOpts{Harness: "qwen", WorkDir: workDir, QwenRuntimeDir: runtimeDir}
+			orch := CollectOrchestration(opts, now.Add(-time.Minute), now.Add(time.Minute), 1.0, nil, "", 0)
+			if orch == nil {
+				resCh <- orchResult{}
+				return
+			}
+			resCh <- orchResult{
+				subagents: orch.SubagentsSpawned,
+				maxPar:    orch.MaxParallelSubagents,
+				toolCalls: orch.ToolCallsTotal,
+				nonNil:    true,
+			}
+		}()
+		select {
+		case res := <-resCh:
+			if !res.nonNil || res.toolCalls != 1 {
+				t.Fatalf("expected valid top chat parsed (nonNil=true, toolCalls=1), got %+v", res)
+			}
+			if res.subagents != 0 || res.maxPar != 0 {
+				t.Fatalf("rejected FIFO subagent was counted: SubagentsSpawned=%d MaxParallelSubagents=%d, want 0, 0",
+					res.subagents, res.maxPar)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("CollectOrchestration blocked on FIFO at Qwen subagent .jsonl")
+		}
+	})
 }

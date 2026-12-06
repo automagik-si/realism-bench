@@ -3,6 +3,7 @@ package harness
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -15,9 +16,24 @@ import (
 	"automagik.si/lmark/internal/tasks"
 )
 
-const maxQwenSettingsFileBytes = 4 << 20 // 4 MiB cap for Qwen settings.json reads
+const (
+	maxQwenSettingsFileBytes = 4 << 20 // 4 MiB cap for Qwen settings.json and trustedFolders.json reads
+	maxQwenEnvFileBytes      = 1 << 20 // 1 MiB cap for Qwen home .env fallback reads
+)
 
-var qwenEnvVarPattern = regexp.MustCompile(`\$(?:(\w+)|\{([^}]+)\})`)
+var (
+	qwenEnvVarPattern = regexp.MustCompile(`\$(?:(\w+)|\{([^}]+)\})`)
+	// Protected environment variables that Qwen 0.29.5 never interpolates from settings.json.
+	qwenProtectedEnvVars = map[string]bool{
+		"SESSION_ID":                          true,
+		"QWEN_CODE_SESSION_ID":                true,
+		"QWEN_SERVER_TOKEN":                   true,
+		"QWEN_DAEMON_TOKEN":                   true,
+		"QWEN_CODE_EXTERNAL_TOOL_GUARD_TOKEN": true,
+		"QWEN_MANAGED_RUNTIME_BROKER_TOKEN":   true,
+		"QWEN_CODE_PRIVATE_ACP_CAPABILITY":    true,
+	}
+)
 
 // OptionalNullableString distinguishes an omitted JSON property (Set=false),
 // an explicit JSON null (Set=true, Null=true), and an explicit JSON string (Set=true, Null=false).
@@ -120,6 +136,37 @@ func parseJSArrayIndex(key string) (uint32, bool) {
 	return uint32(v), true
 }
 
+// orderQwenModelProviders orders providers matching JavaScript Object.entries (ECMA-262
+// OrdinaryOwnPropertyKeys): array-index keys first in ascending uint32 order, followed by
+// non-index string keys in insertion order.
+func orderQwenModelProviders(in OrderedQwenModelProviders) OrderedQwenModelProviders {
+	if len(in) == 0 {
+		return nil
+	}
+	type indexedProvider struct {
+		idx   uint32
+		entry NamedQwenProvider
+	}
+	var arrayIdx []indexedProvider
+	var nonIdx OrderedQwenModelProviders
+	for _, entry := range in {
+		if n, isIdx := parseJSArrayIndex(entry.ProviderID); isIdx {
+			arrayIdx = append(arrayIdx, indexedProvider{idx: n, entry: entry})
+		} else {
+			nonIdx = append(nonIdx, entry)
+		}
+	}
+	sort.Slice(arrayIdx, func(i, j int) bool {
+		return arrayIdx[i].idx < arrayIdx[j].idx
+	})
+	ordered := make(OrderedQwenModelProviders, 0, len(in))
+	for _, item := range arrayIdx {
+		ordered = append(ordered, item.entry)
+	}
+	ordered = append(ordered, nonIdx...)
+	return ordered
+}
+
 // UnmarshalJSON reads settings.modelProviders token-by-token and orders keys matching
 // JavaScript Object.entries (ECMA-262 OrdinaryOwnPropertyKeys): array-index keys first in
 // ascending uint32 order, followed by non-index string keys in exact JSON insertion order.
@@ -166,28 +213,7 @@ func (o *OrderedQwenModelProviders) UnmarshalJSON(data []byte) error {
 	if _, err := dec.Token(); err != nil {
 		return err
 	}
-	type indexedProvider struct {
-		idx   uint32
-		entry NamedQwenProvider
-	}
-	var arrayIdx []indexedProvider
-	var nonIdx OrderedQwenModelProviders
-	for _, entry := range out {
-		if n, isIdx := parseJSArrayIndex(entry.ProviderID); isIdx {
-			arrayIdx = append(arrayIdx, indexedProvider{idx: n, entry: entry})
-		} else {
-			nonIdx = append(nonIdx, entry)
-		}
-	}
-	sort.Slice(arrayIdx, func(i, j int) bool {
-		return arrayIdx[i].idx < arrayIdx[j].idx
-	})
-	ordered := make(OrderedQwenModelProviders, 0, len(out))
-	for _, item := range arrayIdx {
-		ordered = append(ordered, item.entry)
-	}
-	ordered = append(ordered, nonIdx...)
-	*o = ordered
+	*o = orderQwenModelProviders(out)
 	return nil
 }
 
@@ -205,6 +231,9 @@ type QwenSettings struct {
 			SelectedType string `json:"selectedType"`
 			BaseURL      string `json:"baseUrl"`
 		} `json:"auth"`
+		FolderTrust struct {
+			Enabled bool `json:"enabled"`
+		} `json:"folderTrust"`
 	} `json:"security"`
 	Advanced struct {
 		RuntimeOutputDir string `json:"runtimeOutputDir"`
@@ -212,7 +241,8 @@ type QwenSettings struct {
 }
 
 // UnmarshalJSON supports both object ("model": {"name": "...", "baseUrl": "..."}) and legacy string
-// ("model": "...") forms, ordered modelProviders, providerProtocol, security.auth, and advanced.runtimeOutputDir.
+// ("model": "...") forms, ordered modelProviders, providerProtocol, security.auth,
+// security.folderTrust, and advanced.runtimeOutputDir.
 func (s *QwenSettings) UnmarshalJSON(data []byte) error {
 	var raw struct {
 		ModelProviders   OrderedQwenModelProviders `json:"modelProviders"`
@@ -224,6 +254,9 @@ func (s *QwenSettings) UnmarshalJSON(data []byte) error {
 				BaseURL      string `json:"baseUrl"`
 				BaseURLSnake string `json:"base_url"`
 			} `json:"auth"`
+			FolderTrust struct {
+				Enabled bool `json:"enabled"`
+			} `json:"folderTrust"`
 		} `json:"security"`
 		Advanced struct {
 			RuntimeOutputDir string `json:"runtimeOutputDir"`
@@ -239,6 +272,7 @@ func (s *QwenSettings) UnmarshalJSON(data []byte) error {
 	if strings.TrimSpace(s.Security.Auth.BaseURL) == "" {
 		s.Security.Auth.BaseURL = raw.Security.Auth.BaseURLSnake
 	}
+	s.Security.FolderTrust.Enabled = raw.Security.FolderTrust.Enabled
 	s.Advanced.RuntimeOutputDir = raw.Advanced.RuntimeOutputDir
 	if len(raw.Model) > 0 {
 		var mObj struct {
@@ -330,16 +364,28 @@ func QwenRuntimeDir() string {
 	return QwenRuntimeDirWithCWD("")
 }
 
+// QwenRuntimeDirFromSettings resolves Qwen Code's runtime base directory from an already-loaded
+// QwenSettings snapshot without re-reading settings.json from disk.
+func QwenRuntimeDirFromSettings(cfg QwenSettings, cwd string) string {
+	if v := strings.TrimSpace(os.Getenv("QWEN_RUNTIME_DIR")); v != "" {
+		return resolveQwenPath(v, cwd)
+	}
+	if dir := strings.TrimSpace(cfg.Advanced.RuntimeOutputDir); dir != "" {
+		return resolveQwenPath(dir, cwd)
+	}
+	return GlobalQwenDirWithCWD(cwd)
+}
+
 // QwenRuntimeDirWithCWD returns Qwen Code's runtime base directory (matching Qwen 0.29.5
 // Storage.getRuntimeBaseDir() + Storage.resolvePath(dir, cwd)):
 //  1. QWEN_RUNTIME_DIR env var (with ~ expansion and relative resolution against cwd)
-//  2. settings.advanced.runtimeOutputDir (with ~ expansion and relative resolution against cwd)
+//  2. effective settings.advanced.runtimeOutputDir (with ~ expansion and relative resolution against cwd)
 //  3. GlobalQwenDirWithCWD(cwd) (QWEN_HOME resolved against cwd, else ~/.qwen)
 func QwenRuntimeDirWithCWD(cwd string) string {
 	if v := strings.TrimSpace(os.Getenv("QWEN_RUNTIME_DIR")); v != "" {
 		return resolveQwenPath(v, cwd)
 	}
-	if cfg, err := ReadQwenSettingsWithCWD(cwd); err == nil {
+	if cfg, err := LoadEffectiveQwenSettings(cwd); err == nil {
 		if dir := strings.TrimSpace(cfg.Advanced.RuntimeOutputDir); dir != "" {
 			return resolveQwenPath(dir, cwd)
 		}
@@ -352,10 +398,120 @@ func ReadQwenSettings() (QwenSettings, error) {
 	return ReadQwenSettingsWithCWD("")
 }
 
+// parseQwenDotEnv parses a .env file's KEY=VALUE entries, ignoring blank and '#' comment lines,
+// stripping optional leading "export ", handling single/double-quoted values and unquoted inline
+// '#' comments. Later lines in the same file override earlier lines.
+func parseQwenDotEnv(raw []byte) map[string]string {
+	raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
+	out := map[string]string{}
+	for _, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimSpace(strings.TrimSuffix(line, "\r"))
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if strings.HasPrefix(line, "export ") || strings.HasPrefix(line, "export\t") {
+			line = strings.TrimSpace(line[len("export"):])
+		}
+		eq := strings.IndexByte(line, '=')
+		if eq <= 0 {
+			continue
+		}
+		key := strings.TrimSpace(line[:eq])
+		if key == "" {
+			continue
+		}
+		valRaw := strings.TrimSpace(line[eq+1:])
+		var val string
+		if len(valRaw) > 0 && valRaw[0] == '"' {
+			var b strings.Builder
+			escaped := false
+			for i := 1; i < len(valRaw); i++ {
+				ch := valRaw[i]
+				if escaped {
+					switch ch {
+					case 'n':
+						b.WriteByte('\n')
+					case 'r':
+						b.WriteByte('\r')
+					case 't':
+						b.WriteByte('\t')
+					case '"', '\\':
+						b.WriteByte(ch)
+					default:
+						b.WriteByte('\\')
+						b.WriteByte(ch)
+					}
+					escaped = false
+					continue
+				}
+				if ch == '\\' {
+					escaped = true
+					continue
+				}
+				if ch == '"' {
+					break
+				}
+				b.WriteByte(ch)
+			}
+			val = b.String()
+		} else if len(valRaw) > 0 && valRaw[0] == '\'' {
+			rest := valRaw[1:]
+			if end := strings.IndexByte(rest, '\''); end >= 0 {
+				val = rest[:end]
+			} else {
+				val = rest
+			}
+		} else {
+			if hash := strings.IndexByte(valRaw, '#'); hash >= 0 {
+				valRaw = valRaw[:hash]
+			}
+			val = strings.TrimSpace(valRaw)
+		}
+		out[key] = val
+	}
+	return out
+}
+
+// loadQwenHomeEnvFallback reads fallback environment variables matching Qwen 0.29.5
+// getHomeEnvFallbackVars:
+//  1. <globalQwenDir>/.env
+//  2. Only when QWEN_HOME is unset/empty: <dirname(globalQwenDir)>/.env (~/.env)
+//
+// First candidate wins for duplicate keys, and keys already set in the process environment
+// are never overridden.
+func loadQwenHomeEnvFallback(globalQwenDir string) map[string]string {
+	if strings.TrimSpace(globalQwenDir) == "" {
+		return nil
+	}
+	dirs := []string{globalQwenDir}
+	if strings.TrimSpace(os.Getenv("QWEN_HOME")) == "" {
+		if parent := filepath.Dir(globalQwenDir); parent != "" && parent != globalQwenDir {
+			dirs = append(dirs, parent)
+		}
+	}
+	out := map[string]string{}
+	for _, dir := range dirs {
+		raw, err := tasks.ReadBoundedRegularFileInDir(dir, ".env", maxQwenEnvFileBytes)
+		if err != nil {
+			continue
+		}
+		for k, v := range parseQwenDotEnv(raw) {
+			if _, exists := out[k]; exists {
+				continue
+			}
+			if _, inProc := os.LookupEnv(k); inProc {
+				continue
+			}
+			out[k] = v
+		}
+	}
+	return out
+}
+
 // resolveQwenEnvVars interpolates $VAR and ${VAR} references in a Qwen settings string
-// matching Qwen 0.29.5 resolveEnvVarsInString, skipping SESSION_ID / QWEN_CODE_SESSION_ID
-// and preserving unset placeholders verbatim.
-func resolveQwenEnvVars(s string) string {
+// matching Qwen 0.29.5 resolveEnvVarsInString, skipping protected session/broker/daemon tokens,
+// checking process env first then homeEnv fallback, and preserving unset placeholders verbatim.
+func resolveQwenEnvVars(s string, homeEnv map[string]string) string {
 	if !strings.Contains(s, "$") {
 		return s
 	}
@@ -365,59 +521,261 @@ func resolveQwenEnvVars(s string) string {
 		if varName == "" {
 			varName = sub[2]
 		}
-		upper := strings.ToUpper(varName)
-		if upper == "SESSION_ID" || upper == "QWEN_CODE_SESSION_ID" {
+		if qwenProtectedEnvVars[strings.ToUpper(varName)] {
 			return match
 		}
 		if val, ok := os.LookupEnv(varName); ok {
+			return val
+		}
+		if val, ok := homeEnv[varName]; ok {
 			return val
 		}
 		return match
 	})
 }
 
-func applyQwenEnvVars(cfg *QwenSettings) {
-	cfg.Model.Name = resolveQwenEnvVars(cfg.Model.Name)
+func applyQwenEnvVars(cfg *QwenSettings, homeEnv map[string]string) {
+	cfg.Model.Name = resolveQwenEnvVars(cfg.Model.Name, homeEnv)
 	if cfg.Model.BaseURL.Set && !cfg.Model.BaseURL.Null {
-		cfg.Model.BaseURL.Value = resolveQwenEnvVars(cfg.Model.BaseURL.Value)
+		cfg.Model.BaseURL.Value = resolveQwenEnvVars(cfg.Model.BaseURL.Value, homeEnv)
 	}
-	cfg.Security.Auth.SelectedType = resolveQwenEnvVars(cfg.Security.Auth.SelectedType)
-	cfg.Security.Auth.BaseURL = resolveQwenEnvVars(cfg.Security.Auth.BaseURL)
-	cfg.Advanced.RuntimeOutputDir = resolveQwenEnvVars(cfg.Advanced.RuntimeOutputDir)
+	cfg.Security.Auth.SelectedType = resolveQwenEnvVars(cfg.Security.Auth.SelectedType, homeEnv)
+	cfg.Security.Auth.BaseURL = resolveQwenEnvVars(cfg.Security.Auth.BaseURL, homeEnv)
+	cfg.Advanced.RuntimeOutputDir = resolveQwenEnvVars(cfg.Advanced.RuntimeOutputDir, homeEnv)
 	for k, v := range cfg.ProviderProtocol {
-		cfg.ProviderProtocol[k] = resolveQwenEnvVars(v)
+		cfg.ProviderProtocol[k] = resolveQwenEnvVars(v, homeEnv)
 	}
 	for i := range cfg.ModelProviders {
 		for j := range cfg.ModelProviders[i].Models {
 			m := &cfg.ModelProviders[i].Models[j]
-			m.ID = resolveQwenEnvVars(m.ID)
-			m.Name = resolveQwenEnvVars(m.Name)
-			m.BaseURL = resolveQwenEnvVars(m.BaseURL)
-			m.EnvKey = resolveQwenEnvVars(m.EnvKey)
-			m.WireAPI = resolveQwenEnvVars(m.WireAPI)
+			m.ID = resolveQwenEnvVars(m.ID, homeEnv)
+			m.Name = resolveQwenEnvVars(m.Name, homeEnv)
+			m.BaseURL = resolveQwenEnvVars(m.BaseURL, homeEnv)
+			m.EnvKey = resolveQwenEnvVars(m.EnvKey, homeEnv)
+			m.WireAPI = resolveQwenEnvVars(m.WireAPI, homeEnv)
 		}
 	}
 }
 
-// ReadQwenSettingsWithCWD reads and parses Qwen Code's JSONC settings file from
-// QwenSettingsPathWithCWD(cwd) using a bounded nonblocking regular-file read, tolerating
-// UTF-8 BOM, // and /* */ comments, trailing commas, and $VAR/${VAR} env interpolation.
-func ReadQwenSettingsWithCWD(cwd string) (QwenSettings, error) {
-	dir := GlobalQwenDirWithCWD(cwd)
-	if dir == "" {
+func canonicalQwenTrustPath(p, cwd string) string {
+	resolved := resolveQwenPath(p, cwd)
+	if resolved == "" {
+		return ""
+	}
+	if eval, err := filepath.EvalSymlinks(resolved); err == nil && eval != "" {
+		return filepath.Clean(eval)
+	}
+	return filepath.Clean(resolved)
+}
+
+func pathWithinOrEqual(target, prefix string) bool {
+	if target == "" || prefix == "" {
+		return false
+	}
+	rel, err := filepath.Rel(prefix, target)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
+func isQwenWorkspaceTrusted(workspaceDir, globalDir string, userSettings QwenSettings) bool {
+	if strings.TrimSpace(workspaceDir) == "" {
+		return false
+	}
+	if !userSettings.Security.FolderTrust.Enabled {
+		return true
+	}
+	var (
+		raw []byte
+		err error
+	)
+	if envPath := strings.TrimSpace(os.Getenv("QWEN_CODE_TRUSTED_FOLDERS_PATH")); envPath != "" {
+		tfPath := resolveQwenPath(envPath, workspaceDir)
+		if tfPath == "" {
+			return false
+		}
+		raw, err = tasks.ReadBoundedRegularFileInDir(filepath.Dir(tfPath), filepath.Base(tfPath), maxQwenSettingsFileBytes)
+	} else {
+		if globalDir == "" {
+			return false
+		}
+		raw, err = tasks.ReadBoundedRegularFileInDir(globalDir, "trustedFolders.json", maxQwenSettingsFileBytes)
+	}
+	if err != nil {
+		return false
+	}
+	var rules map[string]string
+	if err := json.Unmarshal(sanitizeJSONC(raw), &rules); err != nil {
+		return false
+	}
+	canonWS := canonicalQwenTrustPath(workspaceDir, "")
+	if canonWS == "" {
+		return false
+	}
+	bestLen := -1
+	bestMatched := false
+	bestTrusted := false
+	for rulePath, level := range rules {
+		canonRule := canonicalQwenTrustPath(rulePath, workspaceDir)
+		if canonRule == "" {
+			continue
+		}
+		var (
+			prefix  string
+			trusted bool
+		)
+		switch strings.TrimSpace(level) {
+		case "TRUST_FOLDER":
+			prefix = canonRule
+			trusted = true
+		case "TRUST_PARENT":
+			parent := filepath.Dir(canonRule)
+			if eval, err := filepath.EvalSymlinks(parent); err == nil && eval != "" {
+				parent = filepath.Clean(eval)
+			}
+			prefix = filepath.Clean(parent)
+			trusted = true
+		case "DO_NOT_TRUST":
+			prefix = canonRule
+			trusted = false
+		default:
+			continue
+		}
+		if !pathWithinOrEqual(canonWS, prefix) {
+			continue
+		}
+		if len(prefix) > bestLen {
+			bestLen = len(prefix)
+			bestMatched = true
+			bestTrusted = trusted
+		} else if len(prefix) == bestLen {
+			// DO_NOT_TRUST wins ties at identical specificity.
+			if !trusted {
+				bestTrusted = false
+			}
+		}
+	}
+	return bestMatched && bestTrusted
+}
+
+func mergeQwenSettings(userCfg, wsCfg QwenSettings) QwenSettings {
+	merged := userCfg
+	if wsCfg.Model.Name != "" {
+		merged.Model.Name = wsCfg.Model.Name
+	}
+	if wsCfg.Model.BaseURL.Set {
+		merged.Model.BaseURL = wsCfg.Model.BaseURL
+	}
+	if wsCfg.Security.Auth.SelectedType != "" {
+		merged.Security.Auth.SelectedType = wsCfg.Security.Auth.SelectedType
+	}
+	if wsCfg.Security.Auth.BaseURL != "" {
+		merged.Security.Auth.BaseURL = wsCfg.Security.Auth.BaseURL
+	}
+	if wsCfg.Advanced.RuntimeOutputDir != "" {
+		merged.Advanced.RuntimeOutputDir = wsCfg.Advanced.RuntimeOutputDir
+	}
+	if len(userCfg.ProviderProtocol) > 0 || len(wsCfg.ProviderProtocol) > 0 {
+		pp := make(map[string]string, len(userCfg.ProviderProtocol)+len(wsCfg.ProviderProtocol))
+		for k, v := range userCfg.ProviderProtocol {
+			pp[k] = v
+		}
+		for k, v := range wsCfg.ProviderProtocol {
+			pp[k] = v
+		}
+		merged.ProviderProtocol = pp
+	}
+	if len(userCfg.ModelProviders) > 0 || len(wsCfg.ModelProviders) > 0 {
+		combined := make(OrderedQwenModelProviders, 0, len(userCfg.ModelProviders)+len(wsCfg.ModelProviders))
+		idxByKey := make(map[string]int, len(userCfg.ModelProviders)+len(wsCfg.ModelProviders))
+		for _, entry := range userCfg.ModelProviders {
+			idxByKey[entry.ProviderID] = len(combined)
+			modelsCopy := append([]QwenModelProvider(nil), entry.Models...)
+			combined = append(combined, NamedQwenProvider{
+				ProviderID: entry.ProviderID,
+				Models:     modelsCopy,
+			})
+		}
+		for _, entry := range wsCfg.ModelProviders {
+			modelsCopy := append([]QwenModelProvider(nil), entry.Models...)
+			if idx, exists := idxByKey[entry.ProviderID]; exists {
+				combined[idx].Models = modelsCopy
+			} else {
+				idxByKey[entry.ProviderID] = len(combined)
+				combined = append(combined, NamedQwenProvider{
+					ProviderID: entry.ProviderID,
+					Models:     modelsCopy,
+				})
+			}
+		}
+		merged.ModelProviders = orderQwenModelProviders(combined)
+	}
+	return merged
+}
+
+// LoadEffectiveQwenSettings loads Qwen Code's effective settings matching Qwen 0.29.5
+// readSettingsLayers + isWorkspaceTrusted + mergeSettings: reads global user settings from
+// <GlobalQwenDirWithCWD(workspaceDir)>/settings.json, applies home .env fallback and process
+// env interpolation, and when workspaceDir is trusted (and distinct from the home directory),
+// merges <workspaceDir>/.qwen/settings.json over the user layer.
+func LoadEffectiveQwenSettings(workspaceDir string) (QwenSettings, error) {
+	globalDir := GlobalQwenDirWithCWD(workspaceDir)
+	homeEnv := loadQwenHomeEnvFallback(globalDir)
+
+	var userCfg QwenSettings
+	hasUser := false
+	if globalDir != "" {
+		raw, err := tasks.ReadBoundedRegularFileInDir(globalDir, "settings.json", maxQwenSettingsFileBytes)
+		if err == nil {
+			if err := json.Unmarshal(sanitizeJSONC(raw), &userCfg); err != nil {
+				return QwenSettings{}, err
+			}
+			applyQwenEnvVars(&userCfg, homeEnv)
+			hasUser = true
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return QwenSettings{}, err
+		}
+	}
+
+	effective := userCfg
+	hasWS := false
+	if ws := strings.TrimSpace(workspaceDir); ws != "" {
+		canonWS := canonicalQwenTrustPath(ws, "")
+		canonHome := ""
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			canonHome = canonicalQwenTrustPath(home, "")
+		}
+		canonGlobal := canonicalQwenTrustPath(globalDir, ws)
+		sameAsGlobal := canonWS != "" && canonGlobal != "" && filepath.Clean(filepath.Join(canonWS, ".qwen")) == canonGlobal
+		if canonWS != "" && canonWS != canonHome && !sameAsGlobal && isQwenWorkspaceTrusted(ws, globalDir, userCfg) {
+			raw, err := tasks.ReadBoundedRegularFileInDir(ws, ".qwen/settings.json", maxQwenSettingsFileBytes)
+			if err == nil {
+				var wsCfg QwenSettings
+				if err := json.Unmarshal(sanitizeJSONC(raw), &wsCfg); err != nil {
+					return QwenSettings{}, err
+				}
+				applyQwenEnvVars(&wsCfg, homeEnv)
+				effective = mergeQwenSettings(userCfg, wsCfg)
+				hasWS = true
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return QwenSettings{}, err
+			}
+		}
+	}
+
+	if !hasUser && !hasWS {
 		return QwenSettings{}, os.ErrNotExist
 	}
-	raw, err := tasks.ReadBoundedRegularFileInDir(dir, "settings.json", maxQwenSettingsFileBytes)
-	if err != nil {
-		return QwenSettings{}, err
-	}
-	cleaned := sanitizeJSONC(raw)
-	var cfg QwenSettings
-	if err := json.Unmarshal(cleaned, &cfg); err != nil {
-		return QwenSettings{}, err
-	}
-	applyQwenEnvVars(&cfg)
-	return cfg, nil
+	return effective, nil
+}
+
+// ReadQwenSettingsWithCWD loads the effective Qwen Code JSONC settings (global user settings
+// merged with trusted workspace .qwen/settings.json when cwd is provided) using bounded
+// nonblocking regular-file reads, tolerating UTF-8 BOM, // and /* */ comments, trailing commas,
+// and $VAR/${VAR} env interpolation.
+func ReadQwenSettingsWithCWD(cwd string) (QwenSettings, error) {
+	return LoadEffectiveQwenSettings(cwd)
 }
 
 func isKnownQwenProtocol(p string) bool {
@@ -450,12 +808,17 @@ func resolveProviderProtocol(providerID string, providerProtocol map[string]stri
 }
 
 func tryResolveModelProtocol(providerID string, model QwenModelProvider, providerProtocol map[string]string) string {
+	if model.WireAPI != "" && model.WireAPI != "chat-completions" && model.WireAPI != "responses" {
+		return ""
+	}
 	base := resolveProviderProtocol(providerID, providerProtocol)
-	wire := strings.TrimSpace(model.WireAPI)
-	if base == "openai" && wire == "responses" {
+	if base == "" {
+		return ""
+	}
+	if base == "openai" && model.WireAPI == "responses" {
 		return "openai-responses"
 	}
-	if base == "openai-responses" && wire == "chat-completions" {
+	if base == "openai-responses" && model.WireAPI == "chat-completions" {
 		return "openai"
 	}
 	return base
@@ -536,8 +899,11 @@ func resolveModelSelectionAuthType(selectedAuthType, resolvedModel string, resol
 				continue
 			}
 			protocol := tryResolveModelProtocol(named.ProviderID, m, settings.ProviderProtocol)
+			if protocol == "" {
+				continue
+			}
 			if protocol == selectedAuthType ||
-				((strings.TrimSpace(m.WireAPI) != "" || providerProto == "openai-responses") &&
+				((m.WireAPI != "" || providerProto == "openai-responses") &&
 					(protocol == "openai" || protocol == "openai-responses")) {
 				candidates = append(candidates, candidate{model: m, authType: protocol})
 			}
@@ -569,9 +935,9 @@ func resolveModelSelectionAuthType(selectedAuthType, resolvedModel string, resol
 	return preferred(candidates).authType
 }
 
-// ResolveQwenActiveEndpointWithCWD reads Qwen settings relative to cwd and resolves the active endpoint.
+// ResolveQwenActiveEndpointWithCWD reads effective Qwen settings relative to cwd and resolves the active endpoint.
 func ResolveQwenActiveEndpointWithCWD(requestedModel, cwd string) (authType, modelID, baseURL string, hasBaseURL bool) {
-	settings, _ := ReadQwenSettingsWithCWD(cwd)
+	settings, _ := LoadEffectiveQwenSettings(cwd)
 	return ResolveQwenActiveEndpoint(requestedModel, settings)
 }
 
@@ -616,20 +982,11 @@ func ResolveQwenActiveEndpoint(requestedModel string, settings QwenSettings) (au
 	if modelID != "" {
 		providers := CollectQwenProviderModels(settings, authType)
 		var matched *QwenModelProvider
-		if resolvedFromSettings && settings.Model.BaseURL.Set && authType != "qwen-subscription" {
-			if !settings.Model.BaseURL.Null && settings.Model.BaseURL.Value != "" {
-				for i := range providers {
-					if providers[i].ID == modelID && providers[i].BaseURL == settings.Model.BaseURL.Value {
-						matched = &providers[i]
-						break
-					}
-				}
-			} else {
-				for i := range providers {
-					if providers[i].ID == modelID && providers[i].BaseURL == "" {
-						matched = &providers[i]
-						break
-					}
+		if resolvedFromSettings && settings.Model.BaseURL.Set && !settings.Model.BaseURL.Null && settings.Model.BaseURL.Value != "" && authType != "qwen-subscription" {
+			for i := range providers {
+				if providers[i].ID == modelID && providers[i].BaseURL == settings.Model.BaseURL.Value {
+					matched = &providers[i]
+					break
 				}
 			}
 		}

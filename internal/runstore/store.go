@@ -310,6 +310,13 @@ func IsLocalModelHint(model string) bool {
 	return len(parts) >= 2 && localRuntimePrefixes[strings.ToLower(parts[0])]
 }
 
+// ModelHintsLocal reports whether a declared model names a local runtime either as written or
+// after host-alias stripping ("<host>/local/Weights" canonicalizes to "local/Weights"), so a
+// hint that sanitization would surface is already honoured on the first pass.
+func ModelHintsLocal(model string) bool {
+	return modelHintsLocal(model)
+}
+
 // modelHintsLocal reports whether a declared model names a local runtime either as written or
 // after host-alias stripping ("<host>/local/Weights" canonicalizes to "local/Weights"), so a
 // hint that sanitization would surface is already honoured on the first pass.

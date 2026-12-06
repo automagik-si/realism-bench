@@ -868,6 +868,14 @@ func TestClassifyEndpointURLAndLocality(t *testing.T) {
 		{raw: "$UNSET_URL", wantValid: false, wantLocal: false},
 		{raw: "://bad", wantValid: false, wantLocal: false},
 		{raw: "http://$UNSET_HOST:8000/v1", wantValid: false, wantLocal: false},
+		{raw: "http://example.org:99999/v1", wantValid: false, wantLocal: false},
+		{raw: "http://example.org:0/v1", wantValid: false, wantLocal: false},
+		{raw: "http://127.1/v1", wantValid: true, wantLocal: true},
+		{raw: "http://2130706433/v1", wantValid: true, wantLocal: true},
+		{raw: "http://0x7f.1/v1", wantValid: true, wantLocal: true},
+		{raw: "http://999.1/v1", wantValid: false, wantLocal: false},
+		{raw: "https://api.example.com/$UNSET_PATH/v1", wantValid: false, wantLocal: false},
+		{raw: "https://api.example.com/${UNSET_PATH}/v1", wantValid: false, wantLocal: false},
 	}
 	for _, tc := range urlCases {
 		valid, local := classifyEndpointURL(tc.raw)
@@ -887,6 +895,10 @@ func TestClassifyEndpointURLAndLocality(t *testing.T) {
 		{name: "100.64.0.5 CGNAT is local", baseURL: "http://100.64.0.5:8000/v1", wantLocal: true, wantExplicitRemote: false},
 		{name: "100.example.com is remote", baseURL: "https://100.example.com/v1", wantLocal: false, wantExplicitRemote: true},
 		{name: "$UNSET_URL is unknown not explicitRemote", baseURL: "$UNSET_URL", wantLocal: false, wantExplicitRemote: false},
+		{name: "invalid port 99999 is unknown not explicitRemote", baseURL: "http://example.org:99999/v1", wantLocal: false, wantExplicitRemote: false},
+		{name: "WHATWG 127.1 is local", baseURL: "http://127.1/v1", wantLocal: true, wantExplicitRemote: false},
+		{name: "WHATWG 2130706433 is local", baseURL: "http://2130706433/v1", wantLocal: true, wantExplicitRemote: false},
+		{name: "unresolved path placeholder is unknown not explicitRemote", baseURL: "https://api.example.com/$UNSET_PATH/v1", wantLocal: false, wantExplicitRemote: false},
 	}
 	for _, tc := range locCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -901,6 +913,8 @@ func TestClassifyEndpointURLAndLocality(t *testing.T) {
 			t.Setenv("REALISM_BENCH_VLLM_METRICS", "")
 			t.Setenv("UNSET_URL", "")
 			_ = os.Unsetenv("UNSET_URL")
+			t.Setenv("UNSET_PATH", "")
+			_ = os.Unsetenv("UNSET_PATH")
 
 			cfg := fmt.Sprintf(`{"modelProviders":{"openai":[{"id":"m1","baseUrl":%q}]},"model":{"name":"m1"}}`, tc.baseURL)
 			if err := os.WriteFile(filepath.Join(qwenHome, "settings.json"), []byte(cfg), 0o644); err != nil {

@@ -310,6 +310,98 @@ type SuiteRunReport struct {
 	Results            []*paneResultSummary `json:"results"`
 }
 
+// runParallelChild executes a child worker process for RunHeadlessParallelSuite.
+// Tests may replace it to run child workers against a test harness binary.
+var runParallelChild = func(ctx context.Context, exe string, args, env []string, logFile *os.File) error {
+	cmd := exec.CommandContext(ctx, exe, args...)
+	cmd.Env = env
+	if logFile != nil {
+		cmd.Stdout = logFile
+		cmd.Stderr = logFile
+	}
+	return cmd.Run()
+}
+
+func parallelExplicitLocal(opts SuitePaneOpts) bool {
+	return opts.IsLocal ||
+		strings.TrimSpace(opts.PowerCmd) != "" ||
+		opts.Watts > 0 ||
+		strings.TrimSpace(opts.VLLMMetrics) != "" ||
+		strings.TrimSpace(os.Getenv("REALISM_BENCH_POWER_CMD")) != "" ||
+		strings.TrimSpace(os.Getenv("REALISM_BENCH_METRICS_URL")) != "" ||
+		strings.TrimSpace(os.Getenv("REALISM_BENCH_VLLM_METRICS")) != ""
+}
+
+func buildParallelChildOpts(opts SuitePaneOpts, suiteVer, suiteID string, conc int, explicitLocal bool) SuitePaneOpts {
+	childOpts := opts
+	childOpts.SuiteVersion = suiteVer
+	childOpts.SuiteID = suiteID
+	childOpts.Concurrency = conc
+	childOpts.Headless = true
+	childOpts.DisableHUD = true
+	childOpts.NoSubmit = true
+	childOpts.ForceSub = false
+	childOpts.PowerCmd = ""
+	childOpts.Watts = 0
+	childOpts.VLLMMetrics = ""
+	if explicitLocal {
+		childOpts.IsLocal = true
+	}
+	return childOpts
+}
+
+func backfillParallelSuiteBundle(meta *runstore.RunMeta, r *paneResultSummary, suiteID string, conc int, codingWallS, share float64, explicitLocal bool, suiteEnergy *runstore.EnergyInfo, deltaPrompt, deltaGen int64) {
+	if meta.Orchestration == nil {
+		meta.Orchestration = &runstore.OrchestrationInfo{}
+	}
+	meta.Orchestration.SuiteID = suiteID
+	meta.Orchestration.SuiteConcurrency = conc
+	meta.Orchestration.SuiteWallSeconds = math.Round(codingWallS*10) / 10
+
+	childIsLocal := explicitLocal || meta.EffectiveIsLocal()
+
+	if childIsLocal && suiteEnergy != nil && suiteEnergy.EnergyWh > 0 {
+		sceneWh := math.Round(suiteEnergy.EnergyWh*share*1000) / 1000
+		sceneElec := math.Round((sceneWh/1000.0)*suiteEnergy.KWhRateUSD*100000) / 100000
+		meta.Energy = &runstore.EnergyInfo{
+			EnergyWh:       sceneWh,
+			AvgWatts:       suiteEnergy.AvgWatts,
+			PeakWatts:      suiteEnergy.PeakWatts,
+			Samples:        suiteEnergy.Samples,
+			KWhRateUSD:     suiteEnergy.KWhRateUSD,
+			ElectricityUSD: sceneElec,
+			Source:         suiteEnergy.Source,
+		}
+		r.EnergyWh = sceneWh
+		if meta.Usage == nil {
+			meta.Usage = &runstore.UsageInfo{IsLocal: true}
+		} else if explicitLocal {
+			meta.Usage.IsLocal = true
+		}
+		if meta.Usage != nil && meta.Usage.IsLocal && meta.Usage.CostUSD == 0 && sceneElec > 0 {
+			meta.Usage.CostUSD = sceneElec
+			meta.Usage.CostSource = "electricity"
+			r.CostUSD = sceneElec
+		}
+	}
+
+	if childIsLocal && (deltaPrompt > 0 || deltaGen > 0) && (meta.Usage == nil || (meta.Usage.InputTokens == 0 && meta.Usage.OutputTokens == 0 && meta.Usage.TotalTokens == 0)) {
+		if meta.Usage == nil {
+			meta.Usage = &runstore.UsageInfo{IsLocal: true}
+		} else if explicitLocal {
+			meta.Usage.IsLocal = true
+		}
+		meta.Usage.InputTokens = int64(math.Round(float64(deltaPrompt) * share))
+		meta.Usage.OutputTokens = int64(math.Round(float64(deltaGen) * share))
+		meta.Usage.TotalTokens = meta.Usage.InputTokens + meta.Usage.OutputTokens
+		if meta.Usage.OutputTokens > 0 && meta.WallSeconds > 0 {
+			meta.Orchestration.EffectiveTokPerSec = math.Round((float64(meta.Usage.OutputTokens)/meta.WallSeconds)*10) / 10
+			r.OutputTokens = meta.Usage.OutputTokens
+			r.EffectiveTokPerSec = meta.Orchestration.EffectiveTokPerSec
+		}
+	}
+}
+
 // RunHeadlessParallelSuite executes all scenes concurrently as in-process managed child workers
 // (no tmux or GUI required), writing per-scene logs, serializing Chrome GPU evals via eval.lock,
 // sharing a single rig-level power & inference metrics monitor, and recording suite speedup.
@@ -358,6 +450,7 @@ func RunHeadlessParallelSuite(ctx context.Context, sceneIDs []string, opts Suite
 
 	// Start ONE rig-level EnergyMonitor & inference /metrics snapshot so 5 parallel scenes
 	// never spawn redundant SSH power pollers or 5x-overcount shared GPU energy.
+	explicitLocal := parallelExplicitLocal(opts)
 	telOpts := runner.TelemetryOpts{
 		Harness:         opts.Harness,
 		Profile:         opts.Profile,
@@ -374,17 +467,7 @@ func RunHeadlessParallelSuite(ctx context.Context, sceneIDs []string, opts Suite
 	metricsBefore := runner.ScrapeInferenceMetrics(metricsURL)
 	suiteEnergyMon := runner.StartEnergyMonitor(telOpts, isLocal)
 
-	childOpts := opts
-	childOpts.SuiteVersion = suiteVer
-	childOpts.SuiteID = suiteID
-	childOpts.Concurrency = conc
-	childOpts.Headless = true
-	childOpts.DisableHUD = true
-	childOpts.NoSubmit = true
-	childOpts.ForceSub = false
-	childOpts.PowerCmd = ""
-	childOpts.Watts = 0
-	childOpts.VLLMMetrics = ""
+	childOpts := buildParallelChildOpts(opts, suiteVer, suiteID, conc, explicitLocal)
 
 	jobs := BuildPaneJobs(sceneIDs, childOpts)
 	suiteStart := time.Now()
@@ -456,7 +539,6 @@ func RunHeadlessParallelSuite(ctx context.Context, sceneIDs []string, opts Suite
 			fmt.Printf("[%s] ▶ [%s] %s started\n", ts, j.Label, j.SceneID)
 
 			logFile, lerr := os.Create(logPath)
-			cmd := exec.CommandContext(ctx, exe, j.Args...)
 			env := append(os.Environ(), "REALISM_BENCH_SUITE_DIR="+suiteDir)
 			if suiteEnergyMon != nil {
 				env = append(env, "REALISM_BENCH_SKIP_POWER=1")
@@ -464,12 +546,11 @@ func RunHeadlessParallelSuite(ctx context.Context, sceneIDs []string, opts Suite
 			if metricsBefore.OK || metricsURL != "" {
 				env = append(env, "REALISM_BENCH_SKIP_METRICS=1")
 			}
-			cmd.Env = env
+			var outFile *os.File
 			if lerr == nil {
-				cmd.Stdout = logFile
-				cmd.Stderr = logFile
+				outFile = logFile
 			}
-			runErr := cmd.Run()
+			runErr := runParallelChild(ctx, exe, j.Args, env, outFile)
 			if logFile != nil {
 				_ = logFile.Close()
 			}
@@ -560,49 +641,7 @@ func RunHeadlessParallelSuite(ctx context.Context, sceneIDs []string, opts Suite
 			share = bundle.Meta.WallSeconds / sumSceneWallS
 		}
 
-		if bundle.Meta.Orchestration == nil {
-			bundle.Meta.Orchestration = &runstore.OrchestrationInfo{}
-		}
-		bundle.Meta.Orchestration.SuiteID = suiteID
-		bundle.Meta.Orchestration.SuiteConcurrency = conc
-		bundle.Meta.Orchestration.SuiteWallSeconds = math.Round(codingWallS*10) / 10
-
-		if suiteEnergy != nil && suiteEnergy.EnergyWh > 0 {
-			sceneWh := math.Round(suiteEnergy.EnergyWh*share*1000) / 1000
-			sceneElec := math.Round((sceneWh/1000.0)*suiteEnergy.KWhRateUSD*100000) / 100000
-			bundle.Meta.Energy = &runstore.EnergyInfo{
-				EnergyWh:       sceneWh,
-				AvgWatts:       suiteEnergy.AvgWatts,
-				PeakWatts:      suiteEnergy.PeakWatts,
-				Samples:        suiteEnergy.Samples,
-				KWhRateUSD:     suiteEnergy.KWhRateUSD,
-				ElectricityUSD: sceneElec,
-				Source:         suiteEnergy.Source,
-			}
-			r.EnergyWh = sceneWh
-			if bundle.Meta.Usage == nil && isLocal {
-				bundle.Meta.Usage = &runstore.UsageInfo{IsLocal: true}
-			}
-			if bundle.Meta.Usage != nil && bundle.Meta.Usage.IsLocal && bundle.Meta.Usage.CostUSD == 0 && sceneElec > 0 {
-				bundle.Meta.Usage.CostUSD = sceneElec
-				bundle.Meta.Usage.CostSource = "electricity"
-				r.CostUSD = sceneElec
-			}
-		}
-
-		if (deltaPrompt > 0 || deltaGen > 0) && (bundle.Meta.Usage == nil || (bundle.Meta.Usage.InputTokens == 0 && bundle.Meta.Usage.OutputTokens == 0)) {
-			if bundle.Meta.Usage == nil {
-				bundle.Meta.Usage = &runstore.UsageInfo{IsLocal: true}
-			}
-			bundle.Meta.Usage.InputTokens = int64(math.Round(float64(deltaPrompt) * share))
-			bundle.Meta.Usage.OutputTokens = int64(math.Round(float64(deltaGen) * share))
-			bundle.Meta.Usage.TotalTokens = bundle.Meta.Usage.InputTokens + bundle.Meta.Usage.OutputTokens
-			if bundle.Meta.Usage.OutputTokens > 0 && bundle.Meta.WallSeconds > 0 {
-				bundle.Meta.Orchestration.EffectiveTokPerSec = math.Round((float64(bundle.Meta.Usage.OutputTokens)/bundle.Meta.WallSeconds)*10) / 10
-				r.OutputTokens = bundle.Meta.Usage.OutputTokens
-				r.EffectiveTokPerSec = bundle.Meta.Orchestration.EffectiveTokPerSec
-			}
-		}
+		backfillParallelSuiteBundle(&bundle.Meta, r, suiteID, conc, codingWallS, share, explicitLocal, suiteEnergy, deltaPrompt, deltaGen)
 
 		_ = store.SaveMeta(bundle.Dir, bundle.Meta)
 

@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
@@ -30,7 +31,10 @@ const (
 	maxQwenSessionFileBytes = 64 << 20 // 64 MiB cap for Qwen JSONL reads
 )
 
-var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
+var (
+	cgnatPrefix             = netip.MustParsePrefix("100.64.0.0/10")
+	unresolvedEnvVarPattern = regexp.MustCompile(`\$(?:(\w+)|\{([^}]+)\})`)
+)
 
 // TelemetryOpts configures optional cost, token, and power measurement for a run.
 type TelemetryOpts struct {
@@ -365,6 +369,17 @@ func readLinuxHwmonWatts() (float64, bool) {
 // ResolveEndpointLocality checks whether the harness/profile/model points to a local inference
 // endpoint or an explicitly verified remote endpoint, returning (isLocal, explicitRemote, metricsURL).
 func ResolveEndpointLocality(opts TelemetryOpts) (isLocal bool, explicitRemote bool, metricsURL string) {
+	h := strings.ToLower(strings.TrimSpace(opts.Harness))
+	var settings harness.QwenSettings
+	if h == "qwen" || h == "qwen-code" {
+		settings, _ = harness.LoadEffectiveQwenSettings(opts.WorkDir)
+	}
+	return ResolveEndpointLocalityWithSettings(opts, settings)
+}
+
+// ResolveEndpointLocalityWithSettings resolves endpoint locality using a pre-loaded QwenSettings
+// snapshot (for qwen/qwen-code harnesses) so callers such as runner.Execute read settings.json once.
+func ResolveEndpointLocalityWithSettings(opts TelemetryOpts, settings harness.QwenSettings) (isLocal bool, explicitRemote bool, metricsURL string) {
 	metricsURL = strings.TrimSpace(opts.VLLMMetricsURL)
 	if metricsURL == "" {
 		metricsURL = strings.TrimSpace(os.Getenv("REALISM_BENCH_METRICS_URL"))
@@ -372,7 +387,11 @@ func ResolveEndpointLocality(opts TelemetryOpts) (isLocal bool, explicitRemote b
 	if metricsURL == "" {
 		metricsURL = strings.TrimSpace(os.Getenv("REALISM_BENCH_VLLM_METRICS"))
 	}
-	if opts.IsLocalOverride || opts.PowerCmd != "" || opts.ManualWatts > 0 || metricsURL != "" {
+	powerCmd := strings.TrimSpace(opts.PowerCmd)
+	if powerCmd == "" {
+		powerCmd = strings.TrimSpace(os.Getenv("REALISM_BENCH_POWER_CMD"))
+	}
+	if opts.IsLocalOverride || powerCmd != "" || opts.ManualWatts > 0 || metricsURL != "" {
 		return true, false, metricsURL
 	}
 
@@ -382,7 +401,7 @@ func ResolveEndpointLocality(opts TelemetryOpts) (isLocal bool, explicitRemote b
 		if opts.RawModelSet {
 			reqModel = opts.RawModel
 		}
-		authType, _, baseURL, hasBaseURL := harness.ResolveQwenActiveEndpointWithCWD(reqModel, opts.WorkDir)
+		authType, _, baseURL, hasBaseURL := harness.ResolveQwenActiveEndpoint(reqModel, settings)
 		if authType == "qwen-oauth" || authType == "qwen-subscription" {
 			return false, true, ""
 		}
@@ -395,15 +414,13 @@ func ResolveEndpointLocality(opts TelemetryOpts) (isLocal bool, explicitRemote b
 			}
 			return false, false, ""
 		}
-		m := strings.ToLower(strings.TrimSpace(reqModel))
-		if strings.HasPrefix(m, "local/") || strings.HasPrefix(m, "ollama/") || strings.HasPrefix(m, "vllm/") || strings.HasPrefix(m, "mlx/") || strings.HasPrefix(m, "lmstudio/") {
+		if runstore.ModelHintsLocal(reqModel) {
 			return true, false, ""
 		}
 		return false, false, ""
 	}
 
-	m := strings.ToLower(strings.TrimSpace(opts.Model))
-	if strings.HasPrefix(m, "local/") || strings.HasPrefix(m, "ollama/") || strings.HasPrefix(m, "vllm/") || strings.HasPrefix(m, "mlx/") || strings.HasPrefix(m, "lmstudio/") {
+	if runstore.ModelHintsLocal(opts.Model) {
 		// Also try to discover harness baseUrl for local metrics scraping
 		if h == "alex" || h == "alex-harness" {
 			if baseURL := strings.TrimSpace(os.Getenv("ALEX_BASE_URL")); baseURL != "" && isLocalBaseURL(baseURL) {
@@ -460,12 +477,119 @@ func findOmpProfileBaseURL(profile string) (string, bool) {
 	return "", false
 }
 
+func isWHATWGNumber(part string) bool {
+	if part == "" {
+		return false
+	}
+	if strings.HasPrefix(part, "0x") || strings.HasPrefix(part, "0X") {
+		for i := 2; i < len(part); i++ {
+			c := part[i]
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+				return false
+			}
+		}
+		return true
+	}
+	for i := 0; i < len(part); i++ {
+		if part[i] < '0' || part[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func parseWHATWGIPv4Number(part string) (uint64, bool) {
+	if part == "" {
+		return 0, false
+	}
+	base := 10
+	digits := part
+	if strings.HasPrefix(part, "0x") || strings.HasPrefix(part, "0X") {
+		base = 16
+		digits = part[2:]
+		if digits == "" {
+			return 0, true
+		}
+	} else if len(part) >= 2 && part[0] == '0' {
+		base = 8
+		digits = part[1:]
+		for i := 0; i < len(digits); i++ {
+			if digits[i] < '0' || digits[i] > '7' {
+				return 0, false
+			}
+		}
+	}
+	v, err := strconv.ParseUint(digits, base, 64)
+	if err != nil {
+		return 0, false
+	}
+	return v, true
+}
+
+// parseWHATWGIPv4 parses WHATWG URL Standard abbreviated/hex/octal IPv4 hosts (e.g. 127.1,
+// 2130706433, 0x7f.1, 0177.0.0.1). When a host ends in a numeric label (or contains empty
+// labels) that fails IPv4 validation, invalidNumeric is returned as true so callers reject it
+// instead of misclassifying it as a remote DNS name.
+func parseWHATWGIPv4(host string) (addr netip.Addr, ok bool, invalidNumeric bool) {
+	parts := strings.Split(host, ".")
+	if len(parts) > 1 && parts[len(parts)-1] == "" {
+		parts = parts[:len(parts)-1]
+	}
+	if len(parts) == 0 {
+		return netip.Addr{}, false, true
+	}
+	for _, p := range parts {
+		if p == "" {
+			return netip.Addr{}, false, true
+		}
+	}
+	if !isWHATWGNumber(parts[len(parts)-1]) {
+		return netip.Addr{}, false, false
+	}
+	if len(parts) > 4 {
+		return netip.Addr{}, false, true
+	}
+	nums := make([]uint64, len(parts))
+	for i, p := range parts {
+		v, valid := parseWHATWGIPv4Number(p)
+		if !valid {
+			return netip.Addr{}, false, true
+		}
+		nums[i] = v
+	}
+	for i := 0; i < len(nums)-1; i++ {
+		if nums[i] > 255 {
+			return netip.Addr{}, false, true
+		}
+	}
+	maxLast := uint64(1) << (8 * (5 - len(nums)))
+	if nums[len(nums)-1] >= maxLast {
+		return netip.Addr{}, false, true
+	}
+	ipv4 := nums[len(nums)-1]
+	for i := 0; i < len(nums)-1; i++ {
+		ipv4 += nums[i] << (8 * (3 - i))
+	}
+	var b [4]byte
+	b[0] = byte(ipv4 >> 24)
+	b[1] = byte(ipv4 >> 16)
+	b[2] = byte(ipv4 >> 8)
+	b[3] = byte(ipv4)
+	return netip.AddrFrom4(b), true, false
+}
+
+func isLocalIPAddr(addr netip.Addr) bool {
+	addr = addr.Unmap()
+	return addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() || cgnatPrefix.Contains(addr)
+}
+
 // classifyEndpointURL validates raw as an http(s) endpoint URL and classifies whether it targets
-// a local/private network address. Invalid URLs or unresolved $VAR placeholders return (false, false)
-// so callers treat locality as unknown rather than explicitRemote.
+// a local/private network address. Invalid URLs, invalid ports, invalid numeric hosts, or
+// unresolved $VAR/${VAR} placeholders anywhere in the URL return (false, false) so callers treat
+// locality as unknown rather than explicitRemote.
 func classifyEndpointURL(raw string) (valid bool, isLocal bool) {
 	s := strings.TrimSpace(raw)
-	if s == "" {
+	if s == "" || unresolvedEnvVarPattern.MatchString(s) {
 		return false, false
 	}
 	u, err := url.Parse(s)
@@ -476,20 +600,30 @@ func classifyEndpointURL(raw string) (valid bool, isLocal bool) {
 	if scheme != "http" && scheme != "https" {
 		return false, false
 	}
-	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
-	if host == "" {
+	if p := u.Port(); p != "" {
+		port, perr := strconv.Atoi(p)
+		if perr != nil || port < 1 || port > 65535 {
+			return false, false
+		}
+	}
+	rawHost := strings.ToLower(u.Hostname())
+	if rawHost == "" {
 		return false, false
 	}
-	ipStr := host
+	ipStr := rawHost
 	if idx := strings.IndexByte(ipStr, '%'); idx >= 0 {
 		ipStr = ipStr[:idx]
 	}
 	if addr, err := netip.ParseAddr(ipStr); err == nil {
-		addr = addr.Unmap()
-		local := addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() || cgnatPrefix.Contains(addr)
-		return true, local
+		return true, isLocalIPAddr(addr)
 	}
-	if strings.ContainsAny(host, "${} \t\r\n") {
+	if addr, ok, invalidNum := parseWHATWGIPv4(rawHost); ok {
+		return true, isLocalIPAddr(addr)
+	} else if invalidNum {
+		return false, false
+	}
+	host := strings.TrimSuffix(rawHost, ".")
+	if host == "" || strings.ContainsAny(host, "${} \t\r\n:") {
 		return false, false
 	}
 	local := host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local")
@@ -1276,6 +1410,10 @@ func findQwenSessionFiles(workDir, runtimeDir string, startedAt, endedAt time.Ti
 					continue
 				}
 				sf := filepath.Join(subDir, e.Name())
+				st, lerr := os.Lstat(sf)
+				if lerr != nil || !st.Mode().IsRegular() {
+					continue
+				}
 				if !seenSub[sf] {
 					seenSub[sf] = true
 					subagentFiles = append(subagentFiles, sf)
@@ -1760,11 +1898,13 @@ func parseQwenOrchestrationWithRuntimeDir(workDir, runtimeDir string, startedAt,
 		runID string
 		round int
 	}
+	validSubFiles := 0
 	for _, fp := range subFiles {
 		raw, err := tasks.ReadBoundedRegularFileInDir(filepath.Dir(fp), filepath.Base(fp), maxQwenSessionFileBytes)
 		if err != nil {
 			continue
 		}
+		validSubFiles++
 		sc := bufio.NewScanner(bytes.NewReader(raw))
 		sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
 		roundCalls := map[childRoundKey]int{}
@@ -1820,8 +1960,8 @@ func parseQwenOrchestrationWithRuntimeDir(workDir, runtimeDir string, startedAt,
 		}
 	}
 
-	if len(subFiles) > out.SubagentsSpawned {
-		out.SubagentsSpawned = len(subFiles)
+	if validSubFiles > out.SubagentsSpawned {
+		out.SubagentsSpawned = validSubFiles
 		if out.MaxParallelSubagents == 0 {
 			out.MaxParallelSubagents = 1
 		}
