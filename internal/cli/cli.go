@@ -420,7 +420,11 @@ func cmdRun(ctx context.Context, args []string) error {
 				writePaneSummaryIfActive(summary)
 				return err
 			}
-			writePaneTelemetryIfActive(task.ID, suiteTelemetry)
+			if err := writePaneTelemetryIfActive(task.ID, suiteTelemetry); err != nil {
+				summary.Error = err.Error()
+				writePaneSummaryIfActive(summary)
+				return err
+			}
 			summary.RunID = bundle.Meta.ID
 			summary.WallS = bundle.Meta.WallSeconds
 			if bundle.Meta.Usage != nil {

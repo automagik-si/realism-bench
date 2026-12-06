@@ -4,11 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -1366,5 +1370,316 @@ func TestExecuteQwenLaunchAuthTypeMatchesPostStagingTelemetry(t *testing.T) {
 	}
 	if !foundAnthropic {
 		t.Fatalf("expected --auth-type=anthropic in runner argv, got %v", capturedArgv)
+	}
+}
+
+func TestFix14RelativeQwenHomeAndSystemSettingsExcludedAndScrubbed(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("QWEN_HOME", "./.qwen-ws")
+	t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", "./cfg/sys.json")
+	t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", "")
+	t.Setenv("QWEN_CODE_TRUSTED_FOLDERS_PATH", "")
+	t.Setenv("QWEN_RUNTIME_DIR", "")
+	t.Setenv("QWEN_AUTH_TYPE", "")
+	t.Setenv("OPENAI_MODEL", "")
+	t.Setenv("QWEN_MODEL", "")
+	t.Setenv("OPENAI_BASE_URL", "https://api.example.com/v1")
+	t.Setenv("REALISM_BENCH_METRICS_URL", "")
+	t.Setenv("REALISM_BENCH_VLLM_METRICS", "")
+	t.Setenv("REALISM_BENCH_POWER_CMD", "")
+
+	var hits atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		u, p, ok := r.BasicAuth()
+		if !ok || u != "wsuser" || p != "wssecret" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		n := hits.Add(1)
+		fmt.Fprintf(w, "vllm:prompt_tokens_total %d\nvllm:generation_tokens_total %d\n", 5+(n-1)*20, 10+(n-1)*100)
+	}))
+	defer srv.Close()
+
+	parsedURL, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authBaseURL := fmt.Sprintf("http://wsuser:wssecret@%s/v1", parsedURL.Host)
+
+	taskDir := t.TempDir()
+	starterDir := filepath.Join(taskDir, "starter")
+	qwenInStarter := filepath.Join(starterDir, ".qwen-ws")
+	cfgInStarter := filepath.Join(starterDir, "cfg")
+	if err := os.MkdirAll(qwenInStarter, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(cfgInStarter, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(starterDir, "index.html"), []byte("<!doctype html>\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(qwenInStarter, "settings.json"), []byte(fmt.Sprintf(`{
+  "modelProviders": {
+    "openai": [
+      {"id": "workstation/weights", "baseUrl": %q}
+    ]
+  }
+}`, authBaseURL)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(qwenInStarter, ".env"), []byte("QWEN_ENV_TOKEN=wsenvsecret\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cfgInStarter, "sys.json"), []byte(`{"env":{"SYS_TOKEN":"syscfgsecret"}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	orig := runAgent
+	runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
+		now := time.Now()
+		return hud.Result{ExitCode: 0, StartedAt: now, EndedAt: now.Add(time.Second), WallS: 1.0}, nil
+	}
+	t.Cleanup(func() { runAgent = orig })
+
+	st, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	bundle, err := Execute(context.Background(), st, RunRequest{
+		Task: tasks.Task{
+			ID:         "r-rain-window",
+			Dir:        taskDir,
+			StarterDir: "starter",
+			Prompt:     "build a scene",
+		},
+		User:       "tester",
+		Harness:    "qwen",
+		Model:      "workstation/weights",
+		Headless:   true,
+		DisableHUD: true,
+		SkipPower:  true,
+	})
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if hits.Load() != 2 || bundle.Meta.Usage == nil || bundle.Meta.Usage.InputTokens != 20 || bundle.Meta.Usage.OutputTokens != 100 {
+		t.Fatalf("expected live scrape 2 hits / (20, 100), got hits=%d usage=%+v", hits.Load(), bundle.Meta.Usage)
+	}
+
+	workDir := filepath.Join(bundle.Dir, "workspace")
+	for _, gone := range []string{
+		filepath.Join(workDir, ".qwen-ws", "settings.json"),
+		filepath.Join(workDir, ".qwen-ws", ".env"),
+		filepath.Join(workDir, ".qwen-ws"),
+		filepath.Join(workDir, "cfg", "sys.json"),
+		filepath.Join(workDir, "cfg"),
+	} {
+		if _, err := os.Lstat(gone); !os.IsNotExist(err) {
+			t.Fatalf("expected %s to be scrubbed before publish, lstat err=%v", gone, err)
+		}
+	}
+
+	for _, rev := range []string{"HEAD:.qwen-ws/settings.json", "HEAD:.qwen-ws/.env", "HEAD:cfg/sys.json"} {
+		cmd := exec.Command("git", "show", rev)
+		cmd.Dir = workDir
+		if out, err := cmd.CombinedOutput(); err == nil {
+			t.Fatalf("%s unexpectedly exists in git history: %s", rev, string(out))
+		}
+	}
+	catCmd := exec.Command("git", "cat-file", "--batch-all-objects", "--batch")
+	catCmd.Dir = workDir
+	catOut, err := catCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git cat-file failed: %v (%s)", err, string(catOut))
+	}
+	secrets := []string{"wsuser", "wssecret", "wsenvsecret", "syscfgsecret"}
+	for _, sec := range secrets {
+		if strings.Contains(string(catOut), sec) {
+			t.Fatalf("git object database leaked secret %q", sec)
+		}
+	}
+	if err := filepath.WalkDir(bundle.Dir, func(p string, d fs.DirEntry, werr error) error {
+		if werr != nil || d.IsDir() {
+			return werr
+		}
+		raw, rerr := os.ReadFile(p)
+		if rerr != nil {
+			return rerr
+		}
+		for _, sec := range secrets {
+			if strings.Contains(string(raw), sec) {
+				t.Fatalf("saved run file %s leaked secret %q", p, sec)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("walk saved run dir: %v", err)
+	}
+	if HasWorkspaceChanges(workDir) {
+		t.Fatal("HasWorkspaceChanges = true on unmodified starter after relative QWEN_HOME scrub, want false")
+	}
+
+	// Control: an external QWEN_HOME outside workDir MUST NEVER be touched or deleted.
+	extQwen := filepath.Join(t.TempDir(), "ext-qwen")
+	if err := os.MkdirAll(extQwen, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	extSettings := filepath.Join(extQwen, "settings.json")
+	extEnv := filepath.Join(extQwen, ".env")
+	extSettingsBody := fmt.Sprintf(`{"modelProviders":{"openai":[{"id":"workstation/weights","baseUrl":%q}]}}`, authBaseURL)
+	if err := os.WriteFile(extSettings, []byte(extSettingsBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(extEnv, []byte("EXT_KEEP=1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("QWEN_HOME", extQwen)
+	t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", "")
+
+	taskDirExt := t.TempDir()
+	starterExt := filepath.Join(taskDirExt, "starter")
+	if err := os.MkdirAll(starterExt, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(starterExt, "index.html"), []byte("<!doctype html>\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Execute(context.Background(), st, RunRequest{
+		Task: tasks.Task{
+			ID:         "r-rain-window",
+			Dir:        taskDirExt,
+			StarterDir: "starter",
+			Prompt:     "build a scene",
+		},
+		User:       "tester",
+		Harness:    "qwen",
+		Model:      "workstation/weights",
+		Headless:   true,
+		DisableHUD: true,
+		SkipPower:  true,
+	}); err != nil {
+		t.Fatalf("Execute(external QWEN_HOME): %v", err)
+	}
+	if raw, err := os.ReadFile(extSettings); err != nil || string(raw) != extSettingsBody {
+		t.Fatalf("external QWEN_HOME settings.json was altered or deleted: err=%v raw=%q", err, string(raw))
+	}
+	if raw, err := os.ReadFile(extEnv); err != nil || string(raw) != "EXT_KEEP=1\n" {
+		t.Fatalf("external QWEN_HOME .env was altered or deleted: err=%v raw=%q", err, string(raw))
+	}
+}
+
+func TestFix14ScrubFailureRefusesPublication(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX directory permissions required")
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses POSIX directory permission checks")
+	}
+
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("QWEN_HOME", filepath.Join(home, ".qwen"))
+	t.Setenv("QWEN_RUNTIME_DIR", "")
+	t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", "")
+	t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", "")
+	t.Setenv("QWEN_CODE_TRUSTED_FOLDERS_PATH", "")
+	t.Setenv("OPENAI_BASE_URL", "")
+	t.Setenv("REALISM_BENCH_METRICS_URL", "")
+	t.Setenv("REALISM_BENCH_VLLM_METRICS", "")
+	t.Setenv("REALISM_BENCH_POWER_CMD", "")
+
+	// Direct unit check of scrubWorkspaceRuntimeConfig returning error on read-only .qwen dir.
+	unitWS := t.TempDir()
+	unitQwen := filepath.Join(unitWS, ".qwen")
+	if err := os.MkdirAll(unitQwen, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(unitQwen, "settings.json"), []byte(`{"secret":"keep-out"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(unitQwen, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(unitQwen, 0o700) })
+	if err := scrubWorkspaceRuntimeConfig(unitWS, nil); err == nil {
+		t.Fatal("scrubWorkspaceRuntimeConfig on 0500 .qwen dir = nil, want non-nil error")
+	}
+
+	for _, tc := range []struct {
+		name     string
+		agentErr error
+	}{
+		{name: "normal completion path", agentErr: nil},
+		{name: "agent error path", agentErr: errors.New("agent exited 1")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			taskDir := t.TempDir()
+			starterDir := filepath.Join(taskDir, "starter")
+			starterQwen := filepath.Join(starterDir, ".qwen")
+			if err := os.MkdirAll(starterQwen, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(starterDir, "index.html"), []byte("<!doctype html>\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(starterQwen, "settings.json"), []byte(`{"modelProviders":{"openai":[{"id":"m","baseUrl":"http://secretuser:secretpass@127.0.0.1:9999/v1"}]}}`), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			var lockedDir string
+			t.Cleanup(func() {
+				if lockedDir != "" {
+					_ = os.Chmod(lockedDir, 0o700)
+				}
+			})
+			orig := runAgent
+			runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
+				lockedDir = filepath.Join(opts.WorkDir, ".qwen")
+				if err := os.Chmod(lockedDir, 0o500); err != nil {
+					return hud.Result{}, err
+				}
+				now := time.Now()
+				if tc.agentErr != nil {
+					return hud.Result{ExitCode: 1, StartedAt: now, EndedAt: now.Add(time.Second), WallS: 1.0}, tc.agentErr
+				}
+				return hud.Result{ExitCode: 0, StartedAt: now, EndedAt: now.Add(time.Second), WallS: 1.0}, nil
+			}
+			t.Cleanup(func() { runAgent = orig })
+
+			st, err := runstore.Open(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, execErr := Execute(context.Background(), st, RunRequest{
+				Task: tasks.Task{
+					ID:         "r-rain-window",
+					Dir:        taskDir,
+					StarterDir: "starter",
+					Prompt:     "build a scene",
+				},
+				User:        "tester",
+				Harness:     "qwen",
+				Model:       "m",
+				Headless:    true,
+				DisableHUD:  true,
+				SkipPower:   true,
+				SkipMetrics: true,
+			})
+			if execErr == nil {
+				t.Fatal("Execute succeeded despite unreadable/read-only .qwen scrub failure, want error")
+			}
+			if !strings.Contains(execErr.Error(), "run not published") || !strings.Contains(execErr.Error(), "scrub workspace runtime config") {
+				t.Fatalf("Execute error = %q, want unpublished + scrub error", execErr.Error())
+			}
+			runs, lerr := st.List("")
+			if lerr != nil {
+				t.Fatalf("store.List: %v", lerr)
+			}
+			if len(runs) != 0 {
+				t.Fatalf("expected 0 published runs when scrub fails, got %d (%+v)", len(runs), runs)
+			}
+		})
 	}
 }

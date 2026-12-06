@@ -2525,3 +2525,57 @@ func TestFix13AstraFindings(t *testing.T) {
 		}
 	})
 }
+
+func TestFix14DecodedBasicAuthSourceIDAndHashedSeriesKeys(t *testing.T) {
+	t.Run("Finding 1: MetricsSourceID hashes decoded Basic-auth credentials sent on wire", func(t *testing.T) {
+		idPlain := MetricsSourceID("http://demo:secret@127.0.0.1:8000/metrics")
+		idEncoded := MetricsSourceID("http://%64emo:s%65cret@127.0.0.1:8000/metrics")
+		if idPlain == "" || idPlain != idEncoded {
+			t.Fatalf("expected identical MetricsSourceID for demo:secret vs %%64emo:s%%65cret, got plain=%q encoded=%q", idPlain, idEncoded)
+		}
+		idSecretA := MetricsSourceID("http://demo:secretA@127.0.0.1:8000/metrics")
+		idSecretB := MetricsSourceID("http://demo:secretB@127.0.0.1:8000/metrics")
+		if idSecretA == idSecretB {
+			t.Fatalf("expected distinct MetricsSourceID for secretA vs secretB, both=%q", idSecretA)
+		}
+		idUserEmptyPass := MetricsSourceID("http://demo:@127.0.0.1:8000/metrics")
+		idUserOnly := MetricsSourceID("http://demo@127.0.0.1:8000/metrics")
+		idNoAuth := MetricsSourceID("http://127.0.0.1:8000/metrics")
+		if idUserEmptyPass != idUserOnly {
+			t.Fatalf("expected demo:@ == demo@, got %q vs %q", idUserEmptyPass, idUserOnly)
+		}
+		if idUserEmptyPass == idNoAuth {
+			t.Fatalf("expected demo:@ != no-auth, both=%q", idUserEmptyPass)
+		}
+		idOtherPath := MetricsSourceID("http://demo:secret@127.0.0.1:8000/metrics2")
+		idWithQuery := MetricsSourceID("http://demo:secret@127.0.0.1:8000/metrics?tenant=a")
+		idOtherQuery := MetricsSourceID("http://demo:secret@127.0.0.1:8000/metrics?tenant=b")
+		if idPlain == idOtherPath || idPlain == idWithQuery || idWithQuery == idOtherQuery {
+			t.Fatalf("expected distinct IDs for path/query differences: plain=%q path2=%q qA=%q qB=%q", idPlain, idOtherPath, idWithQuery, idOtherQuery)
+		}
+	})
+
+	t.Run("Finding 6: hashSeriesMap hashes canonical series keys and preserves values", func(t *testing.T) {
+		rawKey := `vllm:generation_tokens_total{endpoint="https://secret-host.invalid/v1?api_key=LABEL_SECRET"}`
+		hashed := hashSeriesMap(map[string]float64{rawKey: 110})
+		if len(hashed) != 1 {
+			t.Fatalf("len(hashed) = %d, want 1", len(hashed))
+		}
+		for k, v := range hashed {
+			if NormalizeMetricsSourceID(k) != k {
+				t.Fatalf("hashed series key %q does not match ^sha256:[0-9a-f]{64}$", k)
+			}
+			if strings.Contains(k, "secret-host.invalid") || strings.Contains(k, "LABEL_SECRET") || strings.Contains(k, "endpoint=") {
+				t.Fatalf("hashed series key leaked raw label content: %q", k)
+			}
+			if v != 110 {
+				t.Fatalf("hashed series value = %v, want 110", v)
+			}
+		}
+		hashed2 := hashSeriesMap(map[string]float64{rawKey: 10})
+		d, ok := ComputeSeriesFamilyDelta(hashed2, hashed, false, false)
+		if !ok || d != 100 {
+			t.Fatalf("ComputeSeriesFamilyDelta on hashed series = (%d, %v), want (100, true)", d, ok)
+		}
+	})
+}

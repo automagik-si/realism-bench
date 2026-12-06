@@ -899,11 +899,21 @@ func (p parsedWHATWGURL) RedactedString() string {
 	return p.Scheme + "://" + p.HostPort + p.Path
 }
 
-// sourceID returns an opaque, credential- and query-sensitive SHA-256 identifier over the full
-// canonical WHATWG URL (including scheme, canonical userinfo, host/port, path, and query, with
-// fragment stripped).
+// sourceID returns an opaque, credential- and query-sensitive SHA-256 identifier over the
+// actual Basic-auth credentials sent on the wire together with the canonical WHATWG request
+// target (scheme, host/port, path, and query, with fragment stripped). Equivalent percent-
+// encoded spellings of the same Basic-auth credentials (e.g. demo vs %64emo) hash identically.
 func (p parsedWHATWGURL) sourceID() string {
-	sum := sha256.Sum256([]byte(p.String()))
+	authKey := "none"
+	if p.User != nil {
+		pass, _ := p.User.Password()
+		authKey = "basic:" + base64.StdEncoding.EncodeToString([]byte(p.User.Username()+":"+pass))
+	}
+	target := p.Scheme + "://" + p.HostPort + p.Path
+	if p.RawQuery != "" {
+		target += "?" + p.RawQuery
+	}
+	sum := sha256.Sum256([]byte(authKey + "\x00" + target))
 	return "sha256:" + hex.EncodeToString(sum[:])
 }
 
@@ -1923,13 +1933,21 @@ func parsePrometheusTokenMetrics(body string) MetricsSnapshot {
 	return snap
 }
 
-func cloneSeriesMap(src map[string]float64) map[string]float64 {
+// hashSeriesKey returns an opaque SHA-256 identifier ("sha256:<64 hex>") for a canonical
+// Prometheus series key so label values (which may contain endpoints, URLs, or secrets) are
+// never persisted verbatim in local suite telemetry sidecars while preserving exact key matching.
+func hashSeriesKey(canonicalKey string) string {
+	sum := sha256.Sum256([]byte(canonicalKey))
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+func hashSeriesMap(src map[string]float64) map[string]float64 {
 	if len(src) == 0 {
 		return nil
 	}
 	dst := make(map[string]float64, len(src))
 	for k, v := range src {
-		dst[k] = v
+		dst[hashSeriesKey(k)] = v
 	}
 	return dst
 }

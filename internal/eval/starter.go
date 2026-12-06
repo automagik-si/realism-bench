@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"path/filepath"
 	"strings"
 
+	"automagik.si/lmark/internal/harness"
 	"automagik.si/lmark/internal/tasks"
 )
 
@@ -80,9 +82,24 @@ func checkStarterSceneUnmodified(workDir string, task tasks.Task, entry, cfgFile
 		return false, nil
 	}
 
+	ignoredQwenPaths := make(map[string]bool)
+	for _, rel := range harness.QwenWorkspaceLocalConfigRelPaths(workDir) {
+		ignoredQwenPaths[rel] = true
+	}
+	if task.Dir != "" {
+		starterRoot := filepath.Clean(filepath.Join(task.Dir, task.StarterDir))
+		for _, rel := range harness.QwenWorkspaceLocalConfigRelPaths(starterRoot) {
+			ignoredQwenPaths[rel] = true
+		}
+	}
+
 	for _, rel := range starterFiles {
-		// Ignore any inactive config file that the starter shipped alongside the active one.
+		// Ignore any inactive config file that the starter shipped alongside the active one,
+		// as well as scrubbed workspace-local Qwen config files (e.g. QWEN_HOME=./.qwen-ws).
 		if (rel == "realism.json" || rel == "lmark.json") && rel != templateCfgFile {
+			continue
+		}
+		if ignoredQwenPaths[rel] {
 			continue
 		}
 		starterBytes, err := task.ReadStarterFile(rel)

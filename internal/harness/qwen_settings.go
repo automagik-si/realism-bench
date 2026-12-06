@@ -507,6 +507,11 @@ type QwenSettings struct {
 	envOverlay    map[string]string
 	envLoaded     bool
 	globalQwenDir string
+
+	// WorkspaceLocalConfigRelPaths lists sorted, slash-normalized relative paths strictly
+	// inside workspaceDir that were consulted as Qwen settings, dotenv, or trust config files
+	// (never including any path outside workspaceDir).
+	WorkspaceLocalConfigRelPaths []string `json:"-"`
 }
 
 func (s QwenSettings) lookupEnv(key string) (string, bool) {
@@ -1675,7 +1680,7 @@ func isQwenWorkspaceTrustedWithEnv(workspaceDir, globalDir string, folderTrustEn
 // without mutating process env: discovers trusted workspace .env files and user-level home .env
 // files, applies bounded regular-file reads and Qwen's security/exclusion rules, then overlays
 // settings.env, returning only the file/settings-sourced overlay keys (first source wins).
-func buildEffectiveQwenEnvOverlay(cfg QwenSettings, workspaceDir, globalQwenDir string, folderTrustEnabled, workspaceTrusted bool, procEnv, bootEnv map[string]string) map[string]string {
+func buildEffectiveQwenEnvOverlay(cfg QwenSettings, workspaceDir, globalQwenDir string, folderTrustEnabled, workspaceTrusted bool, procEnv, bootEnv map[string]string) (map[string]string, []string) {
 	overlay := map[string]string{}
 	for _, key := range qwenHomeEnvBootstrapKeys {
 		if val, ok := bootEnv[key]; ok {
@@ -1849,7 +1854,182 @@ func buildEffectiveQwenEnvOverlay(cfg QwenSettings, workspaceDir, globalQwenDir 
 		}
 	}
 
-	return overlay
+	return overlay, found
+}
+
+// resolveExistingAncestorsSymlinks resolves symlinks on the longest existing ancestor of p
+// and re-joins any non-existent trailing path components so missing files/directories inside
+// a workspace still canonicalize against realWorkDir without failing on ENOENT.
+func resolveExistingAncestorsSymlinks(p string) string {
+	if p == "" {
+		return ""
+	}
+	if eval, err := filepath.EvalSymlinks(p); err == nil && eval != "" {
+		return filepath.Clean(eval)
+	}
+	cur := p
+	var tail []string
+	for {
+		parent, leaf, ok := splitUncleanedParentAndLeaf(cur)
+		if !ok || parent == cur {
+			break
+		}
+		tail = append(tail, leaf)
+		cur = parent
+		if eval, err := filepath.EvalSymlinks(cur); err == nil && eval != "" {
+			parts := make([]string, 0, len(tail)+1)
+			parts = append(parts, filepath.Clean(eval))
+			for i := len(tail) - 1; i >= 0; i-- {
+				parts = append(parts, tail[i])
+			}
+			return filepath.Clean(filepath.Join(parts...))
+		}
+	}
+	return filepath.Clean(p)
+}
+
+// workspaceLocalRelFilePath returns the slash-normalized path of candidate relative to
+// realWorkDir ONLY if candidate's resolved parent directory lies within or equal to
+// realWorkDir and candidate itself resolves strictly inside realWorkDir (not ".", not "..",
+// never escaping outside realWorkDir through ".." or parent symlinks).
+func workspaceLocalRelFilePath(realWorkDir, candidate string) (string, bool) {
+	if realWorkDir == "" || strings.TrimSpace(candidate) == "" {
+		return "", false
+	}
+	p := candidate
+	if !filepath.IsAbs(p) {
+		p = joinUncleanedPath(realWorkDir, p)
+	}
+	parentDir, leaf, ok := splitUncleanedParentAndLeaf(p)
+	if !ok {
+		return "", false
+	}
+	realParent := resolveExistingAncestorsSymlinks(parentDir)
+	if !pathWithinOrEqual(realParent, realWorkDir) {
+		return "", false
+	}
+	realTarget := filepath.Join(realParent, leaf)
+	rel, err := filepath.Rel(realWorkDir, realTarget)
+	if err != nil {
+		return "", false
+	}
+	rel = filepath.Clean(rel)
+	if rel == "" || rel == "." || rel == ".." || filepath.IsAbs(rel) {
+		return "", false
+	}
+	if strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", false
+	}
+	return filepath.ToSlash(rel), true
+}
+
+func isDotEnvFileName(name string) bool {
+	return name == ".env" || strings.HasPrefix(name, ".env.")
+}
+
+func collectQwenWorkspaceLocalConfigRelPaths(workspaceDir string, procEnv, bootEnv map[string]string, extraEnvFiles []string) []string {
+	ws := strings.TrimSpace(workspaceDir)
+	if ws == "" {
+		return nil
+	}
+	absWS, err := filepath.Abs(ws)
+	if err != nil || absWS == "" {
+		absWS = filepath.Clean(ws)
+	}
+	realWS := resolveExistingAncestorsSymlinks(absWS)
+	if realWS == "" {
+		return nil
+	}
+
+	seen := map[string]bool{}
+	addFile := func(candidate string) {
+		if rel, ok := workspaceLocalRelFilePath(realWS, candidate); ok {
+			seen[rel] = true
+		}
+	}
+
+	// Default workspace config files.
+	addFile(filepath.Join(absWS, ".qwen", "settings.json"))
+	addFile(filepath.Join(absWS, ".qwen", ".env"))
+	addFile(filepath.Join(absWS, ".qwen", "trustedFolders.json"))
+	addFile(filepath.Join(absWS, ".env"))
+
+	// Global Qwen dirs (both initial procEnv and bootEnv after .env QWEN_HOME redirection).
+	globalDirs := []string{
+		resolveGlobalQwenDirFromEnv(procEnv, absWS),
+		resolveGlobalQwenDirFromEnv(bootEnv, absWS),
+	}
+	seenGlobalDirs := map[string]bool{}
+	for _, gDir := range globalDirs {
+		if strings.TrimSpace(gDir) == "" || seenGlobalDirs[gDir] {
+			continue
+		}
+		seenGlobalDirs[gDir] = true
+
+		// If gDir itself is a symlink strictly inside realWS, record ONLY the symlink entry
+		// itself (never descending into or modifying an external symlink target).
+		if st, lerr := os.Lstat(gDir); lerr == nil && st.Mode()&os.ModeSymlink != 0 {
+			addFile(gDir)
+			continue
+		}
+		addFile(filepath.Join(gDir, "settings.json"))
+		addFile(filepath.Join(gDir, ".env"))
+		addFile(filepath.Join(gDir, "trustedFolders.json"))
+
+		// Scan any existing .env.* files inside gDir ONLY when gDir resolves strictly inside realWS.
+		realGDir := resolveExistingAncestorsSymlinks(gDir)
+		if realGDir != "" && realGDir != realWS && pathWithinOrEqual(realGDir, realWS) {
+			if entries, rerr := os.ReadDir(realGDir); rerr == nil {
+				for _, e := range entries {
+					if isDotEnvFileName(e.Name()) {
+						addFile(filepath.Join(realGDir, e.Name()))
+					}
+				}
+			}
+		}
+
+		// When QWEN_HOME is unset, Qwen also checks dirname(globalDir)/.env (usually ~/.env);
+		// strict containment ensures this is included only if HOME itself is inside workDir.
+		if strings.TrimSpace(bootEnv["QWEN_HOME"]) == "" {
+			if parent := filepath.Dir(gDir); parent != "" && parent != gDir {
+				addFile(filepath.Join(parent, ".env"))
+			}
+		}
+	}
+
+	// Explicit system settings, system defaults (including derived sibling), and trusted folders overrides.
+	addFile(getQwenSystemSettingsPathWithCWD(procEnv, absWS))
+	addFile(getQwenSystemDefaultsPathWithCWD(procEnv, absWS))
+	if tf := procEnv["QWEN_CODE_TRUSTED_FOLDERS_PATH"]; tf != "" {
+		addFile(joinUncleanedPath(absWS, tf))
+	}
+	if tf := bootEnv["QWEN_CODE_TRUSTED_FOLDERS_PATH"]; tf != "" {
+		addFile(joinUncleanedPath(absWS, tf))
+	}
+
+	for _, envFile := range extraEnvFiles {
+		addFile(envFile)
+	}
+
+	if len(seen) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(seen))
+	for rel := range seen {
+		out = append(out, rel)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// QwenWorkspaceLocalConfigRelPaths returns sorted, slash-normalized relative paths strictly
+// inside workspaceDir corresponding to Qwen settings, dotenv, and folder-trust config files
+// consulted for workspaceDir under the current process environment. External paths outside
+// workspaceDir are never returned.
+func QwenWorkspaceLocalConfigRelPaths(workspaceDir string) []string {
+	procEnv := snapshotProcessEnv()
+	bootEnv := preResolveQwenHomeEnvBoot(procEnv, workspaceDir)
+	return collectQwenWorkspaceLocalConfigRelPaths(workspaceDir, procEnv, bootEnv, nil)
 }
 
 func loadSettingsLayerJSON(filePath string) (*orderedJSONObj, bool, error) {
@@ -1971,9 +2151,11 @@ func LoadEffectiveQwenSettings(workspaceDir string) (QwenSettings, error) {
 		return QwenSettings{}, err
 	}
 
-	effective.envOverlay = buildEffectiveQwenEnvOverlay(effective, workspaceDir, globalDir, folderTrustEnabled, isTrusted, procEnv, bootEnv)
+	var foundEnvFiles []string
+	effective.envOverlay, foundEnvFiles = buildEffectiveQwenEnvOverlay(effective, workspaceDir, globalDir, folderTrustEnabled, isTrusted, procEnv, bootEnv)
 	effective.envLoaded = true
 	effective.globalQwenDir = globalDir
+	effective.WorkspaceLocalConfigRelPaths = collectQwenWorkspaceLocalConfigRelPaths(workspaceDir, procEnv, bootEnv, foundEnvFiles)
 
 	if !hasSystem && !hasSystemDefaults && !hasUser && !hasWS {
 		return effective, os.ErrNotExist

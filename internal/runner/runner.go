@@ -24,8 +24,9 @@ import (
 
 // SuiteChildTelemetry carries local-only parallel suite coordination telemetry written by a
 // child worker to <suiteDir>/<scene>.telemetry.json for its parent orchestrator.
-// Only opaque SHA-256 source identifiers (never raw URLs, credentials, or query strings) are
-// stored here, and none of these fields are ever persisted into meta.json, <scene>.json, or suite.json.
+// Only opaque SHA-256 source identifiers and SHA-256 hashed Prometheus series keys (never raw
+// URLs, credentials, query strings, or raw label values) are stored here, and none of these
+// fields are ever persisted into meta.json, <scene>.json, or suite.json.
 type SuiteChildTelemetry struct {
 	SuiteMetricsMatched        bool               `json:"suite_metrics_matched"`
 	MetricsSourceID            string             `json:"metrics_source_id,omitempty"`
@@ -132,10 +133,11 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 		return runstore.RunBundle{}, err
 	}
 	workDir := filepath.Join(runDir, "workspace")
+	var extraConfigRelPaths []string
 	scrubNeeded := true
 	defer func() {
 		if scrubNeeded && workDir != "" {
-			scrubWorkspaceRuntimeConfig(workDir)
+			_ = scrubWorkspaceRuntimeConfig(workDir, extraConfigRelPaths)
 		}
 	}()
 
@@ -178,6 +180,7 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 	} else {
 		endpointIsLocal, explicitRemote, vllmMetricsURL = ResolveEndpointLocality(telOpts)
 	}
+	extraConfigRelPaths = mergeWorkspaceRelPaths(qwenSettingsSnap.WorkspaceLocalConfigRelPaths, harness.QwenWorkspaceLocalConfigRelPaths(workDir))
 	effectiveIsLocal := req.IsLocal || recipeLocal || endpointIsLocal || (!explicitRemote && modelHintLocal)
 	endpointLocality := ""
 	if endpointIsLocal {
@@ -209,6 +212,7 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 		_ = os.RemoveAll(oldRunDir)
 		runID, runDir, finalDir, workDir = newRunID, newRunDir, newFinalDir, newWorkDir
 		telOpts.WorkDir = workDir
+		extraConfigRelPaths = mergeWorkspaceRelPaths(extraConfigRelPaths, harness.QwenWorkspaceLocalConfigRelPaths(workDir))
 		if isQwenHarness {
 			endpointIsLocal, explicitRemote, vllmMetricsURL = ResolveEndpointLocalityWithSettings(telOpts, qwenSettingsSnap)
 			effectiveIsLocal = req.IsLocal || recipeLocal || endpointIsLocal || (!explicitRemote && modelHintLocal)
@@ -244,7 +248,7 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 	if err := os.WriteFile(promptFile, []byte(req.Task.Prompt), 0o644); err != nil {
 		return runstore.RunBundle{}, err
 	}
-	initGitRepo(workDir)
+	initGitRepo(workDir, extraConfigRelPaths...)
 	if isQwenHarness {
 		telOpts.QwenRuntimeDir = harness.QwenRuntimeDirFromSettings(qwenSettingsSnap, workDir)
 	}
@@ -395,8 +399,12 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 			if serr := secureRunDirAfterAgent(store, runDir, meta, seal); serr != nil {
 				return runstore.RunBundle{}, errors.Join(err, unpublishedRunError(runDir, serr))
 			}
-			scrubWorkspaceRuntimeConfig(workDir)
+			scrubPaths := mergeWorkspaceRelPaths(extraConfigRelPaths, harness.QwenWorkspaceLocalConfigRelPaths(workDir))
+			scrubErr := scrubWorkspaceRuntimeConfig(workDir, scrubPaths)
 			scrubNeeded = false
+			if scrubErr != nil {
+				return runstore.RunBundle{}, errors.Join(err, unpublishedRunError(runDir, fmt.Errorf("scrub workspace runtime config: %w", scrubErr)))
+			}
 			if perr := store.PublishStagedRunDir(runDir, finalDir); perr != nil {
 				return runstore.RunBundle{}, errors.Join(err, unpublishedRunError(runDir, perr))
 			}
@@ -453,16 +461,16 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 			afterGenSeries     map[string]float64
 		)
 		if beforeOK && vllmBefore.hasPrompt {
-			beforePromptSeries = cloneSeriesMap(vllmBefore.promptSeries)
+			beforePromptSeries = hashSeriesMap(vllmBefore.promptSeries)
 		}
 		if beforeOK && vllmBefore.hasGen {
-			beforeGenSeries = cloneSeriesMap(vllmBefore.genSeries)
+			beforeGenSeries = hashSeriesMap(vllmBefore.genSeries)
 		}
 		if afterOK && vllmAfter.hasPrompt {
-			afterPromptSeries = cloneSeriesMap(vllmAfter.promptSeries)
+			afterPromptSeries = hashSeriesMap(vllmAfter.promptSeries)
 		}
 		if afterOK && vllmAfter.hasGen {
-			afterGenSeries = cloneSeriesMap(vllmAfter.genSeries)
+			afterGenSeries = hashSeriesMap(vllmAfter.genSeries)
 		}
 		*req.SuiteTelemetry = SuiteChildTelemetry{
 			SuiteMetricsMatched:        suiteMetricsMatched,
@@ -501,8 +509,12 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 		}
 	}
 
-	scrubWorkspaceRuntimeConfig(workDir)
+	scrubPaths := mergeWorkspaceRelPaths(extraConfigRelPaths, harness.QwenWorkspaceLocalConfigRelPaths(workDir))
+	scrubErr := scrubWorkspaceRuntimeConfig(workDir, scrubPaths)
 	scrubNeeded = false
+	if scrubErr != nil {
+		return runstore.RunBundle{}, unpublishedRunError(runDir, fmt.Errorf("scrub workspace runtime config: %w", scrubErr))
+	}
 
 	files, loc, commits := collectWorkspaceStats(workDir)
 	meta.EndedAt = res.EndedAt.UTC()
@@ -673,55 +685,225 @@ func isWorkspaceDotEnvName(name string) bool {
 	return name == ".env" || strings.HasPrefix(name, ".env.")
 }
 
-func removeNonDirEntrySafe(path string) {
-	st, err := os.Lstat(path)
-	if err != nil || st.IsDir() {
-		return
+func mergeWorkspaceRelPaths(lists ...[]string) []string {
+	seen := map[string]bool{}
+	for _, list := range lists {
+		for _, raw := range list {
+			rel := filepath.ToSlash(filepath.Clean(strings.TrimSpace(raw)))
+			if rel == "" || rel == "." || rel == ".." || strings.HasPrefix(rel, "../") || strings.HasPrefix(rel, "/") || filepath.IsAbs(raw) {
+				continue
+			}
+			seen[rel] = true
+		}
 	}
-	_ = os.Remove(path)
+	if len(seen) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(seen))
+	for rel := range seen {
+		out = append(out, rel)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func removeNonDirEntrySafe(path string) error {
+	st, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if st.IsDir() {
+		return nil
+	}
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
 // scrubWorkspaceRuntimeConfig removes staged Qwen runtime config and dotenv files
-// (.qwen/settings.json, .qwen/.env*, .env, .env.*) from workDir after the agent and telemetry
-// complete so starter credentials are never retained in published run workspaces.
-func scrubWorkspaceRuntimeConfig(workDir string) {
+// (.qwen/settings.json, .qwen/.env*, .env, .env.*, plus any workspace-local Qwen config
+// paths in extraRelPaths strictly inside workDir) after the agent and telemetry complete
+// so starter credentials are never retained in published run workspaces. Any failure other
+// than os.ErrNotExist is returned so callers refuse to publish an unscrubbed run.
+func scrubWorkspaceRuntimeConfig(workDir string, extraRelPaths []string) error {
 	st, err := os.Lstat(workDir)
-	if err != nil || !st.IsDir() {
-		return
-	}
-	if entries, err := os.ReadDir(workDir); err == nil {
-		for _, e := range entries {
-			if isWorkspaceDotEnvName(e.Name()) {
-				removeNonDirEntrySafe(filepath.Join(workDir, e.Name()))
-			}
-		}
-	}
-	qwenDir := filepath.Join(workDir, ".qwen")
-	qst, err := os.Lstat(qwenDir)
 	if err != nil {
-		return
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
 	}
-	if qst.Mode()&os.ModeSymlink != 0 {
-		_ = os.Remove(qwenDir)
-		return
+	if !st.IsDir() {
+		return fmt.Errorf("workspace %q is not a directory", workDir)
 	}
-	if !qst.IsDir() {
-		return
+	var errs []error
+	entries, err := os.ReadDir(workDir)
+	if err != nil {
+		return err
 	}
-	if entries, err := os.ReadDir(qwenDir); err == nil {
-		for _, e := range entries {
-			name := e.Name()
-			if name == "settings.json" || isWorkspaceDotEnvName(name) {
-				removeNonDirEntrySafe(filepath.Join(qwenDir, name))
+	for _, e := range entries {
+		if isWorkspaceDotEnvName(e.Name()) {
+			if rerr := removeNonDirEntrySafe(filepath.Join(workDir, e.Name())); rerr != nil {
+				errs = append(errs, rerr)
 			}
 		}
 	}
-	if remaining, err := os.ReadDir(qwenDir); err == nil && len(remaining) == 0 {
-		_ = os.Remove(qwenDir)
+
+	qwenDir := filepath.Join(workDir, ".qwen")
+	if qst, lerr := os.Lstat(qwenDir); lerr != nil {
+		if !errors.Is(lerr, os.ErrNotExist) {
+			errs = append(errs, lerr)
+		}
+	} else if qst.Mode()&os.ModeSymlink != 0 {
+		if rerr := os.Remove(qwenDir); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+			errs = append(errs, rerr)
+		}
+	} else if qst.IsDir() {
+		qEntries, rerr := os.ReadDir(qwenDir)
+		if rerr != nil {
+			if !errors.Is(rerr, os.ErrNotExist) {
+				errs = append(errs, rerr)
+			}
+		} else {
+			for _, e := range qEntries {
+				name := e.Name()
+				if name == "settings.json" || name == "trustedFolders.json" || isWorkspaceDotEnvName(name) {
+					if derr := removeNonDirEntrySafe(filepath.Join(qwenDir, name)); derr != nil {
+						errs = append(errs, derr)
+					}
+				}
+			}
+			remaining, rerr := os.ReadDir(qwenDir)
+			if rerr != nil {
+				if !errors.Is(rerr, os.ErrNotExist) {
+					errs = append(errs, rerr)
+				}
+			} else if len(remaining) == 0 {
+				if derr := os.Remove(qwenDir); derr != nil && !errors.Is(derr, os.ErrNotExist) {
+					errs = append(errs, derr)
+				}
+			}
+		}
 	}
+
+	pruneDirs := map[string]bool{}
+	for _, rawRel := range extraRelPaths {
+		rel := filepath.ToSlash(filepath.Clean(strings.TrimSpace(rawRel)))
+		if rel == "" || rel == "." || rel == ".." || strings.HasPrefix(rel, "../") || strings.HasPrefix(rel, "/") || filepath.IsAbs(rawRel) {
+			continue
+		}
+		parts := strings.Split(rel, "/")
+		cur := workDir
+		blocked := false
+		for _, seg := range parts[:len(parts)-1] {
+			if seg == "" || seg == "." || seg == ".." {
+				blocked = true
+				break
+			}
+			cur = filepath.Join(cur, seg)
+			ast, lerr := os.Lstat(cur)
+			if lerr != nil {
+				if !errors.Is(lerr, os.ErrNotExist) {
+					errs = append(errs, lerr)
+				}
+				blocked = true
+				break
+			}
+			if ast.Mode()&os.ModeSymlink != 0 || !ast.IsDir() {
+				// Never traverse through a symlink out of workDir.
+				blocked = true
+				break
+			}
+		}
+		if blocked {
+			continue
+		}
+		target := filepath.Join(cur, parts[len(parts)-1])
+		tst, lerr := os.Lstat(target)
+		if lerr != nil {
+			if !errors.Is(lerr, os.ErrNotExist) {
+				errs = append(errs, lerr)
+			}
+			continue
+		}
+		if tst.IsDir() {
+			continue
+		}
+		if rerr := os.Remove(target); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+			errs = append(errs, rerr)
+			continue
+		}
+		for d := len(parts) - 1; d >= 1; d-- {
+			anc := filepath.Join(append([]string{workDir}, parts[:d]...)...)
+			pruneDirs[anc] = true
+		}
+	}
+
+	if len(pruneDirs) > 0 {
+		dirs := make([]string, 0, len(pruneDirs))
+		for d := range pruneDirs {
+			dirs = append(dirs, d)
+		}
+		sort.Slice(dirs, func(i, j int) bool {
+			di := strings.Count(filepath.ToSlash(dirs[i]), "/")
+			dj := strings.Count(filepath.ToSlash(dirs[j]), "/")
+			if di != dj {
+				return di > dj
+			}
+			return len(dirs[i]) > len(dirs[j])
+		})
+		for _, d := range dirs {
+			dst, lerr := os.Lstat(d)
+			if lerr != nil {
+				if !errors.Is(lerr, os.ErrNotExist) {
+					errs = append(errs, lerr)
+				}
+				continue
+			}
+			if dst.Mode()&os.ModeSymlink != 0 || !dst.IsDir() {
+				continue
+			}
+			remaining, rerr := os.ReadDir(d)
+			if rerr != nil {
+				if !errors.Is(rerr, os.ErrNotExist) {
+					errs = append(errs, rerr)
+				}
+				continue
+			}
+			if len(remaining) == 0 {
+				if derr := os.Remove(d); derr != nil && !errors.Is(derr, os.ErrNotExist) {
+					errs = append(errs, derr)
+				}
+			}
+		}
+	}
+
+	return errors.Join(errs...)
 }
 
-func writeWorkspaceGitExclude(dir string) {
+func escapeGitExcludePattern(rel string) string {
+	var b strings.Builder
+	b.WriteByte('/')
+	for i := 0; i < len(rel); i++ {
+		c := rel[i]
+		switch c {
+		case '\\', '*', '?', '[', ']':
+			b.WriteByte('\\')
+		case ' ':
+			if i == len(rel)-1 {
+				b.WriteByte('\\')
+			}
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
+func writeWorkspaceGitExclude(dir string, extraRelPaths []string) {
 	infoDir := filepath.Join(dir, ".git", "info")
 	if err := os.MkdirAll(infoDir, 0o755); err != nil {
 		return
@@ -734,15 +916,24 @@ func writeWorkspaceGitExclude(dir string) {
 		b.WriteByte('\n')
 	}
 	b.WriteString(".qwen/\n.qwen\n.env\n.env.*\n")
+	for _, rel := range mergeWorkspaceRelPaths(extraRelPaths) {
+		b.WriteString(escapeGitExcludePattern(rel))
+		b.WriteByte('\n')
+	}
 	_ = os.WriteFile(excludePath, []byte(b.String()), 0o644)
 }
 
-func initGitRepo(dir string) {
+func initGitRepo(dir string, extraRelPaths ...string) {
 	runQuiet(dir, "git", "init", "-q")
-	writeWorkspaceGitExclude(dir)
+	cleanExtras := mergeWorkspaceRelPaths(extraRelPaths)
+	writeWorkspaceGitExclude(dir, cleanExtras)
 	runQuiet(dir, "git", "config", "user.name", "lmark")
 	runQuiet(dir, "git", "config", "user.email", "lmark@local")
-	runQuiet(dir, "git", "add", "--", ".", ":(exclude).qwen", ":(exclude).qwen/**", ":(exclude).env", ":(exclude).env.*")
+	addArgs := []string{"add", "--", ".", ":(exclude).qwen", ":(exclude).qwen/**", ":(exclude).env", ":(exclude).env.*"}
+	for _, rel := range cleanExtras {
+		addArgs = append(addArgs, ":(exclude,literal)"+rel)
+	}
+	runQuiet(dir, "git", addArgs...)
 	runQuiet(dir, "git", "commit", "-q", "-m", "lmark: initial workspace", "--allow-empty")
 }
 
@@ -754,15 +945,19 @@ func runQuiet(dir, name string, args ...string) {
 
 // HasWorkspaceChanges returns true if the agent modified or added at least one source/project
 // file relative to the initial starter commit (ignoring install/build artifacts like node_modules,
-// dist, .realism-bench, and package-lock.json).
+// dist, .realism-bench, and package-lock.json, plus workspace-local Qwen config files).
 func HasWorkspaceChanges(workDir string) bool {
 	if _, err := os.Stat(filepath.Join(workDir, ".git")); err != nil {
 		return true // non-git workspace: cannot prove untouched, allow eval
 	}
+	extraIgnored := make(map[string]bool)
+	for _, rel := range harness.QwenWorkspaceLocalConfigRelPaths(workDir) {
+		extraIgnored[rel] = true
+	}
 	isIgnored := func(p string) bool {
 		p = strings.Trim(strings.TrimSpace(p), `"`)
 		p = filepath.ToSlash(p)
-		if p == "" || p == "package-lock.json" || p == ".gitignore" || isWorkspaceDotEnvName(p) {
+		if p == "" || p == "package-lock.json" || p == ".gitignore" || isWorkspaceDotEnvName(p) || extraIgnored[p] {
 			return true
 		}
 		for _, prefix := range []string{"node_modules/", "dist/", ".realism-bench/", ".git/", ".qwen/"} {

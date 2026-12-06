@@ -57,16 +57,50 @@ func writePaneSummaryIfActive(res paneResultSummary) {
 	_ = os.WriteFile(filepath.Join(dir, res.Scene+".json"), raw, 0o644)
 }
 
-func writePaneTelemetryIfActive(sceneID string, tel runner.SuiteChildTelemetry) {
+func writePrivateFileAtomic(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	f, err := os.CreateTemp(dir, ".telemetry-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := f.Name()
+	committed := false
+	defer func() {
+		if !committed {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	committed = true
+	return nil
+}
+
+func writePaneTelemetryIfActive(sceneID string, tel runner.SuiteChildTelemetry) error {
 	dir := strings.TrimSpace(os.Getenv("REALISM_BENCH_SUITE_DIR"))
 	if dir == "" || sceneID == "" {
-		return
+		return nil
 	}
 	raw, err := json.Marshal(tel)
 	if err != nil {
-		return
+		return fmt.Errorf("marshal pane telemetry for %s: %w", sceneID, err)
 	}
-	_ = os.WriteFile(filepath.Join(dir, sceneID+".telemetry.json"), raw, 0o600)
+	if err := writePrivateFileAtomic(filepath.Join(dir, sceneID+".telemetry.json"), raw); err != nil {
+		return fmt.Errorf("write pane telemetry for %s: %w", sceneID, err)
+	}
+	return nil
 }
 
 func readPaneTelemetry(suiteDir, sceneID string) (runner.SuiteChildTelemetry, bool) {
@@ -497,6 +531,8 @@ type parallelChildTelemetryState struct {
 	summary           *paneResultSummary
 	isLocal           bool
 	metricsMatched    bool
+	promptParentOwned bool
+	genParentOwned    bool
 	wallS             float64
 	hasTelemetry      bool
 	telemetry         runner.SuiteChildTelemetry
@@ -520,21 +556,23 @@ func childOutputTokens(c *parallelChildTelemetryState) int64 {
 	return 0
 }
 
-func applyFallbackCounterTokens(meta *runstore.RunMeta, r *paneResultSummary, explicitLocal bool, allocPrompt, allocGen int64, resetExisting bool) {
+func applyFallbackCounterFamilyTokens(meta *runstore.RunMeta, r *paneResultSummary, explicitLocal bool, alloc int64, isGen, resetExisting bool) {
 	if meta == nil || r == nil {
 		return
 	}
-	if !resetExisting && allocPrompt == 0 && allocGen == 0 {
+	if !resetExisting && alloc == 0 {
 		return
 	}
 	if meta.Usage == nil {
-		if allocPrompt == 0 && allocGen == 0 {
-			r.OutputTokens = 0
-			if resetExisting {
-				if meta.Orchestration != nil {
-					meta.Orchestration.EffectiveTokPerSec = 0
+		if alloc == 0 {
+			if isGen {
+				r.OutputTokens = 0
+				if resetExisting {
+					if meta.Orchestration != nil {
+						meta.Orchestration.EffectiveTokPerSec = 0
+					}
+					r.EffectiveTokPerSec = 0
 				}
-				r.EffectiveTokPerSec = 0
 			}
 			return
 		}
@@ -542,71 +580,86 @@ func applyFallbackCounterTokens(meta *runstore.RunMeta, r *paneResultSummary, ex
 	} else if explicitLocal {
 		meta.Usage.IsLocal = true
 	}
-	meta.Usage.InputTokens = allocPrompt
-	meta.Usage.OutputTokens = allocGen
+	if isGen {
+		meta.Usage.OutputTokens = alloc
+	} else {
+		meta.Usage.InputTokens = alloc
+	}
 	meta.Usage.TotalTokens = meta.Usage.InputTokens + meta.Usage.CachedInputTokens + meta.Usage.OutputTokens
-	r.OutputTokens = meta.Usage.OutputTokens
-	if meta.Usage.OutputTokens > 0 && meta.WallSeconds > 0 {
-		if meta.Orchestration == nil {
-			meta.Orchestration = &runstore.OrchestrationInfo{}
+	if isGen {
+		r.OutputTokens = meta.Usage.OutputTokens
+		if meta.Usage.OutputTokens > 0 && meta.WallSeconds > 0 {
+			if meta.Orchestration == nil {
+				meta.Orchestration = &runstore.OrchestrationInfo{}
+			}
+			meta.Orchestration.EffectiveTokPerSec = math.Round((float64(meta.Usage.OutputTokens)/meta.WallSeconds)*10) / 10
+			r.EffectiveTokPerSec = meta.Orchestration.EffectiveTokPerSec
+		} else if resetExisting {
+			if meta.Orchestration != nil {
+				meta.Orchestration.EffectiveTokPerSec = 0
+			}
+			r.EffectiveTokPerSec = 0
 		}
-		meta.Orchestration.EffectiveTokPerSec = math.Round((float64(meta.Usage.OutputTokens)/meta.WallSeconds)*10) / 10
-		r.EffectiveTokPerSec = meta.Orchestration.EffectiveTokPerSec
-	} else if resetExisting {
-		if meta.Orchestration != nil {
-			meta.Orchestration.EffectiveTokPerSec = 0
-		}
-		r.EffectiveTokPerSec = 0
 	}
 }
 
-// attributeCounterCluster attributes a measured Prometheus counter delta (deltaPrompt, deltaGen)
-// across a cluster of children sharing that counter:
+func applyFallbackCounterTokens(meta *runstore.RunMeta, r *paneResultSummary, explicitLocal bool, allocPrompt, allocGen int64, resetExisting bool) {
+	applyFallbackCounterFamilyTokens(meta, r, explicitLocal, allocPrompt, false, resetExisting)
+	applyFallbackCounterFamilyTokens(meta, r, explicitLocal, allocGen, true, resetExisting)
+}
+
+// attributeCounterFamily attributes a single measured Prometheus counter family (prompt when
+// isGen=false, generation when isGen=true) across a cluster of children sharing that counter:
 //  1. Direct-evidence children (with harness/session usage before any /metrics fallback) keep
 //     their direct counts verbatim and reserve them from the measured counter delta.
 //  2. Remaining unattributed tokens (max(0, delta - reserved)) are apportioned strictly across
 //     fallback-eligible children using single-denominator wall-time shares + largest remainder.
-//  3. Returns the exact attributable generated-token total for this cluster (equal to the sum
-//     of every member's resulting OutputTokens).
-func attributeCounterCluster(children []parallelChildTelemetryState, members []int, deltaPrompt, deltaGen int64, explicitLocal, resetFallback bool) int64 {
-	var reservedPrompt, reservedGen int64
+//  3. Returns the exact attributable token total for this family across members.
+func attributeCounterFamily(children []parallelChildTelemetryState, members []int, delta int64, isGen, explicitLocal, resetFallback bool) int64 {
+	var reserved int64
 	var fallbackMembers []int
 	var fallbackWeights []float64
 	for _, idx := range members {
 		c := &children[idx]
 		if c.hasDirect {
-			reservedPrompt += c.directInput + c.directCachedInput
-			reservedGen += c.directOutput
+			if isGen {
+				reserved += c.directOutput
+			} else {
+				reserved += c.directInput + c.directCachedInput
+			}
 			continue
 		}
 		if c.bundle != nil {
 			fallbackMembers = append(fallbackMembers, idx)
 			fallbackWeights = append(fallbackWeights, c.wallS)
-		} else if c.summary != nil && c.summary.OutputTokens > 0 && !c.telemetry.UsedMetricsFallback {
-			reservedGen += c.summary.OutputTokens
+		} else if isGen && c.summary != nil && c.summary.OutputTokens > 0 && !c.telemetry.UsedMetricsFallback {
+			reserved += c.summary.OutputTokens
 		}
 	}
-	remPrompt := deltaPrompt - reservedPrompt
-	if remPrompt < 0 {
-		remPrompt = 0
-	}
-	remGen := deltaGen - reservedGen
-	if remGen < 0 {
-		remGen = 0
+	rem := delta - reserved
+	if rem < 0 {
+		rem = 0
 	}
 	if len(fallbackMembers) == 0 {
-		return reservedGen
+		return reserved
 	}
 	shares := computeApportionmentShares(fallbackWeights)
-	pSplit := apportionLargestRemainder(remPrompt, shares)
-	gSplit := apportionLargestRemainder(remGen, shares)
-	var allocGenSum int64
+	split := apportionLargestRemainder(rem, shares)
+	var allocSum int64
 	for k, idx := range fallbackMembers {
 		c := &children[idx]
-		applyFallbackCounterTokens(&c.bundle.Meta, c.summary, explicitLocal, pSplit[k], gSplit[k], resetFallback)
-		allocGenSum += gSplit[k]
+		applyFallbackCounterFamilyTokens(&c.bundle.Meta, c.summary, explicitLocal, split[k], isGen, resetFallback)
+		allocSum += split[k]
 	}
-	return reservedGen + allocGenSum
+	return reserved + allocSum
+}
+
+// attributeCounterCluster attributes a measured Prometheus counter delta (deltaPrompt, deltaGen)
+// across a cluster of children sharing that counter and returns the exact attributable
+// generated-token total for this cluster.
+func attributeCounterCluster(children []parallelChildTelemetryState, members []int, deltaPrompt, deltaGen int64, explicitLocal, resetFallback bool) int64 {
+	attributeCounterFamily(children, members, deltaPrompt, false, explicitLocal, resetFallback)
+	return attributeCounterFamily(children, members, deltaGen, true, explicitLocal, resetFallback)
 }
 
 type clusterCounterObs struct {
@@ -1067,7 +1120,9 @@ func deduplicateIndependentCounterClusters(children []parallelChildTelemetryStat
 	)
 	for i := range children {
 		c := &children[i]
-		if c.summary == nil || c.summary.RunID == "" || !c.isLocal || c.metricsMatched {
+		promptOwned := c.metricsMatched || c.promptParentOwned
+		genOwned := c.metricsMatched || c.genParentOwned
+		if c.summary == nil || c.summary.RunID == "" || !c.isLocal || (promptOwned && genOwned) {
 			continue
 		}
 		cfgID := runner.NormalizeMetricsSourceID(c.telemetry.MetricsSourceID)
@@ -1143,9 +1198,24 @@ func deduplicateIndependentCounterClusters(children []parallelChildTelemetryStat
 				}
 				return cluster[a] < cluster[b]
 			})
-			clusterDeltaPrompt := collectClusterSeriesDelta(children, cluster, false)
-			clusterDeltaGen := collectClusterSeriesDelta(children, cluster, true)
-			totalGen += attributeCounterCluster(children, cluster, clusterDeltaPrompt, clusterDeltaGen, explicitLocal, true)
+			var promptMembers, genMembers []int
+			for _, idx := range cluster {
+				c := &children[idx]
+				if !c.metricsMatched && !c.promptParentOwned {
+					promptMembers = append(promptMembers, idx)
+				}
+				if !c.metricsMatched && !c.genParentOwned {
+					genMembers = append(genMembers, idx)
+				}
+			}
+			if len(promptMembers) > 0 {
+				clusterDeltaPrompt := collectClusterSeriesDelta(children, promptMembers, false)
+				attributeCounterFamily(children, promptMembers, clusterDeltaPrompt, false, explicitLocal, true)
+			}
+			if len(genMembers) > 0 {
+				clusterDeltaGen := collectClusterSeriesDelta(children, genMembers, true)
+				totalGen += attributeCounterFamily(children, genMembers, clusterDeltaGen, true, explicitLocal, true)
+			}
 		}
 	}
 
@@ -1432,7 +1502,6 @@ func RunHeadlessParallelSuite(ctx context.Context, sceneIDs []string, opts Suite
 	var sumSceneWallS float64
 	var localIndices []int
 	var localWeights []float64
-	var matchedIndices []int
 	var localCount int
 	var remoteHarnessOutTokens int64
 	for i, r := range results {
@@ -1476,6 +1545,8 @@ func RunHeadlessParallelSuite(ctx context.Context, sceneIDs []string, opts Suite
 		metricsMatched := isLocal && (explicitMetrics || (hasTel && tel.SuiteMetricsMatched))
 		childInfo[i].isLocal = isLocal
 		childInfo[i].metricsMatched = metricsMatched
+		childInfo[i].promptParentOwned = metricsMatched
+		childInfo[i].genParentOwned = metricsMatched
 		childInfo[i].wallS = wallS
 		if isLocal {
 			localCount++
@@ -1483,19 +1554,17 @@ func RunHeadlessParallelSuite(ctx context.Context, sceneIDs []string, opts Suite
 				localIndices = append(localIndices, i)
 				localWeights = append(localWeights, wallS)
 			}
-			if metricsMatched {
-				matchedIndices = append(matchedIndices, i)
-			}
 		} else {
 			remoteHarnessOutTokens += childOutputTokens(&childInfo[i])
 		}
 	}
-	var deltaPrompt, deltaGen int64
-	if dp, ok := runner.ComputeSnapshotFamilyDelta(metricsBefore, metricsAfter, false); ok && dp > 0 {
-		deltaPrompt = dp
+	parentPromptDelta, parentPromptOK := runner.ComputeSnapshotFamilyDelta(metricsBefore, metricsAfter, false)
+	if !parentPromptOK || parentPromptDelta < 0 {
+		parentPromptDelta = 0
 	}
-	if dg, ok := runner.ComputeSnapshotFamilyDelta(metricsBefore, metricsAfter, true); ok && dg > 0 {
-		deltaGen = dg
+	parentGenDelta, parentGenOK := runner.ComputeSnapshotFamilyDelta(metricsBefore, metricsAfter, true)
+	if !parentGenOK || parentGenDelta < 0 {
+		parentGenDelta = 0
 	}
 
 	energyAlloc := make([]int64, len(results))
@@ -1508,10 +1577,11 @@ func RunHeadlessParallelSuite(ctx context.Context, sceneIDs []string, opts Suite
 		}
 	}
 
-	// Check parent-vs-child alias convergence: if parent's own rig scrapes converged to a single
-	// consistent effective source ID, merge any unmatched local child whose observed effective
-	// source ID matches parent's effective source ID (and did not self-rotate) into parent's
-	// matched cluster so aliased parent/child URLs pointing to the same exporter never double-count.
+	// Check parent-vs-child alias convergence per counter family: if parent's own rig scrapes
+	// converged to a single consistent effective source ID, claim only the counter families that
+	// parent actually observed (parentPromptOK / parentGenOK) for converged children so aliased
+	// URLs never double-count while preserving valid child observations for any family missing
+	// from parent's scrapes.
 	parentBeforeEffID := ""
 	if metricsBefore.OK {
 		parentBeforeEffID = runner.NormalizeMetricsSourceID(metricsBefore.EffectiveSourceID)
@@ -1520,7 +1590,9 @@ func RunHeadlessParallelSuite(ctx context.Context, sceneIDs []string, opts Suite
 	if metricsAfter.OK {
 		parentAfterEffID = runner.NormalizeMetricsSourceID(metricsAfter.EffectiveSourceID)
 	}
-	if parentBeforeEffID != "" && parentBeforeEffID == parentAfterEffID {
+	if parentBeforeEffID != "" && parentBeforeEffID == parentAfterEffID && (parentPromptOK || parentGenOK) {
+		var convergedIndices []int
+		convergedSet := map[int]bool{}
 		mergedCfgIDs := map[string]bool{}
 		for i := range childInfo {
 			c := &childInfo[i]
@@ -1532,8 +1604,8 @@ func RunHeadlessParallelSuite(ctx context.Context, sceneIDs []string, opts Suite
 			}
 			bEff, aEff := childObservedEffectiveIDs(c.telemetry)
 			if bEff == parentBeforeEffID || aEff == parentBeforeEffID {
-				c.metricsMatched = true
-				matchedIndices = append(matchedIndices, i)
+				convergedSet[i] = true
+				convergedIndices = append(convergedIndices, i)
 				if cfgID := runner.NormalizeMetricsSourceID(c.telemetry.MetricsSourceID); cfgID != "" {
 					mergedCfgIDs[cfgID] = true
 				}
@@ -1542,7 +1614,7 @@ func RunHeadlessParallelSuite(ctx context.Context, sceneIDs []string, opts Suite
 		if len(mergedCfgIDs) > 0 {
 			for i := range childInfo {
 				c := &childInfo[i]
-				if c.summary == nil || c.summary.RunID == "" || !c.isLocal || c.metricsMatched || !c.hasTelemetry {
+				if convergedSet[i] || c.summary == nil || c.summary.RunID == "" || !c.isLocal || c.metricsMatched || !c.hasTelemetry {
 					continue
 				}
 				bEff, aEff := childObservedEffectiveIDs(c.telemetry)
@@ -1550,10 +1622,28 @@ func RunHeadlessParallelSuite(ctx context.Context, sceneIDs []string, opts Suite
 					continue
 				}
 				if cfgID := runner.NormalizeMetricsSourceID(c.telemetry.MetricsSourceID); cfgID != "" && mergedCfgIDs[cfgID] {
-					c.metricsMatched = true
-					matchedIndices = append(matchedIndices, i)
+					convergedSet[i] = true
+					convergedIndices = append(convergedIndices, i)
 				}
 			}
+		}
+		for _, idx := range convergedIndices {
+			if parentPromptOK {
+				childInfo[idx].promptParentOwned = true
+			}
+			if parentGenOK {
+				childInfo[idx].genParentOwned = true
+			}
+		}
+	}
+
+	var parentPromptMembers, parentGenMembers []int
+	for i := range childInfo {
+		if childInfo[i].promptParentOwned {
+			parentPromptMembers = append(parentPromptMembers, i)
+		}
+		if childInfo[i].genParentOwned {
+			parentGenMembers = append(parentGenMembers, i)
 		}
 	}
 
@@ -1565,12 +1655,16 @@ func RunHeadlessParallelSuite(ctx context.Context, sceneIDs []string, opts Suite
 		backfillParallelSuiteBundle(&childInfo[i].bundle.Meta, r, suiteID, conc, codingWallS, explicitLocal, childInfo[i].metricsMatched, suiteEnergy, energyAlloc[i], 0, 0)
 	}
 
-	// Step 2: Attribute parent counter delta across parent-matched children (reserving direct
-	// harness usage first, and resetting any fallback tokens on alias-merged children), then
-	// deduplicate/re-attribute overlapping independent-counter clusters.
+	// Step 2: Attribute parent counter delta per family across parent-owned children (reserving
+	// direct harness usage first, and resetting any fallback tokens on alias-converged children
+	// only for families parent observed), then deduplicate/re-attribute overlapping independent
+	// counter clusters for any remaining unowned families.
+	if len(parentPromptMembers) > 0 {
+		attributeCounterFamily(childInfo, parentPromptMembers, parentPromptDelta, false, explicitLocal, true)
+	}
 	var matchedGen int64
-	if len(matchedIndices) > 0 {
-		matchedGen = attributeCounterCluster(childInfo, matchedIndices, deltaPrompt, deltaGen, explicitLocal, true)
+	if len(parentGenMembers) > 0 {
+		matchedGen = attributeCounterFamily(childInfo, parentGenMembers, parentGenDelta, true, explicitLocal, true)
 	}
 	unmatchedLocalGen := deduplicateIndependentCounterClusters(childInfo, explicitLocal)
 
