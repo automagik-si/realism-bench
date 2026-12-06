@@ -155,7 +155,8 @@ func publicBundle(b *runstore.RunBundle) *runstore.RunBundle {
 	cp.Meta = runstore.SanitizeMetaForPublic(cp.Meta)
 	cp.Meta.ID = pubID
 	cp.Meta.PublicID = ""
-	cp.Meta.ModelAliases = nil // internal comparison identities only
+	cp.Meta.ModelAliases = nil  // internal comparison identities only
+	cp.Meta.ProducingRoute = "" // internal routing metadata only
 	if cp.Eval != nil {
 		ev := *cp.Eval
 		ev.RunID = pubID
@@ -2928,7 +2929,10 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 	if meta.SuiteVersion == "" {
 		meta.SuiteVersion = "1.0"
 	}
-	meta.ModelAliases = nil // only the server derives comparison aliases
+	// Only the server derives comparison aliases and the producing route, from the
+	// transmitted model (and recipe) alone.
+	meta.ModelAliases = nil
+	meta.ProducingRoute = meta.Model
 	rawMeta := meta
 	meta = runstore.SanitizeMetaForPublic(meta)
 	meta.PublicID = "" // only the server pins a public alias
@@ -3070,22 +3074,31 @@ func decodeJudgeReport(r io.Reader) (runstore.JudgeReport, error) {
 	return jr, nil
 }
 
-// validateJudgeReport checks a judge report before it is stored against a run: overall must be a
-// finite score in [0, 100], judge_model must identify a concrete model, and the judge must not
-// be the model that produced the run (compared on canonical name and leaf, ignoring case and
-// effort suffixes) under any of the run's identities: its public model, stored model, recipe
-// model and server-recorded aliases. judge_harness stays optional.
-func validateJudgeReport(jr runstore.JudgeReport, meta runstore.RunMeta) error {
+// validateJudgeReportShape runs the checks that need no stored run: overall must be a finite
+// score in [0, 100] and judge_model must identify a concrete model.
+func validateJudgeReportShape(jr runstore.JudgeReport) error {
 	if math.IsNaN(jr.Overall) || math.IsInf(jr.Overall, 0) || jr.Overall < 0 || jr.Overall > 100 {
 		return fmt.Errorf("judge report overall must be a number in [0, 100]")
 	}
 	if jr.JudgeModel == "" {
 		return fmt.Errorf("judge report must include judge_model")
 	}
-	judgeKeys := judgeModelKeys(jr.JudgeModel)
-	if len(judgeKeys) == 0 {
+	if len(judgeModelKeys(jr.JudgeModel)) == 0 {
 		return fmt.Errorf("judge_model must identify a concrete model")
 	}
+	return nil
+}
+
+// validateJudgeReport checks a judge report before it is stored against a run: overall must be a
+// finite score in [0, 100], judge_model must identify a concrete model, and the judge must not
+// be the model that produced the run (compared on canonical name and leaf, ignoring case and
+// effort suffixes) under any of the run's identities: its public model, stored model, recipe
+// model, producing route and server-recorded aliases. judge_harness stays optional.
+func validateJudgeReport(jr runstore.JudgeReport, meta runstore.RunMeta) error {
+	if err := validateJudgeReportShape(jr); err != nil {
+		return err
+	}
+	judgeKeys := judgeModelKeys(jr.JudgeModel)
 	runKeys := map[string]bool{}
 	add := func(keys []string) {
 		for _, k := range keys {
@@ -3099,6 +3112,9 @@ func validateJudgeReport(jr runstore.JudgeReport, meta runstore.RunMeta) error {
 	}
 	for _, alias := range meta.ModelAliases {
 		add(judgeModelKeys(alias))
+	}
+	if strings.TrimSpace(meta.ProducingRoute) != "" {
+		add(judgeModelKeys(meta.ProducingRoute))
 	}
 	for _, k := range judgeKeys {
 		if runKeys[k] {
@@ -3133,13 +3149,8 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, "invalid recipe JSON: "+err.Error())
 			return
 		}
-		s.patchMu.Lock()
-		defer s.patchMu.Unlock()
-		b, err := s.loadRun(runID)
-		if err != nil {
-			writeErr(w, http.StatusNotFound, err.Error())
-			return
-		}
+		// Decoding and stateless checks also run before the lock, which only guards the
+		// load-validate-save sequence against the stored run.
 		var rec runstore.RecipeInfo
 		if err := json.NewDecoder(bytes.NewReader(body)).Decode(&rec); err != nil {
 			writeErr(w, http.StatusBadRequest, "invalid recipe JSON: "+err.Error())
@@ -3147,6 +3158,13 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 		}
 		if strings.TrimSpace(rec.ID) == "" && strings.TrimSpace(rec.Badge) == "" && strings.TrimSpace(rec.Engine) == "" {
 			writeErr(w, http.StatusBadRequest, "recipe must include id, badge, or engine")
+			return
+		}
+		s.patchMu.Lock()
+		defer s.patchMu.Unlock()
+		b, err := s.loadRun(runID)
+		if err != nil {
+			writeErr(w, http.StatusNotFound, err.Error())
 			return
 		}
 		// Pin the alias the run is published under before replacing the recipe: the
@@ -3202,16 +3220,22 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, "invalid judge JSON: "+err.Error())
 			return
 		}
+		// Decoding and the run-independent checks also run before the lock, which only
+		// guards the load-validate-save sequence against the stored run.
+		jr, err := decodeJudgeReport(bytes.NewReader(body))
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if err := validateJudgeReportShape(jr); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		s.patchMu.Lock()
 		defer s.patchMu.Unlock()
 		b, err := s.loadRun(runID)
 		if err != nil {
 			writeErr(w, http.StatusNotFound, err.Error())
-			return
-		}
-		jr, err := decodeJudgeReport(bytes.NewReader(body))
-		if err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		if err := validateJudgeReport(jr, b.Meta); err != nil {

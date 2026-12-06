@@ -3472,6 +3472,91 @@ func TestRunnerToClientSubmitPreservesProducingRoute(t *testing.T) {
 	}
 }
 
+// TestRunnerToClientSubmitKeepsProducingRouteAfterRecipeReplacement produces a run through
+// "local/alex-swarm" with recipe model Qwen/Qwen4, then replaces the recipe with Qwen/Updated as
+// submit --recipe does before uploading. Sorted aliases would now start with Qwen/Qwen4, but the
+// client must still send the producing route, so the server refuses a judge naming it on POST
+// and on a later PATCH /judge, while the public run omits the internal routing metadata.
+func TestRunnerToClientSubmitKeepsProducingRouteAfterRecipeReplacement(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	src, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	bundle, err := runner.Execute(context.Background(), src, runner.RunRequest{
+		Task:        tasks.Task{ID: "r-rain-window", Prompt: "build a scene", SuiteVersion: "2.0"},
+		User:        "tester",
+		Harness:     "custom",
+		Model:       "local/alex-swarm",
+		Recipe:      &runstore.RecipeInfo{ID: "qwen4/5090", Model: "Qwen/Qwen4"},
+		CustomCmd:   `echo '<canvas></canvas>' > index.html`,
+		DisableHUD:  true,
+		SkipPower:   true,
+		SkipMetrics: true,
+	})
+	if err != nil {
+		t.Fatalf("runner.Execute: %v", err)
+	}
+	if bundle.Meta.ProducingRoute != "local/alex-swarm" {
+		t.Fatalf("runner producing route = %q", bundle.Meta.ProducingRoute)
+	}
+	// submit --recipe replaces the local recipe before upload.
+	bundle.Meta.Recipe = &runstore.RecipeInfo{ID: "qwen-updated/5090", Model: "Qwen/Updated"}
+
+	dst, ts := judgeTestServer(t)
+	noChunk := http.NewServeMux()
+	noChunk.HandleFunc("/api/v1/health", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+	srv := server.New(server.Options{Store: dst, AllowSubmit: true})
+	t.Cleanup(srv.Close)
+	noChunk.Handle("/", srv.Handler())
+	monoTS := httptest.NewServer(noChunk)
+	t.Cleanup(monoTS.Close)
+
+	for path, url := range map[string]string{"chunked": ts.URL, "multipart": monoTS.URL} {
+		t.Run(path, func(t *testing.T) {
+			before := countRunDirs(t, dst)
+			selfJudged := bundle
+			selfJudged.Judge = &runstore.JudgeReport{JudgeModel: "local/alex-swarm", Overall: 95, Summary: "mine"}
+			if _, err := client.Submit(url, "", selfJudged); err == nil || !strings.Contains(err.Error(), "HTTP 400") || !strings.Contains(err.Error(), "independent") {
+				t.Fatalf("self-judged submit: err=%v, want HTTP 400 independent", err)
+			}
+			if n := countRunDirs(t, dst); n != before {
+				t.Fatalf("refused submission created %d run directories", n-before)
+			}
+
+			res, err := client.Submit(url, "", bundle)
+			if err != nil || !res.OK || res.RunID == "" {
+				t.Fatalf("submit: err=%v res=%+v", err, res)
+			}
+			got, err := dst.Load(res.RunID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			hasRoute := false
+			for _, a := range got.Meta.ModelAliases {
+				hasRoute = hasRoute || a == "local/alex-swarm"
+			}
+			if got.Meta.Model != "Qwen/Updated" || !hasRoute || got.Meta.ProducingRoute != "local/alex-swarm" || !got.Meta.IsLocal {
+				t.Fatalf("stored model=%q aliases=%v producing_route=%q local=%v", got.Meta.Model, got.Meta.ModelAliases, got.Meta.ProducingRoute, got.Meta.IsLocal)
+			}
+			code, body := httpDo(t, http.MethodPatch, url+"/api/v1/submissions/"+res.RunID+"/judge", `{"judge_model":"local/alex-swarm","overall":90,"summary":"mine"}`)
+			if code != http.StatusBadRequest || !strings.Contains(string(body), "independent") {
+				t.Fatalf("PATCH judge local/alex-swarm: status=%d body=%s, want 400", code, body)
+			}
+			code, body = httpDo(t, http.MethodGet, url+"/api/v1/runs/"+res.RunID, "")
+			if code != http.StatusOK {
+				t.Fatalf("GET run: status=%d body=%s", code, body)
+			}
+			if strings.Contains(string(body), "producing_route") || strings.Contains(string(body), "model_aliases") || strings.Contains(string(body), "alex-swarm") {
+				t.Fatalf("public run exposes routing metadata: %s", body)
+			}
+		})
+	}
+}
+
 // patchResult is one concurrent PATCH response.
 type patchResult struct {
 	code int

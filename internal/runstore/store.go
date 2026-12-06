@@ -133,6 +133,12 @@ type RunMeta struct {
 	// by (e.g. the submitted route before a recipe's declared model replaced it). They exist
 	// only to keep judge-independence checks complete and are never exposed publicly.
 	ModelAliases []string `json:"model_aliases,omitempty"`
+	// ProducingRoute is the host-neutral model route the run was produced through (e.g.
+	// "local/alex-swarm" serving a recipe's declared weights). Unlike ModelAliases, which is a
+	// sorted history, it names that one route, so it survives a later recipe replacement
+	// (submit --recipe) and the client can upload it as the run's model. It is internal routing
+	// metadata: the server derives its own and never exposes it publicly.
+	ProducingRoute string `json:"producing_route,omitempty"`
 }
 
 var knownPublicModelPrefixes = map[string]bool{
@@ -263,6 +269,9 @@ func (m RunMeta) isLocalMeta() bool {
 	if m.Recipe != nil && modelHintsLocal(m.Recipe.Model) {
 		return true
 	}
+	if modelHintsLocal(m.ProducingRoute) {
+		return true
+	}
 	if m.Energy != nil && m.Energy.EnergyWh > 0 {
 		return true
 	}
@@ -281,7 +290,8 @@ func (m RunMeta) PublicModel() string {
 // private local host aliases are stripped from Model and the recipe's declared model, and local
 // CLI invocations are omitted from Command. When an attached recipe's model replaces the
 // submitted route, the route's host-neutral form is kept in ModelAliases (sorted, without
-// duplicates) so judge-independence checks still see it. It is idempotent on the whole struct:
+// duplicates) so judge-independence checks still see it; so is ProducingRoute (canonicalized in
+// place) when it differs from the final model. It is idempotent on the whole struct:
 // SanitizeMetaForPublic(SanitizeMetaForPublic(m)) == SanitizeMetaForPublic(m). Locality is
 // resolved once from every signal (including hints the rewrite would reveal) and persisted, and
 // CanonicalModel is idempotent for a fixed locality.
@@ -289,10 +299,20 @@ func SanitizeMetaForPublic(m RunMeta) RunMeta {
 	isLocal := m.isLocalMeta()
 	m.IsLocal = isLocal
 	final := CanonicalModel(m.Model, m.Recipe, isLocal)
+	if strings.TrimSpace(m.ProducingRoute) == "" {
+		m.ProducingRoute = ""
+	} else if m.ProducingRoute = CanonicalModel(m.ProducingRoute, nil, isLocal); m.ProducingRoute == "default" {
+		m.ProducingRoute = ""
+	}
+	var extra []string
 	if orig := CanonicalModel(m.Model, nil, isLocal); orig != "" && orig != "default" && orig != final {
-		m.ModelAliases = AddModelAliases(m.ModelAliases, orig)
-	} else if len(m.ModelAliases) > 0 {
-		m.ModelAliases = AddModelAliases(m.ModelAliases)
+		extra = append(extra, orig)
+	}
+	if m.ProducingRoute != "" && m.ProducingRoute != final {
+		extra = append(extra, m.ProducingRoute)
+	}
+	if len(extra) > 0 || len(m.ModelAliases) > 0 {
+		m.ModelAliases = AddModelAliases(m.ModelAliases, extra...)
 	}
 	m.Model = final
 	m.Recipe = SanitizeRecipeForPublic(m.Recipe, isLocal)
@@ -664,8 +684,15 @@ func (s *Store) NewRunDir(taskID, harnessID, model string) (string, string, erro
 	slug := baseSlug
 	dir := filepath.Join(s.RunsDir(), taskID, slug)
 	for i := 2; ; i++ {
-		if _, err := os.Stat(dir); os.IsNotExist(err) {
+		free, err := runSlotFree(dir)
+		if err != nil {
+			return "", "", err
+		}
+		if free {
 			break
+		}
+		if i > maxRunSlugSuffix {
+			return "", "", fmt.Errorf("no free run directory for %s/%s", taskID, baseSlug)
 		}
 		slug = fmt.Sprintf("%s-%d", baseSlug, i)
 		dir = filepath.Join(s.RunsDir(), taskID, slug)
@@ -677,6 +704,23 @@ func (s *Store) NewRunDir(taskID, harnessID, model string) (string, string, erro
 		}
 	}
 	return runID, dir, nil
+}
+
+// maxRunSlugSuffix bounds the numeric suffixes tried for a run directory name.
+const maxRunSlugSuffix = 10000
+
+// runSlotFree reports whether nothing exists at dir: false for a confirmed name collision, true
+// when the lookup says it does not exist. Any other lookup error (permission denied, a task
+// path that is not a directory) is returned, since a different suffix cannot fix it.
+func runSlotFree(dir string) (bool, error) {
+	_, err := os.Lstat(dir)
+	if err == nil {
+		return false, nil
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return true, nil
+	}
+	return false, err
 }
 
 // StagingDir is the private folder under the store root (outside RunsDir) where a run lives
@@ -711,7 +755,13 @@ func (s *Store) ReserveStagingRunDir(taskID, harnessID, model string) (runID, st
 	slug := baseSlug
 	for i := 2; ; i++ {
 		finalDir = filepath.Join(s.RunsDir(), taskID, slug)
-		if _, lerr := os.Lstat(finalDir); errors.Is(lerr, os.ErrNotExist) {
+		free, lerr := runSlotFree(finalDir)
+		if lerr != nil {
+			return "", "", "", lerr
+		}
+		if free {
+			// Mkdir is the atomic claim on the staging slot: ErrExist is a collision with
+			// another staged run, any other error is returned as is.
 			stageDir = filepath.Join(stageTask, slug)
 			merr := os.Mkdir(stageDir, 0o700)
 			if merr == nil {
@@ -720,6 +770,9 @@ func (s *Store) ReserveStagingRunDir(taskID, harnessID, model string) (runID, st
 			if !errors.Is(merr, os.ErrExist) {
 				return "", "", "", merr
 			}
+		}
+		if i > maxRunSlugSuffix {
+			return "", "", "", fmt.Errorf("no free run directory for %s/%s", taskID, baseSlug)
 		}
 		slug = fmt.Sprintf("%s-%d", baseSlug, i)
 	}
@@ -761,29 +814,31 @@ func isValidStoreDir(path string) bool {
 	return err == nil && fi.Mode().IsDir() && fi.Mode()&os.ModeSymlink == 0
 }
 
-// isStoreEntryName reports whether name may be a task or run folder: non-empty and not
-// dot-prefixed (dot names hold quarantines, staging and other private state).
+// isStoreEntryName is the one component-validity rule for task and run folders, shared by
+// RunDir, Load and List: non-empty, not "." or "..", not dot-prefixed (dot names hold
+// quarantines, staging and other private state), free of "/", "\" and NUL, and without
+// surrounding whitespace (RunDir trims a run ID, so such a folder could never be looked up).
+// Internal dots, including "..", are allowed in a name: only a whole ".." component is a
+// path traversal.
 func isStoreEntryName(name string) bool {
-	return name != "" && !strings.HasPrefix(name, ".")
+	return name != "" && name != "." && name != ".." && !strings.HasPrefix(name, ".") &&
+		!strings.ContainsAny(name, "/\\\x00") && strings.TrimSpace(name) == name
 }
 
 // RunDir resolves a run ID to its directory. A run ID names a run root: "<task>/<run>" (two
-// segments) or a single segment matched against stored IDs. Empty, "." or ".."-bearing segments,
-// dot-prefixed segments (such as a run's .quarantine-* folder) and deeper paths are refused, so
+// segments) or a single segment matched against stored IDs. Each segment must pass
+// isStoreEntryName, the rule List applies: empty, "." or ".." segments, dot-prefixed segments (such as a run's .quarantine-* folder) and deeper paths are refused, so
 // nothing nested inside a run directory can be loaded as a run. The task and run folders must be
 // real directories (not symlinks), the same rule List applies, so a direct lookup and an
 // abbreviated one (which goes through List) resolve the same set of runs.
 func (s *Store) RunDir(runID string) (string, error) {
 	runID = strings.Trim(filepath.ToSlash(strings.TrimSpace(runID)), "/")
-	if runID == "" || strings.Contains(runID, "..") {
-		return "", fmt.Errorf("invalid run ID %q", runID)
-	}
 	segs := strings.Split(runID, "/")
 	if len(segs) > 2 {
 		return "", fmt.Errorf("invalid run ID %q", runID)
 	}
 	for _, seg := range segs {
-		if seg == "" || strings.HasPrefix(seg, ".") || strings.TrimSpace(seg) != seg {
+		if !isStoreEntryName(seg) {
 			return "", fmt.Errorf("invalid run ID %q", runID)
 		}
 	}
@@ -1005,7 +1060,28 @@ func cleanSlug(s string) string {
 			b.WriteByte('-')
 		}
 	}
-	res := strings.Trim(b.String(), "-.")
+	// Collapse every run of dots into "-" so a minted slug never contains "..", while single
+	// dots (as in "gpt-6.2-sol") are kept. The builder only holds ASCII at this point.
+	raw := b.String()
+	var c strings.Builder
+	for i := 0; i < len(raw); {
+		if raw[i] != '.' {
+			c.WriteByte(raw[i])
+			i++
+			continue
+		}
+		j := i
+		for j < len(raw) && raw[j] == '.' {
+			j++
+		}
+		if j-i > 1 {
+			c.WriteByte('-')
+		} else {
+			c.WriteByte('.')
+		}
+		i = j
+	}
+	res := strings.Trim(c.String(), "-.")
 	if len(res) > 36 {
 		res = res[:36]
 	}

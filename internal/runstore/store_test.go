@@ -1,11 +1,13 @@
 package runstore
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestCanonicalModelStripsPrivateHostPrefixes(t *testing.T) {
@@ -361,38 +363,55 @@ func TestSanitizeMetaForPublicWholeStructFixedPoint(t *testing.T) {
 		func(m *RunMeta) { m.Usage = &UsageInfo{IsLocal: true} },
 		func(m *RunMeta) { m.Energy = &EnergyInfo{EnergyWh: 1} },
 	}
+	// Every case runs with ProducingRoute unset and set to local, host-bearing, blank, default
+	// and cloud routes, so the producing route never breaks the fixed point.
+	routes := []string{"", "local/alex-swarm", "test-rack/local/Weights", "test-rack/alex-swarm", "  ", "default", "openai/gpt-6"}
 	n := 0
 	for _, model := range models {
 		for _, rec := range recipes {
 			for _, ev := range evidence {
-				m := RunMeta{ID: "r1", User: "alice", Harness: "omp", Model: model, Effort: "high", Command: "secret"}
-				if rec != nil {
-					rc := *rec
-					m.Recipe = &rc
+				for _, route := range routes {
+					m := RunMeta{ID: "r1", User: "alice", Harness: "omp", Model: model, Effort: "high", Command: "secret", ProducingRoute: route}
+					if rec != nil {
+						rc := *rec
+						m.Recipe = &rc
+					}
+					ev(&m)
+					once := SanitizeMetaForPublic(m)
+					twice := SanitizeMetaForPublic(once)
+					if !reflect.DeepEqual(once, twice) {
+						t.Fatalf("model=%q recipe=%+v: not a fixed point:\n once=%+v\ntwice=%+v", model, rec, once, twice)
+					}
+					// A pinned public ID survives sanitizing unchanged and keeps the fixed point.
+					pinned := m
+					pinned.PublicID = "t/20261101-101010_omp_run-0123456789"
+					ponce := SanitizeMetaForPublic(pinned)
+					if ptwice := SanitizeMetaForPublic(ponce); !reflect.DeepEqual(ponce, ptwice) || ponce.PublicID != pinned.PublicID {
+						t.Fatalf("model=%q recipe=%+v: pinned not a fixed point:\n once=%+v\ntwice=%+v", model, rec, ponce, ptwice)
+					}
+					if ponce.PublicID = ""; !reflect.DeepEqual(ponce, once) {
+						t.Fatalf("model=%q recipe=%+v: pin changed sanitizing:\n pinned=%+v\nunpinned=%+v", model, rec, ponce, once)
+					}
+					if m.SystemKey() != once.SystemKey() || m.PublicModel() != once.Model {
+						t.Fatalf("model=%q recipe=%+v: key raw=%q once=%q, public raw=%q once=%q", model, rec, m.SystemKey(), once.SystemKey(), m.PublicModel(), once.Model)
+					}
+					if once.IsLocal && strings.Contains(once.Model, "test-rack") {
+						t.Fatalf("model=%q recipe=%+v: local public model leaks host: %q", model, rec, once.Model)
+					}
+					if once.ProducingRoute != "" {
+						inAliases := false
+						for _, a := range once.ModelAliases {
+							inAliases = inAliases || a == once.ProducingRoute
+						}
+						if once.ProducingRoute == "default" || (once.ProducingRoute != once.Model && !inAliases) ||
+							(once.IsLocal && strings.Contains(once.ProducingRoute, "test-rack")) {
+							t.Fatalf("model=%q recipe=%+v route=%q: producing_route=%q model=%q aliases=%v", model, rec, route, once.ProducingRoute, once.Model, once.ModelAliases)
+						}
+					} else if strings.TrimSpace(route) != "" && route != "default" {
+						t.Fatalf("model=%q recipe=%+v route=%q: producing route dropped", model, rec, route)
+					}
+					n++
 				}
-				ev(&m)
-				once := SanitizeMetaForPublic(m)
-				twice := SanitizeMetaForPublic(once)
-				if !reflect.DeepEqual(once, twice) {
-					t.Fatalf("model=%q recipe=%+v: not a fixed point:\n once=%+v\ntwice=%+v", model, rec, once, twice)
-				}
-				// A pinned public ID survives sanitizing unchanged and keeps the fixed point.
-				pinned := m
-				pinned.PublicID = "t/20261101-101010_omp_run-0123456789"
-				ponce := SanitizeMetaForPublic(pinned)
-				if ptwice := SanitizeMetaForPublic(ponce); !reflect.DeepEqual(ponce, ptwice) || ponce.PublicID != pinned.PublicID {
-					t.Fatalf("model=%q recipe=%+v: pinned not a fixed point:\n once=%+v\ntwice=%+v", model, rec, ponce, ptwice)
-				}
-				if ponce.PublicID = ""; !reflect.DeepEqual(ponce, once) {
-					t.Fatalf("model=%q recipe=%+v: pin changed sanitizing:\n pinned=%+v\nunpinned=%+v", model, rec, ponce, once)
-				}
-				if m.SystemKey() != once.SystemKey() || m.PublicModel() != once.Model {
-					t.Fatalf("model=%q recipe=%+v: key raw=%q once=%q, public raw=%q once=%q", model, rec, m.SystemKey(), once.SystemKey(), m.PublicModel(), once.Model)
-				}
-				if once.IsLocal && strings.Contains(once.Model, "test-rack") {
-					t.Fatalf("model=%q recipe=%+v: local public model leaks host: %q", model, rec, once.Model)
-				}
-				n++
 			}
 		}
 	}
@@ -685,6 +704,166 @@ func TestLoadAndListRefuseSymlinkedAndDotDirs(t *testing.T) {
 		if b, err := st.Load(id); err == nil {
 			t.Fatalf("Load(%q) = %+v (dir %s), want refusal", id, b.Meta, b.Dir)
 		}
+	}
+}
+
+// TestStoreEntryNameRule pins the one component-validity rule RunDir, Load and List share.
+func TestStoreEntryNameRule(t *testing.T) {
+	for name, want := range map[string]bool{
+		"version..two": true, "20261206-000000_manual_version..two": true, "gpt-6.2-sol": true, "r-rain-window": true,
+		"": false, ".": false, "..": false, ".hidden": false, "a/../b": false, "a/b": false, `a\b`: false,
+		"a\x00b": false, " a": false, "a ": false,
+	} {
+		if got := isStoreEntryName(name); got != want {
+			t.Errorf("isStoreEntryName(%q) = %v, want %v", name, got, want)
+		}
+	}
+	if got := cleanSlug("gpt-6.2-sol"); got != "gpt-6.2-sol" {
+		t.Errorf("cleanSlug kept single dots as %q", got)
+	}
+	for _, in := range []string{"version..two", "version...two", "a.....b", "..x..", "x/../y"} {
+		if got := cleanSlug(in); strings.Contains(got, "..") || got == "" {
+			t.Errorf("cleanSlug(%q) = %q, want no \"..\"", in, got)
+		}
+	}
+}
+
+// TestNewRunIDsForDoubleDotModelRoundTrip checks that a model named "version..two" mints a run
+// ID without "..", through both ReserveStagingRunDir and NewRunDir, and that the published run
+// is listed and loadable by that ID.
+func TestNewRunIDsForDoubleDotModelRoundTrip(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	runID, stageDir, finalDir, err := st.ReserveStagingRunDir("r-rain-window", "manual", "version..two")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(runID, "..") || !strings.HasSuffix(runID, "_manual_version-two") {
+		t.Fatalf("staged run ID = %q, want a clean version-two slug", runID)
+	}
+	if err := st.SaveMeta(stageDir, RunMeta{ID: runID, Task: "r-rain-window", Model: "version..two"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PublishStagedRunDir(stageDir, finalDir); err != nil {
+		t.Fatal(err)
+	}
+	directID, directDir, err := st.NewRunDir("r-rain-window", "manual", "version..two")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(directID, "..") || directID == runID {
+		t.Fatalf("NewRunDir ID = %q (staged %q)", directID, runID)
+	}
+	if err := st.SaveMeta(directDir, RunMeta{ID: directID, Task: "r-rain-window", Model: "version..two"}); err != nil {
+		t.Fatal(err)
+	}
+	listed, err := st.List("")
+	if err != nil || len(listed) != 2 {
+		t.Fatalf("List = %d runs, %v; want 2", len(listed), err)
+	}
+	for _, b := range listed {
+		got, err := st.Load(b.Meta.ID)
+		if err != nil || got.Meta.ID != b.Meta.ID || got.Dir != b.Dir {
+			t.Fatalf("Load(%q) of a listed run: %+v %v", b.Meta.ID, got.Meta, err)
+		}
+	}
+}
+
+// TestIssuedDoubleDotRunIDRoundTripsThroughListAndLoad checks that a run folder minted before
+// slugs collapsed dots ("..._version..two") is listed and loadable by its ID, while ".", "..",
+// dot-prefixed, nested and symlinked components are refused by both List and Load.
+func TestIssuedDoubleDotRunIDRoundTripsThroughListAndLoad(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	runs := st.RunsDir()
+	const issued = "r-rain-window/20261206-000000_manual_version..two"
+	seedStoreRun(t, st, filepath.Join(runs, filepath.FromSlash(issued)), issued)
+	seedStoreRun(t, st, filepath.Join(runs, "r-rain-window", ".hidden"), "r-rain-window/.hidden")
+	seedStoreRun(t, st, filepath.Join(runs, ".hidden", "run1"), ".hidden/run1")
+	outside := filepath.Join(t.TempDir(), "linked..run")
+	seedStoreRun(t, st, outside, "r-rain-window/linked..run")
+	if err := os.Symlink(outside, filepath.Join(runs, "r-rain-window", "linked..run")); err != nil {
+		t.Fatal(err)
+	}
+
+	listed, err := st.List("")
+	if err != nil || len(listed) != 1 || listed[0].Meta.ID != issued {
+		t.Fatalf("List = %+v %v, want only %s", listed, err, issued)
+	}
+	for _, id := range []string{issued, "20261206-000000_manual_version..two", "/" + issued + "/"} {
+		b, err := st.Load(id)
+		if err != nil || b.Meta.ID != issued || b.Dir != listed[0].Dir {
+			t.Fatalf("Load(%q) = %+v %v, want the listed run", id, b.Meta, err)
+		}
+	}
+	for _, id := range []string{
+		".", "..", "r-rain-window/.", "r-rain-window/..", "../r-rain-window",
+		".hidden", ".hidden/run1", "r-rain-window/.hidden",
+		"a/../b", "r-rain-window/../r-rain-window/20261206-000000_manual_version..two",
+		"r-rain-window/linked..run", "linked..run",
+	} {
+		if b, err := st.Load(id); err == nil {
+			t.Fatalf("Load(%q) = %+v (dir %s), want refusal", id, b.Meta, b.Dir)
+		}
+	}
+}
+
+// TestRunDirReservationReturnsLookupErrors checks that ReserveStagingRunDir and NewRunDir return
+// a lookup error that a different suffix cannot fix (an inaccessible task folder, or a task path
+// that is a file) promptly instead of trying further suffixes.
+func TestRunDirReservationReturnsLookupErrors(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	locked := filepath.Join(st.RunsDir(), "locked")
+	if err := os.MkdirAll(locked, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(locked, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(locked, 0o755) })
+	if err := os.WriteFile(filepath.Join(st.RunsDir(), "file"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	within := func(name string, fn func() error) error {
+		t.Helper()
+		done := make(chan error, 1)
+		go func() { done <- fn() }()
+		select {
+		case err := <-done:
+			return err
+		case <-time.After(10 * time.Second):
+			t.Fatalf("%s kept retrying", name)
+			return nil
+		}
+	}
+	reserve := func(task string) func() error {
+		return func() error { _, _, _, err := st.ReserveStagingRunDir(task, "omp", "m"); return err }
+	}
+	newDir := func(task string) func() error {
+		return func() error { _, _, err := st.NewRunDir(task, "omp", "m"); return err }
+	}
+	if err := within("ReserveStagingRunDir(locked)", reserve("locked")); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("ReserveStagingRunDir on an inaccessible task folder: %v, want permission error", err)
+	}
+	if err := within("NewRunDir(locked)", newDir("locked")); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("NewRunDir on an inaccessible task folder: %v, want permission error", err)
+	}
+	if err := within("ReserveStagingRunDir(file)", reserve("file")); err == nil {
+		t.Fatal("ReserveStagingRunDir under a task path that is a file succeeded")
+	}
+	if err := within("NewRunDir(file)", newDir("file")); err == nil {
+		t.Fatal("NewRunDir under a task path that is a file succeeded")
 	}
 }
 

@@ -70,9 +70,15 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 	// When a recipe's declared model replaces the route the run was produced through (e.g.
 	// "local/alex-swarm" serving Qwen weights), remember the route's host-neutral form so the
 	// submission can carry it and judge-independence checks still see it.
+	// The route itself is also kept as ProducingRoute, which a later recipe replacement
+	// (submit --recipe) does not reorder or drop.
 	var modelAliases []string
-	if origRoute := runstore.CanonicalModel(modelLabel, nil, hintLocal); origRoute != "" && origRoute != "default" && origRoute != publicModel {
-		modelAliases = runstore.AddModelAliases(nil, origRoute)
+	var producingRoute string
+	if origRoute := runstore.CanonicalModel(modelLabel, nil, hintLocal); origRoute != "" && origRoute != "default" {
+		producingRoute = origRoute
+		if origRoute != publicModel {
+			modelAliases = runstore.AddModelAliases(nil, origRoute)
+		}
 	}
 	runID, runDir, finalDir, err := store.ReserveStagingRunDir(req.Task.ID, req.Harness, publicModel)
 	if err != nil {
@@ -132,6 +138,7 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 		HarnessVersion:  hVer,
 		Model:           publicModel,
 		ModelAliases:    modelAliases,
+		ProducingRoute:  producingRoute,
 		IsLocal:         hintLocal,
 		Effort:          req.Effort,
 		StartedAt:       time.Now().UTC(),

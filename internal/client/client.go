@@ -45,15 +45,25 @@ func Submit(cloudURL, token string, bundle runstore.RunBundle) (SubmitResult, er
 
 // wireMeta returns the metadata both upload paths send: a sanitized copy of m. When an attached
 // recipe's declared model replaced the route the run was produced through, the route's
-// host-neutral form (kept in ModelAliases) is sent as the model and the aliases are left off, so
-// the server, which derives aliases itself and discards client-supplied ones, sees the producing
-// route and records it as an alias of the recipe model exactly as for a direct submission.
+// host-neutral form (ProducingRoute, or for older runs the first of ModelAliases) is sent as the
+// model and ProducingRoute and the aliases are left off, so the server, which derives both
+// itself and discards client-supplied ones, sees the producing route and records it as an alias
+// of the recipe model exactly as for a direct submission.
 func wireMeta(m runstore.RunMeta) runstore.RunMeta {
 	m = runstore.SanitizeMetaForPublic(m)
-	if m.Recipe != nil && strings.TrimSpace(m.Recipe.Model) != "" && len(m.ModelAliases) > 0 {
-		m.Model = m.ModelAliases[0]
+	if m.Recipe != nil && strings.TrimSpace(m.Recipe.Model) != "" {
+		// The recorded producing route wins over the sorted alias history, which after a
+		// recipe replacement may start with the former recipe's model instead.
+		route := m.ProducingRoute
+		if route == "" && len(m.ModelAliases) > 0 {
+			route = m.ModelAliases[0]
+		}
+		if route != "" {
+			m.Model = route
+		}
 	}
 	m.ModelAliases = nil
+	m.ProducingRoute = ""
 	return m
 }
 
