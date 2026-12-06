@@ -38,7 +38,7 @@ func TestCheckStarterSceneUnmodifiedRejectsFIFOWithoutBlocking(t *testing.T) {
 	}
 	ch := make(chan result, 1)
 	go func() {
-		unmod, err := checkStarterSceneUnmodified(dir, task, "", "realism.json")
+		unmod, err := checkStarterSceneUnmodified(dir, task, "", "realism.json", nil)
 		ch <- result{unmodified: unmod, err: err}
 	}()
 

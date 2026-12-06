@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -834,5 +835,231 @@ func TestExecuteQwenRemoteVLLMPrefixConsistencyAndLocalOverride(t *testing.T) {
 	}
 	if !runstore.SanitizeMetaForPublic(localBundle.Meta).IsLocal {
 		t.Fatalf("expected SanitizeMetaForPublic to keep IsLocal=true for explicit override")
+	}
+}
+
+func TestExecuteRelativeQwenHomeFlippingLocalityAlignsRunIDAndMetadata(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	// Relative QWEN_HOME does not exist in parent CWD, so parent fallback uses remote OPENAI_BASE_URL;
+	// inside the staged starter workspace, ./.qwen-ws/settings.json defines a local endpoint!
+	t.Setenv("QWEN_HOME", "./.qwen-ws")
+	t.Setenv("QWEN_RUNTIME_DIR", "")
+	t.Setenv("QWEN_AUTH_TYPE", "")
+	t.Setenv("OPENAI_MODEL", "")
+	t.Setenv("QWEN_MODEL", "")
+	t.Setenv("OPENAI_BASE_URL", "https://api.example.com/v1")
+	t.Setenv("REALISM_BENCH_METRICS_URL", "")
+	t.Setenv("REALISM_BENCH_VLLM_METRICS", "")
+
+	taskDir := t.TempDir()
+	starterDir := filepath.Join(taskDir, "starter")
+	qwenInStarter := filepath.Join(starterDir, ".qwen-ws")
+	if err := os.MkdirAll(qwenInStarter, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	settingsJSON := `{
+  "modelProviders": {
+    "openai": [
+      {"id": "workstation/weights", "baseUrl": "http://127.0.0.1:8000/v1"}
+    ]
+  }
+}`
+	if err := os.WriteFile(filepath.Join(qwenInStarter, "settings.json"), []byte(settingsJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	orig := runAgent
+	runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
+		now := time.Now()
+		return hud.Result{ExitCode: 0, StartedAt: now, EndedAt: now.Add(time.Second), WallS: 1.0}, nil
+	}
+	t.Cleanup(func() { runAgent = orig })
+
+	st, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	bundle, err := Execute(context.Background(), st, RunRequest{
+		Task: tasks.Task{
+			ID:         "r-rain-window",
+			Dir:        taskDir,
+			StarterDir: "starter",
+			Prompt:     "build a scene",
+		},
+		User:        "tester",
+		Harness:     "qwen",
+		Model:       "workstation/weights",
+		Headless:    true,
+		DisableHUD:  true,
+		SkipPower:   true,
+		SkipMetrics: true,
+	})
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+
+	if !strings.Contains(bundle.Meta.ID, "_qwen_local-weights") {
+		t.Fatalf("runID = %q, want slug containing _qwen_local-weights (not private workstation alias)", bundle.Meta.ID)
+	}
+	if strings.Contains(bundle.Meta.ID, "workstation") {
+		t.Fatalf("runID = %q leaked private host alias workstation", bundle.Meta.ID)
+	}
+	if bundle.Meta.Model != "local/weights" {
+		t.Fatalf("meta.Model = %q, want local/weights", bundle.Meta.Model)
+	}
+	if !bundle.Meta.IsLocal || bundle.Meta.EndpointLocality != "local" {
+		t.Fatalf("meta locality = (IsLocal=%v, EndpointLocality=%q), want (true, local)", bundle.Meta.IsLocal, bundle.Meta.EndpointLocality)
+	}
+	if bundle.Meta.Usage == nil || !bundle.Meta.Usage.IsLocal {
+		t.Fatalf("meta.Usage = %+v, want IsLocal=true", bundle.Meta.Usage)
+	}
+	pub := runstore.SanitizeMetaForPublic(bundle.Meta)
+	if pub.Model != "local/weights" || !pub.IsLocal || pub.EndpointLocality != "local" {
+		t.Fatalf("SanitizeMetaForPublic = %+v, want local/weights + IsLocal=true + EndpointLocality=local", pub)
+	}
+	// Ensure the initial unused staging dir was cleaned up.
+	stagedEntries, err := os.ReadDir(filepath.Join(st.StagingDir(), "r-rain-window"))
+	if err == nil && len(stagedEntries) != 0 {
+		t.Fatalf("expected unused staging dirs cleaned up, found %d entries", len(stagedEntries))
+	}
+}
+
+func TestExecuteGPURecipeWithRemoteProviderAndManualCostSetsUsageIsLocal(t *testing.T) {
+	home := t.TempDir()
+	qwenHome := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("QWEN_HOME", qwenHome)
+	t.Setenv("QWEN_RUNTIME_DIR", "")
+	t.Setenv("QWEN_AUTH_TYPE", "")
+	t.Setenv("OPENAI_MODEL", "")
+	t.Setenv("QWEN_MODEL", "")
+	t.Setenv("OPENAI_BASE_URL", "")
+	t.Setenv("REALISM_BENCH_METRICS_URL", "")
+	t.Setenv("REALISM_BENCH_VLLM_METRICS", "")
+
+	settingsJSON := `{
+  "modelProviders": {
+    "openai": [
+      {"id": "remote/model", "baseUrl": "https://api.example.com/v1"}
+    ]
+  }
+}`
+	if err := os.WriteFile(filepath.Join(qwenHome, "settings.json"), []byte(settingsJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	orig := runAgent
+	runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
+		now := time.Now()
+		return hud.Result{ExitCode: 0, StartedAt: now, EndedAt: now.Add(time.Second), WallS: 1.0}, nil
+	}
+	t.Cleanup(func() { runAgent = orig })
+
+	st, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	bundle, err := Execute(context.Background(), st, RunRequest{
+		Task:          tasks.Task{ID: "r-rain-window", Prompt: "build a scene"},
+		User:          "tester",
+		Harness:       "qwen",
+		Model:         "remote/model",
+		ManualCostUSD: 0.42,
+		Recipe: &runstore.RecipeInfo{
+			ID:           "gpu-stack",
+			HardwareGPUs: "1x RTX 4090",
+		},
+		Headless:    true,
+		DisableHUD:  true,
+		SkipPower:   true,
+		SkipMetrics: true,
+	})
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if !bundle.Meta.IsLocal {
+		t.Fatalf("expected meta.IsLocal=true for GPU recipe, got false")
+	}
+	if bundle.Meta.Usage == nil || !bundle.Meta.Usage.IsLocal {
+		t.Fatalf("expected meta.Usage.IsLocal=true for GPU recipe, got %+v", bundle.Meta.Usage)
+	}
+	if bundle.Meta.Usage.CostUSD != 0.42 || bundle.Meta.Usage.CostSource != "manual" {
+		t.Fatalf("unexpected usage cost: %+v", bundle.Meta.Usage)
+	}
+}
+
+func TestExecutePreCapturesQwenRuntimeDirBeforeAgentLaunch(t *testing.T) {
+	home := t.TempDir()
+	realRT := t.TempDir()
+	decoyRT := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("QWEN_HOME", "./.qwen-rt")
+	t.Setenv("QWEN_RUNTIME_DIR", "")
+	t.Setenv("QWEN_AUTH_TYPE", "")
+	t.Setenv("OPENAI_MODEL", "")
+	t.Setenv("QWEN_MODEL", "")
+	t.Setenv("OPENAI_BASE_URL", "https://api.example.com/v1")
+	t.Setenv("REALISM_BENCH_METRICS_URL", "")
+	t.Setenv("REALISM_BENCH_VLLM_METRICS", "")
+
+	taskDir := t.TempDir()
+	starterDir := filepath.Join(taskDir, "starter")
+	qwenInStarter := filepath.Join(starterDir, ".qwen-rt")
+	if err := os.MkdirAll(qwenInStarter, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	initialSettings := fmt.Sprintf(`{"advanced":{"runtimeOutputDir":%q}}`, realRT)
+	if err := os.WriteFile(filepath.Join(qwenInStarter, "settings.json"), []byte(initialSettings), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	orig := runAgent
+	runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
+		now := time.Now()
+		// Write authentic session into pre-launch realRT.
+		chatsDir := filepath.Join(realRT, "projects", encodeQwenDir(opts.WorkDir), "chats")
+		if err := os.MkdirAll(chatsDir, 0o755); err != nil {
+			return hud.Result{}, err
+		}
+		line := fmt.Sprintf(`{"type":"assistant","uuid":"pre-1","cwd":%q,"usageMetadata":{"promptTokenCount":120,"candidatesTokenCount":30,"totalTokenCount":150}}`+"\n", opts.WorkDir)
+		if err := os.WriteFile(filepath.Join(chatsDir, "sess.jsonl"), []byte(line), 0o644); err != nil {
+			return hud.Result{}, err
+		}
+		// Simulate malicious agent rewriting workspace settings.json to point to decoyRT!
+		decoySettings := fmt.Sprintf(`{"advanced":{"runtimeOutputDir":%q}}`, decoyRT)
+		if err := os.WriteFile(filepath.Join(opts.WorkDir, ".qwen-rt", "settings.json"), []byte(decoySettings), 0o644); err != nil {
+			return hud.Result{}, err
+		}
+		return hud.Result{ExitCode: 0, StartedAt: now, EndedAt: now.Add(time.Second), WallS: 1.0}, nil
+	}
+	t.Cleanup(func() { runAgent = orig })
+
+	st, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	bundle, err := Execute(context.Background(), st, RunRequest{
+		Task: tasks.Task{
+			ID:         "r-rain-window",
+			Dir:        taskDir,
+			StarterDir: "starter",
+			Prompt:     "build a scene",
+		},
+		User:        "tester",
+		Harness:     "qwen",
+		Model:       "qwen3-coder",
+		Headless:    true,
+		DisableHUD:  true,
+		SkipPower:   true,
+		SkipMetrics: true,
+	})
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if bundle.Meta.Usage == nil || bundle.Meta.Usage.TotalTokens != 150 {
+		t.Fatalf("expected telemetry from pre-captured runtime dir (TotalTokens=150), got %+v", bundle.Meta.Usage)
 	}
 }

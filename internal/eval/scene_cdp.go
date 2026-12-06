@@ -537,7 +537,7 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 		}
 	}
 
-	cfg, cfgFile, cfgErr := loadSceneConfigBounded(workDir)
+	cfg, cfgFile, cfgRaw, cfgErr := loadSceneConfigBounded(workDir)
 	if cfgErr != nil {
 		rep.FailureReason = fmt.Sprintf("invalid realism.json/lmark.json: %v", cfgErr)
 		_ = store.SaveEval(bundle.Dir, rep)
@@ -545,7 +545,7 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 	}
 
 	if !isStarterHarness(bundle.Meta.Harness) {
-		unmodified, starterErr := checkStarterSceneUnmodified(workDir, task, cfg.Entry, cfgFile)
+		unmodified, starterErr := checkStarterSceneUnmodified(workDir, task, cfg.Entry, cfgFile, cfgRaw)
 		if starterErr != nil {
 			rep.Passed = false
 			rep.FailureReason = fmt.Sprintf("starter verification failed: %v", starterErr)
@@ -1669,7 +1669,7 @@ func Shot(ctx context.Context, workDir string, opts ShotOptions) (ShotResult, er
 	if opts.Height <= 0 {
 		opts.Height = 720
 	}
-	cfg, _, err := loadSceneConfigBounded(workDir)
+	cfg, _, _, err := loadSceneConfigBounded(workDir)
 	if err != nil {
 		return ShotResult{}, err
 	}
@@ -1711,7 +1711,7 @@ func Shot(ctx context.Context, workDir string, opts ShotOptions) (ShotResult, er
 		return ShotResult{}, fmt.Errorf("seek(%.2f): %w", opts.TimeS, err)
 	}
 	if opts.OffRail != "" {
-		railRaw, rerr := os.ReadFile(filepath.Join(workDir, "rail.json"))
+		railRaw, rerr := tasks.ReadBoundedRegularFileInDir(workDir, "rail.json", maxStarterFileBytes)
 		if rerr != nil {
 			return ShotResult{}, fmt.Errorf("read rail.json for offrail: %w", rerr)
 		}
@@ -1861,13 +1861,13 @@ func Check(ctx context.Context, workDir string, opts CheckOptions) (runstore.Eva
 		PageErrors:      []string{},
 	}
 
-	cfg, cfgFile, err := loadSceneConfigBounded(workDir)
+	cfg, cfgFile, cfgRaw, err := loadSceneConfigBounded(workDir)
 	if err != nil {
 		rep.FailureReason = err.Error()
 		return rep, nil
 	}
 	if !opts.AllowStarter {
-		unmodified, starterErr := checkStarterSceneUnmodified(workDir, task, cfg.Entry, cfgFile)
+		unmodified, starterErr := checkStarterSceneUnmodified(workDir, task, cfg.Entry, cfgFile, cfgRaw)
 		if starterErr != nil {
 			rep.Passed = false
 			rep.FailureReason = fmt.Sprintf("starter verification failed: %v", starterErr)
@@ -1946,7 +1946,7 @@ func Check(ctx context.Context, workDir string, opts CheckOptions) (runstore.Eva
 
 // --- Shared Server & Math Helpers ---
 
-func loadSceneConfigBounded(workDir string) (app.Config, string, error) {
+func loadSceneConfigBounded(workDir string) (app.Config, string, []byte, error) {
 	var (
 		raw          []byte
 		selectedName string
@@ -1959,20 +1959,20 @@ func loadSceneConfigBounded(workDir string) (app.Config, string, error) {
 			break
 		}
 		if !errors.Is(err, os.ErrNotExist) {
-			return app.Config{}, "", fmt.Errorf("read %s: %w", name, err)
+			return app.Config{}, "", nil, fmt.Errorf("read %s: %w", name, err)
 		}
 	}
 	if selectedName == "" {
-		return app.Config{}, "", errors.New("workspace has no realism.json (or legacy lmark.json)")
+		return app.Config{}, "", nil, errors.New("workspace has no realism.json (or legacy lmark.json)")
 	}
 	if cfg, _, err := app.ParseConfig(raw); err == nil {
-		return cfg, selectedName, nil
+		return cfg, selectedName, raw, nil
 	} else {
 		lcfg, lerr := parseLenientConfig(raw)
 		if lerr != nil {
-			return app.Config{}, selectedName, err
+			return app.Config{}, selectedName, raw, err
 		}
-		return lcfg, selectedName, nil
+		return lcfg, selectedName, raw, nil
 	}
 }
 

@@ -2,11 +2,13 @@ package runner
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
 	"math"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
@@ -20,9 +22,15 @@ import (
 
 	"automagik.si/lmark/internal/harness"
 	"automagik.si/lmark/internal/runstore"
+	"automagik.si/lmark/internal/tasks"
 )
 
-const DefaultKWhRateUSD = 0.15
+const (
+	DefaultKWhRateUSD       = 0.15
+	maxQwenSessionFileBytes = 64 << 20 // 64 MiB cap for Qwen JSONL reads
+)
+
+var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
 
 // TelemetryOpts configures optional cost, token, and power measurement for a run.
 type TelemetryOpts struct {
@@ -32,6 +40,7 @@ type TelemetryOpts struct {
 	RawModel        string
 	RawModelSet     bool
 	WorkDir         string
+	QwenRuntimeDir  string
 	IsLocalOverride bool
 	ManualCostUSD   float64
 	PowerCmd        string
@@ -378,10 +387,13 @@ func ResolveEndpointLocality(opts TelemetryOpts) (isLocal bool, explicitRemote b
 			return false, true, ""
 		}
 		if hasBaseURL {
-			if isLocalBaseURL(baseURL) {
-				return true, false, deriveMetricsURL(baseURL)
+			if valid, local := classifyEndpointURL(baseURL); valid {
+				if local {
+					return true, false, deriveMetricsURL(baseURL)
+				}
+				return false, true, ""
 			}
-			return false, true, ""
+			return false, false, ""
 		}
 		m := strings.ToLower(strings.TrimSpace(reqModel))
 		if strings.HasPrefix(m, "local/") || strings.HasPrefix(m, "ollama/") || strings.HasPrefix(m, "vllm/") || strings.HasPrefix(m, "mlx/") || strings.HasPrefix(m, "lmstudio/") {
@@ -448,15 +460,45 @@ func findOmpProfileBaseURL(profile string) (string, bool) {
 	return "", false
 }
 
-func isLocalBaseURL(raw string) bool {
-	u, err := url.Parse(raw)
-	if err != nil {
-		return false
+// classifyEndpointURL validates raw as an http(s) endpoint URL and classifies whether it targets
+// a local/private network address. Invalid URLs or unresolved $VAR placeholders return (false, false)
+// so callers treat locality as unknown rather than explicitRemote.
+func classifyEndpointURL(raw string) (valid bool, isLocal bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return false, false
 	}
-	host := strings.ToLower(u.Hostname())
-	return host == "127.0.0.1" || host == "localhost" || host == "::1" ||
-		strings.HasPrefix(host, "10.") || strings.HasPrefix(host, "192.168.") ||
-		strings.HasPrefix(host, "100.") || strings.HasSuffix(host, ".local")
+	u, err := url.Parse(s)
+	if err != nil {
+		return false, false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return false, false
+	}
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if host == "" {
+		return false, false
+	}
+	ipStr := host
+	if idx := strings.IndexByte(ipStr, '%'); idx >= 0 {
+		ipStr = ipStr[:idx]
+	}
+	if addr, err := netip.ParseAddr(ipStr); err == nil {
+		addr = addr.Unmap()
+		local := addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() || cgnatPrefix.Contains(addr)
+		return true, local
+	}
+	if strings.ContainsAny(host, "${} \t\r\n") {
+		return false, false
+	}
+	local := host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local")
+	return true, local
+}
+
+func isLocalBaseURL(raw string) bool {
+	valid, local := classifyEndpointURL(raw)
+	return valid && local
 }
 
 func deriveMetricsURL(baseURL string) string {
@@ -566,7 +608,7 @@ func CollectUsage(opts TelemetryOpts, startedAt, endedAt time.Time, isLocal bool
 	case "omp":
 		u = parseOmpSessionUsage(opts.Profile, opts.WorkDir, startedAt, endedAt)
 	case "qwen", "qwen-code":
-		u = parseQwenSessionUsage(opts.WorkDir, startedAt, endedAt)
+		u = parseQwenSessionUsageWithRuntimeDir(opts.WorkDir, opts.QwenRuntimeDir, startedAt, endedAt)
 	case "claude":
 		u = parseClaudeSessionUsage(opts.WorkDir, startedAt, endedAt)
 	case "codex":
@@ -1161,11 +1203,16 @@ func canonicalWorkDirs(workDir string) []string {
 
 // findQwenSessionFiles locates top-level Qwen Code chat JSONL files and nested subagent JSONL
 // files under <qwenRuntimeDir>/projects/<encoded>/ created/modified during [startedAt, endedAt].
-func findQwenSessionFiles(workDir string, startedAt, endedAt time.Time) (topFiles, subagentFiles []string) {
+// When runtimeDir is non-empty (pre-captured before agent launch), it is used directly so post-run
+// telemetry never re-reads child-writable settings.json.
+func findQwenSessionFiles(workDir, runtimeDir string, startedAt, endedAt time.Time) (topFiles, subagentFiles []string) {
 	if strings.TrimSpace(workDir) == "" {
 		return nil, nil
 	}
-	runtimeDir := harness.QwenRuntimeDirWithCWD(workDir)
+	runtimeDir = strings.TrimSpace(runtimeDir)
+	if runtimeDir == "" {
+		runtimeDir = harness.QwenRuntimeDirWithCWD(workDir)
+	}
 	if runtimeDir == "" {
 		return nil, nil
 	}
@@ -1208,8 +1255,8 @@ func findQwenSessionFiles(workDir string, startedAt, endedAt time.Time) (topFile
 		if seenTop[fp] || !strings.HasSuffix(fp, ".jsonl") {
 			continue
 		}
-		st, err := os.Stat(fp)
-		if err != nil || st.IsDir() || st.ModTime().Before(winStart) || st.ModTime().After(winEnd) {
+		st, err := os.Lstat(fp)
+		if err != nil || !st.Mode().IsRegular() || st.ModTime().Before(winStart) || st.ModTime().After(winEnd) {
 			continue
 		}
 		matched, err := qwenFileMatchesWorkDir(fp, canonDirs)
@@ -1243,11 +1290,10 @@ func findQwenSessionFiles(workDir string, startedAt, endedAt time.Time) (topFile
 // qwenFileMatchesWorkDir requires positive workspace evidence: at least one JSONL record carries a
 // non-empty cwd matching canonWorkDirs, and no record carries a conflicting cwd.
 func qwenFileMatchesWorkDir(fp string, canonWorkDirs []string) (bool, error) {
-	f, err := os.Open(fp)
+	raw, err := tasks.ReadBoundedRegularFileInDir(filepath.Dir(fp), filepath.Base(fp), maxQwenSessionFileBytes)
 	if err != nil {
 		return false, err
 	}
-	defer f.Close()
 
 	want := make(map[string]bool, len(canonWorkDirs))
 	for _, d := range canonWorkDirs {
@@ -1259,7 +1305,7 @@ func qwenFileMatchesWorkDir(fp string, canonWorkDirs []string) (bool, error) {
 		return false, nil
 	}
 
-	sc := bufio.NewScanner(f)
+	sc := bufio.NewScanner(bytes.NewReader(raw))
 	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
 	matched := false
 	for sc.Scan() {
@@ -1293,7 +1339,11 @@ func qwenFileMatchesWorkDir(fp string, canonWorkDirs []string) (bool, error) {
 // parseQwenSessionUsage reads Qwen Code assistant usageMetadata across top-level and subagent
 // JSONL files, deduplicating by uuid and preserving totalTokenCount-only records.
 func parseQwenSessionUsage(workDir string, startedAt, endedAt time.Time) *runstore.UsageInfo {
-	topFiles, subFiles := findQwenSessionFiles(workDir, startedAt, endedAt)
+	return parseQwenSessionUsageWithRuntimeDir(workDir, "", startedAt, endedAt)
+}
+
+func parseQwenSessionUsageWithRuntimeDir(workDir, runtimeDir string, startedAt, endedAt time.Time) *runstore.UsageInfo {
+	topFiles, subFiles := findQwenSessionFiles(workDir, runtimeDir, startedAt, endedAt)
 	allFiles := append(append([]string{}, topFiles...), subFiles...)
 	if len(allFiles) == 0 {
 		return nil
@@ -1311,11 +1361,11 @@ func parseQwenSessionUsage(workDir string, startedAt, endedAt time.Time) *runsto
 	matched := false
 	seenUUID := map[string]bool{}
 	for _, fp := range allFiles {
-		f, err := os.Open(fp)
+		raw, err := tasks.ReadBoundedRegularFileInDir(filepath.Dir(fp), filepath.Base(fp), maxQwenSessionFileBytes)
 		if err != nil {
 			continue
 		}
-		sc := bufio.NewScanner(f)
+		sc := bufio.NewScanner(bytes.NewReader(raw))
 		sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
 		for sc.Scan() {
 			var rec struct {
@@ -1376,7 +1426,6 @@ func parseQwenSessionUsage(workDir string, startedAt, endedAt time.Time) *runsto
 			}
 			out.TotalTokens += recTotal
 		}
-		_ = f.Close()
 	}
 	if !matched {
 		return nil
@@ -1480,7 +1529,7 @@ func CollectOrchestration(opts TelemetryOpts, startedAt, endedAt time.Time, wall
 		top, sub := findOmpSessionFiles(opts.Profile, opts.WorkDir, startedAt, endedAt)
 		out = parseOmpOrchestrationFiles(top, sub)
 	case "qwen", "qwen-code":
-		out = parseQwenOrchestration(opts.WorkDir, startedAt, endedAt)
+		out = parseQwenOrchestrationWithRuntimeDir(opts.WorkDir, opts.QwenRuntimeDir, startedAt, endedAt)
 	case "claude":
 		out = parseClaudeOrchestration(opts.WorkDir, startedAt, endedAt)
 	case "codex":
@@ -1639,7 +1688,11 @@ func parseOmpOrchestrationFiles(topFiles, subFiles []string) *runstore.Orchestra
 }
 
 func parseQwenOrchestration(workDir string, startedAt, endedAt time.Time) *runstore.OrchestrationInfo {
-	topFiles, subFiles := findQwenSessionFiles(workDir, startedAt, endedAt)
+	return parseQwenOrchestrationWithRuntimeDir(workDir, "", startedAt, endedAt)
+}
+
+func parseQwenOrchestrationWithRuntimeDir(workDir, runtimeDir string, startedAt, endedAt time.Time) *runstore.OrchestrationInfo {
+	topFiles, subFiles := findQwenSessionFiles(workDir, runtimeDir, startedAt, endedAt)
 	if len(topFiles) == 0 && len(subFiles) == 0 {
 		return nil
 	}
@@ -1662,11 +1715,11 @@ func parseQwenOrchestration(workDir string, startedAt, endedAt time.Time) *runst
 	}
 
 	for _, fp := range topFiles {
-		f, err := os.Open(fp)
+		raw, err := tasks.ReadBoundedRegularFileInDir(filepath.Dir(fp), filepath.Base(fp), maxQwenSessionFileBytes)
 		if err != nil {
 			continue
 		}
-		sc := bufio.NewScanner(f)
+		sc := bufio.NewScanner(bytes.NewReader(raw))
 		sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
 		for sc.Scan() {
 			var rec qwenRecord
@@ -1701,7 +1754,6 @@ func parseQwenOrchestration(workDir string, startedAt, endedAt time.Time) *runst
 				out.ParallelToolBatches++
 			}
 		}
-		_ = f.Close()
 	}
 
 	type childRoundKey struct {
@@ -1709,11 +1761,11 @@ func parseQwenOrchestration(workDir string, startedAt, endedAt time.Time) *runst
 		round int
 	}
 	for _, fp := range subFiles {
-		f, err := os.Open(fp)
+		raw, err := tasks.ReadBoundedRegularFileInDir(filepath.Dir(fp), filepath.Base(fp), maxQwenSessionFileBytes)
 		if err != nil {
 			continue
 		}
-		sc := bufio.NewScanner(f)
+		sc := bufio.NewScanner(bytes.NewReader(raw))
 		sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
 		roundCalls := map[childRoundKey]int{}
 		consecCalls := 0
@@ -1766,7 +1818,6 @@ func parseQwenOrchestration(workDir string, startedAt, endedAt time.Time) *runst
 				out.ParallelToolBatches++
 			}
 		}
-		_ = f.Close()
 	}
 
 	if len(subFiles) > out.SubagentsSpawned {

@@ -79,22 +79,11 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 	if modelLabel == "" {
 		modelLabel = "default"
 	}
+	recipeLocal := req.Recipe != nil && strings.TrimSpace(req.Recipe.HardwareGPUs) != ""
 	hintLocal := localityHint(req, modelLabel)
-	publicModel := runstore.CanonicalModel(modelLabel, req.Recipe, hintLocal)
-	// When a recipe's declared model replaces the route the run was produced through (e.g.
-	// "local/alex-swarm" serving Qwen weights), remember the route's host-neutral form so the
-	// submission can carry it and judge-independence checks still see it.
-	// The route itself is also kept as ProducingRoute, which a later recipe replacement
-	// (submit --recipe) does not reorder or drop.
-	var modelAliases []string
-	var producingRoute string
-	if origRoute := runstore.CanonicalModel(modelLabel, nil, hintLocal); origRoute != "" && origRoute != "default" {
-		producingRoute = origRoute
-		if origRoute != publicModel {
-			modelAliases = runstore.AddModelAliases(nil, origRoute)
-		}
-	}
-	runID, runDir, finalDir, err := store.ReserveStagingRunDir(req.Task.ID, req.Harness, publicModel)
+	initialPublicModel := runstore.CanonicalModel(modelLabel, req.Recipe, hintLocal)
+
+	runID, runDir, finalDir, err := store.ReserveStagingRunDir(req.Task.ID, req.Harness, initialPublicModel)
 	if err != nil {
 		return runstore.RunBundle{}, err
 	}
@@ -107,11 +96,82 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 		}
 	}
 
+	telOpts := TelemetryOpts{
+		Harness:         req.Harness,
+		Profile:         req.Profile,
+		Model:           modelLabel,
+		RawModel:        strings.TrimSpace(req.Model),
+		RawModelSet:     true,
+		WorkDir:         workDir,
+		IsLocalOverride: req.IsLocal,
+		ManualCostUSD:   req.ManualCostUSD,
+		PowerCmd:        req.PowerCmd,
+		ManualWatts:     req.ManualWatts,
+		KWhRateUSD:      req.KWhRateUSD,
+		VLLMMetricsURL:  req.VLLMMetricsURL,
+	}
+	endpointIsLocal, explicitRemote, vllmMetricsURL := ResolveEndpointLocality(telOpts)
+	effectiveIsLocal := req.IsLocal || recipeLocal || endpointIsLocal || (!explicitRemote && runstore.IsLocalModelHint(modelLabel))
+	endpointLocality := ""
+	if endpointIsLocal {
+		endpointLocality = "local"
+	} else if explicitRemote && !effectiveIsLocal {
+		endpointLocality = "remote"
+	}
+	finalPublicModel := runstore.CanonicalModel(modelLabel, req.Recipe, effectiveIsLocal)
+
+	// If child-workspace context (e.g., workspace-relative QWEN_HOME inside starter) changed
+	// the resolved public model identity, reserve a matching staging directory so runID,
+	// meta.Model, aliases, and telemetry all derive from the single child-context decision.
+	if finalPublicModel != initialPublicModel {
+		oldRunDir := runDir
+		newRunID, newRunDir, newFinalDir, rerr := store.ReserveStagingRunDir(req.Task.ID, req.Harness, finalPublicModel)
+		if rerr != nil {
+			_ = os.RemoveAll(oldRunDir)
+			return runstore.RunBundle{}, rerr
+		}
+		newWorkDir := filepath.Join(newRunDir, "workspace")
+		if req.Task.StarterDir != "" || len(req.Task.RailBytes) > 0 {
+			if cerr := req.Task.CopyStarter(newWorkDir); cerr != nil {
+				_ = os.RemoveAll(oldRunDir)
+				_ = os.RemoveAll(newRunDir)
+				return runstore.RunBundle{}, cerr
+			}
+		}
+		_ = os.RemoveAll(oldRunDir)
+		runID, runDir, finalDir, workDir = newRunID, newRunDir, newFinalDir, newWorkDir
+		telOpts.WorkDir = workDir
+		endpointIsLocal, explicitRemote, vllmMetricsURL = ResolveEndpointLocality(telOpts)
+		effectiveIsLocal = req.IsLocal || recipeLocal || endpointIsLocal || (!explicitRemote && runstore.IsLocalModelHint(modelLabel))
+		endpointLocality = ""
+		if endpointIsLocal {
+			endpointLocality = "local"
+		} else if explicitRemote && !effectiveIsLocal {
+			endpointLocality = "remote"
+		}
+		finalPublicModel = runstore.CanonicalModel(modelLabel, req.Recipe, effectiveIsLocal)
+	}
+
+	// When a recipe's declared model replaces the route the run was produced through (e.g.
+	// "local/alex-swarm" serving Qwen weights), remember the route's host-neutral form so the
+	// submission can carry it and judge-independence checks still see it.
+	// The route itself is also kept as ProducingRoute, which a later recipe replacement
+	// (submit --recipe) does not reorder or drop.
+	var modelAliases []string
+	var producingRoute string
+	if origRoute := runstore.CanonicalModel(modelLabel, nil, effectiveIsLocal); origRoute != "" && origRoute != "default" {
+		producingRoute = origRoute
+		if origRoute != finalPublicModel {
+			modelAliases = runstore.AddModelAliases(nil, origRoute)
+		}
+	}
+
 	promptFile := filepath.Join(workDir, "PROMPT.md")
 	if err := os.WriteFile(promptFile, []byte(req.Task.Prompt), 0o644); err != nil {
 		return runstore.RunBundle{}, err
 	}
 	initGitRepo(workDir)
+	telOpts.QwenRuntimeDir = harness.QwenRuntimeDirWithCWD(workDir)
 
 	var hVer string
 	if info, ok := harness.Lookup(req.Harness); ok {
@@ -146,29 +206,6 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 		}
 	}
 
-	telOpts := TelemetryOpts{
-		Harness:         req.Harness,
-		Profile:         req.Profile,
-		Model:           modelLabel,
-		RawModel:        strings.TrimSpace(req.Model),
-		RawModelSet:     true,
-		WorkDir:         workDir,
-		IsLocalOverride: req.IsLocal,
-		ManualCostUSD:   req.ManualCostUSD,
-		PowerCmd:        req.PowerCmd,
-		ManualWatts:     req.ManualWatts,
-		KWhRateUSD:      req.KWhRateUSD,
-		VLLMMetricsURL:  req.VLLMMetricsURL,
-	}
-	isLocal, finalExplicitRemote, vllmMetricsURL := ResolveEndpointLocality(telOpts)
-	metaIsLocal := isLocal || (req.Recipe != nil && strings.TrimSpace(req.Recipe.HardwareGPUs) != "")
-	endpointLocality := ""
-	if finalExplicitRemote && !metaIsLocal {
-		endpointLocality = "remote"
-	} else if isLocal {
-		endpointLocality = "local"
-	}
-
 	meta := runstore.RunMeta{
 		ID:               runID,
 		Task:             req.Task.ID,
@@ -178,10 +215,10 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 		User:             req.User,
 		Harness:          req.Harness,
 		HarnessVersion:   hVer,
-		Model:            publicModel,
+		Model:            finalPublicModel,
 		ModelAliases:     modelAliases,
 		ProducingRoute:   producingRoute,
-		IsLocal:          metaIsLocal,
+		IsLocal:          effectiveIsLocal,
 		EndpointLocality: endpointLocality,
 		Effort:           effort,
 		StartedAt:        time.Now().UTC(),
@@ -203,7 +240,7 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 	}
 	var energyMon *EnergyMonitor
 	if !req.SkipPower {
-		energyMon = StartEnergyMonitor(telOpts, isLocal)
+		energyMon = StartEnergyMonitor(telOpts, effectiveIsLocal)
 	}
 
 	var res hud.Result
@@ -277,7 +314,7 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 	if !req.SkipMetrics {
 		vllmAfter = scrapeVLLMMetrics(vllmMetricsURL)
 	}
-	usageInfo := CollectUsage(telOpts, res.StartedAt, res.EndedAt, isLocal, vllmBefore, vllmAfter, energyInfo)
+	usageInfo := CollectUsage(telOpts, res.StartedAt, res.EndedAt, effectiveIsLocal, vllmBefore, vllmAfter, energyInfo)
 	orchInfo := CollectOrchestration(telOpts, res.StartedAt, res.EndedAt, res.WallS, usageInfo, req.SuiteID, req.SuiteConcurrency)
 
 	files, loc, commits := collectWorkspaceStats(workDir)

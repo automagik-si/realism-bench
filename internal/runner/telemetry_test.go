@@ -850,3 +850,72 @@ func TestQwenEndpointResolutionPathsAndMetricsPreservation(t *testing.T) {
 		}
 	})
 }
+
+func TestClassifyEndpointURLAndLocality(t *testing.T) {
+	urlCases := []struct {
+		raw       string
+		wantValid bool
+		wantLocal bool
+	}{
+		{raw: "http://127.0.0.2:8000/v1", wantValid: true, wantLocal: true},
+		{raw: "http://[fd00::1]:8000/v1", wantValid: true, wantLocal: true},
+		{raw: "http://100.64.0.5:8000/v1", wantValid: true, wantLocal: true},
+		{raw: "http://172.16.0.10:8000/v1", wantValid: true, wantLocal: true},
+		{raw: "http://[fe80::1%25eth0]:8000/v1", wantValid: true, wantLocal: true},
+		{raw: "http://mybox.localhost:8000/v1", wantValid: true, wantLocal: true},
+		{raw: "https://100.example.com/v1", wantValid: true, wantLocal: false},
+		{raw: "https://8.8.8.8/v1", wantValid: true, wantLocal: false},
+		{raw: "$UNSET_URL", wantValid: false, wantLocal: false},
+		{raw: "://bad", wantValid: false, wantLocal: false},
+		{raw: "http://$UNSET_HOST:8000/v1", wantValid: false, wantLocal: false},
+	}
+	for _, tc := range urlCases {
+		valid, local := classifyEndpointURL(tc.raw)
+		if valid != tc.wantValid || local != tc.wantLocal {
+			t.Errorf("classifyEndpointURL(%q) = (%v, %v), want (%v, %v)", tc.raw, valid, local, tc.wantValid, tc.wantLocal)
+		}
+	}
+
+	locCases := []struct {
+		name               string
+		baseURL            string
+		wantLocal          bool
+		wantExplicitRemote bool
+	}{
+		{name: "127.0.0.2 is local", baseURL: "http://127.0.0.2:8000/v1", wantLocal: true, wantExplicitRemote: false},
+		{name: "fd00::1 is local", baseURL: "http://[fd00::1]:8000/v1", wantLocal: true, wantExplicitRemote: false},
+		{name: "100.64.0.5 CGNAT is local", baseURL: "http://100.64.0.5:8000/v1", wantLocal: true, wantExplicitRemote: false},
+		{name: "100.example.com is remote", baseURL: "https://100.example.com/v1", wantLocal: false, wantExplicitRemote: true},
+		{name: "$UNSET_URL is unknown not explicitRemote", baseURL: "$UNSET_URL", wantLocal: false, wantExplicitRemote: false},
+	}
+	for _, tc := range locCases {
+		t.Run(tc.name, func(t *testing.T) {
+			qwenHome := t.TempDir()
+			t.Setenv("QWEN_HOME", qwenHome)
+			t.Setenv("QWEN_RUNTIME_DIR", "")
+			t.Setenv("QWEN_AUTH_TYPE", "")
+			t.Setenv("OPENAI_MODEL", "")
+			t.Setenv("QWEN_MODEL", "")
+			t.Setenv("OPENAI_BASE_URL", "")
+			t.Setenv("REALISM_BENCH_METRICS_URL", "")
+			t.Setenv("REALISM_BENCH_VLLM_METRICS", "")
+			t.Setenv("UNSET_URL", "")
+			_ = os.Unsetenv("UNSET_URL")
+
+			cfg := fmt.Sprintf(`{"modelProviders":{"openai":[{"id":"m1","baseUrl":%q}]},"model":{"name":"m1"}}`, tc.baseURL)
+			if err := os.WriteFile(filepath.Join(qwenHome, "settings.json"), []byte(cfg), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			opts := TelemetryOpts{Harness: "qwen", Model: "m1", RawModel: "m1", RawModelSet: true}
+			isLocal, explicitRemote, _ := ResolveEndpointLocality(opts)
+			if isLocal != tc.wantLocal || explicitRemote != tc.wantExplicitRemote {
+				t.Fatalf("ResolveEndpointLocality(%q) = (isLocal=%v, explicitRemote=%v), want (%v, %v)",
+					tc.baseURL, isLocal, explicitRemote, tc.wantLocal, tc.wantExplicitRemote)
+			}
+			detLocal, _ := DetectLocalEndpoint(opts)
+			if detLocal != tc.wantLocal {
+				t.Fatalf("DetectLocalEndpoint(%q) = %v, want %v", tc.baseURL, detLocal, tc.wantLocal)
+			}
+		})
+	}
+}

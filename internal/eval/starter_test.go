@@ -50,44 +50,209 @@ func TestIsStarterSceneUnmodified(t *testing.T) {
 		return string(raw)
 	}
 
+	checkWork := func(t *testing.T, dir string, entryOverride string) (bool, error) {
+		t.Helper()
+		cfg, cfgFile, cfgRaw, err := loadSceneConfigBounded(dir)
+		if err != nil {
+			t.Fatalf("loadSceneConfigBounded: %v", err)
+		}
+		entry := cfg.Entry
+		if entryOverride != "" {
+			entry = entryOverride
+		}
+		return checkStarterSceneUnmodified(dir, task, entry, cfgFile, cfgRaw)
+	}
+
 	t.Run("untouched starter returns true", func(t *testing.T) {
 		dir := makeStarterWork(t)
-		unmodified, err := checkStarterSceneUnmodified(dir, task, "", "realism.json")
+		unmodified, err := checkWork(t, dir, "")
 		if err != nil || !unmodified {
 			t.Fatalf("expected (true, nil) for untouched starter, got (%v, %v)", unmodified, err)
 		}
 	})
 
-	t.Run("CRLF line endings still match starter", func(t *testing.T) {
+	t.Run("CRLF line endings in src/main.js and index.html still match starter", func(t *testing.T) {
 		dir := makeStarterWork(t)
-		mainPath := filepath.Join(dir, "src", "main.js")
-		raw, err := os.ReadFile(mainPath)
-		if err != nil {
-			t.Fatal(err)
+		for _, rel := range []string{filepath.Join("src", "main.js"), "index.html"} {
+			p := filepath.Join(dir, rel)
+			raw, err := os.ReadFile(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			crlf := strings.ReplaceAll(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n", "\r\n")
+			if err := os.WriteFile(p, []byte(crlf), 0o644); err != nil {
+				t.Fatal(err)
+			}
 		}
-		crlf := strings.ReplaceAll(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n", "\r\n")
-		if err := os.WriteFile(mainPath, []byte(crlf), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		unmodified, err := checkStarterSceneUnmodified(dir, task, "", "realism.json")
+		unmodified, err := checkWork(t, dir, "")
 		if err != nil || !unmodified {
-			t.Fatalf("expected (true, nil) for CRLF-normalized starter src/main.js, got (%v, %v)", unmodified, err)
+			t.Fatalf("expected (true, nil) for CRLF-normalized starter files, got (%v, %v)", unmodified, err)
 		}
 	})
 
-	t.Run("index.html title-only edit still returns true", func(t *testing.T) {
-		dir := makeStarterWork(t)
-		raw := readStarterIndex(t, dir)
-		edited := strings.Replace(raw, "<title>Realism-Bench Scene</title>", "<title>Rain Diner</title>", 1)
-		if edited == raw {
-			t.Fatal("expected starter index.html to contain default title")
+	t.Run("any index.html edit returns false under strict SHA-256 comparison", func(t *testing.T) {
+		cases := []struct {
+			name string
+			edit func(string) string
+		}{
+			{
+				name: "title change",
+				edit: func(s string) string {
+					return strings.Replace(s, "<title>Realism-Bench Scene</title>", "<title>Rain Diner</title>", 1)
+				},
+			},
+			{
+				name: "HTML comment added",
+				edit: func(s string) string {
+					return strings.Replace(s, "<body>", "<body>\n  <!-- comment -->", 1)
+				},
+			},
+			{
+				name: "application/json script block",
+				edit: func(s string) string {
+					return strings.Replace(s, "</body>", `<script type="application/json">{"a":1}</script></body>`, 1)
+				},
+			},
+			{
+				name: "redirected script to ./src/app.js",
+				edit: func(s string) string {
+					return strings.Replace(s, `./src/main.js`, `./src/app.js`, 1)
+				},
+			},
+			{
+				name: "inline module script",
+				edit: func(s string) string {
+					return strings.Replace(s, "</body>", `<script type="module">window.__custom = true;</script></body>`, 1)
+				},
+			},
+			{
+				name: "Turkish UTF-8 title Istanbul",
+				edit: func(s string) string {
+					return strings.Replace(s, "<title>Realism-Bench Scene</title>", "<title>İstanbul</title>", 1)
+				},
+			},
+			{
+				name: "title onload attribute",
+				edit: func(s string) string {
+					return strings.Replace(s, "<title>Realism-Bench Scene</title>", `<title onload="window.__x=1">Custom</title>`, 1)
+				},
+			},
+			{
+				name: "base href",
+				edit: func(s string) string {
+					return strings.Replace(s, "<head>", `<head><base href="/alt/">`, 1)
+				},
+			},
+			{
+				name: "importmap script",
+				edit: func(s string) string {
+					return strings.Replace(s, "</head>", `<script type="importmap">{"imports":{"three":"/custom.js"}}</script></head>`, 1)
+				},
+			},
+			{
+				name: "body onload handler",
+				edit: func(s string) string {
+					return strings.Replace(s, "<body>", `<body onload="import('./src/scene.js')">`, 1)
+				},
+			},
+			{
+				name: "iframe element",
+				edit: func(s string) string {
+					return strings.Replace(s, "<body>", `<body><iframe src="./scene.html"></iframe>`, 1)
+				},
+			},
+			{
+				name: "application/x-ecmascript script",
+				edit: func(s string) string {
+					return strings.Replace(s, "</body>", `<script type="application/x-ecmascript" src="./src/scene.js"></script></body>`, 1)
+				},
+			},
+			{
+				name: "entity-encoded script type",
+				edit: func(s string) string {
+					return strings.Replace(s, "</body>", `<script type="&#x6d;odule" src="./src/scene.js"></script></body>`, 1)
+				},
+			},
+			{
+				name: "meta refresh",
+				edit: func(s string) string {
+					return strings.Replace(s, "<head>", `<head><meta http-equiv="&#x72;efresh" content="0;url=./alt.html">`, 1)
+				},
+			},
+			{
+				name: "link stylesheet",
+				edit: func(s string) string {
+					return strings.Replace(s, "</head>", `<link rel="stylesheet" href="./scene.css"></head>`, 1)
+				},
+			},
+			{
+				name: "svg element",
+				edit: func(s string) string {
+					return strings.Replace(s, "<body>", `<body><svg width="100" height="100"></svg>`, 1)
+				},
+			},
 		}
-		if err := os.WriteFile(filepath.Join(dir, "index.html"), []byte(edited), 0o644); err != nil {
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := makeStarterWork(t)
+				orig := readStarterIndex(t, dir)
+				edited := tc.edit(orig)
+				if edited == orig {
+					t.Fatalf("test edit %q did not modify index.html", tc.name)
+				}
+				if err := os.WriteFile(filepath.Join(dir, "index.html"), []byte(edited), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				unmodified, err := checkWork(t, dir, "")
+				if err != nil || unmodified {
+					t.Fatalf("expected (false, nil) for %s, got (%v, %v)", tc.name, unmodified, err)
+				}
+			})
+		}
+	})
+
+	t.Run("textarea comment edit on custom disk-backed starter returns false", func(t *testing.T) {
+		taskDir := t.TempDir()
+		starterDir := filepath.Join(taskDir, "starter")
+		if err := os.MkdirAll(filepath.Join(starterDir, "src"), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		unmodified, err := checkStarterSceneUnmodified(dir, task, "", "realism.json")
-		if err != nil || !unmodified {
-			t.Fatalf("expected (true, nil) when only index.html title changed, got (%v, %v)", unmodified, err)
+		origHTML := "<!doctype html><html><body><textarea>Caption</textarea><script type=\"module\" src=\"./src/main.js\"></script></body></html>\n"
+		cfgJSON := `{"install":"","build":"","serve":"node serve.mjs","port":0,"entry":"/"}`
+		if err := os.WriteFile(filepath.Join(starterDir, "index.html"), []byte(origHTML), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(starterDir, "src", "main.js"), []byte("export const x = 1;\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(starterDir, "realism.json"), []byte(cfgJSON), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		customTask := tasks.Task{
+			ID:         "custom-textarea",
+			Kind:       "scene",
+			Dir:        taskDir,
+			StarterDir: "starter",
+		}
+		workDir := t.TempDir()
+		if err := customTask.CopyStarter(workDir); err != nil {
+			t.Fatalf("CopyStarter: %v", err)
+		}
+		// Untouched custom starter -> true
+		cfg, cfgFile, cfgRaw, err := loadSceneConfigBounded(workDir)
+		if err != nil {
+			t.Fatalf("loadSceneConfigBounded: %v", err)
+		}
+		if unmod, err := checkStarterSceneUnmodified(workDir, customTask, cfg.Entry, cfgFile, cfgRaw); err != nil || !unmod {
+			t.Fatalf("expected untouched custom starter (true, nil), got (%v, %v)", unmod, err)
+		}
+		// Edit <textarea> text with comment-like text -> strictly false!
+		editedHTML := strings.Replace(origHTML, "<textarea>Caption</textarea>", "<textarea>Caption<!-- revised --></textarea>", 1)
+		if err := os.WriteFile(filepath.Join(workDir, "index.html"), []byte(editedHTML), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if unmod, err := checkStarterSceneUnmodified(workDir, customTask, cfg.Entry, cfgFile, cfgRaw); err != nil || unmod {
+			t.Fatalf("expected (false, nil) for <textarea>Caption<!-- revised --></textarea>, got (%v, %v)", unmod, err)
 		}
 	})
 
@@ -101,35 +266,9 @@ func TestIsStarterSceneUnmodified(t *testing.T) {
 		if err := os.WriteFile(mainPath, append(raw, []byte("\n// custom scene change\n")...), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		unmodified, err := checkStarterSceneUnmodified(dir, task, "", "realism.json")
+		unmodified, err := checkWork(t, dir, "")
 		if err != nil || unmodified {
 			t.Fatalf("expected (false, nil) when src/main.js is modified, got (%v, %v)", unmodified, err)
-		}
-	})
-
-	t.Run("index.html redirected to ./src/app.js returns false", func(t *testing.T) {
-		dir := makeStarterWork(t)
-		raw := readStarterIndex(t, dir)
-		edited := strings.Replace(raw, `./src/main.js`, `./src/app.js`, 1)
-		if err := os.WriteFile(filepath.Join(dir, "index.html"), []byte(edited), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		unmodified, err := checkStarterSceneUnmodified(dir, task, "", "realism.json")
-		if err != nil || unmodified {
-			t.Fatalf("expected (false, nil) when index.html points to ./src/app.js, got (%v, %v)", unmodified, err)
-		}
-	})
-
-	t.Run("index.html with inline script returns false", func(t *testing.T) {
-		dir := makeStarterWork(t)
-		raw := readStarterIndex(t, dir)
-		edited := strings.Replace(raw, "</body>", `<script type="module">window.__custom = true;</script></body>`, 1)
-		if err := os.WriteFile(filepath.Join(dir, "index.html"), []byte(edited), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		unmodified, err := checkStarterSceneUnmodified(dir, task, "", "realism.json")
-		if err != nil || unmodified {
-			t.Fatalf("expected (false, nil) when index.html adds a non-empty inline <script>, got (%v, %v)", unmodified, err)
 		}
 	})
 
@@ -143,7 +282,7 @@ func TestIsStarterSceneUnmodified(t *testing.T) {
 		if err := os.WriteFile(contractPath, append(raw, []byte("\n// edited contract\n")...), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		unmodified, err := checkStarterSceneUnmodified(dir, task, "", "realism.json")
+		unmodified, err := checkWork(t, dir, "")
 		if err != nil || unmodified {
 			t.Fatalf("expected (false, nil) when src/realism/contract.js is modified, got (%v, %v)", unmodified, err)
 		}
@@ -151,96 +290,19 @@ func TestIsStarterSceneUnmodified(t *testing.T) {
 
 	t.Run("redirected cfg.Entry /scene.html returns false", func(t *testing.T) {
 		dir := makeStarterWork(t)
-		unmodified, err := checkStarterSceneUnmodified(dir, task, "/scene.html", "realism.json")
+		unmodified, err := checkWork(t, dir, "/scene.html")
 		if err != nil || unmodified {
 			t.Fatalf("expected (false, nil) when entry is /scene.html, got (%v, %v)", unmodified, err)
 		}
-		// Default index entries still match
+		_, cfgFile, cfgRaw, err := loadSceneConfigBounded(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
 		for _, defEntry := range []string{"", "/", "/index.html", "index.html", "/?bench=1#top"} {
-			unmod, err := checkStarterSceneUnmodified(dir, task, defEntry, "realism.json")
+			unmod, err := checkStarterSceneUnmodified(dir, task, defEntry, cfgFile, cfgRaw)
 			if err != nil || !unmod {
 				t.Fatalf("expected (true, nil) for default entry %q, got (%v, %v)", defEntry, unmod, err)
 			}
-		}
-	})
-
-	t.Run("Turkish UTF-8 title Istanbul with redirected script returns false", func(t *testing.T) {
-		dir := makeStarterWork(t)
-		raw := readStarterIndex(t, dir)
-		edited := strings.Replace(raw, "<title>Realism-Bench Scene</title>", "<title>İstanbul</title>", 1)
-		edited = strings.Replace(edited, `./src/main.js`, `./src/scene.js`, 1)
-		if err := os.WriteFile(filepath.Join(dir, "index.html"), []byte(edited), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		unmodified, err := checkStarterSceneUnmodified(dir, task, "", "realism.json")
-		if err != nil || unmodified {
-			t.Fatalf("expected (false, nil) for İstanbul + redirected script, got (%v, %v)", unmodified, err)
-		}
-	})
-
-	t.Run("Turkish UTF-8 title Istanbul alone keeps unmodified true", func(t *testing.T) {
-		dir := makeStarterWork(t)
-		raw := readStarterIndex(t, dir)
-		edited := strings.Replace(raw, "<title>Realism-Bench Scene</title>", "<title>İstanbul</title>", 1)
-		if err := os.WriteFile(filepath.Join(dir, "index.html"), []byte(edited), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		unmodified, err := checkStarterSceneUnmodified(dir, task, "", "realism.json")
-		if err != nil || !unmodified {
-			t.Fatalf("expected (true, nil) for İstanbul title alone, got (%v, %v)", unmodified, err)
-		}
-	})
-
-	t.Run("title with onload attribute returns false", func(t *testing.T) {
-		dir := makeStarterWork(t)
-		raw := readStarterIndex(t, dir)
-		edited := strings.Replace(raw, "<title>Realism-Bench Scene</title>", `<title onload="window.__x=1">Custom</title>`, 1)
-		if err := os.WriteFile(filepath.Join(dir, "index.html"), []byte(edited), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		unmodified, err := checkStarterSceneUnmodified(dir, task, "", "realism.json")
-		if err != nil || unmodified {
-			t.Fatalf("expected (false, nil) for <title onload=...>, got (%v, %v)", unmodified, err)
-		}
-	})
-
-	t.Run("base href redirecting ./src/main.js returns false", func(t *testing.T) {
-		dir := makeStarterWork(t)
-		raw := readStarterIndex(t, dir)
-		edited := strings.Replace(raw, "<head>", `<head><base href="/alt/">`, 1)
-		if err := os.WriteFile(filepath.Join(dir, "index.html"), []byte(edited), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		unmodified, err := checkStarterSceneUnmodified(dir, task, "", "realism.json")
-		if err != nil || unmodified {
-			t.Fatalf("expected (false, nil) for <base href=\"/alt/\"> + ./src/main.js, got (%v, %v)", unmodified, err)
-		}
-	})
-
-	t.Run("non-executable application/json script keeps unmodified true", func(t *testing.T) {
-		dir := makeStarterWork(t)
-		raw := readStarterIndex(t, dir)
-		edited := strings.Replace(raw, "<title>Realism-Bench Scene</title>", "<title>Data Block</title>", 1)
-		edited = strings.Replace(edited, "<body>", `<body>`+"\n  "+`<script type="application/json">{"a":1}</script>`, 1)
-		if err := os.WriteFile(filepath.Join(dir, "index.html"), []byte(edited), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		unmodified, err := checkStarterSceneUnmodified(dir, task, "", "realism.json")
-		if err != nil || !unmodified {
-			t.Fatalf("expected (true, nil) for non-executable application/json script, got (%v, %v)", unmodified, err)
-		}
-	})
-
-	t.Run("non-empty importmap script returns false", func(t *testing.T) {
-		dir := makeStarterWork(t)
-		raw := readStarterIndex(t, dir)
-		edited := strings.Replace(raw, "</head>", `<script type="importmap">{"imports":{"three":"/custom.js"}}</script></head>`, 1)
-		if err := os.WriteFile(filepath.Join(dir, "index.html"), []byte(edited), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		unmodified, err := checkStarterSceneUnmodified(dir, task, "", "realism.json")
-		if err != nil || unmodified {
-			t.Fatalf("expected (false, nil) for non-empty importmap, got (%v, %v)", unmodified, err)
 		}
 	})
 
@@ -263,7 +325,7 @@ func TestIsStarterSceneUnmodified(t *testing.T) {
 		if err := os.Symlink(outside, mainPath); err != nil {
 			t.Fatal(err)
 		}
-		unmod, err := checkStarterSceneUnmodified(dir1, task, "", "realism.json")
+		unmod, err := checkWork(t, dir1, "")
 		if err == nil || unmod {
 			t.Fatalf("expected (false, non-nil err) for symlinked src/main.js, got (%v, %v)", unmod, err)
 		}
@@ -277,7 +339,7 @@ func TestIsStarterSceneUnmodified(t *testing.T) {
 		if err := os.Symlink(outside, idxPath); err != nil {
 			t.Fatal(err)
 		}
-		unmod, err = checkStarterSceneUnmodified(dir2, task, "", "realism.json")
+		unmod, err = checkWork(t, dir2, "")
 		if err == nil || unmod {
 			t.Fatalf("expected (false, non-nil err) for symlinked index.html, got (%v, %v)", unmod, err)
 		}
@@ -348,14 +410,14 @@ func TestIsStarterSceneUnmodified(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dir, "realism.json"), updated, 0o644); err != nil {
 			t.Fatal(err)
 		}
-		cfg, cfgFile, err := loadSceneConfigBounded(dir)
+		cfg, cfgFile, cfgRaw, err := loadSceneConfigBounded(dir)
 		if err != nil {
 			t.Fatalf("loadSceneConfigBounded: %v", err)
 		}
 		if cfgFile != "realism.json" {
 			t.Fatalf("cfgFile = %q, want realism.json", cfgFile)
 		}
-		unmodified, err := checkStarterSceneUnmodified(dir, task, cfg.Entry, cfgFile)
+		unmodified, err := checkStarterSceneUnmodified(dir, task, cfg.Entry, cfgFile, cfgRaw)
 		if err != nil || unmodified {
 			t.Fatalf("expected (false, nil) for realism.json entry=%q, got (%v, %v)", cfg.Entry, unmodified, err)
 		}
@@ -375,7 +437,7 @@ func TestIsStarterSceneUnmodified(t *testing.T) {
 		if err := os.WriteFile(pkgPath, []byte(edited), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		unmodified, err := checkStarterSceneUnmodified(dir, task, "", "realism.json")
+		unmodified, err := checkWork(t, dir, "")
 		if err != nil || unmodified {
 			t.Fatalf("expected (false, nil) when package.json build changes, got (%v, %v)", unmodified, err)
 		}
@@ -400,9 +462,26 @@ func TestIsStarterSceneUnmodified(t *testing.T) {
 		if err := os.WriteFile(cfgPath, updated, 0o644); err != nil {
 			t.Fatal(err)
 		}
-		unmodified, err := checkStarterSceneUnmodified(dir, task, "", "realism.json")
+		unmodified, err := checkWork(t, dir, "")
 		if err != nil || unmodified {
 			t.Fatalf("expected (false, nil) when realism.json serve changes, got (%v, %v)", unmodified, err)
+		}
+	})
+
+	t.Run("single-read cfgRaw snapshot is compared without reopening active config", func(t *testing.T) {
+		dir := makeStarterWork(t)
+		cfg, cfgFile, cfgRaw, err := loadSceneConfigBounded(dir)
+		if err != nil {
+			t.Fatalf("loadSceneConfigBounded: %v", err)
+		}
+		// Remove realism.json from disk after loadSceneConfigBounded read it:
+		// checkStarterSceneUnmodified must still succeed using cfgRaw without reopening realism.json.
+		if err := os.Remove(filepath.Join(dir, "realism.json")); err != nil {
+			t.Fatal(err)
+		}
+		unmodified, err := checkStarterSceneUnmodified(dir, task, cfg.Entry, cfgFile, cfgRaw)
+		if err != nil || !unmodified {
+			t.Fatalf("expected (true, nil) using pre-read cfgRaw without reopening disk, got (%v, %v)", unmodified, err)
 		}
 	})
 
@@ -416,7 +495,7 @@ func TestIsStarterSceneUnmodified(t *testing.T) {
 		if err := os.WriteFile(servePath, append(raw, []byte("\n// custom server behavior\n")...), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		unmodified, err := checkStarterSceneUnmodified(dir, task, "", "realism.json")
+		unmodified, err := checkWork(t, dir, "")
 		if err != nil || unmodified {
 			t.Fatalf("expected (false, nil) when serve.mjs changes, got (%v, %v)", unmodified, err)
 		}
@@ -432,7 +511,7 @@ func TestIsStarterSceneUnmodified(t *testing.T) {
 		if err := os.WriteFile(vitePath, append(raw, []byte("\n// custom vite alias\n")...), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		unmodified, err := checkStarterSceneUnmodified(dir, task, "", "realism.json")
+		unmodified, err := checkWork(t, dir, "")
 		if err != nil || unmodified {
 			t.Fatalf("expected (false, nil) when vite.config.js changes, got (%v, %v)", unmodified, err)
 		}
@@ -443,14 +522,14 @@ func TestIsStarterSceneUnmodified(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dir, "lmark.json"), []byte(`{"serve":"node alt.mjs"}`), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		cfg, cfgFile, err := loadSceneConfigBounded(dir)
+		cfg, cfgFile, cfgRaw, err := loadSceneConfigBounded(dir)
 		if err != nil {
 			t.Fatalf("loadSceneConfigBounded: %v", err)
 		}
 		if cfgFile != "realism.json" {
 			t.Fatalf("expected realism.json to remain active config, got %q", cfgFile)
 		}
-		unmodified, err := checkStarterSceneUnmodified(dir, task, cfg.Entry, cfgFile)
+		unmodified, err := checkStarterSceneUnmodified(dir, task, cfg.Entry, cfgFile, cfgRaw)
 		if err != nil || !unmodified {
 			t.Fatalf("expected (true, nil) when inactive lmark.json sits beside intact realism.json, got (%v, %v)", unmodified, err)
 		}
@@ -464,142 +543,114 @@ func TestIsStarterSceneUnmodified(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dir, "lmark.json"), []byte(`{"install":"npm install","build":"npm run build","serve":"node serve.mjs --port {port}","port":0,"entry":"/"}`), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		cfg, cfgFile, err := loadSceneConfigBounded(dir)
+		cfg, cfgFile, cfgRaw, err := loadSceneConfigBounded(dir)
 		if err != nil {
 			t.Fatalf("loadSceneConfigBounded: %v", err)
 		}
 		if cfgFile != "lmark.json" {
 			t.Fatalf("expected lmark.json to be selected, got %q", cfgFile)
 		}
-		unmodified, err := checkStarterSceneUnmodified(dir, task, cfg.Entry, cfgFile)
+		unmodified, err := checkStarterSceneUnmodified(dir, task, cfg.Entry, cfgFile, cfgRaw)
 		if err != nil || unmodified {
 			t.Fatalf("expected (false, nil) when realism.json is replaced by lmark.json, got (%v, %v)", unmodified, err)
 		}
 	})
 
-	t.Run("index.html inline onload event handler returns false", func(t *testing.T) {
-		dir := makeStarterWork(t)
-		raw := readStarterIndex(t, dir)
-		edited := strings.Replace(raw, "<body>", `<body onload="import('./src/scene.js')">`, 1)
-		if err := os.WriteFile(filepath.Join(dir, "index.html"), []byte(edited), 0o644); err != nil {
+	t.Run("legacy lmark.json-only starter upgraded with workspace realism.json returns false in checkStarterSceneUnmodified and Check", func(t *testing.T) {
+		tasksRoot := t.TempDir()
+		taskID := "custom-legacy-lmark"
+		taskDir := filepath.Join(tasksRoot, taskID)
+		starterDir := filepath.Join(taskDir, "starter")
+		if err := os.MkdirAll(filepath.Join(starterDir, "src"), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		unmodified, err := checkStarterSceneUnmodified(dir, task, "", "realism.json")
-		if err != nil || unmodified {
-			t.Fatalf("expected (false, nil) for <body onload=...>, got (%v, %v)", unmodified, err)
-		}
-	})
-
-	t.Run("index.html iframe element returns false", func(t *testing.T) {
-		dir := makeStarterWork(t)
-		raw := readStarterIndex(t, dir)
-		edited := strings.Replace(raw, "<body>", `<body><iframe src="./scene.html"></iframe>`, 1)
-		if err := os.WriteFile(filepath.Join(dir, "index.html"), []byte(edited), 0o644); err != nil {
+		railJSON := `{"scene":"custom-legacy-lmark","duration_s":2,"fps":24,"keys":[{"t":0,"pos":[0,1,3],"target":[0,1,0],"vfov":50},{"t":2,"pos":[0,1,3],"target":[0,1,0],"vfov":50}]}`
+		taskJSON := `{"id":"custom-legacy-lmark","title":"Legacy","kind":"scene","suite_version":"1.0","protocol_version":"1.0","starter_dir":"starter","scene":{"tier":"anchored","duration_s":2,"capture":{"width":640,"height":360,"fps":24},"rail":"rail.json","checkpoints_s":[0.5,1.5],"zero_asset":true}}`
+		lmarkCfg := `{"install":"","build":"","serve":"node serve.mjs","port":0,"entry":"/"}`
+		realismCfg := `{"install":"","build":"","serve":"node custom-serve.mjs","port":0,"entry":"/"}`
+		if err := os.WriteFile(filepath.Join(taskDir, "task.json"), []byte(taskJSON), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		unmodified, err := checkStarterSceneUnmodified(dir, task, "", "realism.json")
-		if err != nil || unmodified {
-			t.Fatalf("expected (false, nil) for <iframe src=...>, got (%v, %v)", unmodified, err)
-		}
-	})
-
-	t.Run("index.html script type application/x-ecmascript returns false", func(t *testing.T) {
-		dir := makeStarterWork(t)
-		raw := readStarterIndex(t, dir)
-		edited := strings.Replace(raw, "</body>", `<script type="application/x-ecmascript" src="./src/scene.js"></script></body>`, 1)
-		if err := os.WriteFile(filepath.Join(dir, "index.html"), []byte(edited), 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(taskDir, "PROMPT.md"), []byte("Build legacy scene\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		unmodified, err := checkStarterSceneUnmodified(dir, task, "", "realism.json")
-		if err != nil || unmodified {
-			t.Fatalf("expected (false, nil) for application/x-ecmascript script, got (%v, %v)", unmodified, err)
-		}
-	})
-
-	t.Run("index.html HTML-entity encoded script type returns false", func(t *testing.T) {
-		dir := makeStarterWork(t)
-		raw := readStarterIndex(t, dir)
-		edited := strings.Replace(raw, "</body>", `<script type="&#x6d;odule" src="./src/scene.js"></script></body>`, 1)
-		if err := os.WriteFile(filepath.Join(dir, "index.html"), []byte(edited), 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(taskDir, "rail.json"), []byte(railJSON), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		unmodified, err := checkStarterSceneUnmodified(dir, task, "", "realism.json")
-		if err != nil || unmodified {
-			t.Fatalf("expected (false, nil) for entity-encoded script type &#x6d;odule, got (%v, %v)", unmodified, err)
-		}
-	})
-
-	t.Run("index.html meta refresh, link stylesheet, and svg return false", func(t *testing.T) {
-		cases := []struct {
-			name string
-			edit func(string) string
-		}{
-			{
-				name: "meta refresh",
-				edit: func(s string) string {
-					return strings.Replace(s, "<head>", `<head><meta http-equiv="&#x72;efresh" content="0;url=./alt.html">`, 1)
-				},
-			},
-			{
-				name: "link stylesheet",
-				edit: func(s string) string {
-					return strings.Replace(s, "</head>", `<link rel="stylesheet" href="./scene.css"></head>`, 1)
-				},
-			},
-			{
-				name: "link modulepreload",
-				edit: func(s string) string {
-					return strings.Replace(s, "</head>", `<link rel="modulepreload" href="./src/scene.js"></head>`, 1)
-				},
-			},
-			{
-				name: "svg element",
-				edit: func(s string) string {
-					return strings.Replace(s, "<body>", `<body><svg width="100" height="100"></svg>`, 1)
-				},
-			},
-		}
-		for _, tc := range cases {
-			t.Run(tc.name, func(t *testing.T) {
-				dir := makeStarterWork(t)
-				edited := tc.edit(readStarterIndex(t, dir))
-				if err := os.WriteFile(filepath.Join(dir, "index.html"), []byte(edited), 0o644); err != nil {
-					t.Fatal(err)
-				}
-				unmodified, err := checkStarterSceneUnmodified(dir, task, "", "realism.json")
-				if err != nil || unmodified {
-					t.Fatalf("expected (false, nil) for %s, got (%v, %v)", tc.name, unmodified, err)
-				}
-			})
-		}
-	})
-
-	t.Run("index.html inert title, comment, whitespace, and application/json block still return true", func(t *testing.T) {
-		dir := makeStarterWork(t)
-		raw := readStarterIndex(t, dir)
-		edited := strings.Replace(raw, "<title>Realism-Bench Scene</title>", "<title>New Title</title>", 1)
-		edited = strings.Replace(edited, "<body>", "<body>\n  <!-- harmless comment -->\n  <script type=\"application/json\">{\"x\":1}</script>\n", 1)
-		edited = "\n  <!-- leading comment -->\n" + edited + "\n"
-		if err := os.WriteFile(filepath.Join(dir, "index.html"), []byte(edited), 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(starterDir, "lmark.json"), []byte(lmarkCfg), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		unmodified, err := checkStarterSceneUnmodified(dir, task, "", "realism.json")
-		if err != nil || !unmodified {
-			t.Fatalf("expected (true, nil) for inert title + comment + application/json block, got (%v, %v)", unmodified, err)
+		if err := os.WriteFile(filepath.Join(starterDir, "index.html"), []byte("<!doctype html><html><body><script type=\"module\" src=\"./src/main.js\"></script></body></html>\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(starterDir, "src", "main.js"), []byte("export const legacy = 1;\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		t.Setenv("REALISM_BENCH_TASKS_DIR", tasksRoot)
+		legacyTask, err := tasks.Load(taskID)
+		if err != nil {
+			t.Fatalf("tasks.Load(%s): %v", taskID, err)
+		}
+
+		workDir := t.TempDir()
+		if err := legacyTask.CopyStarter(workDir); err != nil {
+			t.Fatalf("CopyStarter: %v", err)
+		}
+		// Untouched legacy starter -> unmodified == true
+		cfg, cfgFile, cfgRaw, err := loadSceneConfigBounded(workDir)
+		if err != nil {
+			t.Fatalf("loadSceneConfigBounded(untouched): %v", err)
+		}
+		if cfgFile != "lmark.json" {
+			t.Fatalf("expected untouched legacy starter cfgFile=lmark.json, got %q", cfgFile)
+		}
+		if unmod, err := checkStarterSceneUnmodified(workDir, legacyTask, cfg.Entry, cfgFile, cfgRaw); err != nil || !unmod {
+			t.Fatalf("expected untouched legacy starter (true, nil), got (%v, %v)", unmod, err)
+		}
+
+		// Add higher-priority realism.json to workspace -> unmodified MUST be false!
+		if err := os.WriteFile(filepath.Join(workDir, "realism.json"), []byte(realismCfg), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cfg, cfgFile, cfgRaw, err = loadSceneConfigBounded(workDir)
+		if err != nil {
+			t.Fatalf("loadSceneConfigBounded(upgraded): %v", err)
+		}
+		if cfgFile != "realism.json" {
+			t.Fatalf("expected upgraded workspace cfgFile=realism.json, got %q", cfgFile)
+		}
+		if unmod, err := checkStarterSceneUnmodified(workDir, legacyTask, cfg.Entry, cfgFile, cfgRaw); err != nil || unmod {
+			t.Fatalf("expected (false, nil) when legacy lmark.json starter gains realism.json, got (%v, %v)", unmod, err)
+		}
+
+		// Verify Check also defers past starter gate (StarterUnmodified == false).
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		rep, err := Check(ctx, workDir, CheckOptions{
+			TaskID:       taskID,
+			NoBuild:      true,
+			AllowStarter: false,
+		})
+		if err != nil {
+			t.Fatalf("Check returned unexpected error: %v", err)
+		}
+		if rep.StarterUnmodified {
+			t.Fatalf("expected Check StarterUnmodified=false when workspace adds realism.json over legacy lmark.json starter, got %+v", rep)
 		}
 	})
 }
 
-func TestCheckIndexHTMLAllowlistCanonicalization(t *testing.T) {
+func TestCheckIndexHTMLStrictSHA256(t *testing.T) {
 	task, err := tasks.Load("r-rain-window")
 	if err != nil {
 		t.Fatalf("load r-rain-window: %v", err)
 	}
 
 	cases := []struct {
-		name              string
-		editIndex         func(string) string
-		wantStarterUnmod  bool
+		name             string
+		editIndex        func(string) string
+		wantStarterUnmod bool
 	}{
 		{
 			name: "canvas CSS edit inside style tag defers to eval",
@@ -616,61 +667,25 @@ func TestCheckIndexHTMLAllowlistCanonicalization(t *testing.T) {
 			wantStarterUnmod: false,
 		},
 		{
-			name: "Turkish title Istanbul plus redirected script defers to eval",
-			editIndex: func(s string) string {
-				s = strings.Replace(s, "<title>Realism-Bench Scene</title>", "<title>İstanbul</title>", 1)
-				return strings.Replace(s, `./src/main.js`, `./src/scene.js`, 1)
-			},
-			wantStarterUnmod: false,
-		},
-		{
-			name: "custom title alone stays starter unmodified",
+			name: "custom title edit defers to eval",
 			editIndex: func(s string) string {
 				return strings.Replace(s, "<title>Realism-Bench Scene</title>", "<title>Custom</title>", 1)
 			},
-			wantStarterUnmod: true,
+			wantStarterUnmod: false,
 		},
 		{
-			name: "application/json data script stays starter unmodified",
+			name: "application/json data script defers to eval",
 			editIndex: func(s string) string {
 				return strings.Replace(s, "</body>", `<script type="application/json">{"x":1}</script></body>`, 1)
 			},
+			wantStarterUnmod: false,
+		},
+		{
+			name: "CRLF-only line ending normalization stays starter unmodified",
+			editIndex: func(s string) string {
+				return strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\n", "\r\n")
+			},
 			wantStarterUnmod: true,
-		},
-		{
-			name: "application/x-ecmascript script defers to eval",
-			editIndex: func(s string) string {
-				return strings.Replace(s, "</body>", `<script type="application/x-ecmascript" src="./src/scene.js"></script></body>`, 1)
-			},
-			wantStarterUnmod: false,
-		},
-		{
-			name: "entity-encoded module script type defers to eval",
-			editIndex: func(s string) string {
-				return strings.Replace(s, "</body>", `<script type="&#x6d;odule" src="./src/scene.js"></script></body>`, 1)
-			},
-			wantStarterUnmod: false,
-		},
-		{
-			name: "body onload handler defers to eval",
-			editIndex: func(s string) string {
-				return strings.Replace(s, "<body>", `<body onload="window.__ran=1">`, 1)
-			},
-			wantStarterUnmod: false,
-		},
-		{
-			name: "iframe element defers to eval",
-			editIndex: func(s string) string {
-				return strings.Replace(s, "<body>", `<body><iframe src="./alt.html"></iframe>`, 1)
-			},
-			wantStarterUnmod: false,
-		},
-		{
-			name: "base href defers to eval",
-			editIndex: func(s string) string {
-				return strings.Replace(s, "<head>", `<head><base href="/alt/">`, 1)
-			},
-			wantStarterUnmod: false,
 		},
 	}
 
@@ -731,7 +746,7 @@ func TestEvalRunFailsFastOnUntouchedStarterForNonStarterHarnesses(t *testing.T) 
 			if err := task.CopyStarter(workDir); err != nil {
 				t.Fatalf("CopyStarter: %v", err)
 			}
-			// Simulate an agent creating a scratch file without editing src/main.js.
+			// Simulate an agent creating a scratch file without editing starter files.
 			if err := os.WriteFile(filepath.Join(workDir, "src", "unused.js"), []byte("export const scratch = 1;\n"), 0o644); err != nil {
 				t.Fatal(err)
 			}

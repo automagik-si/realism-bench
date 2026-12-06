@@ -4,10 +4,46 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
 	"strings"
+
+	"automagik.si/lmark/internal/tasks"
 )
+
+const maxQwenSettingsFileBytes = 4 << 20 // 4 MiB cap for Qwen settings.json reads
+
+var qwenEnvVarPattern = regexp.MustCompile(`\$(?:(\w+)|\{([^}]+)\})`)
+
+// OptionalNullableString distinguishes an omitted JSON property (Set=false),
+// an explicit JSON null (Set=true, Null=true), and an explicit JSON string (Set=true, Null=false).
+type OptionalNullableString struct {
+	Set   bool
+	Null  bool
+	Value string
+}
+
+// UnmarshalJSON records presence, explicit null, or string value.
+func (o *OptionalNullableString) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	o.Set = true
+	if bytes.Equal(trimmed, []byte("null")) {
+		o.Null = true
+		o.Value = ""
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(trimmed, &s); err != nil {
+		return err
+	}
+	o.Null = false
+	o.Value = s
+	return nil
+}
 
 // QwenModelProvider describes a single model provider entry in Qwen Code's settings.json.
 type QwenModelProvider struct {
@@ -60,7 +96,33 @@ type NamedQwenProvider struct {
 // OrderedQwenModelProviders preserves the exact JSON object declaration order of settings.modelProviders.
 type OrderedQwenModelProviders []NamedQwenProvider
 
-// UnmarshalJSON reads settings.modelProviders token-by-token in exact JSON declaration order.
+// parseJSArrayIndex reports whether key is a canonical ECMA-262 array index
+// (non-negative decimal integer < 2^32 - 1 with no leading zeros).
+func parseJSArrayIndex(key string) (uint32, bool) {
+	if len(key) == 0 {
+		return 0, false
+	}
+	if key == "0" {
+		return 0, true
+	}
+	if key[0] < '1' || key[0] > '9' {
+		return 0, false
+	}
+	for i := 1; i < len(key); i++ {
+		if key[i] < '0' || key[i] > '9' {
+			return 0, false
+		}
+	}
+	v, err := strconv.ParseUint(key, 10, 32)
+	if err != nil || v == math.MaxUint32 {
+		return 0, false
+	}
+	return uint32(v), true
+}
+
+// UnmarshalJSON reads settings.modelProviders token-by-token and orders keys matching
+// JavaScript Object.entries (ECMA-262 OrdinaryOwnPropertyKeys): array-index keys first in
+// ascending uint32 order, followed by non-index string keys in exact JSON insertion order.
 func (o *OrderedQwenModelProviders) UnmarshalJSON(data []byte) error {
 	trimmed := bytes.TrimSpace(data)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
@@ -104,7 +166,28 @@ func (o *OrderedQwenModelProviders) UnmarshalJSON(data []byte) error {
 	if _, err := dec.Token(); err != nil {
 		return err
 	}
-	*o = out
+	type indexedProvider struct {
+		idx   uint32
+		entry NamedQwenProvider
+	}
+	var arrayIdx []indexedProvider
+	var nonIdx OrderedQwenModelProviders
+	for _, entry := range out {
+		if n, isIdx := parseJSArrayIndex(entry.ProviderID); isIdx {
+			arrayIdx = append(arrayIdx, indexedProvider{idx: n, entry: entry})
+		} else {
+			nonIdx = append(nonIdx, entry)
+		}
+	}
+	sort.Slice(arrayIdx, func(i, j int) bool {
+		return arrayIdx[i].idx < arrayIdx[j].idx
+	})
+	ordered := make(OrderedQwenModelProviders, 0, len(out))
+	for _, item := range arrayIdx {
+		ordered = append(ordered, item.entry)
+	}
+	ordered = append(ordered, nonIdx...)
+	*o = ordered
 	return nil
 }
 
@@ -114,8 +197,8 @@ type QwenSettings struct {
 	ModelProviders   OrderedQwenModelProviders `json:"modelProviders"`
 	ProviderProtocol map[string]string         `json:"providerProtocol"`
 	Model            struct {
-		Name    string  `json:"name"`
-		BaseURL *string `json:"baseUrl,omitempty"`
+		Name    string                 `json:"name"`
+		BaseURL OptionalNullableString `json:"baseUrl,omitempty"`
 	} `json:"model"`
 	Security struct {
 		Auth struct {
@@ -159,15 +242,15 @@ func (s *QwenSettings) UnmarshalJSON(data []byte) error {
 	s.Advanced.RuntimeOutputDir = raw.Advanced.RuntimeOutputDir
 	if len(raw.Model) > 0 {
 		var mObj struct {
-			Name         string  `json:"name"`
-			BaseURL      *string `json:"baseUrl"`
-			BaseURLSnake *string `json:"base_url"`
+			Name         string                 `json:"name"`
+			BaseURL      OptionalNullableString `json:"baseUrl"`
+			BaseURLSnake OptionalNullableString `json:"base_url"`
 		}
 		if json.Unmarshal(raw.Model, &mObj) == nil {
 			s.Model.Name = mObj.Name
-			if mObj.BaseURL != nil {
+			if mObj.BaseURL.Set {
 				s.Model.BaseURL = mObj.BaseURL
-			} else if mObj.BaseURLSnake != nil {
+			} else if mObj.BaseURLSnake.Set {
 				s.Model.BaseURL = mObj.BaseURLSnake
 			}
 		} else {
@@ -181,8 +264,8 @@ func (s *QwenSettings) UnmarshalJSON(data []byte) error {
 }
 
 // resolveQwenPath matches Qwen 0.29.5 Storage.resolvePath(dir, cwd):
-// expands leading "~", "~/", or "~\" against os.UserHomeDir(), and resolves relative
-// paths against cwd (or process cwd when cwd is empty).
+// expands leading "~", "~/", or "~\" against os.UserHomeDir() (splitting nested "/" and "\"
+// separators), and resolves relative paths against cwd (or process cwd when cwd is empty).
 func resolveQwenPath(dir, cwd string) string {
 	p := strings.TrimSpace(dir)
 	if p == "" {
@@ -194,7 +277,8 @@ func resolveQwenPath(dir, cwd string) string {
 		}
 	} else if strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`) {
 		if home, err := os.UserHomeDir(); err == nil && home != "" {
-			p = filepath.Join(home, p[2:])
+			parts := strings.FieldsFunc(p[2:], func(r rune) bool { return r == '/' || r == '\\' })
+			p = filepath.Join(append([]string{home}, parts...)...)
 		}
 	}
 	if !filepath.IsAbs(p) {
@@ -268,14 +352,62 @@ func ReadQwenSettings() (QwenSettings, error) {
 	return ReadQwenSettingsWithCWD("")
 }
 
+// resolveQwenEnvVars interpolates $VAR and ${VAR} references in a Qwen settings string
+// matching Qwen 0.29.5 resolveEnvVarsInString, skipping SESSION_ID / QWEN_CODE_SESSION_ID
+// and preserving unset placeholders verbatim.
+func resolveQwenEnvVars(s string) string {
+	if !strings.Contains(s, "$") {
+		return s
+	}
+	return qwenEnvVarPattern.ReplaceAllStringFunc(s, func(match string) string {
+		sub := qwenEnvVarPattern.FindStringSubmatch(match)
+		varName := sub[1]
+		if varName == "" {
+			varName = sub[2]
+		}
+		upper := strings.ToUpper(varName)
+		if upper == "SESSION_ID" || upper == "QWEN_CODE_SESSION_ID" {
+			return match
+		}
+		if val, ok := os.LookupEnv(varName); ok {
+			return val
+		}
+		return match
+	})
+}
+
+func applyQwenEnvVars(cfg *QwenSettings) {
+	cfg.Model.Name = resolveQwenEnvVars(cfg.Model.Name)
+	if cfg.Model.BaseURL.Set && !cfg.Model.BaseURL.Null {
+		cfg.Model.BaseURL.Value = resolveQwenEnvVars(cfg.Model.BaseURL.Value)
+	}
+	cfg.Security.Auth.SelectedType = resolveQwenEnvVars(cfg.Security.Auth.SelectedType)
+	cfg.Security.Auth.BaseURL = resolveQwenEnvVars(cfg.Security.Auth.BaseURL)
+	cfg.Advanced.RuntimeOutputDir = resolveQwenEnvVars(cfg.Advanced.RuntimeOutputDir)
+	for k, v := range cfg.ProviderProtocol {
+		cfg.ProviderProtocol[k] = resolveQwenEnvVars(v)
+	}
+	for i := range cfg.ModelProviders {
+		for j := range cfg.ModelProviders[i].Models {
+			m := &cfg.ModelProviders[i].Models[j]
+			m.ID = resolveQwenEnvVars(m.ID)
+			m.Name = resolveQwenEnvVars(m.Name)
+			m.BaseURL = resolveQwenEnvVars(m.BaseURL)
+			m.EnvKey = resolveQwenEnvVars(m.EnvKey)
+			m.WireAPI = resolveQwenEnvVars(m.WireAPI)
+		}
+	}
+}
+
 // ReadQwenSettingsWithCWD reads and parses Qwen Code's JSONC settings file from
-// QwenSettingsPathWithCWD(cwd), tolerating UTF-8 BOM, // and /* */ comments, and trailing commas.
+// QwenSettingsPathWithCWD(cwd) using a bounded nonblocking regular-file read, tolerating
+// UTF-8 BOM, // and /* */ comments, trailing commas, and $VAR/${VAR} env interpolation.
 func ReadQwenSettingsWithCWD(cwd string) (QwenSettings, error) {
-	settingsPath := QwenSettingsPathWithCWD(cwd)
-	if settingsPath == "" {
+	dir := GlobalQwenDirWithCWD(cwd)
+	if dir == "" {
 		return QwenSettings{}, os.ErrNotExist
 	}
-	raw, err := os.ReadFile(settingsPath)
+	raw, err := tasks.ReadBoundedRegularFileInDir(dir, "settings.json", maxQwenSettingsFileBytes)
 	if err != nil {
 		return QwenSettings{}, err
 	}
@@ -284,6 +416,7 @@ func ReadQwenSettingsWithCWD(cwd string) (QwenSettings, error) {
 	if err := json.Unmarshal(cleaned, &cfg); err != nil {
 		return QwenSettings{}, err
 	}
+	applyQwenEnvVars(&cfg)
 	return cfg, nil
 }
 
@@ -322,7 +455,7 @@ func tryResolveModelProtocol(providerID string, model QwenModelProvider, provide
 	if base == "openai" && wire == "responses" {
 		return "openai-responses"
 	}
-	if base == "openai-responses" && wire == "chat" {
+	if base == "openai-responses" && wire == "chat-completions" {
 		return "openai"
 	}
 	return base
@@ -421,10 +554,11 @@ func resolveModelSelectionAuthType(selectedAuthType, resolvedModel string, resol
 		}
 		return entries[0]
 	}
-	if resolvedFromSettings && settings.Model.BaseURL != nil {
+	if resolvedFromSettings && settings.Model.BaseURL.Set {
+		wantEmpty := settings.Model.BaseURL.Null || settings.Model.BaseURL.Value == ""
 		var exact []candidate
 		for _, c := range candidates {
-			if c.model.BaseURL == *settings.Model.BaseURL {
+			if (c.model.BaseURL == "") == wantEmpty && c.model.BaseURL == settings.Model.BaseURL.Value {
 				exact = append(exact, c)
 			}
 		}
@@ -482,11 +616,20 @@ func ResolveQwenActiveEndpoint(requestedModel string, settings QwenSettings) (au
 	if modelID != "" {
 		providers := CollectQwenProviderModels(settings, authType)
 		var matched *QwenModelProvider
-		if resolvedFromSettings && settings.Model.BaseURL != nil && *settings.Model.BaseURL != "" && authType != "qwen-subscription" {
-			for i := range providers {
-				if providers[i].ID == modelID && providers[i].BaseURL == *settings.Model.BaseURL {
-					matched = &providers[i]
-					break
+		if resolvedFromSettings && settings.Model.BaseURL.Set && authType != "qwen-subscription" {
+			if !settings.Model.BaseURL.Null && settings.Model.BaseURL.Value != "" {
+				for i := range providers {
+					if providers[i].ID == modelID && providers[i].BaseURL == settings.Model.BaseURL.Value {
+						matched = &providers[i]
+						break
+					}
+				}
+			} else {
+				for i := range providers {
+					if providers[i].ID == modelID && providers[i].BaseURL == "" {
+						matched = &providers[i]
+						break
+					}
 				}
 			}
 		}

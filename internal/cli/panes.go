@@ -362,6 +362,8 @@ func RunHeadlessParallelSuite(ctx context.Context, sceneIDs []string, opts Suite
 		Harness:         opts.Harness,
 		Profile:         opts.Profile,
 		Model:           opts.Model,
+		RawModel:        strings.TrimSpace(opts.Model),
+		RawModelSet:     true,
 		IsLocalOverride: opts.IsLocal,
 		PowerCmd:        opts.PowerCmd,
 		ManualWatts:     opts.Watts,
@@ -383,9 +385,6 @@ func RunHeadlessParallelSuite(ctx context.Context, sceneIDs []string, opts Suite
 	childOpts.PowerCmd = ""
 	childOpts.Watts = 0
 	childOpts.VLLMMetrics = ""
-	if isLocal {
-		childOpts.IsLocal = true
-	}
 
 	jobs := BuildPaneJobs(sceneIDs, childOpts)
 	suiteStart := time.Now()

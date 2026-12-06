@@ -352,6 +352,11 @@ func (m RunMeta) isLocalMeta() bool {
 	return false
 }
 
+// EffectiveIsLocal reports whether the run is local using the canonical runstore locality precedence.
+func (m RunMeta) EffectiveIsLocal() bool {
+	return m.isLocalMeta()
+}
+
 // PublicModel returns the host-neutral public model identifier for this run.
 func (m RunMeta) PublicModel() string {
 	return CanonicalModel(m.Model, m.Recipe, m.isLocalMeta())

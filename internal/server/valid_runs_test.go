@@ -1861,3 +1861,87 @@ func TestStarterUnmodifiedRejectedOnSubmitAndHiddenInValidRunsOnly(t *testing.T)
 		t.Fatalf("leaderboard total_runs=%d, want 1", lb.TotalRuns)
 	}
 }
+
+func TestLeaderboardRespectsEndpointLocalityRemoteOverModelPrefix(t *testing.T) {
+	st, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	runID, runDir, err := st.NewRunDir("r-rain-window", "qwen", "vllm/shared")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sanitizedMeta := runstore.SanitizeMetaForPublic(runstore.RunMeta{
+		ID:               runID,
+		Task:             "r-rain-window",
+		SuiteVersion:     "2.0",
+		User:             "demo",
+		Harness:          "qwen",
+		Model:            "vllm/shared",
+		IsLocal:          false,
+		EndpointLocality: "remote",
+		StartedAt:        time.Now().UTC(),
+		EndedAt:          time.Now().UTC(),
+		WallSeconds:      12,
+	})
+	if sanitizedMeta.IsLocal || sanitizedMeta.EndpointLocality != "remote" {
+		t.Fatalf("expected sanitized meta remote, got %+v", sanitizedMeta)
+	}
+	if err := st.SaveMeta(runDir, sanitizedMeta); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveEval(runDir, runstore.EvalReport{
+		RunID:        runID,
+		Task:         "r-rain-window",
+		SuiteVersion: "2.0",
+		Passed:       true,
+		AvgFPS:       60,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := server.New(server.Options{Store: st, ValidRunsOnly: true})
+	defer srv.Close()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 1. deployment=cloud returns 1 row with is_local=false.
+	code, raw := httpDo(t, http.MethodGet, ts.URL+"/api/v1/leaderboard?suite=2.0&deployment=cloud", "")
+	if code != http.StatusOK {
+		t.Fatalf("GET leaderboard deployment=cloud status=%d body=%s", code, raw)
+	}
+	var cloudLB struct {
+		Rows []struct {
+			Model   string `json:"model"`
+			IsLocal bool   `json:"is_local"`
+		} `json:"rows"`
+	}
+	if err := json.Unmarshal(raw, &cloudLB); err != nil {
+		t.Fatal(err)
+	}
+	if len(cloudLB.Rows) != 1 {
+		t.Fatalf("deployment=cloud rows=%d, want 1 (body=%s)", len(cloudLB.Rows), raw)
+	}
+	if cloudLB.Rows[0].IsLocal || cloudLB.Rows[0].Model != "vllm/shared" {
+		t.Fatalf("deployment=cloud row=%+v, want model=vllm/shared is_local=false", cloudLB.Rows[0])
+	}
+
+	// 2. deployment=local returns 0 rows.
+	code, raw = httpDo(t, http.MethodGet, ts.URL+"/api/v1/leaderboard?suite=2.0&deployment=local", "")
+	if code != http.StatusOK {
+		t.Fatalf("GET leaderboard deployment=local status=%d body=%s", code, raw)
+	}
+	var localLB struct {
+		Rows []struct {
+			Model   string `json:"model"`
+			IsLocal bool   `json:"is_local"`
+		} `json:"rows"`
+	}
+	if err := json.Unmarshal(raw, &localLB); err != nil {
+		t.Fatal(err)
+	}
+	if len(localLB.Rows) != 0 {
+		t.Fatalf("deployment=local rows=%d, want 0 (body=%s)", len(localLB.Rows), raw)
+	}
+}

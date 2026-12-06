@@ -565,5 +565,187 @@ func TestQwen0295ResolveCliGenerationConfigAndPaths(t *testing.T) {
 		if got := GlobalQwenDirWithCWD(workDir); got != filepath.Join(home, "my-qwen") {
 			t.Fatalf("QWEN_HOME=~/my-qwen -> %q, want %q", got, filepath.Join(home, "my-qwen"))
 		}
+
+		// 5. Nested tilde backslash paths resolve to <home>/logs/qwen on Unix
+		t.Setenv("QWEN_RUNTIME_DIR", `~\logs\qwen`)
+		if got := QwenRuntimeDirWithCWD(workDir); got != filepath.Join(home, "logs", "qwen") {
+			t.Fatalf(`QWEN_RUNTIME_DIR=~\logs\qwen -> %q, want %q`, got, filepath.Join(home, "logs", "qwen"))
+		}
+		t.Setenv("QWEN_RUNTIME_DIR", "")
+		t.Setenv("QWEN_HOME", `~\cfg\qwen`)
+		if got := GlobalQwenDirWithCWD(workDir); got != filepath.Join(home, "cfg", "qwen") {
+			t.Fatalf(`QWEN_HOME=~\cfg\qwen -> %q, want %q`, got, filepath.Join(home, "cfg", "qwen"))
+		}
+	})
+
+	t.Run("wireApi chat-completions under openai-responses matches CLI openai (and typo chat does not)", func(t *testing.T) {
+		clearEnv(t)
+		var cfg QwenSettings
+		raw := `{
+  "modelProviders": {
+    "openai-responses": [
+      {"id": "dup-resp", "baseUrl": "https://resp.example.com/v1"},
+      {"id": "dup-resp", "wireApi": "chat-completions", "baseUrl": "http://127.0.0.1:8000/v1"}
+    ]
+  }
+}`
+		if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+			t.Fatal(err)
+		}
+		authType, mid, base, ok := ResolveQwenActiveEndpoint("dup-resp", cfg)
+		if !ok || authType != "openai" || mid != "dup-resp" || base != "http://127.0.0.1:8000/v1" {
+			t.Fatalf("chat-completions got (%q, %q, %q, %v), want (openai, dup-resp, http://127.0.0.1:8000/v1, true)", authType, mid, base, ok)
+		}
+
+		// Verify invalid wireApi "chat" does NOT switch openai-responses -> openai.
+		var badCfg QwenSettings
+		badRaw := `{
+  "modelProviders": {
+    "openai-responses": [
+      {"id": "dup-resp", "baseUrl": "https://resp.example.com/v1"},
+      {"id": "dup-resp", "wireApi": "chat", "baseUrl": "http://127.0.0.1:8000/v1"}
+    ]
+  }
+}`
+		if err := json.Unmarshal([]byte(badRaw), &badCfg); err != nil {
+			t.Fatal(err)
+		}
+		authType, mid, base, ok = ResolveQwenActiveEndpoint("dup-resp", badCfg)
+		if !ok || authType != "openai-responses" || mid != "dup-resp" || base != "https://resp.example.com/v1" {
+			t.Fatalf("legacy chat typo got (%q, %q, %q, %v), want (openai-responses, dup-resp, https://resp.example.com/v1, true)", authType, mid, base, ok)
+		}
+	})
+
+	t.Run("ECMA-262 Object.entries key order puts array-index keys before non-index keys", func(t *testing.T) {
+		clearEnv(t)
+		var cfg QwenSettings
+		raw := `{
+  "providerProtocol": {
+    "z": "openai",
+    "10": "openai",
+    "1": "openai",
+    "2": "openai"
+  },
+  "modelProviders": {
+    "z": [
+      {"id": "idx-model", "baseUrl": "https://z.example.com/v1"}
+    ],
+    "10": [
+      {"id": "idx-model", "baseUrl": "https://ten.example.com/v1"}
+    ],
+    "1": [
+      {"id": "idx-model", "baseUrl": "http://127.0.0.1:8001/v1"}
+    ],
+    "2": [
+      {"id": "idx-model", "baseUrl": "http://127.0.0.1:8002/v1"}
+    ]
+  }
+}`
+		if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+			t.Fatal(err)
+		}
+		if len(cfg.ModelProviders) != 4 ||
+			cfg.ModelProviders[0].ProviderID != "1" ||
+			cfg.ModelProviders[1].ProviderID != "2" ||
+			cfg.ModelProviders[2].ProviderID != "10" ||
+			cfg.ModelProviders[3].ProviderID != "z" {
+			t.Fatalf("unexpected provider key order: %+v", cfg.ModelProviders)
+		}
+		_, mid, base, ok := ResolveQwenActiveEndpoint("idx-model", cfg)
+		if !ok || mid != "idx-model" || base != "http://127.0.0.1:8001/v1" {
+			t.Fatalf("expected array-index key '1' selected first, got (%q, %q, %v)", mid, base, ok)
+		}
+	})
+
+	t.Run("explicit model.baseUrl null selects provider entry with no baseUrl and falls through to OPENAI_BASE_URL", func(t *testing.T) {
+		clearEnv(t)
+		t.Setenv("OPENAI_BASE_URL", "http://127.0.0.1:9000/v1")
+		var cfg QwenSettings
+		raw := `{
+  "modelProviders": {
+    "openai": [
+      {"id": "shared-null", "baseUrl": "https://remote.example.com/v1"},
+      {"id": "shared-null", "wireApi": "responses"}
+    ]
+  },
+  "model": {"name": "shared-null", "baseUrl": null}
+}`
+		if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+			t.Fatal(err)
+		}
+		if !cfg.Model.BaseURL.Set || !cfg.Model.BaseURL.Null || cfg.Model.BaseURL.Value != "" {
+			t.Fatalf("unexpected tri-state BaseURL: %+v", cfg.Model.BaseURL)
+		}
+		authType, mid, base, ok := ResolveQwenActiveEndpoint("", cfg)
+		if !ok || authType != "openai-responses" || mid != "shared-null" || base != "http://127.0.0.1:9000/v1" {
+			t.Fatalf("explicit null baseUrl got (%q, %q, %q, %v), want (openai-responses, shared-null, http://127.0.0.1:9000/v1, true)", authType, mid, base, ok)
+		}
+
+		// Contrast: omitted model.baseUrl keeps first entry (openai + remote baseUrl).
+		var omittedCfg QwenSettings
+		omittedRaw := `{
+  "modelProviders": {
+    "openai": [
+      {"id": "shared-null", "baseUrl": "https://remote.example.com/v1"},
+      {"id": "shared-null", "wireApi": "responses"}
+    ]
+  },
+  "model": {"name": "shared-null"}
+}`
+		if err := json.Unmarshal([]byte(omittedRaw), &omittedCfg); err != nil {
+			t.Fatal(err)
+		}
+		if omittedCfg.Model.BaseURL.Set {
+			t.Fatalf("expected omitted BaseURL.Set=false, got %+v", omittedCfg.Model.BaseURL)
+		}
+		authType, mid, base, ok = ResolveQwenActiveEndpoint("", omittedCfg)
+		if !ok || authType != "openai" || mid != "shared-null" || base != "https://remote.example.com/v1" {
+			t.Fatalf("omitted baseUrl got (%q, %q, %q, %v), want (openai, shared-null, https://remote.example.com/v1, true)", authType, mid, base, ok)
+		}
+	})
+
+	t.Run("settings env interpolation resolves $VAR and ${VAR} for baseUrl and runtimeOutputDir", func(t *testing.T) {
+		clearEnv(t)
+		qwenHome := t.TempDir()
+		rtDir := filepath.Join(t.TempDir(), "rt-out")
+		t.Setenv("QWEN_HOME", qwenHome)
+		t.Setenv("QWEN_TEST_BASE", "http://127.0.0.1:8123/v1")
+		t.Setenv("QWEN_TEST_RT", rtDir)
+		t.Setenv("SESSION_ID", "should-not-expand")
+		t.Setenv("QWEN_CODE_SESSION_ID", "should-not-expand-2")
+		t.Setenv("QWEN_UNSET_PLACEHOLDER", "")
+		_ = os.Unsetenv("QWEN_UNSET_PLACEHOLDER")
+
+		raw := `{
+  "modelProviders": {
+    "openai": [
+      {"id": "env-model", "baseUrl": "${QWEN_TEST_BASE}"},
+      {"id": "unset-model", "baseUrl": "$QWEN_UNSET_PLACEHOLDER"}
+    ]
+  },
+  "model": {"name": "env-model", "baseUrl": "$QWEN_TEST_BASE"},
+  "advanced": {"runtimeOutputDir": "$QWEN_TEST_RT/$SESSION_ID/${QWEN_CODE_SESSION_ID}"}
+}`
+		if err := os.WriteFile(filepath.Join(qwenHome, "settings.json"), []byte(raw), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		authType, mid, base, ok := ResolveQwenActiveEndpointWithCWD("", "")
+		if !ok || authType != "openai" || mid != "env-model" || base != "http://127.0.0.1:8123/v1" {
+			t.Fatalf("interpolated baseUrl got (%q, %q, %q, %v)", authType, mid, base, ok)
+		}
+
+		// Unset placeholder is preserved verbatim.
+		_, _, unsetBase, ok := ResolveQwenActiveEndpointWithCWD("unset-model", "")
+		if !ok || unsetBase != "$QWEN_UNSET_PLACEHOLDER" {
+			t.Fatalf("unset placeholder got (%q, %v), want ($QWEN_UNSET_PLACEHOLDER, true)", unsetBase, ok)
+		}
+
+		// runtimeOutputDir interpolates $QWEN_TEST_RT while leaving $SESSION_ID / ${QWEN_CODE_SESSION_ID} intact.
+		gotRT := QwenRuntimeDirWithCWD("")
+		wantRT := filepath.Join(rtDir, "$SESSION_ID", "${QWEN_CODE_SESSION_ID}")
+		if gotRT != wantRT {
+			t.Fatalf("QwenRuntimeDirWithCWD = %q, want %q", gotRT, wantRT)
+		}
 	})
 }

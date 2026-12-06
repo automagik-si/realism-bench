@@ -1573,7 +1573,7 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 			agg.elecUSDSum += b.Meta.Energy.ElectricityUSD
 			agg.energyN++
 		}
-		if b.Meta.IsLocal || runstore.IsLocalModelHint(b.Meta.Model) {
+		if b.Meta.EffectiveIsLocal() {
 			agg.isLocal = true
 		}
 		if b.Meta.Recipe != nil {

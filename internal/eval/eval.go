@@ -73,7 +73,7 @@ func Run(ctx context.Context, store *runstore.Store, runID string, opts Options)
 		PageErrors:    []string{},
 	}
 
-	cfg, _, cfgErr := loadSceneConfigBounded(workDir)
+	cfg, _, _, cfgErr := loadSceneConfigBounded(workDir)
 	if cfgErr != nil {
 		rep.Passed = false
 		rep.FailureReason = fmt.Sprintf("invalid lmark.json: %v", cfgErr)
