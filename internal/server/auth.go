@@ -29,6 +29,7 @@ var (
 	errAuthRequired     = errors.New("a verified passkey sign-in is required to vote")
 	errSessionInvalid   = errors.New("invalid or expired voter session: sign in again")
 	errCSRFOrigin       = errors.New("cross-site request refused: Origin header missing or not allowed")
+	errSessionArena     = errors.New("voter session was not issued for this arena: sign in again")
 )
 
 const (
@@ -107,13 +108,20 @@ type authResult struct {
 // is present and invalid, never absent. On failure it returns the status to answer with (401, or
 // 403 for a cross-site cookie request).
 func (s *Server) authenticate(r *http.Request) (res authResult, present bool, status int, err error) {
+	return s.authenticateArena(r, votingArenaID)
+}
+
+// authenticateArena is authenticate for any arena: the voter hash is the one keyed by arenaID.
+// A valid session cookie that carries no hash for a manifest arena fails closed with 403 (the
+// visual-realism arena keeps its 401 + cleared cookie); it is never downgraded to unverified.
+func (s *Server) authenticateArena(r *http.Request, arenaID string) (res authResult, present bool, status int, err error) {
 	id, present, err := s.bearerIdentity(r)
 	if present {
 		if err != nil {
 			return authResult{}, true, http.StatusUnauthorized, err
 		}
 		return authResult{
-			voter:     s.idVerifier().VoterHash(votingArenaID, id),
+			voter:     s.idVerifier().VoterHash(arenaID, id),
 			issuer:    id.Issuer,
 			expiresAt: id.ExpiresAt,
 			method:    authMethodBearer,
@@ -132,8 +140,11 @@ func (s *Server) authenticate(r *http.Request) (res authResult, present bool, st
 	if err != nil {
 		return authResult{}, true, http.StatusUnauthorized, errSessionInvalid
 	}
-	voter, ok := session.VoterHash(votingArenaID)
+	voter, ok := session.VoterHash(arenaID)
 	if !ok {
+		if arenaID != votingArenaID {
+			return authResult{}, true, http.StatusForbidden, errSessionArena
+		}
 		return authResult{}, true, http.StatusUnauthorized, errSessionInvalid
 	}
 	return authResult{
@@ -163,7 +174,12 @@ func (s *Server) writeAuthFailure(w http.ResponseWriter, status int, err error) 
 // with neither is unverified, and refused outright on vote submission when RequireVerifiedVotes
 // is set. A bad credential is always an error, never a silent downgrade to unverified.
 func (s *Server) resolveVoter(w http.ResponseWriter, r *http.Request, submittingVote bool) (voterIdentity, bool) {
-	res, present, status, err := s.authenticate(r)
+	return s.resolveVoterArena(w, r, votingArenaID, submittingVote)
+}
+
+// resolveVoterArena is resolveVoter for any arena, with voter hashes keyed by arenaID.
+func (s *Server) resolveVoterArena(w http.ResponseWriter, r *http.Request, arenaID string, submittingVote bool) (voterIdentity, bool) {
+	res, present, status, err := s.authenticateArena(r, arenaID)
 	if err != nil {
 		s.writeAuthFailure(w, status, err)
 		return voterIdentity{}, false

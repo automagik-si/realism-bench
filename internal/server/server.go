@@ -25,6 +25,7 @@ import (
 	"sync"
 	"time"
 
+	"automagik.si/lmark/internal/arena"
 	"automagik.si/lmark/internal/idauth"
 	"automagik.si/lmark/internal/preview"
 	"automagik.si/lmark/internal/rating"
@@ -104,6 +105,10 @@ type Server struct {
 	voteMu sync.Mutex
 
 	allowedOrigins map[string]bool
+
+	// arenas holds the manifest arenas under <store>/arenas, their open blind pairs and asset
+	// tokens. Each arena serializes its own votes; nil when there is no store.
+	arenas *arena.Engine
 }
 
 func New(opts Options) *Server {
@@ -113,6 +118,7 @@ func New(opts Options) *Server {
 		pairs:          make(map[string]*blindPair),
 		challenges:     make(map[string]*realityChallenge),
 		allowedOrigins: compileAllowedOrigins(opts.AllowedOrigins),
+		arenas:         newArenaEngine(opts.Store),
 	}
 }
 
@@ -150,6 +156,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/v1/arena/video/", s.handleArenaMedia)
 	mux.HandleFunc("/api/v1/arena/vote", s.handleArenaVote)
 
+	// Manifest arenas (voice, text, sandboxed web); /api/v1/arenas/{id}/... bypasses the mux below.
+	mux.HandleFunc("/api/v1/arenas", s.handleArenasList)
+
 	mux.HandleFunc("/api/v1/submissions", s.handleSubmit)
 	mux.HandleFunc("/api/v1/submissions/", s.handleSubmitFile)
 	mux.HandleFunc("/api/v1/preview/", s.handlePreview)
@@ -157,12 +166,17 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("/", s.spaHandler())
 	routed := s.withCORS(mux)
 	media := s.withCORS(http.HandlerFunc(s.handleMedia))
-	// /media/ requests bypass the ServeMux: its path cleaning would answer a malformed media
-	// path ("..", "//", a trailing slash) with a 307 redirect instead of the 404 handleMedia
-	// gives every invalid media path on the first response.
+	arenas := s.withCORS(http.HandlerFunc(s.handleArenaRoute))
+	// /media/ and /api/v1/arenas/ requests bypass the ServeMux: its path cleaning would answer
+	// a malformed path ("..", "//", a trailing slash) with a 307 redirect instead of the 404
+	// their handlers give every invalid path on the first response.
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/media/") || strings.HasPrefix(r.URL.EscapedPath(), "/media/") {
 			media.ServeHTTP(w, r)
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, arenasPrefix) || strings.HasPrefix(r.URL.EscapedPath(), arenasPrefix) {
+			arenas.ServeHTTP(w, r)
 			return
 		}
 		routed.ServeHTTP(w, r)
