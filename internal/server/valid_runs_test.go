@@ -1766,3 +1766,98 @@ func TestBlindChallengesAndPairsRevalidateRunsOnVideoAndVote(t *testing.T) {
 		}
 	})
 }
+
+func TestStarterUnmodifiedRejectedOnSubmitAndHiddenInValidRunsOnly(t *testing.T) {
+	st, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed one legitimate passing run and one crafted run with passed=true & starter_unmodified=true.
+	goodID, goodDir, err := st.NewRunDir("r-rain-window", "qwen", "Qwen/Qwen4-35B-A3B")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveMeta(goodDir, runstore.RunMeta{
+		ID: goodID, Task: "r-rain-window", SuiteVersion: "2.0", User: "demo", Harness: "qwen", Model: "Qwen/Qwen4-35B-A3B",
+		StartedAt: time.Now().UTC(), EndedAt: time.Now().UTC(), WallSeconds: 60,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveEval(goodDir, runstore.EvalReport{
+		RunID: goodID, Task: "r-rain-window", SuiteVersion: "2.0", Passed: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	badID, badDir, err := st.NewRunDir("r-rain-window", "qwen", "Qwen/Qwen4-35B-A3B")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveMeta(badDir, runstore.RunMeta{
+		ID: badID, Task: "r-rain-window", SuiteVersion: "2.0", User: "demo", Harness: "qwen", Model: "Qwen/Qwen4-35B-A3B",
+		StartedAt: time.Now().UTC(), EndedAt: time.Now().UTC(), WallSeconds: 10,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveEval(badDir, runstore.EvalReport{
+		RunID: badID, Task: "r-rain-window", SuiteVersion: "2.0", Passed: true, StarterUnmodified: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := server.New(server.Options{Store: st, AllowSubmit: true, ValidRunsOnly: true})
+	defer srv.Close()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 1. POST /api/v1/submissions with crafted {"passed": true, "starter_unmodified": true} returns 422.
+	metaJSON := `{"task":"r-rain-window","suite_version":"2.0","user":"demo","harness":"qwen","model":"Qwen/Qwen4-35B-A3B"}`
+	evalJSON := `{"passed":true,"starter_unmodified":true}`
+	code, body := postMultipartWithQuery(t, ts, "", []multipartField{
+		{name: "meta", value: metaJSON},
+		{name: "eval", value: evalJSON},
+	})
+	if code != http.StatusUnprocessableEntity {
+		t.Fatalf("POST starter_unmodified=true: status=%d body=%s, want 422", code, body)
+	}
+	if !strings.Contains(body, "starter_unmodified") {
+		t.Fatalf("unexpected 422 body: %s", body)
+	}
+
+	// 2. Public ValidRunsOnly read endpoints hide the starter_unmodified=true run.
+	code, raw := httpDo(t, http.MethodGet, ts.URL+"/api/v1/runs?suite=2.0", "")
+	if code != http.StatusOK {
+		t.Fatalf("GET /api/v1/runs status=%d body=%s", code, raw)
+	}
+	var runsResp struct {
+		Runs []runstore.RunBundle `json:"runs"`
+	}
+	if err := json.Unmarshal(raw, &runsResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(runsResp.Runs) != 1 || runsResp.Runs[0].Meta.ID != goodID {
+		t.Fatalf("expected only good run %s, got %+v", goodID, runsResp.Runs)
+	}
+
+	if code, body := httpDo(t, http.MethodGet, ts.URL+"/api/v1/runs/"+badID, ""); code != http.StatusNotFound {
+		t.Fatalf("GET hidden starter_unmodified run: status=%d body=%s, want 404", code, body)
+	}
+	if code, body := httpDo(t, http.MethodGet, ts.URL+"/api/v1/runs/"+goodID, ""); code != http.StatusOK {
+		t.Fatalf("GET good run: status=%d body=%s, want 200", code, body)
+	}
+
+	code, raw = httpDo(t, http.MethodGet, ts.URL+"/api/v1/leaderboard?suite=2.0", "")
+	if code != http.StatusOK {
+		t.Fatalf("GET /api/v1/leaderboard status=%d body=%s", code, raw)
+	}
+	var lb struct {
+		TotalRuns int `json:"total_runs"`
+	}
+	if err := json.Unmarshal(raw, &lb); err != nil {
+		t.Fatal(err)
+	}
+	if lb.TotalRuns != 1 {
+		t.Fatalf("leaderboard total_runs=%d, want 1", lb.TotalRuns)
+	}
+}

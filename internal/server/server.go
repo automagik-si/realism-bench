@@ -228,7 +228,7 @@ func (s *Server) isRunVisible(b runstore.RunBundle) bool {
 	if !s.opts.ValidRunsOnly {
 		return true
 	}
-	return b.Eval != nil && b.Eval.Passed
+	return b.Eval != nil && b.Eval.Passed && !b.Eval.StarterUnmodified
 }
 
 // filterVisibleRuns returns the subset of runs visible under the server's ValidRunsOnly policy.
@@ -238,7 +238,7 @@ func (s *Server) filterVisibleRuns(runs []runstore.RunBundle) []runstore.RunBund
 	}
 	out := make([]runstore.RunBundle, 0, len(runs))
 	for _, b := range runs {
-		if b.Eval != nil && b.Eval.Passed {
+		if s.isRunVisible(b) {
 			out = append(out, b)
 		}
 	}
@@ -3324,6 +3324,10 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 	var ev runstore.EvalReport
 	if evalRaw == "" || decodeSingleJSON(evalRaw, &ev) != nil || !ev.Passed {
 		writeErr(w, http.StatusUnprocessableEntity, "submission rejected: only valid passing runs (eval.passed=true) may be published")
+		return
+	}
+	if ev.StarterUnmodified {
+		writeErr(w, http.StatusUnprocessableEntity, "submission rejected: unmodified starter scene (starter_unmodified=true) cannot be published")
 		return
 	}
 

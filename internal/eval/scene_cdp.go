@@ -544,6 +544,16 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 		return rep, nil
 	}
 
+	if !isStarterHarness(bundle.Meta.Harness) && isStarterSceneUnmodified(workDir, task) {
+		rep.StarterUnmodified = true
+		rep.Passed = false
+		rep.FailureReason = starterUnmodifiedFailureReason
+		if err := store.SaveEval(bundle.Dir, rep); err != nil {
+			return rep, err
+		}
+		return rep, nil
+	}
+
 	// 1. Install (only if node_modules missing)
 	logStep("[1/4] Building workspace & running static Zero-Asset audit…")
 	if strings.TrimSpace(cfg.Install) != "" {
@@ -1530,6 +1540,9 @@ func collectSessionTelemetry(cdp *cdpClient, rep *runstore.EvalReport) {
 }
 
 func computeScenePass(rep *runstore.EvalReport, task tasks.Task, p probeSummary) bool {
+	if rep.StarterUnmodified {
+		return false
+	}
 	if rep.BuildExit != 0 || rep.TestExit != 0 || rep.HTTPStatus != 200 {
 		return false
 	}
@@ -1555,6 +1568,8 @@ func computeScenePass(rep *runstore.EvalReport, task tasks.Task, p probeSummary)
 
 func firstSceneFailureReason(rep *runstore.EvalReport, task tasks.Task, p probeSummary) string {
 	switch {
+	case rep.StarterUnmodified:
+		return starterUnmodifiedFailureReason
 	case rep.BuildExit != 0:
 		return fmt.Sprintf("build failed (exit %d)", rep.BuildExit)
 	case rep.TestExit != 0:
@@ -1753,11 +1768,12 @@ func Shot(ctx context.Context, workDir string, opts ShotOptions) (ShotResult, er
 }
 
 type CheckOptions struct {
-	TaskID  string
-	Width   int
-	Height  int
-	NoBuild bool
-	Policy  *Policy
+	TaskID       string
+	Width        int
+	Height       int
+	NoBuild      bool
+	AllowStarter bool
+	Policy       *Policy
 }
 
 // Check runs the full Realism-Bench v1.0 static audit + runtime conformance gate on a live workspace
@@ -1831,6 +1847,12 @@ func Check(ctx context.Context, workDir string, opts CheckOptions) (runstore.Eva
 	cfg, err := loadSceneConfig(workDir)
 	if err != nil {
 		rep.FailureReason = err.Error()
+		return rep, nil
+	}
+	if !opts.AllowStarter && isStarterSceneUnmodified(workDir, task) {
+		rep.StarterUnmodified = true
+		rep.Passed = false
+		rep.FailureReason = starterUnmodifiedFailureReason
 		return rep, nil
 	}
 	if !opts.NoBuild {

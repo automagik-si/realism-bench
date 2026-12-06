@@ -564,6 +564,7 @@ type EvalReport struct {
 	HTTPStatus   int     `json:"http_status"`
 
 	// Zero-asset & provenance audit
+	StarterUnmodified     bool     `json:"starter_unmodified,omitempty"`
 	ZeroAssetOK           *bool    `json:"zero_asset_ok,omitempty"`
 	ZeroAssetViolations   []string `json:"zero_asset_violations,omitempty"`
 	DepViolations         []string `json:"dep_violations,omitempty"`

@@ -301,6 +301,56 @@ func (t Task) CopyStarter(workDir string) error {
 	return nil
 }
 
+// ReadStarterFile reads a file at relPath from the task's starter template,
+// checking the on-disk starter directory first (when t.Dir is set, matching CopyStarter)
+// and falling back to the embedded BuiltinFS.
+func (t Task) ReadStarterFile(relPath string) ([]byte, error) {
+	clean, err := validateStarterRelPath(relPath)
+	if err != nil {
+		return nil, err
+	}
+	if t.StarterDir == "" {
+		return nil, os.ErrNotExist
+	}
+	if t.Dir != "" {
+		starterRoot := filepath.Clean(filepath.Join(t.Dir, t.StarterDir))
+		if st, err := os.Stat(starterRoot); err == nil && st.IsDir() {
+			target := filepath.Clean(filepath.Join(starterRoot, filepath.FromSlash(clean)))
+			rel, err := filepath.Rel(starterRoot, target)
+			if err != nil || rel == "" || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				return nil, fmt.Errorf("starter path %q escapes starter directory", relPath)
+			}
+			return os.ReadFile(target)
+		}
+	}
+	if bFS := builtintasks.BuiltinFS(); bFS != nil {
+		embRoot := strings.TrimPrefix(path.Clean(path.Join(t.ID, t.StarterDir)), "/")
+		if embRoot != "" && embRoot != "." && embRoot != ".." && !strings.HasPrefix(embRoot, "../") {
+			embPath := path.Clean(path.Join(embRoot, clean))
+			if strings.HasPrefix(embPath, embRoot+"/") {
+				return fs.ReadFile(bFS, embPath)
+			}
+		}
+	}
+	return nil, os.ErrNotExist
+}
+
+func validateStarterRelPath(relPath string) (string, error) {
+	if relPath == "" || strings.HasPrefix(relPath, "/") || strings.ContainsAny(relPath, "\\\x00") {
+		return "", fmt.Errorf("invalid starter relative path %q", relPath)
+	}
+	for _, seg := range strings.Split(relPath, "/") {
+		if seg == ".." {
+			return "", fmt.Errorf("invalid starter relative path %q", relPath)
+		}
+	}
+	clean := path.Clean(relPath)
+	if clean == "" || clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || strings.HasPrefix(clean, "/") {
+		return "", fmt.Errorf("invalid starter relative path %q", relPath)
+	}
+	return clean, nil
+}
+
 func loadFromFS(fsys fs.FS, id, suiteVersion string) (Task, error) {
 	raw, err := fs.ReadFile(fsys, path.Join(id, "task.json"))
 	if err != nil {

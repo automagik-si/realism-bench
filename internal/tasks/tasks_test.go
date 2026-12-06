@@ -3,6 +3,7 @@ package tasks
 import (
 	"bytes"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -90,4 +91,110 @@ func TestNormalizeSuiteVersion(t *testing.T) {
 			t.Fatalf("expected error for unsupported suite %q", in)
 		}
 	}
+}
+
+func TestReadStarterFile(t *testing.T) {
+	// 1. Embedded scene tasks (force BuiltinFS fallback by clearing tasks dir & chdir to temp dir)
+	t.Run("embedded scenes", func(t *testing.T) {
+		origWD, err := os.Getwd()
+		if err != nil {
+			t.Fatal(err)
+		}
+		tmp := t.TempDir()
+		if err := os.Chdir(tmp); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = os.Chdir(origWD) }()
+		t.Setenv("REALISM_BENCH_TASKS_DIR", "")
+		t.Setenv("LMARK_TASKS_DIR", "")
+
+		for _, sceneID := range []string{"r-rain-window", "dusk-regatta"} {
+			task, err := Load(sceneID)
+			if err != nil {
+				t.Fatalf("Load(%s): %v", sceneID, err)
+			}
+			mainBytes, err := task.ReadStarterFile("src/main.js")
+			if err != nil {
+				t.Fatalf("%s ReadStarterFile(src/main.js): %v", sceneID, err)
+			}
+			if !strings.Contains(string(mainBytes), "three") {
+				t.Fatalf("%s starter src/main.js unexpected content", sceneID)
+			}
+			idxBytes, err := task.ReadStarterFile("index.html")
+			if err != nil {
+				t.Fatalf("%s ReadStarterFile(index.html): %v", sceneID, err)
+			}
+			if !strings.Contains(string(idxBytes), "src/main.js") {
+				t.Fatalf("%s starter index.html missing src/main.js reference", sceneID)
+			}
+		}
+	})
+
+	// 2. Path traversal and invalid relative path refusal
+	t.Run("rejects traversal and invalid paths", func(t *testing.T) {
+		task, err := Load("r-rain-window")
+		if err != nil {
+			t.Fatalf("Load(r-rain-window): %v", err)
+		}
+		badPaths := []string{
+			"",
+			".",
+			"..",
+			"../etc/passwd",
+			"src/../../etc/passwd",
+			"/etc/passwd",
+			`a\b`,
+			"src/main.js\x00",
+		}
+		for _, p := range badPaths {
+			if _, err := task.ReadStarterFile(p); err == nil {
+				t.Fatalf("ReadStarterFile(%q) expected error, got nil", p)
+			}
+		}
+	})
+
+	// 3. Empty StarterDir returns os.ErrNotExist
+	t.Run("empty StarterDir", func(t *testing.T) {
+		task := Task{ID: "custom-task", StarterDir: ""}
+		_, err := task.ReadStarterFile("src/main.js")
+		if !os.IsNotExist(err) {
+			t.Fatalf("expected os.ErrNotExist, got %v", err)
+		}
+	})
+
+	// 4. Disk-backed starter files take precedence over embedded BuiltinFS
+	t.Run("disk-backed starter", func(t *testing.T) {
+		root := t.TempDir()
+		taskDir := filepath.Join(root, "r-rain-window")
+		starterDir := filepath.Join(root, "_custom-starter")
+		if err := os.MkdirAll(filepath.Join(starterDir, "src"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(taskDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		wantMain := []byte("// disk starter main\n")
+		if err := os.WriteFile(filepath.Join(starterDir, "src", "main.js"), wantMain, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		// Write a sibling file outside starterDir to verify traversal refusal on disk too
+		if err := os.WriteFile(filepath.Join(root, "secret.txt"), []byte("secret"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		task := Task{
+			ID:         "r-rain-window",
+			Dir:        taskDir,
+			StarterDir: "../_custom-starter",
+		}
+		got, err := task.ReadStarterFile("src/main.js")
+		if err != nil {
+			t.Fatalf("disk ReadStarterFile(src/main.js): %v", err)
+		}
+		if !bytes.Equal(got, wantMain) {
+			t.Fatalf("got %q, want %q", got, wantMain)
+		}
+		if _, err := task.ReadStarterFile("../secret.txt"); err == nil {
+			t.Fatalf("expected error reading file outside disk starter dir")
+		}
+	})
 }

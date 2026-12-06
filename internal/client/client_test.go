@@ -43,6 +43,11 @@ func TestSubmitRefusesUnpublishableRunsLocallyWithoutHTTP(t *testing.T) {
 			wantSub: "eval.passed=true",
 		},
 		{
+			name:    "unmodified starter even with passed=true",
+			bundle:  runstore.RunBundle{Meta: baseMeta, Eval: &runstore.EvalReport{Passed: true, StarterUnmodified: true}},
+			wantSub: "unmodified starter",
+		},
+		{
 			name: "model default",
 			bundle: runstore.RunBundle{
 				Meta: runstore.RunMeta{Task: "r-rain-window", User: "demo", Harness: "omp", Model: "default"},

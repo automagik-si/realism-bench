@@ -36,6 +36,9 @@ func ValidatePublishable(b runstore.RunBundle) error {
 	if b.Eval == nil || !b.Eval.Passed {
 		return fmt.Errorf("cannot publish failed or unevaluated run; only valid passing runs (eval.passed=true) may be published")
 	}
+	if b.Eval.StarterUnmodified {
+		return fmt.Errorf("cannot publish run with unmodified starter scene (starter_unmodified=true)")
+	}
 	sanitized := runstore.SanitizeMetaForPublic(b.Meta)
 	if runstore.IsPlaceholderModel(sanitized.Model) {
 		return fmt.Errorf("cannot publish run with placeholder model %q; model must name a specific model", sanitized.Model)
