@@ -671,14 +671,57 @@ func canonicalizeEndpointPort(scheme, portStr string) (string, bool) {
 	return strconv.Itoa(port), true
 }
 
-// resolveWHATWGPathSegments resolves single-dot (., %2e) and double-dot (.., .%2e, %2e., %2e%2e)
-// path segments per WHATWG URL Standard §4.3 path state while operating strictly on literal '/'
-// boundaries (never decoding %2F / %2f).
-func resolveWHATWGPathSegments(escapedPath string) string {
-	if escapedPath == "" {
+const upperHexDigits = "0123456789ABCDEF"
+
+func shouldPercentEncodeWHATWGPathByte(c byte) bool {
+	if c <= 0x20 || c >= 0x7F {
+		return true
+	}
+	switch c {
+	case '"', '#', '<', '>', '?', '^', '`', '{', '|', '}':
+		return true
+	}
+	return false
+}
+
+// encodeWHATWGPathSegment percent-encodes raw bytes in a single path segment using the WHATWG
+// path percent-encode set (plus '^' and '|' so Go's url.URL.EscapedPath always preserves RawPath)
+// while keeping existing valid %XX escapes verbatim.
+func encodeWHATWGPathSegment(seg string) string {
+	var b strings.Builder
+	b.Grow(len(seg))
+	for i := 0; i < len(seg); i++ {
+		c := seg[i]
+		if c == '%' && i+2 < len(seg) {
+			if _, ok1 := hexVal(seg[i+1]); ok1 {
+				if _, ok2 := hexVal(seg[i+2]); ok2 {
+					b.WriteString(seg[i : i+3])
+					i += 2
+					continue
+				}
+			}
+		}
+		if shouldPercentEncodeWHATWGPathByte(c) {
+			b.WriteByte('%')
+			b.WriteByte(upperHexDigits[c>>4])
+			b.WriteByte(upperHexDigits[c&0x0F])
+			continue
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
+// resolveWHATWGPathSegments normalizes an HTTP(S) URL path per WHATWG URL Standard §4.3:
+// converts literal '\' to '/' (without touching %5C), resolves single-dot (., %2e) and
+// double-dot (.., .%2e, %2e., %2e%2e) segments on literal '/' boundaries without decoding
+// %2F/%2f, and percent-encodes raw UTF-8/space/special bytes while preserving valid %XX escapes.
+func resolveWHATWGPathSegments(rawPath string) string {
+	if rawPath == "" {
 		return ""
 	}
-	trimmed := strings.TrimPrefix(escapedPath, "/")
+	slashed := strings.ReplaceAll(rawPath, `\`, "/")
+	trimmed := strings.TrimPrefix(slashed, "/")
 	segments := strings.Split(trimmed, "/")
 	stack := make([]string, 0, len(segments))
 	for i, seg := range segments {
@@ -697,7 +740,7 @@ func resolveWHATWGPathSegments(escapedPath string) string {
 				stack = append(stack, "")
 			}
 		default:
-			stack = append(stack, seg)
+			stack = append(stack, encodeWHATWGPathSegment(seg))
 		}
 	}
 	return "/" + strings.Join(stack, "/")
@@ -766,7 +809,7 @@ func normalizeEndpointURL(raw string) (normalized *url.URL, valid bool, isLocal 
 		return nil, false, false
 	}
 	rest := s[schemeEnd+3:]
-	authEnd := strings.IndexAny(rest, "/?#")
+	authEnd := strings.IndexAny(rest, `/\?#`)
 	authority := rest
 	tail := ""
 	if authEnd >= 0 {
@@ -784,13 +827,21 @@ func normalizeEndpointURL(raw string) (normalized *url.URL, valid bool, isLocal 
 	}
 
 	rawPath := ""
-	if strings.HasPrefix(tail, "/") {
+	queryAndFrag := tail
+	if strings.HasPrefix(tail, "/") || strings.HasPrefix(tail, `\`) {
 		if pathEnd := strings.IndexAny(tail, "?#"); pathEnd >= 0 {
 			rawPath = tail[:pathEnd]
+			queryAndFrag = tail[pathEnd:]
 		} else {
 			rawPath = tail
+			queryAndFrag = ""
 		}
 	}
+	normPath := ""
+	if rawPath != "" {
+		normPath = resolveWHATWGPathSegments(rawPath)
+	}
+	rebuiltTail := normPath + queryAndFrag
 
 	var (
 		canonHost string
@@ -800,7 +851,7 @@ func normalizeEndpointURL(raw string) (normalized *url.URL, valid bool, isLocal 
 
 	if strings.HasPrefix(hostPort, "[") {
 		// IPv6 host literal.
-		u, err := url.Parse(scheme + "://" + userInfoPrefix + hostPort + tail)
+		u, err := url.Parse(scheme + "://" + userInfoPrefix + hostPort + rebuiltTail)
 		if err != nil {
 			return nil, false, false
 		}
@@ -825,8 +876,8 @@ func normalizeEndpointURL(raw string) (normalized *url.URL, valid bool, isLocal 
 			canonHost += rawHost[idx:]
 		}
 		u.Host = formatEndpointHostPort(canonHost, canonPort)
-		if rawPath != "" {
-			setURLPathPreservingEscapes(u, resolveWHATWGPathSegments(rawPath))
+		if normPath != "" {
+			setURLPathPreservingEscapes(u, normPath)
 		}
 		return u, true, isLocalIPAddr(addr)
 	}
@@ -881,13 +932,13 @@ func normalizeEndpointURL(raw string) (normalized *url.URL, valid bool, isLocal 
 		local = hostNoDot == "localhost" || strings.HasSuffix(hostNoDot, ".localhost") || strings.HasSuffix(hostNoDot, ".local")
 	}
 
-	rebuilt := scheme + "://" + userInfoPrefix + formatEndpointHostPort(canonHost, portStr) + tail
+	rebuilt := scheme + "://" + userInfoPrefix + formatEndpointHostPort(canonHost, portStr) + rebuiltTail
 	u, err := url.Parse(rebuilt)
 	if err != nil {
 		return nil, false, false
 	}
-	if rawPath != "" {
-		setURLPathPreservingEscapes(u, resolveWHATWGPathSegments(rawPath))
+	if normPath != "" {
+		setURLPathPreservingEscapes(u, normPath)
 	}
 	return u, true, local
 }
@@ -914,6 +965,7 @@ func deriveMetricsURL(baseURL string) string {
 		newEscaped := escaped + "/metrics"
 		setURLPathPreservingEscapes(u, newEscaped)
 		u.RawQuery = ""
+		u.ForceQuery = false
 		u.Fragment = ""
 		u.RawFragment = ""
 		return u.String()
@@ -923,9 +975,9 @@ func deriveMetricsURL(baseURL string) string {
 	return trimmed + "/metrics"
 }
 
-// CanonicalMetricsURL normalizes a Prometheus /metrics URL for exact endpoint matching
-// across parent and child processes using WHATWG port and dot-segment canonicalization
-// without decoding escaped separators such as %2F.
+// CanonicalMetricsURL normalizes a Prometheus /metrics URL for both HTTP scraping and exact
+// endpoint matching across parent and child processes using WHATWG port and path canonicalization
+// without decoding escaped separators such as %2F, while preserving explicit HTTP query parameters.
 func CanonicalMetricsURL(raw string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -941,7 +993,9 @@ func CanonicalMetricsURL(raw string) string {
 		escaped = "/"
 	}
 	setURLPathPreservingEscapes(u, escaped)
-	u.RawQuery = ""
+	if u.RawQuery == "" {
+		u.ForceQuery = false
+	}
 	u.Fragment = ""
 	u.RawFragment = ""
 	return u.String()
@@ -1041,10 +1095,11 @@ func scrapeVLLMMetrics(metricsURL string) vllmSnapshot {
 // directUsageMeta records harness-direct token counts observed BEFORE any Prometheus /metrics
 // fallback is applied, plus whether the /metrics fallback populated UsageInfo tokens.
 type directUsageMeta struct {
-	directInputTokens   int64
-	directOutputTokens  int64
-	directTotalTokens   int64
-	usedMetricsFallback bool
+	directInputTokens       int64
+	directCachedInputTokens int64
+	directOutputTokens      int64
+	directTotalTokens       int64
+	usedMetricsFallback     bool
 }
 
 // CollectUsage extracts token and cost telemetry after the harness finishes.
@@ -1079,16 +1134,24 @@ func collectUsageWithDirectMeta(opts TelemetryOpts, startedAt, endedAt time.Time
 
 	var directMeta directUsageMeta
 	directMeta.directInputTokens = u.InputTokens
+	directMeta.directCachedInputTokens = u.CachedInputTokens
 	directMeta.directOutputTokens = u.OutputTokens
 	directMeta.directTotalTokens = u.TotalTokens
-	if directMeta.directTotalTokens == 0 && (u.InputTokens > 0 || u.OutputTokens > 0 || u.CachedInputTokens > 0) {
+	if directMeta.directTotalTokens == 0 && (u.InputTokens > 0 || u.CachedInputTokens > 0 || u.OutputTokens > 0) {
 		directMeta.directTotalTokens = u.InputTokens + u.CachedInputTokens + u.OutputTokens
 	}
 
-	// Fallback / supplement local tokens from vLLM Prometheus /metrics delta
-	if u.InputTokens == 0 && u.OutputTokens == 0 && u.TotalTokens == 0 && vllmBefore.ok && vllmAfter.ok {
-		dp := int64(math.Round(vllmAfter.promptTokens - vllmBefore.promptTokens))
-		dg := int64(math.Round(vllmAfter.genTokens - vllmBefore.genTokens))
+	// Fallback / supplement local tokens from vLLM Prometheus /metrics delta.
+	// Evaluate prompt and generation deltas independently so a reset in one counter
+	// does not invalidate a monotonic increase in the other.
+	if u.InputTokens == 0 && u.CachedInputTokens == 0 && u.OutputTokens == 0 && u.TotalTokens == 0 && vllmBefore.ok && vllmAfter.ok {
+		var dp, dg int64
+		if vllmAfter.promptTokens >= vllmBefore.promptTokens {
+			dp = int64(math.Round(vllmAfter.promptTokens - vllmBefore.promptTokens))
+		}
+		if vllmAfter.genTokens >= vllmBefore.genTokens {
+			dg = int64(math.Round(vllmAfter.genTokens - vllmBefore.genTokens))
+		}
 		if dp > 0 || dg > 0 {
 			if dp > 0 {
 				u.InputTokens = dp

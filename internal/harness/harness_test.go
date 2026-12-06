@@ -2093,4 +2093,189 @@ func TestQwen0295ResolveCliGenerationConfigAndPaths(t *testing.T) {
 			t.Fatalf("literal-tilde TRUSTED_FOLDERS_PATH got (%q, %q, %v), want (m3, http://127.0.0.1:8125/v1, true)", mid, base, ok)
 		}
 	})
+
+	t.Run("Fix9 Finding 6: Anthropic fallback remains discoverable when Anthropic provider entry has invalid wireApi", func(t *testing.T) {
+		clearEnv(t)
+		home := t.TempDir()
+		qwenHome := filepath.Join(home, ".qwen")
+		if err := os.MkdirAll(qwenHome, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("HOME", home)
+		t.Setenv("QWEN_HOME", qwenHome)
+		t.Setenv("QWEN_AUTH_TYPE", "anthropic")
+		t.Setenv("ANTHROPIC_MODEL", "m")
+		t.Setenv("ANTHROPIC_BASE_URL", "http://127.0.0.1:8055/v1")
+
+		raw := `{
+  "model": {"name": "m"},
+  "modelProviders": {
+    "anthropic": [
+      {"id": "m", "wireApi": "responses", "baseUrl": "https://remote.example/v1"}
+    ]
+  }
+}`
+		if err := os.WriteFile(filepath.Join(qwenHome, "settings.json"), []byte(raw), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// With ANTHROPIC_BASE_URL set, both DetectModels and ResolveQwenActiveEndpoint succeed via env fallback.
+		models := DetectModels(context.Background(), "qwen")
+		if len(models) != 1 || models[0].ID != "m" {
+			t.Fatalf("anthropic DetectModels = %+v, want [m]", models)
+		}
+		auth, mid, base, ok := ResolveQwenActiveEndpointWithCWD("", "")
+		if !ok || auth != "anthropic" || mid != "m" || base != "http://127.0.0.1:8055/v1" {
+			t.Fatalf("anthropic ResolveQwenActiveEndpoint = (%q, %q, %q, %v), want (anthropic, m, http://127.0.0.1:8055/v1, true)", auth, mid, base, ok)
+		}
+
+		// Even without ANTHROPIC_BASE_URL, Qwen 0.29.5 accepts saved/env Anthropic model "m" (default route).
+		t.Setenv("ANTHROPIC_BASE_URL", "")
+		models = DetectModels(context.Background(), "qwen")
+		if len(models) != 1 || models[0].ID != "m" {
+			t.Fatalf("anthropic DetectModels (no baseUrl) = %+v, want [m]", models)
+		}
+		auth, mid, base, ok = ResolveQwenActiveEndpointWithCWD("", "")
+		if ok || auth != "anthropic" || mid != "m" || base != "" {
+			t.Fatalf("anthropic ResolveQwenActiveEndpoint (no baseUrl) = (%q, %q, %q, %v), want (anthropic, m, \"\", false)", auth, mid, base, ok)
+		}
+
+		// Under OpenAI, strict selection still rejects invalid wireApi:null in both DetectModels and ResolveQwenActiveEndpoint.
+		t.Setenv("QWEN_AUTH_TYPE", "openai")
+		t.Setenv("OPENAI_MODEL", "m")
+		t.Setenv("OPENAI_BASE_URL", "http://127.0.0.1:8055/v1")
+		rawOpenAI := `{
+  "model": {"name": "m"},
+  "modelProviders": {
+    "openai": [
+      {"id": "m", "wireApi": null, "baseUrl": "https://remote.example/v1"}
+    ]
+  }
+}`
+		if err := os.WriteFile(filepath.Join(qwenHome, "settings.json"), []byte(rawOpenAI), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if models := DetectModels(context.Background(), "qwen"); len(models) != 0 {
+			t.Fatalf("openai DetectModels with invalid wireApi:null = %+v, want []", models)
+		}
+		if auth, mid, base, ok := ResolveQwenActiveEndpointWithCWD("", ""); ok || auth != "" || mid != "" || base != "" {
+			t.Fatalf("openai ResolveQwenActiveEndpoint with invalid wireApi:null = (%q, %q, %q, %v), want failure", auth, mid, base, ok)
+		}
+	})
+
+	t.Run("Fix9 Finding 7: literal system-file overrides preserve kernel symlink traversal and single-space filenames", func(t *testing.T) {
+		clearEnv(t)
+		home := t.TempDir()
+		qwenHome := filepath.Join(home, ".qwen")
+		workDir := t.TempDir()
+		otherRoot := t.TempDir()
+		otherSub := filepath.Join(otherRoot, "sub")
+		if err := os.MkdirAll(qwenHome, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(otherSub, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		// workDir/symlinkdir -> otherRoot/sub; so OS traversal of symlinkdir/../opts.json opens otherRoot/opts.json!
+		if err := os.Symlink(otherSub, filepath.Join(workDir, "symlinkdir")); err != nil {
+			t.Fatal(err)
+		}
+		// Lexical workDir/opts.json has REMOTE endpoint; kernel target otherRoot/opts.json has LOOPBACK endpoint.
+		if err := os.WriteFile(filepath.Join(workDir, "opts.json"), []byte(`{"modelProviders":{"openai":[{"id":"m-sym","baseUrl":"https://wrong-lexical.example/v1"}]},"model":{"name":"m-sym"}}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(otherRoot, "opts.json"), []byte(`{"modelProviders":{"openai":[{"id":"m-sym","baseUrl":"http://127.0.0.1:8131/v1"}]},"model":{"name":"m-sym"}}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("HOME", home)
+		t.Setenv("QWEN_HOME", qwenHome)
+		t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", "symlinkdir/../opts.json")
+		t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", "")
+
+		_, mid, base, ok := ResolveQwenActiveEndpointWithCWD("", workDir)
+		if !ok || mid != "m-sym" || base != "http://127.0.0.1:8131/v1" {
+			t.Fatalf("symlinkdir/../opts.json got (%q, %q, %v), want (m-sym, http://127.0.0.1:8131/v1, true)", mid, base, ok)
+		}
+
+		// Derived system-defaults.json when QWEN_CODE_SYSTEM_SETTINGS_PATH=symlinkdir/../opts.json:
+		// Node path.join(path.dirname("symlinkdir/../opts.json"), "system-defaults.json") == "system-defaults.json" -> workDir/system-defaults.json!
+		if err := os.WriteFile(filepath.Join(otherRoot, "opts.json"), []byte(`{}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(otherRoot, "system-defaults.json"), []byte(`{"modelProviders":{"openai":[{"id":"m-def","baseUrl":"https://wrong-other-root.example/v1"}]},"model":{"name":"m-def"}}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(workDir, "system-defaults.json"), []byte(`{"modelProviders":{"openai":[{"id":"m-def","baseUrl":"http://127.0.0.1:8132/v1"}]},"model":{"name":"m-def"}}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, mid, base, ok = ResolveQwenActiveEndpointWithCWD("", workDir)
+		if !ok || mid != "m-def" || base != "http://127.0.0.1:8132/v1" {
+			t.Fatalf("derived system-defaults.json got (%q, %q, %v), want (m-def, http://127.0.0.1:8132/v1, true)", mid, base, ok)
+		}
+
+		// Single-space filename: QWEN_CODE_SYSTEM_SETTINGS_PATH=" " opens <workDir>/ !
+		if err := os.WriteFile(filepath.Join(workDir, " "), []byte(`{"modelProviders":{"openai":[{"id":"m-space","baseUrl":"http://127.0.0.1:8133/v1"}]},"model":{"name":"m-space"}}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", " ")
+		_, mid, base, ok = ResolveQwenActiveEndpointWithCWD("", workDir)
+		if !ok || mid != "m-space" || base != "http://127.0.0.1:8133/v1" {
+			t.Fatalf("single-space SYSTEM_SETTINGS_PATH got (%q, %q, %v), want (m-space, http://127.0.0.1:8133/v1, true)", mid, base, ok)
+		}
+
+		// Derived system-defaults.json when QWEN_CODE_SYSTEM_SETTINGS_PATH=" " -> workDir/system-defaults.json!
+		if err := os.WriteFile(filepath.Join(workDir, " "), []byte(`{}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, mid, base, ok = ResolveQwenActiveEndpointWithCWD("", workDir)
+		if !ok || mid != "m-def" || base != "http://127.0.0.1:8132/v1" {
+			t.Fatalf("derived system-defaults.json from space path got (%q, %q, %v), want (m-def, http://127.0.0.1:8132/v1, true)", mid, base, ok)
+		}
+
+		// Explicit QWEN_CODE_SYSTEM_DEFAULTS_PATH=symlinkdir/../defs.json traverses symlinkdir via OS kernel.
+		if err := os.WriteFile(filepath.Join(workDir, "defs.json"), []byte(`{"modelProviders":{"openai":[{"id":"m-exp-def","baseUrl":"https://wrong-lexical.example/v1"}]},"model":{"name":"m-exp-def"}}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(otherRoot, "defs.json"), []byte(`{"modelProviders":{"openai":[{"id":"m-exp-def","baseUrl":"http://127.0.0.1:8134/v1"}]},"model":{"name":"m-exp-def"}}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", filepath.Join(t.TempDir(), "missing.json"))
+		t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", "symlinkdir/../defs.json")
+		_, mid, base, ok = ResolveQwenActiveEndpointWithCWD("", workDir)
+		if !ok || mid != "m-exp-def" || base != "http://127.0.0.1:8134/v1" {
+			t.Fatalf("explicit symlinkdir/../defs.json got (%q, %q, %v), want (m-exp-def, http://127.0.0.1:8134/v1, true)", mid, base, ok)
+		}
+
+		// Explicit QWEN_CODE_TRUSTED_FOLDERS_PATH=symlinkdir/../trust.json AND " " preserve kernel traversal and space name.
+		t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", filepath.Join(t.TempDir(), "missing-def.json"))
+		if err := os.WriteFile(filepath.Join(qwenHome, "settings.json"), []byte(`{"security":{"folderTrust":{"enabled":true}},"modelProviders":{"openai":[{"id":"m-tr","baseUrl":"https://remote.example/v1"}]},"model":{"name":"m-tr"}}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(workDir, ".qwen"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(workDir, ".qwen", "settings.json"), []byte(`{"modelProviders":{"openai":[{"id":"m-tr","baseUrl":"http://127.0.0.1:8135/v1"}]}}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(workDir, "trust.json"), []byte(fmt.Sprintf(`{%q:"DO_NOT_TRUST"}`, workDir)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(otherRoot, "trust.json"), []byte(fmt.Sprintf(`{%q:"TRUST_FOLDER"}`, workDir)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("QWEN_CODE_TRUSTED_FOLDERS_PATH", "symlinkdir/../trust.json")
+		_, mid, base, ok = ResolveQwenActiveEndpointWithCWD("", workDir)
+		if !ok || mid != "m-tr" || base != "http://127.0.0.1:8135/v1" {
+			t.Fatalf("symlinkdir/../trust.json got (%q, %q, %v), want (m-tr, http://127.0.0.1:8135/v1, true)", mid, base, ok)
+		}
+
+		if err := os.WriteFile(filepath.Join(workDir, " "), []byte(fmt.Sprintf(`{%q:"TRUST_FOLDER"}`, workDir)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("QWEN_CODE_TRUSTED_FOLDERS_PATH", " ")
+		_, mid, base, ok = ResolveQwenActiveEndpointWithCWD("", workDir)
+		if !ok || mid != "m-tr" || base != "http://127.0.0.1:8135/v1" {
+			t.Fatalf("single-space TRUSTED_FOLDERS_PATH got (%q, %q, %v), want (m-tr, http://127.0.0.1:8135/v1, true)", mid, base, ok)
+		}
+	})
 }

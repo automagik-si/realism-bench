@@ -1139,28 +1139,110 @@ func getQwenSystemSettingsPath(procEnv map[string]string) string {
 	return getQwenSystemSettingsPathWithCWD(procEnv, "")
 }
 
-// resolveQwenLiteralPath resolves a literal filesystem path (WITHOUT tilde expansion) against
-// cwd (or process cwd when cwd is empty), matching Qwen 0.29.5's literal file accessors
-// (getSystemSettingsPath, getSystemDefaultsPath, getTrustedFoldersPath, and trust rule paths).
-func resolveQwenLiteralPath(raw, cwd string) string {
-	p := raw
-	if strings.TrimSpace(p) == "" {
+// joinUncleanedPath joins a literal filesystem path (WITHOUT tilde expansion and WITHOUT
+// lexically cleaning ".." segments or trimming whitespace) against cwd (or process cwd when
+// cwd is empty), matching Qwen 0.29.5's literal file accessors passed directly to Node fs.
+func joinUncleanedPath(cwd, raw string) string {
+	if raw == "" {
 		return ""
 	}
-	if !filepath.IsAbs(p) {
-		if c := strings.TrimSpace(cwd); c != "" {
-			return filepath.Clean(filepath.Join(c, p))
-		}
-		if abs, err := filepath.Abs(p); err == nil {
-			return abs
+	if filepath.IsAbs(raw) {
+		return raw
+	}
+	base := cwd
+	if base == "" {
+		if wd, err := os.Getwd(); err == nil && wd != "" {
+			base = wd
 		}
 	}
-	return filepath.Clean(p)
+	if base == "" {
+		return raw
+	}
+	if os.IsPathSeparator(base[len(base)-1]) {
+		return base + raw
+	}
+	return base + string(filepath.Separator) + raw
 }
 
-func getQwenSystemSettingsPathWithCWD(procEnv map[string]string, cwd string) string {
-	if configured := procEnv["QWEN_CODE_SYSTEM_SETTINGS_PATH"]; strings.TrimSpace(configured) != "" {
-		return resolveQwenLiteralPath(configured, cwd)
+// nodePathDirname matches Node.js path.dirname without lexically cleaning ".." segments.
+func nodePathDirname(p string) string {
+	if p == "" {
+		return "."
+	}
+	volLen := len(filepath.VolumeName(p))
+	end := len(p)
+	for end > volLen && os.IsPathSeparator(p[end-1]) {
+		end--
+	}
+	if end == volLen {
+		if volLen > 0 {
+			if len(p) > volLen && os.IsPathSeparator(p[volLen]) {
+				return p[:volLen+1]
+			}
+			return p[:volLen] + "."
+		}
+		return string(filepath.Separator)
+	}
+	i := end - 1
+	for i >= volLen && !os.IsPathSeparator(p[i]) {
+		i--
+	}
+	if i < volLen {
+		if volLen > 0 {
+			return p[:volLen]
+		}
+		return "."
+	}
+	for i > volLen && os.IsPathSeparator(p[i-1]) {
+		i--
+	}
+	if i == volLen {
+		return p[:volLen+1]
+	}
+	return p[:i]
+}
+
+// splitUncleanedParentAndLeaf splits filePath at its final path separator WITHOUT lexically
+// cleaning intermediate ".." segments so the OS kernel resolves directory symlinks (e.g.
+// symlinkdir/../opts.json) while preserving literal nonempty leaf names (e.g. " ").
+func splitUncleanedParentAndLeaf(filePath string) (parentDir, leaf string, ok bool) {
+	if filePath == "" {
+		return "", "", false
+	}
+	volLen := len(filepath.VolumeName(filePath))
+	sepIdx := -1
+	for i := len(filePath) - 1; i >= volLen; i-- {
+		if os.IsPathSeparator(filePath[i]) {
+			sepIdx = i
+			break
+		}
+	}
+	if sepIdx < 0 {
+		if volLen > 0 {
+			parentDir = filePath[:volLen]
+			leaf = filePath[volLen:]
+		} else {
+			parentDir = "."
+			leaf = filePath
+		}
+	} else {
+		parentDir = filePath[:sepIdx]
+		leaf = filePath[sepIdx+1:]
+		if parentDir == "" {
+			parentDir = string(filepath.Separator)
+		} else if volLen > 0 && len(parentDir) == volLen {
+			parentDir = filePath[:sepIdx+1]
+		}
+	}
+	if leaf == "" || leaf == "." || leaf == ".." {
+		return "", "", false
+	}
+	return parentDir, leaf, true
+}
+
+func getQwenSystemSettingsRawPath(procEnv map[string]string) string {
+	if configured := procEnv["QWEN_CODE_SYSTEM_SETTINGS_PATH"]; configured != "" {
+		return configured
 	}
 	switch runtime.GOOS {
 	case "darwin":
@@ -1172,33 +1254,38 @@ func getQwenSystemSettingsPathWithCWD(procEnv map[string]string, cwd string) str
 	}
 }
 
+func getQwenSystemSettingsPathWithCWD(procEnv map[string]string, cwd string) string {
+	return joinUncleanedPath(cwd, getQwenSystemSettingsRawPath(procEnv))
+}
+
 // getQwenSystemDefaultsPath matches Qwen 0.29.5 getSystemDefaultsPath:
-// honors QWEN_CODE_SYSTEM_DEFAULTS_PATH from process env, else
-// filepath.Join(filepath.Dir(getQwenSystemSettingsPathWithCWD(procEnv, cwd)), "system-defaults.json").
+// honors QWEN_CODE_SYSTEM_DEFAULTS_PATH from process env (non-empty verbatim), else
+// path.join(path.dirname(getSystemSettingsPath(env)), "system-defaults.json").
 func getQwenSystemDefaultsPath(procEnv map[string]string) string {
 	return getQwenSystemDefaultsPathWithCWD(procEnv, "")
 }
 
 func getQwenSystemDefaultsPathWithCWD(procEnv map[string]string, cwd string) string {
-	if configured := procEnv["QWEN_CODE_SYSTEM_DEFAULTS_PATH"]; strings.TrimSpace(configured) != "" {
-		return resolveQwenLiteralPath(configured, cwd)
+	if configured := procEnv["QWEN_CODE_SYSTEM_DEFAULTS_PATH"]; configured != "" {
+		return joinUncleanedPath(cwd, configured)
 	}
-	return filepath.Join(filepath.Dir(getQwenSystemSettingsPathWithCWD(procEnv, cwd)), "system-defaults.json")
+	derived := filepath.Join(nodePathDirname(getQwenSystemSettingsRawPath(procEnv)), "system-defaults.json")
+	return joinUncleanedPath(cwd, derived)
 }
 
 func readBoundedRegularFileAtPath(filePath string, maxBytes int64) ([]byte, error) {
-	if strings.TrimSpace(filePath) == "" {
+	if filePath == "" {
 		return nil, os.ErrNotExist
 	}
 	p := filePath
 	if !filepath.IsAbs(p) {
-		abs, err := filepath.Abs(p)
-		if err != nil {
-			return nil, err
-		}
-		p = abs
+		p = joinUncleanedPath("", p)
 	}
-	return tasks.ReadBoundedRegularFileInDir(filepath.Dir(p), filepath.Base(p), maxBytes)
+	parentDir, leaf, ok := splitUncleanedParentAndLeaf(p)
+	if !ok {
+		return nil, fmt.Errorf("file %q is not a regular file", filePath)
+	}
+	return tasks.ReadBoundedRegularFileInDir(parentDir, leaf, maxBytes)
 }
 
 // GlobalQwenDir returns Qwen Code's global configuration directory: QWEN_HOME if set, else ~/.qwen.
@@ -1460,7 +1547,7 @@ func resolveQwenEnvVars(s string, homeEnv map[string]string) string {
 }
 
 func canonicalQwenTrustPath(p, cwd string) string {
-	resolved := resolveQwenLiteralPath(p, cwd)
+	resolved := joinUncleanedPath(cwd, p)
 	if resolved == "" {
 		return ""
 	}
@@ -1504,12 +1591,12 @@ func evalQwenWorkspaceTrustWithEnv(targetDir, trustBaseCWD, globalDir string, fo
 		raw []byte
 		err error
 	)
-	if envPath := env["QWEN_CODE_TRUSTED_FOLDERS_PATH"]; strings.TrimSpace(envPath) != "" {
-		tfPath := resolveQwenLiteralPath(envPath, baseCWD)
+	if envPath := env["QWEN_CODE_TRUSTED_FOLDERS_PATH"]; envPath != "" {
+		tfPath := joinUncleanedPath(baseCWD, envPath)
 		if tfPath == "" {
 			return qwenTrustUndecided
 		}
-		raw, err = tasks.ReadBoundedRegularFileInDir(filepath.Dir(tfPath), filepath.Base(tfPath), maxQwenSettingsFileBytes)
+		raw, err = readBoundedRegularFileAtPath(tfPath, maxQwenSettingsFileBytes)
 	} else {
 		if globalDir == "" {
 			return qwenTrustUndecided
@@ -1987,72 +2074,21 @@ func tryResolveModelProtocol(providerID string, model QwenModelProvider, provide
 	return proto
 }
 
-func qwenProviderMatchesSelectedAuth(providerProto, selectedAuth string) bool {
-	if providerProto == "" {
-		return false
-	}
-	if selectedAuth == "" {
-		selectedAuth = "openai"
-	}
-	if providerProto == selectedAuth {
-		return true
-	}
-	if (selectedAuth == "openai" || selectedAuth == "openai-responses") &&
-		(providerProto == "openai" || providerProto == "openai-responses") {
-		return true
-	}
-	return false
-}
-
-// invalidQwenProviderModelIDsForAuth returns the set of model IDs whose provider entries under
-// selectedAuth failed protocol validation and have no valid provider entry under selectedAuth.
-// Invalid entries in unrelated protocols are ignored so they do not hide selectable models.
-func invalidQwenProviderModelIDsForAuth(settings QwenSettings, selectedAuth string) map[string]bool {
-	if selectedAuth == "" {
-		selectedAuth = "openai"
-	}
-	validIDs := map[string]bool{}
-	invalidIDs := map[string]bool{}
-	for _, named := range settings.ModelProviders {
-		baseProto := resolveProviderProtocol(named.ProviderID, settings.ProviderProtocol)
-		if !qwenProviderMatchesSelectedAuth(baseProto, selectedAuth) {
-			continue
-		}
-		for _, m := range named.Models {
-			if m.IsNull || m.IsNonObject {
-				continue
-			}
-			id := strings.TrimSpace(m.ID)
-			if id == "" {
-				continue
-			}
-			if tryResolveModelProtocol(named.ProviderID, m, settings.ProviderProtocol) == "" {
-				invalidIDs[id] = true
-			} else {
-				validIDs[id] = true
-			}
-		}
-	}
-	for id := range validIDs {
-		delete(invalidIDs, id)
-	}
-	return invalidIDs
-}
-
 // isQwenDiscoveryModelSelectable reports whether a saved or environment model ID is selectable
-// under selectedAuth (passing strict protocol selection without a broken provider entry for
-// selectedAuth).
-func isQwenDiscoveryModelSelectable(settings QwenSettings, selectedAuth, modelID string, invalidIDs map[string]bool) bool {
+// under selectedAuth matching Qwen 0.29.5 resolveCliGenerationConfig:
+//   - Under openai / openai-responses, strict protocol validation rejects invalid wireApi or
+//     null provider entries across modelProviders.
+//   - Under non-OpenAI protocols (e.g. anthropic), invalid provider entries are ignored and
+//     selection succeeds via env, settings, or default routes.
+func isQwenDiscoveryModelSelectable(settings QwenSettings, selectedAuth, modelID string) bool {
 	if strings.TrimSpace(modelID) == "" {
 		return false
 	}
 	if selectedAuth == "" {
 		selectedAuth = "openai"
 	}
-	if _, err := resolveModelSelectionAuthType(selectedAuth, modelID, false, settings); err != nil {
-		return false
-	}
-	return !invalidIDs[modelID]
+	_, err := resolveModelSelectionAuthType(selectedAuth, modelID, false, settings)
+	return err == nil
 }
 
 func resolveQwenSelectedAuthType(settings QwenSettings) string {

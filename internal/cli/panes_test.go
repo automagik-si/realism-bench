@@ -19,6 +19,7 @@ import (
 
 	"automagik.si/lmark/internal/runner"
 	"automagik.si/lmark/internal/runstore"
+	"automagik.si/lmark/internal/tasks"
 )
 
 func TestBuildPaneJobsAndQuoting(t *testing.T) {
@@ -1218,7 +1219,8 @@ func TestRunHeadlessParallelSuiteLocalityAndBackfill(t *testing.T) {
 				hasTelemetry: true,
 				telemetry: runner.SuiteChildTelemetry{
 					MetricsURL:          urlStr,
-					MetricsOK:           true,
+					MetricsBeforeOK:     true,
+					MetricsAfterOK:      true,
 					MetricsBeforeGen:    beforeGen,
 					MetricsAfterGen:     afterGen,
 					MetricsStartUnixNS:  startNS,
@@ -1568,6 +1570,662 @@ func TestRunHeadlessParallelSuiteLocalityAndBackfill(t *testing.T) {
 		}
 		if dotRep.AggregateGenTokens != 100 {
 			t.Fatalf("dot-segment suite AggregateGenTokens = %d, want 100", dotRep.AggregateGenTokens)
+		}
+	})
+}
+
+func TestFix9ParallelSuiteAndSingleSceneIntegration(t *testing.T) {
+	clearSuiteEnv := func(t *testing.T) {
+		t.Helper()
+		for _, k := range []string{
+			"REALISM_BENCH_POWER_CMD",
+			"REALISM_BENCH_METRICS_URL",
+			"REALISM_BENCH_VLLM_METRICS",
+			"LMARK_VLLM_METRICS",
+			"REALISM_VLLM_METRICS",
+			"REALISM_BENCH_SUITE_METRICS_URL",
+			"QWEN_HOME",
+			"QWEN_RUNTIME_DIR",
+			"QWEN_AUTH_TYPE",
+			"OPENAI_BASE_URL",
+			"OPENAI_MODEL",
+			"QWEN_MODEL",
+			"QWEN_CODE_SYSTEM_SETTINGS_PATH",
+			"QWEN_CODE_SYSTEM_DEFAULTS_PATH",
+			"QWEN_CODE_TRUSTED_FOLDERS_PATH",
+		} {
+			t.Setenv(k, "")
+		}
+	}
+
+	installChildHelper := func(t *testing.T) {
+		t.Helper()
+		orig := runParallelChild
+		t.Cleanup(func() { runParallelChild = orig })
+		runParallelChild = func(ctx context.Context, exe string, args, env []string, logFile *os.File) error {
+			helperArgs := append([]string{"-test.run=^TestParallelSuiteCLIHelper$", "--"}, args...)
+			cmd := exec.CommandContext(ctx, exe, helperArgs...)
+			cmd.Env = append(env, "LMARK_TEST_PARALLEL_HELPER=1")
+			if logFile != nil {
+				cmd.Stdout = logFile
+				cmd.Stderr = logFile
+			}
+			return cmd.Run()
+		}
+	}
+
+	makeScenes := func(t *testing.T, tasksRoot string, sceneSettings map[string]string) {
+		t.Helper()
+		for sceneID, wsSettings := range sceneSettings {
+			sceneDir := filepath.Join(tasksRoot, sceneID)
+			starterDir := filepath.Join(sceneDir, "starter")
+			if err := os.MkdirAll(starterDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(sceneDir, "task.json"), []byte(fmt.Sprintf(`{"id":%q,"title":%q,"starter_dir":"starter"}`, sceneID, sceneID)), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(sceneDir, "PROMPT.md"), []byte("build a scene\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(starterDir, "index.html"), []byte("<!doctype html>\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if wsSettings != "" {
+				if err := os.MkdirAll(filepath.Join(starterDir, ".qwen"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(starterDir, ".qwen", "settings.json"), []byte(wsSettings), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	}
+
+	t.Run("Finding 1a: prompt reset + gen increase across overlapping independent children deduplicates to 100", func(t *testing.T) {
+		clearSuiteEnv(t)
+		home := t.TempDir()
+		storeRoot := t.TempDir()
+		qwenHome := filepath.Join(home, ".qwen")
+		if err := os.MkdirAll(qwenHome, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprint(w, "vllm:prompt_tokens_total 0\nvllm:generation_tokens_total 0\n")
+		}))
+		defer srvA.Close()
+
+		var scrapesB atomic.Int64
+		srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := scrapesB.Add(1)
+			if n <= 2 {
+				// Both before-scrapes see prompt=200, gen=0.
+				fmt.Fprint(w, "vllm:prompt_tokens_total 200\nvllm:generation_tokens_total 0\n")
+			} else {
+				// Both after-scrapes see prompt reset to 0 while gen rose to 100.
+				fmt.Fprint(w, "vllm:prompt_tokens_total 0\nvllm:generation_tokens_total 100\n")
+			}
+		}))
+		defer srvB.Close()
+
+		_ = os.WriteFile(filepath.Join(qwenHome, "settings.json"), []byte(fmt.Sprintf(`{"modelProviders":{"openai":[{"id":"station/weights","baseUrl":%q}]}}`, srvA.URL+"/v1")), 0o644)
+		tasksRoot := t.TempDir()
+		wsCfgB := fmt.Sprintf(`{"modelProviders":{"openai":[{"id":"station/weights","baseUrl":%q}]}}`, srvB.URL+"/v1")
+		makeScenes(t, tasksRoot, map[string]string{
+			"scene-r1": wsCfgB,
+			"scene-r2": wsCfgB,
+		})
+
+		t.Setenv("HOME", home)
+		t.Setenv("REALISM_BENCH_HOME", storeRoot)
+		t.Setenv("REALISM_BENCH_TASKS_DIR", tasksRoot)
+		t.Setenv("QWEN_HOME", qwenHome)
+		installChildHelper(t)
+
+		if err := RunHeadlessParallelSuite(context.Background(), []string{"scene-r1", "scene-r2"}, SuitePaneOpts{
+			SuiteVersion: "1.0",
+			SuiteID:      "suite-fix9-prompt-reset",
+			Concurrency:  2,
+			Harness:      "qwen",
+			Model:        "station/weights",
+			User:         "tester",
+			CustomCmd:    "sleep 0.4",
+			NoEval:       true,
+			NoSubmit:     true,
+		}); err != nil {
+			t.Fatalf("RunHeadlessParallelSuite: %v", err)
+		}
+
+		suiteDir := filepath.Join(storeRoot, "suites", "suite-fix9-prompt-reset")
+		raw, err := os.ReadFile(filepath.Join(suiteDir, "suite.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var rep SuiteRunReport
+		if err := json.Unmarshal(raw, &rep); err != nil {
+			t.Fatal(err)
+		}
+		if rep.AggregateGenTokens != 100 {
+			t.Fatalf("AggregateGenTokens = %d, want 100 (NOT 200)", rep.AggregateGenTokens)
+		}
+		store, err := runstore.Open(storeRoot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var sumGen, sumPrompt int64
+		for _, r := range rep.Results {
+			b, err := store.Load(r.RunID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if b.Meta.Usage == nil {
+				t.Fatalf("child %s missing Usage", r.Scene)
+			}
+			sumGen += b.Meta.Usage.OutputTokens
+			sumPrompt += b.Meta.Usage.InputTokens
+		}
+		if sumGen != 100 || sumPrompt != 0 {
+			t.Fatalf("bundle sums = (prompt=%d, gen=%d), want (0, 100)", sumPrompt, sumGen)
+		}
+	})
+
+	t.Run("Finding 1b: 503 after-scrape + direct 70 on Child 1 and 0->100 on Child 2 deduplicates to 70+30=100", func(t *testing.T) {
+		clearSuiteEnv(t)
+		home := t.TempDir()
+		storeRoot := t.TempDir()
+		qwenHome := filepath.Join(home, ".qwen")
+		qwenRuntime := filepath.Join(home, ".qwen-runtime")
+		if err := os.MkdirAll(qwenHome, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(qwenRuntime, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprint(w, "vllm:prompt_tokens_total 0\nvllm:generation_tokens_total 0\n")
+		}))
+		defer srvA.Close()
+
+		var scrapesB atomic.Int64
+		srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := scrapesB.Add(1)
+			switch {
+			case n <= 2:
+				// Both before-scrapes succeed at 0.
+				fmt.Fprint(w, "vllm:prompt_tokens_total 0\nvllm:generation_tokens_total 0\n")
+			case n == 3:
+				// Child 1's after-scrape returns HTTP 503!
+				http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+			default:
+				// Child 2's after-scrape measures 0 -> 100.
+				fmt.Fprint(w, "vllm:prompt_tokens_total 200\nvllm:generation_tokens_total 100\n")
+			}
+		}))
+		defer srvB.Close()
+
+		_ = os.WriteFile(filepath.Join(qwenHome, "settings.json"), []byte(fmt.Sprintf(`{"modelProviders":{"openai":[{"id":"station/weights","baseUrl":%q}]}}`, srvA.URL+"/v1")), 0o644)
+		tasksRoot := t.TempDir()
+		wsCfgB := fmt.Sprintf(`{"modelProviders":{"openai":[{"id":"station/weights","baseUrl":%q}]}}`, srvB.URL+"/v1")
+		makeScenes(t, tasksRoot, map[string]string{
+			"scene-503-direct":   wsCfgB,
+			"scene-200-fallback": wsCfgB,
+		})
+
+		t.Setenv("HOME", home)
+		t.Setenv("REALISM_BENCH_HOME", storeRoot)
+		t.Setenv("REALISM_BENCH_TASKS_DIR", tasksRoot)
+		t.Setenv("QWEN_HOME", qwenHome)
+		t.Setenv("QWEN_RUNTIME_DIR", qwenRuntime)
+		installChildHelper(t)
+
+		// Child 1 ("scene-503-direct") sleeps 0.25s, writes direct Qwen session with 70 gen tokens, exits first -> gets 3rd scrape (503).
+		// Child 2 ("scene-200-fallback") sleeps 0.7s with 0 direct usage, exits second -> gets 4th scrape (0->100).
+		customCmd := `case "$LMARK_RUN_ID" in *scene-503-direct*) ` +
+			`sleep 0.25; ` +
+			`san="$(pwd | sed 's/[^A-Za-z0-9]/-/g')"; ` +
+			`mkdir -p "$QWEN_RUNTIME_DIR/projects/$san/chats"; ` +
+			`printf '{"type":"assistant","uuid":"u503","cwd":"%s","usageMetadata":{"promptTokenCount":120,"candidatesTokenCount":70,"totalTokenCount":190}}\n' "$(pwd)" > "$QWEN_RUNTIME_DIR/projects/$san/chats/sess.jsonl" ;; ` +
+			`*) sleep 0.7 ;; ` +
+			`esac`
+
+		if err := RunHeadlessParallelSuite(context.Background(), []string{"scene-503-direct", "scene-200-fallback"}, SuitePaneOpts{
+			SuiteVersion: "1.0",
+			SuiteID:      "suite-fix9-503-direct",
+			Concurrency:  2,
+			Harness:      "qwen",
+			Model:        "station/weights",
+			User:         "tester",
+			CustomCmd:    customCmd,
+			NoEval:       true,
+			NoSubmit:     true,
+		}); err != nil {
+			t.Fatalf("RunHeadlessParallelSuite: %v", err)
+		}
+
+		suiteDir := filepath.Join(storeRoot, "suites", "suite-fix9-503-direct")
+		raw, err := os.ReadFile(filepath.Join(suiteDir, "suite.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var rep SuiteRunReport
+		if err := json.Unmarshal(raw, &rep); err != nil {
+			t.Fatal(err)
+		}
+		if rep.AggregateGenTokens != 100 {
+			t.Fatalf("AggregateGenTokens = %d, want 100 (NOT 170)", rep.AggregateGenTokens)
+		}
+		store, err := runstore.Open(storeRoot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotByScene := map[string]int64{}
+		for _, r := range rep.Results {
+			b, err := store.Load(r.RunID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			gotByScene[r.Scene] = b.Meta.Usage.OutputTokens
+		}
+		if gotByScene["scene-503-direct"] != 70 || gotByScene["scene-200-fallback"] != 30 {
+			t.Fatalf("per-scene gen tokens = %+v, want scene-503-direct=70 scene-200-fallback=30", gotByScene)
+		}
+	})
+
+	t.Run("Finding 1c: full gen reset (200 -> 0) discards fallback counts cleanly", func(t *testing.T) {
+		clearSuiteEnv(t)
+		home := t.TempDir()
+		storeRoot := t.TempDir()
+		qwenHome := filepath.Join(home, ".qwen")
+		_ = os.MkdirAll(qwenHome, 0o755)
+
+		srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprint(w, "vllm:prompt_tokens_total 0\nvllm:generation_tokens_total 0\n")
+		}))
+		defer srvA.Close()
+
+		var scrapesB atomic.Int64
+		srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if scrapesB.Add(1) <= 2 {
+				fmt.Fprint(w, "vllm:prompt_tokens_total 200\nvllm:generation_tokens_total 200\n")
+			} else {
+				fmt.Fprint(w, "vllm:prompt_tokens_total 0\nvllm:generation_tokens_total 0\n")
+			}
+		}))
+		defer srvB.Close()
+
+		_ = os.WriteFile(filepath.Join(qwenHome, "settings.json"), []byte(fmt.Sprintf(`{"modelProviders":{"openai":[{"id":"station/weights","baseUrl":%q}]}}`, srvA.URL+"/v1")), 0o644)
+		tasksRoot := t.TempDir()
+		wsCfgB := fmt.Sprintf(`{"modelProviders":{"openai":[{"id":"station/weights","baseUrl":%q}]}}`, srvB.URL+"/v1")
+		makeScenes(t, tasksRoot, map[string]string{
+			"scene-reset-1": wsCfgB,
+			"scene-reset-2": wsCfgB,
+		})
+
+		t.Setenv("HOME", home)
+		t.Setenv("REALISM_BENCH_HOME", storeRoot)
+		t.Setenv("REALISM_BENCH_TASKS_DIR", tasksRoot)
+		t.Setenv("QWEN_HOME", qwenHome)
+		installChildHelper(t)
+
+		if err := RunHeadlessParallelSuite(context.Background(), []string{"scene-reset-1", "scene-reset-2"}, SuitePaneOpts{
+			SuiteVersion: "1.0",
+			SuiteID:      "suite-fix9-full-reset",
+			Concurrency:  2,
+			Harness:      "qwen",
+			Model:        "station/weights",
+			User:         "tester",
+			CustomCmd:    "sleep 0.3",
+			NoEval:       true,
+			NoSubmit:     true,
+		}); err != nil {
+			t.Fatalf("RunHeadlessParallelSuite: %v", err)
+		}
+
+		raw, err := os.ReadFile(filepath.Join(storeRoot, "suites", "suite-fix9-full-reset", "suite.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var rep SuiteRunReport
+		if err := json.Unmarshal(raw, &rep); err != nil {
+			t.Fatal(err)
+		}
+		if rep.AggregateGenTokens != 0 {
+			t.Fatalf("full gen reset AggregateGenTokens = %d, want 0", rep.AggregateGenTokens)
+		}
+		store, err := runstore.Open(storeRoot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, r := range rep.Results {
+			b, err := store.Load(r.RunID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if b.Meta.Usage != nil && b.Meta.Usage.OutputTokens != 0 {
+				t.Fatalf("child %s kept non-zero OutputTokens=%d after full reset", r.Scene, b.Meta.Usage.OutputTokens)
+			}
+		}
+	})
+
+	t.Run("Finding 2: cached prompt tokens reserved from matched counter delta while preserving breakdown", func(t *testing.T) {
+		clearSuiteEnv(t)
+		home := t.TempDir()
+		storeRoot := t.TempDir()
+		qwenHome := filepath.Join(home, ".qwen")
+		qwenRuntime := filepath.Join(home, ".qwen-runtime")
+		_ = os.MkdirAll(qwenHome, 0o755)
+		_ = os.MkdirAll(qwenRuntime, 0o755)
+
+		var scrapes atomic.Int64
+		srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if scrapes.Add(1) == 1 {
+				fmt.Fprint(w, "vllm:prompt_tokens_total 0\nvllm:generation_tokens_total 0\n")
+			} else {
+				fmt.Fprint(w, "vllm:prompt_tokens_total 500\nvllm:generation_tokens_total 250\n")
+			}
+		}))
+		defer srvA.Close()
+
+		_ = os.WriteFile(filepath.Join(qwenHome, "settings.json"), []byte(fmt.Sprintf(`{"modelProviders":{"openai":[{"id":"station/weights","baseUrl":%q}]}}`, srvA.URL+"/v1")), 0o644)
+		tasksRoot := t.TempDir()
+		makeScenes(t, tasksRoot, map[string]string{
+			"scene-cached": "",
+			"scene-sib":    "",
+		})
+
+		t.Setenv("HOME", home)
+		t.Setenv("REALISM_BENCH_HOME", storeRoot)
+		t.Setenv("REALISM_BENCH_TASKS_DIR", tasksRoot)
+		t.Setenv("QWEN_HOME", qwenHome)
+		t.Setenv("QWEN_RUNTIME_DIR", qwenRuntime)
+		installChildHelper(t)
+
+		// Child 1 ("scene-cached") writes Qwen session with 200 total prompt (120 uncached + 80 cached) and 200 gen.
+		customCmd := `sleep 0.3; case "$LMARK_RUN_ID" in *scene-cached*) ` +
+			`san="$(pwd | sed 's/[^A-Za-z0-9]/-/g')"; ` +
+			`mkdir -p "$QWEN_RUNTIME_DIR/projects/$san/chats"; ` +
+			`printf '{"type":"assistant","uuid":"u-c","cwd":"%s","usageMetadata":{"promptTokenCount":200,"cachedContentTokenCount":80,"candidatesTokenCount":200,"totalTokenCount":400}}\n' "$(pwd)" > "$QWEN_RUNTIME_DIR/projects/$san/chats/sess.jsonl" ;; ` +
+			`esac`
+
+		if err := RunHeadlessParallelSuite(context.Background(), []string{"scene-cached", "scene-sib"}, SuitePaneOpts{
+			SuiteVersion: "1.0",
+			SuiteID:      "suite-fix9-cached-prompt",
+			Concurrency:  2,
+			Harness:      "qwen",
+			Model:        "station/weights",
+			User:         "tester",
+			CustomCmd:    customCmd,
+			NoEval:       true,
+			NoSubmit:     true,
+		}); err != nil {
+			t.Fatalf("RunHeadlessParallelSuite: %v", err)
+		}
+
+		raw, err := os.ReadFile(filepath.Join(storeRoot, "suites", "suite-fix9-cached-prompt", "suite.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var rep SuiteRunReport
+		if err := json.Unmarshal(raw, &rep); err != nil {
+			t.Fatal(err)
+		}
+		if rep.AggregateGenTokens != 250 {
+			t.Fatalf("AggregateGenTokens = %d, want 250", rep.AggregateGenTokens)
+		}
+		store, err := runstore.Open(storeRoot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		byScene := map[string]*runstore.UsageInfo{}
+		for _, r := range rep.Results {
+			b, err := store.Load(r.RunID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			byScene[r.Scene] = b.Meta.Usage
+		}
+		c1 := byScene["scene-cached"]
+		c2 := byScene["scene-sib"]
+		if c1 == nil || c1.InputTokens != 120 || c1.CachedInputTokens != 80 || c1.OutputTokens != 200 {
+			t.Fatalf("scene-cached usage = %+v, want in=120 cached=80 out=200", c1)
+		}
+		if c2 == nil || c2.InputTokens != 300 || c2.CachedInputTokens != 0 || c2.OutputTokens != 50 {
+			t.Fatalf("scene-sib usage = %+v, want in=300 cached=0 out=50 (NOT in=380)", c2)
+		}
+	})
+
+	t.Run("Finding 3: explicit --metrics-url and LMARK_VLLM_METRICS preserve HTTP query (?engine=B)", func(t *testing.T) {
+		clearSuiteEnv(t)
+		home := t.TempDir()
+		storeRoot := t.TempDir()
+		qwenHome := filepath.Join(home, ".qwen")
+		_ = os.MkdirAll(qwenHome, 0o755)
+		_ = os.WriteFile(filepath.Join(qwenHome, "settings.json"), []byte(`{"modelProviders":{"openai":[{"id":"station/weights","baseUrl":"https://remote.example/v1"}]}}`), 0o644)
+
+		var mu sync.Mutex
+		var seenURIs []string
+		var hits atomic.Int64
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			seenURIs = append(seenURIs, r.RequestURI)
+			mu.Unlock()
+			if r.RequestURI != "/metrics?engine=B" {
+				http.NotFound(w, r)
+				return
+			}
+			n := hits.Add(1)
+			fmt.Fprintf(w, "vllm:prompt_tokens_total %d\nvllm:generation_tokens_total %d\n", (n-1)*200, (n-1)*100)
+		}))
+		defer srv.Close()
+
+		tasksRoot := t.TempDir()
+		makeScenes(t, tasksRoot, map[string]string{"scene-q": ""})
+
+		t.Setenv("HOME", home)
+		t.Setenv("REALISM_BENCH_HOME", storeRoot)
+		t.Setenv("REALISM_BENCH_TASKS_DIR", tasksRoot)
+		t.Setenv("QWEN_HOME", qwenHome)
+		installChildHelper(t)
+
+		// 1. Single-scene explicit --metrics-url .../metrics?engine=B via runner.Execute
+		store, err := runstore.Open(storeRoot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		taskObj, err := tasks.Load("scene-q")
+		if err != nil {
+			t.Fatal(err)
+		}
+		bundle, err := runner.Execute(context.Background(), store, runner.RunRequest{
+			Task:           taskObj,
+			User:           "tester",
+			Harness:        "qwen",
+			Model:          "station/weights",
+			CustomCmd:      "true",
+			DisableHUD:     true,
+			SkipPower:      true,
+			VLLMMetricsURL: srv.URL + "/metrics?engine=B",
+		})
+		if err != nil {
+			t.Fatalf("runner.Execute(--metrics-url ?engine=B): %v", err)
+		}
+		if bundle.Meta.Usage == nil || bundle.Meta.Usage.OutputTokens != 100 {
+			t.Fatalf("single-scene usage = %+v, want OutputTokens=100 (uris=%v)", bundle.Meta.Usage, seenURIs)
+		}
+		if hits.Load() != 2 {
+			t.Fatalf("single-scene hits on /metrics?engine=B = %d, want 2 (uris=%v)", hits.Load(), seenURIs)
+		}
+
+		// 2. Parallel suite with LMARK_VLLM_METRICS=.../metrics?engine=B
+		hits.Store(0)
+		mu.Lock()
+		seenURIs = nil
+		mu.Unlock()
+		t.Setenv("LMARK_VLLM_METRICS", srv.URL+"/metrics?engine=B")
+
+		if err := RunHeadlessParallelSuite(context.Background(), []string{"scene-q"}, SuitePaneOpts{
+			SuiteVersion: "1.0",
+			SuiteID:      "suite-fix9-query",
+			Concurrency:  1,
+			Harness:      "qwen",
+			Model:        "station/weights",
+			User:         "tester",
+			CustomCmd:    "true",
+			NoEval:       true,
+			NoSubmit:     true,
+		}); err != nil {
+			t.Fatalf("RunHeadlessParallelSuite(LMARK_VLLM_METRICS ?engine=B): %v", err)
+		}
+		raw, err := os.ReadFile(filepath.Join(storeRoot, "suites", "suite-fix9-query", "suite.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var rep SuiteRunReport
+		if err := json.Unmarshal(raw, &rep); err != nil {
+			t.Fatal(err)
+		}
+		if rep.AggregateGenTokens != 100 || hits.Load() != 2 {
+			t.Fatalf("parallel suite ?engine=B got aggGen=%d hits=%d (uris=%v), want 100 / 2", rep.AggregateGenTokens, hits.Load(), seenURIs)
+		}
+		if strings.Contains(string(raw), srv.URL) || strings.Contains(string(raw), "engine=B") {
+			t.Fatalf("suite.json leaked private metrics URL or query: %s", string(raw))
+		}
+	})
+
+	t.Run("Finding 4: parent /v1 and child /v1? collapse to one counter identity (2 GETs, 100 tokens)", func(t *testing.T) {
+		clearSuiteEnv(t)
+		home := t.TempDir()
+		storeRoot := t.TempDir()
+		qwenHome := filepath.Join(home, ".qwen")
+		_ = os.MkdirAll(qwenHome, 0o755)
+
+		var mu sync.Mutex
+		var seenURIs []string
+		var hits atomic.Int64
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			seenURIs = append(seenURIs, r.RequestURI)
+			mu.Unlock()
+			n := hits.Add(1)
+			fmt.Fprintf(w, "vllm:prompt_tokens_total %d\nvllm:generation_tokens_total %d\n", (n-1)*200, (n-1)*100)
+		}))
+		defer srv.Close()
+
+		_ = os.WriteFile(filepath.Join(qwenHome, "settings.json"), []byte(fmt.Sprintf(`{"modelProviders":{"openai":[{"id":"station/weights","baseUrl":%q}]}}`, srv.URL+"/v1")), 0o644)
+		tasksRoot := t.TempDir()
+		makeScenes(t, tasksRoot, map[string]string{
+			"scene-plain": "",
+			"scene-qmark": fmt.Sprintf(`{"modelProviders":{"openai":[{"id":"station/weights","baseUrl":%q}]}}`, srv.URL+"/v1?"),
+		})
+
+		t.Setenv("HOME", home)
+		t.Setenv("REALISM_BENCH_HOME", storeRoot)
+		t.Setenv("REALISM_BENCH_TASKS_DIR", tasksRoot)
+		t.Setenv("QWEN_HOME", qwenHome)
+		installChildHelper(t)
+
+		if err := RunHeadlessParallelSuite(context.Background(), []string{"scene-plain", "scene-qmark"}, SuitePaneOpts{
+			SuiteVersion: "1.0",
+			SuiteID:      "suite-fix9-forcequery",
+			Concurrency:  2,
+			Harness:      "qwen",
+			Model:        "station/weights",
+			User:         "tester",
+			CustomCmd:    "sleep 0.2",
+			NoEval:       true,
+			NoSubmit:     true,
+		}); err != nil {
+			t.Fatalf("RunHeadlessParallelSuite: %v", err)
+		}
+		if hits.Load() != 2 {
+			t.Fatalf("parent /v1 + child /v1? sent %d scrapes (uris=%v), want 2", hits.Load(), seenURIs)
+		}
+		for _, uri := range seenURIs {
+			if uri != "/metrics" {
+				t.Fatalf("expected all scrapes to hit /metrics, got %v", seenURIs)
+			}
+		}
+		raw, err := os.ReadFile(filepath.Join(storeRoot, "suites", "suite-fix9-forcequery", "suite.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var rep SuiteRunReport
+		if err := json.Unmarshal(raw, &rep); err != nil {
+			t.Fatal(err)
+		}
+		if rep.AggregateGenTokens != 100 {
+			t.Fatalf("AggregateGenTokens = %d, want 100 (NOT 200)", rep.AggregateGenTokens)
+		}
+	})
+
+	t.Run("Finding 5: live child scraping for /téam%2Fblue/v1 and /tenants\\%2e%2e/v1 hits exact WHATWG RequestURI", func(t *testing.T) {
+		clearSuiteEnv(t)
+		home := t.TempDir()
+		storeRoot := t.TempDir()
+		qwenHome := filepath.Join(home, ".qwen")
+		_ = os.MkdirAll(qwenHome, 0o755)
+		_ = os.WriteFile(filepath.Join(qwenHome, "settings.json"), []byte(`{"modelProviders":{"openai":[{"id":"station/weights","baseUrl":"https://remote.example/v1"}]}}`), 0o644)
+
+		var mu sync.Mutex
+		var seenURIs []string
+		var hitsUnicode, hitsBackslash atomic.Int64
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			seenURIs = append(seenURIs, r.RequestURI)
+			mu.Unlock()
+			switch r.RequestURI {
+			case "/t%C3%A9am%2Fblue/metrics":
+				n := hitsUnicode.Add(1)
+				fmt.Fprintf(w, "vllm:prompt_tokens_total %d\nvllm:generation_tokens_total %d\n", (n-1)*200, (n-1)*100)
+			case "/metrics":
+				n := hitsBackslash.Add(1)
+				fmt.Fprintf(w, "vllm:prompt_tokens_total %d\nvllm:generation_tokens_total %d\n", (n-1)*200, (n-1)*100)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		tasksRoot := t.TempDir()
+		makeScenes(t, tasksRoot, map[string]string{
+			"scene-unicode-esc": fmt.Sprintf(`{"modelProviders":{"openai":[{"id":"station/weights","baseUrl":%q}]}}`, srv.URL+"/téam%2Fblue/v1"),
+			"scene-backslash":   fmt.Sprintf(`{"modelProviders":{"openai":[{"id":"station/weights","baseUrl":%q}]}}`, srv.URL+`/tenants\%2e%2e/v1`),
+		})
+
+		t.Setenv("HOME", home)
+		t.Setenv("REALISM_BENCH_HOME", storeRoot)
+		t.Setenv("REALISM_BENCH_TASKS_DIR", tasksRoot)
+		t.Setenv("QWEN_HOME", qwenHome)
+		installChildHelper(t)
+
+		if err := RunHeadlessParallelSuite(context.Background(), []string{"scene-unicode-esc", "scene-backslash"}, SuitePaneOpts{
+			SuiteVersion: "1.0",
+			SuiteID:      "suite-fix9-whatwg-path",
+			Concurrency:  2,
+			Harness:      "qwen",
+			Model:        "station/weights",
+			User:         "tester",
+			CustomCmd:    "true",
+			NoEval:       true,
+			NoSubmit:     true,
+		}); err != nil {
+			t.Fatalf("RunHeadlessParallelSuite: %v", err)
+		}
+		if hitsUnicode.Load() != 2 || hitsBackslash.Load() != 2 {
+			t.Fatalf("hits = (unicode=%d, backslash=%d), want (2, 2); seenURIs=%v", hitsUnicode.Load(), hitsBackslash.Load(), seenURIs)
+		}
+		raw, err := os.ReadFile(filepath.Join(storeRoot, "suites", "suite-fix9-whatwg-path", "suite.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var rep SuiteRunReport
+		if err := json.Unmarshal(raw, &rep); err != nil {
+			t.Fatal(err)
+		}
+		if rep.AggregateGenTokens != 200 {
+			t.Fatalf("AggregateGenTokens = %d, want 200 (100 unicode tenant + 100 backslash root)", rep.AggregateGenTokens)
 		}
 	})
 }

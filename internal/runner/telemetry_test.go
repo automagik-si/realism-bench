@@ -1293,3 +1293,172 @@ func TestFix8ExplicitMetricsAliasesAndWHATWGCanonicalization(t *testing.T) {
 		}
 	})
 }
+
+func TestFix9TelemetryAndWHATWGURLParity(t *testing.T) {
+	t.Run("Finding 1 & 2: independent prompt/gen deltas and cached prompt reservation metadata", func(t *testing.T) {
+		// Prompt reset (200 -> 0) must NOT invalidate monotonic gen increase (0 -> 100).
+		u, meta := collectUsageWithDirectMeta(
+			TelemetryOpts{Harness: "qwen", WorkDir: t.TempDir()},
+			time.Now().Add(-time.Second),
+			time.Now(),
+			true,
+			vllmSnapshot{promptTokens: 200, genTokens: 0, ok: true},
+			vllmSnapshot{promptTokens: 0, genTokens: 100, ok: true},
+			nil,
+		)
+		if u == nil || u.InputTokens != 0 || u.OutputTokens != 100 || u.TotalTokens != 100 || !meta.usedMetricsFallback {
+			t.Fatalf("prompt-reset + gen-increase got usage=%+v meta=%+v, want in=0 out=100 fallback=true", u, meta)
+		}
+
+		// Gen reset (100 -> 0) must NOT invalidate monotonic prompt increase (0 -> 200).
+		u, meta = collectUsageWithDirectMeta(
+			TelemetryOpts{Harness: "qwen", WorkDir: t.TempDir()},
+			time.Now().Add(-time.Second),
+			time.Now(),
+			true,
+			vllmSnapshot{promptTokens: 0, genTokens: 100, ok: true},
+			vllmSnapshot{promptTokens: 200, genTokens: 0, ok: true},
+			nil,
+		)
+		if u == nil || u.InputTokens != 200 || u.OutputTokens != 0 || u.TotalTokens != 200 || !meta.usedMetricsFallback {
+			t.Fatalf("gen-reset + prompt-increase got usage=%+v meta=%+v, want in=200 out=0 fallback=true", u, meta)
+		}
+
+		// Direct Qwen session with cached prompt tokens records both directInputTokens and directCachedInputTokens.
+		workDir := t.TempDir()
+		runtimeDir := t.TempDir()
+		chatsDir := filepath.Join(runtimeDir, "projects", encodeQwenDir(workDir), "chats")
+		if err := os.MkdirAll(chatsDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		sessLine := fmt.Sprintf(`{"type":"assistant","uuid":"u-cache","cwd":%q,"usageMetadata":{"promptTokenCount":200,"cachedContentTokenCount":80,"candidatesTokenCount":200,"totalTokenCount":400}}`+"\n", workDir)
+		if err := os.WriteFile(filepath.Join(chatsDir, "s.jsonl"), []byte(sessLine), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		now := time.Now()
+		u, meta = collectUsageWithDirectMeta(
+			TelemetryOpts{Harness: "qwen", WorkDir: workDir, QwenRuntimeDir: runtimeDir},
+			now.Add(-time.Second),
+			now.Add(time.Second),
+			true,
+			vllmSnapshot{promptTokens: 0, genTokens: 0, ok: true},
+			vllmSnapshot{promptTokens: 500, genTokens: 250, ok: true},
+			nil,
+		)
+		if u == nil || u.InputTokens != 120 || u.CachedInputTokens != 80 || u.OutputTokens != 200 {
+			t.Fatalf("direct cached usage = %+v, want in=120 cached=80 out=200", u)
+		}
+		if meta.directInputTokens != 120 || meta.directCachedInputTokens != 80 || meta.directOutputTokens != 200 || meta.usedMetricsFallback {
+			t.Fatalf("directMeta = %+v, want in=120 cached=80 out=200 fallback=false", meta)
+		}
+
+		// 100% cache hit (InputTokens=0, CachedInputTokens=200, OutputTokens=0) must be treated as direct evidence (no fallback overwrite).
+		workDir2 := t.TempDir()
+		chatsDir2 := filepath.Join(runtimeDir, "projects", encodeQwenDir(workDir2), "chats")
+		if err := os.MkdirAll(chatsDir2, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cacheOnlyLine := fmt.Sprintf(`{"type":"assistant","uuid":"u-cache-only","cwd":%q,"usageMetadata":{"promptTokenCount":200,"cachedContentTokenCount":200,"candidatesTokenCount":0}}`+"\n", workDir2)
+		if err := os.WriteFile(filepath.Join(chatsDir2, "s.jsonl"), []byte(cacheOnlyLine), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		u, meta = collectUsageWithDirectMeta(
+			TelemetryOpts{Harness: "qwen", WorkDir: workDir2, QwenRuntimeDir: runtimeDir},
+			now.Add(-time.Second),
+			now.Add(time.Second),
+			true,
+			vllmSnapshot{promptTokens: 0, genTokens: 0, ok: true},
+			vllmSnapshot{promptTokens: 500, genTokens: 250, ok: true},
+			nil,
+		)
+		if u == nil || u.InputTokens != 0 || u.CachedInputTokens != 200 || u.OutputTokens != 0 || meta.usedMetricsFallback || meta.directCachedInputTokens != 200 {
+			t.Fatalf("100%% cache hit got usage=%+v meta=%+v, want in=0 cached=200 out=0 fallback=false", u, meta)
+		}
+	})
+
+	t.Run("Finding 3 & 4: query preservation on explicit metrics URLs and ForceQuery clearing on derived URLs", func(t *testing.T) {
+		if got := CanonicalMetricsURL("http://127.0.0.1:08000/metrics?engine=B"); got != "http://127.0.0.1:8000/metrics?engine=B" {
+			t.Fatalf("CanonicalMetricsURL(?engine=B) = %q, want http://127.0.0.1:8000/metrics?engine=B", got)
+		}
+		if got := CanonicalMetricsURL("http://127.0.0.1:8000/metrics?engine=B#frag"); got != "http://127.0.0.1:8000/metrics?engine=B" {
+			t.Fatalf("CanonicalMetricsURL(?engine=B#frag) = %q, want http://127.0.0.1:8000/metrics?engine=B", got)
+		}
+		if got := CanonicalMetricsURL("http://127.0.0.1:8000/metrics?"); got != "http://127.0.0.1:8000/metrics" {
+			t.Fatalf("CanonicalMetricsURL(/metrics?) = %q, want http://127.0.0.1:8000/metrics", got)
+		}
+		if CanonicalMetricsURL("http://127.0.0.1:8000/metrics?engine=A") == CanonicalMetricsURL("http://127.0.0.1:8000/metrics?engine=B") {
+			t.Fatal("CanonicalMetricsURL must distinguish different query parameters")
+		}
+		if got := deriveMetricsURL("http://127.0.0.1:8000/v1?"); got != "http://127.0.0.1:8000/metrics" {
+			t.Fatalf("deriveMetricsURL(/v1?) = %q, want http://127.0.0.1:8000/metrics", got)
+		}
+		if got := deriveMetricsURL("http://127.0.0.1:8000/v1?foo=bar"); got != "http://127.0.0.1:8000/metrics" {
+			t.Fatalf("deriveMetricsURL(/v1?foo=bar) = %q, want http://127.0.0.1:8000/metrics", got)
+		}
+		if deriveMetricsURL("http://127.0.0.1:8000/v1") != deriveMetricsURL("http://127.0.0.1:8000/v1?") {
+			t.Fatal("deriveMetricsURL must treat /v1 and /v1? identically")
+		}
+	})
+
+	t.Run("Finding 5: WHATWG mixed Unicode/space + %2F and literal backslash path normalization", func(t *testing.T) {
+		cases := []struct {
+			raw  string
+			want string
+		}{
+			{"http://localhost:8000/téam%2Fblue/v1", "http://localhost:8000/t%C3%A9am%2Fblue/metrics"},
+			{"http://localhost:8000/a b%2Fblue/v1", "http://localhost:8000/a%20b%2Fblue/metrics"},
+			{`http://localhost:8000/tenants\%2e%2e/v1`, "http://localhost:8000/metrics"},
+			{`http://localhost:8000/tenants\sub\v1`, "http://localhost:8000/tenants/sub/metrics"},
+			{"http://localhost:8000/a%5Cb/v1", "http://localhost:8000/a%5Cb/metrics"},
+			{"http://localhost:8000/tenant%2Fblue/v1", "http://localhost:8000/tenant%2Fblue/metrics"},
+			{`http://localhost:8000\v1`, "http://localhost:8000/metrics"},
+			{"http://[::1]:8000/téam%2Fblue/v1", "http://[::1]:8000/t%C3%A9am%2Fblue/metrics"},
+			{`http://[::1]:8000/tenants\%2e%2e/v1`, "http://[::1]:8000/metrics"},
+		}
+		for _, tc := range cases {
+			got := deriveMetricsURL(tc.raw)
+			if got != tc.want {
+				t.Errorf("deriveMetricsURL(%q) = %q, want %q", tc.raw, got, tc.want)
+			}
+			u, valid, _ := normalizeEndpointURL(tc.raw)
+			if !valid || u == nil {
+				t.Errorf("normalizeEndpointURL(%q) returned invalid", tc.raw)
+				continue
+			}
+			if u.RawPath != "" && u.EscapedPath() != u.RawPath {
+				t.Errorf("normalizeEndpointURL(%q): EscapedPath()=%q != RawPath=%q", tc.raw, u.EscapedPath(), u.RawPath)
+			}
+		}
+
+		// Live HTTP server check verifying exact RequestURI received on the wire.
+		var gotURIs []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotURIs = append(gotURIs, r.RequestURI)
+			switch r.RequestURI {
+			case "/t%C3%A9am%2Fblue/metrics", "/metrics", "/metrics?engine=B":
+				fmt.Fprint(w, "vllm:prompt_tokens_total 50\nvllm:generation_tokens_total 100\n")
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		for _, tc := range []struct {
+			url     string
+			wantURI string
+		}{
+			{deriveMetricsURL(srv.URL + "/téam%2Fblue/v1"), "/t%C3%A9am%2Fblue/metrics"},
+			{deriveMetricsURL(srv.URL + `/tenants\%2e%2e/v1`), "/metrics"},
+			{CanonicalMetricsURL(srv.URL + "/metrics?engine=B"), "/metrics?engine=B"},
+		} {
+			gotURIs = nil
+			snap := ScrapeInferenceMetrics(tc.url)
+			if !snap.OK || snap.GenTokens != 100 {
+				t.Fatalf("ScrapeInferenceMetrics(%q) = %+v (uris=%v), want OK=true GenTokens=100", tc.url, snap, gotURIs)
+			}
+			if len(gotURIs) != 1 || gotURIs[0] != tc.wantURI {
+				t.Fatalf("ScrapeInferenceMetrics(%q) sent RequestURI=%v, want [%s]", tc.url, gotURIs, tc.wantURI)
+			}
+		}
+	})
+}

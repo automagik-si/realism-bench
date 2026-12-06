@@ -493,17 +493,18 @@ func computeSuiteAggregateTelemetry(localCount, matchedCount int, deltaGen, matc
 }
 
 type parallelChildTelemetryState struct {
-	bundle         *runstore.RunBundle
-	summary        *paneResultSummary
-	isLocal        bool
-	metricsMatched bool
-	wallS          float64
-	hasTelemetry   bool
-	telemetry      runner.SuiteChildTelemetry
-	hasDirect      bool
-	directInput    int64
-	directOutput   int64
-	directTotal    int64
+	bundle            *runstore.RunBundle
+	summary           *paneResultSummary
+	isLocal           bool
+	metricsMatched    bool
+	wallS             float64
+	hasTelemetry      bool
+	telemetry         runner.SuiteChildTelemetry
+	hasDirect         bool
+	directInput       int64
+	directCachedInput int64
+	directOutput      int64
+	directTotal       int64
 }
 
 func childOutputTokens(c *parallelChildTelemetryState) int64 {
@@ -574,14 +575,14 @@ func attributeCounterCluster(children []parallelChildTelemetryState, members []i
 	for _, idx := range members {
 		c := &children[idx]
 		if c.hasDirect {
-			reservedPrompt += c.directInput
+			reservedPrompt += c.directInput + c.directCachedInput
 			reservedGen += c.directOutput
 			continue
 		}
 		if c.bundle != nil {
 			fallbackMembers = append(fallbackMembers, idx)
 			fallbackWeights = append(fallbackWeights, c.wallS)
-		} else if c.summary != nil && c.summary.OutputTokens > 0 {
+		} else if c.summary != nil && c.summary.OutputTokens > 0 && !c.telemetry.UsedMetricsFallback {
 			reservedGen += c.summary.OutputTokens
 		}
 	}
@@ -622,7 +623,7 @@ func deduplicateIndependentCounterClusters(children []parallelChildTelemetryStat
 		if c.summary == nil || c.summary.RunID == "" || !c.isLocal || c.metricsMatched {
 			continue
 		}
-		if c.hasTelemetry && c.telemetry.MetricsOK && c.telemetry.MetricsURL != "" {
+		if c.hasTelemetry && c.telemetry.MetricsURL != "" {
 			u := runner.CanonicalMetricsURL(c.telemetry.MetricsURL)
 			if _, exists := indepByURL[u]; !exists {
 				indepURLs = append(indepURLs, u)
@@ -670,41 +671,59 @@ func deduplicateIndependentCounterClusters(children []parallelChildTelemetryStat
 			clusters = append(clusters, curCluster)
 		}
 		for _, cluster := range clusters {
-			if len(cluster) == 1 {
-				totalGen += childOutputTokens(&children[cluster[0]])
-				continue
-			}
-			monotonic := true
-			first := children[cluster[0]].telemetry
-			minBeforePrompt := first.MetricsBeforePrompt
-			minBeforeGen := first.MetricsBeforeGen
-			maxAfterPrompt := first.MetricsAfterPrompt
-			maxAfterGen := first.MetricsAfterGen
+			var (
+				hasBefore, hasAfter           bool
+				promptReset, genReset         bool
+				minBeforePrompt, minBeforeGen float64
+				maxAfterPrompt, maxAfterGen   float64
+			)
 			for _, idx := range cluster {
 				t := children[idx].telemetry
-				if !t.MetricsOK || t.MetricsAfterPrompt < t.MetricsBeforePrompt || t.MetricsAfterGen < t.MetricsBeforeGen {
-					monotonic = false
-					break
+				if t.MetricsBeforeOK {
+					if !hasBefore {
+						minBeforePrompt = t.MetricsBeforePrompt
+						minBeforeGen = t.MetricsBeforeGen
+						hasBefore = true
+					} else {
+						if t.MetricsBeforePrompt < minBeforePrompt {
+							minBeforePrompt = t.MetricsBeforePrompt
+						}
+						if t.MetricsBeforeGen < minBeforeGen {
+							minBeforeGen = t.MetricsBeforeGen
+						}
+					}
 				}
-				if t.MetricsBeforePrompt < minBeforePrompt {
-					minBeforePrompt = t.MetricsBeforePrompt
+				if t.MetricsAfterOK {
+					if !hasAfter {
+						maxAfterPrompt = t.MetricsAfterPrompt
+						maxAfterGen = t.MetricsAfterGen
+						hasAfter = true
+					} else {
+						if t.MetricsAfterPrompt > maxAfterPrompt {
+							maxAfterPrompt = t.MetricsAfterPrompt
+						}
+						if t.MetricsAfterGen > maxAfterGen {
+							maxAfterGen = t.MetricsAfterGen
+						}
+					}
 				}
-				if t.MetricsBeforeGen < minBeforeGen {
-					minBeforeGen = t.MetricsBeforeGen
-				}
-				if t.MetricsAfterPrompt > maxAfterPrompt {
-					maxAfterPrompt = t.MetricsAfterPrompt
-				}
-				if t.MetricsAfterGen > maxAfterGen {
-					maxAfterGen = t.MetricsAfterGen
+				if t.MetricsBeforeOK && t.MetricsAfterOK {
+					if t.MetricsAfterPrompt < t.MetricsBeforePrompt {
+						promptReset = true
+					}
+					if t.MetricsAfterGen < t.MetricsBeforeGen {
+						genReset = true
+					}
 				}
 			}
 			var clusterDeltaPrompt, clusterDeltaGen int64
-			if monotonic && maxAfterPrompt >= minBeforePrompt && maxAfterGen >= minBeforeGen {
+			if hasBefore && hasAfter && !promptReset && maxAfterPrompt >= minBeforePrompt {
 				clusterDeltaPrompt = int64(math.Round(maxAfterPrompt - minBeforePrompt))
 				if clusterDeltaPrompt < 0 {
 					clusterDeltaPrompt = 0
 				}
+			}
+			if hasBefore && hasAfter && !genReset && maxAfterGen >= minBeforeGen {
 				clusterDeltaGen = int64(math.Round(maxAfterGen - minBeforeGen))
 				if clusterDeltaGen < 0 {
 					clusterDeltaGen = 0
@@ -754,7 +773,7 @@ func backfillParallelSuiteBundle(meta *runstore.RunMeta, r *paneResultSummary, s
 		}
 	}
 
-	if childIsLocal && metricsMatched && (allocPrompt > 0 || allocGen > 0) && (meta.Usage == nil || (meta.Usage.InputTokens == 0 && meta.Usage.OutputTokens == 0 && meta.Usage.TotalTokens == 0)) {
+	if childIsLocal && metricsMatched && (allocPrompt > 0 || allocGen > 0) && (meta.Usage == nil || (meta.Usage.InputTokens == 0 && meta.Usage.CachedInputTokens == 0 && meta.Usage.OutputTokens == 0 && meta.Usage.TotalTokens == 0)) {
 		if meta.Usage == nil {
 			meta.Usage = &runstore.UsageInfo{IsLocal: true}
 		} else if explicitLocal {
@@ -1020,13 +1039,15 @@ func RunHeadlessParallelSuite(ctx context.Context, sceneIDs []string, opts Suite
 		}
 		if hasTel {
 			childInfo[i].directInput = tel.DirectInputTokens
+			childInfo[i].directCachedInput = tel.DirectCachedInputTokens
 			childInfo[i].directOutput = tel.DirectOutputTokens
 			childInfo[i].directTotal = tel.DirectTotalTokens
-			childInfo[i].hasDirect = tel.DirectInputTokens > 0 || tel.DirectOutputTokens > 0 || tel.DirectTotalTokens > 0
+			childInfo[i].hasDirect = tel.DirectInputTokens > 0 || tel.DirectCachedInputTokens > 0 || tel.DirectOutputTokens > 0 || tel.DirectTotalTokens > 0
 		} else if childInfo[i].bundle != nil && childInfo[i].bundle.Meta.Usage != nil {
 			u := childInfo[i].bundle.Meta.Usage
-			if u.InputTokens > 0 || u.OutputTokens > 0 || u.TotalTokens > 0 {
+			if u.InputTokens > 0 || u.CachedInputTokens > 0 || u.OutputTokens > 0 || u.TotalTokens > 0 {
 				childInfo[i].directInput = u.InputTokens
+				childInfo[i].directCachedInput = u.CachedInputTokens
 				childInfo[i].directOutput = u.OutputTokens
 				childInfo[i].directTotal = u.TotalTokens
 				childInfo[i].hasDirect = true
@@ -1051,11 +1072,15 @@ func RunHeadlessParallelSuite(ctx context.Context, sceneIDs []string, opts Suite
 	}
 	var deltaPrompt, deltaGen int64
 	if metricsBefore.OK && metricsAfter.OK {
-		if dp := int64(math.Round(metricsAfter.PromptTokens - metricsBefore.PromptTokens)); dp > 0 {
-			deltaPrompt = dp
+		if metricsAfter.PromptTokens >= metricsBefore.PromptTokens {
+			if dp := int64(math.Round(metricsAfter.PromptTokens - metricsBefore.PromptTokens)); dp > 0 {
+				deltaPrompt = dp
+			}
 		}
-		if dg := int64(math.Round(metricsAfter.GenTokens - metricsBefore.GenTokens)); dg > 0 {
-			deltaGen = dg
+		if metricsAfter.GenTokens >= metricsBefore.GenTokens {
+			if dg := int64(math.Round(metricsAfter.GenTokens - metricsBefore.GenTokens)); dg > 0 {
+				deltaGen = dg
+			}
 		}
 	}
 

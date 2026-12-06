@@ -26,19 +26,21 @@ import (
 // child worker to <suiteDir>/<scene>.telemetry.json for its parent orchestrator.
 // None of these fields are ever persisted into meta.json, <scene>.json, or suite.json.
 type SuiteChildTelemetry struct {
-	SuiteMetricsMatched bool    `json:"suite_metrics_matched"`
-	MetricsURL          string  `json:"metrics_url,omitempty"`
-	MetricsOK           bool    `json:"metrics_ok,omitempty"`
-	MetricsBeforePrompt float64 `json:"metrics_before_prompt,omitempty"`
-	MetricsBeforeGen    float64 `json:"metrics_before_gen,omitempty"`
-	MetricsAfterPrompt  float64 `json:"metrics_after_prompt,omitempty"`
-	MetricsAfterGen     float64 `json:"metrics_after_gen,omitempty"`
-	MetricsStartUnixNS  int64   `json:"metrics_start_unix_ns,omitempty"`
-	MetricsEndUnixNS    int64   `json:"metrics_end_unix_ns,omitempty"`
-	DirectInputTokens   int64   `json:"direct_input_tokens,omitempty"`
-	DirectOutputTokens  int64   `json:"direct_output_tokens,omitempty"`
-	DirectTotalTokens   int64   `json:"direct_total_tokens,omitempty"`
-	UsedMetricsFallback bool    `json:"used_metrics_fallback,omitempty"`
+	SuiteMetricsMatched     bool    `json:"suite_metrics_matched"`
+	MetricsURL              string  `json:"metrics_url,omitempty"`
+	MetricsBeforeOK         bool    `json:"metrics_before_ok,omitempty"`
+	MetricsAfterOK          bool    `json:"metrics_after_ok,omitempty"`
+	MetricsBeforePrompt     float64 `json:"metrics_before_prompt,omitempty"`
+	MetricsBeforeGen        float64 `json:"metrics_before_gen,omitempty"`
+	MetricsAfterPrompt      float64 `json:"metrics_after_prompt,omitempty"`
+	MetricsAfterGen         float64 `json:"metrics_after_gen,omitempty"`
+	MetricsStartUnixNS      int64   `json:"metrics_start_unix_ns,omitempty"`
+	MetricsEndUnixNS        int64   `json:"metrics_end_unix_ns,omitempty"`
+	DirectInputTokens       int64   `json:"direct_input_tokens,omitempty"`
+	DirectCachedInputTokens int64   `json:"direct_cached_input_tokens,omitempty"`
+	DirectOutputTokens      int64   `json:"direct_output_tokens,omitempty"`
+	DirectTotalTokens       int64   `json:"direct_total_tokens,omitempty"`
+	UsedMetricsFallback     bool    `json:"used_metrics_fallback,omitempty"`
 }
 
 type RunRequest struct {
@@ -391,24 +393,22 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 		if !skipChildMetrics && childMetricsURL != "" {
 			scrapedURL = childMetricsURL
 		}
-		metricsOK := !skipChildMetrics && scrapedURL != "" &&
-			vllmBefore.ok && vllmAfter.ok &&
-			vllmAfter.promptTokens >= vllmBefore.promptTokens &&
-			vllmAfter.genTokens >= vllmBefore.genTokens
 		*req.SuiteTelemetry = SuiteChildTelemetry{
-			SuiteMetricsMatched: suiteMetricsMatched,
-			MetricsURL:          scrapedURL,
-			MetricsOK:           metricsOK,
-			MetricsBeforePrompt: vllmBefore.promptTokens,
-			MetricsBeforeGen:    vllmBefore.genTokens,
-			MetricsAfterPrompt:  vllmAfter.promptTokens,
-			MetricsAfterGen:     vllmAfter.genTokens,
-			MetricsStartUnixNS:  metricsStartNS,
-			MetricsEndUnixNS:    metricsEndNS,
-			DirectInputTokens:   directMeta.directInputTokens,
-			DirectOutputTokens:  directMeta.directOutputTokens,
-			DirectTotalTokens:   directMeta.directTotalTokens,
-			UsedMetricsFallback: directMeta.usedMetricsFallback,
+			SuiteMetricsMatched:     suiteMetricsMatched,
+			MetricsURL:              scrapedURL,
+			MetricsBeforeOK:         !skipChildMetrics && scrapedURL != "" && vllmBefore.ok,
+			MetricsAfterOK:          !skipChildMetrics && scrapedURL != "" && vllmAfter.ok,
+			MetricsBeforePrompt:     vllmBefore.promptTokens,
+			MetricsBeforeGen:        vllmBefore.genTokens,
+			MetricsAfterPrompt:      vllmAfter.promptTokens,
+			MetricsAfterGen:         vllmAfter.genTokens,
+			MetricsStartUnixNS:      metricsStartNS,
+			MetricsEndUnixNS:        metricsEndNS,
+			DirectInputTokens:       directMeta.directInputTokens,
+			DirectCachedInputTokens: directMeta.directCachedInputTokens,
+			DirectOutputTokens:      directMeta.directOutputTokens,
+			DirectTotalTokens:       directMeta.directTotalTokens,
+			UsedMetricsFallback:     directMeta.usedMetricsFallback,
 		}
 	}
 

@@ -536,7 +536,6 @@ func detectQwenModels() []ModelOption {
 	cwd, _ := os.Getwd()
 	cfg, err := LoadEffectiveQwenSettings(cwd)
 	authType := resolveQwenSelectedAuthType(cfg)
-	invalidIDs := invalidQwenProviderModelIDsForAuth(cfg, authType)
 
 	if err == nil {
 		for _, m := range CollectQwenProviderModels(cfg, authType) {
@@ -547,14 +546,14 @@ func detectQwenModels() []ModelOption {
 				add(m.ID, m.Name)
 			}
 		}
-		if saved := stripRuntimeSnapshotPrefix(cfg.Model.Name); saved != "" && isQwenDiscoveryModelSelectable(cfg, authType, saved, invalidIDs) {
+		if saved := stripRuntimeSnapshotPrefix(cfg.Model.Name); saved != "" && isQwenDiscoveryModelSelectable(cfg, authType, saved) {
 			add(saved, "")
 		}
 	}
 
 	for _, envKey := range qwenAuthEnvModelVars(authType) {
 		if rawModel, ok := cfg.lookupEnv(envKey); ok {
-			if envModel := strings.TrimSpace(rawModel); envModel != "" && isQwenDiscoveryModelSelectable(cfg, authType, envModel, invalidIDs) {
+			if envModel := strings.TrimSpace(rawModel); envModel != "" && isQwenDiscoveryModelSelectable(cfg, authType, envModel) {
 				add(envModel, "")
 			}
 		}
