@@ -257,6 +257,34 @@ func (s *Server) loadPublicRun(id string) (runstore.RunBundle, error) {
 	return b, nil
 }
 
+// loadExactPublicRun resolves a run by exact stored ID or exact masked public ID without any
+// substring/prefix fallback, and enforces the server's ValidRunsOnly visibility policy.
+func (s *Server) loadExactPublicRun(id string) (runstore.RunBundle, error) {
+	if id == "" || strings.Contains(id, "\\") {
+		return runstore.RunBundle{}, errors.New("run not found")
+	}
+	taskFilter := ""
+	if task, rest, ok := strings.Cut(id, "/"); ok {
+		if task == "" || rest == "" || strings.Contains(rest, "/") ||
+			task == "." || task == ".." || rest == "." || rest == ".." {
+			return runstore.RunBundle{}, errors.New("run not found")
+		}
+		taskFilter = task
+	} else if id == "." || id == ".." {
+		return runstore.RunBundle{}, errors.New("run not found")
+	}
+	runs, err := s.opts.Store.List(taskFilter)
+	if err != nil {
+		return runstore.RunBundle{}, errors.New("run not found")
+	}
+	for _, b := range runs {
+		if s.isRunVisible(b) && (b.Meta.ID == id || runstore.PublicRunID(b.Meta) == id) {
+			return b, nil
+		}
+	}
+	return runstore.RunBundle{}, errors.New("run not found")
+}
+
 // loadRun resolves a run by its stored ID first (keeping direct and raw IDs working), then by
 // the host-neutral public ID that runstore.PublicRunID projects for runs minted before host
 // aliases were stripped from IDs.
@@ -3184,7 +3212,7 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	query := r.URL.Query()
-	if query.Has("meta") {
+	if query.Has("meta") || (r.MultipartForm != nil && len(r.MultipartForm.File["meta"]) > 0) {
 		writeErr(w, http.StatusBadRequest, "meta must be sent as a single multipart form field")
 		return
 	}
@@ -3206,6 +3234,10 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "meta must include task, user, harness, and model")
 		return
 	}
+	if !runstore.ValidTaskName(meta.Task) {
+		writeErr(w, http.StatusBadRequest, "invalid task name")
+		return
+	}
 	if meta.SuiteVersion == "" {
 		meta.SuiteVersion = "1.0"
 	}
@@ -3221,13 +3253,13 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 	meta.PublicID = "" // only the server pins a public alias
 
 	// Fail-closed publication gate: reject placeholder/unresolved model names and any missing,
-	// duplicate, query-string, malformed, or failing eval report before touching disk (zero orphan
-	// run directories).
+	// duplicate, query-string, file-part, malformed, or failing eval report before touching disk
+	// (zero orphan run directories).
 	if !isPublishableModel(rawMeta, meta) {
 		writeErr(w, http.StatusUnprocessableEntity, "submission rejected: model must name a specific model, not a placeholder")
 		return
 	}
-	if query.Has("eval") {
+	if query.Has("eval") || (r.MultipartForm != nil && len(r.MultipartForm.File["eval"]) > 0) {
 		writeErr(w, http.StatusUnprocessableEntity, "submission rejected: only valid passing runs (eval.passed=true) may be published")
 		return
 	}
@@ -3251,24 +3283,30 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 	// that is present but empty is a malformed report, not an absent one. The report is
 	// compared against the submitted metadata as well as the sanitized one, because a recipe
 	// replaces the submitted model route during sanitization.
+	if query.Has("judge") || (r.MultipartForm != nil && len(r.MultipartForm.File["judge"]) > 0) {
+		writeErr(w, http.StatusBadRequest, "judge must be sent as a single multipart form field")
+		return
+	}
 	var judge *runstore.JudgeReport
-	if vals, present := r.MultipartForm.Value["judge"]; present {
-		raw := ""
-		if len(vals) > 0 {
-			raw = vals[0]
-		}
-		jr, err := decodeJudgeReport(strings.NewReader(raw))
-		if err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		for _, m := range []runstore.RunMeta{rawMeta, meta} {
-			if err := validateJudgeReport(jr, m); err != nil {
+	if r.MultipartForm != nil {
+		if vals, present := r.MultipartForm.Value["judge"]; present {
+			if len(vals) != 1 {
+				writeErr(w, http.StatusBadRequest, "judge must be sent as a single multipart form field")
+				return
+			}
+			jr, err := decodeJudgeReport(strings.NewReader(vals[0]))
+			if err != nil {
 				writeErr(w, http.StatusBadRequest, err.Error())
 				return
 			}
+			for _, m := range []runstore.RunMeta{rawMeta, meta} {
+				if err := validateJudgeReport(jr, m); err != nil {
+					writeErr(w, http.StatusBadRequest, err.Error())
+					return
+				}
+			}
+			judge = &jr
 		}
-		judge = &jr
 	}
 
 	runID, dir, err := s.opts.Store.NewRunDir(meta.Task, meta.Harness, meta.Model)
@@ -3730,7 +3768,7 @@ func (s *Server) handlePreview(w http.ResponseWriter, r *http.Request) {
 	)
 	if s.opts.ValidRunsOnly {
 		var err error
-		b, err = s.loadPublicRun(id)
+		b, err = s.loadExactPublicRun(id)
 		if err != nil {
 			writeErr(w, http.StatusNotFound, "run not found")
 			return

@@ -757,10 +757,51 @@ func runSlugBase(harnessID, model string) string {
 	return fmt.Sprintf("%s_%s_%s", ts, cleanSlug(harnessID), cleanSlug(CanonicalModel(model, nil, false)))
 }
 
+var safeTaskNamePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$`)
+
+// ValidTaskName reports whether taskID is a single safe path component for a task folder under
+// RunsDir: non-empty, 1..128 ASCII letters/digits/'.'/'_'/'-', starting with a letter or digit,
+// with no path separators, control/NUL bytes, leading dot, or ".." sequence.
+func ValidTaskName(taskID string) bool {
+	if !isStoreEntryName(taskID) || strings.Contains(taskID, "..") {
+		return false
+	}
+	return safeTaskNamePattern.MatchString(taskID)
+}
+
+// isStrictlyWithinDir reports whether target resolves strictly beneath root (neither equal to
+// root nor escaping it via "..").
+func isStrictlyWithinDir(root, target string) bool {
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return false
+	}
+	absTarget, err := filepath.Abs(target)
+	if err != nil {
+		return false
+	}
+	rel, err := filepath.Rel(absRoot, absTarget)
+	if err != nil {
+		return false
+	}
+	return rel != "" && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
 func (s *Store) NewRunDir(taskID, harnessID, model string) (string, string, error) {
+	if !ValidTaskName(taskID) {
+		return "", "", fmt.Errorf("invalid task ID %q", taskID)
+	}
+	runsDir := s.RunsDir()
+	taskDir := filepath.Join(runsDir, taskID)
+	if !isStrictlyWithinDir(runsDir, taskDir) {
+		return "", "", fmt.Errorf("invalid task ID %q", taskID)
+	}
 	baseSlug := runSlugBase(harnessID, model)
 	slug := baseSlug
-	dir := filepath.Join(s.RunsDir(), taskID, slug)
+	dir := filepath.Join(taskDir, slug)
+	if !isStrictlyWithinDir(runsDir, dir) {
+		return "", "", fmt.Errorf("invalid run directory for %s/%s", taskID, slug)
+	}
 	for i := 2; ; i++ {
 		free, err := runSlotFree(dir)
 		if err != nil {
@@ -773,7 +814,10 @@ func (s *Store) NewRunDir(taskID, harnessID, model string) (string, string, erro
 			return "", "", fmt.Errorf("no free run directory for %s/%s", taskID, baseSlug)
 		}
 		slug = fmt.Sprintf("%s-%d", baseSlug, i)
-		dir = filepath.Join(s.RunsDir(), taskID, slug)
+		dir = filepath.Join(taskDir, slug)
+		if !isStrictlyWithinDir(runsDir, dir) {
+			return "", "", fmt.Errorf("invalid run directory for %s/%s", taskID, slug)
+		}
 	}
 	runID := taskID + "/" + slug
 	for _, sub := range []string{"workspace", "screenshots", "offrail", "segments"} {
@@ -813,7 +857,7 @@ func (s *Store) StagingDir() string {
 // under RunsDir that PublishStagedRunDir moves it to. The leaf name is unique among both
 // published and staged runs of the task.
 func (s *Store) ReserveStagingRunDir(taskID, harnessID, model string) (runID, stageDir, finalDir string, err error) {
-	if taskID == "" || strings.ContainsAny(taskID, `/\`) || strings.HasPrefix(taskID, ".") || strings.TrimSpace(taskID) != taskID {
+	if !ValidTaskName(taskID) {
 		return "", "", "", fmt.Errorf("invalid task ID %q", taskID)
 	}
 	stageRoot := s.StagingDir()

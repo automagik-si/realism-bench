@@ -1035,3 +1035,305 @@ func TestPreviewReturns404ForHiddenRawAndPublicIDsWhenValidRunsOnly(t *testing.T
 		t.Fatalf("GET /api/v1/preview/%s: status=%d body=%s, want 405", passID, code, body)
 	}
 }
+
+type multipartPart struct {
+	name     string
+	filename string // non-empty sends a file part instead of a text field
+	content  string
+}
+
+func postMultipartParts(t *testing.T, ts *httptest.Server, parts []multipartPart) (int, string) {
+	t.Helper()
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	for _, p := range parts {
+		if p.filename != "" {
+			fw, err := mw.CreateFormFile(p.name, p.filename)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := fw.Write([]byte(p.content)); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			if err := mw.WriteField(p.name, p.content); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := mw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.Post(ts.URL+"/api/v1/submissions", mw.FormDataContentType(), &body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(raw)
+}
+
+func TestSubmitRejectsFilePartsForEvalMetaAndJudge(t *testing.T) {
+	st, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := server.New(server.Options{Store: st, AllowSubmit: true})
+	defer srv.Close()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	validMeta := runstore.RunMeta{
+		Task:         "r-rain-window",
+		SuiteVersion: "2.0",
+		User:         "demo",
+		Harness:      "omp",
+		Model:        "Qwen/Qwen4-35B-A3B",
+		StartedAt:    time.Now().UTC(),
+		EndedAt:      time.Now().UTC(),
+	}
+	validMetaJSON, _ := json.Marshal(validMeta)
+	passEval := `{"passed":true}`
+	validJudge := `{"judge_harness":"claude","judge_model":"claude-opus-4-6","overall":82}`
+
+	cases := []struct {
+		name     string
+		parts    []multipartPart
+		wantCode int
+	}{
+		{
+			name: "eval text-first plus file part",
+			parts: []multipartPart{
+				{name: "meta", content: string(validMetaJSON)},
+				{name: "eval", content: passEval},
+				{name: "eval", filename: "eval.json", content: `{"passed":false}`},
+			},
+			wantCode: http.StatusUnprocessableEntity,
+		},
+		{
+			name: "eval file-first plus text part",
+			parts: []multipartPart{
+				{name: "meta", content: string(validMetaJSON)},
+				{name: "eval", filename: "eval.json", content: `{"passed":false}`},
+				{name: "eval", content: passEval},
+			},
+			wantCode: http.StatusUnprocessableEntity,
+		},
+		{
+			name: "eval file part only",
+			parts: []multipartPart{
+				{name: "meta", content: string(validMetaJSON)},
+				{name: "eval", filename: "eval.json", content: passEval},
+			},
+			wantCode: http.StatusUnprocessableEntity,
+		},
+		{
+			name: "meta text-first plus file part",
+			parts: []multipartPart{
+				{name: "meta", content: string(validMetaJSON)},
+				{name: "meta", filename: "meta.json", content: string(validMetaJSON)},
+				{name: "eval", content: passEval},
+			},
+			wantCode: http.StatusBadRequest,
+		},
+		{
+			name: "meta file-first plus text part",
+			parts: []multipartPart{
+				{name: "meta", filename: "meta.json", content: string(validMetaJSON)},
+				{name: "meta", content: string(validMetaJSON)},
+				{name: "eval", content: passEval},
+			},
+			wantCode: http.StatusBadRequest,
+		},
+		{
+			name: "meta file part only",
+			parts: []multipartPart{
+				{name: "meta", filename: "meta.json", content: string(validMetaJSON)},
+				{name: "eval", content: passEval},
+			},
+			wantCode: http.StatusBadRequest,
+		},
+		{
+			name: "judge text-first plus file part",
+			parts: []multipartPart{
+				{name: "meta", content: string(validMetaJSON)},
+				{name: "eval", content: passEval},
+				{name: "judge", content: validJudge},
+				{name: "judge", filename: "judge.json", content: validJudge},
+			},
+			wantCode: http.StatusBadRequest,
+		},
+		{
+			name: "judge file-first plus text part",
+			parts: []multipartPart{
+				{name: "meta", content: string(validMetaJSON)},
+				{name: "eval", content: passEval},
+				{name: "judge", filename: "judge.json", content: validJudge},
+				{name: "judge", content: validJudge},
+			},
+			wantCode: http.StatusBadRequest,
+		},
+		{
+			name: "judge file part only",
+			parts: []multipartPart{
+				{name: "meta", content: string(validMetaJSON)},
+				{name: "eval", content: passEval},
+				{name: "judge", filename: "judge.json", content: validJudge},
+			},
+			wantCode: http.StatusBadRequest,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			code, body := postMultipartParts(t, ts, tc.parts)
+			if code != tc.wantCode {
+				t.Fatalf("status=%d body=%s, want %d", code, body, tc.wantCode)
+			}
+			if n := countRunDirs(t, st); n != 0 {
+				t.Fatalf("rejected submission left %d run directories on disk", n)
+			}
+		})
+	}
+}
+
+func TestPreviewRequiresExactIDNoSubstringFallback(t *testing.T) {
+	st, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt := true
+	suffixedID := "r-rain-window/20261206-120000_omp_qwen-1"
+	absentSiblingID := "r-rain-window/20261206-120000_omp_qwen"
+	suffixedDir := filepath.Join(st.RunsDir(), "r-rain-window", "20261206-120000_omp_qwen-1")
+	if err := os.MkdirAll(suffixedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveMeta(suffixedDir, runstore.RunMeta{
+		ID:           suffixedID,
+		Task:         "r-rain-window",
+		SuiteVersion: "2.0",
+		User:         "demo",
+		Harness:      "omp",
+		Model:        "Qwen/Qwen4-35B-A3B",
+		StartedAt:    time.Now().UTC(),
+		EndedAt:      time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveEval(suffixedDir, runstore.EvalReport{
+		RunID:        suffixedID,
+		Task:         "r-rain-window",
+		SuiteVersion: "2.0",
+		Passed:       true,
+		AvgFPS:       60,
+		Realtime:     &rt,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := server.New(server.Options{
+		Store:         st,
+		EnableLive:    false,
+		ValidRunsOnly: true,
+	})
+	defer srv.Close()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// Absent unsuffixed sibling and abbreviated IDs must return 404 on BOTH GET and POST.
+	for _, id := range []string{absentSiblingID, "20261206-120000_omp_qwen-1", "20261206-120000_omp_qwen"} {
+		for _, method := range []string{http.MethodGet, http.MethodPost} {
+			code, body := httpDo(t, method, ts.URL+"/api/v1/preview/"+id, "")
+			if code != http.StatusNotFound {
+				t.Fatalf("%s /api/v1/preview/%s: status=%d body=%s, want 404", method, id, code, body)
+			}
+		}
+	}
+
+	// Exact suffixed ID still reaches the normal method/live checks (405 on GET, 403 on POST).
+	if code, body := httpDo(t, http.MethodGet, ts.URL+"/api/v1/preview/"+suffixedID, ""); code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET /api/v1/preview/%s: status=%d body=%s, want 405", suffixedID, code, body)
+	}
+	if code, body := httpDo(t, http.MethodPost, ts.URL+"/api/v1/preview/"+suffixedID, ""); code != http.StatusForbidden {
+		t.Fatalf("POST /api/v1/preview/%s: status=%d body=%s, want 403", suffixedID, code, body)
+	}
+}
+
+func TestSubmitRejectsTraversalTaskNamesWithoutCreatingDirs(t *testing.T) {
+	base := t.TempDir()
+	storeRoot := filepath.Join(base, "nested", "store")
+	st, err := runstore.Open(storeRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := server.New(server.Options{Store: st, AllowSubmit: true})
+	defer srv.Close()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	snapshotTree := func() map[string]struct{} {
+		t.Helper()
+		seen := map[string]struct{}{}
+		err := filepath.Walk(base, func(p string, info os.FileInfo, err error) error {
+			if err != nil {
+				return err
+			}
+			rel, err := filepath.Rel(base, p)
+			if err != nil {
+				return err
+			}
+			seen[rel] = struct{}{}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return seen
+	}
+
+	before := snapshotTree()
+	badTasks := []string{
+		"../escaped",
+		"../../outside",
+		"a/b",
+		`a\b`,
+		".",
+		"..",
+		".hidden",
+		"a..b",
+	}
+	for _, task := range badTasks {
+		t.Run(task, func(t *testing.T) {
+			m := runstore.RunMeta{
+				Task:         task,
+				SuiteVersion: "2.0",
+				User:         "demo",
+				Harness:      "omp",
+				Model:        "Qwen/Qwen4-35B-A3B",
+				StartedAt:    time.Now().UTC(),
+				EndedAt:      time.Now().UTC(),
+			}
+			mb, _ := json.Marshal(m)
+			code, body := postRawSubmission(t, ts, map[string]string{
+				"meta": string(mb),
+				"eval": `{"passed":true}`,
+			})
+			if code != http.StatusBadRequest {
+				t.Fatalf("task %q: status=%d body=%s, want 400", task, code, body)
+			}
+			if !strings.Contains(body, "invalid task name") {
+				t.Fatalf("task %q: unexpected error body=%s", task, body)
+			}
+			after := snapshotTree()
+			if len(after) != len(before) {
+				t.Fatalf("task %q created filesystem entries:\nbefore=%v\nafter=%v", task, before, after)
+			}
+			for k := range after {
+				if _, ok := before[k]; !ok {
+					t.Fatalf("task %q created unexpected path %q", task, k)
+				}
+			}
+		})
+	}
+}

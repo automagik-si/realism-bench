@@ -1103,3 +1103,73 @@ func TestIsPlaceholderModelEffortSuffixOrder(t *testing.T) {
 		}
 	}
 }
+
+func TestNewRunDirRejectsUnsafeTaskNamesWithoutCreatingDirs(t *testing.T) {
+	base := t.TempDir()
+	storeRoot := filepath.Join(base, "nested", "store")
+	st, err := Open(storeRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	snapshotTree := func() map[string]struct{} {
+		t.Helper()
+		seen := map[string]struct{}{}
+		err := filepath.Walk(base, func(p string, info os.FileInfo, err error) error {
+			if err != nil {
+				return err
+			}
+			rel, err := filepath.Rel(base, p)
+			if err != nil {
+				return err
+			}
+			seen[rel] = struct{}{}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return seen
+	}
+
+	before := snapshotTree()
+	badTasks := []string{
+		"../escaped",
+		"../../outside",
+		"a/b",
+		`a\b`,
+		".",
+		"..",
+		".hidden",
+		"",
+		"a..b",
+		"task\x00name",
+		" task",
+		"task ",
+		strings.Repeat("a", 129),
+	}
+	for _, task := range badTasks {
+		if ValidTaskName(task) {
+			t.Errorf("ValidTaskName(%q) = true, want false", task)
+		}
+		if runID, dir, err := st.NewRunDir(task, "omp", "Qwen/Qwen4-35B-A3B"); err == nil {
+			t.Fatalf("NewRunDir(%q) succeeded: runID=%q dir=%q, want error", task, runID, dir)
+		}
+		after := snapshotTree()
+		if !reflect.DeepEqual(before, after) {
+			t.Fatalf("NewRunDir(%q) mutated filesystem:\nbefore=%v\nafter=%v", task, before, after)
+		}
+	}
+
+	// Valid task names continue to work.
+	for _, task := range []string{"r-rain-window", "dusk-regatta", "viewer", "task_v2.0"} {
+		if !ValidTaskName(task) {
+			t.Errorf("ValidTaskName(%q) = false, want true", task)
+		}
+	}
+	if _, dir, err := st.NewRunDir("r-rain-window", "omp", "Qwen/Qwen4-35B-A3B"); err != nil {
+		t.Fatalf("NewRunDir(valid) failed: %v", err)
+	} else if !isStrictlyWithinDir(st.RunsDir(), dir) {
+		t.Fatalf("NewRunDir(valid) dir=%q not strictly within RunsDir=%q", dir, st.RunsDir())
+	}
+}
