@@ -971,3 +971,45 @@ func TestReserveStagingRunDirIsPrivateAndUnique(t *testing.T) {
 		}
 	}
 }
+
+func TestVoteTierFieldsRoundTripAndLegacyLines(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyArena := `{"id":"v0","task":"t1","run_a":"a","run_b":"b","outcome":"A","voter":"local-voter","created_at":"2026-01-01T00:00:00Z"}` + "\n"
+	legacyReality := `{"id":"r0","suite_version":"2.0","task":"t1","clip_id":"a","is_real":false,"guess":"ai","watch_ms":10,"voter":"anon-judge","created_at":"2026-01-01T00:00:00Z"}` + "\n"
+	if err := os.WriteFile(st.VotesPath(), []byte(legacyArena), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(st.RealityVotesPath(), []byte(legacyReality), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.AppendVote(VoteRecord{ID: "v1", Task: "t1", RunA: "a", RunB: "b", Outcome: "B", Voter: "h", ArenaID: "visual-realism", VoterTier: VoterTierPublicPasskey}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.AppendRealityVote(RealityVote{ID: "r1", Task: "t1", ClipID: "a", Guess: "ai", Voter: "h", ArenaID: "visual-realism", VoterTier: VoterTierPublicPasskey}); err != nil {
+		t.Fatal(err)
+	}
+	votes, err := st.ListVotes("")
+	if err != nil || len(votes) != 2 {
+		t.Fatalf("ListVotes = %+v, %v", votes, err)
+	}
+	if votes[0].VoterTier != "" || votes[0].ArenaID != "" || IsVerifiedVoterTier(votes[0].VoterTier) || votes[0].Voter != "local-voter" {
+		t.Fatalf("legacy arena vote must read as unverified: %+v", votes[0])
+	}
+	if votes[1].VoterTier != VoterTierPublicPasskey || votes[1].ArenaID != "visual-realism" || !IsVerifiedVoterTier(votes[1].VoterTier) {
+		t.Fatalf("verified arena vote lost its tier: %+v", votes[1])
+	}
+	rvs, err := st.ListRealityVotes("")
+	if err != nil || len(rvs) != 2 {
+		t.Fatalf("ListRealityVotes = %+v, %v", rvs, err)
+	}
+	if rvs[0].VoterTier != "" || IsVerifiedVoterTier(rvs[0].VoterTier) || rvs[1].VoterTier != VoterTierPublicPasskey || rvs[1].ArenaID != "visual-realism" {
+		t.Fatalf("reality vote tiers wrong: %+v", rvs)
+	}
+	raw, _ := os.ReadFile(st.VotesPath())
+	if !strings.HasPrefix(string(raw), legacyArena) {
+		t.Fatal("legacy line must be preserved byte for byte")
+	}
+}

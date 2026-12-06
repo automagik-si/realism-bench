@@ -24,6 +24,7 @@ import (
 	"sync"
 	"time"
 
+	"automagik.si/lmark/internal/idauth"
 	"automagik.si/lmark/internal/preview"
 	"automagik.si/lmark/internal/rating"
 	"automagik.si/lmark/internal/runstore"
@@ -36,6 +37,15 @@ type Options struct {
 	AllowSubmit bool
 	SubmitToken string // optional bearer token for POST /api/v1/submissions
 	EnableLive  bool   // allow launching local live previews from workspace/
+
+	// IDVerifier verifies Automagik ID passkey tokens for verified human voting. Nil disables
+	// verified voting: Bearer tokens on judging routes are refused and votes stay unverified.
+	IDVerifier *idauth.Verifier
+	// RequireVerifiedVotes refuses vote submissions that carry no Authorization header.
+	RequireVerifiedVotes bool
+	// AllowedOrigins replaces the default credentialed-CORS allowlist (automagik.si, its
+	// subdomains and loopback http) with an explicit list of exact origins.
+	AllowedOrigins []string
 }
 
 type arenaSide struct {
@@ -82,14 +92,21 @@ type Server struct {
 	// two updates to one run (addressed by raw or public ID) can never both validate against
 	// the state before the other and together store a self-judging pair.
 	patchMu sync.Mutex
+
+	// voteMu serializes the duplicate check, append and Voted mark of every vote submission, so
+	// one pair or challenge is recorded once and one verified human votes once per matchup.
+	voteMu sync.Mutex
+
+	allowedOrigins map[string]bool
 }
 
 func New(opts Options) *Server {
 	return &Server{
-		opts:       opts,
-		preview:    preview.NewManager(),
-		pairs:      make(map[string]*blindPair),
-		challenges: make(map[string]*realityChallenge),
+		opts:           opts,
+		preview:        preview.NewManager(),
+		pairs:          make(map[string]*blindPair),
+		challenges:     make(map[string]*realityChallenge),
+		allowedOrigins: compileAllowedOrigins(opts.AllowedOrigins),
 	}
 }
 
@@ -104,6 +121,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/v1/leaderboard", s.handleLeaderboard)
 	mux.HandleFunc("/api/v1/runs", s.handleRuns)
 	mux.HandleFunc("/api/v1/runs/", s.handleRunDetail)
+	mux.HandleFunc("/api/v1/auth/me", s.handleAuthMe)
 
 	// Legacy GPU economics routes absorbed by Alexandria (redirect cleanly).
 	mux.HandleFunc("/gpu", s.handleLegacyAlexandriaRedirect)
@@ -128,8 +146,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/v1/preview/", s.handlePreview)
 	mux.HandleFunc("/media/", s.handleMedia)
 	mux.Handle("/", s.spaHandler())
-	routed := withCORS(mux)
-	media := withCORS(http.HandlerFunc(s.handleMedia))
+	routed := s.withCORS(mux)
+	media := s.withCORS(http.HandlerFunc(s.handleMedia))
 	// /media/ requests bypass the ServeMux: its path cleaning would answer a malformed media
 	// path ("..", "//", a trailing slash) with a 307 redirect instead of the 404 handleMedia
 	// gives every invalid media path on the first response.
@@ -204,19 +222,6 @@ func (s *Server) handleLegacyAlexandriaRedirect(w http.ResponseWriter, r *http.R
 		target = defaultAlexandriaCalculatorURL
 	}
 	http.Redirect(w, r, target, http.StatusFound)
-}
-
-func withCORS(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
-		if r.Method == http.MethodOptions {
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -354,7 +359,14 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleRealityNext(w http.ResponseWriter, r *http.Request) {
 	suiteFilter := strings.TrimSpace(r.URL.Query().Get("suite"))
 	taskFilter := strings.TrimSpace(r.URL.Query().Get("task"))
+	vid, ok := s.resolveVoter(w, r, false)
+	if !ok {
+		return
+	}
 	voter := strings.TrimSpace(r.URL.Query().Get("voter"))
+	if vid.verified {
+		voter = vid.voter // a verified voter's history is keyed by their hash, never a client value
+	}
 	allowRepeats := r.URL.Query().Get("allow_repeats") == "1" || r.URL.Query().Get("allow_repeats") == "true"
 
 	runs, err := s.opts.Store.List(taskFilter)
@@ -377,7 +389,7 @@ func (s *Server) handleRealityNext(w http.ResponseWriter, r *http.Request) {
 		}
 		key := rv.ClipID + "|" + seg
 		globalClipVotes[key]++
-		if voter != "" && rv.Voter == voter {
+		if voter != "" && rv.Voter == voter && runstore.IsVerifiedVoterTier(rv.VoterTier) == vid.verified {
 			voterSeenClips[key] = true
 		}
 	}
@@ -522,13 +534,13 @@ func (s *Server) handleRealityNext(w http.ResponseWriter, r *http.Request) {
 	totalClips := len(allAI) + len(allReal)
 	if totalClips == 0 {
 		writeJSON(w, http.StatusOK, map[string]any{
-			"available":      false,
-			"all_done":       false,
-			"total_clips":    0,
+			"available":       false,
+			"all_done":        false,
+			"total_clips":     0,
 			"judged_by_voter": 0,
-			"remaining":      0,
-			"has_real_takes": false,
-			"reason":         "No evaluated video clips available yet. Run `realism-bench` to generate your first scene!",
+			"remaining":       0,
+			"has_real_takes":  false,
+			"reason":          "No evaluated video clips available yet. Run `realism-bench` to generate your first scene!",
 		})
 		return
 	}
@@ -659,6 +671,10 @@ func (s *Server) handleRealityVote(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusMethodNotAllowed, "POST required")
 		return
 	}
+	vid, ok := s.resolveVoter(w, r, true)
+	if !ok {
+		return
+	}
 	var req struct {
 		ChallengeID string  `json:"challenge_id"`
 		Guess       string  `json:"guess"`        // "real" | "ai" (optional if realism_tier provided)
@@ -694,24 +710,36 @@ func (s *Server) handleRealityVote(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	s.voteMu.Lock()
+	defer s.voteMu.Unlock()
 	s.mu.Lock()
 	ch, ok := s.challenges[req.ChallengeID]
+	voted := ok && ch.Voted
+	s.mu.Unlock()
 	if !ok {
-		s.mu.Unlock()
 		writeErr(w, http.StatusNotFound, "challenge expired or not found")
 		return
 	}
-	if ch.Voted {
-		s.mu.Unlock()
+	if voted {
 		writeErr(w, http.StatusConflict, "challenge already judged")
 		return
 	}
-	ch.Voted = true
-	s.mu.Unlock()
 
 	voter := strings.TrimSpace(req.Voter)
 	if voter == "" {
 		voter = "anon-judge"
+	}
+	if vid.verified {
+		voter = vid.voter
+		dup, err := s.verifiedRealityDuplicate(voter, ch)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "could not check earlier votes")
+			return
+		}
+		if dup {
+			writeErr(w, http.StatusConflict, "you already judged this clip")
+			return
+		}
 	}
 	rv := runstore.RealityVote{
 		ID:           randomHex(8),
@@ -726,12 +754,17 @@ func (s *Server) handleRealityVote(w http.ResponseWriter, r *http.Request) {
 		GiveawayCue:  strings.TrimSpace(req.GiveawayCue),
 		GiveawayAtS:  req.GiveawayAtS,
 		Voter:        voter,
+		ArenaID:      votingArenaID,
+		VoterTier:    vid.tier,
 		CreatedAt:    time.Now().UTC(),
 	}
 	if err := s.opts.Store.AppendRealityVote(rv); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.mu.Lock()
+	ch.Voted = true
+	s.mu.Unlock()
 
 	correct := (ch.Clip.IsReal && guess == "real") || (!ch.Clip.IsReal && guess == "ai")
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -739,6 +772,7 @@ func (s *Server) handleRealityVote(w http.ResponseWriter, r *http.Request) {
 		"vote_id":      rv.ID,
 		"guess":        guess,
 		"realism_tier": tier,
+		"voter_tier":   vid.tier,
 		"is_real":      ch.Clip.IsReal,
 		"correct":      correct,
 		"clip_id":      publicClipID(ch.Clip.ClipID, ch.Clip.Run),
@@ -1002,20 +1036,20 @@ func sanitizeFailureText(reason string) string {
 }
 
 type LeaderboardRow struct {
-	Rank           int     `json:"rank"`
-	RankBest       int     `json:"rank_best"`
-	RankWorst      int     `json:"rank_worst"`
-	IsReality      bool    `json:"is_reality,omitempty"`
-	SystemKey      string  `json:"system_key"`
-	SuiteVersion   string  `json:"suite_version,omitempty"`
-	Task           string  `json:"task"`
-	User           string  `json:"user"`
-	Harness        string  `json:"harness"`
-	HarnessVersion string  `json:"harness_version,omitempty"`
-	Model          string  `json:"model"`
-	Effort         string  `json:"effort,omitempty"`
-	Provider       string  `json:"provider"`
-	IsLocal        bool    `json:"is_local,omitempty"`
+	Rank           int    `json:"rank"`
+	RankBest       int    `json:"rank_best"`
+	RankWorst      int    `json:"rank_worst"`
+	IsReality      bool   `json:"is_reality,omitempty"`
+	SystemKey      string `json:"system_key"`
+	SuiteVersion   string `json:"suite_version,omitempty"`
+	Task           string `json:"task"`
+	User           string `json:"user"`
+	Harness        string `json:"harness"`
+	HarnessVersion string `json:"harness_version,omitempty"`
+	Model          string `json:"model"`
+	Effort         string `json:"effort,omitempty"`
+	Provider       string `json:"provider"`
+	IsLocal        bool   `json:"is_local,omitempty"`
 
 	// Headline Benchmark Score (0 – 10,000 pts)
 	// v1.0: Human 6,000 (Craft 3,000 + Turing 3,000) + Gate 2,500 + FPS 1,500
@@ -1101,7 +1135,11 @@ type LeaderboardRow struct {
 
 func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 	suiteFilter := strings.TrimSpace(r.URL.Query().Get("suite"))
-	tierFilter := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("tier")))
+	voteTier, tierFilter, err := s.parseLeaderboardTiers(r.URL.Query())
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	taskFilter := strings.TrimSpace(r.URL.Query().Get("task"))
 	harnessFilter := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("harness")))
 	deployFilter := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("deployment"))) // "" | "cloud" | "local"
@@ -1175,8 +1213,11 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 		runToTask[b.Meta.ID] = b.Meta.Task
 	}
 
+	// Vote tiers: public-passkey counts only votes from verified humans; all adds the unverified
+	// (and legacy, tier-less) votes. Both counts are reported whatever tier is selected.
 	allVotes, _ := s.opts.Store.ListVotes(taskFilter)
 	var votes []runstore.VoteRecord
+	verifiedVotes, unverifiedVotes := 0, 0
 	for _, v := range allVotes {
 		if suiteFilter != "all" && v.SuiteVersion != "" && v.SuiteVersion != suiteFilter {
 			continue
@@ -1184,16 +1225,35 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 		if tierFilter != "" && strings.ToLower(taskTiers[v.Task]) != tierFilter {
 			continue
 		}
+		verified := runstore.IsVerifiedVoterTier(v.VoterTier)
+		if verified {
+			verifiedVotes++
+		} else {
+			unverifiedVotes++
+		}
+		if voteTier == voteTierPublic && !verified {
+			continue
+		}
 		votes = append(votes, v)
 	}
 
 	allRealityVotes, _ := s.opts.Store.ListRealityVotes(taskFilter)
 	var realityVotes []runstore.RealityVote
+	verifiedRealityVotes, unverifiedRealityVotes := 0, 0
 	for _, rv := range allRealityVotes {
 		if suiteFilter != "all" && rv.SuiteVersion != "" && rv.SuiteVersion != suiteFilter {
 			continue
 		}
 		if tierFilter != "" && strings.ToLower(taskTiers[rv.Task]) != tierFilter {
+			continue
+		}
+		verified := runstore.IsVerifiedVoterTier(rv.VoterTier)
+		if verified {
+			verifiedRealityVotes++
+		} else {
+			unverifiedRealityVotes++
+		}
+		if voteTier == voteTierPublic && !verified {
 			continue
 		}
 		realityVotes = append(realityVotes, rv)
@@ -1471,6 +1531,11 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 		for _, sk := range rosterSystems {
 			eloFallback[sk] = 1000.0
 		}
+		// A verified voter's ballot is keyed by their salted hash so DistinctVoters counts
+		// people. rating.Aggregate refuses a person voting one run pair twice, which a verified
+		// human can legitimately do on different segments: only their first such ballot enters
+		// the Bradley-Terry fit, while every tally below still counts each vote.
+		verifiedBallots := map[[3]string]bool{}
 		for _, v := range votes {
 			sceneID := v.Task
 			if sceneID == "" {
@@ -1523,16 +1588,31 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 			if !oka || !okb || saSys == sbSys {
 				continue
 			}
-			voterKey := v.Voter
-			if voterKey == "" {
-				voterKey = "anon"
+			ballotVoter := ""
+			if runstore.IsVerifiedVoterTier(v.VoterTier) && v.Voter != "" {
+				lo, hi := v.RunA, v.RunB
+				if lo > hi {
+					lo, hi = hi, lo
+				}
+				if key := [3]string{lo, hi, v.Voter}; !verifiedBallots[key] {
+					verifiedBallots[key] = true
+					ballotVoter = v.Voter
+				}
+			} else {
+				voterKey := v.Voter
+				if voterKey == "" {
+					voterKey = "anon"
+				}
+				ballotVoter = voterKey + "#" + v.ID
 			}
-			ballots = append(ballots, rating.Ballot{
-				A:       v.RunA,
-				B:       v.RunB,
-				Voter:   voterKey + "#" + v.ID,
-				Outcome: rating.Outcome(v.Outcome),
-			})
+			if ballotVoter != "" {
+				ballots = append(ballots, rating.Ballot{
+					A:       v.RunA,
+					B:       v.RunB,
+					Voter:   ballotVoter,
+					Outcome: rating.Outcome(v.Outcome),
+				})
+			}
 			if sceneID != "" {
 				if agg := bySys[saSys]; agg != nil {
 					sa := getSceneAgg(agg, sceneID)
@@ -2084,16 +2164,21 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"active_suite":        suiteFilter,
-		"suite_versions":      suites,
-		"task":                taskFilter,
-		"mode":                scoreMode,
-		"scenes_total":        len(activeScenes),
-		"has_real_takes":      len(realTakes) > 0,
-		"total_runs":          len(runs),
-		"total_votes":         len(votes),
-		"total_reality_votes": len(realityVotes),
-		"rows":                rows,
+		"active_suite":             suiteFilter,
+		"suite_versions":           suites,
+		"task":                     taskFilter,
+		"mode":                     scoreMode,
+		"scenes_total":             len(activeScenes),
+		"has_real_takes":           len(realTakes) > 0,
+		"total_runs":               len(runs),
+		"total_votes":              len(votes),
+		"total_reality_votes":      len(realityVotes),
+		"vote_tier":                voteTier,
+		"verified_votes":           verifiedVotes,
+		"unverified_votes":         unverifiedVotes,
+		"verified_reality_votes":   verifiedRealityVotes,
+		"unverified_reality_votes": unverifiedRealityVotes,
+		"rows":                     rows,
 	})
 }
 
@@ -2256,8 +2341,8 @@ func (s *Server) handleRunDetail(w http.ResponseWriter, r *http.Request) {
 //   - Gate Conformance (0–2,500): Zero-Asset + Rail + 4-Probe Determinism + Counterfactual + 3D Off-Rail
 //   - Real-Time Graphics (0–1,500): smooth 0..60 FPS HW scaling (0–1,200) + Real-Time badge bonus (+300)
 //   - Human Realism (0–6,000):
-//     * Visual Realism Craft (0–3,000): 1–5 Realism Ladder (0–2,000) + A/B Craft Preference (0–1,000)
-//     * Reality Fooling / Turing Bonus (0–3,000): strict explicit Fooled-Me % up to 50% ceiling
+//   - Visual Realism Craft (0–3,000): 1–5 Realism Ladder (0–2,000) + A/B Craft Preference (0–1,000)
+//   - Reality Fooling / Turing Bonus (0–3,000): strict explicit Fooled-Me % up to 50% ceiling
 func computeRealismScore(r *LeaderboardRow) {
 	gate := int(math.Round(math.Max(0, math.Min(100, r.PassRate)) / 100.0 * 2500.0))
 
@@ -2508,7 +2593,14 @@ func canonicalPairKey(task, seg, sysA, sysB string) string {
 func (s *Server) handleArenaPair(w http.ResponseWriter, r *http.Request) {
 	suiteFilter := strings.TrimSpace(r.URL.Query().Get("suite"))
 	taskFilter := strings.TrimSpace(r.URL.Query().Get("task"))
+	vid, ok := s.resolveVoter(w, r, false)
+	if !ok {
+		return
+	}
 	voter := strings.TrimSpace(r.URL.Query().Get("voter"))
+	if vid.verified {
+		voter = vid.voter // a verified voter's history is keyed by their hash, never a client value
+	}
 	allowRepeats := r.URL.Query().Get("allow_repeats") == "1" || r.URL.Query().Get("allow_repeats") == "true"
 
 	runs, err := s.opts.Store.List(taskFilter)
@@ -2547,7 +2639,7 @@ func (s *Server) handleArenaPair(w http.ResponseWriter, r *http.Request) {
 		}
 		pk := canonicalPairKey(v.Task, v.Segment, sa, sb)
 		globalPairVotes[pk]++
-		if voter != "" && v.Voter == voter {
+		if voter != "" && v.Voter == voter && runstore.IsVerifiedVoterTier(v.VoterTier) == vid.verified {
 			voterSeenPairs[pk] = true
 		}
 	}
@@ -2824,6 +2916,10 @@ func (s *Server) handleArenaVote(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusMethodNotAllowed, "POST required")
 		return
 	}
+	vid, ok := s.resolveVoter(w, r, true)
+	if !ok {
+		return
+	}
 	var req struct {
 		PairID  string `json:"pair_id"`
 		Outcome string `json:"outcome"` // "A" | "B" | "tie" | "both_bad"
@@ -2842,24 +2938,36 @@ func (s *Server) handleArenaVote(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.voteMu.Lock()
+	defer s.voteMu.Unlock()
 	s.mu.Lock()
 	p, ok := s.pairs[req.PairID]
+	voted := ok && p.Voted
+	s.mu.Unlock()
 	if !ok {
-		s.mu.Unlock()
 		writeErr(w, http.StatusNotFound, "pair expired or not found")
 		return
 	}
-	if p.Voted {
-		s.mu.Unlock()
+	if voted {
 		writeErr(w, http.StatusConflict, "pair already voted")
 		return
 	}
-	p.Voted = true
-	s.mu.Unlock()
 
 	voter := strings.TrimSpace(req.Voter)
 	if voter == "" {
 		voter = "local-voter"
+	}
+	if vid.verified {
+		voter = vid.voter
+		dup, err := s.verifiedArenaDuplicate(voter, p)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "could not check earlier votes")
+			return
+		}
+		if dup {
+			writeErr(w, http.StatusConflict, "you already voted on this matchup")
+			return
+		}
 	}
 	vote := runstore.VoteRecord{
 		ID:           randomHex(8),
@@ -2874,17 +2982,23 @@ func (s *Server) handleArenaVote(w http.ResponseWriter, r *http.Request) {
 		FooledA:      req.FooledA,
 		FooledB:      req.FooledB,
 		Voter:        voter,
+		ArenaID:      votingArenaID,
+		VoterTier:    vid.tier,
 		CreatedAt:    time.Now().UTC(),
 	}
 	if err := s.opts.Store.AppendVote(vote); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.mu.Lock()
+	p.Voted = true
+	s.mu.Unlock()
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"recorded":    true,
 		"vote_id":     vote.ID,
 		"outcome":     vote.Outcome,
+		"voter_tier":  vote.VoterTier,
 		"fooled_a":    vote.FooledA,
 		"fooled_b":    vote.FooledB,
 		"is_real_a":   p.SideA.IsReal,

@@ -575,6 +575,16 @@ type JudgeReport struct {
 	Criteria     []CriterionScore `json:"criteria"`
 }
 
+// Voter tiers recorded on human votes. A vote with an empty VoterTier predates verified judging
+// and is unverified.
+const (
+	VoterTierPublicPasskey = "public-passkey"
+	VoterTierUnverified    = "unverified"
+)
+
+// IsVerifiedVoterTier reports whether tier is the passkey-verified public tier.
+func IsVerifiedVoterTier(tier string) bool { return tier == VoterTierPublicPasskey }
+
 // VoteRecord stores a blind pairwise Arena vote (Model A vs Model B or Model vs Reality).
 // Outcome reflects relative visual craft / closeness to photorealism only; FooledA / FooledB
 // are explicit, opt-in flags indicating a clip actually fooled the judge for real camera footage.
@@ -591,6 +601,8 @@ type VoteRecord struct {
 	FooledA      bool      `json:"fooled_a,omitempty"`
 	FooledB      bool      `json:"fooled_b,omitempty"`
 	Voter        string    `json:"voter"`
+	ArenaID      string    `json:"arena_id,omitempty"`
+	VoterTier    string    `json:"voter_tier,omitempty"` // VoterTierPublicPasskey | VoterTierUnverified ("" = legacy unverified)
 	CreatedAt    time.Time `json:"created_at"`
 }
 
@@ -611,6 +623,8 @@ type RealityVote struct {
 	GiveawayCue  string    `json:"giveaway_cue,omitempty"`
 	GiveawayAtS  float64   `json:"giveaway_at_s,omitempty"`
 	Voter        string    `json:"voter"`
+	ArenaID      string    `json:"arena_id,omitempty"`
+	VoterTier    string    `json:"voter_tier,omitempty"` // VoterTierPublicPasskey | VoterTierUnverified ("" = legacy unverified)
 	CreatedAt    time.Time `json:"created_at"`
 }
 

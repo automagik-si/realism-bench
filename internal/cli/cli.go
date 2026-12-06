@@ -731,7 +731,21 @@ func cmdServe(ctx context.Context, binName string, args []string, localView bool
 	}
 	addr := fs.String("addr", defaultAddr, "listen address")
 	token := fs.String("token", defaultTok, "optional bearer token required for POST /api/v1/submissions")
+	authDefaults, err := serveAuthDefaults(os.Getenv)
+	if err != nil {
+		return err
+	}
+	auth := authDefaults
+	fs.StringVar(&auth.Issuer, "oidc-issuer", authDefaults.Issuer, "Automagik ID issuer for verified passkey votes (env REALISM_BENCH_OIDC_ISSUER)")
+	fs.StringVar(&auth.JWKSURL, "oidc-jwks-url", authDefaults.JWKSURL, "Automagik ID JWKS URL (env REALISM_BENCH_OIDC_JWKS_URL)")
+	fs.StringVar(&auth.Audiences, "oidc-audiences", authDefaults.Audiences, "comma-separated OAuth client IDs accepted as token audience; enables verified voting (env REALISM_BENCH_OIDC_AUDIENCES)")
+	fs.StringVar(&auth.VoterSalt, "voter-salt", authDefaults.VoterSalt, "secret salt (>= 16 bytes) for per-arena voter hashes; prefer env REALISM_BENCH_VOTER_SALT")
+	fs.BoolVar(&auth.RequireVerified, "require-verified-votes", authDefaults.RequireVerified, "refuse vote submissions without a verified passkey token (env REALISM_BENCH_REQUIRE_VERIFIED_VOTES)")
 	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	idVerifier, err := newServeIDVerifier(auth)
+	if err != nil {
 		return err
 	}
 	store, err := runstore.OpenDefault()
@@ -748,6 +762,9 @@ func cmdServe(ctx context.Context, binName string, args []string, localView bool
 		AllowSubmit: true,
 		SubmitToken: *token,
 		EnableLive:  localView,
+
+		IDVerifier:           idVerifier,
+		RequireVerifiedVotes: auth.RequireVerified,
 	})
 	defer srv.Close()
 
@@ -761,6 +778,9 @@ func cmdServe(ctx context.Context, binName string, args []string, localView bool
 		mode = "Realism Mark Server (Rankings + Compare + Rate Videos)"
 	}
 	fmt.Printf("%s (%s)\n  http://%s\n  Store: %s\n", binName, mode, *addr, store.Root)
+	if idVerifier != nil {
+		fmt.Printf("  Verified voting: Automagik ID passkeys (%s), required: %t\n", idVerifier.Issuer(), auth.RequireVerified)
+	}
 	if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		return err
 	}
