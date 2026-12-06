@@ -374,6 +374,16 @@ func TestSanitizeMetaForPublicWholeStructFixedPoint(t *testing.T) {
 				if !reflect.DeepEqual(once, twice) {
 					t.Fatalf("model=%q recipe=%+v: not a fixed point:\n once=%+v\ntwice=%+v", model, rec, once, twice)
 				}
+				// A pinned public ID survives sanitizing unchanged and keeps the fixed point.
+				pinned := m
+				pinned.PublicID = "t/20261101-101010_omp_run-0123456789"
+				ponce := SanitizeMetaForPublic(pinned)
+				if ptwice := SanitizeMetaForPublic(ponce); !reflect.DeepEqual(ponce, ptwice) || ponce.PublicID != pinned.PublicID {
+					t.Fatalf("model=%q recipe=%+v: pinned not a fixed point:\n once=%+v\ntwice=%+v", model, rec, ponce, ptwice)
+				}
+				if ponce.PublicID = ""; !reflect.DeepEqual(ponce, once) {
+					t.Fatalf("model=%q recipe=%+v: pin changed sanitizing:\n pinned=%+v\nunpinned=%+v", model, rec, ponce, once)
+				}
 				if m.SystemKey() != once.SystemKey() || m.PublicModel() != once.Model {
 					t.Fatalf("model=%q recipe=%+v: key raw=%q once=%q, public raw=%q once=%q", model, rec, m.SystemKey(), once.SystemKey(), m.PublicModel(), once.Model)
 				}
@@ -414,6 +424,22 @@ func TestPublicRunIDHidesPreUpgradeHostSlugs(t *testing.T) {
 		if got := PublicRunID(patched); got != pub {
 			t.Fatalf("PublicRunID after recipe model %q = %q, want %q", model, got, pub)
 		}
+	}
+
+	// A pinned public ID overrides the derivation, even when the current recipe would make the
+	// stored ID look host-neutral.
+	pinned := RunMeta{ID: "r-rain-window/20261205-223208_manual_local-ryzen-weights", Model: "local/route", Recipe: &RecipeInfo{ID: "r1", Model: "ryzen/Weights"}}
+	pinnedPub := PublicRunID(pinned)
+	if strings.Contains(pinnedPub, "ryzen") {
+		t.Fatalf("PublicRunID(pinned fixture) = %q", pinnedPub)
+	}
+	pinned.Recipe = &RecipeInfo{ID: "r1", Model: "Qwen/Weights"}
+	if got := PublicRunID(pinned); got != pinned.ID {
+		t.Fatalf("unpinned derivation after recipe change = %q, want raw %q", got, pinned.ID)
+	}
+	pinned.PublicID = " " + pinnedPub + " "
+	if got := PublicRunID(pinned); got != pinnedPub {
+		t.Fatalf("PublicRunID(pinned) = %q, want %q", got, pinnedPub)
 	}
 
 	hidden := RunMeta{ID: "r-rain-window/20261101-101010_omp_ryzen-qwen-qwen4-35b-a3b", Model: "ryzen/Qwen/Qwen4-35B-A3B", Usage: &UsageInfo{IsLocal: true}}

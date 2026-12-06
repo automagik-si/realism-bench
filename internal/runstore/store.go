@@ -125,6 +125,10 @@ type RunMeta struct {
 	Orchestration    *OrchestrationInfo `json:"orchestration,omitempty"`
 	Recipe           *RecipeInfo        `json:"recipe,omitempty"`
 	SubmittedURL     string             `json:"submitted_url,omitempty"`
+	// PublicID pins the host-neutral alias a run was published under. The server records it
+	// before a metadata change (such as PATCH /recipe) could alter what PublicRunID derives,
+	// so a published link never changes or reverts to a host-bearing raw ID.
+	PublicID string `json:"public_id,omitempty"`
 }
 
 var knownPublicModelPrefixes = map[string]bool{
@@ -329,8 +333,12 @@ func slugHasToken(slug, tok string) bool {
 // and in either case it carries no segment of the declared models that the public identity
 // dropped as a private host alias. IDs that are not runner-shaped are returned unchanged. The
 // mapping is deterministic, so the server resolves a public ID back to its run by recomputing
-// it over the task's runs.
+// it over the task's runs. A pinned m.PublicID overrides the derivation, since the derivation
+// reads mutable metadata (the declared models) when deciding whether the stored ID is public.
 func PublicRunID(m RunMeta) string {
+	if p := strings.TrimSpace(m.PublicID); p != "" {
+		return p
+	}
 	sm := runnerRunIDPattern.FindStringSubmatch(m.ID)
 	if sm == nil {
 		return m.ID

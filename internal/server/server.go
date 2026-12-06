@@ -136,6 +136,7 @@ func publicBundle(b *runstore.RunBundle) *runstore.RunBundle {
 	pubID := runstore.PublicRunID(cp.Meta)
 	cp.Meta = runstore.SanitizeMetaForPublic(cp.Meta)
 	cp.Meta.ID = pubID
+	cp.Meta.PublicID = ""
 	if cp.Eval != nil {
 		ev := *cp.Eval
 		ev.RunID = pubID
@@ -2909,6 +2910,7 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 		meta.SuiteVersion = "1.0"
 	}
 	meta = runstore.SanitizeMetaForPublic(meta)
+	meta.PublicID = "" // only the server pins a public alias
 
 	runID, dir, err := s.opts.Store.NewRunDir(meta.Task, meta.Harness, meta.Model)
 	if err != nil {
@@ -2999,6 +3001,12 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 		if strings.TrimSpace(rec.ID) == "" && strings.TrimSpace(rec.Badge) == "" && strings.TrimSpace(rec.Engine) == "" {
 			writeErr(w, http.StatusBadRequest, "recipe must include id, badge, or engine")
 			return
+		}
+		// Pin the alias the run is published under before replacing the recipe: the
+		// derivation reads the declared models, so a new recipe could otherwise turn a
+		// published link into 404 and reveal the host-bearing raw ID.
+		if prevPub := runstore.PublicRunID(b.Meta); prevPub != b.Meta.ID && strings.TrimSpace(b.Meta.PublicID) == "" {
+			b.Meta.PublicID = prevPub
 		}
 		b.Meta.Recipe = &rec
 		// Sanitize with the run's full locality (including the new recipe's GPUs) so a
@@ -3192,34 +3200,55 @@ func (s *Server) handleMedia(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid media path")
 		return
 	}
-	if serveRootFile(w, r, s.opts.Store.RunsDir(), rel) {
-		return
-	}
-	// Not a stored path: resolve "<task>/<public-run-id>/<asset>" to the run's directory.
+	// "<task>/<run-id-or-public-id>/<asset>": resolve the one selected run and serve the asset
+	// from inside that run's directory only, for raw and public IDs alike.
 	parts := strings.SplitN(strings.Trim(rel, "/"), "/", 3)
-	if len(parts) != 3 || parts[2] == "" {
+	if len(parts) != 3 || parts[0] == "" || parts[1] == "" || parts[2] == "" {
 		writeErr(w, http.StatusNotFound, "media not found")
 		return
 	}
-	b, err := s.loadRun(parts[0] + "/" + parts[1])
-	if err != nil || !serveRootFile(w, r, b.Dir, parts[2]) {
+	reqID := parts[0] + "/" + parts[1]
+	b, err := s.loadRun(reqID)
+	if err != nil || (b.Meta.ID != reqID && runstore.PublicRunID(b.Meta) != reqID) {
+		writeErr(w, http.StatusNotFound, "media not found")
+		return
+	}
+	runRoot, err := s.openRunRoot(b.Dir)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "media not found")
+		return
+	}
+	defer runRoot.Close()
+	if !serveFromRoot(w, r, runRoot, parts[2]) {
 		writeErr(w, http.StatusNotFound, "media not found")
 	}
 }
 
-// serveRootFile serves relPath from inside baseDir through an os.Root, which confines the
-// lookup at the OS level: "..", absolute paths and symlinks resolving outside baseDir are
-// refused. It reports false, writing nothing, when the file cannot be opened or is a directory.
-func serveRootFile(w http.ResponseWriter, r *http.Request, baseDir, relPath string) bool {
+// openRunRoot opens runDir as an os.Root nested under the store's runs root, so the run must
+// lie inside Store.RunsDir() and every lookup through it is confined by the OS to that single
+// run: neither "..", absolute paths nor symlinks can reach outside the store or a sibling run.
+func (s *Server) openRunRoot(runDir string) (*os.Root, error) {
+	runsDir := s.opts.Store.RunsDir()
+	relRunDir, err := filepath.Rel(runsDir, runDir)
+	if err != nil || relRunDir == "" || relRunDir == "." || relRunDir == ".." || strings.HasPrefix(relRunDir, ".."+string(filepath.Separator)) || filepath.IsAbs(relRunDir) {
+		return nil, fmt.Errorf("run directory %q is outside the runs root", runDir)
+	}
+	runsRoot, err := os.OpenRoot(runsDir)
+	if err != nil {
+		return nil, err
+	}
+	defer runsRoot.Close()
+	return runsRoot.OpenRoot(relRunDir)
+}
+
+// serveFromRoot serves relPath from inside root, which confines the lookup at the OS level:
+// "..", absolute paths and symlinks resolving outside the root are refused. It reports false,
+// writing nothing, when the file cannot be opened or is a directory.
+func serveFromRoot(w http.ResponseWriter, r *http.Request, root *os.Root, relPath string) bool {
 	relPath = strings.Trim(relPath, "/")
 	if relPath == "" {
 		return false
 	}
-	root, err := os.OpenRoot(baseDir)
-	if err != nil {
-		return false
-	}
-	defer root.Close()
 	f, err := root.Open(filepath.FromSlash(relPath))
 	if err != nil {
 		return false

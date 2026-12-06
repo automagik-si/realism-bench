@@ -2531,14 +2531,153 @@ func TestMediaRefusesSymlinkEscape(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
+	// A sibling run in the same store: a relative symlink from the first run into it stays
+	// inside the runs root but must not be served through either ID of the first run.
+	siblingDir := filepath.Join(st.RunsDir(), "r-rain-window", "20261205-223209_manual_sibling")
+	if err := os.MkdirAll(filepath.Join(siblingDir, "screenshots"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(siblingDir, "screenshots", "sibling-secret.png"), []byte("SIBLING-RUN-SECRET"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../../20261205-223209_manual_sibling/screenshots/sibling-secret.png", filepath.Join(dir, "screenshots", "sibling-link.png")); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(filepath.Join(dir, "screenshots", "sibling-link.png")); err != nil || string(got) != "SIBLING-RUN-SECRET" {
+		t.Fatalf("sibling symlink fixture does not resolve: %q %v", got, err)
+	}
+
 	for _, id := range []string{pubID, rawID} {
 		code, body := httpDo(t, http.MethodGet, ts.URL+"/media/"+id+"/screenshots/escape.png", "")
 		if code != http.StatusNotFound || bytes.Contains(body, []byte("TOP-SECRET")) {
 			t.Fatalf("symlink escape via %s: status=%d body=%q", id, code, body)
 		}
+		code, body = httpDo(t, http.MethodGet, ts.URL+"/media/"+id+"/screenshots/sibling-link.png", "")
+		if code != http.StatusNotFound || bytes.Contains(body, []byte("SIBLING-RUN-SECRET")) {
+			t.Fatalf("cross-run symlink via %s: status=%d body=%q", id, code, body)
+		}
 		code, body = httpDo(t, http.MethodGet, ts.URL+"/media/"+id+"/screenshots/cp_0.png", "")
 		if code != http.StatusOK || !bytes.Equal(body, png) {
 			t.Fatalf("legitimate media via %s: status=%d body=%q", id, code, body)
 		}
+	}
+}
+
+// TestRecipePatchKeepsPublishedRunID covers a pre-upgrade run whose public alias is derived
+// partly from its declared recipe model: replacing that recipe must neither reveal the raw,
+// host-bearing ID nor break the published detail and media links. With the route model
+// "local/route" the unpinned derivation would fall back to the raw ID after the PATCH.
+func TestRecipePatchKeepsPublishedRunID(t *testing.T) {
+	for _, model := range []string{"local/ryzen/Weights", "local/route"} {
+		t.Run(model, func(t *testing.T) { testRecipePatchKeepsPublishedRunID(t, model) })
+	}
+}
+
+func testRecipePatchKeepsPublishedRunID(t *testing.T, model string) {
+	st, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawID := "r-rain-window/20261205-223208_manual_local-ryzen-weights"
+	dir := filepath.Join(st.RunsDir(), filepath.FromSlash(rawID))
+	if err := os.MkdirAll(filepath.Join(dir, "screenshots"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	png := []byte("\x89PNG\r\n\x1a\nfake")
+	if err := os.WriteFile(filepath.Join(dir, "screenshots", "cp_0.png"), png, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rt := true
+	meta := runstore.RunMeta{ID: rawID, Task: "r-rain-window", SuiteVersion: "2.0", User: "tester", Harness: "manual",
+		Model: model, Recipe: &runstore.RecipeInfo{ID: "r1", Model: "ryzen/Weights"},
+		StartedAt: time.Now().UTC(), EndedAt: time.Now().UTC(), WallSeconds: 300}
+	if err := st.SaveMeta(dir, meta); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveEval(dir, runstore.EvalReport{RunID: rawID, Task: "r-rain-window", SuiteVersion: "2.0", Passed: true, AvgFPS: 60, Realtime: &rt}); err != nil {
+		t.Fatal(err)
+	}
+	pubID := runstore.PublicRunID(meta)
+	if pubID == rawID || strings.Contains(pubID, "ryzen") || !strings.HasPrefix(pubID, "r-rain-window/20261205-223208_manual_run-") || len(pubID) != len("r-rain-window/20261205-223208_manual_run-")+10 {
+		t.Fatalf("public ID = %q", pubID)
+	}
+	// Without a pin, the new recipe alone would make the derivation fall back to the raw ID.
+	unpinned := meta
+	unpinned.Recipe = &runstore.RecipeInfo{ID: "r1", Model: "Qwen/Weights"}
+	if got := runstore.PublicRunID(unpinned); model == "local/route" && got != rawID {
+		t.Fatalf("fixture no longer exercises the recipe-dependent derivation: %q", got)
+	}
+
+	srv := server.New(server.Options{Store: st, AllowSubmit: true})
+	defer srv.Close()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	check := func(stage string) {
+		t.Helper()
+		code, body := httpDo(t, http.MethodGet, ts.URL+"/api/v1/leaderboard?suite=2.0", "")
+		if code != http.StatusOK || bytes.Contains(body, []byte("ryzen")) || !bytes.Contains(body, []byte(pubID)) {
+			t.Fatalf("%s: leaderboard status=%d body=%s", stage, code, body)
+		}
+		found := false
+		for _, row := range getLeaderboard(t, ts.URL+"/api/v1/leaderboard?suite=2.0") {
+			if row.IsReality {
+				continue
+			}
+			found = true
+			if row.LatestRunID != pubID {
+				t.Fatalf("%s: latest_run_id = %q, want %q", stage, row.LatestRunID, pubID)
+			}
+		}
+		if !found {
+			t.Fatalf("%s: expected a leaderboard row", stage)
+		}
+		code, body = httpDo(t, http.MethodGet, ts.URL+"/api/v1/runs/"+pubID, "")
+		if code != http.StatusOK || bytes.Contains(body, []byte("ryzen")) || bytes.Contains(body, []byte("public_id")) {
+			t.Fatalf("%s: detail status=%d body=%s", stage, code, body)
+		}
+		var detail struct {
+			Meta runstore.RunMeta    `json:"meta"`
+			Eval runstore.EvalReport `json:"eval"`
+		}
+		if err := json.Unmarshal(body, &detail); err != nil || detail.Meta.ID != pubID || detail.Eval.RunID != pubID {
+			t.Fatalf("%s: detail ids meta=%q eval=%q err=%v, want %q", stage, detail.Meta.ID, detail.Eval.RunID, err, pubID)
+		}
+		code, body = httpDo(t, http.MethodGet, ts.URL+"/api/v1/runs", "")
+		if code != http.StatusOK || bytes.Contains(body, []byte("ryzen")) || bytes.Contains(body, []byte("public_id")) || !bytes.Contains(body, []byte(pubID)) {
+			t.Fatalf("%s: runs status=%d body=%s", stage, code, body)
+		}
+		code, body = httpDo(t, http.MethodGet, ts.URL+"/media/"+pubID+"/screenshots/cp_0.png", "")
+		if code != http.StatusOK || !bytes.Equal(body, png) {
+			t.Fatalf("%s: media status=%d body=%q", stage, code, body)
+		}
+	}
+	check("before PATCH")
+
+	code, body := httpDo(t, http.MethodPatch, ts.URL+"/api/v1/submissions/"+pubID+"/recipe", `{"id":"r1","model":"Qwen/Weights"}`)
+	if code != http.StatusOK || bytes.Contains(body, []byte("ryzen")) {
+		t.Fatalf("PATCH recipe status=%d body=%s", code, body)
+	}
+	var patched struct {
+		RunID  string               `json:"run_id"`
+		Recipe *runstore.RecipeInfo `json:"recipe"`
+	}
+	if err := json.Unmarshal(body, &patched); err != nil || patched.RunID != pubID || patched.Recipe == nil || patched.Recipe.Model != "Qwen/Weights" {
+		t.Fatalf("PATCH recipe response %s (err=%v), want run_id %q", body, err, pubID)
+	}
+	check("after PATCH")
+
+	// The pin is persisted next to the unchanged raw ID, and a second PATCH keeps it.
+	b, err := st.Load(rawID)
+	if err != nil || b.Meta.ID != rawID || b.Meta.PublicID != pubID || b.Meta.Recipe == nil || b.Meta.Recipe.Model != "Qwen/Weights" {
+		t.Fatalf("stored meta err=%v id=%q public_id=%q recipe=%+v", err, b.Meta.ID, b.Meta.PublicID, b.Meta.Recipe)
+	}
+	code, body = httpDo(t, http.MethodPatch, ts.URL+"/api/v1/submissions/"+pubID+"/recipe", `{"id":"r1","model":"ryzen/Weights"}`)
+	if code != http.StatusOK || !bytes.Contains(body, []byte(`"run_id":"`+pubID+`"`)) {
+		t.Fatalf("second PATCH recipe status=%d body=%s", code, body)
+	}
+	check("after second PATCH")
+	if code, _ := httpDo(t, http.MethodGet, ts.URL+"/api/v1/runs/"+rawID, ""); code != http.StatusOK {
+		t.Fatalf("raw ID no longer resolves: %d", code)
 	}
 }
