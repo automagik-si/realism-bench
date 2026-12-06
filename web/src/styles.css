@@ -422,9 +422,8 @@ a:hover { text-decoration: underline; }
   padding: 12px 14px;
   border-radius: 18px;
   border: 1px solid var(--st-line-2);
-  background: color-mix(in srgb, var(--st-paper) 90%, transparent);
-  -webkit-backdrop-filter: blur(12px);
-  backdrop-filter: blur(12px);
+  /* Opaque: no bleed-through from dark video players underneath. */
+  background: var(--st-paper);
   box-shadow: var(--st-lift);
   color: var(--bt-ink);
   font-family: var(--sans);
@@ -453,7 +452,7 @@ a:hover { text-decoration: underline; }
   border: 0;
   border-radius: 999px;
   background: transparent;
-  color: var(--muted);
+  color: color-mix(in srgb, var(--bt-ink) 82%, var(--st-paper));
   font-size: 16px;
   line-height: 1;
   cursor: pointer;
@@ -463,7 +462,8 @@ a:hover { text-decoration: underline; }
   margin: 7px 0 10px;
   font-size: 12.5px;
   line-height: 1.45;
-  color: var(--muted);
+  /* Solid (not translucent) secondary ink: >= 6.9:1 on paper in both themes. */
+  color: color-mix(in srgb, var(--bt-ink) 82%, var(--st-paper));
 }
 .p-toast-foot {
   display: flex;
@@ -473,7 +473,7 @@ a:hover { text-decoration: underline; }
 }
 .p-toast-link {
   font-size: 12.5px;
-  color: var(--bt-accent);
+  color: color-mix(in srgb, var(--bt-accent) 80%, var(--bt-ink));
 }
 .p-toast-ok {
   border: 1px solid var(--st-line-2);
