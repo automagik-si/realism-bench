@@ -263,6 +263,8 @@ type QwenModelProvider struct {
 	WireAPI        string `json:"wireApi"`
 	WireAPISet     bool   `json:"-"` // true when wireApi key was explicitly present in JSON
 	WireAPIInvalid bool   `json:"-"` // true when wireApi was present as null or non-string
+	IsNull         bool   `json:"-"` // true when provider array element was JSON null
+	IsNonObject    bool   `json:"-"` // true when provider array element was a non-null primitive or array
 }
 
 func decodeOptionalJSONString(raw json.RawMessage) (val string, present bool, validString bool) {
@@ -280,34 +282,63 @@ func decodeOptionalJSONString(raw json.RawMessage) (val string, present bool, va
 	return s, true, true
 }
 
-// UnmarshalJSON decodes Qwen 0.29.5's exact camelCase model provider properties
-// (id, name, baseUrl, envKey, wireApi), preserving tri-state presence for wireApi
-// (omitted vs null/non-string vs string including ""). Snake-case aliases such as
-// wire_api are ignored, matching installed Qwen Code 0.29.5.
-func (p *QwenModelProvider) UnmarshalJSON(data []byte) error {
-	var raw struct {
-		ID      json.RawMessage `json:"id"`
-		Name    json.RawMessage `json:"name"`
-		BaseURL json.RawMessage `json:"baseUrl"`
-		EnvKey  json.RawMessage `json:"envKey"`
-		WireAPI json.RawMessage `json:"wireApi"`
+// decodeExactJSONObject parses a JSON object into a map keyed by exact case-sensitive
+// property names (last duplicate key wins, matching JS JSON.parse). Returns (nil, false)
+// when data is empty, null, invalid, or not a JSON object.
+func decodeExactJSONObject(data []byte) (map[string]json.RawMessage, bool) {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil, false
 	}
-	if err := json.Unmarshal(data, &raw); err != nil {
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &obj); err != nil {
+		return nil, false
+	}
+	return obj, true
+}
+
+// UnmarshalJSON decodes a single modelProviders array element preserving JSON value type
+// (null vs non-object primitive/array vs object) and looking up ONLY exact case-sensitive
+// camelCase properties (id, name, baseUrl, envKey, wireApi), matching Qwen Code 0.29.5.
+func (p *QwenModelProvider) UnmarshalJSON(data []byte) error {
+	*p = QwenModelProvider{}
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		p.IsNull = true
+		return nil
+	}
+	if trimmed[0] != '{' {
+		var discard any
+		if err := json.Unmarshal(trimmed, &discard); err != nil {
+			return err
+		}
+		p.IsNonObject = true
+		return nil
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &obj); err != nil {
 		return err
 	}
-	p.ID, _, _ = decodeOptionalJSONString(raw.ID)
-	p.Name, _, _ = decodeOptionalJSONString(raw.Name)
-	p.BaseURL, _, _ = decodeOptionalJSONString(raw.BaseURL)
-	p.EnvKey, _, _ = decodeOptionalJSONString(raw.EnvKey)
-	p.WireAPI = ""
-	p.WireAPISet = false
-	p.WireAPIInvalid = false
-	if val, present, ok := decodeOptionalJSONString(raw.WireAPI); present {
-		p.WireAPISet = true
-		if ok {
-			p.WireAPI = val
-		} else {
-			p.WireAPIInvalid = true
+	if rawVal, ok := obj["id"]; ok {
+		p.ID, _, _ = decodeOptionalJSONString(rawVal)
+	}
+	if rawVal, ok := obj["name"]; ok {
+		p.Name, _, _ = decodeOptionalJSONString(rawVal)
+	}
+	if rawVal, ok := obj["baseUrl"]; ok {
+		p.BaseURL, _, _ = decodeOptionalJSONString(rawVal)
+	}
+	if rawVal, ok := obj["envKey"]; ok {
+		p.EnvKey, _, _ = decodeOptionalJSONString(rawVal)
+	}
+	if rawVal, ok := obj["wireApi"]; ok {
+		if val, present, okStr := decodeOptionalJSONString(rawVal); present {
+			p.WireAPISet = true
+			if okStr {
+				p.WireAPI = val
+			} else {
+				p.WireAPIInvalid = true
+			}
 		}
 	}
 	return nil
@@ -387,6 +418,14 @@ func (o *OrderedQwenModelProviders) UnmarshalJSON(data []byte) error {
 		*o = nil
 		return nil
 	}
+	if trimmed[0] != '{' {
+		var discard any
+		if err := json.Unmarshal(trimmed, &discard); err != nil {
+			return err
+		}
+		*o = nil
+		return nil
+	}
 	dec := json.NewDecoder(bytes.NewReader(trimmed))
 	tok, err := dec.Token()
 	if err != nil {
@@ -394,7 +433,8 @@ func (o *OrderedQwenModelProviders) UnmarshalJSON(data []byte) error {
 	}
 	delim, ok := tok.(json.Delim)
 	if !ok || delim != '{' {
-		return fmt.Errorf("modelProviders must be a JSON object")
+		*o = nil
+		return nil
 	}
 	var out OrderedQwenModelProviders
 	idxByKey := map[string]int{}
@@ -488,96 +528,108 @@ func (s QwenSettings) lookupEnv(key string) (string, bool) {
 	return "", false
 }
 
-// UnmarshalJSON supports both object ("model": {"name": "...", "baseUrl": "..."}) and legacy string
-// ("model": "...") forms, ordered modelProviders, providerProtocol (preserving explicit null/invalid
-// keys), security.auth, security.folderTrust, advanced.runtimeOutputDir, advanced.excludedEnvVars, and env.
+// UnmarshalJSON decodes Qwen settings using exact case-sensitive JSON property names at every
+// level (matching JavaScript property access in Qwen Code 0.29.5), supporting both object
+// ("model": {"name": "...", "baseUrl": "..."}) and legacy string ("model": "...") forms,
+// ordered modelProviders, providerProtocol (preserving explicit null/invalid keys),
+// security.auth, security.folderTrust, advanced.runtimeOutputDir, advanced.excludedEnvVars, and env.
 func (s *QwenSettings) UnmarshalJSON(data []byte) error {
-	var raw struct {
-		ModelProviders   OrderedQwenModelProviders  `json:"modelProviders"`
-		ProviderProtocol map[string]json.RawMessage `json:"providerProtocol"`
-		Model            json.RawMessage            `json:"model"`
-		Security         struct {
-			Auth struct {
-				SelectedType json.RawMessage `json:"selectedType"`
-				BaseURL      json.RawMessage `json:"baseUrl"`
-				BaseURLSnake json.RawMessage `json:"base_url"`
-			} `json:"auth"`
-			FolderTrust struct {
-				Enabled json.RawMessage `json:"enabled"`
-			} `json:"folderTrust"`
-		} `json:"security"`
-		Advanced struct {
-			RuntimeOutputDir json.RawMessage `json:"runtimeOutputDir"`
-			ExcludedEnvVars  json.RawMessage `json:"excludedEnvVars"`
-		} `json:"advanced"`
-		Env map[string]json.RawMessage `json:"env"`
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		*s = QwenSettings{}
+		return nil
 	}
-	if err := json.Unmarshal(data, &raw); err != nil {
+	var root map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &root); err != nil {
 		return err
 	}
-	s.ModelProviders = raw.ModelProviders
-	if len(raw.ProviderProtocol) > 0 {
-		s.ProviderProtocol = make(map[string]string, len(raw.ProviderProtocol))
-		for k, v := range raw.ProviderProtocol {
-			if str, _, ok := decodeOptionalJSONString(v); ok {
-				s.ProviderProtocol[k] = str
-			} else {
-				// Preserve explicit key presence with invalid empty value so resolveProviderProtocol
-				// rejects it rather than falling back to built-in providerId.
-				s.ProviderProtocol[k] = ""
+	*s = QwenSettings{}
+
+	if rawMP, ok := root["modelProviders"]; ok {
+		var mp OrderedQwenModelProviders
+		if err := json.Unmarshal(rawMP, &mp); err != nil {
+			return err
+		}
+		s.ModelProviders = mp
+	}
+
+	if rawPP, ok := root["providerProtocol"]; ok {
+		if ppObj, isObj := decodeExactJSONObject(rawPP); isObj && len(ppObj) > 0 {
+			s.ProviderProtocol = make(map[string]string, len(ppObj))
+			for k, v := range ppObj {
+				if str, _, okStr := decodeOptionalJSONString(v); okStr {
+					s.ProviderProtocol[k] = str
+				} else {
+					// Preserve explicit key presence with invalid empty value so resolveProviderProtocol
+					// rejects it rather than falling back to built-in providerId.
+					s.ProviderProtocol[k] = ""
+				}
 			}
 		}
-	} else {
-		s.ProviderProtocol = nil
 	}
-	s.Security.Auth.SelectedType, _, _ = decodeOptionalJSONString(raw.Security.Auth.SelectedType)
-	s.Security.Auth.BaseURL, _, _ = decodeOptionalJSONString(raw.Security.Auth.BaseURL)
-	if strings.TrimSpace(s.Security.Auth.BaseURL) == "" {
-		if snake, _, ok := decodeOptionalJSONString(raw.Security.Auth.BaseURLSnake); ok {
-			s.Security.Auth.BaseURL = snake
-		}
-	}
-	s.Security.FolderTrust.Enabled = false
-	if len(raw.Security.FolderTrust.Enabled) > 0 {
-		var enabledVal any
-		if json.Unmarshal(raw.Security.FolderTrust.Enabled, &enabledVal) == nil {
-			s.Security.FolderTrust.Enabled = jsTruthyValue(enabledVal)
-		}
-	}
-	s.Advanced.RuntimeOutputDir, _, _ = decodeOptionalJSONString(raw.Advanced.RuntimeOutputDir)
-	s.Advanced.ExcludedEnvVars = nil
-	if len(raw.Advanced.ExcludedEnvVars) > 0 {
-		var excl []string
-		if json.Unmarshal(raw.Advanced.ExcludedEnvVars, &excl) == nil {
-			s.Advanced.ExcludedEnvVars = excl
-		}
-	}
-	if len(raw.Env) > 0 {
-		s.Env = make(map[string]string, len(raw.Env))
-		for k, v := range raw.Env {
-			if str, _, ok := decodeOptionalJSONString(v); ok {
-				s.Env[k] = str
+
+	if rawSec, ok := root["security"]; ok {
+		if secObj, isObj := decodeExactJSONObject(rawSec); isObj {
+			if rawAuth, okAuth := secObj["auth"]; okAuth {
+				if authObj, isAuthObj := decodeExactJSONObject(rawAuth); isAuthObj {
+					if v, exists := authObj["selectedType"]; exists {
+						s.Security.Auth.SelectedType, _, _ = decodeOptionalJSONString(v)
+					}
+					if v, exists := authObj["baseUrl"]; exists {
+						s.Security.Auth.BaseURL, _, _ = decodeOptionalJSONString(v)
+					}
+				}
+			}
+			if rawFT, okFT := secObj["folderTrust"]; okFT {
+				if ftObj, isFTObj := decodeExactJSONObject(rawFT); isFTObj {
+					if v, exists := ftObj["enabled"]; exists && len(v) > 0 {
+						var enabledVal any
+						if json.Unmarshal(v, &enabledVal) == nil {
+							s.Security.FolderTrust.Enabled = jsTruthyValue(enabledVal)
+						}
+					}
+				}
 			}
 		}
-	} else {
-		s.Env = nil
 	}
-	s.Model.Name = ""
-	s.Model.BaseURL = OptionalNullableString{}
-	if len(raw.Model) > 0 {
-		trimmedModel := bytes.TrimSpace(raw.Model)
-		if !bytes.Equal(trimmedModel, []byte("null")) {
-			var mObj struct {
-				Name         json.RawMessage        `json:"name"`
-				BaseURL      OptionalNullableString `json:"baseUrl"`
-				BaseURLSnake OptionalNullableString `json:"base_url"`
+
+	if rawAdv, ok := root["advanced"]; ok {
+		if advObj, isObj := decodeExactJSONObject(rawAdv); isObj {
+			if v, exists := advObj["runtimeOutputDir"]; exists {
+				s.Advanced.RuntimeOutputDir, _, _ = decodeOptionalJSONString(v)
 			}
-			if json.Unmarshal(trimmedModel, &mObj) == nil {
-				s.Model.Name, _, _ = decodeOptionalJSONString(mObj.Name)
-				if mObj.BaseURL.Set {
-					s.Model.BaseURL = mObj.BaseURL
-				} else if mObj.BaseURLSnake.Set {
-					s.Model.BaseURL = mObj.BaseURLSnake
+			if v, exists := advObj["excludedEnvVars"]; exists && len(v) > 0 {
+				var excl []string
+				if json.Unmarshal(v, &excl) == nil {
+					s.Advanced.ExcludedEnvVars = excl
+				}
+			}
+		}
+	}
+
+	if rawEnv, ok := root["env"]; ok {
+		if envObj, isObj := decodeExactJSONObject(rawEnv); isObj && len(envObj) > 0 {
+			s.Env = make(map[string]string, len(envObj))
+			for k, v := range envObj {
+				if str, _, okStr := decodeOptionalJSONString(v); okStr {
+					s.Env[k] = str
+				}
+			}
+		}
+	}
+
+	if rawModel, ok := root["model"]; ok {
+		trimmedModel := bytes.TrimSpace(rawModel)
+		if len(trimmedModel) > 0 && !bytes.Equal(trimmedModel, []byte("null")) {
+			if modelObj, isObj := decodeExactJSONObject(trimmedModel); isObj {
+				if v, exists := modelObj["name"]; exists {
+					s.Model.Name, _, _ = decodeOptionalJSONString(v)
+				}
+				if v, exists := modelObj["baseUrl"]; exists {
+					var opt OptionalNullableString
+					if err := opt.UnmarshalJSON(v); err == nil {
+						s.Model.BaseURL = opt
+					}
 				}
 			} else {
 				var mStr string
@@ -1087,9 +1139,28 @@ func getQwenSystemSettingsPath(procEnv map[string]string) string {
 	return getQwenSystemSettingsPathWithCWD(procEnv, "")
 }
 
+// resolveQwenLiteralPath resolves a literal filesystem path (WITHOUT tilde expansion) against
+// cwd (or process cwd when cwd is empty), matching Qwen 0.29.5's literal file accessors
+// (getSystemSettingsPath, getSystemDefaultsPath, getTrustedFoldersPath, and trust rule paths).
+func resolveQwenLiteralPath(raw, cwd string) string {
+	p := raw
+	if strings.TrimSpace(p) == "" {
+		return ""
+	}
+	if !filepath.IsAbs(p) {
+		if c := strings.TrimSpace(cwd); c != "" {
+			return filepath.Clean(filepath.Join(c, p))
+		}
+		if abs, err := filepath.Abs(p); err == nil {
+			return abs
+		}
+	}
+	return filepath.Clean(p)
+}
+
 func getQwenSystemSettingsPathWithCWD(procEnv map[string]string, cwd string) string {
-	if configured := strings.TrimSpace(procEnv["QWEN_CODE_SYSTEM_SETTINGS_PATH"]); configured != "" {
-		return resolveQwenPath(configured, cwd)
+	if configured := procEnv["QWEN_CODE_SYSTEM_SETTINGS_PATH"]; strings.TrimSpace(configured) != "" {
+		return resolveQwenLiteralPath(configured, cwd)
 	}
 	switch runtime.GOOS {
 	case "darwin":
@@ -1109,8 +1180,8 @@ func getQwenSystemDefaultsPath(procEnv map[string]string) string {
 }
 
 func getQwenSystemDefaultsPathWithCWD(procEnv map[string]string, cwd string) string {
-	if configured := strings.TrimSpace(procEnv["QWEN_CODE_SYSTEM_DEFAULTS_PATH"]); configured != "" {
-		return resolveQwenPath(configured, cwd)
+	if configured := procEnv["QWEN_CODE_SYSTEM_DEFAULTS_PATH"]; strings.TrimSpace(configured) != "" {
+		return resolveQwenLiteralPath(configured, cwd)
 	}
 	return filepath.Join(filepath.Dir(getQwenSystemSettingsPathWithCWD(procEnv, cwd)), "system-defaults.json")
 }
@@ -1389,7 +1460,7 @@ func resolveQwenEnvVars(s string, homeEnv map[string]string) string {
 }
 
 func canonicalQwenTrustPath(p, cwd string) string {
-	resolved := resolveQwenPath(p, cwd)
+	resolved := resolveQwenLiteralPath(p, cwd)
 	if resolved == "" {
 		return ""
 	}
@@ -1433,8 +1504,8 @@ func evalQwenWorkspaceTrustWithEnv(targetDir, trustBaseCWD, globalDir string, fo
 		raw []byte
 		err error
 	)
-	if envPath := strings.TrimSpace(env["QWEN_CODE_TRUSTED_FOLDERS_PATH"]); envPath != "" {
-		tfPath := resolveQwenPath(envPath, baseCWD)
+	if envPath := env["QWEN_CODE_TRUSTED_FOLDERS_PATH"]; strings.TrimSpace(envPath) != "" {
+		tfPath := resolveQwenLiteralPath(envPath, baseCWD)
 		if tfPath == "" {
 			return qwenTrustUndecided
 		}
@@ -1869,12 +1940,19 @@ func resolveProviderProtocol(providerID string, providerProtocol map[string]stri
 }
 
 // resolveModelProtocolStrict matches Qwen 0.29.5 resolveModelProtocol:
-// returns an error when wireApi is explicitly present with an invalid value or on a
-// non-OpenAI-compatible protocol.
+// returns an error when model is null (mirroring JS TypeError reading model.wireApi) or when
+// wireApi is explicitly present with an invalid value or on a non-OpenAI-compatible protocol.
+// Non-null non-object primitives/arrays have model.wireApi === undefined in JS and return base.
 func resolveModelProtocolStrict(providerID string, model QwenModelProvider, providerProtocol map[string]string) (string, error) {
 	base := resolveProviderProtocolRaw(providerID, providerProtocol)
 	if base == "" {
 		return "", nil
+	}
+	if model.IsNull {
+		return "", fmt.Errorf("null model entry in provider %q", providerID)
+	}
+	if model.IsNonObject {
+		return base, nil
 	}
 	wireSet := model.WireAPISet || model.WireAPI != ""
 	if !wireSet {
@@ -1893,7 +1971,7 @@ func resolveModelProtocolStrict(providerID string, model QwenModelProvider, prov
 }
 
 // tryResolveModelProtocol matches Qwen 0.29.5 tryResolveModelProtocol / resolveModelProtocol:
-//   - If protocol is unknown, returns "".
+//   - If protocol is unknown or model is null, returns "".
 //   - If wireApi is omitted (absent), returns protocol.
 //   - If wireApi is explicitly present (including "", null, or non-string), it MUST be
 //     "chat-completions" or "responses", AND protocol MUST be "openai" or "openai-responses".
@@ -1909,22 +1987,72 @@ func tryResolveModelProtocol(providerID string, model QwenModelProvider, provide
 	return proto
 }
 
-// invalidQwenProviderModelIDs returns the set of model IDs in settings.ModelProviders whose
-// provider entry failed protocol validation (so discovery does not re-add a known-invalid saved model).
-func invalidQwenProviderModelIDs(settings QwenSettings) map[string]bool {
-	invalid := map[string]bool{}
+func qwenProviderMatchesSelectedAuth(providerProto, selectedAuth string) bool {
+	if providerProto == "" {
+		return false
+	}
+	if selectedAuth == "" {
+		selectedAuth = "openai"
+	}
+	if providerProto == selectedAuth {
+		return true
+	}
+	if (selectedAuth == "openai" || selectedAuth == "openai-responses") &&
+		(providerProto == "openai" || providerProto == "openai-responses") {
+		return true
+	}
+	return false
+}
+
+// invalidQwenProviderModelIDsForAuth returns the set of model IDs whose provider entries under
+// selectedAuth failed protocol validation and have no valid provider entry under selectedAuth.
+// Invalid entries in unrelated protocols are ignored so they do not hide selectable models.
+func invalidQwenProviderModelIDsForAuth(settings QwenSettings, selectedAuth string) map[string]bool {
+	if selectedAuth == "" {
+		selectedAuth = "openai"
+	}
+	validIDs := map[string]bool{}
+	invalidIDs := map[string]bool{}
 	for _, named := range settings.ModelProviders {
+		baseProto := resolveProviderProtocol(named.ProviderID, settings.ProviderProtocol)
+		if !qwenProviderMatchesSelectedAuth(baseProto, selectedAuth) {
+			continue
+		}
 		for _, m := range named.Models {
+			if m.IsNull || m.IsNonObject {
+				continue
+			}
 			id := strings.TrimSpace(m.ID)
 			if id == "" {
 				continue
 			}
 			if tryResolveModelProtocol(named.ProviderID, m, settings.ProviderProtocol) == "" {
-				invalid[id] = true
+				invalidIDs[id] = true
+			} else {
+				validIDs[id] = true
 			}
 		}
 	}
-	return invalid
+	for id := range validIDs {
+		delete(invalidIDs, id)
+	}
+	return invalidIDs
+}
+
+// isQwenDiscoveryModelSelectable reports whether a saved or environment model ID is selectable
+// under selectedAuth (passing strict protocol selection without a broken provider entry for
+// selectedAuth).
+func isQwenDiscoveryModelSelectable(settings QwenSettings, selectedAuth, modelID string, invalidIDs map[string]bool) bool {
+	if strings.TrimSpace(modelID) == "" {
+		return false
+	}
+	if selectedAuth == "" {
+		selectedAuth = "openai"
+	}
+	if _, err := resolveModelSelectionAuthType(selectedAuth, modelID, false, settings); err != nil {
+		return false
+	}
+	return !invalidIDs[modelID]
 }
 
 func resolveQwenSelectedAuthType(settings QwenSettings) string {
@@ -1936,8 +2064,8 @@ func resolveQwenSelectedAuthType(settings QwenSettings) string {
 	return authType
 }
 
-// CollectQwenProviderModels returns all models in settings.ModelProviders whose resolved protocol
-// equals protocol, preserving exact JSON declaration order.
+// CollectQwenProviderModels returns all object models in settings.ModelProviders whose resolved
+// protocol equals protocol, skipping null and non-object entries and preserving exact JSON order.
 func CollectQwenProviderModels(settings QwenSettings, protocol string) []QwenModelProvider {
 	if len(settings.ModelProviders) == 0 {
 		return nil
@@ -1945,6 +2073,9 @@ func CollectQwenProviderModels(settings QwenSettings, protocol string) []QwenMod
 	var out []QwenModelProvider
 	for _, named := range settings.ModelProviders {
 		for _, m := range named.Models {
+			if m.IsNull || m.IsNonObject {
+				continue
+			}
 			if tryResolveModelProtocol(named.ProviderID, m, settings.ProviderProtocol) == protocol {
 				out = append(out, m)
 			}
@@ -2010,6 +2141,13 @@ func resolveModelSelectionAuthType(selectedAuthType, resolvedModel string, resol
 			protocol, err := resolveModelProtocolStrict(named.ProviderID, m, settings.ProviderProtocol)
 			if err != nil {
 				return "", err
+			}
+			if m.IsNull {
+				// Even when protocol == "", Qwen 0.29.5 accesses model.id and throws TypeError on null.
+				return "", fmt.Errorf("null model entry in provider %q", named.ProviderID)
+			}
+			if m.IsNonObject {
+				continue
 			}
 			if m.ID != resolvedModel || protocol == "" {
 				continue

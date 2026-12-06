@@ -1167,3 +1167,129 @@ func TestWHATWGLocalHyphensAndEscapedMetricsPath(t *testing.T) {
 		t.Fatal("CanonicalMetricsURL must distinguish different ports")
 	}
 }
+
+func TestFix8ExplicitMetricsAliasesAndWHATWGCanonicalization(t *testing.T) {
+	clearMetricsEnv := func(t *testing.T) {
+		t.Helper()
+		for _, k := range []string{
+			"REALISM_BENCH_POWER_CMD",
+			"REALISM_BENCH_METRICS_URL",
+			"REALISM_BENCH_VLLM_METRICS",
+			"LMARK_VLLM_METRICS",
+			"REALISM_VLLM_METRICS",
+			"QWEN_HOME",
+			"QWEN_AUTH_TYPE",
+			"OPENAI_BASE_URL",
+		} {
+			t.Setenv(k, "")
+		}
+	}
+
+	t.Run("Finding 3: ResolveExplicitMetricsURL precedence and DetectLocalEndpoint alias parity", func(t *testing.T) {
+		clearMetricsEnv(t)
+		home := t.TempDir()
+		qwenHome := filepath.Join(home, ".qwen")
+		if err := os.MkdirAll(qwenHome, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("HOME", home)
+		t.Setenv("QWEN_HOME", qwenHome)
+		// User settings point at counter A.
+		userCfg := `{"modelProviders":{"openai":[{"id":"m1","baseUrl":"http://127.0.0.1:18001/v1"}]},"model":{"name":"m1"}}`
+		if err := os.WriteFile(filepath.Join(qwenHome, "settings.json"), []byte(userCfg), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// Lowest alias: REALISM_VLLM_METRICS selects B over user settings A.
+		t.Setenv("REALISM_VLLM_METRICS", "http://127.0.0.1:018005/tenants/%2e%2e/metrics")
+		if got := ResolveExplicitMetricsURL(""); got != "http://127.0.0.1:018005/tenants/%2e%2e/metrics" {
+			t.Fatalf("ResolveExplicitMetricsURL(REALISM_VLLM_METRICS) = %q", got)
+		}
+		isLocal, mURL := DetectLocalEndpoint(TelemetryOpts{Harness: "qwen", Model: "m1"})
+		if !isLocal || mURL != "http://127.0.0.1:18005/metrics" {
+			t.Fatalf("DetectLocalEndpoint(REALISM_VLLM_METRICS) = (%v, %q), want (true, http://127.0.0.1:18005/metrics)", isLocal, mURL)
+		}
+
+		// LMARK_VLLM_METRICS beats REALISM_VLLM_METRICS and user settings A.
+		t.Setenv("LMARK_VLLM_METRICS", "http://127.0.0.1:018004/metrics/")
+		if got := ResolveExplicitMetricsURL(""); got != "http://127.0.0.1:018004/metrics/" {
+			t.Fatalf("ResolveExplicitMetricsURL(LMARK_VLLM_METRICS) = %q", got)
+		}
+		isLocal, mURL = DetectLocalEndpoint(TelemetryOpts{Harness: "qwen", Model: "m1"})
+		if !isLocal || mURL != "http://127.0.0.1:18004/metrics" {
+			t.Fatalf("DetectLocalEndpoint(LMARK_VLLM_METRICS) = (%v, %q), want (true, http://127.0.0.1:18004/metrics)", isLocal, mURL)
+		}
+
+		// REALISM_BENCH_VLLM_METRICS beats LMARK_VLLM_METRICS.
+		t.Setenv("REALISM_BENCH_VLLM_METRICS", "http://127.0.0.1:18003/metrics")
+		if got := ResolveExplicitMetricsURL(""); got != "http://127.0.0.1:18003/metrics" {
+			t.Fatalf("ResolveExplicitMetricsURL(REALISM_BENCH_VLLM_METRICS) = %q", got)
+		}
+
+		// REALISM_BENCH_METRICS_URL beats REALISM_BENCH_VLLM_METRICS.
+		t.Setenv("REALISM_BENCH_METRICS_URL", "http://127.0.0.1:18002/metrics")
+		if got := ResolveExplicitMetricsURL(""); got != "http://127.0.0.1:18002/metrics" {
+			t.Fatalf("ResolveExplicitMetricsURL(REALISM_BENCH_METRICS_URL) = %q", got)
+		}
+
+		// Explicit flag beats all env vars.
+		if got := ResolveExplicitMetricsURL("http://127.0.0.1:18000/metrics"); got != "http://127.0.0.1:18000/metrics" {
+			t.Fatalf("ResolveExplicitMetricsURL(flag) = %q", got)
+		}
+	})
+
+	t.Run("Finding 4: WHATWG numeric port and dot-segment canonicalization", func(t *testing.T) {
+		deriveCases := []struct {
+			raw  string
+			want string
+		}{
+			{"http://127.0.0.1:08000/v1", "http://127.0.0.1:8000/metrics"},
+			{"http://127.0.0.1:8000/v1", "http://127.0.0.1:8000/metrics"},
+			{"http://127.0.0.1:000008000/v1", "http://127.0.0.1:8000/metrics"},
+			{"http://127.0.0.1:0080/v1", "http://127.0.0.1/metrics"},
+			{"http://127.0.0.1:80/v1", "http://127.0.0.1/metrics"},
+			{"https://localhost:0443/v1", "https://localhost/metrics"},
+			{"https://localhost:443/v1", "https://localhost/metrics"},
+			{"http://[::1]:08000/v1", "http://[::1]:8000/metrics"},
+			{"http://[::1]:0080/v1", "http://[::1]/metrics"},
+			{"http://localhost:8000/tenants/%2e%2e/v1", "http://localhost:8000/metrics"},
+			{"http://localhost:8000/tenants/%2E%2e/sub/%2e/v1", "http://localhost:8000/sub/metrics"},
+			{"http://localhost:8000/tenant%2Fblue/v1", "http://localhost:8000/tenant%2Fblue/metrics"},
+			{"http://localhost:8000/a/..%2F/v1", "http://localhost:8000/a/..%2F/metrics"},
+			{"http://localhost:8000/a/..%2e/v1", "http://localhost:8000/a/..%2e/metrics"},
+			{"http://localhost:8000/v1/sub/%2e%2e", "http://localhost:8000/metrics"},
+			{"http://localhost:8000/a/b/.%2e/v1", "http://localhost:8000/a/metrics"},
+			{"http://localhost:8000/a/b/%2e./v1", "http://localhost:8000/a/metrics"},
+			{"http://localhost:8000/%2e%2e/v1", "http://localhost:8000/metrics"},
+		}
+		for _, tc := range deriveCases {
+			if got := deriveMetricsURL(tc.raw); got != tc.want {
+				t.Errorf("deriveMetricsURL(%q) = %q, want %q", tc.raw, got, tc.want)
+			}
+		}
+
+		canonCases := []struct {
+			raw  string
+			want string
+		}{
+			{"http://127.0.0.1:08000/metrics", "http://127.0.0.1:8000/metrics"},
+			{"http://127.0.0.1:0080/metrics/", "http://127.0.0.1/metrics"},
+			{"https://localhost:0443/metrics", "https://localhost/metrics"},
+			{"http://[::1]:08000/metrics", "http://[::1]:8000/metrics"},
+			{"http://[::1]:0080/metrics", "http://[::1]/metrics"},
+			{"http://localhost:8000/tenants/%2e%2e/metrics", "http://localhost:8000/metrics"},
+			{"http://localhost:8000/tenants/%2E%2e/sub/%2e/metrics/", "http://localhost:8000/sub/metrics"},
+			{"http://localhost:8000/tenant%2Fblue/metrics", "http://localhost:8000/tenant%2Fblue/metrics"},
+			{"http://localhost:8000/a/..%2F/metrics", "http://localhost:8000/a/..%2F/metrics"},
+		}
+		for _, tc := range canonCases {
+			if got := CanonicalMetricsURL(tc.raw); got != tc.want {
+				t.Errorf("CanonicalMetricsURL(%q) = %q, want %q", tc.raw, got, tc.want)
+			}
+		}
+
+		if CanonicalMetricsURL("http://127.0.0.1:08000/metrics") != CanonicalMetricsURL("http://127.0.0.1:8000/metrics") {
+			t.Fatal("leading-zero port must match decimal port in CanonicalMetricsURL")
+		}
+	})
+}

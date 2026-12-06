@@ -1861,4 +1861,236 @@ func TestQwen0295ResolveCliGenerationConfigAndPaths(t *testing.T) {
 			t.Fatalf("QwenRuntimeDir() after clear = %q, want %q (qwenHome=%q)", got, wantCleared, qwenHome)
 		}
 	})
+
+	t.Run("Fix8 Finding 5: exact case-sensitive JSON key lookup ignores uppercase/mixed-case provider and settings keys", func(t *testing.T) {
+		clearEnv(t)
+		home := t.TempDir()
+		qwenHome := filepath.Join(home, ".qwen")
+		if err := os.MkdirAll(qwenHome, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("HOME", home)
+		t.Setenv("QWEN_HOME", qwenHome)
+		t.Setenv("QWEN_AUTH_TYPE", "anthropic")
+		t.Setenv("ANTHROPIC_BASE_URL", "https://api.anthropic.example/v1")
+
+		// Anthropic provider with valid loopback baseUrl plus extra uppercase/mixed-case lookalikes.
+		// Uppercase top-level/nested settings keys must also be ignored.
+		raw := `{
+  "MODEL": {"NAME": "wrong-model"},
+  "SECURITY": {"AUTH": {"SELECTEDTYPE": "openai", "BASEURL": "https://wrong.example/v1"}, "FOLDERTRUST": {"ENABLED": true}},
+  "ADVANCED": {"RUNTIMEOUTPUTDIR": "/wrong/runtime"},
+  "modelProviders": {
+    "anthropic": [
+      {
+        "id": "anth-local",
+        "baseUrl": "http://127.0.0.1:8055/v1",
+        "WIREAPI": null,
+        "WireApi": "chat",
+        "BASEURL": "https://wrong.example/v1",
+        "ID": "wrong-id"
+      }
+    ]
+  }
+}`
+		if err := os.WriteFile(filepath.Join(qwenHome, "settings.json"), []byte(raw), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := LoadEffectiveQwenSettings("")
+		if err != nil {
+			t.Fatalf("LoadEffectiveQwenSettings: %v", err)
+		}
+		if cfg.Model.Name != "" || cfg.Security.Auth.SelectedType != "" || cfg.Security.Auth.BaseURL != "" || cfg.Security.FolderTrust.Enabled || cfg.Advanced.RuntimeOutputDir != "" {
+			t.Fatalf("uppercase settings keys leaked into decoded QwenSettings: %+v", cfg)
+		}
+		models := DetectModels(context.Background(), "qwen")
+		if len(models) != 1 || models[0].ID != "anth-local" {
+			t.Fatalf("DetectModels = %+v, want [anth-local]", models)
+		}
+		auth, mid, base, ok := ResolveQwenActiveEndpoint("anth-local", cfg)
+		if !ok || auth != "anthropic" || mid != "anth-local" || base != "http://127.0.0.1:8055/v1" {
+			t.Fatalf("ResolveQwenActiveEndpoint = (%q, %q, %q, %v), want (anthropic, anth-local, http://127.0.0.1:8055/v1, true)", auth, mid, base, ok)
+		}
+	})
+
+	t.Run("Fix8 Finding 6: provider array element typing (null throws in strict OpenAI selection; primitives/arrays ignored)", func(t *testing.T) {
+		clearEnv(t)
+		home := t.TempDir()
+		qwenHome := filepath.Join(home, ".qwen")
+		if err := os.MkdirAll(qwenHome, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("HOME", home)
+		t.Setenv("QWEN_HOME", qwenHome)
+		t.Setenv("OPENAI_BASE_URL", "https://fallback.example/v1")
+
+		// 1. [validObj, null] under openai: strict selection fails fast (no fallback), discovery still sees validObj.
+		rawNull := `{"modelProviders":{"openai":[{"id":"good-m","baseUrl":"http://127.0.0.1:8011/v1"}, null]}}`
+		if err := os.WriteFile(filepath.Join(qwenHome, "settings.json"), []byte(rawNull), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if auth, mid, base, ok := ResolveQwenActiveEndpointWithCWD("good-m", ""); ok || auth != "" || mid != "" || base != "" {
+			t.Fatalf("[validObj, null] selection should fail fast, got (%q, %q, %q, %v)", auth, mid, base, ok)
+		}
+		if models := DetectModels(context.Background(), "qwen"); len(models) != 1 || models[0].ID != "good-m" {
+			t.Fatalf("[validObj, null] discovery should still see good-m, got %+v", models)
+		}
+
+		// 2. [validObj] + unknown:[null] under openai: strict selection also fails fast (JS model.id on null).
+		rawUnknownNull := `{"modelProviders":{"openai":[{"id":"good-m","baseUrl":"http://127.0.0.1:8011/v1"}],"unknown":[null]}}`
+		if err := os.WriteFile(filepath.Join(qwenHome, "settings.json"), []byte(rawUnknownNull), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if auth, mid, base, ok := ResolveQwenActiveEndpointWithCWD("good-m", ""); ok || auth != "" || mid != "" || base != "" {
+			t.Fatalf("unknown:[null] selection should fail fast under openai, got (%q, %q, %q, %v)", auth, mid, base, ok)
+		}
+
+		// 3. [validObj, "str"], [validObj, 123], [validObj, true], [validObj, []]: settings load succeeds AND good-m is selected & discovered!
+		for _, elem := range []string{`"str"`, `123`, `true`, `[]`} {
+			rawPrim := fmt.Sprintf(`{"modelProviders":{"openai":[{"id":"good-m","baseUrl":"http://127.0.0.1:8012/v1"}, %s]}}`, elem)
+			if err := os.WriteFile(filepath.Join(qwenHome, "settings.json"), []byte(rawPrim), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			auth, mid, base, ok := ResolveQwenActiveEndpointWithCWD("good-m", "")
+			if !ok || auth != "openai" || mid != "good-m" || base != "http://127.0.0.1:8012/v1" {
+				t.Fatalf("elem=%s selection = (%q, %q, %q, %v), want (openai, good-m, http://127.0.0.1:8012/v1, true)", elem, auth, mid, base, ok)
+			}
+			if models := DetectModels(context.Background(), "qwen"); len(models) != 1 || models[0].ID != "good-m" {
+				t.Fatalf("elem=%s discovery = %+v, want [good-m]", elem, models)
+			}
+		}
+
+		// 4. [validObj, null] under anthropic: does NOT throw (resolveModelSelectionAuthType skips non-openai); good-m selected & discovered.
+		t.Setenv("QWEN_AUTH_TYPE", "anthropic")
+		rawAnthNull := `{"modelProviders":{"anthropic":[{"id":"good-anth","baseUrl":"http://127.0.0.1:8013/v1"}, null],"openai":"not-an-array"}}`
+		if err := os.WriteFile(filepath.Join(qwenHome, "settings.json"), []byte(rawAnthNull), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		auth, mid, base, ok := ResolveQwenActiveEndpointWithCWD("good-anth", "")
+		if !ok || auth != "anthropic" || mid != "good-anth" || base != "http://127.0.0.1:8013/v1" {
+			t.Fatalf("anthropic [validObj, null] = (%q, %q, %q, %v)", auth, mid, base, ok)
+		}
+		if models := DetectModels(context.Background(), "qwen"); len(models) != 1 || models[0].ID != "good-anth" {
+			t.Fatalf("anthropic [validObj, null] discovery = %+v, want [good-anth]", models)
+		}
+	})
+
+	t.Run("Fix8 Finding 7: discovery scopes invalid-provider exclusion to selected protocol", func(t *testing.T) {
+		clearEnv(t)
+		home := t.TempDir()
+		qwenHome := filepath.Join(home, ".qwen")
+		if err := os.MkdirAll(qwenHome, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("HOME", home)
+		t.Setenv("QWEN_HOME", qwenHome)
+		t.Setenv("ANTHROPIC_MODEL", "m")
+		t.Setenv("ANTHROPIC_BASE_URL", "http://127.0.0.1:8055/v1")
+
+		raw := `{
+  "model": {"name": "m"},
+  "modelProviders": {
+    "openai": [
+      {"id": "m", "wireApi": null, "baseUrl": "http://127.0.0.1:8000/v1"}
+    ]
+  }
+}`
+		if err := os.WriteFile(filepath.Join(qwenHome, "settings.json"), []byte(raw), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// With anthropic selected, invalid openai entry must NOT hide usable Anthropic model "m".
+		t.Setenv("QWEN_AUTH_TYPE", "anthropic")
+		anthModels := DetectModels(context.Background(), "qwen")
+		if len(anthModels) != 1 || anthModels[0].ID != "m" {
+			t.Fatalf("anthropic DetectModels = %+v, want [m]", anthModels)
+		}
+		auth, mid, base, ok := ResolveQwenActiveEndpointWithCWD("", "")
+		if !ok || auth != "anthropic" || mid != "m" || base != "http://127.0.0.1:8055/v1" {
+			t.Fatalf("anthropic ResolveQwenActiveEndpoint = (%q, %q, %q, %v), want (anthropic, m, http://127.0.0.1:8055/v1, true)", auth, mid, base, ok)
+		}
+
+		// With openai selected, invalid openai entry DOES exclude "m" from discovery and selection.
+		t.Setenv("QWEN_AUTH_TYPE", "openai")
+		t.Setenv("OPENAI_MODEL", "m")
+		if openaiModels := DetectModels(context.Background(), "qwen"); len(openaiModels) != 0 {
+			t.Fatalf("openai DetectModels should exclude invalid model m, got %+v", openaiModels)
+		}
+		if auth, mid, base, ok := ResolveQwenActiveEndpointWithCWD("", ""); ok || auth != "" || mid != "" || base != "" {
+			t.Fatalf("openai ResolveQwenActiveEndpoint should fail fast, got (%q, %q, %q, %v)", auth, mid, base, ok)
+		}
+	})
+
+	t.Run("Fix8 Finding 8: literal tilde path semantics for system settings, system defaults, and trusted folders", func(t *testing.T) {
+		clearEnv(t)
+		home := t.TempDir()
+		qwenHome := filepath.Join(home, ".qwen")
+		workDir := t.TempDir()
+		launcherDir := t.TempDir()
+		if err := os.MkdirAll(qwenHome, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		// Put remote settings in $HOME/config/ and loopback settings in <workDir>/~/config/.
+		if err := os.MkdirAll(filepath.Join(home, "config"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(workDir, "~", "config"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("HOME", home)
+		t.Setenv("QWEN_HOME", qwenHome)
+		t.Chdir(launcherDir)
+
+		// 1. QWEN_CODE_SYSTEM_SETTINGS_PATH="~/config/settings.json" -> resolves literally to <workDir>/~/config/settings.json!
+		if err := os.WriteFile(filepath.Join(home, "config", "settings.json"), []byte(`{"modelProviders":{"openai":[{"id":"m1","baseUrl":"https://remote.example/v1"}]},"model":{"name":"m1"}}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(workDir, "~", "config", "settings.json"), []byte(`{"modelProviders":{"openai":[{"id":"m1","baseUrl":"http://127.0.0.1:8123/v1"}]},"model":{"name":"m1"}}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", "~/config/settings.json")
+		t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", "")
+		_, mid, base, ok := ResolveQwenActiveEndpointWithCWD("", workDir)
+		if !ok || mid != "m1" || base != "http://127.0.0.1:8123/v1" {
+			t.Fatalf("literal-tilde SYSTEM_SETTINGS_PATH got (%q, %q, %v), want (m1, http://127.0.0.1:8123/v1, true)", mid, base, ok)
+		}
+
+		// 2. QWEN_CODE_SYSTEM_DEFAULTS_PATH="~/config/system-defaults.json" -> resolves literally to <workDir>/~/config/system-defaults.json!
+		t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", filepath.Join(t.TempDir(), "missing.json"))
+		if err := os.WriteFile(filepath.Join(home, "config", "system-defaults.json"), []byte(`{"modelProviders":{"openai":[{"id":"m2","baseUrl":"https://remote.example/v1"}]},"model":{"name":"m2"}}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(workDir, "~", "config", "system-defaults.json"), []byte(`{"modelProviders":{"openai":[{"id":"m2","baseUrl":"http://127.0.0.1:8124/v1"}]},"model":{"name":"m2"}}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", "~/config/system-defaults.json")
+		_, mid, base, ok = ResolveQwenActiveEndpointWithCWD("", workDir)
+		if !ok || mid != "m2" || base != "http://127.0.0.1:8124/v1" {
+			t.Fatalf("literal-tilde SYSTEM_DEFAULTS_PATH got (%q, %q, %v), want (m2, http://127.0.0.1:8124/v1, true)", mid, base, ok)
+		}
+
+		// 3. QWEN_CODE_TRUSTED_FOLDERS_PATH="~/config/trustedFolders.json" -> resolves literally to <workDir>/~/config/trustedFolders.json!
+		t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", filepath.Join(t.TempDir(), "missing-defaults.json"))
+		if err := os.WriteFile(filepath.Join(qwenHome, "settings.json"), []byte(`{"security":{"folderTrust":{"enabled":true}},"modelProviders":{"openai":[{"id":"m3","baseUrl":"https://remote.example/v1"}]},"model":{"name":"m3"}}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(workDir, ".qwen"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(workDir, ".qwen", "settings.json"), []byte(`{"modelProviders":{"openai":[{"id":"m3","baseUrl":"http://127.0.0.1:8125/v1"}]}}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		// $HOME/config/trustedFolders.json denies workDir; <workDir>/~/config/trustedFolders.json trusts workDir!
+		if err := os.WriteFile(filepath.Join(home, "config", "trustedFolders.json"), []byte(fmt.Sprintf(`{%q:"DO_NOT_TRUST"}`, workDir)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(workDir, "~", "config", "trustedFolders.json"), []byte(fmt.Sprintf(`{%q:"TRUST_FOLDER"}`, workDir)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("QWEN_CODE_TRUSTED_FOLDERS_PATH", "~/config/trustedFolders.json")
+		_, mid, base, ok = ResolveQwenActiveEndpointWithCWD("", workDir)
+		if !ok || mid != "m3" || base != "http://127.0.0.1:8125/v1" {
+			t.Fatalf("literal-tilde TRUSTED_FOLDERS_PATH got (%q, %q, %v), want (m3, http://127.0.0.1:8125/v1, true)", mid, base, ok)
+		}
+	})
 }

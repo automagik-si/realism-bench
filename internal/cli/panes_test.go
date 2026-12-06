@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,6 +17,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"automagik.si/lmark/internal/runner"
 	"automagik.si/lmark/internal/runstore"
 )
 
@@ -1057,6 +1059,515 @@ func TestRunHeadlessParallelSuiteLocalityAndBackfill(t *testing.T) {
 			if sumMilliWh != suiteMilliWh {
 				t.Fatalf("local EnergyWh sum = %.3f (%.3f + %.3f) != suite TotalEnergyWh %.3f", fastWh+slowWh, fastWh, slowWh, suiteRep.TotalEnergyWh)
 			}
+		}
+	})
+
+	t.Run("Fix8 Finding 1 & 9 integration: two overlapping children on independent counter B count B once and keep sidecar local", func(t *testing.T) {
+		clearSuiteEnv(t)
+		home := t.TempDir()
+		storeRoot := t.TempDir()
+		qwenHome := filepath.Join(home, ".qwen")
+		if err := os.MkdirAll(qwenHome, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		var scrapesA atomic.Int64
+		srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := scrapesA.Add(1)
+			fmt.Fprintf(w, "vllm:prompt_tokens_total %d\nvllm:generation_tokens_total %d\n", n*1000, n*250)
+		}))
+		defer srvA.Close()
+
+		// Counter B returns 0 for the first 2 scrapes (both children's before-reads) and 100 thereafter
+		// (both children's after-reads), matching Astra's exact overlapping B reproduction.
+		var scrapesB atomic.Int64
+		srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := scrapesB.Add(1)
+			if n <= 2 {
+				fmt.Fprint(w, "vllm:prompt_tokens_total 0\nvllm:generation_tokens_total 0\n")
+			} else {
+				fmt.Fprint(w, "vllm:prompt_tokens_total 400\nvllm:generation_tokens_total 100\n")
+			}
+		}))
+		defer srvB.Close()
+
+		userSettings := fmt.Sprintf(`{"modelProviders":{"openai":[{"id":"station/weights","baseUrl":%q}]}}`, srvA.URL+"/v1")
+		if err := os.WriteFile(filepath.Join(qwenHome, "settings.json"), []byte(userSettings), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		tasksRoot := t.TempDir()
+		addScene := func(sceneID, wsSettingsJSON string) {
+			sceneDir := filepath.Join(tasksRoot, sceneID)
+			starterDir := filepath.Join(sceneDir, "starter")
+			_ = os.MkdirAll(starterDir, 0o755)
+			_ = os.WriteFile(filepath.Join(sceneDir, "task.json"), []byte(fmt.Sprintf(`{"id":%q,"title":%q,"starter_dir":"starter"}`, sceneID, sceneID)), 0o644)
+			_ = os.WriteFile(filepath.Join(sceneDir, "PROMPT.md"), []byte("build a scene\n"), 0o644)
+			_ = os.WriteFile(filepath.Join(starterDir, "index.html"), []byte("<!doctype html>\n"), 0o644)
+			if wsSettingsJSON != "" {
+				_ = os.MkdirAll(filepath.Join(starterDir, ".qwen"), 0o755)
+				_ = os.WriteFile(filepath.Join(starterDir, ".qwen", "settings.json"), []byte(wsSettingsJSON), 0o644)
+			}
+		}
+		wsB := fmt.Sprintf(`{"modelProviders":{"openai":[{"id":"station/weights","baseUrl":%q}]}}`, srvB.URL+"/v1")
+		addScene("scene-b-1", wsB)
+		addScene("scene-b-2", wsB)
+
+		t.Setenv("HOME", home)
+		t.Setenv("REALISM_BENCH_HOME", storeRoot)
+		t.Setenv("REALISM_BENCH_TASKS_DIR", tasksRoot)
+		t.Setenv("QWEN_HOME", qwenHome)
+		installChildHelper(t)
+
+		// Both children sleep 0.4s so their B scrape windows overlap concurrently.
+		err := RunHeadlessParallelSuite(context.Background(), []string{"scene-b-1", "scene-b-2"}, SuitePaneOpts{
+			SuiteVersion: "1.0",
+			SuiteID:      "suite-overlap-b",
+			Concurrency:  2,
+			Harness:      "qwen",
+			Model:        "station/weights",
+			User:         "tester",
+			CustomCmd:    "sleep 0.4",
+			NoEval:       true,
+			NoSubmit:     true,
+		})
+		if err != nil {
+			t.Fatalf("RunHeadlessParallelSuite: %v", err)
+		}
+		if scrapesA.Load() != 2 {
+			t.Fatalf("counter A scrapes = %d, want 2", scrapesA.Load())
+		}
+		if scrapesB.Load() != 4 {
+			t.Fatalf("counter B scrapes = %d, want 4", scrapesB.Load())
+		}
+
+		store, err := runstore.Open(storeRoot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b1, err := store.List("scene-b-1")
+		if err != nil || len(b1) != 1 {
+			t.Fatalf("scene-b-1 bundles = (%d, %v)", len(b1), err)
+		}
+		b2, err := store.List("scene-b-2")
+		if err != nil || len(b2) != 1 {
+			t.Fatalf("scene-b-2 bundles = (%d, %v)", len(b2), err)
+		}
+		var out1, out2 int64
+		if b1[0].Meta.Usage != nil {
+			out1 = b1[0].Meta.Usage.OutputTokens
+		}
+		if b2[0].Meta.Usage != nil {
+			out2 = b2[0].Meta.Usage.OutputTokens
+		}
+		if out1+out2 != 100 {
+			t.Fatalf("overlapping B bundles sum = %d (%d + %d), want exact 100 (NOT 200)", out1+out2, out1, out2)
+		}
+
+		suiteDir := filepath.Join(storeRoot, "suites", "suite-overlap-b")
+		suiteRaw, err := os.ReadFile(filepath.Join(suiteDir, "suite.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(suiteRaw), "suite_metrics_matched") || strings.Contains(string(suiteRaw), srvA.URL) || strings.Contains(string(suiteRaw), srvB.URL) {
+			t.Fatalf("suite.json leaked internal field or private URL: %s", string(suiteRaw))
+		}
+		var suiteRep SuiteRunReport
+		if err := json.Unmarshal(suiteRaw, &suiteRep); err != nil {
+			t.Fatal(err)
+		}
+		if suiteRep.AggregateGenTokens != 100 {
+			t.Fatalf("suite.json AggregateGenTokens = %d, want 100", suiteRep.AggregateGenTokens)
+		}
+		for _, scene := range []string{"scene-b-1", "scene-b-2"} {
+			sRaw, err := os.ReadFile(filepath.Join(suiteDir, scene+".json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(sRaw), "suite_metrics_matched") || strings.Contains(string(sRaw), srvA.URL) || strings.Contains(string(sRaw), srvB.URL) {
+				t.Fatalf("%s.json leaked internal field or private URL: %s", scene, string(sRaw))
+			}
+			if _, err := os.Stat(filepath.Join(suiteDir, scene+".telemetry.json")); err != nil {
+				t.Fatalf("expected local coordination sidecar %s.telemetry.json: %v", scene, err)
+			}
+		}
+		for _, b := range []runstore.RunBundle{b1[0], b2[0]} {
+			mRaw, err := os.ReadFile(filepath.Join(b.Dir, "meta.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(mRaw), "suite_metrics_matched") || strings.Contains(string(mRaw), srvA.URL) || strings.Contains(string(mRaw), srvB.URL) {
+				t.Fatalf("meta.json leaked internal field or private URL: %s", string(mRaw))
+			}
+		}
+	})
+
+	t.Run("Fix8 Finding 1 unit: deduplicateIndependentCounterClusters separates non-overlapping runs and handles reset", func(t *testing.T) {
+		mkChild := func(scene, urlStr string, startNS, endNS int64, beforeGen, afterGen, wallTenths float64, directOut, initialOut int64) parallelChildTelemetryState {
+			meta := runstore.RunMeta{
+				ID:          scene + "/r1",
+				IsLocal:     true,
+				WallSeconds: wallTenths,
+				Usage:       &runstore.UsageInfo{IsLocal: true, OutputTokens: initialOut, TotalTokens: initialOut},
+			}
+			return parallelChildTelemetryState{
+				bundle:  &runstore.RunBundle{Meta: meta},
+				summary: &paneResultSummary{Scene: scene, RunID: meta.ID, WallS: wallTenths, OutputTokens: initialOut},
+				isLocal: true,
+				wallS:   wallTenths,
+				hasTelemetry: true,
+				telemetry: runner.SuiteChildTelemetry{
+					MetricsURL:          urlStr,
+					MetricsOK:           true,
+					MetricsBeforeGen:    beforeGen,
+					MetricsAfterGen:     afterGen,
+					MetricsStartUnixNS:  startNS,
+					MetricsEndUnixNS:    endNS,
+					DirectOutputTokens:  directOut,
+					DirectTotalTokens:   directOut,
+					UsedMetricsFallback: directOut == 0 && initialOut > 0,
+				},
+				hasDirect:    directOut > 0,
+				directOutput: directOut,
+				directTotal:  directOut,
+			}
+		}
+		// Non-overlapping runs on B: 0->60 then 60->100 -> stays 60 + 40 = 100.
+		nonOverlap := []parallelChildTelemetryState{
+			mkChild("s1", "http://127.0.0.1:9999/metrics", 100, 200, 0, 60, 0.4, 0, 60),
+			mkChild("s2", "http://127.0.0.1:9999/metrics", 300, 400, 60, 100, 0.4, 0, 40),
+		}
+		if got := deduplicateIndependentCounterClusters(nonOverlap, false); got != 100 {
+			t.Fatalf("non-overlapping sum = %d, want 100", got)
+		}
+		if nonOverlap[0].summary.OutputTokens != 60 || nonOverlap[1].summary.OutputTokens != 40 {
+			t.Fatalf("non-overlapping tokens = (%d, %d), want (60, 40)", nonOverlap[0].summary.OutputTokens, nonOverlap[1].summary.OutputTokens)
+		}
+
+		// Overlapping runs on B where c1 has 60 direct and c2 has 0 direct, B delta = 100 -> 60 and 40 (sum 100).
+		mixedOverlap := []parallelChildTelemetryState{
+			mkChild("s1", "http://127.0.0.1:9999/metrics", 100, 300, 0, 100, 0.4, 60, 60),
+			mkChild("s2", "http://127.0.0.1:9999/metrics", 150, 350, 0, 100, 0.4, 0, 100),
+		}
+		if got := deduplicateIndependentCounterClusters(mixedOverlap, false); got != 100 {
+			t.Fatalf("mixed overlapping sum = %d, want 100", got)
+		}
+		if mixedOverlap[0].bundle.Meta.Usage.OutputTokens != 60 || mixedOverlap[1].bundle.Meta.Usage.OutputTokens != 40 {
+			t.Fatalf("mixed overlapping tokens = (%d, %d), want (60, 40)", mixedOverlap[0].bundle.Meta.Usage.OutputTokens, mixedOverlap[1].bundle.Meta.Usage.OutputTokens)
+		}
+	})
+
+	t.Run("Fix8 Finding 2 & 9 integration: direct Qwen session usage reserved before apportioning matched counter delta", func(t *testing.T) {
+		clearSuiteEnv(t)
+		home := t.TempDir()
+		storeRoot := t.TempDir()
+		qwenHome := filepath.Join(home, ".qwen")
+		qwenRuntime := filepath.Join(home, ".qwen-runtime")
+		if err := os.MkdirAll(qwenHome, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(qwenRuntime, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		var scrapes atomic.Int64
+		srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := scrapes.Add(1)
+			fmt.Fprintf(w, "vllm:prompt_tokens_total %d\nvllm:generation_tokens_total %d\n", n*1000, n*250)
+		}))
+		defer srvA.Close()
+
+		userSettings := fmt.Sprintf(`{"modelProviders":{"openai":[{"id":"station/weights","baseUrl":%q}]}}`, srvA.URL+"/v1")
+		if err := os.WriteFile(filepath.Join(qwenHome, "settings.json"), []byte(userSettings), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		tasksRoot := t.TempDir()
+		for _, sceneID := range []string{"scene-direct", "scene-fallback"} {
+			sceneDir := filepath.Join(tasksRoot, sceneID)
+			starterDir := filepath.Join(sceneDir, "starter")
+			_ = os.MkdirAll(starterDir, 0o755)
+			_ = os.WriteFile(filepath.Join(sceneDir, "task.json"), []byte(fmt.Sprintf(`{"id":%q,"title":%q,"starter_dir":"starter"}`, sceneID, sceneID)), 0o644)
+			_ = os.WriteFile(filepath.Join(sceneDir, "PROMPT.md"), []byte("build a scene\n"), 0o644)
+			_ = os.WriteFile(filepath.Join(starterDir, "index.html"), []byte("<!doctype html>\n"), 0o644)
+		}
+
+		t.Setenv("HOME", home)
+		t.Setenv("REALISM_BENCH_HOME", storeRoot)
+		t.Setenv("REALISM_BENCH_TASKS_DIR", tasksRoot)
+		t.Setenv("QWEN_HOME", qwenHome)
+		t.Setenv("QWEN_RUNTIME_DIR", qwenRuntime)
+		installChildHelper(t)
+
+		// Child 1 ("scene-direct") sleeps 0.4s and writes a synthetic Qwen session attributing 200 output tokens (800 prompt).
+		// Child 2 ("scene-fallback") sleeps 0.4s with 0 direct usage; it MUST receive remaining 50 (NOT 125!).
+		customCmd := `sleep 0.4; case "$LMARK_RUN_ID" in *scene-direct*) ` +
+			`san="$(pwd | sed 's/[^A-Za-z0-9]/-/g')"; ` +
+			`mkdir -p "$QWEN_RUNTIME_DIR/projects/$san/chats"; ` +
+			`printf '{"type":"assistant","uuid":"u1","cwd":"%s","usageMetadata":{"promptTokenCount":800,"candidatesTokenCount":200,"totalTokenCount":1000}}\n' "$(pwd)" > "$QWEN_RUNTIME_DIR/projects/$san/chats/sess.jsonl" ;; ` +
+			`esac`
+
+		err := RunHeadlessParallelSuite(context.Background(), []string{"scene-direct", "scene-fallback"}, SuitePaneOpts{
+			SuiteVersion: "1.0",
+			SuiteID:      "suite-direct-reserve",
+			Concurrency:  2,
+			Harness:      "qwen",
+			Model:        "station/weights",
+			User:         "tester",
+			CustomCmd:    customCmd,
+			NoEval:       true,
+			NoSubmit:     true,
+		})
+		if err != nil {
+			t.Fatalf("RunHeadlessParallelSuite: %v", err)
+		}
+
+		store, err := runstore.Open(storeRoot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dirB, err := store.List("scene-direct")
+		if err != nil || len(dirB) != 1 {
+			t.Fatalf("scene-direct bundles = (%d, %v)", len(dirB), err)
+		}
+		fbB, err := store.List("scene-fallback")
+		if err != nil || len(fbB) != 1 {
+			t.Fatalf("scene-fallback bundles = (%d, %v)", len(fbB), err)
+		}
+		if dirB[0].Meta.Usage == nil || dirB[0].Meta.Usage.OutputTokens != 200 {
+			t.Fatalf("scene-direct OutputTokens = %+v, want 200", dirB[0].Meta.Usage)
+		}
+		if fbB[0].Meta.Usage == nil || fbB[0].Meta.Usage.OutputTokens != 50 {
+			t.Fatalf("scene-fallback OutputTokens = %+v, want 50 (remaining after reserving 200)", fbB[0].Meta.Usage)
+		}
+
+		suiteDir := filepath.Join(storeRoot, "suites", "suite-direct-reserve")
+		var sumDir, sumFb paneResultSummary
+		rawDir, _ := os.ReadFile(filepath.Join(suiteDir, "scene-direct.json"))
+		rawFb, _ := os.ReadFile(filepath.Join(suiteDir, "scene-fallback.json"))
+		_ = json.Unmarshal(rawDir, &sumDir)
+		_ = json.Unmarshal(rawFb, &sumFb)
+		if sumDir.OutputTokens != 200 || sumFb.OutputTokens != 50 {
+			t.Fatalf("scene summaries = (%d, %d), want (200, 50)", sumDir.OutputTokens, sumFb.OutputTokens)
+		}
+		suiteRaw, err := os.ReadFile(filepath.Join(suiteDir, "suite.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(suiteRaw), "suite_metrics_matched") {
+			t.Fatalf("suite.json must not contain suite_metrics_matched: %s", string(suiteRaw))
+		}
+		var suiteRep SuiteRunReport
+		if err := json.Unmarshal(suiteRaw, &suiteRep); err != nil {
+			t.Fatal(err)
+		}
+		if suiteRep.AggregateGenTokens != 250 {
+			t.Fatalf("suite.json AggregateGenTokens = %d, want 250", suiteRep.AggregateGenTokens)
+		}
+	})
+
+	t.Run("Fix8 Finding 3 integration: LMARK_VLLM_METRICS and REALISM_VLLM_METRICS select B and never scrape A", func(t *testing.T) {
+		for _, envVar := range []string{"LMARK_VLLM_METRICS", "REALISM_VLLM_METRICS"} {
+			t.Run(envVar, func(t *testing.T) {
+				clearSuiteEnv(t)
+				home := t.TempDir()
+				storeRoot := t.TempDir()
+				qwenHome := filepath.Join(home, ".qwen")
+				_ = os.MkdirAll(qwenHome, 0o755)
+
+				var scrapesA, scrapesB atomic.Int64
+				srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					n := scrapesA.Add(1)
+					fmt.Fprintf(w, "vllm:prompt_tokens_total %d\nvllm:generation_tokens_total %d\n", n*1000, n*250)
+				}))
+				defer srvA.Close()
+				srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					n := scrapesB.Add(1)
+					fmt.Fprintf(w, "vllm:prompt_tokens_total %d\nvllm:generation_tokens_total %d\n", n*400, n*100)
+				}))
+				defer srvB.Close()
+
+				userSettings := fmt.Sprintf(`{"modelProviders":{"openai":[{"id":"station/weights","baseUrl":%q}]}}`, srvA.URL+"/v1")
+				_ = os.WriteFile(filepath.Join(qwenHome, "settings.json"), []byte(userSettings), 0o644)
+
+				tasksRoot := t.TempDir()
+				addScene := func(sceneID, wsSettingsJSON string) {
+					sceneDir := filepath.Join(tasksRoot, sceneID)
+					starterDir := filepath.Join(sceneDir, "starter")
+					_ = os.MkdirAll(starterDir, 0o755)
+					_ = os.WriteFile(filepath.Join(sceneDir, "task.json"), []byte(fmt.Sprintf(`{"id":%q,"title":%q,"starter_dir":"starter"}`, sceneID, sceneID)), 0o644)
+					_ = os.WriteFile(filepath.Join(sceneDir, "PROMPT.md"), []byte("build a scene\n"), 0o644)
+					_ = os.WriteFile(filepath.Join(starterDir, "index.html"), []byte("<!doctype html>\n"), 0o644)
+					if wsSettingsJSON != "" {
+						_ = os.MkdirAll(filepath.Join(starterDir, ".qwen"), 0o755)
+						_ = os.WriteFile(filepath.Join(starterDir, ".qwen", "settings.json"), []byte(wsSettingsJSON), 0o644)
+					}
+				}
+				addScene("scene-b", fmt.Sprintf(`{"modelProviders":{"openai":[{"id":"station/weights","baseUrl":%q}]}}`, srvB.URL+"/v1"))
+				addScene("scene-remote", `{"modelProviders":{"openai":[{"id":"station/weights","baseUrl":"https://api.example.com/v1"}]}}`)
+
+				t.Setenv("HOME", home)
+				t.Setenv("REALISM_BENCH_HOME", storeRoot)
+				t.Setenv("REALISM_BENCH_TASKS_DIR", tasksRoot)
+				t.Setenv("QWEN_HOME", qwenHome)
+				t.Setenv(envVar, srvB.URL+"/metrics")
+				installChildHelper(t)
+
+				err := RunHeadlessParallelSuite(context.Background(), []string{"scene-b", "scene-remote"}, SuitePaneOpts{
+					SuiteVersion: "1.0",
+					SuiteID:      "suite-alias-" + strings.ToLower(envVar),
+					Concurrency:  2,
+					Harness:      "qwen",
+					Model:        "station/weights",
+					User:         "tester",
+					CustomCmd:    "true",
+					NoEval:       true,
+					NoSubmit:     true,
+				})
+				if err != nil {
+					t.Fatalf("RunHeadlessParallelSuite: %v", err)
+				}
+				if scrapesA.Load() != 0 {
+					t.Fatalf("%s: counter A received %d scrapes, want 0", envVar, scrapesA.Load())
+				}
+				if scrapesB.Load() != 2 {
+					t.Fatalf("%s: counter B received %d scrapes, want 2", envVar, scrapesB.Load())
+				}
+				suiteRaw, err := os.ReadFile(filepath.Join(storeRoot, "suites", "suite-alias-"+strings.ToLower(envVar), "suite.json"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				var suiteRep SuiteRunReport
+				if err := json.Unmarshal(suiteRaw, &suiteRep); err != nil {
+					t.Fatal(err)
+				}
+				if suiteRep.AggregateGenTokens != 100 {
+					t.Fatalf("%s: suite.json AggregateGenTokens = %d, want 100 from B (NOT 250 from A)", envVar, suiteRep.AggregateGenTokens)
+				}
+			})
+		}
+	})
+
+	t.Run("Fix8 Finding 4 integration: leading-zero port matches parent counter and encoded dot segments hit /metrics", func(t *testing.T) {
+		clearSuiteEnv(t)
+		home := t.TempDir()
+		storeRoot := t.TempDir()
+		qwenHome := filepath.Join(home, ".qwen")
+		_ = os.MkdirAll(qwenHome, 0o755)
+
+		var scrapes atomic.Int64
+		var muPaths sync.Mutex
+		var seenPaths []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			muPaths.Lock()
+			seenPaths = append(seenPaths, r.URL.RequestURI())
+			muPaths.Unlock()
+			if r.URL.RequestURI() != "/metrics" {
+				http.NotFound(w, r)
+				return
+			}
+			n := scrapes.Add(1)
+			fmt.Fprintf(w, "vllm:prompt_tokens_total %d\nvllm:generation_tokens_total %d\n", n*400, n*100)
+		}))
+		defer srv.Close()
+
+		parsedSrv, err := url.Parse(srv.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		leadingZeroBase := fmt.Sprintf("http://%s:0%s/v1", parsedSrv.Hostname(), parsedSrv.Port())
+		dotSegBase := fmt.Sprintf("http://%s:%s/tenants/%%2e%%2e/v1", parsedSrv.Hostname(), parsedSrv.Port())
+
+		userSettings := fmt.Sprintf(`{"modelProviders":{"openai":[{"id":"station/weights","baseUrl":%q}]}}`, srv.URL+"/v1")
+		_ = os.WriteFile(filepath.Join(qwenHome, "settings.json"), []byte(userSettings), 0o644)
+
+		tasksRoot := t.TempDir()
+		addScene := func(sceneID, wsSettingsJSON string) {
+			sceneDir := filepath.Join(tasksRoot, sceneID)
+			starterDir := filepath.Join(sceneDir, "starter")
+			_ = os.MkdirAll(starterDir, 0o755)
+			_ = os.WriteFile(filepath.Join(sceneDir, "task.json"), []byte(fmt.Sprintf(`{"id":%q,"title":%q,"starter_dir":"starter"}`, sceneID, sceneID)), 0o644)
+			_ = os.WriteFile(filepath.Join(sceneDir, "PROMPT.md"), []byte("build a scene\n"), 0o644)
+			_ = os.WriteFile(filepath.Join(starterDir, "index.html"), []byte("<!doctype html>\n"), 0o644)
+			if wsSettingsJSON != "" {
+				_ = os.MkdirAll(filepath.Join(starterDir, ".qwen"), 0o755)
+				_ = os.WriteFile(filepath.Join(starterDir, ".qwen", "settings.json"), []byte(wsSettingsJSON), 0o644)
+			}
+		}
+		addScene("scene-port-dec", "")
+		addScene("scene-port-zero", fmt.Sprintf(`{"modelProviders":{"openai":[{"id":"station/weights","baseUrl":%q}]}}`, leadingZeroBase))
+
+		t.Setenv("HOME", home)
+		t.Setenv("REALISM_BENCH_HOME", storeRoot)
+		t.Setenv("REALISM_BENCH_TASKS_DIR", tasksRoot)
+		t.Setenv("QWEN_HOME", qwenHome)
+		installChildHelper(t)
+
+		err = RunHeadlessParallelSuite(context.Background(), []string{"scene-port-dec", "scene-port-zero"}, SuitePaneOpts{
+			SuiteVersion: "1.0",
+			SuiteID:      "suite-leading-zero-port",
+			Concurrency:  2,
+			Harness:      "qwen",
+			Model:        "station/weights",
+			User:         "tester",
+			CustomCmd:    "true",
+			NoEval:       true,
+			NoSubmit:     true,
+		})
+		if err != nil {
+			t.Fatalf("RunHeadlessParallelSuite(:0PORT): %v", err)
+		}
+		if scrapes.Load() != 2 {
+			t.Fatalf(":0PORT child should match parent counter (total 2 scrapes, not 4), got %d", scrapes.Load())
+		}
+		suiteRaw, err := os.ReadFile(filepath.Join(storeRoot, "suites", "suite-leading-zero-port", "suite.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var suiteRep SuiteRunReport
+		if err := json.Unmarshal(suiteRaw, &suiteRep); err != nil {
+			t.Fatal(err)
+		}
+		if suiteRep.AggregateGenTokens != 100 {
+			t.Fatalf(":0PORT suite AggregateGenTokens = %d, want 100 (NOT 200)", suiteRep.AggregateGenTokens)
+		}
+
+		// Second sub-check: independent child with /tenants/%2e%2e/v1 hits live /metrics (NOT /tenants/%2e%2e/metrics).
+		scrapes.Store(0)
+		muPaths.Lock()
+		seenPaths = nil
+		muPaths.Unlock()
+		_ = os.WriteFile(filepath.Join(qwenHome, "settings.json"), []byte(`{"modelProviders":{"openai":[{"id":"station/weights","baseUrl":"https://api.example.com/v1"}]}}`), 0o644)
+		addScene("scene-dot-seg", fmt.Sprintf(`{"modelProviders":{"openai":[{"id":"station/weights","baseUrl":%q}]}}`, dotSegBase))
+		err = RunHeadlessParallelSuite(context.Background(), []string{"scene-dot-seg"}, SuitePaneOpts{
+			SuiteVersion: "1.0",
+			SuiteID:      "suite-dot-seg",
+			Concurrency:  1,
+			Harness:      "qwen",
+			Model:        "station/weights",
+			User:         "tester",
+			CustomCmd:    "true",
+			NoEval:       true,
+			NoSubmit:     true,
+		})
+		if err != nil {
+			t.Fatalf("RunHeadlessParallelSuite(dot-seg): %v", err)
+		}
+		if scrapes.Load() != 2 {
+			muPaths.Lock()
+			gotPaths := append([]string(nil), seenPaths...)
+			muPaths.Unlock()
+			t.Fatalf("dot-segment child expected 2 scrapes on /metrics, got %d (paths=%v)", scrapes.Load(), gotPaths)
+		}
+		dotRaw, err := os.ReadFile(filepath.Join(storeRoot, "suites", "suite-dot-seg", "suite.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var dotRep SuiteRunReport
+		if err := json.Unmarshal(dotRaw, &dotRep); err != nil {
+			t.Fatal(err)
+		}
+		if dotRep.AggregateGenTokens != 100 {
+			t.Fatalf("dot-segment suite AggregateGenTokens = %d, want 100", dotRep.AggregateGenTokens)
 		}
 	})
 }

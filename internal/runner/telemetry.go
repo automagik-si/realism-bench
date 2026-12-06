@@ -389,15 +389,28 @@ func ResolveEndpointLocality(opts TelemetryOpts) (isLocal bool, explicitRemote b
 	return ResolveEndpointLocalityWithSettings(opts, settings)
 }
 
+// ResolveExplicitMetricsURL returns the highest-precedence explicitly configured Prometheus
+// /metrics URL from CLI flag or environment aliases, or "" if none is set.
+func ResolveExplicitMetricsURL(flagVal string) string {
+	for _, v := range []string{
+		flagVal,
+		os.Getenv("REALISM_BENCH_METRICS_URL"),
+		os.Getenv("REALISM_BENCH_VLLM_METRICS"),
+		os.Getenv("LMARK_VLLM_METRICS"),
+		os.Getenv("REALISM_VLLM_METRICS"),
+	} {
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
+}
+
 // ResolveEndpointLocalityWithSettings resolves endpoint locality using a pre-loaded QwenSettings
 // snapshot (for qwen/qwen-code harnesses) so callers such as runner.Execute read settings.json once.
 func ResolveEndpointLocalityWithSettings(opts TelemetryOpts, settings harness.QwenSettings) (isLocal bool, explicitRemote bool, metricsURL string) {
-	metricsURL = strings.TrimSpace(opts.VLLMMetricsURL)
-	if metricsURL == "" {
-		metricsURL = strings.TrimSpace(os.Getenv("REALISM_BENCH_METRICS_URL"))
-	}
-	if metricsURL == "" {
-		metricsURL = strings.TrimSpace(os.Getenv("REALISM_BENCH_VLLM_METRICS"))
+	if explicit := ResolveExplicitMetricsURL(opts.VLLMMetricsURL); explicit != "" {
+		metricsURL = CanonicalMetricsURL(explicit)
 	}
 	powerCmd := strings.TrimSpace(opts.PowerCmd)
 	if powerCmd == "" {
@@ -633,17 +646,71 @@ func formatEndpointHostPort(host, port string) string {
 	return host
 }
 
-func parseValidEndpointPort(portStr string) bool {
+// canonicalizeEndpointPort validates portStr (empty or decimal 1..65535), strips leading zeros
+// matching WHATWG URL canonicalization, and omits default ports (:80 for http, :443 for https).
+func canonicalizeEndpointPort(scheme, portStr string) (string, bool) {
 	if portStr == "" {
-		return true
+		return "", true
 	}
 	for i := 0; i < len(portStr); i++ {
 		if portStr[i] < '0' || portStr[i] > '9' {
-			return false
+			return "", false
 		}
 	}
-	port, err := strconv.Atoi(portStr)
-	return err == nil && port >= 1 && port <= 65535
+	trimmed := strings.TrimLeft(portStr, "0")
+	if trimmed == "" {
+		return "", false
+	}
+	port, err := strconv.Atoi(trimmed)
+	if err != nil || port < 1 || port > 65535 {
+		return "", false
+	}
+	if (scheme == "http" && port == 80) || (scheme == "https" && port == 443) {
+		return "", true
+	}
+	return strconv.Itoa(port), true
+}
+
+// resolveWHATWGPathSegments resolves single-dot (., %2e) and double-dot (.., .%2e, %2e., %2e%2e)
+// path segments per WHATWG URL Standard §4.3 path state while operating strictly on literal '/'
+// boundaries (never decoding %2F / %2f).
+func resolveWHATWGPathSegments(escapedPath string) string {
+	if escapedPath == "" {
+		return ""
+	}
+	trimmed := strings.TrimPrefix(escapedPath, "/")
+	segments := strings.Split(trimmed, "/")
+	stack := make([]string, 0, len(segments))
+	for i, seg := range segments {
+		isLast := i == len(segments)-1
+		lower := strings.ToLower(seg)
+		switch lower {
+		case ".", "%2e":
+			if isLast {
+				stack = append(stack, "")
+			}
+		case "..", ".%2e", "%2e.", "%2e%2e":
+			if len(stack) > 0 {
+				stack = stack[:len(stack)-1]
+			}
+			if isLast {
+				stack = append(stack, "")
+			}
+		default:
+			stack = append(stack, seg)
+		}
+	}
+	return "/" + strings.Join(stack, "/")
+}
+
+func setURLPathPreservingEscapes(u *url.URL, escapedPath string) {
+	if unescaped, err := url.PathUnescape(escapedPath); err == nil {
+		u.Path = unescaped
+		u.RawPath = escapedPath
+	} else {
+		u.Path = escapedPath
+		u.RawPath = ""
+	}
 }
 
 func hexVal(c byte) (byte, bool) {
@@ -716,6 +783,15 @@ func normalizeEndpointURL(raw string) (normalized *url.URL, valid bool, isLocal 
 		return nil, false, false
 	}
 
+	rawPath := ""
+	if strings.HasPrefix(tail, "/") {
+		if pathEnd := strings.IndexAny(tail, "?#"); pathEnd >= 0 {
+			rawPath = tail[:pathEnd]
+		} else {
+			rawPath = tail
+		}
+	}
+
 	var (
 		canonHost string
 		portStr   string
@@ -728,8 +804,8 @@ func normalizeEndpointURL(raw string) (normalized *url.URL, valid bool, isLocal 
 		if err != nil {
 			return nil, false, false
 		}
-		portStr = u.Port()
-		if !parseValidEndpointPort(portStr) {
+		canonPort, ok := canonicalizeEndpointPort(scheme, u.Port())
+		if !ok {
 			return nil, false, false
 		}
 		rawHost := u.Hostname()
@@ -748,7 +824,10 @@ func normalizeEndpointURL(raw string) (normalized *url.URL, valid bool, isLocal 
 		if idx := strings.IndexByte(rawHost, '%'); idx >= 0 {
 			canonHost += rawHost[idx:]
 		}
-		u.Host = formatEndpointHostPort(canonHost, portStr)
+		u.Host = formatEndpointHostPort(canonHost, canonPort)
+		if rawPath != "" {
+			setURLPathPreservingEscapes(u, resolveWHATWGPathSegments(rawPath))
+		}
 		return u, true, isLocalIPAddr(addr)
 	}
 
@@ -761,9 +840,11 @@ func normalizeEndpointURL(raw string) (normalized *url.URL, valid bool, isLocal 
 	if rawHostPart == "" {
 		return nil, false, false
 	}
-	if !parseValidEndpointPort(portStr) {
+	canonPort, ok := canonicalizeEndpointPort(scheme, portStr)
+	if !ok {
 		return nil, false, false
 	}
+	portStr = canonPort
 
 	decodedBytes := whatwgPercentDecode(rawHostPart)
 	if !utf8.Valid(decodedBytes) {
@@ -805,6 +886,9 @@ func normalizeEndpointURL(raw string) (normalized *url.URL, valid bool, isLocal 
 	if err != nil {
 		return nil, false, false
 	}
+	if rawPath != "" {
+		setURLPathPreservingEscapes(u, resolveWHATWGPathSegments(rawPath))
+	}
 	return u, true, local
 }
 
@@ -824,18 +908,14 @@ func isLocalBaseURL(raw string) bool {
 
 func deriveMetricsURL(baseURL string) string {
 	if u, valid, _ := normalizeEndpointURL(baseURL); valid && u != nil {
-		escaped := strings.TrimRight(u.EscapedPath(), "/")
+		escaped := resolveWHATWGPathSegments(u.EscapedPath())
+		escaped = strings.TrimRight(escaped, "/")
 		escaped = strings.TrimSuffix(escaped, "/v1")
 		newEscaped := escaped + "/metrics"
-		if unescaped, err := url.PathUnescape(newEscaped); err == nil {
-			u.Path = unescaped
-			u.RawPath = newEscaped
-		} else {
-			u.Path = newEscaped
-			u.RawPath = ""
-		}
+		setURLPathPreservingEscapes(u, newEscaped)
 		u.RawQuery = ""
 		u.Fragment = ""
+		u.RawFragment = ""
 		return u.String()
 	}
 	trimmed := strings.TrimRight(baseURL, "/")
@@ -844,7 +924,8 @@ func deriveMetricsURL(baseURL string) string {
 }
 
 // CanonicalMetricsURL normalizes a Prometheus /metrics URL for exact endpoint matching
-// across parent and child processes without altering escaped path segments.
+// across parent and child processes using WHATWG port and dot-segment canonicalization
+// without decoding escaped separators such as %2F.
 func CanonicalMetricsURL(raw string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -854,25 +935,15 @@ func CanonicalMetricsURL(raw string) string {
 	if !valid || u == nil {
 		return s
 	}
-	host := u.Hostname()
-	port := u.Port()
-	if (u.Scheme == "http" && port == "80") || (u.Scheme == "https" && port == "443") {
-		port = ""
-	}
-	u.Host = formatEndpointHostPort(host, port)
-	escaped := strings.TrimRight(u.EscapedPath(), "/")
+	escaped := resolveWHATWGPathSegments(u.EscapedPath())
+	escaped = strings.TrimRight(escaped, "/")
 	if escaped == "" {
 		escaped = "/"
 	}
-	if unescaped, err := url.PathUnescape(escaped); err == nil {
-		u.Path = unescaped
-		u.RawPath = escaped
-	} else {
-		u.Path = escaped
-		u.RawPath = ""
-	}
+	setURLPathPreservingEscapes(u, escaped)
 	u.RawQuery = ""
 	u.Fragment = ""
+	u.RawFragment = ""
 	return u.String()
 }
 
@@ -967,9 +1038,23 @@ func scrapeVLLMMetrics(metricsURL string) vllmSnapshot {
 	return vllmSnapshot{promptTokens: s.PromptTokens, genTokens: s.GenTokens, ok: s.OK}
 }
 
+// directUsageMeta records harness-direct token counts observed BEFORE any Prometheus /metrics
+// fallback is applied, plus whether the /metrics fallback populated UsageInfo tokens.
+type directUsageMeta struct {
+	directInputTokens   int64
+	directOutputTokens  int64
+	directTotalTokens   int64
+	usedMetricsFallback bool
+}
+
 // CollectUsage extracts token and cost telemetry after the harness finishes.
 // Returns nil only if zero usage, cost, or local signal could be determined.
 func CollectUsage(opts TelemetryOpts, startedAt, endedAt time.Time, isLocal bool, vllmBefore, vllmAfter vllmSnapshot, energy *runstore.EnergyInfo) *runstore.UsageInfo {
+	u, _ := collectUsageWithDirectMeta(opts, startedAt, endedAt, isLocal, vllmBefore, vllmAfter, energy)
+	return u
+}
+
+func collectUsageWithDirectMeta(opts TelemetryOpts, startedAt, endedAt time.Time, isLocal bool, vllmBefore, vllmAfter vllmSnapshot, energy *runstore.EnergyInfo) (*runstore.UsageInfo, directUsageMeta) {
 	var u *runstore.UsageInfo
 	switch strings.ToLower(strings.TrimSpace(opts.Harness)) {
 	case "alex", "alex-harness":
@@ -992,6 +1077,14 @@ func CollectUsage(opts TelemetryOpts, startedAt, endedAt time.Time, isLocal bool
 		u.IsLocal = true
 	}
 
+	var directMeta directUsageMeta
+	directMeta.directInputTokens = u.InputTokens
+	directMeta.directOutputTokens = u.OutputTokens
+	directMeta.directTotalTokens = u.TotalTokens
+	if directMeta.directTotalTokens == 0 && (u.InputTokens > 0 || u.OutputTokens > 0 || u.CachedInputTokens > 0) {
+		directMeta.directTotalTokens = u.InputTokens + u.CachedInputTokens + u.OutputTokens
+	}
+
 	// Fallback / supplement local tokens from vLLM Prometheus /metrics delta
 	if u.InputTokens == 0 && u.OutputTokens == 0 && u.TotalTokens == 0 && vllmBefore.ok && vllmAfter.ok {
 		dp := int64(math.Round(vllmAfter.promptTokens - vllmBefore.promptTokens))
@@ -1004,6 +1097,7 @@ func CollectUsage(opts TelemetryOpts, startedAt, endedAt time.Time, isLocal bool
 				u.OutputTokens = dg
 			}
 			u.TotalTokens = u.InputTokens + u.OutputTokens
+			directMeta.usedMetricsFallback = true
 		}
 	}
 	if u.TotalTokens == 0 && (u.InputTokens > 0 || u.OutputTokens > 0 || u.CachedInputTokens > 0) {
@@ -1031,9 +1125,9 @@ func CollectUsage(opts TelemetryOpts, startedAt, endedAt time.Time, isLocal bool
 	}
 
 	if !u.IsLocal && u.TotalTokens == 0 && u.CostUSD == 0 {
-		return nil
+		return nil, directMeta
 	}
-	return u
+	return u, directMeta
 }
 
 // findAlexSessionFiles locates top-level alex-harness session JSONL files and nested subagent

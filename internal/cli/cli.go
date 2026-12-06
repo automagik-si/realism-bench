@@ -386,31 +386,31 @@ func cmdRun(ctx context.Context, args []string) error {
 				Scene:        task.ID,
 				SuiteVersion: task.SuiteVersion,
 			}
-			var suiteMetricsMatched bool
+			var suiteTelemetry runner.SuiteChildTelemetry
 			bundle, err := runner.Execute(ctx, store, runner.RunRequest{
-				Task:                task,
-				User:                u,
-				Harness:             h,
-				Profile:             strings.TrimSpace(*profile),
-				Model:               strings.TrimSpace(*model),
-				Effort:              strings.TrimSpace(*effort),
-				Yolo:                *yolo,
-				Headless:            *headless,
-				CustomCmd:           *customCmd,
-				DisableHUD:          *noHUD,
-				IsLocal:             *isLocal,
-				ManualCostUSD:       *costUSD,
-				PowerCmd:            strings.TrimSpace(*powerCmd),
-				ManualWatts:         *manualWatts,
-				KWhRateUSD:          *kwhRate,
-				VLLMMetricsURL:      effMetricsURL,
-				SuiteID:             strings.TrimSpace(*suiteID),
-				SuiteConcurrency:    *suiteConc,
-				SkipPower:           skipPower,
-				SkipMetrics:         skipMetrics,
-				SuiteMetricsURL:     suiteMetricsURL,
-				SuiteMetricsMatched: &suiteMetricsMatched,
-				Recipe:              resolvedRecipe,
+				Task:             task,
+				User:             u,
+				Harness:          h,
+				Profile:          strings.TrimSpace(*profile),
+				Model:            strings.TrimSpace(*model),
+				Effort:           strings.TrimSpace(*effort),
+				Yolo:             *yolo,
+				Headless:         *headless,
+				CustomCmd:        *customCmd,
+				DisableHUD:       *noHUD,
+				IsLocal:          *isLocal,
+				ManualCostUSD:    *costUSD,
+				PowerCmd:         strings.TrimSpace(*powerCmd),
+				ManualWatts:      *manualWatts,
+				KWhRateUSD:       *kwhRate,
+				VLLMMetricsURL:   effMetricsURL,
+				SuiteID:          strings.TrimSpace(*suiteID),
+				SuiteConcurrency: *suiteConc,
+				SkipPower:        skipPower,
+				SkipMetrics:      skipMetrics,
+				SuiteMetricsURL:  suiteMetricsURL,
+				SuiteTelemetry:   &suiteTelemetry,
+				Recipe:           resolvedRecipe,
 			})
 			writeAgentDoneIfActive(task.ID)
 			if err != nil {
@@ -418,9 +418,9 @@ func cmdRun(ctx context.Context, args []string) error {
 				writePaneSummaryIfActive(summary)
 				return err
 			}
+			writePaneTelemetryIfActive(task.ID, suiteTelemetry)
 			summary.RunID = bundle.Meta.ID
 			summary.WallS = bundle.Meta.WallSeconds
-			summary.SuiteMetricsMatched = suiteMetricsMatched
 			if bundle.Meta.Usage != nil {
 				summary.OutputTokens = bundle.Meta.Usage.OutputTokens
 				summary.CostUSD = bundle.Meta.Usage.CostUSD

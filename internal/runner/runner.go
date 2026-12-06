@@ -22,6 +22,25 @@ import (
 	"automagik.si/lmark/internal/tasks"
 )
 
+// SuiteChildTelemetry carries local-only parallel suite coordination telemetry written by a
+// child worker to <suiteDir>/<scene>.telemetry.json for its parent orchestrator.
+// None of these fields are ever persisted into meta.json, <scene>.json, or suite.json.
+type SuiteChildTelemetry struct {
+	SuiteMetricsMatched bool    `json:"suite_metrics_matched"`
+	MetricsURL          string  `json:"metrics_url,omitempty"`
+	MetricsOK           bool    `json:"metrics_ok,omitempty"`
+	MetricsBeforePrompt float64 `json:"metrics_before_prompt,omitempty"`
+	MetricsBeforeGen    float64 `json:"metrics_before_gen,omitempty"`
+	MetricsAfterPrompt  float64 `json:"metrics_after_prompt,omitempty"`
+	MetricsAfterGen     float64 `json:"metrics_after_gen,omitempty"`
+	MetricsStartUnixNS  int64   `json:"metrics_start_unix_ns,omitempty"`
+	MetricsEndUnixNS    int64   `json:"metrics_end_unix_ns,omitempty"`
+	DirectInputTokens   int64   `json:"direct_input_tokens,omitempty"`
+	DirectOutputTokens  int64   `json:"direct_output_tokens,omitempty"`
+	DirectTotalTokens   int64   `json:"direct_total_tokens,omitempty"`
+	UsedMetricsFallback bool    `json:"used_metrics_fallback,omitempty"`
+}
+
 type RunRequest struct {
 	Task             tasks.Task
 	User             string
@@ -39,13 +58,13 @@ type RunRequest struct {
 	ManualWatts      float64
 	KWhRateUSD       float64
 	VLLMMetricsURL   string
-	SuiteID             string
-	SuiteConcurrency    int
-	SkipPower           bool
-	SkipMetrics         bool
-	SuiteMetricsURL     string // optional canonical inferred suite metrics URL from parent orchestrator
-	SuiteMetricsMatched *bool  // optional output set true when child resolved the same local metrics URL as SuiteMetricsURL
-	Recipe              *runstore.RecipeInfo
+	SuiteID          string
+	SuiteConcurrency int
+	SkipPower        bool
+	SkipMetrics      bool
+	SuiteMetricsURL  string               // optional canonical inferred suite metrics URL from parent orchestrator
+	SuiteTelemetry   *SuiteChildTelemetry // optional local-only coordination output for parallel suite parent
+	Recipe           *runstore.RecipeInfo
 }
 
 // runAgent launches the agent inside the HUD; tests replace it to simulate a failing HUD.
@@ -274,14 +293,15 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 	}
 	childMetricsURL := CanonicalMetricsURL(vllmMetricsURL)
 	suiteMetricsMatched := !req.SkipMetrics && endpointIsLocal && childMetricsURL != "" && suiteMetricsURL != "" && childMetricsURL == suiteMetricsURL
-	if req.SuiteMetricsMatched != nil {
-		*req.SuiteMetricsMatched = suiteMetricsMatched
-	}
 	skipChildMetrics := req.SkipMetrics || suiteMetricsMatched
 
-	var vllmBefore vllmSnapshot
-	if !skipChildMetrics {
-		vllmBefore = scrapeVLLMMetrics(vllmMetricsURL)
+	var (
+		vllmBefore     vllmSnapshot
+		metricsStartNS int64
+	)
+	if !skipChildMetrics && childMetricsURL != "" {
+		metricsStartNS = time.Now().UnixNano()
+		vllmBefore = scrapeVLLMMetrics(childMetricsURL)
 	}
 	var energyMon *EnergyMonitor
 	if !req.SkipPower {
@@ -355,12 +375,42 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 	// workspace stats are collected while the workspace is still at the staged path the agent
 	// ran in; the run is published only after its final meta.json is written.
 	energyInfo := energyMon.Stop(res.WallS)
-	var vllmAfter vllmSnapshot
-	if !skipChildMetrics {
-		vllmAfter = scrapeVLLMMetrics(vllmMetricsURL)
+	var (
+		vllmAfter    vllmSnapshot
+		metricsEndNS int64
+	)
+	if !skipChildMetrics && childMetricsURL != "" {
+		vllmAfter = scrapeVLLMMetrics(childMetricsURL)
+		metricsEndNS = time.Now().UnixNano()
 	}
-	usageInfo := CollectUsage(telOpts, res.StartedAt, res.EndedAt, effectiveIsLocal, vllmBefore, vllmAfter, energyInfo)
+	usageInfo, directMeta := collectUsageWithDirectMeta(telOpts, res.StartedAt, res.EndedAt, effectiveIsLocal, vllmBefore, vllmAfter, energyInfo)
 	orchInfo := CollectOrchestration(telOpts, res.StartedAt, res.EndedAt, res.WallS, usageInfo, req.SuiteID, req.SuiteConcurrency)
+
+	if req.SuiteTelemetry != nil {
+		scrapedURL := ""
+		if !skipChildMetrics && childMetricsURL != "" {
+			scrapedURL = childMetricsURL
+		}
+		metricsOK := !skipChildMetrics && scrapedURL != "" &&
+			vllmBefore.ok && vllmAfter.ok &&
+			vllmAfter.promptTokens >= vllmBefore.promptTokens &&
+			vllmAfter.genTokens >= vllmBefore.genTokens
+		*req.SuiteTelemetry = SuiteChildTelemetry{
+			SuiteMetricsMatched: suiteMetricsMatched,
+			MetricsURL:          scrapedURL,
+			MetricsOK:           metricsOK,
+			MetricsBeforePrompt: vllmBefore.promptTokens,
+			MetricsBeforeGen:    vllmBefore.genTokens,
+			MetricsAfterPrompt:  vllmAfter.promptTokens,
+			MetricsAfterGen:     vllmAfter.genTokens,
+			MetricsStartUnixNS:  metricsStartNS,
+			MetricsEndUnixNS:    metricsEndNS,
+			DirectInputTokens:   directMeta.directInputTokens,
+			DirectOutputTokens:  directMeta.directOutputTokens,
+			DirectTotalTokens:   directMeta.directTotalTokens,
+			UsedMetricsFallback: directMeta.usedMetricsFallback,
+		}
+	}
 
 	files, loc, commits := collectWorkspaceStats(workDir)
 	meta.EndedAt = res.EndedAt.UTC()
