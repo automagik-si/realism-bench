@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -283,5 +284,88 @@ func TestLiveChromeStarterE2EAndNegativeControl(t *testing.T) {
 	}
 	if chkRep.Passed {
 		t.Fatalf("negative control FAILED: broken scene should NOT pass overall gate")
+	}
+}
+
+func TestRunRealtimeFPSPassSucceedsOnFirstAttempt(t *testing.T) {
+	var logs []string
+	calls := 0
+	fps, err := runRealtimeFPSPass(context.Background(), 2, time.Millisecond, func(i int) (float64, error) {
+		calls++
+		return 144, nil
+	}, func(s string) { logs = append(logs, s) })
+	if err != nil || fps != 144 || calls != 1 {
+		t.Fatalf("fps=%v err=%v calls=%d, want 144 nil 1", fps, err, calls)
+	}
+	if len(logs) != 0 {
+		t.Fatalf("a clean first attempt must not log warnings, got %q", logs)
+	}
+}
+
+func TestRunRealtimeFPSPassRetriesAfterFailure(t *testing.T) {
+	var logs []string
+	var seen []int
+	fps, err := runRealtimeFPSPass(context.Background(), 2, time.Millisecond, func(i int) (float64, error) {
+		seen = append(seen, i)
+		if i == 1 {
+			return 0, fmt.Errorf("insufficient frames: < 4 (got 1)")
+		}
+		return 60, nil
+	}, func(s string) { logs = append(logs, s) })
+	if err != nil || fps != 60 {
+		t.Fatalf("fps=%v err=%v, want 60 nil", fps, err)
+	}
+	if len(seen) != 2 || seen[0] != 1 || seen[1] != 2 {
+		t.Fatalf("attempt numbers = %v, want [1 2]", seen)
+	}
+	joined := strings.Join(logs, "\n")
+	if !strings.Contains(joined, "attempt 1/2 failed") || !strings.Contains(joined, "insufficient frames: < 4 (got 1)") || !strings.Contains(joined, "retrying") {
+		t.Fatalf("missing retry diagnostics: %q", joined)
+	}
+	if !strings.Contains(joined, "succeeded on attempt 2/2") {
+		t.Fatalf("missing recovery diagnostic: %q", joined)
+	}
+}
+
+func TestRunRealtimeFPSPassLogsFinalFailure(t *testing.T) {
+	var logs []string
+	calls := 0
+	_, err := runRealtimeFPSPass(context.Background(), 2, time.Millisecond, func(i int) (float64, error) {
+		calls++
+		return 0, fmt.Errorf("navigateAndWaitContract: boom %d", i)
+	}, func(s string) { logs = append(logs, s) })
+	if err == nil || !strings.Contains(err.Error(), "boom 2") || calls != 2 {
+		t.Fatalf("err=%v calls=%d, want last error after 2 calls", err, calls)
+	}
+	joined := strings.Join(logs, "\n")
+	if !strings.Contains(joined, "boom 1") || !strings.Contains(joined, "attempt 2/2 failed") || !strings.Contains(joined, "giving up") {
+		t.Fatalf("failure diagnostics missing: %q", joined)
+	}
+}
+
+func TestRunRealtimeFPSPassHonoursContextCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	var logs []string
+	calls := 0
+	start := time.Now()
+	_, err := runRealtimeFPSPass(ctx, 2, time.Hour, func(i int) (float64, error) {
+		calls++
+		cancel()
+		return 0, fmt.Errorf("chrome launch: gone")
+	}, func(s string) { logs = append(logs, s) })
+	if time.Since(start) > 10*time.Second {
+		t.Fatalf("cancelled pass waited out the cooldown")
+	}
+	if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "chrome launch: gone") || calls != 1 {
+		t.Fatalf("err=%v calls=%d, want context.Canceled wrapping the attempt error after 1 call", err, calls)
+	}
+	if !strings.Contains(strings.Join(logs, "\n"), "cancelled") {
+		t.Fatalf("cancellation not logged: %q", logs)
+	}
+
+	// An already-cancelled context never starts an attempt.
+	calls = 0
+	if _, err := runRealtimeFPSPass(ctx, 2, time.Millisecond, func(int) (float64, error) { calls++; return 1, nil }, nil); !errors.Is(err, context.Canceled) || calls != 0 {
+		t.Fatalf("pre-cancelled: err=%v calls=%d", err, calls)
 	}
 }

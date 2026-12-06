@@ -31,6 +31,11 @@ import (
 
 // Main executes the CLI with the given binary display name ("realism-bench" or "lmark") and version.
 func Main(binName, version string, args []string) {
+	if cmd, blocked := activeRunBlockedCommand(args, os.Getenv); blocked {
+		fmt.Fprintf(os.Stderr, "%s: %s is not available inside an active benchmark run; only the authoring commands `%s shot` and `%s check` (plus --help and --version) are allowed while the agent is working\n",
+			binName, cmd, binName, binName)
+		os.Exit(2)
+	}
 	if len(args) < 2 {
 		handleErr(binName, runWizard(context.Background(), binName))
 		return
@@ -69,6 +74,42 @@ func Main(binName, version string, args []string) {
 		printUsage(binName)
 		os.Exit(2)
 	}
+}
+
+// activeRunEnvVars mark a process launched by the runner as a benchmark agent (or one of its
+// children). The runner sets all of them; any one is enough.
+var activeRunEnvVars = []string{"REALISM_BENCH_ACTIVE_RUN", "REALISM_BENCH_RUN_ID", "LMARK_RUN_ID"}
+
+// activeRunAllowedCommands are the only commands an agent may run during its own benchmark run:
+// the authoring tools plus help and version.
+var activeRunAllowedCommands = map[string]bool{
+	"shot": true, "check": true,
+	"-h": true, "--help": true, "help": true,
+	"-v": true, "--version": true, "version": true,
+}
+
+// activeRunBlockedCommand reports whether args must be refused because the process runs inside an
+// active benchmark run, and names the refused command. Inside a run only shot, check, help and
+// version are allowed: judging, evaluating, submitting, serving or starting runs would let the
+// agent grade or publish its own work. The no-argument wizard is refused too.
+func activeRunBlockedCommand(args []string, getenv func(string) string) (string, bool) {
+	active := false
+	for _, key := range activeRunEnvVars {
+		if strings.TrimSpace(getenv(key)) != "" {
+			active = true
+			break
+		}
+	}
+	if !active {
+		return "", false
+	}
+	if len(args) < 2 {
+		return "the interactive wizard", true
+	}
+	if activeRunAllowedCommands[args[1]] {
+		return "", false
+	}
+	return fmt.Sprintf("%q", args[1]), true
 }
 
 func printUsage(binName string) {
@@ -443,6 +484,9 @@ func cmdRun(ctx context.Context, args []string) error {
 
 			if shouldSubmit {
 				fmt.Printf("▶ Auto-submitting %s to %s…\n", bundle.Meta.ID, cfg.CloudURL)
+				// A run's auto-submit never carries a judge report: judging is a separate,
+				// independent step (`judge --submit`), never something from the authoring phase.
+				bundle.Judge = nil
 				res, err := client.Submit(cfg.CloudURL, cfg.CloudToken, bundle)
 				if err != nil {
 					if *autoSubmit {
@@ -506,6 +550,12 @@ func cmdEval(ctx context.Context, args []string) error {
 	return nil
 }
 
+// stdinIsTTY reports whether stdin is an interactive terminal. Tests replace it.
+var stdinIsTTY = func() bool {
+	st, err := os.Stdin.Stat()
+	return err == nil && st.Mode()&os.ModeCharDevice != 0
+}
+
 func cmdJudge(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("judge", flag.ExitOnError)
 	harnessID := fs.String("harness", "", "judge agent harness (agy, claude, codex, omp, dsh, custom)")
@@ -521,6 +571,10 @@ func cmdJudge(ctx context.Context, args []string) error {
 	posArgs, flagArgs := splitPositionalAndFlags(fs, args)
 	if err := fs.Parse(flagArgs); err != nil {
 		return err
+	}
+	// The harness picker needs a terminal; without one it would block forever on stdin.
+	if strings.TrimSpace(*harnessID) == "" && *customCmd == "" && !stdinIsTTY() {
+		return errors.New("judge requires --harness <name> (or --cmd) in non-interactive mode")
 	}
 	var runID string
 	if len(posArgs) > 0 {

@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -159,6 +160,7 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 		res = hud.Result{ExitCode: 0, StartedAt: t0, EndedAt: t1, WallS: t1.Sub(t0).Seconds()}
 	} else {
 		env := []string{
+			"REALISM_BENCH_ACTIVE_RUN=1",
 			"REALISM_BENCH_RUN_ID=" + runID,
 			"REALISM_BENCH_PROMPT_FILE=" + promptFile,
 			"REALISM_BENCH_PROMPT=" + req.Task.Prompt,
@@ -189,8 +191,17 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 		})
 		if err != nil {
 			_ = energyMon.Stop(0)
+			// Even a failed agent run leaves a run directory that eval or submit can load later.
+			_, _ = quarantineAgentEscapeArtifacts(runDir)
 			return runstore.RunBundle{}, err
 		}
+	}
+
+	// Anything the agent wrote into the run directory outside workspace/ (a forged judge.json,
+	// eval.json, showcase.mp4, ...) is moved aside before any metadata is recorded.
+	if _, err := quarantineAgentEscapeArtifacts(runDir); err != nil {
+		_ = energyMon.Stop(0)
+		return runstore.RunBundle{}, fmt.Errorf("quarantine agent artifacts: %w", err)
 	}
 
 	energyInfo := energyMon.Stop(res.WallS)
@@ -215,6 +226,107 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 		return runstore.RunBundle{}, err
 	}
 	return runstore.RunBundle{Meta: meta, Dir: runDir}, nil
+}
+
+// quarantineDirName is the run-directory folder that holds anything an agent wrote outside its
+// workspace. store.Load never reads it, so forged reports there are inert but kept as evidence.
+const quarantineDirName = ".quarantine"
+
+// runScaffoldDirs are the directories store.NewRunDir creates before the agent starts; they stay
+// in place while they are still empty real directories, because then the agent left them alone.
+var runScaffoldDirs = map[string]bool{"screenshots": true, "offrail": true, "segments": true}
+
+// quarantineAgentEscapeArtifacts moves every entry directly inside runDir other than workspace/
+// (a real directory), meta.json (a regular file) and .quarantine/ into runDir/.quarantine/, so a
+// judge.json, eval.json, media file or symlink that the agent planted from its workspace is never
+// loaded as part of the run. Nothing is deleted. A .quarantine that is not a real directory (e.g.
+// a planted symlink) is itself moved inside a fresh one. It returns the sorted names it moved.
+func quarantineAgentEscapeArtifacts(runDir string) ([]string, error) {
+	entries, err := os.ReadDir(runDir)
+	if err != nil {
+		return nil, err
+	}
+	qDir := filepath.Join(runDir, quarantineDirName)
+	var moved []string
+	ensureQuarantine := func() error {
+		st, err := os.Lstat(qDir)
+		if err == nil && st.IsDir() {
+			return nil
+		}
+		if err == nil {
+			// A non-directory or symlink named .quarantine: move it aside, then into a real one.
+			tmp := filepath.Join(runDir, fmt.Sprintf("%s.forged-%d", quarantineDirName, time.Now().UnixNano()))
+			if rerr := os.Rename(qDir, tmp); rerr != nil {
+				return rerr
+			}
+			if merr := os.Mkdir(qDir, 0o700); merr != nil {
+				return merr
+			}
+			if rerr := os.Rename(tmp, filepath.Join(qDir, quarantineDirName)); rerr != nil {
+				return rerr
+			}
+			moved = append(moved, quarantineDirName)
+			return nil
+		}
+		if !os.IsNotExist(err) {
+			return err
+		}
+		return os.Mkdir(qDir, 0o700)
+	}
+	for _, e := range entries {
+		name := e.Name()
+		full := filepath.Join(runDir, name)
+		// workspace/ and meta.json stay only as what the runner made: a real directory and a
+		// regular file. A symlink in their place would redirect later writes out of the run.
+		if name == "workspace" || name == "meta.json" {
+			if st, err := os.Lstat(full); err == nil && ((name == "workspace" && st.IsDir()) || (name == "meta.json" && st.Mode().IsRegular())) {
+				continue
+			}
+		}
+		if name == quarantineDirName {
+			if st, err := os.Lstat(full); err == nil && !st.IsDir() {
+				if err := ensureQuarantine(); err != nil {
+					return moved, err
+				}
+			}
+			continue
+		}
+		if runScaffoldDirs[name] && isEmptyRealDir(full) {
+			continue
+		}
+		if err := ensureQuarantine(); err != nil {
+			return moved, err
+		}
+		dst := filepath.Join(qDir, name)
+		if _, err := os.Lstat(dst); err == nil {
+			dst = filepath.Join(qDir, fmt.Sprintf("%s.%d", name, time.Now().UnixNano()))
+		}
+		if err := os.Rename(full, dst); err != nil {
+			return moved, err
+		}
+		moved = append(moved, name)
+	}
+	sort.Strings(moved)
+	if len(moved) > 0 {
+		fmt.Fprintf(os.Stderr, "WARN: agent wrote outside its workspace; moved %s into %s (not loaded as part of the run)\n",
+			strings.Join(moved, ", "), qDir)
+	}
+	return moved, nil
+}
+
+// isEmptyRealDir reports whether path is a directory (not a symlink to one) with no entries.
+func isEmptyRealDir(path string) bool {
+	st, err := os.Lstat(path)
+	if err != nil || !st.IsDir() {
+		return false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	names, err := f.Readdirnames(1)
+	return len(names) == 0 && err == io.EOF
 }
 
 func DetectHardware() runstore.HardwareInfo {

@@ -1,0 +1,91 @@
+package cli
+
+import (
+	"context"
+	"os"
+	"strings"
+	"testing"
+	"time"
+)
+
+func envFrom(m map[string]string) func(string) string {
+	return func(k string) string { return m[k] }
+}
+
+func TestActiveRunBlockedCommand(t *testing.T) {
+	activeEnvs := map[string]map[string]string{
+		"REALISM_BENCH_ACTIVE_RUN": {"REALISM_BENCH_ACTIVE_RUN": "1"},
+		"REALISM_BENCH_RUN_ID":     {"REALISM_BENCH_RUN_ID": "r-rain-window/20261205-120000_claude_x"},
+		"LMARK_RUN_ID":             {"LMARK_RUN_ID": "r-rain-window/20261205-120000_claude_x"},
+	}
+	blocked := []string{"judge", "submit", "run", "eval", "serve", "view", "list", "ls", "login", "config", "frobnicate"}
+	allowed := []string{"shot", "check", "-h", "--help", "help", "-v", "--version", "version"}
+
+	for envName, env := range activeEnvs {
+		getenv := envFrom(env)
+		for _, cmd := range blocked {
+			name, ok := activeRunBlockedCommand([]string{"realism-bench", cmd, "some-run"}, getenv)
+			if !ok || !strings.Contains(name, cmd) {
+				t.Errorf("%s: %q not blocked (name=%q ok=%v)", envName, cmd, name, ok)
+			}
+		}
+		if name, ok := activeRunBlockedCommand([]string{"realism-bench"}, getenv); !ok || !strings.Contains(name, "wizard") {
+			t.Errorf("%s: wizard not blocked (name=%q ok=%v)", envName, name, ok)
+		}
+		for _, cmd := range allowed {
+			if name, ok := activeRunBlockedCommand([]string{"realism-bench", cmd}, getenv); ok {
+				t.Errorf("%s: %q blocked as %q, want allowed", envName, cmd, name)
+			}
+		}
+	}
+}
+
+func TestActiveRunBlockedCommandInactiveEnv(t *testing.T) {
+	for _, env := range []map[string]string{
+		{},
+		{"REALISM_BENCH_ACTIVE_RUN": "  ", "REALISM_BENCH_RUN_ID": "", "LMARK_RUN_ID": "\t"},
+	} {
+		getenv := envFrom(env)
+		for _, cmd := range []string{"judge", "run", "eval", "submit", "serve", "view", "list", "shot", "check"} {
+			if name, ok := activeRunBlockedCommand([]string{"lmark", cmd}, getenv); ok {
+				t.Errorf("env %v: %q blocked as %q outside an active run", env, cmd, name)
+			}
+		}
+		if _, ok := activeRunBlockedCommand([]string{"lmark"}, getenv); ok {
+			t.Errorf("env %v: wizard blocked outside an active run", env)
+		}
+	}
+}
+
+func TestCmdJudgeNonInteractiveRequiresHarness(t *testing.T) {
+	orig := stdinIsTTY
+	stdinIsTTY = func() bool { return false }
+	defer func() { stdinIsTTY = orig }()
+	t.Setenv("HOME", t.TempDir())
+
+	done := make(chan error, 1)
+	go func() { done <- cmdJudge(context.Background(), []string{"some-run"}) }()
+	select {
+	case err := <-done:
+		if err == nil || err.Error() != "judge requires --harness <name> (or --cmd) in non-interactive mode" {
+			t.Fatalf("err = %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("cmdJudge blocked without a TTY")
+	}
+}
+
+func TestStdinIsTTYFalseForPipe(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+	orig := os.Stdin
+	os.Stdin = r
+	defer func() { os.Stdin = orig }()
+	if stdinIsTTY() {
+		t.Fatal("a pipe on stdin reported as a TTY")
+	}
+}

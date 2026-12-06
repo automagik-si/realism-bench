@@ -2924,6 +2924,22 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 	meta = runstore.SanitizeMetaForPublic(meta)
 	meta.PublicID = "" // only the server pins a public alias
 
+	// Validate an attached judge report before anything touches disk, so a malformed or
+	// self-judging report is refused without leaving an orphan run directory.
+	var judge *runstore.JudgeReport
+	if judgeRaw := r.FormValue("judge"); judgeRaw != "" {
+		var jr runstore.JudgeReport
+		if err := json.Unmarshal([]byte(judgeRaw), &jr); err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid judge JSON: "+err.Error())
+			return
+		}
+		if err := validateJudgeReport(jr, meta); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		judge = &jr
+	}
+
 	runID, dir, err := s.opts.Store.NewRunDir(meta.Task, meta.Harness, meta.Model)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -2941,12 +2957,9 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 			_ = s.opts.Store.SaveEval(dir, ev)
 		}
 	}
-	if judgeRaw := r.FormValue("judge"); judgeRaw != "" {
-		var jr runstore.JudgeReport
-		if json.Unmarshal([]byte(judgeRaw), &jr) == nil {
-			jr.RunID = runID
-			_ = s.opts.Store.SaveJudge(dir, jr)
-		}
+	if judge != nil {
+		judge.RunID = runID
+		_ = s.opts.Store.SaveJudge(dir, *judge)
 	}
 	if f, _, err := r.FormFile("video"); err == nil {
 		defer f.Close()
@@ -2979,6 +2992,67 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 		"url":            "/runs/" + runID,
 		"chunked_upload": true,
 	})
+}
+
+// judgeEffortSuffixes are reasoning-effort or speed suffixes that name the same weights.
+var judgeEffortSuffixes = []string{"-xhigh", "-medium", "-high", "-fast", "-low", "-max"}
+
+// judgeModelKeys returns the comparable identities of a model route: its lowercased canonical
+// name and its leaf segment (after the last "/"), each with effort suffixes stripped. It returns
+// nil for an empty or "default" route, which names no particular model.
+func judgeModelKeys(model string) []string {
+	canon := strings.ToLower(runstore.CanonicalModel(model, nil, false))
+	if canon == "" || canon == "default" {
+		return nil
+	}
+	strip := func(v string) string {
+		for changed := true; changed; {
+			changed = false
+			for _, suf := range judgeEffortSuffixes {
+				if len(v) > len(suf) && strings.HasSuffix(v, suf) {
+					v = strings.TrimSuffix(v, suf)
+					changed = true
+				}
+			}
+		}
+		return v
+	}
+	leaf := canon
+	if i := strings.LastIndex(canon, "/"); i >= 0 {
+		leaf = canon[i+1:]
+	}
+	return []string{strip(canon), strip(leaf)}
+}
+
+// validateJudgeReport checks a judge report before it is stored against a run: overall must be a
+// finite score in [0, 100], judge_model must be named, and the judge must not be the model that
+// produced the run (compared on canonical name and leaf, ignoring case and effort suffixes).
+// judge_harness stays optional.
+func validateJudgeReport(jr runstore.JudgeReport, meta runstore.RunMeta) error {
+	if math.IsNaN(jr.Overall) || math.IsInf(jr.Overall, 0) || jr.Overall < 0 || jr.Overall > 100 {
+		return fmt.Errorf("judge report overall must be a number in [0, 100]")
+	}
+	if strings.TrimSpace(jr.JudgeModel) == "" {
+		return fmt.Errorf("judge report must include judge_model")
+	}
+	judgeKeys := judgeModelKeys(jr.JudgeModel)
+	runKeys := map[string]bool{}
+	add := func(keys []string) {
+		for _, k := range keys {
+			runKeys[k] = true
+		}
+	}
+	add(judgeModelKeys(meta.PublicModel()))
+	add(judgeModelKeys(meta.Model))
+	if meta.Recipe != nil && strings.TrimSpace(meta.Recipe.Model) != "" {
+		add(judgeModelKeys(meta.Recipe.Model))
+	}
+	for _, k := range judgeKeys {
+		if runKeys[k] {
+			return fmt.Errorf("judge model must be independent from evaluated model")
+		}
+	}
+	return nil
 }
 
 func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
@@ -3057,8 +3131,8 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, "invalid judge JSON: "+err.Error())
 			return
 		}
-		if jr.Overall < 0 || jr.Overall > 100 || (strings.TrimSpace(jr.JudgeHarness) == "" && strings.TrimSpace(jr.JudgeModel) == "") {
-			writeErr(w, http.StatusBadRequest, "judge report must include judge_harness or judge_model and overall in [0, 100]")
+		if err := validateJudgeReport(jr, b.Meta); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		if strings.TrimSpace(jr.Summary) == "" && len(jr.Criteria) == 0 && jr.Overall == 0 {

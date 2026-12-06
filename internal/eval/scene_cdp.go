@@ -678,11 +678,17 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 		if opts.VideoSeconds > 0 && float64(opts.VideoSeconds) < fpsDur {
 			fpsDur = float64(opts.VideoSeconds)
 		}
-		if fpsSess, ferr := launchSceneChrome(ctx, capW, capH, true); ferr == nil {
-			measureSceneRealtimeFPS(ctx, fpsSess.cdp, baseURL, rep.EvalSeed, task, fpsDur, pol, &rep)
+		_, _ = runRealtimeFPSPass(ctx, 2, 400*time.Millisecond, func(int) (float64, error) {
+			fpsSess, ferr := launchSceneChrome(ctx, capW, capH, true)
+			if ferr != nil {
+				return 0, fmt.Errorf("chrome launch: %w", ferr)
+			}
+			defer fpsSess.Close()
+			merr := measureSceneRealtimeFPS(ctx, fpsSess.cdp, baseURL, rep.EvalSeed, task, fpsDur, pol, &rep)
+			// Runtime hook hits and disallowed requests count from every attempt, failed or not.
 			collectSessionTelemetry(fpsSess.cdp, &rep)
-			fpsSess.Close()
-		}
+			return rep.AvgFPS, merr
+		}, logStep)
 	}
 
 	// If any runtime hook or disallowed request triggered, ZeroAssetOK becomes false
@@ -1183,10 +1189,10 @@ func measureSceneRealtimeFPS(
 	durS float64,
 	pol Policy,
 	rep *runstore.EvalReport,
-) {
+) error {
 	seedURL := joinQuery(baseURL, fmt.Sprintf("?bench=1&seed=%d", evalSeed))
 	if _, gpu, err := navigateAndWaitContract(cdp, seedURL, 15*time.Second); err != nil {
-		return
+		return fmt.Errorf("navigateAndWaitContract: %w", err)
 	} else if rep.GPUAdapter == "" && gpu != "" {
 		rep.GPUAdapter = gpu
 		rep.SoftwareGL = isSoftwareRenderer(gpu)
@@ -1199,24 +1205,31 @@ func measureSceneRealtimeFPS(
 		}
 	}
 
-	// Install uninterrupted rAF frame sampler & play(0)
-	_ = cdp.evalJSONTimeout(`(() => {
+	// Install uninterrupted rAF frame sampler & play(0). A scene whose info() omits a boolean
+	// "playing" is treated as playing until its clock reaches the end, and the sampler stops
+	// after the duration plus 8.5s so such a scene never records forever.
+	if err := cdp.evalJSONTimeout(fmt.Sprintf(`(() => {
 		const a = window.realismBench || window.lmark;
+		const durS = %g;
+		const stopAt = performance.now() + (durS * 1000) + 8500;
 		window.__rbFps = [];
 		a.setMode('rail');
 		a.play(0);
 		let prev = performance.now();
 		function tick(now) {
-			const info = a.info();
-			window.__rbFps.push([now - prev, info.timeS, now]);
+			const info = a.info() || {};
+			const isPlaying = (typeof info.playing === "boolean") ? info.playing : (Number(info.timeS) < durS - 0.02);
+			window.__rbFps.push([now - prev, Number(info.timeS), now]);
 			prev = now;
-			if (info.playing && window.__rbFps.length < 12000) {
+			if (isPlaying && now < stopAt && window.__rbFps.length < 12000) {
 				requestAnimationFrame(tick);
 			}
 		}
 		requestAnimationFrame(tick);
 		return true;
-	})()`, nil, 5*time.Second)
+	})()`, durS), nil, 5*time.Second); err != nil {
+		return fmt.Errorf("install rAF sampler / play(): %w", err)
+	}
 
 	// Sleep uninterrupted for the full target duration (zero CDP interference on the main thread!)
 	sleepDur := time.Duration(durS*1000+250) * time.Millisecond
@@ -1234,7 +1247,7 @@ func measureSceneRealtimeFPS(
 			Playing bool    `json:"playing"`
 			TimeS   float64 `json:"timeS"`
 		}
-		if err := cdp.evalJSONTimeout(`(() => { const i = (window.realismBench || window.lmark).info(); return { playing: i.playing, timeS: i.timeS }; })()`, &state, 3*time.Second); err == nil {
+		if err := cdp.evalJSONTimeout(fmt.Sprintf(`(() => { const i = (window.realismBench || window.lmark).info() || {}; const t = Number(i.timeS); return { playing: (typeof i.playing === "boolean") ? i.playing : (t < %g - 0.02), timeS: Number.isFinite(t) ? t : 0 }; })()`, durS), &state, 3*time.Second); err == nil {
 			if !state.Playing || state.TimeS >= durS-0.02 {
 				break
 			}
@@ -1244,9 +1257,11 @@ func measureSceneRealtimeFPS(
 	_ = cdp.evalJSONTimeout(`(window.realismBench || window.lmark).pause()`, nil, 3*time.Second)
 
 	var samples [][3]float64 // [dtMs, simT, wallMs]
-	_ = cdp.evalJSONTimeout(`window.__rbFps || []`, &samples, 5*time.Second)
+	if err := cdp.evalJSONTimeout(`(window.__rbFps || []).map(s => s.map(v => Number.isFinite(v) ? v : 0))`, &samples, 5*time.Second); err != nil {
+		return fmt.Errorf("read rAF samples: %w", err)
+	}
 	if len(samples) < 4 {
-		return
+		return fmt.Errorf("insufficient frames: < 4 (got %d)", len(samples))
 	}
 	samples = samples[2:] // skip initial startup frames
 
@@ -1330,6 +1345,52 @@ func measureSceneRealtimeFPS(
 		}
 	}
 	rep.Realtime = boolPtr(allRealtime)
+	return nil
+}
+
+// runRealtimeFPSPass runs the uncapped real-time FPS measurement up to attempts times, waiting
+// cooldown between attempts and stopping early when ctx is done. Every failed attempt and every
+// retry is reported through logStep; it returns the first successful attempt's FPS or the last
+// error. attemptFn receives the 1-based attempt number.
+func runRealtimeFPSPass(ctx context.Context, attempts int, cooldown time.Duration, attemptFn func(int) (float64, error), logStep func(string)) (float64, error) {
+	if attempts < 1 {
+		attempts = 1
+	}
+	if logStep == nil {
+		logStep = func(string) {}
+	}
+	var lastErr error
+	for i := 1; i <= attempts; i++ {
+		if err := ctx.Err(); err != nil {
+			logStep(fmt.Sprintf("WARN: real-time FPS pass stopped before attempt %d/%d: %v", i, attempts, err))
+			if lastErr != nil {
+				return 0, fmt.Errorf("%w (last attempt error: %v)", err, lastErr)
+			}
+			return 0, err
+		}
+		fps, err := attemptFn(i)
+		if err == nil {
+			if i > 1 {
+				logStep(fmt.Sprintf("real-time FPS pass succeeded on attempt %d/%d (%.1f fps)", i, attempts, fps))
+			}
+			return fps, nil
+		}
+		lastErr = err
+		if i == attempts {
+			logStep(fmt.Sprintf("WARN: real-time FPS attempt %d/%d failed: %v; giving up, FPS left unmeasured", i, attempts, err))
+			break
+		}
+		logStep(fmt.Sprintf("WARN: real-time FPS attempt %d/%d failed: %v; retrying in %s", i, attempts, err, cooldown))
+		timer := time.NewTimer(cooldown)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			logStep(fmt.Sprintf("WARN: real-time FPS retry cancelled: %v", ctx.Err()))
+			return 0, fmt.Errorf("%w (last attempt error: %v)", ctx.Err(), lastErr)
+		case <-timer.C:
+		}
+	}
+	return 0, lastErr
 }
 
 func collectSessionTelemetry(cdp *cdpClient, rep *runstore.EvalReport) {

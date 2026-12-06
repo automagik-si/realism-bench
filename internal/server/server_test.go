@@ -3011,3 +3011,147 @@ func TestMediaMalformedPathsAre404OnFirstResponse(t *testing.T) {
 		}
 	}
 }
+
+// countRunDirs returns how many run directories exist under the store's runs/ tree.
+func countRunDirs(t *testing.T, st *runstore.Store) int {
+	t.Helper()
+	n := 0
+	tasks, err := os.ReadDir(st.RunsDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, td := range tasks {
+		if !td.IsDir() {
+			continue
+		}
+		runs, err := os.ReadDir(filepath.Join(st.RunsDir(), td.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, rd := range runs {
+			if rd.IsDir() {
+				n++
+			}
+		}
+	}
+	return n
+}
+
+func TestPatchJudgeRejectsSelfJudgingAndInvalidReports(t *testing.T) {
+	st, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	qwen := seedRun(t, st, "r-rain-window", "demo", "omp", "Qwen/Qwen4-35B-A3B", 60, 80)
+	opus := seedRun(t, st, "r-glass-counter", "demo", "claude", "claude-opus-5-5", 60, 80)
+	srv := server.New(server.Options{Store: st, AllowSubmit: true})
+	defer srv.Close()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	patch := func(runID, body string) (int, []byte) {
+		return httpDo(t, http.MethodPatch, ts.URL+"/api/v1/submissions/"+runID+"/judge", body)
+	}
+	cases := []struct {
+		name, runID, body, wantErr string
+	}{
+		{"exact self judge", qwen.Meta.ID, `{"judge_harness":"omp","judge_model":"Qwen/Qwen4-35B-A3B","overall":90,"summary":"great"}`, "independent"},
+		{"leaf self judge", qwen.Meta.ID, `{"judge_harness":"omp","judge_model":"qwen4-35b-a3b","overall":90,"summary":"great"}`, "independent"},
+		{"host-prefixed self judge", qwen.Meta.ID, `{"judge_model":"privatehost/Qwen/Qwen4-35B-A3B","overall":90,"summary":"great"}`, "independent"},
+		{"effort suffix self judge", opus.Meta.ID, `{"judge_harness":"claude","judge_model":"claude-opus-5-5-high","overall":90,"summary":"great"}`, "independent"},
+		{"NaN overall", qwen.Meta.ID, `{"judge_model":"claude-opus-5-5","overall":NaN,"summary":"x"}`, "invalid judge JSON"},
+		{"negative overall", qwen.Meta.ID, `{"judge_model":"claude-opus-5-5","overall":-1,"summary":"x"}`, "[0, 100]"},
+		{"overall above 100", qwen.Meta.ID, `{"judge_model":"claude-opus-5-5","overall":100.5,"summary":"x"}`, "[0, 100]"},
+		{"empty judge_model", qwen.Meta.ID, `{"judge_harness":"claude","judge_model":"  ","overall":70,"summary":"x"}`, "judge_model"},
+	}
+	for _, tc := range cases {
+		code, body := patch(tc.runID, tc.body)
+		if code != http.StatusBadRequest || !strings.Contains(string(body), tc.wantErr) {
+			t.Errorf("%s: status=%d body=%s, want 400 containing %q", tc.name, code, body, tc.wantErr)
+		}
+	}
+	// Rejections leave the seeded judge report untouched.
+	if b, err := st.Load(qwen.Meta.ID); err != nil || b.Judge == nil || b.Judge.JudgeModel != "opus" {
+		t.Fatalf("rejected PATCH changed stored judge: err=%v judge=%+v", err, b.Judge)
+	}
+
+	code, body := patch(qwen.Meta.ID, `{"judge_harness":"claude","judge_model":"claude-opus-5-5","overall":72,"summary":"independent"}`)
+	if code != http.StatusOK {
+		t.Fatalf("independent judge: status=%d body=%s", code, body)
+	}
+	if b, err := st.Load(qwen.Meta.ID); err != nil || b.Judge == nil || b.Judge.JudgeModel != "claude-opus-5-5" || b.Judge.Overall != 72 {
+		t.Fatalf("independent judge not stored: err=%v judge=%+v", err, b.Judge)
+	}
+}
+
+func TestSubmitValidatesJudgeBeforeCreatingRun(t *testing.T) {
+	st, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := server.New(server.Options{Store: st, AllowSubmit: true})
+	defer srv.Close()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	meta := runstore.RunMeta{
+		Task:         "r-rain-window",
+		SuiteVersion: "2.0",
+		User:         "demo",
+		Harness:      "omp",
+		Model:        "Qwen/Qwen4-35B-A3B",
+		StartedAt:    time.Now().UTC(),
+	}
+	mb, _ := json.Marshal(meta)
+	post := func(judge string) (int, string) {
+		t.Helper()
+		var body bytes.Buffer
+		mw := multipart.NewWriter(&body)
+		_ = mw.WriteField("meta", string(mb))
+		if judge != "" {
+			_ = mw.WriteField("judge", judge)
+		}
+		_ = mw.Close()
+		resp, err := http.Post(ts.URL+"/api/v1/submissions", mw.FormDataContentType(), &body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var buf bytes.Buffer
+		_, _ = buf.ReadFrom(resp.Body)
+		return resp.StatusCode, buf.String()
+	}
+
+	for name, judge := range map[string]string{
+		"malformed JSON": `{"judge_model": "claude-opus-5-5", "overall": `,
+		"self judge":     `{"judge_harness":"omp","judge_model":"qwen4-35b-a3b","overall":95,"summary":"mine"}`,
+		"empty model":    `{"judge_harness":"claude","overall":70,"summary":"x"}`,
+		"out of range":   `{"judge_model":"claude-opus-5-5","overall":101,"summary":"x"}`,
+	} {
+		code, body := post(judge)
+		if code != http.StatusBadRequest {
+			t.Errorf("%s: status=%d body=%s, want 400", name, code, body)
+		}
+		if n := countRunDirs(t, st); n != 0 {
+			t.Fatalf("%s: rejected submission left %d run directories on disk", name, n)
+		}
+	}
+
+	code, body := post(`{"judge_harness":"claude","judge_model":"claude-opus-5-5","overall":72,"summary":"independent"}`)
+	if code != http.StatusCreated {
+		t.Fatalf("independent judge submit: status=%d body=%s", code, body)
+	}
+	var sub struct {
+		RunID string `json:"run_id"`
+	}
+	if err := json.Unmarshal([]byte(body), &sub); err != nil || sub.RunID == "" {
+		t.Fatalf("submit response %s: %v", body, err)
+	}
+	if n := countRunDirs(t, st); n != 1 {
+		t.Fatalf("accepted submission created %d run directories, want 1", n)
+	}
+	b, err := st.Load(sub.RunID)
+	if err != nil || b.Judge == nil || b.Judge.JudgeModel != "claude-opus-5-5" || b.Judge.RunID != sub.RunID {
+		t.Fatalf("stored judge: err=%v judge=%+v", err, b.Judge)
+	}
+}
