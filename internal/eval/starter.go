@@ -3,6 +3,7 @@ package eval
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -251,13 +252,40 @@ func isSceneSourceOrAssetExt(name string) bool {
 	}
 }
 
+// hashRegularFileInRootBounded nonblockingly opens name inside cur (refusing symlinks and
+// FIFOs), verifies regular-file + inode identity against st, and returns its canonical
+// "sha256:<lower-hex>" content digest when the file size is within maxBytes.
+func hashRegularFileInRootBounded(cur *os.Root, name string, st os.FileInfo, maxBytes int64) (string, bool) {
+	if cur == nil || st == nil || st.Size() < 0 || st.Size() > maxBytes {
+		return "", false
+	}
+	f, fst, _, err := tasks.OpenRegularFileNonBlockInRoot(cur, name)
+	if err != nil {
+		return "", false
+	}
+	defer f.Close()
+	if !fst.Mode().IsRegular() || !os.SameFile(st, fst) || fst.Size() < 0 || fst.Size() > maxBytes {
+		return "", false
+	}
+	h := sha256.New()
+	lr := &io.LimitedReader{R: f, N: maxBytes + 1}
+	if _, err := io.Copy(h, lr); err != nil {
+		return "", false
+	}
+	if lr.N <= 0 {
+		return "", false
+	}
+	return "sha256:" + hex.EncodeToString(h.Sum(nil)), true
+}
+
 // isNodeDiagnosticArtifactInRoot safely opens a regular non-symlink file inside cur using a
 // nonblocking no-follow open, re-validates regular-file + inode identity to prevent TOCTOU
-// swaps, peeks the first 64 bytes for either a JSON object prefix or a V8 `--prof` log header
-// (`v8-version,`), reads bounded bytes, and reports whether its content strictly matches a
-// Node v22 / V8 diagnostic JSON schema or V8 `--prof` CSV tick log format.
+// swaps, peeks the first 64 bytes to classify either a V8 `--prof` / `--log-*` log header
+// (`v8-version,`, streaming up to MaxV8ProfileLogBytes = 256 MiB in O(1) memory) or a JSON
+// object prefix (bounded to MaxNodeDiagnosticBytes = 32 MiB), and reports whether its content
+// strictly matches a supported Node v22 / V8 diagnostic format.
 func isNodeDiagnosticArtifactInRoot(cur *os.Root, name string, st os.FileInfo) bool {
-	if cur == nil || st == nil || st.Size() <= 2 || st.Size() > harness.MaxNodeDiagnosticBytes {
+	if cur == nil || st == nil || st.Size() <= 2 || st.Size() > harness.MaxV8ProfileLogBytes {
 		return false
 	}
 	f, fst, _, err := tasks.OpenRegularFileNonBlockInRoot(cur, name)
@@ -268,7 +296,7 @@ func isNodeDiagnosticArtifactInRoot(cur *os.Root, name string, st os.FileInfo) b
 	if !fst.Mode().IsRegular() || !os.SameFile(st, fst) {
 		return false
 	}
-	if fst.Size() <= 2 || fst.Size() > harness.MaxNodeDiagnosticBytes {
+	if fst.Size() <= 2 || fst.Size() > harness.MaxV8ProfileLogBytes {
 		return false
 	}
 
@@ -282,7 +310,7 @@ func isNodeDiagnosticArtifactInRoot(cur *os.Root, name string, st os.FileInfo) b
 		if errors.Is(rerr, io.EOF) || errors.Is(rerr, io.ErrUnexpectedEOF) {
 			return harness.IsValidV8ProfileLogReader(bytes.NewReader(head))
 		}
-		remainingLimit := int64(harness.MaxNodeDiagnosticBytes) - int64(len(head)) + 1
+		remainingLimit := int64(harness.MaxV8ProfileLogBytes) - int64(len(head)) + 1
 		return harness.IsValidV8ProfileLogReader(io.MultiReader(bytes.NewReader(head), io.LimitReader(f, remainingLimit)))
 	}
 
@@ -295,6 +323,9 @@ func isNodeDiagnosticArtifactInRoot(cur *os.Root, name string, st os.FileInfo) b
 		break
 	}
 	if firstNonWS != '{' {
+		return false
+	}
+	if fst.Size() > harness.MaxNodeDiagnosticBytes {
 		return false
 	}
 	if errors.Is(rerr, io.EOF) || errors.Is(rerr, io.ErrUnexpectedEOF) {
@@ -318,10 +349,11 @@ func isNodeDiagnosticArtifactInRoot(cur *os.Root, name string, st os.FileInfo) b
 // workspaceHasAddedSceneFile walks cur using pure directory listings and Lstat (never following
 // symlinks and never opening non-regular files, so FIFOs cannot block) to report whether any
 // non-excluded file or special entry exists outside hasStarterFile. Regular non-symlink
-// non-protected files without first-party scene source/asset extensions whose contents strictly
-// match a Node v22 / V8 diagnostic JSON schema or V8 `--prof` log format are discounted
-// independently of launcher complexity via nonblocking open + bounded read.
-func workspaceHasAddedSceneFile(cur *os.Root, relDir string, isExcluded func(rel, base string) bool) (bool, error) {
+// non-protected files are discounted only if either (a) their live streaming SHA-256 matches
+// a content-bound diagnostic entry recorded in starter_excluded.json, or (b) they lack a
+// first-party scene source/asset extension and their live contents strictly match a Node v22 /
+// V8 diagnostic JSON schema or V8 `--prof`/`--log-*` log format.
+func workspaceHasAddedSceneFile(cur *os.Root, relDir string, isExcluded func(rel, base string) bool, manifestDiagHashes map[string]map[string]bool) (bool, error) {
 	df, err := cur.Open(".")
 	if err != nil {
 		return false, err
@@ -358,7 +390,7 @@ func workspaceHasAddedSceneFile(cur *os.Root, relDir string, isExcluded func(rel
 				_ = subRoot.Close()
 				return false, fmt.Errorf("workspace directory %q changed during scan", rel)
 			}
-			added, werr := workspaceHasAddedSceneFile(subRoot, rel, isExcluded)
+			added, werr := workspaceHasAddedSceneFile(subRoot, rel, isExcluded, manifestDiagHashes)
 			_ = subRoot.Close()
 			if werr != nil {
 				return false, werr
@@ -372,9 +404,15 @@ func workspaceHasAddedSceneFile(cur *os.Root, relDir string, isExcluded func(rel
 			continue
 		}
 		if st.Mode()&os.ModeSymlink == 0 && st.Mode().IsRegular() &&
-			!runstore.IsProtectedCoreStarterPath(rel) &&
-			!isSceneSourceOrAssetExt(name) {
-			if isNodeDiagnosticArtifactInRoot(cur, name, st) {
+			!runstore.IsProtectedCoreStarterPath(rel) {
+			if len(manifestDiagHashes) > 0 {
+				if expectedContents := manifestDiagHashes[runstore.HashStarterExcludedRelPath(rel)]; len(expectedContents) > 0 {
+					if liveHash, ok := hashRegularFileInRootBounded(cur, name, st, harness.MaxV8ProfileLogBytes); ok && expectedContents[liveHash] {
+						continue
+					}
+				}
+			}
+			if !isSceneSourceOrAssetExt(name) && isNodeDiagnosticArtifactInRoot(cur, name, st) {
 				continue
 			}
 		}
@@ -434,9 +472,10 @@ func checkStarterSceneUnmodifiedInRun(runDir, workDir string, task tasks.Task, e
 	}
 
 	var (
-		manifestHashes map[string]bool
-		hasManifest    bool
-		legacyExcluded map[string]bool
+		manifestHashes     map[string]bool
+		manifestDiagHashes map[string]map[string]bool
+		hasManifest        bool
+		legacyExcluded     map[string]bool
 	)
 	if runDir != "" {
 		raw, rerr := tasks.ReadBoundedRegularFileInDir(runDir, runstore.StarterExcludedFile, runstore.MaxStarterExcludedManifestSize)
@@ -445,11 +484,12 @@ func checkStarterSceneUnmodifiedInRun(runDir, workDir string, task tasks.Task, e
 				return false, fmt.Errorf("read %s: %w", runstore.StarterExcludedFile, rerr)
 			}
 		} else {
-			parsed, perr := runstore.ParseStarterExcludedHashes(raw)
+			parsed, parsedDiags, perr := runstore.ParseStarterExcludedManifest(raw)
 			if perr != nil {
 				return false, perr
 			}
 			manifestHashes = parsed
+			manifestDiagHashes = parsedDiags
 			hasManifest = true
 		}
 	}
@@ -559,7 +599,7 @@ func checkStarterSceneUnmodifiedInRun(runDir, workDir string, task tasks.Task, e
 			return true
 		}
 		return false
-	})
+	}, manifestDiagHashes)
 	if err != nil {
 		return false, fmt.Errorf("scan workspace for added files: %w", err)
 	}

@@ -3,11 +3,13 @@
 package harness
 
 import (
+	"bytes"
 	"debug/elf"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"os/exec"
@@ -11991,9 +11993,9 @@ func TestFix50QwenDiagnosticPathsWasmSecureHeapAndNoInspect(t *testing.T) {
 			t.Fatalf("cpu-prof custom name = %v, want [qwen-profile.json]", got)
 		}
 
-		// 2. Wrapper with --cpu-prof-dir, --heap-prof, --report-filename, --redirect-warnings, --tls-keylog, --localstorage-file.
+		// 2. Wrapper with --cpu-prof-dir, --heap-prof, --report-filename, --redirect-warnings, --tls-keylog, --experimental-webstorage --localstorage-file.
 		d2 := makeWrapper(t, fmt.Sprintf(
-			"#!/bin/sh\nexec %q --cpu-prof --cpu-prof-dir=profiles --cpu-prof-name=cpu.json --heap-prof --diagnostic-dir=diag --heap-prof-name=heap.json --report-dir=old --report-directory=rep --report-filename=r.json --redirect-warnings=warn.log --tls-keylog=tls.log --localstorage-file=store.db %q \"$@\"\n",
+			"#!/bin/sh\nexec %q --cpu-prof --cpu-prof-dir=profiles --cpu-prof-name=cpu.json --heap-prof --diagnostic-dir=diag --heap-prof-name=heap.json --report-dir=old --report-directory=rep --report-filename=r.json --redirect-warnings=warn.log --tls-keylog=tls.log --experimental-webstorage --localstorage-file=store.db %q \"$@\"\n",
 			hostNode, scriptFile,
 		))
 		got2 := QwenLauncherDiagnosticFileRelPaths(map[string]string{"PATH": d2 + ":/usr/bin:/bin"}, wsDir)
@@ -12907,14 +12909,24 @@ func TestFix53V8ProfLogfileValidatorsAndPOSIXShellCRLF(t *testing.T) {
 	t.Run("HIGH 2: ValidateNodeDiagnosticContent strictly validates all 8 diagnostic kinds", func(t *testing.T) {
 		longScriptSource := "script-source,1,/opt/qwen/bundle.js," + strings.Repeat("a", 32*1024) + "\n"
 		validByKind := map[NodeDiagnosticKind]string{
-			NodeDiagCPUProfile:   `{"nodes":[{"id":1,"callFrame":{"functionName":"(root)","scriptId":"0","url":""}}],"startTime":1,"endTime":2,"samples":[1],"timeDeltas":[10]}`,
-			NodeDiagHeapProfile:  `{"head":{"callFrame":{"functionName":"(root)","scriptId":"0","url":""},"selfSize":0,"id":1,"children":[]},"samples":[]}`,
-			NodeDiagTraceEvents:  `{"traceEvents":[{"pid":1,"tid":1,"ts":10,"ph":"X","cat":"v8","name":"V8.Execute"}]}`,
-			NodeDiagReport:       `{"header":{"reportVersion":4,"event":"Api","nodejsVersion":"v22.23.1"}}`,
-			NodeDiagV8ProfLog:    "v8-version,12,4,254,21,-node.56,0\nv8-platform,linux,linux\nshared-library,/usr/bin/node,0x400000,0x500000,0\nshared-library-end\n" + longScriptSource + "tick,0x1,100,0,0x0,0\n",
-			NodeDiagTLSKeylog:    "# SSL/TLS secrets log file\nCLIENT_RANDOM 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210\n",
-			NodeDiagWarnings:     "(node:2271593) Warning: test warning\n    at Object.<anonymous> (/tmp/a.js:1:1)\n(Use `node --trace-warnings ...` to show where the warning was created)\n",
-			NodeDiagLocalStorage: "SQLite format 3\x00\x10\x00\x02\x02\x00@  \x00\x00\x00\x02",
+			NodeDiagCPUProfile:  `{"nodes":[{"id":1,"callFrame":{"functionName":"(root)","scriptId":"0","url":""}}],"startTime":1,"endTime":2,"samples":[1],"timeDeltas":[10]}`,
+			NodeDiagHeapProfile: `{"head":{"callFrame":{"functionName":"(root)","scriptId":"0","url":""},"selfSize":0,"id":1,"children":[]},"samples":[]}`,
+			NodeDiagTraceEvents: `{"traceEvents":[{"pid":1,"tid":1,"ts":10,"ph":"X","cat":"v8","name":"V8.Execute"}]}`,
+			NodeDiagReport:      `{"header":{"reportVersion":4,"event":"Api","nodejsVersion":"v22.23.1"}}`,
+			NodeDiagV8ProfLog:   "v8-version,12,4,254,21,-node.56,0\nv8-platform,linux,linux\nshared-library,/usr/bin/node,0x400000,0x500000,0\nshared-library-end\n" + longScriptSource + "tick,0x1,100,0,0x0,0\n",
+			NodeDiagTLSKeylog:   "# SSL/TLS secrets log file\nCLIENT_RANDOM 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210\n",
+			NodeDiagWarnings:    "(node:2271593) Warning: test warning\n    at Object.<anonymous> (/tmp/a.js:1:1)\n(Use `node --trace-warnings ...` to show where the warning was created)\n",
+		}
+		if hasGlibcNode {
+			lsPath := filepath.Join(t.TempDir(), "ls.sqlite")
+			if out, err := exec.Command(hostNode, "--experimental-webstorage", "--localstorage-file="+lsPath, "-e", `localStorage.setItem("k","v")`).CombinedOutput(); err != nil {
+				t.Fatalf("create real Node webstorage sqlite failed: %v (%s)", err, string(out))
+			}
+			lsRaw, err := os.ReadFile(lsPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			validByKind[NodeDiagLocalStorage] = string(lsRaw)
 		}
 		sceneAsset := `{"frame":2,"rain":0.8}`
 		for kind, body := range validByKind {
@@ -13057,6 +13069,256 @@ func TestFix53V8ProfLogfileValidatorsAndPOSIXShellCRLF(t *testing.T) {
 			want := []NodeDiagnosticOutput{{RelPath: "time\\\r\nline.json", Kind: NodeDiagTraceEvents, IsPattern: false}}
 			if !slices.Equal(exact, want) || len(pats) != 0 {
 				t.Fatalf("CRLF double-quoted wrapper outputs = (exact=%+v, pats=%+v), want (%+v, nil)", exact, pats, want)
+			}
+		}
+	})
+}
+
+type repeatLineReader struct {
+	header []byte
+	line   []byte
+	repeat int
+	pos    int
+	sentH  bool
+}
+
+func (r *repeatLineReader) Read(p []byte) (int, error) {
+	if !r.sentH {
+		n := copy(p, r.header[r.pos:])
+		r.pos += n
+		if r.pos >= len(r.header) {
+			r.sentH = true
+			r.pos = 0
+		}
+		return n, nil
+	}
+	if r.repeat <= 0 {
+		return 0, io.EOF
+	}
+	written := 0
+	for written < len(p) && r.repeat > 0 {
+		n := copy(p[written:], r.line[r.pos:])
+		written += n
+		r.pos += n
+		if r.pos >= len(r.line) {
+			r.pos = 0
+			r.repeat--
+		}
+	}
+	if written == 0 {
+		return 0, io.EOF
+	}
+	return written, nil
+}
+
+func TestFix54V8LogFlagsWebStorageSchemaAndLargeProfLogs(t *testing.T) {
+	hostNode, err := exec.LookPath("node")
+	hasGlibcNode := err == nil && classifyLinuxELFEqualsMode(hostNode) == qwenEnvEqualsValuePrefix
+
+	logFlags := []string{
+		"--log-ic",
+		"--log-maps",
+		"--log-code",
+		"--log-all",
+		"--log-function-events",
+		"--log-source-code",
+		"--log-deopt",
+		"--log-internal-timer-events",
+	}
+
+	t.Run("HIGH 1 + HIGH 2: all 8 V8 --log-* flags parse as safe V8 bools, reject =val and NODE_OPTIONS, and emit V8ProfLog", func(t *testing.T) {
+		wsDir := t.TempDir()
+		scriptFile := filepath.Join(t.TempDir(), "entry.js")
+		if err := os.WriteFile(scriptFile, []byte("console.log('ok');\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		for _, flag := range logFlags {
+			noFlag := "--no-" + strings.TrimPrefix(flag, "--")
+			compactNoFlag := "--no" + strings.TrimPrefix(flag, "--")
+			if st := validateNodeLauncherArgs([]string{flag, scriptFile}, true); st != nodeArgsValid {
+				t.Fatalf("validateNodeLauncherArgs(%q) = %v, want nodeArgsValid", flag, st)
+			}
+			if st := validateNodeLauncherArgs([]string{noFlag, scriptFile}, true); st != nodeArgsValid {
+				t.Fatalf("validateNodeLauncherArgs(%q) = %v, want nodeArgsValid", noFlag, st)
+			}
+			if st := validateNodeLauncherArgs([]string{compactNoFlag, scriptFile}, true); st != nodeArgsValid {
+				t.Fatalf("validateNodeLauncherArgs(%q) = %v, want nodeArgsValid", compactNoFlag, st)
+			}
+			if st := validateNodeLauncherArgs([]string{flag + "=1", scriptFile}, true); st != nodeArgsNonExec {
+				t.Fatalf("validateNodeLauncherArgs(%q=1) = %v, want nodeArgsNonExec", flag, st)
+			}
+			if st := validateNodeLauncherArgsWithEnv([]string{scriptFile}, flag, true, ""); st != nodeArgsNonExec {
+				t.Fatalf("validateNodeLauncherArgsWithEnv(NODE_OPTIONS=%q) = %v, want nodeArgsNonExec", flag, st)
+			}
+			if st := validateNodeLauncherArgsWithEnv([]string{scriptFile}, noFlag, true, ""); st != nodeArgsNonExec {
+				t.Fatalf("validateNodeLauncherArgsWithEnv(NODE_OPTIONS=%q) = %v, want nodeArgsNonExec", noFlag, st)
+			}
+
+			if hasGlibcNode {
+				binDir := t.TempDir()
+				wrapper := fmt.Sprintf("#!/bin/sh\nexec %q %s %q \"$@\"\n", hostNode, flag, scriptFile)
+				if err := os.WriteFile(filepath.Join(binDir, "qwen"), []byte(wrapper), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				exact, pats := QwenLauncherDiagnosticOutputs(map[string]string{"PATH": binDir + ":/usr/bin:/bin"}, wsDir)
+				wantPats := []NodeDiagnosticOutput{{RelPath: "v8.log", Kind: NodeDiagV8ProfLog, IsPattern: true}}
+				if len(exact) != 0 || !slices.Equal(pats, wantPats) {
+					t.Fatalf("QwenLauncherDiagnosticOutputs(%s) = (exact=%+v, pats=%+v), want (nil, %+v)", flag, exact, pats, wantPats)
+				}
+
+				// Negated flag must not emit v8.log.
+				binDirNeg := t.TempDir()
+				wrapperNeg := fmt.Sprintf("#!/bin/sh\nexec %q %s %s %q \"$@\"\n", hostNode, flag, noFlag, scriptFile)
+				if err := os.WriteFile(filepath.Join(binDirNeg, "qwen"), []byte(wrapperNeg), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				exactNeg, patsNeg := QwenLauncherDiagnosticOutputs(map[string]string{"PATH": binDirNeg + ":/usr/bin:/bin"}, wsDir)
+				if len(exactNeg) != 0 || len(patsNeg) != 0 {
+					t.Fatalf("QwenLauncherDiagnosticOutputs(%s %s) = (exact=%+v, pats=%+v), want empty", flag, noFlag, exactNeg, patsNeg)
+				}
+			}
+		}
+	})
+
+	t.Run("HIGH 1: IsValidV8ProfileLogReader accepts all IC/map/GC prefixes and >32 MiB streaming logs up to 256 MiB", func(t *testing.T) {
+		icLog := strings.Join([]string{
+			"v8-version,12,4,254,21,-node.56,0",
+			"v8-platform,linux,linux",
+			"shared-library,/usr/bin/node,0x400000,0x500000,0",
+			"shared-library-end",
+			"code-moving-gc",
+			"LoadIC,0x1,10,1,0x2,0,0,foo,1,1",
+			"StoreIC,0x1,10,1,0x2,0,0,bar,1,1",
+			"KeyedLoadIC,0x1,10,1,0x2,0,0,0,1,1",
+			"KeyedStoreIC,0x1,10,1,0x2,0,0,0,1,1",
+			"StoreInArrayLiteralIC,0x1,10,1,0x2,0,0,0,1,1",
+			"LoadGlobalIC,0x1,10,1,0x2,0,0,globalThis,1,1",
+			"StoreGlobalIC,0x1,10,1,0x2,0,0,g,1,1",
+			"DefineNamedOwnIC,0x1,10,1,0x2,0,0,a,1,1",
+			"DefineKeyedOwnIC,0x1,10,1,0x2,0,0,0,1,1",
+			"CloneObjectIC,0x1,10,1,0x2,0,0,0,1,1",
+			"KeyedHasIC,0x1,10,1,0x2,0,0,0,1,1",
+			"LoadNoFeedbackIC,0x1,10,1,0x2,0,0,x,1,1",
+			"StoreNoFeedbackIC,0x1,10,1,0x2,0,0,x,1,1",
+			"map,Transition,100,0x1,0x2,0x3,0,foo",
+			"gc-start,100",
+			"minor-gc,100",
+			"major-gc,200",
+			"snapshot-pos,0x1,42",
+			"api,call",
+			"compilation-cache,hit,eval,0x1",
+			"tick,0x1,100,0,0x0,0",
+			"",
+		}, "\n")
+		if !IsValidV8ProfileLogReader(strings.NewReader(icLog)) {
+			t.Fatal("IsValidV8ProfileLogReader rejected valid IC/map/GC V8 profile log")
+		}
+
+		// Stream ~37 MiB (>32 MiB, <256 MiB) in O(1) memory — must PASS.
+		hdr := []byte("v8-version,12,4,254,21,-node.56,0\nv8-platform,linux,linux\ntick,0x1,100,0,0x0,0\n")
+		line := []byte("LoadIC,0x7f0000001000,1234,5,0x7f0000002000,0,1,raindropPropName,1,1\n")
+		reps37MiB := (37 << 20) / len(line)
+		if !IsValidV8ProfileLogReader(&repeatLineReader{header: hdr, line: line, repeat: reps37MiB}) {
+			t.Fatal("IsValidV8ProfileLogReader rejected valid ~37 MiB V8 IC profile stream")
+		}
+
+		// Stream >256 MiB — must REJECT.
+		bigLine := []byte("LoadIC," + strings.Repeat("0", 1024) + "\n")
+		repsOver256 := (MaxV8ProfileLogBytes / len(bigLine)) + 16
+		if IsValidV8ProfileLogReader(&repeatLineReader{header: hdr, line: bigLine, repeat: repsOver256}) {
+			t.Fatal("IsValidV8ProfileLogReader accepted >256 MiB stream")
+		}
+	})
+
+	t.Run("HIGH 3: Node Web Storage requires --experimental-webstorage and exact nodejs_webstorage SQLite schema", func(t *testing.T) {
+		if !hasGlibcNode {
+			t.Skip("glibc host node not available")
+		}
+		wsDir := t.TempDir()
+		scriptFile := filepath.Join(t.TempDir(), "entry.js")
+		if err := os.WriteFile(scriptFile, []byte("console.log('ok');\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// Without --experimental-webstorage, --localstorage-file MUST NOT be emitted.
+		binWithout := t.TempDir()
+		if err := os.WriteFile(filepath.Join(binWithout, "qwen"), []byte(fmt.Sprintf("#!/bin/sh\nexec %q --localstorage-file=rain.sqlite %q \"$@\"\n", hostNode, scriptFile)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		ex, pats := QwenLauncherDiagnosticOutputs(map[string]string{"PATH": binWithout + ":/usr/bin:/bin"}, wsDir)
+		if len(ex) != 0 || len(pats) != 0 {
+			t.Fatalf("--localstorage-file without --experimental-webstorage returned (%+v, %+v), want empty", ex, pats)
+		}
+
+		// With --experimental-webstorage --no-experimental-webstorage, MUST NOT be emitted.
+		binNeg := t.TempDir()
+		if err := os.WriteFile(filepath.Join(binNeg, "qwen"), []byte(fmt.Sprintf("#!/bin/sh\nexec %q --experimental-webstorage --no-experimental-webstorage --localstorage-file=rain.sqlite %q \"$@\"\n", hostNode, scriptFile)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		exNeg, patsNeg := QwenLauncherDiagnosticOutputs(map[string]string{"PATH": binNeg + ":/usr/bin:/bin"}, wsDir)
+		if len(exNeg) != 0 || len(patsNeg) != 0 {
+			t.Fatalf("negated --experimental-webstorage returned (%+v, %+v), want empty", exNeg, patsNeg)
+		}
+
+		// With active --experimental-webstorage, MUST emit NodeDiagLocalStorage.
+		binWith := t.TempDir()
+		if err := os.WriteFile(filepath.Join(binWith, "qwen"), []byte(fmt.Sprintf("#!/bin/sh\nexec %q --experimental-webstorage --localstorage-file=ls.sqlite %q \"$@\"\n", hostNode, scriptFile)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		exWith, patsWith := QwenLauncherDiagnosticOutputs(map[string]string{"PATH": binWith + ":/usr/bin:/bin"}, wsDir)
+		wantWith := []NodeDiagnosticOutput{{RelPath: "ls.sqlite", Kind: NodeDiagLocalStorage, IsPattern: false}}
+		if !slices.Equal(exWith, wantWith) || len(patsWith) != 0 {
+			t.Fatalf("--experimental-webstorage --localstorage-file returned (%+v, %+v), want (%+v, nil)", exWith, patsWith, wantWith)
+		}
+
+		// Real Node WebStorage SQLite DB -> true.
+		realLS := filepath.Join(t.TempDir(), "ls.sqlite")
+		if out, err := exec.Command(hostNode, "--experimental-webstorage", "--localstorage-file="+realLS, "-e", `localStorage.setItem("rain","0.8")`).CombinedOutput(); err != nil {
+			t.Fatalf("node webstorage failed: %v (%s)", err, string(out))
+		}
+		lsBytes, err := os.ReadFile(realLS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !IsValidNodeWebStorageSQLite(lsBytes) || !ValidateNodeDiagnosticContent(NodeDiagLocalStorage, bytes.NewReader(lsBytes)) {
+			t.Fatal("IsValidNodeWebStorageSQLite rejected genuine Node WebStorage SQLite database")
+		}
+
+		// Raw 16-byte SQLite magic stub -> false.
+		if IsValidNodeWebStorageSQLite([]byte("SQLite format 3\x00\x10\x00\x02\x02\x00@  \x00\x00\x00\x02")) {
+			t.Fatal("IsValidNodeWebStorageSQLite accepted raw 16-byte SQLite header stub")
+		}
+
+		// Scene SQLite DB with keyframes table, and Node WebStorage DB + extra keyframes table -> both false!
+		if pyPath, err := exec.LookPath("python3"); err == nil {
+			sceneDB := filepath.Join(t.TempDir(), "rain.sqlite")
+			pyCreateScene := fmt.Sprintf(`import sqlite3; c=sqlite3.connect(%q); c.execute("CREATE TABLE keyframes(frame INT, rain REAL)"); c.execute("INSERT INTO keyframes VALUES (2, 0.8)"); c.commit(); c.close()`, sceneDB)
+			if out, err := exec.Command(pyPath, "-c", pyCreateScene).CombinedOutput(); err != nil {
+				t.Fatalf("create scene sqlite failed: %v (%s)", err, string(out))
+			}
+			sceneBytes, err := os.ReadFile(sceneDB)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if IsValidNodeWebStorageSQLite(sceneBytes) {
+				t.Fatal("IsValidNodeWebStorageSQLite accepted genuine scene SQLite DB with keyframes table")
+			}
+
+			// Mutated copy of Node WebStorage DB with an extra keyframes table -> false!
+			mixedDB := filepath.Join(t.TempDir(), "mixed.sqlite")
+			if err := os.WriteFile(mixedDB, lsBytes, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			pyAddTable := fmt.Sprintf(`import sqlite3; c=sqlite3.connect(%q); c.execute("CREATE TABLE keyframes(frame INT, rain REAL)"); c.commit(); c.close()`, mixedDB)
+			if out, err := exec.Command(pyPath, "-c", pyAddTable).CombinedOutput(); err != nil {
+				t.Fatalf("add keyframes table failed: %v (%s)", err, string(out))
+			}
+			mixedBytes, err := os.ReadFile(mixedDB)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if IsValidNodeWebStorageSQLite(mixedBytes) {
+				t.Fatal("IsValidNodeWebStorageSQLite accepted Node WebStorage DB with extra keyframes table")
 			}
 		}
 	})

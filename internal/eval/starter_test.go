@@ -2,6 +2,8 @@ package eval
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -2069,6 +2071,146 @@ func TestFix53V8ProfileLogAndContentValidation(t *testing.T) {
 		}
 		if unmod, err := checkStarterSceneUnmodified(d, task, c.Entry, cf, cr); err != nil || unmod {
 			t.Fatalf("workspace with live V8 --prof logs + src/rain.mjs = (%v, %v), want (false, nil)", unmod, err)
+		}
+	})
+}
+
+func TestFix54StarterGateLargeV8ICLogAndContentBoundDiagnostics(t *testing.T) {
+	task, err := tasks.Load("r-rain-window")
+	if err != nil {
+		t.Fatalf("tasks.Load(r-rain-window): %v", err)
+	}
+	sha256Digest := func(b []byte) string {
+		s := sha256.Sum256(b)
+		return "sha256:" + hex.EncodeToString(s[:])
+	}
+
+	t.Run("HIGH 1: >32 MiB V8 --prof --log-ic log discounted with and without manifest while sibling asset triggers", func(t *testing.T) {
+		runDir := t.TempDir()
+		workDir := filepath.Join(runDir, "workspace")
+		if err := task.CopyStarter(workDir); err != nil {
+			t.Fatalf("CopyStarter: %v", err)
+		}
+
+		// Write a ~34 MiB valid V8 --prof --log-ic file directly via streaming to keep test RAM low.
+		logName := "isolate-0x15082000-4242-v8.log"
+		logPath := filepath.Join(workDir, logName)
+		f, err := os.Create(logPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h := sha256.New()
+		writeChunk := func(s string) {
+			if _, err := f.WriteString(s); err != nil {
+				t.Fatal(err)
+			}
+			_, _ = h.Write([]byte(s))
+		}
+		writeChunk("v8-version,12,4,254,21,-node.56,0\nv8-platform,linux,linux\nshared-library,/usr/bin/node,0x400000,0x500000,0\nshared-library-end\ntick,0x1,100,0,0x0,0\n")
+		icBlock := strings.Repeat("LoadIC,0x1,10,1,0x2,0,0,prop,1,1\nStoreIC,0x1,10,1,0x2,0,0,prop,1,1\nKeyedLoadIC,0x1,10,1,0x2,0,0,0,1,1\n", 1024)
+		for i := 0; i < 350; i++ { // ~36 MiB total
+			writeChunk(icBlock)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		logHash := "sha256:" + hex.EncodeToString(h.Sum(nil))
+
+		// 1. With content-bound starter_excluded.json diagnostic_entries -> unmodified=true.
+		if err := runstore.WriteStarterExcludedManifestWithDiagnostics(runDir, nil, []runstore.StarterExcludedDiagnostic{
+			{PathHash: runstore.HashStarterExcludedRelPath(logName), ContentHash: logHash},
+		}); err != nil {
+			t.Fatalf("WriteStarterExcludedManifestWithDiagnostics: %v", err)
+		}
+		cfg, cfgFile, cfgRaw, err := loadSceneConfigBounded(workDir)
+		if err != nil {
+			t.Fatalf("loadSceneConfigBounded: %v", err)
+		}
+		if unmod, err := checkStarterSceneUnmodified(workDir, task, cfg.Entry, cfgFile, cfgRaw); err != nil || !unmod {
+			t.Fatalf("untouched workspace with >32 MiB V8 IC log + manifest = (%v, %v), want (true, nil)", unmod, err)
+		}
+
+		// 2. Without starter_excluded.json -> streaming live validation STILL discounts >32 MiB V8 IC log!
+		if err := os.Remove(filepath.Join(runDir, runstore.StarterExcludedFile)); err != nil {
+			t.Fatal(err)
+		}
+		if unmod, err := checkStarterSceneUnmodified(workDir, task, cfg.Entry, cfgFile, cfgRaw); err != nil || !unmod {
+			t.Fatalf("untouched workspace with >32 MiB V8 IC log without manifest = (%v, %v), want (true, nil)", unmod, err)
+		}
+
+		// 3. Adding a genuine scene asset rain.mjs alongside the >32 MiB log clears starter_unmodified.
+		if err := os.WriteFile(filepath.Join(workDir, "rain.mjs"), []byte("export const drops = 20;\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if unmod, err := checkStarterSceneUnmodified(workDir, task, cfg.Entry, cfgFile, cfgRaw); err != nil || unmod {
+			t.Fatalf("workspace with >32 MiB V8 IC log + rain.mjs = (%v, %v), want (false, nil)", unmod, err)
+		}
+	})
+
+	t.Run("HIGH 4: replacing diagnostic_entries file with scene keyframe clears starter_unmodified", func(t *testing.T) {
+		runDir := t.TempDir()
+		workDir := filepath.Join(runDir, "workspace")
+		if err := task.CopyStarter(workDir); err != nil {
+			t.Fatalf("CopyStarter: %v", err)
+		}
+		traceBody := []byte(`{"traceEvents":[{"pid":1,"tid":1,"ts":100,"ph":"X","cat":"v8","name":"V8.Execute"}]}` + "\n")
+		if err := os.WriteFile(filepath.Join(workDir, "frame.1.json"), traceBody, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := runstore.WriteStarterExcludedManifestWithDiagnostics(runDir, []string{".qwen/settings.json"}, []runstore.StarterExcludedDiagnostic{
+			{PathHash: runstore.HashStarterExcludedRelPath("frame.1.json"), ContentHash: sha256Digest(traceBody)},
+		}); err != nil {
+			t.Fatalf("WriteStarterExcludedManifestWithDiagnostics: %v", err)
+		}
+
+		cfg, cfgFile, cfgRaw, err := loadSceneConfigBounded(workDir)
+		if err != nil {
+			t.Fatalf("loadSceneConfigBounded: %v", err)
+		}
+		// Original trace intact -> starter_unmodified=true.
+		if unmod, err := checkStarterSceneUnmodified(workDir, task, cfg.Entry, cfgFile, cfgRaw); err != nil || !unmod {
+			t.Fatalf("intact frame.1.json trace = (%v, %v), want (true, nil)", unmod, err)
+		}
+
+		// Replace frame.1.json with genuine scene keyframe while keeping original starter_excluded.json -> starter_unmodified=false!
+		if err := os.WriteFile(filepath.Join(workDir, "frame.1.json"), []byte(`{"frame":2,"rain":0.8}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if unmod, err := checkStarterSceneUnmodified(workDir, task, cfg.Entry, cfgFile, cfgRaw); err != nil || unmod {
+			t.Fatalf("replaced frame.1.json scene keyframe = (%v, %v), want (false, nil)", unmod, err)
+		}
+	})
+
+	t.Run("HIGH 3 + HIGH 4: Node WebStorage sqlite content-bound entry rejected when swapped for scene DB", func(t *testing.T) {
+		runDir := t.TempDir()
+		workDir := filepath.Join(runDir, "workspace")
+		if err := task.CopyStarter(workDir); err != nil {
+			t.Fatalf("CopyStarter: %v", err)
+		}
+		lsBody := []byte("SQLite format 3\x00node-webstorage-fixture-bytes")
+		if err := os.WriteFile(filepath.Join(workDir, "ls.sqlite"), lsBody, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := runstore.WriteStarterExcludedManifestWithDiagnostics(runDir, nil, []runstore.StarterExcludedDiagnostic{
+			{PathHash: runstore.HashStarterExcludedRelPath("ls.sqlite"), ContentHash: sha256Digest(lsBody)},
+		}); err != nil {
+			t.Fatalf("WriteStarterExcludedManifestWithDiagnostics: %v", err)
+		}
+
+		cfg, cfgFile, cfgRaw, err := loadSceneConfigBounded(workDir)
+		if err != nil {
+			t.Fatalf("loadSceneConfigBounded: %v", err)
+		}
+		if unmod, err := checkStarterSceneUnmodified(workDir, task, cfg.Entry, cfgFile, cfgRaw); err != nil || !unmod {
+			t.Fatalf("intact ls.sqlite content-bound entry = (%v, %v), want (true, nil)", unmod, err)
+		}
+
+		// Replace ls.sqlite with a different SQLite scene DB -> starter_unmodified=false!
+		if err := os.WriteFile(filepath.Join(workDir, "ls.sqlite"), []byte("SQLite format 3\x00scene-keyframes-db"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if unmod, err := checkStarterSceneUnmodified(workDir, task, cfg.Entry, cfgFile, cfgRaw); err != nil || unmod {
+			t.Fatalf("replaced ls.sqlite scene DB = (%v, %v), want (false, nil)", unmod, err)
 		}
 	})
 }

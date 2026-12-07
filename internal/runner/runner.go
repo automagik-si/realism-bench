@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -624,11 +625,11 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 			if rerr := writeWorkspaceGitResetAttributesInRoot(wsRoot, workDir, false); rerr != nil {
 				return runstore.RunBundle{}, errors.Join(err, unpublishedRunError(runDir, rerr))
 			}
-			var diagRelPaths []string
+			var verifiedDiags []runstore.StarterExcludedDiagnostic
 			if starterFilesLoaded && (len(qwenDiagExact) > 0 || len(qwenDiagPatterns) > 0) {
-				diagRelPaths = collectExistingRegularDiagnosticPathsInRoot(wsRoot, qwenDiagExact, qwenDiagPatterns, starterFileSet)
+				verifiedDiags = collectVerifiedDiagnosticsInRoot(wsRoot, qwenDiagExact, qwenDiagPatterns, starterFileSet)
 			}
-			if merr := runstore.WriteStarterExcludedManifest(runDir, mergeWorkspaceRelPaths(allSensitivePaths, diagRelPaths)); merr != nil {
+			if merr := runstore.WriteStarterExcludedManifestWithDiagnostics(runDir, allSensitivePaths, verifiedDiags); merr != nil {
 				return runstore.RunBundle{}, errors.Join(err, unpublishedRunError(runDir, fmt.Errorf("write starter excluded manifest: %w", merr)))
 			}
 			if ierr := verifyWorkspaceIdentity(wsInfo, workDir); ierr != nil {
@@ -789,11 +790,11 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 	if rerr := writeWorkspaceGitResetAttributesInRoot(wsRoot, workDir, false); rerr != nil {
 		return runstore.RunBundle{}, unpublishedRunError(runDir, rerr)
 	}
-	var diagRelPaths []string
+	var verifiedDiags []runstore.StarterExcludedDiagnostic
 	if starterFilesLoaded && (len(qwenDiagExact) > 0 || len(qwenDiagPatterns) > 0) {
-		diagRelPaths = collectExistingRegularDiagnosticPathsInRoot(wsRoot, qwenDiagExact, qwenDiagPatterns, starterFileSet)
+		verifiedDiags = collectVerifiedDiagnosticsInRoot(wsRoot, qwenDiagExact, qwenDiagPatterns, starterFileSet)
 	}
-	if merr := runstore.WriteStarterExcludedManifest(runDir, mergeWorkspaceRelPaths(allSensitivePaths, diagRelPaths)); merr != nil {
+	if merr := runstore.WriteStarterExcludedManifestWithDiagnostics(runDir, allSensitivePaths, verifiedDiags); merr != nil {
 		return runstore.RunBundle{}, unpublishedRunError(runDir, fmt.Errorf("write starter excluded manifest: %w", merr))
 	}
 
@@ -1065,25 +1066,39 @@ func mergeWorkspaceRelPaths(lists ...[]string) []string {
 	return out
 }
 
-// isVerifiedDiagnosticLeafInRoot nonblockingly opens leaf inside a verified *os.Root directory
+// verifyDiagnosticLeafHashInRoot nonblockingly opens leaf inside a verified *os.Root directory
 // (refusing symlinks and FIFOs), confirms regular-file + inode identity against st via
-// os.SameFile, and strictly validates its content against the expected Node/V8 diagnostic kind.
-func isVerifiedDiagnosticLeafInRoot(dirRoot *os.Root, leaf string, st os.FileInfo, kind harness.NodeDiagnosticKind) bool {
+// os.SameFile, strictly validates its content against the expected Node/V8 diagnostic kind
+// within kind's bounded size limit (256 MiB streaming for V8 profile logs, 32 MiB for others),
+// and returns the canonical "sha256:<lower-hex>" content digest covering the complete file.
+func verifyDiagnosticLeafHashInRoot(dirRoot *os.Root, leaf string, st os.FileInfo, kind harness.NodeDiagnosticKind) (string, bool) {
 	if dirRoot == nil || leaf == "" || st == nil {
-		return false
+		return "", false
 	}
-	if st.Mode()&os.ModeSymlink != 0 || !st.Mode().IsRegular() || st.Size() <= 0 || st.Size() > harness.MaxNodeDiagnosticBytes {
-		return false
+	maxBytes := harness.MaxBytesForNodeDiagnosticKind(kind)
+	if st.Mode()&os.ModeSymlink != 0 || !st.Mode().IsRegular() || st.Size() <= 0 || st.Size() > maxBytes {
+		return "", false
 	}
 	f, fst, _, err := tasks.OpenRegularFileNonBlockInRoot(dirRoot, leaf)
 	if err != nil {
-		return false
+		return "", false
 	}
 	defer f.Close()
-	if !fst.Mode().IsRegular() || !os.SameFile(st, fst) || fst.Size() <= 0 || fst.Size() > harness.MaxNodeDiagnosticBytes {
-		return false
+	if !fst.Mode().IsRegular() || !os.SameFile(st, fst) || fst.Size() <= 0 || fst.Size() > maxBytes {
+		return "", false
 	}
-	return harness.ValidateNodeDiagnosticContent(kind, io.LimitReader(f, harness.MaxNodeDiagnosticBytes+1))
+	h := sha256.New()
+	lr := &io.LimitedReader{R: f, N: maxBytes + 1}
+	if !harness.ValidateNodeDiagnosticContent(kind, io.TeeReader(lr, h)) {
+		return "", false
+	}
+	if _, err := io.Copy(h, lr); err != nil {
+		return "", false
+	}
+	if lr.N <= 0 {
+		return "", false
+	}
+	return "sha256:" + hex.EncodeToString(h.Sum(nil)), true
 }
 
 // openRealDirInRoot steps safely through relDir inside wsRoot using Lstat + OpenRoot +
@@ -1130,23 +1145,27 @@ func openRealDirInRoot(wsRoot *os.Root, relDir string) (*os.Root, func(), bool) 
 	return cur, closeAll, true
 }
 
-// collectExistingRegularDiagnosticPathsInRoot filters configured Node/V8 diagnostic output
-// targets (both literal paths and pattern targets such as `--trace-event-file-pattern` templates
-// or per-isolate `--prof` logs) to concrete real regular files inside wsRoot whose contents
+// collectVerifiedDiagnosticsInRoot filters configured Node/V8 diagnostic output targets
+// (both literal paths and pattern targets such as `--trace-event-file-pattern` templates or
+// per-isolate V8 profile logs) to concrete real regular files inside wsRoot whose contents
 // strictly match the expected diagnostic format, never following symlinks, never blocking on
 // FIFOs, and never colliding with shipped starter files or protected core starter paths.
-func collectExistingRegularDiagnosticPathsInRoot(wsRoot *os.Root, exact []harness.NodeDiagnosticOutput, patterns []harness.NodeDiagnosticOutput, starterFiles map[string]bool) []string {
+// Each verified artifact is returned as a content-bound StarterExcludedDiagnostic entry.
+func collectVerifiedDiagnosticsInRoot(wsRoot *os.Root, exact []harness.NodeDiagnosticOutput, patterns []harness.NodeDiagnosticOutput, starterFiles map[string]bool) []runstore.StarterExcludedDiagnostic {
 	if wsRoot == nil || (len(exact) == 0 && len(patterns) == 0) {
 		return nil
 	}
 	seen := make(map[string]bool, len(exact))
-	var out []string
-	addIfValid := func(rel string) {
-		if rel == "" || seen[rel] || starterFiles[rel] || runstore.IsProtectedCoreStarterPath(rel) {
+	var out []runstore.StarterExcludedDiagnostic
+	addIfValid := func(rel, contentHash string) {
+		if rel == "" || contentHash == "" || seen[rel] || starterFiles[rel] || runstore.IsProtectedCoreStarterPath(rel) {
 			return
 		}
 		seen[rel] = true
-		out = append(out, rel)
+		out = append(out, runstore.StarterExcludedDiagnostic{
+			PathHash:    runstore.HashStarterExcludedRelPath(rel),
+			ContentHash: contentHash,
+		})
 	}
 	for _, target := range exact {
 		rel := target.RelPath
@@ -1160,12 +1179,16 @@ func collectExistingRegularDiagnosticPathsInRoot(wsRoot *os.Root, exact []harnes
 			continue
 		}
 		st, lerr := dirRoot.Lstat(leaf)
-		valid := lerr == nil && isVerifiedDiagnosticLeafInRoot(dirRoot, leaf, st, target.Kind)
+		var contentHash string
+		valid := false
+		if lerr == nil {
+			contentHash, valid = verifyDiagnosticLeafHashInRoot(dirRoot, leaf, st, target.Kind)
+		}
 		closeDir()
 		if !valid {
 			continue
 		}
-		addIfValid(rel)
+		addIfValid(rel, contentHash)
 	}
 	for _, pat := range patterns {
 		if pat.RelPath == "" || !pat.IsPattern {
@@ -1200,14 +1223,23 @@ func collectExistingRegularDiagnosticPathsInRoot(wsRoot *os.Root, exact []harnes
 				continue
 			}
 			st, lerr := dirRoot.Lstat(name)
-			if lerr != nil || !isVerifiedDiagnosticLeafInRoot(dirRoot, name, st, pat.Kind) {
+			if lerr != nil {
 				continue
 			}
-			addIfValid(rel)
+			contentHash, valid := verifyDiagnosticLeafHashInRoot(dirRoot, name, st, pat.Kind)
+			if !valid {
+				continue
+			}
+			addIfValid(rel, contentHash)
 		}
 		closeDir()
 	}
-	sort.Strings(out)
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].PathHash != out[j].PathHash {
+			return out[i].PathHash < out[j].PathHash
+		}
+		return out[i].ContentHash < out[j].ContentHash
+	})
 	return out
 }
 

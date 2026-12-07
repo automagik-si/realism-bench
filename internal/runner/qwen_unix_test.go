@@ -5,8 +5,10 @@ package runner
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"debug/elf"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10569,21 +10571,29 @@ func TestFix50RunnerDiagnosticProvenanceAndLauncherAttribution(t *testing.T) {
 					t.Fatalf("qwen-profile.json missing or modified: err=%v raw=%q", rerr, string(raw))
 				}
 
-				// starter_excluded.json MUST contain qwen-profile.json, and MUST NOT contain index.html (starter), link.log (symlink), or missing.log (non-existent).
+				// starter_excluded.json MUST record qwen-profile.json in diagnostic_entries (NOT path_hashes),
+				// and MUST NOT record index.html (starter), link.log (symlink), or missing.log (non-existent).
 				manifestRaw, merr := os.ReadFile(filepath.Join(runDir, runstore.StarterExcludedFile))
 				if merr != nil {
 					t.Fatalf("read starter_excluded.json: %v", merr)
 				}
-				hashes, perr := runstore.ParseStarterExcludedHashes(manifestRaw)
+				hashes, diagHashes, perr := runstore.ParseStarterExcludedManifest(manifestRaw)
 				if perr != nil {
-					t.Fatalf("ParseStarterExcludedHashes: %v", perr)
+					t.Fatalf("ParseStarterExcludedManifest: %v", perr)
 				}
-				if !hashes[runstore.HashStarterExcludedRelPath("qwen-profile.json")] {
-					t.Fatalf("starter_excluded.json missing qwen-profile.json hash")
+				profPathHash := runstore.HashStarterExcludedRelPath("qwen-profile.json")
+				profSum := sha256.Sum256([]byte(validCPUProfile))
+				profContentHash := "sha256:" + hex.EncodeToString(profSum[:])
+				if hashes[profPathHash] {
+					t.Fatalf("starter_excluded.json leaked qwen-profile.json into path_hashes")
+				}
+				if !diagHashes[profPathHash][profContentHash] {
+					t.Fatalf("starter_excluded.json missing content-bound diagnostic entry for qwen-profile.json")
 				}
 				for _, forbidden := range []string{"index.html", "link.log", "missing.log", "src/main.js"} {
-					if hashes[runstore.HashStarterExcludedRelPath(forbidden)] {
-						t.Fatalf("starter_excluded.json unexpectedly contains hash for %q", forbidden)
+					fh := runstore.HashStarterExcludedRelPath(forbidden)
+					if hashes[fh] || len(diagHashes[fh]) > 0 {
+						t.Fatalf("starter_excluded.json unexpectedly contains entry for %q", forbidden)
 					}
 				}
 			})
@@ -10888,17 +10898,23 @@ func TestFix51RunnerMultilineTraceCompactWasmAndSecureHeapPersist(t *testing.T) 
 				if err != nil {
 					t.Fatalf("read starter_excluded.json: %v", err)
 				}
-				hashes, err := runstore.ParseStarterExcludedHashes(manifestRaw)
+				hashes, diagHashes, err := runstore.ParseStarterExcludedManifest(manifestRaw)
 				if err != nil {
-					t.Fatalf("ParseStarterExcludedHashes: %v", err)
+					t.Fatalf("ParseStarterExcludedManifest: %v", err)
 				}
 				for rel, wantBody := range tc.files {
 					gotBody, rerr := os.ReadFile(filepath.Join(bundle.Dir, "workspace", filepath.FromSlash(rel)))
 					if rerr != nil || string(gotBody) != wantBody {
 						t.Fatalf("diagnostic file %q scrubbed or modified: err=%v body=%q", rel, rerr, string(gotBody))
 					}
-					if !hashes[runstore.HashStarterExcludedRelPath(rel)] {
-						t.Fatalf("starter_excluded.json missing hash for %q", rel)
+					ph := runstore.HashStarterExcludedRelPath(rel)
+					sum := sha256.Sum256([]byte(wantBody))
+					ch := "sha256:" + hex.EncodeToString(sum[:])
+					if hashes[ph] {
+						t.Fatalf("starter_excluded.json leaked diagnostic %q into path_hashes", rel)
+					}
+					if !diagHashes[ph][ch] {
+						t.Fatalf("starter_excluded.json missing diagnostic_entries for %q", rel)
 					}
 				}
 			})
@@ -11227,22 +11243,29 @@ func TestFix52RunnerTracePatternContinuationsAndValuedTraceEventsBoundary(t *tes
 				if err != nil {
 					t.Fatalf("read starter_excluded.json: %v", err)
 				}
-				hashes, err := runstore.ParseStarterExcludedHashes(manifestRaw)
+				hashes, diagHashes, err := runstore.ParseStarterExcludedManifest(manifestRaw)
 				if err != nil {
-					t.Fatalf("ParseStarterExcludedHashes: %v", err)
+					t.Fatalf("ParseStarterExcludedManifest: %v", err)
 				}
 				for _, rel := range tc.wantPresent {
 					gotBody, rerr := os.ReadFile(filepath.Join(bundle.Dir, "workspace", filepath.FromSlash(rel)))
 					if rerr != nil || string(gotBody) != tc.files[rel] {
 						t.Fatalf("diagnostic file %q scrubbed or modified: err=%v body=%q", rel, rerr, string(gotBody))
 					}
-					if !hashes[runstore.HashStarterExcludedRelPath(rel)] {
-						t.Fatalf("starter_excluded.json missing hash for %q", rel)
+					ph := runstore.HashStarterExcludedRelPath(rel)
+					sum := sha256.Sum256([]byte(tc.files[rel]))
+					ch := "sha256:" + hex.EncodeToString(sum[:])
+					if hashes[ph] {
+						t.Fatalf("starter_excluded.json leaked diagnostic %q into path_hashes", rel)
+					}
+					if !diagHashes[ph][ch] {
+						t.Fatalf("starter_excluded.json missing diagnostic_entries for %q", rel)
 					}
 				}
 				for _, rel := range tc.wantAbsent {
-					if hashes[runstore.HashStarterExcludedRelPath(rel)] {
-						t.Fatalf("starter_excluded.json unexpectedly contains hash for %q", rel)
+					ph := runstore.HashStarterExcludedRelPath(rel)
+					if hashes[ph] || len(diagHashes[ph]) > 0 {
+						t.Fatalf("starter_excluded.json unexpectedly contains entry for %q", rel)
 					}
 				}
 			})
@@ -11541,20 +11564,317 @@ func TestFix53RunnerStrictDiagnosticVerificationAndCRLF(t *testing.T) {
 			if err != nil {
 				t.Fatalf("read starter_excluded.json: %v", err)
 			}
-			hashes, err := runstore.ParseStarterExcludedHashes(manifestRaw)
+			hashes, diagHashes, err := runstore.ParseStarterExcludedManifest(manifestRaw)
 			if err != nil {
-				t.Fatalf("ParseStarterExcludedHashes: %v", err)
+				t.Fatalf("ParseStarterExcludedManifest: %v", err)
 			}
 			for _, rel := range tc.wantPresent {
-				if !hashes[runstore.HashStarterExcludedRelPath(rel)] {
-					t.Fatalf("starter_excluded.json missing hash for %q", rel)
+				ph := runstore.HashStarterExcludedRelPath(rel)
+				sum := sha256.Sum256([]byte(tc.files[rel]))
+				ch := "sha256:" + hex.EncodeToString(sum[:])
+				if hashes[ph] {
+					t.Fatalf("starter_excluded.json leaked diagnostic %q into path_hashes", rel)
+				}
+				if !diagHashes[ph][ch] {
+					t.Fatalf("starter_excluded.json missing diagnostic_entries for %q", rel)
 				}
 			}
 			for _, rel := range tc.wantAbsent {
-				if hashes[runstore.HashStarterExcludedRelPath(rel)] {
-					t.Fatalf("starter_excluded.json unexpectedly contains hash for %q", rel)
+				ph := runstore.HashStarterExcludedRelPath(rel)
+				if hashes[ph] || len(diagHashes[ph]) > 0 {
+					t.Fatalf("starter_excluded.json unexpectedly contains entry for %q", rel)
 				}
 			}
 		})
 	}
+}
+
+func TestFix54RunnerLogICAttributionWebStorageAndContentBoundDiagnostics(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("linux-only runner launcher test")
+	}
+	hostNode, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("host node not available")
+	}
+	clearEnv := func(t *testing.T) {
+		t.Helper()
+		for _, kv := range os.Environ() {
+			k, _, _ := strings.Cut(kv, "=")
+			uk := strings.ToUpper(k)
+			if strings.HasPrefix(uk, "QWEN_") || strings.HasPrefix(uk, "OPENAI_") ||
+				strings.HasPrefix(uk, "ANTHROPIC_") || strings.HasPrefix(uk, "GEMINI_") ||
+				strings.HasPrefix(uk, "DASHSCOPE_") || strings.HasPrefix(uk, "D15_") ||
+				uk == "HOME" || uk == "USERPROFILE" || uk == "XDG_CONFIG_HOME" ||
+				uk == "NODE_OPTIONS" {
+				t.Setenv(k, "")
+				_ = os.Unsetenv(k)
+			}
+		}
+	}
+
+	t.Run("HIGH 2: --prof --log-ic preserves glibc locality, local/weights, and 2 metrics scrapes on ${D15_PAIR=west}", func(t *testing.T) {
+		clearEnv(t)
+		t.Chdir(t.TempDir())
+		var metricsHits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/metrics" {
+				metricsHits.Add(1)
+				_, _ = w.Write([]byte("vllm:prompt_tokens_total 100\nvllm:generation_tokens_total 50\n"))
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		defer srv.Close()
+
+		homeDir := t.TempDir()
+		qHome := filepath.Join(homeDir, "qwen-home")
+		sysDir := filepath.Join(homeDir, "sys")
+		binDir := t.TempDir()
+		for _, d := range []string{qHome, sysDir} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		scriptFile := filepath.Join(homeDir, "qwen-entry.js")
+		if err := os.WriteFile(scriptFile, []byte("console.log('ok');\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		wrapper := fmt.Sprintf("#!/bin/sh\nexec %q --prof --log-ic %q \"$@\"\n", hostNode, scriptFile)
+		if err := os.WriteFile(filepath.Join(binDir, "qwen"), []byte(wrapper), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		settingsJSON := `{"$version":4,"advanced":{"excludedEnvVars":false},"env":{"OPENAI_BASE_URL":"${D15_PAIR=west}"}}`
+		if err := os.WriteFile(filepath.Join(qHome, "settings.json"), []byte(settingsJSON), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		t.Setenv("HOME", homeDir)
+		t.Setenv("QWEN_HOME", qHome)
+		t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", filepath.Join(sysDir, "absent-sys.json"))
+		t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", filepath.Join(sysDir, "absent-def.json"))
+		t.Setenv("OPENAI_API_KEY", "test-key")
+		t.Setenv("D15_PAIR", "west="+srv.URL+"/v1")
+
+		taskDir := t.TempDir()
+		starterDir := filepath.Join(taskDir, "starter")
+		if err := os.MkdirAll(filepath.Join(starterDir, "src"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(starterDir, "src", "main.js"), []byte("export const x = 1;\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		var largeLogHash string
+		logName := "isolate-0x15082000-4242-v8.log"
+		origRunAgent := runAgent
+		runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
+			// Write a >32 MiB (~36 MiB) genuine V8 --prof --log-ic log.
+			f, err := os.Create(filepath.Join(opts.WorkDir, logName))
+			if err != nil {
+				return hud.Result{}, err
+			}
+			h := sha256.New()
+			writeChunk := func(s string) error {
+				if _, err := f.WriteString(s); err != nil {
+					return err
+				}
+				_, _ = h.Write([]byte(s))
+				return nil
+			}
+			if err := writeChunk("v8-version,12,4,254,21,-node.56,0\nv8-platform,linux,linux\nshared-library,/usr/bin/node,0x400000,0x500000,0\nshared-library-end\ntick,0x1,100,0,0x0,0\n"); err != nil {
+				_ = f.Close()
+				return hud.Result{}, err
+			}
+			icBlock := strings.Repeat("LoadIC,0x1,10,1,0x2,0,0,prop,1,1\nStoreIC,0x1,10,1,0x2,0,0,prop,1,1\nKeyedLoadIC,0x1,10,1,0x2,0,0,0,1,1\n", 1024)
+			for i := 0; i < 350; i++ {
+				if err := writeChunk(icBlock); err != nil {
+					_ = f.Close()
+					return hud.Result{}, err
+				}
+			}
+			if err := f.Close(); err != nil {
+				return hud.Result{}, err
+			}
+			largeLogHash = "sha256:" + hex.EncodeToString(h.Sum(nil))
+			now := time.Now()
+			return hud.Result{ExitCode: 0, StartedAt: now, EndedAt: now, WallS: 0.05}, nil
+		}
+		t.Cleanup(func() { runAgent = origRunAgent })
+
+		st, err := runstore.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		bundle, err := Execute(context.Background(), st, RunRequest{
+			Task:       tasks.Task{ID: "r-rain-window", Dir: taskDir, StarterDir: "starter", Prompt: "alpha"},
+			User:       "d15",
+			Harness:    "qwen",
+			Model:      "station/weights",
+			Headless:   true,
+			DisableHUD: true,
+			SkipPower:  true,
+		})
+		if err != nil {
+			t.Fatalf("Execute(--prof --log-ic): %v", err)
+		}
+		if bundle.Meta.Model != "local/weights" || !bundle.Meta.IsLocal || bundle.Meta.EndpointLocality != "local" {
+			t.Fatalf("meta = (Model=%q, IsLocal=%v, EndpointLocality=%q), want (local/weights, true, local)",
+				bundle.Meta.Model, bundle.Meta.IsLocal, bundle.Meta.EndpointLocality)
+		}
+		if metricsHits.Load() != 2 {
+			t.Fatalf("metricsHits = %d, want 2", metricsHits.Load())
+		}
+		manifestRaw, err := os.ReadFile(filepath.Join(bundle.Dir, runstore.StarterExcludedFile))
+		if err != nil {
+			t.Fatal(err)
+		}
+		pathHashes, diagHashes, err := runstore.ParseStarterExcludedManifest(manifestRaw)
+		if err != nil {
+			t.Fatalf("ParseStarterExcludedManifest: %v", err)
+		}
+		logPathHash := runstore.HashStarterExcludedRelPath(logName)
+		if pathHashes[logPathHash] {
+			t.Fatalf("starter_excluded.json leaked %s into path_hashes", logName)
+		}
+		if !diagHashes[logPathHash][largeLogHash] {
+			t.Fatalf("starter_excluded.json missing >32 MiB diagnostic_entries hash for %s", logName)
+		}
+	})
+
+	t.Run("HIGH 3: runner excludes only genuine Node WebStorage SQLite when --experimental-webstorage is active", func(t *testing.T) {
+		pyPath, err := exec.LookPath("python3")
+		if err != nil {
+			t.Skip("python3 not available")
+		}
+		realLSPath := filepath.Join(t.TempDir(), "real-ls.sqlite")
+		if out, err := exec.Command(hostNode, "--experimental-webstorage", "--localstorage-file="+realLSPath, "-e", `localStorage.setItem("k","v")`).CombinedOutput(); err != nil {
+			t.Fatalf("node webstorage failed: %v (%s)", err, string(out))
+		}
+		realLSBytes, err := os.ReadFile(realLSPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sceneDBPath := filepath.Join(t.TempDir(), "scene.sqlite")
+		if out, err := exec.Command(pyPath, "-c", fmt.Sprintf(`import sqlite3; c=sqlite3.connect(%q); c.execute("CREATE TABLE keyframes(frame INT, rain REAL)"); c.execute("INSERT INTO keyframes VALUES (2, 0.8)"); c.commit(); c.close()`, sceneDBPath)).CombinedOutput(); err != nil {
+			t.Fatalf("create scene sqlite failed: %v (%s)", err, string(out))
+		}
+		sceneDBBytes, err := os.ReadFile(sceneDBPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		subcases := []struct {
+			name         string
+			flags        string
+			rel          string
+			body         []byte
+			wantRecorded bool
+		}{
+			{
+				name:         "H3a_without_experimental_webstorage_scene_db_never_excluded",
+				flags:        "--localstorage-file=rain.sqlite",
+				rel:          "rain.sqlite",
+				body:         sceneDBBytes,
+				wantRecorded: false,
+			},
+			{
+				name:         "H3b_with_experimental_webstorage_scene_db_fails_schema_check",
+				flags:        "--experimental-webstorage --localstorage-file=rain.sqlite",
+				rel:          "rain.sqlite",
+				body:         sceneDBBytes,
+				wantRecorded: false,
+			},
+			{
+				name:         "H3c_with_experimental_webstorage_real_webstorage_db_recorded_in_diagnostic_entries",
+				flags:        "--experimental-webstorage --localstorage-file=ls.sqlite",
+				rel:          "ls.sqlite",
+				body:         realLSBytes,
+				wantRecorded: true,
+			},
+		}
+		for _, sc := range subcases {
+			t.Run(sc.name, func(t *testing.T) {
+				clearEnv(t)
+				t.Chdir(t.TempDir())
+				homeDir := t.TempDir()
+				qHome := filepath.Join(homeDir, "qwen-home")
+				sysDir := filepath.Join(homeDir, "sys")
+				binDir := t.TempDir()
+				for _, d := range []string{qHome, sysDir} {
+					if err := os.MkdirAll(d, 0o755); err != nil {
+						t.Fatal(err)
+					}
+				}
+				wrapper := fmt.Sprintf("#!/bin/sh\nexec %q %s /opt/qwen/cli.js \"$@\"\n", hostNode, sc.flags)
+				if err := os.WriteFile(filepath.Join(binDir, "qwen"), []byte(wrapper), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(qHome, "settings.json"), []byte(`{"$version":4}`), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+				t.Setenv("HOME", homeDir)
+				t.Setenv("QWEN_HOME", qHome)
+				t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", filepath.Join(sysDir, "absent-sys.json"))
+				t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", filepath.Join(sysDir, "absent-def.json"))
+
+				taskDir := t.TempDir()
+				starterDir := filepath.Join(taskDir, "starter")
+				if err := os.MkdirAll(filepath.Join(starterDir, "src"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(starterDir, "src", "main.js"), []byte("export const x = 1;\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+
+				origRunAgent := runAgent
+				runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
+					if err := os.WriteFile(filepath.Join(opts.WorkDir, sc.rel), sc.body, 0o644); err != nil {
+						return hud.Result{}, err
+					}
+					now := time.Now()
+					return hud.Result{ExitCode: 0, StartedAt: now, EndedAt: now, WallS: 0.05}, nil
+				}
+				t.Cleanup(func() { runAgent = origRunAgent })
+
+				st, err := runstore.Open(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				bundle, err := Execute(context.Background(), st, RunRequest{
+					Task:        tasks.Task{ID: "r-rain-window", Dir: taskDir, StarterDir: "starter", Prompt: "alpha"},
+					User:        "d15",
+					Harness:     "qwen",
+					Model:       "station/weights",
+					Headless:    true,
+					DisableHUD:  true,
+					SkipPower:   true,
+					SkipMetrics: true,
+				})
+				if err != nil {
+					t.Fatalf("Execute(%s): %v", sc.name, err)
+				}
+				manifestRaw, err := os.ReadFile(filepath.Join(bundle.Dir, runstore.StarterExcludedFile))
+				if err != nil {
+					t.Fatal(err)
+				}
+				pathHashes, diagHashes, err := runstore.ParseStarterExcludedManifest(manifestRaw)
+				if err != nil {
+					t.Fatalf("ParseStarterExcludedManifest: %v", err)
+				}
+				ph := runstore.HashStarterExcludedRelPath(sc.rel)
+				sum := sha256.Sum256(sc.body)
+				ch := "sha256:" + hex.EncodeToString(sum[:])
+				if pathHashes[ph] {
+					t.Fatalf("%s: %s leaked into path_hashes", sc.name, sc.rel)
+				}
+				gotRecorded := diagHashes[ph][ch]
+				if gotRecorded != sc.wantRecorded {
+					t.Fatalf("%s: diagnostic_entries recorded=%v, want %v", sc.name, gotRecorded, sc.wantRecorded)
+				}
+			})
+		}
+	})
 }

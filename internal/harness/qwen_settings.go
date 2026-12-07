@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"debug/elf"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,6 +21,7 @@ import (
 	"strings"
 	"syscall"
 	"unicode"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	"automagik.si/lmark/internal/runstore"
@@ -3041,6 +3043,14 @@ var qwenSafeNodeV8BoolOpts = map[string]bool{
 	"--prof":                                  true,
 	"--logfile-per-isolate":                   true,
 	"--interpreted-frames-native-stack":       true,
+	"--log-ic":                                true,
+	"--log-maps":                              true,
+	"--log-code":                              true,
+	"--log-all":                               true,
+	"--log-function-events":                   true,
+	"--log-source-code":                       true,
+	"--log-deopt":                             true,
+	"--log-internal-timer-events":             true,
 }
 
 // resolveNodeBoolOpt resolves a normalized long boolean option (`--foo`, `--no-foo`, or V8
@@ -3163,6 +3173,14 @@ var qwenNodeDisallowedInNodeOptions = map[string]bool{
 	"--prof":                                    true,
 	"--logfile":                                 true,
 	"--logfile-per-isolate":                     true,
+	"--log-ic":                                  true,
+	"--log-maps":                                true,
+	"--log-code":                                true,
+	"--log-all":                                 true,
+	"--log-function-events":                     true,
+	"--log-source-code":                         true,
+	"--log-deopt":                               true,
+	"--log-internal-timer-events":               true,
 	"--expose-wasm":                             true,
 	"--test":                                    true,
 	"--watch":                                   true,
@@ -5295,8 +5313,22 @@ func collectQwenLauncherNodeOptionStateFromPath(binPath, pathEnv, nodeOpts strin
 	}
 }
 
-// MaxNodeDiagnosticBytes caps bounded reads when validating Node/V8 diagnostic output content.
+// MaxNodeDiagnosticBytes caps bounded in-memory reads when validating Node/V8 JSON,
+// keylog, warnings, or Web Storage SQLite diagnostic output content.
 const MaxNodeDiagnosticBytes = 32 << 20 // 32 MiB
+
+// MaxV8ProfileLogBytes caps streaming line-by-line validation and hashing of V8 `--prof` /
+// `--log-*` CSV logs (O(1) memory). Real Qwen `--prof --log-ic` logs exceed 32 MiB (~36 MiB+)
+// while staying strictly bounded.
+const MaxV8ProfileLogBytes = 256 << 20 // 256 MiB
+
+// MaxBytesForNodeDiagnosticKind returns the maximum validated file size in bytes for kind.
+func MaxBytesForNodeDiagnosticKind(kind NodeDiagnosticKind) int64 {
+	if kind == NodeDiagV8ProfLog {
+		return MaxV8ProfileLogBytes
+	}
+	return MaxNodeDiagnosticBytes
+}
 
 // NodeDiagnosticKind identifies the exact Node/V8 diagnostic artifact format expected at a
 // configured output path or pattern.
@@ -5382,8 +5414,30 @@ var (
 		"current-time,",
 		"active-runtime-timer,",
 		"cpp,",
+		"map,",
 		"map-",
 		"ic-",
+		"LoadIC,",
+		"StoreIC,",
+		"KeyedLoadIC,",
+		"KeyedStoreIC,",
+		"StoreInArrayLiteralIC,",
+		"LoadGlobalIC,",
+		"StoreGlobalIC,",
+		"DefineNamedOwnIC,",
+		"DefineKeyedOwnIC,",
+		"CloneObjectIC,",
+		"KeyedHasIC,",
+		"LoadNoFeedbackIC,",
+		"StoreNoFeedbackIC,",
+		"EnumeratedKeyedLoadIC,",
+		"LoadSuperIC,",
+		"gc-",
+		"minor-gc,",
+		"major-gc,",
+		"snapshot-pos,",
+		"api,",
+		"compilation-cache,",
 		"property-",
 		"v8-version,",
 		"v8-platform,",
@@ -5685,7 +5739,7 @@ func isRecognizedV8ProfileLogPrefix(prefix string, truncated bool) (valid bool, 
 	if strings.IndexByte(prefix, 0) >= 0 {
 		return false, false
 	}
-	if !truncated && prefix == "shared-library-end" {
+	if !truncated && (prefix == "shared-library-end" || prefix == "code-moving-gc") {
 		return true, false
 	}
 	matched := false
@@ -5706,12 +5760,13 @@ func isRecognizedV8ProfileLogPrefix(prefix string, truncated bool) (valid bool, 
 	return true, false
 }
 
-// IsValidV8ProfileLogReader validates a V8 `--prof` CSV tick log stream (matching Node v22 /
-// V8 `v8/src/logging/log.cc`) within a 32 MiB cap without requiring huge buffers for long
-// `script-source,` lines. Line 1 must be `v8-version,...`, line 2 must be `v8-platform,...`,
-// every remaining non-empty line must start with a recognized V8 log event prefix (or exact
-// `shared-library-end`), and at least one runtime record (`shared-library,`, `code-creation,`,
-// `tick,`, `profiler,`, `new,`, or `delete,`) must appear.
+// IsValidV8ProfileLogReader validates a V8 `--prof` / `--log-*` CSV log stream (matching
+// Node v22 / V8 `v8/src/logging/log.cc`) within MaxV8ProfileLogBytes (256 MiB) using O(1)
+// memory without requiring huge buffers for long `script-source,` lines. Line 1 must be
+// `v8-version,...`, line 2 must be `v8-platform,...`, every remaining non-empty line must
+// start with a recognized V8 log event prefix (or exact `shared-library-end` / `code-moving-gc`),
+// and at least one runtime record (`shared-library,`, `code-creation,`, `tick,`, `profiler,`,
+// `new,`, or `delete,`) must appear.
 func IsValidV8ProfileLogReader(r io.Reader) bool {
 	if r == nil {
 		return false
@@ -5721,7 +5776,7 @@ func IsValidV8ProfileLogReader(r io.Reader) bool {
 	readNextLinePrefix := func() (prefix string, truncated bool, eof bool, ok bool) {
 		chunk, err := br.ReadSlice('\n')
 		totalBytes += int64(len(chunk))
-		if totalBytes > MaxNodeDiagnosticBytes {
+		if totalBytes > MaxV8ProfileLogBytes {
 			return "", false, false, false
 		}
 		if err == nil {
@@ -5739,13 +5794,13 @@ func IsValidV8ProfileLogReader(r io.Reader) bool {
 		}
 		if errors.Is(err, bufio.ErrBufferFull) {
 			// Preserve the leading prefix (16 KiB) for validation and drain the rest of the
-			// physical line while enforcing the 32 MiB total byte budget.
+			// physical line while enforcing the MaxV8ProfileLogBytes total byte budget.
 			prefix = string(chunk)
 			for errors.Is(err, bufio.ErrBufferFull) {
 				var more []byte
 				more, err = br.ReadSlice('\n')
 				totalBytes += int64(len(more))
-				if totalBytes > MaxNodeDiagnosticBytes {
+				if totalBytes > MaxV8ProfileLogBytes {
 					return "", true, false, false
 				}
 			}
@@ -5870,15 +5925,337 @@ func isValidNodeWarningsReader(r io.Reader) bool {
 	return sawWarning
 }
 
-func isValidSQLiteHeaderReader(r io.Reader) bool {
-	if r == nil {
+var (
+	nodeWebStorageRequiredSchemaObjects = []string{
+		"table:nodejs_webstorage",
+		"table:nodejs_webstorage_state",
+		"trigger:nodejs_quota_insert",
+		"trigger:nodejs_quota_update",
+		"trigger:nodejs_quota_delete",
+	}
+	nodeWebStorageAllowedSchemaObjects = map[string]bool{
+		"table:nodejs_webstorage":                         true,
+		"table:nodejs_webstorage_state":                   true,
+		"index:sqlite_autoindex_nodejs_webstorage_1":      true,
+		"index:sqlite_autoindex_nodejs_webstorage_state_1": true,
+		"trigger:nodejs_quota_insert":                     true,
+		"trigger:nodejs_quota_update":                     true,
+		"trigger:nodejs_quota_delete":                     true,
+	}
+)
+
+func readSQLiteVarint(b []byte) (uint64, int, bool) {
+	var v uint64
+	for i := 0; i < 8; i++ {
+		if i >= len(b) {
+			return 0, 0, false
+		}
+		v = (v << 7) | uint64(b[i]&0x7f)
+		if b[i]&0x80 == 0 {
+			return v, i + 1, true
+		}
+	}
+	if len(b) < 9 {
+		return 0, 0, false
+	}
+	v = (v << 8) | uint64(b[8])
+	return v, 9, true
+}
+
+func sqliteSerialTypeSize(st uint64) (uint64, bool) {
+	switch st {
+	case 0, 8, 9:
+		return 0, true
+	case 1:
+		return 1, true
+	case 2:
+		return 2, true
+	case 3:
+		return 3, true
+	case 4:
+		return 4, true
+	case 5:
+		return 6, true
+	case 6, 7:
+		return 8, true
+	case 10, 11:
+		return 0, false
+	default:
+		if st%2 == 0 {
+			return (st - 12) / 2, true
+		}
+		return (st - 13) / 2, true
+	}
+}
+
+func decodeSQLiteText(b []byte, encoding uint32) (string, bool) {
+	switch encoding {
+	case 1:
+		return string(b), true
+	case 2, 3:
+		if len(b)%2 != 0 {
+			return "", false
+		}
+		units := make([]uint16, len(b)/2)
+		if encoding == 2 {
+			for i := range units {
+				units[i] = binary.LittleEndian.Uint16(b[i*2 : i*2+2])
+			}
+		} else {
+			for i := range units {
+				units[i] = binary.BigEndian.Uint16(b[i*2 : i*2+2])
+			}
+		}
+		return string(utf16.Decode(units)), true
+	default:
+		return "", false
+	}
+}
+
+// IsValidNodeWebStorageSQLite verifies that data is a valid SQLite 3 database (within
+// MaxNodeDiagnosticBytes) whose `sqlite_master` B-tree (root page 1) contains ONLY Node v22's
+// `src/node_webstorage.cc` schema objects: tables `nodejs_webstorage` and
+// `nodejs_webstorage_state`, triggers `nodejs_quota_insert`, `nodejs_quota_update`, and
+// `nodejs_quota_delete`, and optional SQLite autoindex(es) for those two tables. Any extra
+// table, index, view, or trigger (such as a scene database's `keyframes` table) is rejected.
+func IsValidNodeWebStorageSQLite(data []byte) bool {
+	if len(data) < 100 || len(data) > MaxNodeDiagnosticBytes {
 		return false
 	}
-	var hdr [16]byte
-	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+	if !bytes.Equal(data[:16], []byte("SQLite format 3\x00")) {
 		return false
 	}
-	return bytes.Equal(hdr[:], []byte("SQLite format 3\x00"))
+	pageSize := int(binary.BigEndian.Uint16(data[16:18]))
+	if pageSize == 1 {
+		pageSize = 65536
+	}
+	if pageSize < 512 || pageSize > 65536 || (pageSize&(pageSize-1)) != 0 {
+		return false
+	}
+	if len(data) < pageSize || len(data)%pageSize != 0 {
+		return false
+	}
+	usableSize := pageSize - int(data[20])
+	if usableSize < 480 {
+		return false
+	}
+	encoding := binary.BigEndian.Uint32(data[56:60])
+	if encoding != 1 && encoding != 2 && encoding != 3 {
+		return false
+	}
+
+	pageSlice := func(pageNum uint32) ([]byte, bool) {
+		if pageNum == 0 {
+			return nil, false
+		}
+		end := int64(pageNum) * int64(pageSize)
+		if end <= 0 || end > int64(len(data)) {
+			return nil, false
+		}
+		return data[end-int64(pageSize) : end], true
+	}
+
+	readCellPayloadPrefix := func(page []byte, cellOff int) ([]byte, uint64, bool) {
+		if cellOff < 0 || cellOff >= usableSize {
+			return nil, 0, false
+		}
+		payloadSize, n1, ok := readSQLiteVarint(page[cellOff:usableSize])
+		if !ok || payloadSize == 0 || payloadSize > uint64(len(data)) {
+			return nil, 0, false
+		}
+		_, n2, ok := readSQLiteVarint(page[cellOff+n1 : usableSize])
+		if !ok {
+			return nil, 0, false
+		}
+		bodyStart := cellOff + n1 + n2
+		if bodyStart >= usableSize {
+			return nil, 0, false
+		}
+		maxLocal := uint64(usableSize - 35)
+		minLocal := uint64(((usableSize-12)*32)/255 - 23)
+		var localSize uint64
+		if payloadSize <= maxLocal {
+			localSize = payloadSize
+		} else {
+			k := minLocal + ((payloadSize - minLocal) % uint64(usableSize-4))
+			if k <= maxLocal {
+				localSize = k
+			} else {
+				localSize = minLocal
+			}
+		}
+		if uint64(bodyStart)+localSize > uint64(usableSize) {
+			return nil, 0, false
+		}
+		const maxPrefix = 4096
+		target := payloadSize
+		if target > maxPrefix {
+			target = maxPrefix
+		}
+		if localSize >= target {
+			return page[bodyStart : bodyStart+int(target)], payloadSize, true
+		}
+		if bodyStart+int(localSize)+4 > usableSize {
+			return nil, 0, false
+		}
+		buf := make([]byte, 0, int(target))
+		buf = append(buf, page[bodyStart:bodyStart+int(localSize)]...)
+		nextOv := binary.BigEndian.Uint32(page[bodyStart+int(localSize) : bodyStart+int(localSize)+4])
+		seenOv := make(map[uint32]bool)
+		for uint64(len(buf)) < target {
+			if nextOv == 0 || seenOv[nextOv] || len(seenOv) >= 64 {
+				return nil, 0, false
+			}
+			seenOv[nextOv] = true
+			ovPage, ok := pageSlice(nextOv)
+			if !ok {
+				return nil, 0, false
+			}
+			nextOv = binary.BigEndian.Uint32(ovPage[:4])
+			take := int(target) - len(buf)
+			if take > usableSize-4 {
+				take = usableSize - 4
+			}
+			buf = append(buf, ovPage[4:4+take]...)
+		}
+		return buf, payloadSize, true
+	}
+
+	visited := make(map[uint32]bool)
+	seenObjects := make(map[string]bool)
+
+	var walkPage func(pageNum uint32) bool
+	walkPage = func(pageNum uint32) bool {
+		if visited[pageNum] || len(visited) >= 64 {
+			return false
+		}
+		visited[pageNum] = true
+		page, ok := pageSlice(pageNum)
+		if !ok {
+			return false
+		}
+		hdrOff := 0
+		if pageNum == 1 {
+			hdrOff = 100
+		}
+		if hdrOff+8 > usableSize {
+			return false
+		}
+		pageType := page[hdrOff]
+		cellCount := int(binary.BigEndian.Uint16(page[hdrOff+3 : hdrOff+5]))
+		switch pageType {
+		case 0x05: // interior table B-tree page
+			if hdrOff+12 > usableSize {
+				return false
+			}
+			rightChild := binary.BigEndian.Uint32(page[hdrOff+8 : hdrOff+12])
+			ptrBase := hdrOff + 12
+			if ptrBase+cellCount*2 > usableSize {
+				return false
+			}
+			for i := 0; i < cellCount; i++ {
+				cellOff := int(binary.BigEndian.Uint16(page[ptrBase+i*2 : ptrBase+i*2+2]))
+				if cellOff < ptrBase+cellCount*2 || cellOff+4 > usableSize {
+					return false
+				}
+				leftChild := binary.BigEndian.Uint32(page[cellOff : cellOff+4])
+				if !walkPage(leftChild) {
+					return false
+				}
+			}
+			return walkPage(rightChild)
+		case 0x0d: // leaf table B-tree page
+			ptrBase := hdrOff + 8
+			if ptrBase+cellCount*2 > usableSize {
+				return false
+			}
+			for i := 0; i < cellCount; i++ {
+				cellOff := int(binary.BigEndian.Uint16(page[ptrBase+i*2 : ptrBase+i*2+2]))
+				if cellOff < ptrBase+cellCount*2 || cellOff >= usableSize {
+					return false
+				}
+				payload, payloadSize, ok := readCellPayloadPrefix(page, cellOff)
+				if !ok {
+					return false
+				}
+				recHdrSize, pos, ok := readSQLiteVarint(payload)
+				if !ok || recHdrSize < uint64(pos) || recHdrSize > payloadSize || recHdrSize > uint64(len(payload)) {
+					return false
+				}
+				var st [5]uint64
+				nCols := 0
+				for uint64(pos) < recHdrSize {
+					if nCols >= 5 {
+						return false
+					}
+					v, vn, ok := readSQLiteVarint(payload[pos:int(recHdrSize)])
+					if !ok {
+						return false
+					}
+					st[nCols] = v
+					nCols++
+					pos += vn
+				}
+				if nCols != 5 || uint64(pos) != recHdrSize {
+					return false
+				}
+				var colLens [5]uint64
+				var bodyTotal uint64
+				for c := 0; c < 5; c++ {
+					sz, ok := sqliteSerialTypeSize(st[c])
+					if !ok {
+						return false
+					}
+					colLens[c] = sz
+					bodyTotal += sz
+				}
+				if recHdrSize+bodyTotal != payloadSize {
+					return false
+				}
+				// sqlite_master columns 0..2 (type, name, tbl_name) must be TEXT.
+				if st[0] < 13 || st[0]%2 != 1 || st[1] < 13 || st[1]%2 != 1 || st[2] < 13 || st[2]%2 != 1 {
+					return false
+				}
+				off0 := recHdrSize
+				off1 := off0 + colLens[0]
+				off2 := off1 + colLens[1]
+				if off2 > uint64(len(payload)) {
+					return false
+				}
+				objType, ok1 := decodeSQLiteText(payload[off0:off1], encoding)
+				objName, ok2 := decodeSQLiteText(payload[off1:off2], encoding)
+				if !ok1 || !ok2 {
+					return false
+				}
+				objKey := objType + ":" + objName
+				if !nodeWebStorageAllowedSchemaObjects[objKey] || seenObjects[objKey] {
+					return false
+				}
+				seenObjects[objKey] = true
+			}
+			return true
+		default:
+			return false
+		}
+	}
+
+	if !walkPage(1) {
+		return false
+	}
+	for _, req := range nodeWebStorageRequiredSchemaObjects {
+		if !seenObjects[req] {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidNodeWebStorageSQLiteReader(r io.Reader) bool {
+	data, ok := readBoundedDiagnosticBytes(r)
+	if !ok {
+		return false
+	}
+	return IsValidNodeWebStorageSQLite(data)
 }
 
 // ValidateNodeDiagnosticContent strictly verifies that r's contents match the exact Node/V8
@@ -5921,7 +6298,7 @@ func ValidateNodeDiagnosticContent(kind NodeDiagnosticKind, r io.Reader) bool {
 	case NodeDiagWarnings:
 		return isValidNodeWarningsReader(r)
 	case NodeDiagLocalStorage:
-		return isValidSQLiteHeaderReader(r)
+		return isValidNodeWebStorageSQLiteReader(r)
 	default:
 		return false
 	}
@@ -6127,7 +6504,15 @@ func extractNodeDiagnosticOutputs(state nodeOptionEvalState, workDir string) ([]
 			}
 		}
 	}
-	if state.boolState["--prof"] {
+	if state.boolState["--prof"] ||
+		state.boolState["--log-ic"] ||
+		state.boolState["--log-maps"] ||
+		state.boolState["--log-code"] ||
+		state.boolState["--log-all"] ||
+		state.boolState["--log-function-events"] ||
+		state.boolState["--log-source-code"] ||
+		state.boolState["--log-deopt"] ||
+		state.boolState["--log-internal-timer-events"] {
 		logfile := "v8.log"
 		if sv, hasLogfile := state.scalars["--logfile"]; hasLogfile {
 			logfile = sv.val
@@ -6150,10 +6535,14 @@ func extractNodeDiagnosticOutputs(state nodeOptionEvalState, workDir string) ([]
 	}{
 		{"--redirect-warnings", NodeDiagWarnings},
 		{"--tls-keylog", NodeDiagTLSKeylog},
-		{"--localstorage-file", NodeDiagLocalStorage},
 	} {
 		if p := state.scalars[spec.opt].val; p != "" {
 			rawExact = append(rawExact, rawTarget{path: p, kind: spec.kind})
+		}
+	}
+	if state.boolState["--experimental-webstorage"] {
+		if p := state.scalars["--localstorage-file"].val; p != "" {
+			rawExact = append(rawExact, rawTarget{path: p, kind: NodeDiagLocalStorage})
 		}
 	}
 
