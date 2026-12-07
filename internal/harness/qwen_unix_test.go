@@ -6531,7 +6531,7 @@ import { pathToFileURL } from "node:url";
 const mod = await import(pathToFileURL(process.argv[1]).href);
 const probes = JSON.parse(readFileSync(0, "utf8"));
 const allProbes = Array.from(new Set([...probes, ...mod.PROJECT_ENV_HARDCODED_EXCLUSIONS]));
-const predicates = {};
+const predicates = Object.create(null);
 for (const k of allProbes) {
   predicates[k] = {
     hardcoded: mod.isHardcodedProjectEnvExclusion(k),
@@ -6598,7 +6598,12 @@ process.stdout.write(JSON.stringify({
 			t.Fatalf("qwenDefaultExcludedEnvVars = %v, want %v", qwenDefaultExcludedEnvVars, oracle.DefaultExcluded)
 		}
 
-		// 3. 100% predicate agreement across all probed keys.
+		// 3. 100% predicate agreement across all probed keys (including "__proto__").
+		for _, k := range probeKeys {
+			if _, ok := oracle.Predicates[k]; !ok {
+				t.Fatalf("node predicate oracle omitted requested probe key %q", k)
+			}
+		}
 		for k, want := range oracle.Predicates {
 			if got := isQwenHardcodedProjectEnvExclusion(k); got != want.Hardcoded {
 				t.Errorf("isQwenHardcodedProjectEnvExclusion(%q) = %v, want %v", k, got, want.Hardcoded)
@@ -6810,6 +6815,293 @@ process.stdout.write(JSON.stringify({
 					t.Fatalf("ResolveQwenActiveEndpoint = (ep=%q, hasEP=%v), want (%q, true)", ep, hasEP, fallbackURL)
 				}
 			})
+		}
+	})
+}
+
+func TestFix37QwenProcessEnvNULTruncation(t *testing.T) {
+	clearEnv := func(t *testing.T) {
+		t.Helper()
+		for _, kv := range os.Environ() {
+			k, _, _ := strings.Cut(kv, "=")
+			uk := strings.ToUpper(k)
+			if strings.HasPrefix(uk, "QWEN_") || strings.HasPrefix(uk, "OPENAI_") ||
+				strings.HasPrefix(uk, "ANTHROPIC_") || strings.HasPrefix(uk, "GEMINI_") ||
+				strings.HasPrefix(uk, "DASHSCOPE_") || uk == "HOME" || uk == "USERPROFILE" ||
+				uk == "XDG_CONFIG_HOME" {
+				t.Setenv(k, "")
+				_ = os.Unsetenv(k)
+			}
+		}
+	}
+
+	t.Run("parseQwenDotEnv and loadQwenHomeEnvFallbackInRoot preserve raw NUL bytes", func(t *testing.T) {
+		clearEnv(t)
+		rawVal := "http://127.0.0.1:8080\x00suffix"
+		parsed := parseQwenDotEnv([]byte("OPENAI_BASE_URL=" + rawVal + "\n"))
+		if got := parsed["OPENAI_BASE_URL"]; got != rawVal {
+			t.Fatalf("parseQwenDotEnv(OPENAI_BASE_URL) = %q, want raw %q", got, rawVal)
+		}
+
+		homeDir := t.TempDir()
+		qHome := filepath.Join(homeDir, ".qwen")
+		if err := os.MkdirAll(qHome, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(qHome, ".env"), []byte("OPENAI_BASE_URL="+rawVal+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		fallback, localErr, blockErr := loadQwenHomeEnvFallbackInRoot(nil, "", "", qHome, map[string]string{"HOME": homeDir})
+		if localErr != nil || blockErr != nil {
+			t.Fatalf("loadQwenHomeEnvFallbackInRoot errs = (%v, %v), want nil", localErr, blockErr)
+		}
+		if got := fallback["OPENAI_BASE_URL"]; got != rawVal {
+			t.Fatalf("loadQwenHomeEnvFallbackInRoot(OPENAI_BASE_URL) = %q, want raw %q", got, rawVal)
+		}
+	})
+
+	t.Run("ancestor store/.env NUL value truncates to loopback endpoint", func(t *testing.T) {
+		clearEnv(t)
+		homeDir := t.TempDir()
+		qHome := filepath.Join(homeDir, "qwen-home")
+		sysDir := filepath.Join(homeDir, "sys")
+		storeDir := t.TempDir()
+		wsDir := filepath.Join(storeDir, ".staging", "alpha", "run-1", "workspace")
+		for _, d := range []string{qHome, sysDir, wsDir} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(qHome, "settings.json"), []byte(`{"$version":4,"advanced":{"excludedEnvVars":false}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		wantURL := "http://127.0.0.1:8371"
+		if err := os.WriteFile(filepath.Join(storeDir, ".env"), []byte("OPENAI_BASE_URL="+wantURL+"\x00suffix\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		t.Setenv("HOME", homeDir)
+		t.Setenv("QWEN_HOME", qHome)
+		t.Setenv("OPENAI_API_KEY", "dummy-key")
+		t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", filepath.Join(sysDir, "absent-sys.json"))
+		t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", filepath.Join(sysDir, "absent-def.json"))
+
+		root, err := os.OpenRoot(wsDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = root.Close() })
+
+		snap, lerr := LoadEffectiveQwenSettingsInRoot(root, wsDir)
+		if lerr != nil || snap.LoadErr != nil || snap.BlockingIOErr != nil {
+			t.Fatalf("LoadEffectiveQwenSettingsInRoot = (err=%v, LoadErr=%v, BlockingIOErr=%v), want nil", lerr, snap.LoadErr, snap.BlockingIOErr)
+		}
+		_, _, ep, ok := ResolveQwenActiveEndpoint("station/weights", snap)
+		if !ok || ep != wantURL {
+			t.Fatalf("ResolveQwenActiveEndpoint = (ep=%q, ok=%v), want (%q, true)", ep, ok, wantURL)
+		}
+	})
+
+	t.Run("user settings.env NUL value truncates to loopback endpoint", func(t *testing.T) {
+		clearEnv(t)
+		homeDir := t.TempDir()
+		qHome := filepath.Join(homeDir, "qwen-home")
+		sysDir := filepath.Join(homeDir, "sys")
+		storeDir := t.TempDir()
+		wsDir := filepath.Join(storeDir, ".staging", "alpha", "run-1", "workspace")
+		for _, d := range []string{qHome, sysDir, wsDir} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		wantURL := "http://127.0.0.1:8372"
+		userSettings := `{"$version":4,"advanced":{"excludedEnvVars":false},"env":{"OPENAI_BASE_URL":"` + wantURL + `\u0000suffix"}}`
+		if err := os.WriteFile(filepath.Join(qHome, "settings.json"), []byte(userSettings), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(storeDir, ".env"), []byte("# comment-only dotenv\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		t.Setenv("HOME", homeDir)
+		t.Setenv("QWEN_HOME", qHome)
+		t.Setenv("OPENAI_API_KEY", "dummy-key")
+		t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", filepath.Join(sysDir, "absent-sys.json"))
+		t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", filepath.Join(sysDir, "absent-def.json"))
+
+		root, err := os.OpenRoot(wsDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = root.Close() })
+
+		snap, lerr := LoadEffectiveQwenSettingsInRoot(root, wsDir)
+		if lerr != nil || snap.LoadErr != nil || snap.BlockingIOErr != nil {
+			t.Fatalf("LoadEffectiveQwenSettingsInRoot = (err=%v, LoadErr=%v, BlockingIOErr=%v), want nil", lerr, snap.LoadErr, snap.BlockingIOErr)
+		}
+		_, _, ep, ok := ResolveQwenActiveEndpoint("station/weights", snap)
+		if !ok || ep != wantURL {
+			t.Fatalf("ResolveQwenActiveEndpoint = (ep=%q, ok=%v), want (%q, true)", ep, ok, wantURL)
+		}
+	})
+
+	t.Run("leading-NUL in store/.env truncates to empty and allows settings.env or home .env fallback", func(t *testing.T) {
+		for _, mode := range []string{"settings_env", "home_dotenv"} {
+			t.Run(mode, func(t *testing.T) {
+				clearEnv(t)
+				homeDir := t.TempDir()
+				qHome := filepath.Join(homeDir, "qwen-home")
+				sysDir := filepath.Join(homeDir, "sys")
+				storeDir := t.TempDir()
+				wsDir := filepath.Join(storeDir, ".staging", "alpha", "run-1", "workspace")
+				for _, d := range []string{qHome, sysDir, wsDir} {
+					if err := os.MkdirAll(d, 0o755); err != nil {
+						t.Fatal(err)
+					}
+				}
+				wantURL := "http://127.0.0.1:8373/v1"
+				if mode == "settings_env" {
+					userSettings := `{"$version":4,"advanced":{"excludedEnvVars":false},"env":{"OPENAI_BASE_URL":"` + wantURL + `"}}`
+					if err := os.WriteFile(filepath.Join(qHome, "settings.json"), []byte(userSettings), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					if err := os.WriteFile(filepath.Join(qHome, "settings.json"), []byte(`{"$version":4,"advanced":{"excludedEnvVars":false}}`), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(filepath.Join(qHome, ".env"), []byte("OPENAI_BASE_URL="+wantURL+"\n"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := os.WriteFile(filepath.Join(storeDir, ".env"), []byte("OPENAI_BASE_URL=\x00suffix\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				t.Setenv("HOME", homeDir)
+				t.Setenv("QWEN_HOME", qHome)
+				t.Setenv("OPENAI_API_KEY", "dummy-key")
+				t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", filepath.Join(sysDir, "absent-sys.json"))
+				t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", filepath.Join(sysDir, "absent-def.json"))
+
+				root, err := os.OpenRoot(wsDir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = root.Close() })
+
+				snap, lerr := LoadEffectiveQwenSettingsInRoot(root, wsDir)
+				if lerr != nil || snap.LoadErr != nil || snap.BlockingIOErr != nil {
+					t.Fatalf("LoadEffectiveQwenSettingsInRoot = (err=%v, LoadErr=%v, BlockingIOErr=%v), want nil", lerr, snap.LoadErr, snap.BlockingIOErr)
+				}
+				_, _, ep, ok := ResolveQwenActiveEndpoint("station/weights", snap)
+				if !ok || ep != wantURL {
+					t.Fatalf("ResolveQwenActiveEndpoint = (ep=%q, ok=%v), want (%q, true)", ep, ok, wantURL)
+				}
+			})
+		}
+	})
+
+	t.Run("NUL in settings.env key normalizes, invalid keys ignored, and JSON key order is deterministic", func(t *testing.T) {
+		clearEnv(t)
+		homeDir := t.TempDir()
+		qHome := filepath.Join(homeDir, "qwen-home")
+		sysDir := filepath.Join(homeDir, "sys")
+		storeDir := t.TempDir()
+		wsDir := filepath.Join(storeDir, ".staging", "alpha", "run-1", "workspace")
+		for _, d := range []string{qHome, sysDir, wsDir} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		wantURL := "http://127.0.0.1:8374"
+		userSettings := `{"$version":4,"advanced":{"excludedEnvVars":false},"env":{` +
+			`"": "http://127.0.0.1:9991",` +
+			`"\u0000empty": "http://127.0.0.1:9992",` +
+			`"OPENAI_BASE_URL=x": "http://127.0.0.1:9993",` +
+			`"QWEN_SERVER_TOKEN\u0000tail": "secret-should-skip",` +
+			`"OPENAI_BASE_URL\u0000first": "\u0000discard",` +
+			`"OPENAI_BASE_URL\u0000second": "` + wantURL + `\u0000junk",` +
+			`"OPENAI_BASE_URL\u0000third": "http://127.0.0.1:9994"` +
+			`}}`
+		if err := os.WriteFile(filepath.Join(qHome, "settings.json"), []byte(userSettings), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		t.Setenv("HOME", homeDir)
+		t.Setenv("QWEN_HOME", qHome)
+		t.Setenv("OPENAI_API_KEY", "dummy-key")
+		t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", filepath.Join(sysDir, "absent-sys.json"))
+		t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", filepath.Join(sysDir, "absent-def.json"))
+
+		root, err := os.OpenRoot(wsDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = root.Close() })
+
+		snap, lerr := LoadEffectiveQwenSettingsInRoot(root, wsDir)
+		if lerr != nil || snap.LoadErr != nil || snap.BlockingIOErr != nil {
+			t.Fatalf("LoadEffectiveQwenSettingsInRoot = (err=%v, LoadErr=%v, BlockingIOErr=%v), want nil", lerr, snap.LoadErr, snap.BlockingIOErr)
+		}
+		_, _, ep, ok := ResolveQwenActiveEndpoint("station/weights", snap)
+		if !ok || ep != wantURL {
+			t.Fatalf("ResolveQwenActiveEndpoint = (ep=%q, ok=%v), want (%q, true)", ep, ok, wantURL)
+		}
+		if _, hasEmpty := snap.envOverlay[""]; hasEmpty {
+			t.Fatalf("envOverlay unexpectedly stored empty key: %v", snap.envOverlay)
+		}
+		if _, hasEq := snap.envOverlay["OPENAI_BASE_URL=x"]; hasEq {
+			t.Fatalf("envOverlay unexpectedly stored '=' key: %v", snap.envOverlay)
+		}
+		if _, hasProtected := snap.envOverlay["QWEN_SERVER_TOKEN"]; hasProtected {
+			t.Fatalf("envOverlay unexpectedly stored protected key via NUL suffix: %v", snap.envOverlay)
+		}
+	})
+
+	t.Run("preResolveQwenHomeEnvBootInRoot truncates QWEN_HOME at NUL and preserves leading-NUL empty presence", func(t *testing.T) {
+		clearEnv(t)
+		homeDir := t.TempDir()
+		qHome := filepath.Join(homeDir, ".qwen")
+		if err := os.MkdirAll(qHome, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		customDir := filepath.Join(homeDir, "custom-qwen")
+		if err := os.MkdirAll(customDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(qHome, ".env"), []byte("QWEN_HOME="+customDir+"\x00junk\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("HOME", homeDir)
+		bootEnv, localErr, blockErr := preResolveQwenHomeEnvBootInRoot(nil, "", "", map[string]string{"HOME": homeDir})
+		if localErr != nil || blockErr != nil {
+			t.Fatalf("preResolveQwenHomeEnvBootInRoot errs = (%v, %v), want nil", localErr, blockErr)
+		}
+		if got := bootEnv["QWEN_HOME"]; got != customDir {
+			t.Fatalf("bootEnv[QWEN_HOME] = %q, want %q", got, customDir)
+		}
+
+		// Leading-NUL in ~/.qwen/.env sets bootEnv["QWEN_HOME"] = "" with presence preserved
+		// (matching JS parsed[key] truthy before Node setenv truncates to ""), blocking ~/.env override.
+		homeDir2 := t.TempDir()
+		qHome2 := filepath.Join(homeDir2, ".qwen")
+		if err := os.MkdirAll(qHome2, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(qHome2, ".env"), []byte("QWEN_HOME=\x00junk\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(homeDir2, ".env"), []byte("QWEN_HOME=/should-not-override\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("HOME", homeDir2)
+		bootEnv2, localErr2, blockErr2 := preResolveQwenHomeEnvBootInRoot(nil, "", "", map[string]string{"HOME": homeDir2})
+		if localErr2 != nil || blockErr2 != nil {
+			t.Fatalf("preResolveQwenHomeEnvBootInRoot(leading-NUL) errs = (%v, %v), want nil", localErr2, blockErr2)
+		}
+		val, exists := bootEnv2["QWEN_HOME"]
+		if !exists || val != "" {
+			t.Fatalf("bootEnv2[QWEN_HOME] = (%q, exists=%v), want (\"\", exists=true)", val, exists)
 		}
 	})
 }

@@ -505,7 +505,8 @@ type QwenSettings struct {
 		excludedEnvVarsString  string
 		excludedEnvVarsInvalid bool
 	} `json:"advanced"`
-	Env map[string]string `json:"env,omitempty"`
+	Env      map[string]string `json:"env,omitempty"`
+	envOrder []string
 
 	// envOverlay holds Qwen's .env + settings.env fallback values captured by
 	// LoadEffectiveQwenSettings (excluding keys that must not be sourced from files).
@@ -662,11 +663,13 @@ func (s *QwenSettings) UnmarshalJSON(data []byte) error {
 	}
 
 	if rawEnv, ok := root["env"]; ok {
-		if envObj, isObj := decodeExactJSONObject(rawEnv); isObj && len(envObj) > 0 {
-			s.Env = make(map[string]string, len(envObj))
-			for k, v := range envObj {
-				if str, _, okStr := decodeOptionalJSONString(v); okStr {
-					s.Env[k] = str
+		if envObj, err := parseOrderedJSONObject(rawEnv); err == nil && len(envObj.Fields) > 0 {
+			s.Env = make(map[string]string, len(envObj.Fields))
+			s.envOrder = make([]string, 0, len(envObj.Fields))
+			for _, f := range envObj.Fields {
+				if str, okStr := f.Val.(string); okStr {
+					s.Env[f.Key] = str
+					s.envOrder = append(s.envOrder, f.Key)
 				}
 			}
 		}
@@ -2438,6 +2441,21 @@ func detectExternalDotEnvFIFO(dir, leaf string, readErr error) error {
 	return nil
 }
 
+func truncateAtNUL(s string) string {
+	if i := strings.IndexByte(s, 0); i >= 0 {
+		return s[:i]
+	}
+	return s
+}
+
+func normalizeNodeProcessEnvKey(key string) (string, bool) {
+	k := truncateAtNUL(key)
+	if k == "" || strings.IndexByte(k, '=') >= 0 {
+		return "", false
+	}
+	return k, true
+}
+
 // preResolveQwenHomeEnvBootInRoot matches Qwen 0.29.5 preResolveHomeEnvOverrides without mutating
 // process env: returns a cloned bootEnv overlaid with bootstrap keys from <globalQwenDir>/.env
 // (and ~/.env when QWEN_HOME is unset), following QWEN_HOME redirection once if discovered.
@@ -2541,7 +2559,7 @@ func preResolveQwenHomeEnvBootInRoot(root *os.Root, absWS, realWS string, procEn
 				continue
 			}
 			if _, exists := bootEnv[key]; !exists {
-				bootEnv[key] = val
+				bootEnv[key] = truncateAtNUL(val)
 			}
 		}
 		return nil
@@ -3646,7 +3664,7 @@ func buildEffectiveQwenEnvOverlay(root *os.Root, absWS, realWS string, cfg QwenS
 			existing, has := overlay[key]
 			isEffectivelyUnset := !has || (existing == "" && !keepsEmptyHomeEnvValue(key))
 			if isEffectivelyUnset {
-				overlay[key] = val
+				overlay[key] = truncateAtNUL(val)
 			}
 		}
 	}
@@ -3655,16 +3673,34 @@ func buildEffectiveQwenEnvOverlay(root *os.Root, absWS, realWS string, cfg QwenS
 		return nil, found, errors.Join(localErrs...), errors.Join(blockingErrs...), overlayLoadErr
 	}
 
-	for key, val := range cfg.Env {
-		if qwenProtectedEnvVars[strings.ToUpper(key)] {
+	var envKeys []string
+	if len(cfg.envOrder) > 0 {
+		envKeys = cfg.envOrder
+	} else if len(cfg.Env) > 0 {
+		envKeys = make([]string, 0, len(cfg.Env))
+		for k := range cfg.Env {
+			envKeys = append(envKeys, k)
+		}
+		sort.Strings(envKeys)
+	}
+	for _, key := range envKeys {
+		val, ok := cfg.Env[key]
+		if !ok {
 			continue
 		}
 		if isQwenLoaderEnvKey(key) || isQwenReloadExcludedKey(key) || isQwenHardcodedProjectEnvExclusion(key) {
 			continue
 		}
-		existing, has := overlay[key]
+		envKey, validKey := normalizeNodeProcessEnvKey(key)
+		if !validKey {
+			continue
+		}
+		if qwenProtectedEnvVars[strings.ToUpper(envKey)] {
+			continue
+		}
+		existing, has := overlay[envKey]
 		if !has || existing == "" {
-			overlay[key] = val
+			overlay[envKey] = truncateAtNUL(val)
 		}
 	}
 
