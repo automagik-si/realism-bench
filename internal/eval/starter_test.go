@@ -3,6 +3,7 @@ package eval
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -2924,10 +2925,12 @@ func TestFix56SQLiteCompanionsV1DiagCompatAndConfigRelPath(t *testing.T) {
 	t.Run("HIGH 3: isKnownQwenConfigRelPath rejects root/non-qwen settings.json and legacy v1 root settings.json fails closed", func(t *testing.T) {
 		for _, wantTrue := range []string{
 			".qwen-ws/settings.json",
+			".qwen_ws/settings.json",
 			"home/.qwen/settings.json",
+			".qwen-home/.qwen/settings.json",
+			".qwen-home/.qwen/mcp-oauth-tokens.json",
 			".qwen_home/oauth_creds.json",
 			".qwen/installation_id",
-			"sub/.qwen-custom/mcp-oauth-tokens.json",
 			".qwen-ws/.env",
 		} {
 			if !isKnownQwenConfigRelPath(wantTrue) {
@@ -2942,9 +2945,13 @@ func TestFix56SQLiteCompanionsV1DiagCompatAndConfigRelPath(t *testing.T) {
 			"config/settings.json",
 			"qwen/settings.json",
 			".qwenfoo/settings.json",
+			".qwen-ws/frames/settings.json",
+			".qwen-ws/.qwen-frames/settings.json",
+			"sub/.qwen-custom/mcp-oauth-tokens.json",
 			".qwen-ws/frame.1.json",
 			".qwen-ws/rain.mjs",
 			"/settings.json",
+			"/.qwen/settings.json",
 			"",
 		} {
 			if isKnownQwenConfigRelPath(wantFalse) {
@@ -3056,6 +3063,495 @@ func TestFix56SQLiteCompanionsV1DiagCompatAndConfigRelPath(t *testing.T) {
 		if repNoMan.StarterUnmodified || repNoMan.InstallExit != 99 {
 			t.Fatalf("eval.Run(d4f manifest removed) = {StarterUnmodified:%v InstallExit:%d Reason:%q}, want build reached",
 				repNoMan.StarterUnmodified, repNoMan.InstallExit, repNoMan.FailureReason)
+		}
+	})
+}
+
+func TestFix57OversizedWALSHMRegionCapacityNestedTraceAndV1ContentBoundConfig(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix-only test (fake npm shell script + node)")
+	}
+	sha256Digest := func(b []byte) string {
+		sum := sha256.Sum256(b)
+		return "sha256:" + hex.EncodeToString(sum[:])
+	}
+	walChecksumLE := func(data []byte) (uint32, uint32) {
+		var s0, s1 uint32
+		for i := 0; i+8 <= len(data); i += 8 {
+			x0 := binary.LittleEndian.Uint32(data[i : i+4])
+			x1 := binary.LittleEndian.Uint32(data[i+4 : i+8])
+			s0 += x0 + s1
+			s1 += x1 + s0
+		}
+		return s0, s1
+	}
+
+	t.Run("HIGH 1: oversized Web Storage WAL (>limit) fails closed with and without manifest, while adjacent scene file reaches build", func(t *testing.T) {
+		hostNode, err := exec.LookPath("node")
+		if err != nil {
+			t.Skip("node not on PATH")
+		}
+		customTask, installMarker := makeInstallMarkerTask(t, "r-fix57-oversized-wal")
+		store, err := runstore.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		runID, runDir, err := store.NewRunDir(customTask.ID, "qwen", "test-model")
+		if err != nil {
+			t.Fatal(err)
+		}
+		workDir := filepath.Join(runDir, "workspace")
+		if err := customTask.CopyStarter(workDir); err != nil {
+			t.Fatal(err)
+		}
+		meta := runstore.RunMeta{
+			ID:              runID,
+			Task:            customTask.ID,
+			SuiteVersion:    customTask.SuiteVersion,
+			TaskVersion:     customTask.TaskVersion,
+			ProtocolVersion: customTask.ProtocolVersion,
+			User:            "tester",
+			Harness:         "qwen",
+			Model:           "test-model",
+			StartedAt:       time.Now().UTC(),
+			EndedAt:         time.Now().UTC(),
+		}
+		if err := store.SaveMeta(runDir, meta); err != nil {
+			t.Fatal(err)
+		}
+
+		dbPath := filepath.Join(workDir, "ls.sqlite")
+		if out, err := exec.Command(hostNode, "--experimental-webstorage", "--localstorage-file="+dbPath, "-e", `localStorage.setItem("init","1")`).CombinedOutput(); err != nil {
+			t.Fatalf("node webstorage init failed: %v (%s)", err, string(out))
+		}
+		dbBytes, err := os.ReadFile(dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Record v2 manifest with ls.sqlite localstorage entry.
+		v2Manifest := fmt.Sprintf(`{"version":2,"path_hashes":[],"diagnostic_entries":[{"path_hash":%q,"content_hash":%q,"kind":"localstorage"}]}`+"\n",
+			runstore.HashStarterExcludedRelPath("ls.sqlite"),
+			sha256Digest(dbBytes),
+		)
+		manPath := filepath.Join(runDir, runstore.StarterExcludedFile)
+		if err := os.WriteFile(manPath, []byte(v2Manifest), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// Hold a reader snapshot and write enough real Web Storage updates to produce a >256 KiB WAL.
+		genJS := fmt.Sprintf(`
+const {DatabaseSync} = require('node:sqlite');
+const reader = new DatabaseSync(%q);
+reader.exec('BEGIN; SELECT count(*) FROM nodejs_webstorage;');
+const pad = 'x'.repeat(2000);
+for (let i = 0; i < 80; i++) {
+  localStorage.setItem('k' + (i %% 8), i + ':' + pad);
+}
+process.exit(0);
+`, dbPath)
+		if out, err := exec.Command(hostNode, "--experimental-webstorage", "--localstorage-file="+dbPath, "-e", genJS).CombinedOutput(); err != nil {
+			t.Fatalf("node oversized WAL setup failed: %v (%s)", err, string(out))
+		}
+		walInfo, err := os.Stat(dbPath + "-wal")
+		if err != nil || walInfo.Size() <= 256<<10 {
+			t.Fatalf("expected WAL > 256 KiB, stat=(%v, %v)", walInfo, err)
+		}
+
+		// Lower maxNodeDiagnosticBytesCheck to 256 KiB so the genuine WAL exceeds the cap.
+		origCap := maxNodeDiagnosticBytesCheck
+		maxNodeDiagnosticBytesCheck = 256 << 10
+		t.Cleanup(func() { maxNodeDiagnosticBytesCheck = origCap })
+
+		// 1. With v2 manifest -> fail closed (StarterUnmodified=false, Passed=false, 0 npm calls, bounded verification limit).
+		repWithMan, err := Run(context.Background(), store, runID, Options{})
+		if err != nil {
+			t.Fatalf("eval.Run(oversized WAL with manifest): %v", err)
+		}
+		if repWithMan.Passed || repWithMan.StarterUnmodified || !strings.Contains(repWithMan.FailureReason, "exceeds bounded verification limit") {
+			t.Fatalf("eval.Run(oversized WAL with manifest) = {Passed:%v StarterUnmodified:%v Reason:%q}, want fail-closed bounded verification limit",
+				repWithMan.Passed, repWithMan.StarterUnmodified, repWithMan.FailureReason)
+		}
+		if _, serr := os.Stat(installMarker); !errors.Is(serr, os.ErrNotExist) {
+			t.Fatalf("expected 0 npm calls on oversized WAL with manifest, marker stat err=%v", serr)
+		}
+
+		// 2. Without manifest -> fail closed (StarterUnmodified=false, Passed=false, 0 npm calls, bounded verification limit).
+		if err := os.Remove(manPath); err != nil {
+			t.Fatal(err)
+		}
+		repNoMan, err := Run(context.Background(), store, runID, Options{})
+		if err != nil {
+			t.Fatalf("eval.Run(oversized WAL without manifest): %v", err)
+		}
+		if repNoMan.Passed || repNoMan.StarterUnmodified || !strings.Contains(repNoMan.FailureReason, "exceeds bounded verification limit") {
+			t.Fatalf("eval.Run(oversized WAL without manifest) = {Passed:%v StarterUnmodified:%v Reason:%q}, want fail-closed bounded verification limit",
+				repNoMan.Passed, repNoMan.StarterUnmodified, repNoMan.FailureReason)
+		}
+		if _, serr := os.Stat(installMarker); !errors.Is(serr, os.ErrNotExist) {
+			t.Fatalf("expected 0 npm calls on oversized WAL without manifest, marker stat err=%v", serr)
+		}
+
+		// 3. Adding adjacent scene file src/rain.mjs -> reaches build!
+		rainPath := filepath.Join(workDir, "src", "rain.mjs")
+		if err := os.WriteFile(rainPath, []byte("export const rain = 1;\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		repWithScene, err := Run(context.Background(), store, runID, Options{})
+		if err != nil {
+			t.Fatalf("eval.Run(oversized WAL + src/rain.mjs): %v", err)
+		}
+		if repWithScene.StarterUnmodified || repWithScene.InstallExit != 99 {
+			t.Fatalf("eval.Run(oversized WAL + src/rain.mjs) = {StarterUnmodified:%v InstallExit:%d Reason:%q}, want build reached",
+				repWithScene.StarterUnmodified, repWithScene.InstallExit, repWithScene.FailureReason)
+		}
+		if err := os.Remove(rainPath); err != nil {
+			t.Fatal(err)
+		}
+
+		// 4. Normal close removes -wal/-shm -> starter_unmodified=true, 0 npm calls.
+		if out, err := exec.Command(hostNode, "--experimental-webstorage", "--localstorage-file="+dbPath, "-e", `if (!localStorage.getItem("init")) process.exit(2)`).CombinedOutput(); err != nil {
+			t.Fatalf("normal close check failed: %v (%s)", err, string(out))
+		}
+		repClosed, err := Run(context.Background(), store, runID, Options{})
+		if err != nil {
+			t.Fatalf("eval.Run(after normal close): %v", err)
+		}
+		if !repClosed.StarterUnmodified || repClosed.Passed {
+			t.Fatalf("eval.Run(after normal close) = {StarterUnmodified:%v Passed:%v Reason:%q}, want {true false}",
+				repClosed.StarterUnmodified, repClosed.Passed, repClosed.FailureReason)
+		}
+	})
+
+	t.Run("HIGH 2: multi-region SHM (>4062 frames) intact is untouched, truncated or forged mxFrame reaches build", func(t *testing.T) {
+		hostNode, err := exec.LookPath("node")
+		if err != nil {
+			t.Skip("node not on PATH")
+		}
+		customTask, installMarker := makeInstallMarkerTask(t, "r-fix57-multiregion-shm")
+		store, err := runstore.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		runID, runDir, err := store.NewRunDir(customTask.ID, "qwen", "test-model")
+		if err != nil {
+			t.Fatal(err)
+		}
+		workDir := filepath.Join(runDir, "workspace")
+		if err := customTask.CopyStarter(workDir); err != nil {
+			t.Fatal(err)
+		}
+		meta := runstore.RunMeta{
+			ID:              runID,
+			Task:            customTask.ID,
+			SuiteVersion:    customTask.SuiteVersion,
+			TaskVersion:     customTask.TaskVersion,
+			ProtocolVersion: customTask.ProtocolVersion,
+			User:            "tester",
+			Harness:         "qwen",
+			Model:           "test-model",
+			StartedAt:       time.Now().UTC(),
+			EndedAt:         time.Now().UTC(),
+		}
+		if err := store.SaveMeta(runDir, meta); err != nil {
+			t.Fatal(err)
+		}
+
+		dbPath := filepath.Join(workDir, "ls.sqlite")
+		if out, err := exec.Command(hostNode, "--experimental-webstorage", "--localstorage-file="+dbPath, "-e", `localStorage.setItem("init","1")`).CombinedOutput(); err != nil {
+			t.Fatalf("node webstorage init failed: %v (%s)", err, string(out))
+		}
+		dbBytes, err := os.ReadFile(dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v2Manifest := fmt.Sprintf(`{"version":2,"path_hashes":[],"diagnostic_entries":[{"path_hash":%q,"content_hash":%q,"kind":"localstorage"}]}`+"\n",
+			runstore.HashStarterExcludedRelPath("ls.sqlite"),
+			sha256Digest(dbBytes),
+		)
+		manPath := filepath.Join(runDir, runstore.StarterExcludedFile)
+		if err := os.WriteFile(manPath, []byte(v2Manifest), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		genJS := fmt.Sprintf(`
+const {DatabaseSync} = require('node:sqlite');
+const reader = new DatabaseSync(%q);
+reader.exec('BEGIN; SELECT count(*) FROM nodejs_webstorage;');
+const pad = 'x'.repeat(2000);
+for (let i = 0; i < 4800; i++) {
+  localStorage.setItem('k' + (i %% 8), i + ':' + pad);
+}
+process.exit(0);
+`, dbPath)
+		if out, err := exec.Command(hostNode, "--experimental-webstorage", "--localstorage-file="+dbPath, "-e", genJS).CombinedOutput(); err != nil {
+			t.Fatalf("multi-region WAL setup failed: %v (%s)", err, string(out))
+		}
+		shmPath := dbPath + "-shm"
+		intactSHM, err := os.ReadFile(shmPath)
+		if err != nil || len(intactSHM) < 65536 {
+			t.Fatalf("expected >=65536-byte SHM, len=%d err=%v", len(intactSHM), err)
+		}
+
+		// 1. Intact 65,536-byte SHM with manifest -> starter_unmodified=true, 0 npm calls.
+		repIntact, err := Run(context.Background(), store, runID, Options{})
+		if err != nil {
+			t.Fatalf("eval.Run(intact multi-region SHM): %v", err)
+		}
+		if !repIntact.StarterUnmodified || repIntact.Passed {
+			t.Fatalf("eval.Run(intact multi-region SHM) = {StarterUnmodified:%v Passed:%v Reason:%q}, want {true false}",
+				repIntact.StarterUnmodified, repIntact.Passed, repIntact.FailureReason)
+		}
+		if _, serr := os.Stat(installMarker); !errors.Is(serr, os.ErrNotExist) {
+			t.Fatalf("expected 0 npm calls on intact multi-region SHM, marker stat err=%v", serr)
+		}
+
+		// 2. Truncated 32,768-byte SHM with manifest -> reaches build (InstallExit=99)!
+		if err := os.WriteFile(shmPath, intactSHM[:32768], 0o600); err != nil {
+			t.Fatal(err)
+		}
+		repTrunc, err := Run(context.Background(), store, runID, Options{})
+		if err != nil {
+			t.Fatalf("eval.Run(truncated 32KiB SHM): %v", err)
+		}
+		if repTrunc.StarterUnmodified || repTrunc.InstallExit != 99 {
+			t.Fatalf("eval.Run(truncated 32KiB SHM) = {StarterUnmodified:%v InstallExit:%d Reason:%q}, want build reached",
+				repTrunc.StarterUnmodified, repTrunc.InstallExit, repTrunc.FailureReason)
+		}
+
+		// 3. Forged 32,768-byte SHM with lowered mxFrame=1 and valid checksum -> reaches build!
+		forgedSHM := append([]byte(nil), intactSHM[:32768]...)
+		binary.LittleEndian.PutUint32(forgedSHM[16:20], 1)
+		c0, c1 := walChecksumLE(forgedSHM[0:40])
+		binary.LittleEndian.PutUint32(forgedSHM[40:44], c0)
+		binary.LittleEndian.PutUint32(forgedSHM[44:48], c1)
+		copy(forgedSHM[48:96], forgedSHM[0:48])
+		if err := os.WriteFile(shmPath, forgedSHM, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		repForged, err := Run(context.Background(), store, runID, Options{})
+		if err != nil {
+			t.Fatalf("eval.Run(forged mxFrame=1 SHM): %v", err)
+		}
+		if repForged.StarterUnmodified || repForged.InstallExit != 99 {
+			t.Fatalf("eval.Run(forged mxFrame=1 SHM) = {StarterUnmodified:%v InstallExit:%d Reason:%q}, want build reached",
+				repForged.StarterUnmodified, repForged.InstallExit, repForged.FailureReason)
+		}
+
+		// 4. Restore intact SHM and remove manifest -> starter_unmodified=true!
+		if err := os.WriteFile(shmPath, intactSHM, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(manPath); err != nil {
+			t.Fatal(err)
+		}
+		repNoManIntact, err := Run(context.Background(), store, runID, Options{})
+		if err != nil {
+			t.Fatalf("eval.Run(intact multi-region SHM without manifest): %v", err)
+		}
+		if !repNoManIntact.StarterUnmodified || repNoManIntact.Passed {
+			t.Fatalf("eval.Run(intact multi-region SHM without manifest) = {StarterUnmodified:%v Passed:%v Reason:%q}, want {true false}",
+				repNoManIntact.StarterUnmodified, repNoManIntact.Passed, repNoManIntact.FailureReason)
+		}
+	})
+
+	t.Run("HIGH 3: path-only v1 nested .qwen-ws/frames/settings.json replacement fails closed while direct .qwen-ws/settings.json stays untouched", func(t *testing.T) {
+		customTask, installMarker := makeInstallMarkerTask(t, "r-fix57-d4f-nested-trace")
+		store, err := runstore.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		runID, runDir, err := store.NewRunDir(customTask.ID, "qwen", "test-model")
+		if err != nil {
+			t.Fatal(err)
+		}
+		workDir := filepath.Join(runDir, "workspace")
+		if err := customTask.CopyStarter(workDir); err != nil {
+			t.Fatal(err)
+		}
+		meta := runstore.RunMeta{
+			ID:              runID,
+			Task:            customTask.ID,
+			SuiteVersion:    customTask.SuiteVersion,
+			TaskVersion:     customTask.TaskVersion,
+			ProtocolVersion: customTask.ProtocolVersion,
+			User:            "tester",
+			Harness:         "qwen",
+			Model:           "test-model",
+			StartedAt:       time.Now().UTC(),
+			EndedAt:         time.Now().UTC(),
+		}
+		if err := store.SaveMeta(runDir, meta); err != nil {
+			t.Fatal(err)
+		}
+
+		d4fManifest := fmt.Sprintf(`{"version":1,"path_hashes":[%q,%q]}`+"\n",
+			runstore.HashStarterExcludedRelPath(".qwen-ws/settings.json"),
+			runstore.HashStarterExcludedRelPath(".qwen-ws/frames/settings.json"),
+		)
+		manPath := filepath.Join(runDir, runstore.StarterExcludedFile)
+		if err := os.WriteFile(manPath, []byte(d4fManifest), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(workDir, ".qwen-ws", "frames"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(workDir, ".qwen-ws", "settings.json"), []byte(`{"theme":"dark"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		validTrace := []byte(`{"traceEvents":[{"pid":1,"tid":1,"ts":100,"ph":"X","cat":"v8","name":"V8.Execute"}]}` + "\n")
+		nestedTracePath := filepath.Join(workDir, ".qwen-ws", "frames", "settings.json")
+		if err := os.WriteFile(nestedTracePath, validTrace, 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. Intact V8 trace at .qwen-ws/frames/settings.json + .qwen-ws/settings.json -> untouched, 0 npm calls.
+		repIntact, err := Run(context.Background(), store, runID, Options{})
+		if err != nil {
+			t.Fatalf("eval.Run(d4f intact nested trace): %v", err)
+		}
+		if !repIntact.StarterUnmodified || repIntact.Passed {
+			t.Fatalf("eval.Run(d4f intact nested trace) = {StarterUnmodified:%v Passed:%v Reason:%q}, want {true false}",
+				repIntact.StarterUnmodified, repIntact.Passed, repIntact.FailureReason)
+		}
+		if _, serr := os.Stat(installMarker); !errors.Is(serr, os.ErrNotExist) {
+			t.Fatalf("expected 0 npm calls on intact nested trace, marker stat err=%v", serr)
+		}
+
+		// 2. Replace .qwen-ws/frames/settings.json with scene keyframe JSON -> explicit legacy v1 provenance failure citing ".qwen-ws/frames/settings.json"!
+		if err := os.WriteFile(nestedTracePath, []byte(`{"frame":2,"rain":0.8}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		repSwapped, err := Run(context.Background(), store, runID, Options{})
+		if err != nil {
+			t.Fatalf("eval.Run(d4f swapped nested trace): %v", err)
+		}
+		if repSwapped.Passed || repSwapped.StarterUnmodified || !strings.Contains(repSwapped.FailureReason, "legacy v1") || !strings.Contains(repSwapped.FailureReason, `".qwen-ws/frames/settings.json"`) {
+			t.Fatalf("eval.Run(d4f swapped nested trace) = {Passed:%v StarterUnmodified:%v Reason:%q}, want fail-closed legacy v1 provenance error naming .qwen-ws/frames/settings.json",
+				repSwapped.Passed, repSwapped.StarterUnmodified, repSwapped.FailureReason)
+		}
+		if _, serr := os.Stat(installMarker); !errors.Is(serr, os.ErrNotExist) {
+			t.Fatalf("expected 0 npm calls on legacy v1 provenance failure, marker stat err=%v", serr)
+		}
+
+		// 3. Move manifest aside -> replaced nested trace reaches build!
+		if err := os.Remove(manPath); err != nil {
+			t.Fatal(err)
+		}
+		repNoMan, err := Run(context.Background(), store, runID, Options{})
+		if err != nil {
+			t.Fatalf("eval.Run(d4f nested trace manifest removed): %v", err)
+		}
+		if repNoMan.StarterUnmodified || repNoMan.InstallExit != 99 {
+			t.Fatalf("eval.Run(d4f nested trace manifest removed) = {StarterUnmodified:%v InstallExit:%d Reason:%q}, want build reached",
+				repNoMan.StarterUnmodified, repNoMan.InstallExit, repNoMan.FailureReason)
+		}
+	})
+
+	t.Run("HIGH 4: content-bound v1 (d55aecdb) preserves path_hashes config provenance for recreated runtime-defaults.json", func(t *testing.T) {
+		customTask, installMarker := makeInstallMarkerTask(t, "r-fix57-d55-config-provenance")
+		store, err := runstore.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		runID, runDir, err := store.NewRunDir(customTask.ID, "qwen", "test-model")
+		if err != nil {
+			t.Fatal(err)
+		}
+		workDir := filepath.Join(runDir, "workspace")
+		if err := customTask.CopyStarter(workDir); err != nil {
+			t.Fatal(err)
+		}
+		meta := runstore.RunMeta{
+			ID:              runID,
+			Task:            customTask.ID,
+			SuiteVersion:    customTask.SuiteVersion,
+			TaskVersion:     customTask.TaskVersion,
+			ProtocolVersion: customTask.ProtocolVersion,
+			User:            "tester",
+			Harness:         "qwen",
+			Model:           "test-model",
+			StartedAt:       time.Now().UTC(),
+			EndedAt:         time.Now().UTC(),
+		}
+		if err := store.SaveMeta(runDir, meta); err != nil {
+			t.Fatal(err)
+		}
+
+		validTrace := []byte(`{"traceEvents":[{"pid":1,"tid":1,"ts":100,"ph":"X","cat":"v8","name":"V8.Execute"}]}` + "\n")
+		framePath := filepath.Join(workDir, "frame.1.json")
+		if err := os.WriteFile(framePath, validTrace, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		// Exact d55aecdb content-bound v1 manifest: runtime-defaults.json in path_hashes + frame.1.json in diagnostic_entries (no kind).
+		d55Manifest := fmt.Sprintf(`{"version":1,"path_hashes":[%q],"diagnostic_entries":[{"path_hash":%q,"content_hash":%q}]}`+"\n",
+			runstore.HashStarterExcludedRelPath("runtime-defaults.json"),
+			runstore.HashStarterExcludedRelPath("frame.1.json"),
+			sha256Digest(validTrace),
+		)
+		manPath := filepath.Join(runDir, runstore.StarterExcludedFile)
+		if err := os.WriteFile(manPath, []byte(d55Manifest), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. Recreate runtime-defaults.json at its original path + intact frame.1.json -> starter_unmodified=true, 0 npm calls!
+		runtimeDefaultsPath := filepath.Join(workDir, "runtime-defaults.json")
+		if err := os.WriteFile(runtimeDefaultsPath, []byte(`{"theme":"dark","model":"qwen"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		repRecreated, err := Run(context.Background(), store, runID, Options{})
+		if err != nil {
+			t.Fatalf("eval.Run(d55 recreated runtime-defaults.json): %v", err)
+		}
+		if !repRecreated.StarterUnmodified || repRecreated.Passed {
+			t.Fatalf("eval.Run(d55 recreated runtime-defaults.json) = {StarterUnmodified:%v Passed:%v Reason:%q}, want {true false}",
+				repRecreated.StarterUnmodified, repRecreated.Passed, repRecreated.FailureReason)
+		}
+		if _, serr := os.Stat(installMarker); !errors.Is(serr, os.ErrNotExist) {
+			t.Fatalf("expected 0 npm calls on recreated d55 config, marker stat err=%v", serr)
+		}
+
+		// 2. Move runtime-defaults.json contents to sibling scene path -> reaches build!
+		siblingPath := filepath.Join(workDir, "scene-defaults.json")
+		if err := os.Rename(runtimeDefaultsPath, siblingPath); err != nil {
+			t.Fatal(err)
+		}
+		repSibling, err := Run(context.Background(), store, runID, Options{})
+		if err != nil {
+			t.Fatalf("eval.Run(d55 moved config to sibling scene path): %v", err)
+		}
+		if repSibling.StarterUnmodified || repSibling.InstallExit != 99 {
+			t.Fatalf("eval.Run(d55 moved config to sibling scene path) = {StarterUnmodified:%v InstallExit:%d Reason:%q}, want build reached",
+				repSibling.StarterUnmodified, repSibling.InstallExit, repSibling.FailureReason)
+		}
+		if err := os.Rename(siblingPath, runtimeDefaultsPath); err != nil {
+			t.Fatal(err)
+		}
+
+		// 3. Replace frame.1.json with scene keyframe JSON -> reaches build!
+		if err := os.WriteFile(framePath, []byte(`{"frame":2,"rain":0.8}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		repSwappedFrame, err := Run(context.Background(), store, runID, Options{})
+		if err != nil {
+			t.Fatalf("eval.Run(d55 replaced frame.1.json): %v", err)
+		}
+		if repSwappedFrame.StarterUnmodified || repSwappedFrame.InstallExit != 99 {
+			t.Fatalf("eval.Run(d55 replaced frame.1.json) = {StarterUnmodified:%v InstallExit:%d Reason:%q}, want build reached",
+				repSwappedFrame.StarterUnmodified, repSwappedFrame.InstallExit, repSwappedFrame.FailureReason)
+		}
+
+		// 4. Restore frame.1.json and edit src/main.js -> reaches build!
+		if err := os.WriteFile(framePath, validTrace, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(workDir, "src", "main.js"), []byte("export const edited = true;\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		repEdited, err := Run(context.Background(), store, runID, Options{})
+		if err != nil {
+			t.Fatalf("eval.Run(d55 edited src/main.js): %v", err)
+		}
+		if repEdited.StarterUnmodified || repEdited.InstallExit != 99 {
+			t.Fatalf("eval.Run(d55 edited src/main.js) = {StarterUnmodified:%v InstallExit:%d Reason:%q}, want build reached",
+				repEdited.StarterUnmodified, repEdited.InstallExit, repEdited.FailureReason)
 		}
 	})
 }

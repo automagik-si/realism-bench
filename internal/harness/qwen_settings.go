@@ -5317,6 +5317,10 @@ func collectQwenLauncherNodeOptionStateFromPath(binPath, pathEnv, nodeOpts strin
 // keylog, warnings, or Web Storage SQLite diagnostic output content.
 const MaxNodeDiagnosticBytes = 32 << 20 // 32 MiB
 
+// MaxNodeDiagnosticWALPrefixBytes caps bounded prefix reads when inspecting an oversized
+// (>MaxNodeDiagnosticBytes) SQLite WAL header and early frames.
+const MaxNodeDiagnosticWALPrefixBytes = 1 << 20 // 1 MiB
+
 // MaxV8ProfileLogBytes caps streaming line-by-line validation and hashing of V8 `--prof` /
 // `--log-*` CSV logs (O(1) memory). Real Qwen `--log-maps` logs reach ~290 MiB while
 // staying strictly bounded in O(1) memory.
@@ -6204,145 +6208,148 @@ func sqliteWALChecksum(data []byte, bigEndian bool, s0, s1 uint32) (uint32, uint
 	return s0, s1
 }
 
-// IsValidNodeWebStorageSQLiteWithWAL verifies that dbData (with optional committed frames
-// overlaid from walData) is a valid SQLite 3 database (within MaxNodeDiagnosticBytes) whose
-// effective `sqlite_master` B-tree (root page 1) contains ONLY Node v22's
-// `src/node_webstorage.cc` schema objects (plus optional SQLite autoindexes and
-// `sqlite_stat1`/`sqlite_stat4`). Returns (true, pageSize) on success.
-func IsValidNodeWebStorageSQLiteWithWAL(dbData, walData []byte) (bool, uint32) {
-	if len(dbData) < 100 || len(dbData) > MaxNodeDiagnosticBytes {
-		return false, 0
+// SQLiteWALSummary captures verified page size, WAL header/salt metadata, and the exact
+// committed transaction watermark from a Node Web Storage SQLite database and optional WAL.
+type SQLiteWALSummary struct {
+	PageSize         uint32
+	HasWAL           bool    // true when a non-empty WAL (>= 32 bytes) exists
+	WALHeaderOnly    bool    // true when WAL exceeded bounded full-read cap and only prefix was checked
+	WALTotalSize     int64   // total WAL file size on disk
+	WALBigEnd        bool    // true when WAL magic == 0x377f0683
+	WALSalt          [8]byte // WAL header salt bytes [16:24]
+	CommittedFrames  uint32  // exact 1-based index of last committed WAL frame (when !WALHeaderOnly)
+	CommittedDBPages uint32  // effective dbSize at last committed WAL frame (when !WALHeaderOnly)
+	CommittedCk1     uint32  // cumulative checksum word 1 at last committed WAL frame
+	CommittedCk2     uint32  // cumulative checksum word 2 at last committed WAL frame
+}
+
+func parseSQLiteDBHeaderPageSize(hdr []byte) (int, bool) {
+	if len(hdr) < 100 || !bytes.Equal(hdr[:16], []byte("SQLite format 3\x00")) {
+		return 0, false
 	}
-	if !bytes.Equal(dbData[:16], []byte("SQLite format 3\x00")) {
-		return false, 0
-	}
-	pageSize := int(binary.BigEndian.Uint16(dbData[16:18]))
+	pageSize := int(binary.BigEndian.Uint16(hdr[16:18]))
 	if pageSize == 1 {
 		pageSize = 65536
 	}
 	if pageSize < 512 || pageSize > 65536 || (pageSize&(pageSize-1)) != 0 {
-		return false, 0
+		return 0, false
 	}
-	if len(dbData) < pageSize || len(dbData)%pageSize != 0 {
-		return false, 0
+	return pageSize, true
+}
+
+func parseSQLiteWALHeader(walHdr []byte, expectedPageSize int) (bigEnd bool, salt1, salt2, s0, s1 uint32, ok bool) {
+	if len(walHdr) < 32 {
+		return false, 0, 0, 0, 0, false
 	}
+	switch binary.BigEndian.Uint32(walHdr[0:4]) {
+	case 0x377f0682:
+		bigEnd = false
+	case 0x377f0683:
+		bigEnd = true
+	default:
+		return false, 0, 0, 0, 0, false
+	}
+	if binary.BigEndian.Uint32(walHdr[4:8]) != 3007000 {
+		return false, 0, 0, 0, 0, false
+	}
+	if binary.BigEndian.Uint32(walHdr[8:12]) != uint32(expectedPageSize) {
+		return false, 0, 0, 0, 0, false
+	}
+	salt1 = binary.BigEndian.Uint32(walHdr[16:20])
+	salt2 = binary.BigEndian.Uint32(walHdr[20:24])
+	hdrCk1 := binary.BigEndian.Uint32(walHdr[24:28])
+	hdrCk2 := binary.BigEndian.Uint32(walHdr[28:32])
+	s0, s1 = sqliteWALChecksum(walHdr[:24], bigEnd, 0, 0)
+	if s0 != hdrCk1 || s1 != hdrCk2 {
+		return false, 0, 0, 0, 0, false
+	}
+	return bigEnd, salt1, salt2, s0, s1, true
+}
 
-	walPages := make(map[uint32][]byte)
-	effectivePages := uint32(len(dbData) / pageSize)
-
-	if len(walData) > 0 {
-		if len(walData) < 32 || len(walData) > MaxNodeDiagnosticBytes {
-			return false, 0
+func replaySQLiteWALFrames(
+	walBytes []byte,
+	pageSize int,
+	bigEnd bool,
+	hdrSalt1, hdrSalt2, s0, s1 uint32,
+	nFrames int,
+	walPages map[uint32][]byte,
+	effectivePages uint32,
+) (newEffectivePages, committedFrames, committedDBPages, committedCk1, committedCk2 uint32, ok bool) {
+	frameSize := 24 + pageSize
+	type pendingFrame struct {
+		pageNum uint32
+		data    []byte
+	}
+	var pendingTxn []pendingFrame
+	newEffectivePages = effectivePages
+	for i := 0; i < nFrames; i++ {
+		off := 32 + i*frameSize
+		frame := walBytes[off : off+frameSize]
+		pageNum := binary.BigEndian.Uint32(frame[0:4])
+		dbSize := binary.BigEndian.Uint32(frame[4:8])
+		fs1 := binary.BigEndian.Uint32(frame[8:12])
+		fs2 := binary.BigEndian.Uint32(frame[12:16])
+		fck1 := binary.BigEndian.Uint32(frame[16:20])
+		fck2 := binary.BigEndian.Uint32(frame[20:24])
+		if fs1 != hdrSalt1 || fs2 != hdrSalt2 {
+			break
 		}
-		var bigEnd bool
-		switch binary.BigEndian.Uint32(walData[0:4]) {
-		case 0x377f0682:
-			bigEnd = false
-		case 0x377f0683:
-			bigEnd = true
-		default:
-			return false, 0
-		}
-		if binary.BigEndian.Uint32(walData[4:8]) != 3007000 {
-			return false, 0
-		}
-		if binary.BigEndian.Uint32(walData[8:12]) != uint32(pageSize) {
-			return false, 0
-		}
-		hdrSalt1 := binary.BigEndian.Uint32(walData[16:20])
-		hdrSalt2 := binary.BigEndian.Uint32(walData[20:24])
-		hdrCk1 := binary.BigEndian.Uint32(walData[24:28])
-		hdrCk2 := binary.BigEndian.Uint32(walData[28:32])
-		s0, s1 := sqliteWALChecksum(walData[:24], bigEnd, 0, 0)
-		if s0 != hdrCk1 || s1 != hdrCk2 {
-			return false, 0
-		}
-		frameSize := 24 + pageSize
-		if (len(walData)-32)%frameSize != 0 {
-			return false, 0
-		}
-		nFrames := (len(walData) - 32) / frameSize
-		type pendingFrame struct {
-			pageNum uint32
-			data    []byte
-		}
-		var pendingTxn []pendingFrame
-		for i := 0; i < nFrames; i++ {
-			off := 32 + i*frameSize
-			frame := walData[off : off+frameSize]
-			pageNum := binary.BigEndian.Uint32(frame[0:4])
-			dbSize := binary.BigEndian.Uint32(frame[4:8])
-			fs1 := binary.BigEndian.Uint32(frame[8:12])
-			fs2 := binary.BigEndian.Uint32(frame[12:16])
-			fck1 := binary.BigEndian.Uint32(frame[16:20])
-			fck2 := binary.BigEndian.Uint32(frame[20:24])
-			if fs1 != hdrSalt1 || fs2 != hdrSalt2 {
-				break
+		s0, s1 = sqliteWALChecksum(frame[0:8], bigEnd, s0, s1)
+		s0, s1 = sqliteWALChecksum(frame[24:frameSize], bigEnd, s0, s1)
+		if s0 != fck1 || s1 != fck2 {
+			if i == 0 {
+				return 0, 0, 0, 0, 0, false
 			}
-			s0, s1 = sqliteWALChecksum(frame[0:8], bigEnd, s0, s1)
-			s0, s1 = sqliteWALChecksum(frame[24:frameSize], bigEnd, s0, s1)
-			if s0 != fck1 || s1 != fck2 {
-				if i == 0 {
-					return false, 0
-				}
-				break
-			}
-			if pageNum == 0 {
-				return false, 0
-			}
+			break
+		}
+		if pageNum == 0 {
+			return 0, 0, 0, 0, 0, false
+		}
+		if walPages != nil {
 			pendingTxn = append(pendingTxn, pendingFrame{
 				pageNum: pageNum,
 				data:    frame[24:frameSize],
 			})
-			if dbSize > 0 {
+		}
+		if dbSize > 0 {
+			if walPages != nil {
 				for _, pf := range pendingTxn {
 					walPages[pf.pageNum] = pf.data
 				}
-				effectivePages = dbSize
 				for k := range walPages {
-					if k > effectivePages {
+					if k > dbSize {
 						delete(walPages, k)
 					}
 				}
 				pendingTxn = pendingTxn[:0]
 			}
+			newEffectivePages = dbSize
+			committedFrames = uint32(i + 1)
+			committedDBPages = dbSize
+			committedCk1 = s0
+			committedCk2 = s1
 		}
 	}
+	return newEffectivePages, committedFrames, committedDBPages, committedCk1, committedCk2, true
+}
 
-	pageSlice := func(pageNum uint32) ([]byte, bool) {
-		if pageNum == 0 || pageNum > effectivePages {
-			return nil, false
-		}
-		if p, ok := walPages[pageNum]; ok {
-			return p, true
-		}
-		end := int64(pageNum) * int64(pageSize)
-		if end <= 0 || end > int64(len(dbData)) {
-			return nil, false
-		}
-		return dbData[end-int64(pageSize) : end], true
-	}
-
+func validateNodeWebStorageSQLiteMaster(pageSize int, maxPayload uint64, pageSlice func(uint32) ([]byte, bool), leafPage1Only bool) bool {
 	page1, ok := pageSlice(1)
-	if !ok || len(page1) < 100 || !bytes.Equal(page1[:16], []byte("SQLite format 3\x00")) {
-		return false, 0
+	if !ok {
+		return false
 	}
-	p1Size := int(binary.BigEndian.Uint16(page1[16:18]))
-	if p1Size == 1 {
-		p1Size = 65536
-	}
-	if p1Size != pageSize {
-		return false, 0
+	p1Size, ok := parseSQLiteDBHeaderPageSize(page1)
+	if !ok || p1Size != pageSize {
+		return false
 	}
 	usableSize := pageSize - int(page1[20])
 	if usableSize < 480 {
-		return false, 0
+		return false
 	}
 	encoding := binary.BigEndian.Uint32(page1[56:60])
 	if encoding != 1 && encoding != 2 && encoding != 3 {
-		return false, 0
+		return false
 	}
-	maxPayload := uint64(effectivePages) * uint64(pageSize)
 
 	readCellPayloadPrefix := func(page []byte, cellOff int) ([]byte, uint64, bool) {
 		if cellOff < 0 || cellOff >= usableSize {
@@ -6366,6 +6373,9 @@ func IsValidNodeWebStorageSQLiteWithWAL(dbData, walData []byte) (bool, uint32) {
 		if payloadSize <= maxLocal {
 			localSize = payloadSize
 		} else {
+			if leafPage1Only {
+				return nil, 0, false
+			}
 			k := minLocal + ((payloadSize - minLocal) % uint64(usableSize-4))
 			if k <= maxLocal {
 				localSize = k
@@ -6432,6 +6442,9 @@ func IsValidNodeWebStorageSQLiteWithWAL(dbData, walData []byte) (bool, uint32) {
 		}
 		pageType := page[hdrOff]
 		cellCount := int(binary.BigEndian.Uint16(page[hdrOff+3 : hdrOff+5]))
+		if leafPage1Only && (pageNum != 1 || pageType != 0x0d) {
+			return false
+		}
 		switch pageType {
 		case 0x05: // interior table B-tree page
 			if hdrOff+12 > usableSize {
@@ -6529,14 +6542,185 @@ func IsValidNodeWebStorageSQLiteWithWAL(dbData, walData []byte) (bool, uint32) {
 	}
 
 	if !walkPage(1) {
-		return false, 0
+		return false
 	}
 	for _, req := range nodeWebStorageRequiredSchemaObjects {
 		if !seenObjects[req] {
-			return false, 0
+			return false
 		}
 	}
-	return true, uint32(pageSize)
+	return true
+}
+
+// InspectNodeWebStorageSQLiteWithWAL validates dbData (with optional committed frames
+// overlaid from walData) against Node v22's `src/node_webstorage.cc` schema and returns
+// its verified SQLiteWALSummary watermark (including exact committed frame index, effective
+// page count, and cumulative checksum for WAL-index cross-checking).
+func InspectNodeWebStorageSQLiteWithWAL(dbData, walData []byte) (SQLiteWALSummary, bool) {
+	if len(dbData) < 100 || len(dbData) > MaxNodeDiagnosticBytes {
+		return SQLiteWALSummary{}, false
+	}
+	pageSize, ok := parseSQLiteDBHeaderPageSize(dbData)
+	if !ok || len(dbData) < pageSize || len(dbData)%pageSize != 0 {
+		return SQLiteWALSummary{}, false
+	}
+
+	summary := SQLiteWALSummary{
+		PageSize:     uint32(pageSize),
+		WALTotalSize: int64(len(walData)),
+	}
+	walPages := make(map[uint32][]byte)
+	effectivePages := uint32(len(dbData) / pageSize)
+
+	if len(walData) > 0 {
+		if len(walData) < 32 || len(walData) > MaxNodeDiagnosticBytes {
+			return SQLiteWALSummary{}, false
+		}
+		bigEnd, hdrSalt1, hdrSalt2, s0, s1, ok := parseSQLiteWALHeader(walData[:32], pageSize)
+		if !ok {
+			return SQLiteWALSummary{}, false
+		}
+		frameSize := 24 + pageSize
+		if (len(walData)-32)%frameSize != 0 {
+			return SQLiteWALSummary{}, false
+		}
+		nFrames := (len(walData) - 32) / frameSize
+		newEffective, commFrames, commDBPages, commCk1, commCk2, ok := replaySQLiteWALFrames(
+			walData, pageSize, bigEnd, hdrSalt1, hdrSalt2, s0, s1, nFrames, walPages, effectivePages,
+		)
+		if !ok {
+			return SQLiteWALSummary{}, false
+		}
+		effectivePages = newEffective
+		summary.HasWAL = true
+		summary.WALBigEnd = bigEnd
+		copy(summary.WALSalt[:], walData[16:24])
+		summary.CommittedFrames = commFrames
+		summary.CommittedDBPages = commDBPages
+		summary.CommittedCk1 = commCk1
+		summary.CommittedCk2 = commCk2
+	}
+
+	pageSlice := func(pageNum uint32) ([]byte, bool) {
+		if pageNum == 0 || pageNum > effectivePages {
+			return nil, false
+		}
+		if p, ok := walPages[pageNum]; ok {
+			return p, true
+		}
+		end := int64(pageNum) * int64(pageSize)
+		if end <= 0 || end > int64(len(dbData)) {
+			return nil, false
+		}
+		return dbData[end-int64(pageSize) : end], true
+	}
+
+	if !validateNodeWebStorageSQLiteMaster(pageSize, uint64(effectivePages)*uint64(pageSize), pageSlice, false) {
+		return SQLiteWALSummary{}, false
+	}
+	return summary, true
+}
+
+// InspectNodeWebStorageSQLiteWithOversizedWALPrefix performs bounded O(1)-memory validation
+// when a sibling `-wal` file exceeds MaxNodeDiagnosticBytes: it checks dbData, exact full-file
+// WAL frame alignment, the 32-byte WAL header and checksum, replays all complete frames inside
+// walPrefix (bounded to MaxNodeDiagnosticWALPrefixBytes), and verifies that overlaid page 1's
+// sqlite_master strictly matches Node Web Storage's schema.
+func InspectNodeWebStorageSQLiteWithOversizedWALPrefix(dbData, walPrefix []byte, walTotalSize int64) (SQLiteWALSummary, bool) {
+	if len(dbData) < 100 || len(dbData) > MaxNodeDiagnosticBytes {
+		return SQLiteWALSummary{}, false
+	}
+	pageSize, ok := parseSQLiteDBHeaderPageSize(dbData)
+	if !ok || len(dbData) < pageSize || len(dbData)%pageSize != 0 {
+		return SQLiteWALSummary{}, false
+	}
+	frameSize := 24 + pageSize
+	if walTotalSize <= 32 || (walTotalSize-32)%int64(frameSize) != 0 {
+		return SQLiteWALSummary{}, false
+	}
+	if len(walPrefix) < 32 || len(walPrefix) > MaxNodeDiagnosticWALPrefixBytes || int64(len(walPrefix)) > walTotalSize {
+		return SQLiteWALSummary{}, false
+	}
+	bigEnd, hdrSalt1, hdrSalt2, s0, s1, ok := parseSQLiteWALHeader(walPrefix[:32], pageSize)
+	if !ok {
+		return SQLiteWALSummary{}, false
+	}
+
+	walPages := make(map[uint32][]byte)
+	effectivePages := uint32(len(dbData) / pageSize)
+	nPrefixFrames := (len(walPrefix) - 32) / frameSize
+	newEffective, _, _, _, _, ok := replaySQLiteWALFrames(
+		walPrefix, pageSize, bigEnd, hdrSalt1, hdrSalt2, s0, s1, nPrefixFrames, walPages, effectivePages,
+	)
+	if !ok {
+		return SQLiteWALSummary{}, false
+	}
+	effectivePages = newEffective
+
+	pageSlice := func(pageNum uint32) ([]byte, bool) {
+		if pageNum == 0 || pageNum > effectivePages {
+			return nil, false
+		}
+		if p, ok := walPages[pageNum]; ok {
+			return p, true
+		}
+		end := int64(pageNum) * int64(pageSize)
+		if end <= 0 || end > int64(len(dbData)) {
+			return nil, false
+		}
+		return dbData[end-int64(pageSize) : end], true
+	}
+
+	if !validateNodeWebStorageSQLiteMaster(pageSize, uint64(effectivePages)*uint64(pageSize), pageSlice, false) {
+		return SQLiteWALSummary{}, false
+	}
+	summary := SQLiteWALSummary{
+		PageSize:      uint32(pageSize),
+		HasWAL:        true,
+		WALHeaderOnly: true,
+		WALTotalSize:  walTotalSize,
+		WALBigEnd:     bigEnd,
+	}
+	copy(summary.WALSalt[:], walPrefix[16:24])
+	return summary, true
+}
+
+// IsValidOversizedNodeWebStorageSQLiteHeader performs a bounded <=64 KiB prefix check when
+// a main SQLite database itself exceeds MaxNodeDiagnosticBytes: it verifies the SQLite 3
+// header, power-of-2 page size, full-file page alignment, and that page 1 is a leaf
+// sqlite_master table (0x0d, no overflow pages) containing ONLY Node Web Storage's schema.
+func IsValidOversizedNodeWebStorageSQLiteHeader(dbPrefix []byte, dbTotalSize int64) (uint32, bool) {
+	pageSize, ok := parseSQLiteDBHeaderPageSize(dbPrefix)
+	if !ok {
+		return 0, false
+	}
+	if dbTotalSize < int64(pageSize) || dbTotalSize%int64(pageSize) != 0 || len(dbPrefix) < pageSize {
+		return 0, false
+	}
+	page1 := dbPrefix[:pageSize]
+	pageSlice := func(pageNum uint32) ([]byte, bool) {
+		if pageNum != 1 {
+			return nil, false
+		}
+		return page1, true
+	}
+	if !validateNodeWebStorageSQLiteMaster(pageSize, uint64(dbTotalSize), pageSlice, true) {
+		return 0, false
+	}
+	return uint32(pageSize), true
+}
+
+// IsValidNodeWebStorageSQLiteWithWAL verifies that dbData (with optional committed frames
+// overlaid from walData) is a valid SQLite 3 database (within MaxNodeDiagnosticBytes) whose
+// effective `sqlite_master` B-tree (root page 1) contains ONLY Node v22's
+// `src/node_webstorage.cc` schema objects (plus optional SQLite autoindexes and
+// `sqlite_stat1`/`sqlite_stat4`). Returns (true, pageSize) on success.
+func IsValidNodeWebStorageSQLiteWithWAL(dbData, walData []byte) (bool, uint32) {
+	summary, ok := InspectNodeWebStorageSQLiteWithWAL(dbData, walData)
+	if !ok {
+		return false, 0
+	}
+	return true, summary.PageSize
 }
 
 // IsValidNodeWebStorageSQLite verifies that data is a valid SQLite 3 database (within
@@ -6550,17 +6734,35 @@ func IsValidNodeWebStorageSQLite(data []byte) bool {
 	return ok
 }
 
-// IsValidNodeWebStorageSQLiteSHM verifies that shmData is a valid SQLite WAL-index (-shm)
-// companion file matching expectedPageSize and (when mxFrame > 0 and walData has a 32-byte
-// header) matching the WAL header's salt and checksum endianness flag.
-func IsValidNodeWebStorageSQLiteSHM(shmData []byte, expectedPageSize uint32, walData []byte) bool {
-	if expectedPageSize < 512 || expectedPageSize > 65536 || (expectedPageSize&(expectedPageSize-1)) != 0 {
+// MinSQLiteSHMBytes returns the minimum SQLite WAL-index (-shm) size in bytes required to
+// index mxFrame committed WAL frames per https://sqlite.org/walformat.html#wal_index_hash_tables.
+// Region 0 (32,768 bytes) holds 4,062 frame slots; each subsequent 32,768-byte region holds
+// 4,096 frame slots.
+func MinSQLiteSHMBytes(mxFrame uint32) int64 {
+	const (
+		shmRegionBytes = 32768
+		firstRegionMax = 4062
+		nextRegionCap  = 4096
+	)
+	if mxFrame <= firstRegionMax {
+		return shmRegionBytes
+	}
+	regions := 1 + (uint64(mxFrame-firstRegionMax)+nextRegionCap-1)/nextRegionCap
+	return int64(regions) * shmRegionBytes
+}
+
+// IsValidNodeWebStorageSQLiteSHMHeader verifies a bounded >=96-byte SQLite WAL-index (-shm)
+// header and total on-disk file size against the associated verified database/WAL summary,
+// enforcing 32 KiB region alignment, twin WalIndexHdr consistency and checksum, minimum SHM
+// region capacity for mxFrame, and exact cross-checks against the WAL watermark.
+func IsValidNodeWebStorageSQLiteSHMHeader(shmHeader []byte, shmTotalSize int64, summary SQLiteWALSummary) bool {
+	if summary.PageSize < 512 || summary.PageSize > 65536 || (summary.PageSize&(summary.PageSize-1)) != 0 {
 		return false
 	}
-	if len(shmData) < 32768 || len(shmData) > MaxNodeDiagnosticBytes || len(shmData)%32768 != 0 {
+	if shmTotalSize < 32768 || shmTotalSize%32768 != 0 || len(shmHeader) < 96 {
 		return false
 	}
-	if !bytes.Equal(shmData[0:48], shmData[48:96]) {
+	if !bytes.Equal(shmHeader[0:48], shmHeader[48:96]) {
 		return false
 	}
 	var (
@@ -6568,49 +6770,132 @@ func IsValidNodeWebStorageSQLiteSHM(shmData []byte, expectedPageSize uint32, wal
 		bo     binary.ByteOrder
 	)
 	switch {
-	case binary.LittleEndian.Uint32(shmData[0:4]) == 3007000:
+	case binary.LittleEndian.Uint32(shmHeader[0:4]) == 3007000:
 		bigEnd = false
 		bo = binary.LittleEndian
-	case binary.BigEndian.Uint32(shmData[0:4]) == 3007000:
+	case binary.BigEndian.Uint32(shmHeader[0:4]) == 3007000:
 		bigEnd = true
 		bo = binary.BigEndian
 	default:
 		return false
 	}
-	if bo.Uint32(shmData[4:8]) != 0 {
+	if bo.Uint32(shmHeader[4:8]) != 0 {
 		return false
 	}
-	if shmData[12] != 1 || shmData[13] > 1 {
+	if shmHeader[12] != 1 || shmHeader[13] > 1 {
 		return false
 	}
-	szPage := uint32(bo.Uint16(shmData[14:16]))
+	szPage := uint32(bo.Uint16(shmHeader[14:16]))
 	if szPage == 1 {
 		szPage = 65536
 	}
-	mxFrame := bo.Uint32(shmData[16:20])
+	mxFrame := bo.Uint32(shmHeader[16:20])
+	nPage := bo.Uint32(shmHeader[20:24])
+	frameCk1 := bo.Uint32(shmHeader[24:28])
+	frameCk2 := bo.Uint32(shmHeader[28:32])
 	if mxFrame == 0 {
-		if szPage != 0 && szPage != expectedPageSize {
+		if szPage != 0 && szPage != summary.PageSize {
 			return false
 		}
 	} else {
-		if szPage != expectedPageSize {
+		if szPage != summary.PageSize {
 			return false
 		}
 	}
-	s0, s1 := sqliteWALChecksum(shmData[0:40], bigEnd, 0, 0)
-	if bo.Uint32(shmData[40:44]) != s0 || bo.Uint32(shmData[44:48]) != s1 {
+	s0, s1 := sqliteWALChecksum(shmHeader[0:40], bigEnd, 0, 0)
+	if bo.Uint32(shmHeader[40:44]) != s0 || bo.Uint32(shmHeader[44:48]) != s1 {
 		return false
 	}
-	if mxFrame > 0 && len(walData) >= 32 {
-		if !bytes.Equal(shmData[32:40], walData[16:24]) {
+	if shmTotalSize < MinSQLiteSHMBytes(mxFrame) {
+		return false
+	}
+	if !summary.HasWAL {
+		return mxFrame == 0
+	}
+	if !summary.WALHeaderOnly {
+		if mxFrame != summary.CommittedFrames {
 			return false
 		}
-		walMagic := binary.BigEndian.Uint32(walData[0:4])
-		if (walMagic == 0x377f0682 && shmData[13] != 0) || (walMagic == 0x377f0683 && shmData[13] != 1) {
+		if mxFrame > 0 {
+			if !bytes.Equal(shmHeader[32:40], summary.WALSalt[:]) {
+				return false
+			}
+			if (summary.WALBigEnd && shmHeader[13] != 1) || (!summary.WALBigEnd && shmHeader[13] != 0) {
+				return false
+			}
+			if nPage != summary.CommittedDBPages {
+				return false
+			}
+			if frameCk1 != summary.CommittedCk1 || frameCk2 != summary.CommittedCk2 {
+				return false
+			}
+		}
+		return true
+	}
+	frameSize := int64(24) + int64(summary.PageSize)
+	if summary.WALTotalSize < 32 || (summary.WALTotalSize-32)%frameSize != 0 {
+		return false
+	}
+	maxPhysFrames := (summary.WALTotalSize - 32) / frameSize
+	if int64(mxFrame) > maxPhysFrames {
+		return false
+	}
+	if mxFrame > 0 {
+		if !bytes.Equal(shmHeader[32:40], summary.WALSalt[:]) {
+			return false
+		}
+		if (summary.WALBigEnd && shmHeader[13] != 1) || (!summary.WALBigEnd && shmHeader[13] != 0) {
+			return false
+		}
+		if nPage == 0 {
 			return false
 		}
 	}
 	return true
+}
+
+// IsValidNodeWebStorageSQLiteSHM verifies that shmData is a valid SQLite WAL-index (-shm)
+// companion file (within MaxNodeDiagnosticBytes) matching expectedPageSize, minimum region
+// capacity for mxFrame, and the committed WAL watermark of walData.
+func IsValidNodeWebStorageSQLiteSHM(shmData []byte, expectedPageSize uint32, walData []byte) bool {
+	if expectedPageSize < 512 || expectedPageSize > 65536 || (expectedPageSize&(expectedPageSize-1)) != 0 {
+		return false
+	}
+	if len(shmData) > MaxNodeDiagnosticBytes {
+		return false
+	}
+	summary := SQLiteWALSummary{
+		PageSize:     expectedPageSize,
+		WALTotalSize: int64(len(walData)),
+	}
+	if len(walData) > 0 {
+		if len(walData) < 32 || len(walData) > MaxNodeDiagnosticBytes {
+			return false
+		}
+		bigEnd, hdrSalt1, hdrSalt2, s0, s1, ok := parseSQLiteWALHeader(walData[:32], int(expectedPageSize))
+		if !ok {
+			return false
+		}
+		frameSize := 24 + int(expectedPageSize)
+		if (len(walData)-32)%frameSize != 0 {
+			return false
+		}
+		nFrames := (len(walData) - 32) / frameSize
+		_, commFrames, commDBPages, commCk1, commCk2, ok := replaySQLiteWALFrames(
+			walData, int(expectedPageSize), bigEnd, hdrSalt1, hdrSalt2, s0, s1, nFrames, nil, 0,
+		)
+		if !ok {
+			return false
+		}
+		summary.HasWAL = true
+		summary.WALBigEnd = bigEnd
+		copy(summary.WALSalt[:], walData[16:24])
+		summary.CommittedFrames = commFrames
+		summary.CommittedDBPages = commDBPages
+		summary.CommittedCk1 = commCk1
+		summary.CommittedCk2 = commCk2
+	}
+	return IsValidNodeWebStorageSQLiteSHMHeader(shmData, int64(len(shmData)), summary)
 }
 
 var (
@@ -6619,35 +6904,45 @@ var (
 	sqliteZero28               [28]byte
 )
 
-// IsValidNodeWebStorageSQLiteJournal verifies that journalData is a valid SQLite rollback
-// journal (-journal) companion for a verified Web Storage database with expectedPageSize.
-func IsValidNodeWebStorageSQLiteJournal(journalData []byte, expectedPageSize uint32) bool {
+// IsValidNodeWebStorageSQLiteJournalHeader verifies a bounded >=28-byte SQLite rollback
+// journal (-journal) prefix and total file size against expectedPageSize.
+func IsValidNodeWebStorageSQLiteJournalHeader(journalPrefix []byte, journalTotalSize int64, expectedPageSize uint32) bool {
 	if expectedPageSize < 512 || expectedPageSize > 65536 || (expectedPageSize&(expectedPageSize-1)) != 0 {
 		return false
 	}
-	if len(journalData) == 0 {
-		return true
+	if journalTotalSize == 0 {
+		return len(journalPrefix) == 0
 	}
-	if len(journalData) > MaxNodeDiagnosticBytes || len(journalData) < 28 {
+	if journalTotalSize < 28 || len(journalPrefix) < 28 || int64(len(journalPrefix)) > journalTotalSize {
 		return false
 	}
 	validSectorAndPage := func() bool {
-		sectorSize := binary.BigEndian.Uint32(journalData[20:24])
+		sectorSize := binary.BigEndian.Uint32(journalPrefix[20:24])
 		if sectorSize < 512 || sectorSize > 65536 || (sectorSize&(sectorSize-1)) != 0 {
 			return false
 		}
-		return binary.BigEndian.Uint32(journalData[24:28]) == expectedPageSize
+		return binary.BigEndian.Uint32(journalPrefix[24:28]) == expectedPageSize
 	}
-	if bytes.Equal(journalData[:8], sqliteRollbackJournalMagic) {
+	if bytes.Equal(journalPrefix[:8], sqliteRollbackJournalMagic) {
 		return validSectorAndPage()
 	}
-	if len(journalData) >= 512 && bytes.Equal(journalData[:8], sqliteZero8[:]) {
-		if bytes.Equal(journalData[:28], sqliteZero28[:]) {
+	if journalTotalSize >= 512 && bytes.Equal(journalPrefix[:8], sqliteZero8[:]) {
+		if bytes.Equal(journalPrefix[:28], sqliteZero28[:]) {
 			return true
 		}
 		return validSectorAndPage()
 	}
 	return false
+}
+
+// IsValidNodeWebStorageSQLiteJournal verifies that journalData is a valid SQLite rollback
+// journal (-journal) companion (within MaxNodeDiagnosticBytes) for a verified Web Storage
+// database with expectedPageSize.
+func IsValidNodeWebStorageSQLiteJournal(journalData []byte, expectedPageSize uint32) bool {
+	if len(journalData) > MaxNodeDiagnosticBytes {
+		return false
+	}
+	return IsValidNodeWebStorageSQLiteJournalHeader(journalData, int64(len(journalData)), expectedPageSize)
 }
 
 func isValidNodeWebStorageSQLiteReader(r io.Reader) bool {

@@ -298,11 +298,15 @@ var (
 	maxNodeDiagnosticBytesCheck int64 = harness.MaxNodeDiagnosticBytes
 )
 
-// isKnownQwenConfigRelPath reports whether rel names a known Qwen config filename inside a
-// Qwen-specific hidden config directory (`.qwen`, `.qwen-*`, or `.qwen_*`). Root-level files
-// such as `settings.json` and ordinary scene directories such as `assets/settings.json` or
-// `config/settings.json` never match.
+// isKnownQwenConfigRelPath reports whether rel names a known Qwen config filename directly
+// inside a Qwen-specific hidden config directory (`.../.qwen/<file>`, or a top-level
+// `.qwen-*/<file>` / `.qwen_*/<file>`). Nested subdirectories such as
+// `.qwen-ws/frames/settings.json` or `.qwen-ws/.qwen-frames/settings.json`, root-level
+// `settings.json`, and ordinary scene directories such as `assets/settings.json` never match.
 func isKnownQwenConfigRelPath(rel string) bool {
+	if strings.HasPrefix(rel, "/") {
+		return false
+	}
 	idx := strings.LastIndexByte(rel, '/')
 	if idx <= 0 {
 		return false
@@ -318,12 +322,43 @@ func isKnownQwenConfigRelPath(rel string) bool {
 	default:
 		return false
 	}
-	for _, seg := range strings.Split(rel[:idx], "/") {
-		if seg == ".qwen" || strings.HasPrefix(seg, ".qwen-") || strings.HasPrefix(seg, ".qwen_") {
-			return true
-		}
+	parentDir := rel[:idx]
+	lastParent := parentDir
+	if pIdx := strings.LastIndexByte(parentDir, '/'); pIdx >= 0 {
+		lastParent = parentDir[pIdx+1:]
 	}
-	return false
+	if lastParent == ".qwen" {
+		return true
+	}
+	return !strings.Contains(parentDir, "/") &&
+		(strings.HasPrefix(parentDir, ".qwen-") || strings.HasPrefix(parentDir, ".qwen_"))
+}
+
+// readRegularFilePrefixInRoot nonblockingly opens name inside cur (refusing symlinks and
+// FIFOs), verifies regular-file + inode identity against st, and reads up to maxPrefix
+// leading bytes along with the verified file size on disk.
+func readRegularFilePrefixInRoot(cur *os.Root, name string, st os.FileInfo, maxPrefix int64) (prefix []byte, totalSize int64, ok bool) {
+	if cur == nil || name == "" || st == nil || st.Mode()&os.ModeSymlink != 0 || !st.Mode().IsRegular() || st.Size() < 0 || maxPrefix < 0 {
+		return nil, 0, false
+	}
+	f, fst, _, err := tasks.OpenRegularFileNonBlockInRoot(cur, name)
+	if err != nil {
+		return nil, 0, false
+	}
+	defer f.Close()
+	if !fst.Mode().IsRegular() || !os.SameFile(st, fst) || fst.Size() < 0 {
+		return nil, 0, false
+	}
+	totalSize = fst.Size()
+	readLimit := maxPrefix
+	if totalSize < readLimit {
+		readLimit = totalSize
+	}
+	data, rerr := io.ReadAll(io.LimitReader(f, readLimit))
+	if rerr != nil || int64(len(data)) != readLimit {
+		return nil, 0, false
+	}
+	return data, totalSize, true
 }
 
 // readRegularFileBoundedInRoot nonblockingly opens name inside cur (refusing symlinks and
@@ -351,28 +386,93 @@ func readRegularFileBoundedInRoot(cur *os.Root, name string, st os.FileInfo, max
 
 // validateNodeWebStorageDBInRoot reads dbName (and sibling dbName+"-wal" when present)
 // nonblockingly inside cur and validates the effective DB+WAL schema against Node v22 Web Storage.
-func validateNodeWebStorageDBInRoot(cur *os.Root, dbName string, dbSt os.FileInfo) (bool, uint32, []byte) {
+// When either the main database or sibling WAL exceeds maxNodeDiagnosticBytesCheck yet strictly
+// matches a bounded Web Storage header/prefix check, it returns (diagnosticOversized, summary)
+// so callers fail closed rather than treating an untouched oversized diagnostic as a scene edit.
+func validateNodeWebStorageDBInRoot(cur *os.Root, dbName string, dbSt os.FileInfo) (diagnosticArtifactStatus, harness.SQLiteWALSummary) {
+	if cur == nil || dbName == "" || dbSt == nil || dbSt.Mode()&os.ModeSymlink != 0 || !dbSt.Mode().IsRegular() {
+		return diagnosticNo, harness.SQLiteWALSummary{}
+	}
+	if dbSt.Size() > maxNodeDiagnosticBytesCheck {
+		dbPrefix, dbTotalSize, ok := readRegularFilePrefixInRoot(cur, dbName, dbSt, 65536)
+		if !ok {
+			return diagnosticNo, harness.SQLiteWALSummary{}
+		}
+		pageSize, ok := harness.IsValidOversizedNodeWebStorageSQLiteHeader(dbPrefix, dbTotalSize)
+		if !ok {
+			return diagnosticNo, harness.SQLiteWALSummary{}
+		}
+		page1 := dbPrefix[:pageSize]
+		walSt, err := cur.Lstat(dbName + "-wal")
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return diagnosticOversized, harness.SQLiteWALSummary{PageSize: pageSize}
+			}
+			return diagnosticNo, harness.SQLiteWALSummary{}
+		}
+		if walSt.Mode()&os.ModeSymlink != 0 || !walSt.Mode().IsRegular() {
+			return diagnosticNo, harness.SQLiteWALSummary{}
+		}
+		if walSt.Size() <= maxNodeDiagnosticBytesCheck {
+			walData, ok := readRegularFileBoundedInRoot(cur, dbName+"-wal", walSt, maxNodeDiagnosticBytesCheck)
+			if !ok {
+				return diagnosticNo, harness.SQLiteWALSummary{}
+			}
+			summary, ok := harness.InspectNodeWebStorageSQLiteWithWAL(page1, walData)
+			if !ok {
+				return diagnosticNo, harness.SQLiteWALSummary{}
+			}
+			return diagnosticOversized, summary
+		}
+		walPrefix, walTotalSize, ok := readRegularFilePrefixInRoot(cur, dbName+"-wal", walSt, harness.MaxNodeDiagnosticWALPrefixBytes)
+		if !ok {
+			return diagnosticNo, harness.SQLiteWALSummary{}
+		}
+		summary, ok := harness.InspectNodeWebStorageSQLiteWithOversizedWALPrefix(page1, walPrefix, walTotalSize)
+		if !ok {
+			return diagnosticNo, harness.SQLiteWALSummary{}
+		}
+		return diagnosticOversized, summary
+	}
+
 	dbData, ok := readRegularFileBoundedInRoot(cur, dbName, dbSt, maxNodeDiagnosticBytesCheck)
 	if !ok {
-		return false, 0, nil
+		return diagnosticNo, harness.SQLiteWALSummary{}
 	}
-	var walData []byte
 	walSt, err := cur.Lstat(dbName + "-wal")
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
-			return false, 0, nil
+			return diagnosticNo, harness.SQLiteWALSummary{}
 		}
-	} else {
-		walData, ok = readRegularFileBoundedInRoot(cur, dbName+"-wal", walSt, maxNodeDiagnosticBytesCheck)
+		summary, ok := harness.InspectNodeWebStorageSQLiteWithWAL(dbData, nil)
 		if !ok {
-			return false, 0, nil
+			return diagnosticNo, harness.SQLiteWALSummary{}
 		}
+		return diagnosticMatch, summary
 	}
-	valid, pageSize := harness.IsValidNodeWebStorageSQLiteWithWAL(dbData, walData)
-	if !valid {
-		return false, 0, nil
+	if walSt.Mode()&os.ModeSymlink != 0 || !walSt.Mode().IsRegular() {
+		return diagnosticNo, harness.SQLiteWALSummary{}
 	}
-	return true, pageSize, walData
+	if walSt.Size() <= maxNodeDiagnosticBytesCheck {
+		walData, ok := readRegularFileBoundedInRoot(cur, dbName+"-wal", walSt, maxNodeDiagnosticBytesCheck)
+		if !ok {
+			return diagnosticNo, harness.SQLiteWALSummary{}
+		}
+		summary, ok := harness.InspectNodeWebStorageSQLiteWithWAL(dbData, walData)
+		if !ok {
+			return diagnosticNo, harness.SQLiteWALSummary{}
+		}
+		return diagnosticMatch, summary
+	}
+	walPrefix, walTotalSize, ok := readRegularFilePrefixInRoot(cur, dbName+"-wal", walSt, harness.MaxNodeDiagnosticWALPrefixBytes)
+	if !ok {
+		return diagnosticNo, harness.SQLiteWALSummary{}
+	}
+	summary, ok := harness.InspectNodeWebStorageSQLiteWithOversizedWALPrefix(dbData, walPrefix, walTotalSize)
+	if !ok {
+		return diagnosticNo, harness.SQLiteWALSummary{}
+	}
+	return diagnosticOversized, summary
 }
 
 // classifySQLiteCompanionInRoot validates SQLite `-wal`, `-shm`, and `-journal` companion
@@ -409,44 +509,89 @@ func classifySQLiteCompanionInRoot(cur *os.Root, relDir, name string, st os.File
 	}
 	switch suffix {
 	case "-wal":
+		if baseSt.Size() > maxNodeDiagnosticBytesCheck {
+			dbPrefix, dbTotalSize, ok := readRegularFilePrefixInRoot(cur, base, baseSt, 65536)
+			if !ok {
+				return diagnosticNo
+			}
+			pageSize, ok := harness.IsValidOversizedNodeWebStorageSQLiteHeader(dbPrefix, dbTotalSize)
+			if !ok {
+				return diagnosticNo
+			}
+			page1 := dbPrefix[:pageSize]
+			if st.Size() <= maxNodeDiagnosticBytesCheck {
+				walData, ok := readRegularFileBoundedInRoot(cur, name, st, maxNodeDiagnosticBytesCheck)
+				if !ok {
+					return diagnosticNo
+				}
+				if _, ok := harness.InspectNodeWebStorageSQLiteWithWAL(page1, walData); ok {
+					return diagnosticOversized
+				}
+				return diagnosticNo
+			}
+			walPrefix, walTotalSize, ok := readRegularFilePrefixInRoot(cur, name, st, harness.MaxNodeDiagnosticWALPrefixBytes)
+			if !ok {
+				return diagnosticNo
+			}
+			if _, ok := harness.InspectNodeWebStorageSQLiteWithOversizedWALPrefix(page1, walPrefix, walTotalSize); ok {
+				return diagnosticOversized
+			}
+			return diagnosticNo
+		}
 		dbData, ok := readRegularFileBoundedInRoot(cur, base, baseSt, maxNodeDiagnosticBytesCheck)
 		if !ok {
 			return diagnosticNo
 		}
-		walData, ok := readRegularFileBoundedInRoot(cur, name, st, maxNodeDiagnosticBytesCheck)
+		if st.Size() <= maxNodeDiagnosticBytesCheck {
+			walData, ok := readRegularFileBoundedInRoot(cur, name, st, maxNodeDiagnosticBytesCheck)
+			if !ok {
+				return diagnosticNo
+			}
+			if _, ok := harness.InspectNodeWebStorageSQLiteWithWAL(dbData, walData); ok {
+				return diagnosticMatch
+			}
+			return diagnosticNo
+		}
+		walPrefix, walTotalSize, ok := readRegularFilePrefixInRoot(cur, name, st, harness.MaxNodeDiagnosticWALPrefixBytes)
 		if !ok {
 			return diagnosticNo
 		}
-		if valid, _ := harness.IsValidNodeWebStorageSQLiteWithWAL(dbData, walData); valid {
-			return diagnosticMatch
+		if _, ok := harness.InspectNodeWebStorageSQLiteWithOversizedWALPrefix(dbData, walPrefix, walTotalSize); ok {
+			return diagnosticOversized
 		}
 		return diagnosticNo
 	case "-shm":
-		valid, pageSize, walData := validateNodeWebStorageDBInRoot(cur, base, baseSt)
-		if !valid {
+		dbStatus, summary := validateNodeWebStorageDBInRoot(cur, base, baseSt)
+		if dbStatus == diagnosticNo {
 			return diagnosticNo
 		}
-		shmData, ok := readRegularFileBoundedInRoot(cur, name, st, maxNodeDiagnosticBytesCheck)
+		shmHdr, totalSize, ok := readRegularFilePrefixInRoot(cur, name, st, 96)
 		if !ok {
 			return diagnosticNo
 		}
-		if harness.IsValidNodeWebStorageSQLiteSHM(shmData, pageSize, walData) {
-			return diagnosticMatch
+		if !harness.IsValidNodeWebStorageSQLiteSHMHeader(shmHdr, totalSize, summary) {
+			return diagnosticNo
 		}
-		return diagnosticNo
+		if totalSize > maxNodeDiagnosticBytesCheck || dbStatus == diagnosticOversized {
+			return diagnosticOversized
+		}
+		return diagnosticMatch
 	case "-journal":
-		valid, pageSize, _ := validateNodeWebStorageDBInRoot(cur, base, baseSt)
-		if !valid {
+		dbStatus, summary := validateNodeWebStorageDBInRoot(cur, base, baseSt)
+		if dbStatus == diagnosticNo {
 			return diagnosticNo
 		}
-		journalData, ok := readRegularFileBoundedInRoot(cur, name, st, maxNodeDiagnosticBytesCheck)
+		jHdr, totalSize, ok := readRegularFilePrefixInRoot(cur, name, st, 28)
 		if !ok {
 			return diagnosticNo
 		}
-		if harness.IsValidNodeWebStorageSQLiteJournal(journalData, pageSize) {
-			return diagnosticMatch
+		if !harness.IsValidNodeWebStorageSQLiteJournalHeader(jHdr, totalSize, summary.PageSize) {
+			return diagnosticNo
 		}
-		return diagnosticNo
+		if totalSize > maxNodeDiagnosticBytesCheck || dbStatus == diagnosticOversized {
+			return diagnosticOversized
+		}
+		return diagnosticMatch
 	default:
 		return diagnosticNo
 	}
@@ -465,8 +610,8 @@ func classifyNodeDiagnosticArtifactInRoot(cur *os.Root, relDir, name string, st 
 	if cur == nil || st == nil {
 		return diagnosticNo
 	}
-	if classifySQLiteCompanionInRoot(cur, relDir, name, st) == diagnosticMatch {
-		return diagnosticMatch
+	if compStatus := classifySQLiteCompanionInRoot(cur, relDir, name, st); compStatus != diagnosticNo {
+		return compStatus
 	}
 	if st.Size() <= 2 {
 		return diagnosticNo
@@ -511,10 +656,8 @@ func classifyNodeDiagnosticArtifactInRoot(cur *os.Root, relDir, name string, st 
 	}
 
 	if bytes.HasPrefix(head, []byte("SQLite format 3\x00")) {
-		if valid, _, _ := validateNodeWebStorageDBInRoot(cur, name, st); valid {
-			return diagnosticMatch
-		}
-		return diagnosticNo
+		status, _ := validateNodeWebStorageDBInRoot(cur, name, st)
+		return status
 	}
 
 	firstNonWS := byte(0)
@@ -590,10 +733,8 @@ func validateNodeDiagnosticKindInRoot(cur *os.Root, name string, st os.FileInfo,
 		return diagnosticNo
 	}
 	if kind == harness.NodeDiagLocalStorage {
-		if valid, _, _ := validateNodeWebStorageDBInRoot(cur, name, st); valid {
-			return diagnosticMatch
-		}
-		return diagnosticNo
+		status, _ := validateNodeWebStorageDBInRoot(cur, name, st)
+		return status
 	}
 	maxBytes := harness.MaxBytesForNodeDiagnosticKind(kind)
 	if kind == harness.NodeDiagV8ProfLog {
@@ -649,10 +790,14 @@ func matchManifestDiagnosticEntryInRoot(cur *os.Root, name string, st os.FileInf
 			if e.ContentHash == liveHash {
 				if e.Kind == "localstorage" || e.Kind == "" {
 					if _, werr := cur.Lstat(name + "-wal"); !errors.Is(werr, os.ErrNotExist) {
-						if valid, _, _ := validateNodeWebStorageDBInRoot(cur, name, st); valid {
+						switch status, _ := validateNodeWebStorageDBInRoot(cur, name, st); status {
+						case diagnosticMatch:
 							return diagnosticMatch
+						case diagnosticOversized:
+							return diagnosticOversized
+						default:
+							continue
 						}
-						continue
 					}
 				}
 				return diagnosticMatch
@@ -762,20 +907,8 @@ func workspaceHasAddedSceneFile(cur *os.Root, relDir string, cfg workspaceScanCo
 		isProtected := runstore.IsProtectedCoreStarterPath(rel)
 		if cfg.hasManifest && !isProtected {
 			pathHash := runstore.HashStarterExcludedRelPath(rel)
-			if cfg.manifestVersion == runstore.StarterExcludedLegacyManifestVersion {
-				if isRegular && len(cfg.manifestDiags) > 0 {
-					if diagEntries := cfg.manifestDiags[pathHash]; len(diagEntries) > 0 {
-						switch matchManifestDiagnosticEntryInRoot(cur, name, st, diagEntries) {
-						case diagnosticMatch:
-							continue
-						case diagnosticOversized:
-							if state.oversizedDiagRel == "" {
-								state.oversizedDiagRel = rel
-							}
-							continue
-						}
-					}
-				}
+			isAmbiguousLegacyV1 := cfg.manifestVersion == runstore.StarterExcludedLegacyManifestVersion && len(cfg.manifestDiags) == 0
+			if isAmbiguousLegacyV1 {
 				if cfg.manifestHashes[pathHash] {
 					if cfg.legacyExcluded[rel] || isKnownQwenConfigRelPath(rel) {
 						continue
@@ -903,7 +1036,7 @@ func checkStarterSceneUnmodifiedInRun(runDir, workDir string, task tasks.Task, e
 			hasManifest = true
 		}
 	}
-	if !hasManifest || parsedManifest.Version == runstore.StarterExcludedLegacyManifestVersion {
+	if !hasManifest || (parsedManifest.Version == runstore.StarterExcludedLegacyManifestVersion && len(parsedManifest.DiagnosticEntries) == 0) {
 		legacyExcluded = make(map[string]bool)
 		workPaths, derr := harness.DiscoverWorkspaceLocalQwenConfigRelPaths(workDir)
 		if derr != nil {

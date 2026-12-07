@@ -13646,5 +13646,197 @@ func TestFix56SQLiteWALSHMAndJournalValidators(t *testing.T) {
 		if IsValidNodeWebStorageSQLiteJournal(badSector, 4096) {
 			t.Fatal("accepted hot journal with non-power-of-2 sectorSize")
 		}
+		// Bounded 28-byte header check including >32 MiB oversized journal size.
+		if !IsValidNodeWebStorageSQLiteJournalHeader(hot[:28], 64<<20, 4096) {
+			t.Fatal("IsValidNodeWebStorageSQLiteJournalHeader rejected valid oversized hot journal header")
+		}
+		if !IsValidNodeWebStorageSQLiteJournalHeader(persist[:28], 64<<20, 4096) {
+			t.Fatal("IsValidNodeWebStorageSQLiteJournalHeader rejected valid oversized PERSIST journal header")
+		}
+		if IsValidNodeWebStorageSQLiteJournalHeader(hot[:20], 512, 4096) {
+			t.Fatal("IsValidNodeWebStorageSQLiteJournalHeader accepted short <28-byte header")
+		}
+	})
+}
+
+func TestFix57SQLiteMultiRegionSHMAndOversizedWALPrefix(t *testing.T) {
+	t.Run("MinSQLiteSHMBytes matches SQLite WAL-index region capacity", func(t *testing.T) {
+		cases := []struct {
+			mxFrame uint32
+			want    int64
+		}{
+			{0, 32768},
+			{1, 32768},
+			{4062, 32768},
+			{4063, 65536},
+			{5135, 65536},
+			{8158, 65536},
+			{8159, 98304},
+			{14369, 131072},
+		}
+		for _, tc := range cases {
+			if got := MinSQLiteSHMBytes(tc.mxFrame); got != tc.want {
+				t.Fatalf("MinSQLiteSHMBytes(%d) = %d, want %d", tc.mxFrame, got, tc.want)
+			}
+		}
+	})
+
+	hostNode, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not on PATH; skipping live SQLite multi-region WAL/SHM verification")
+	}
+
+	t.Run("Multi-region SHM (>4062 frames), checkpoints, forged/truncated SHM, and oversized WAL/DB prefix checks", func(t *testing.T) {
+		dir := t.TempDir()
+		dbPath := filepath.Join(dir, "ls.sqlite")
+		if out, err := exec.Command(hostNode, "--experimental-webstorage", "--localstorage-file="+dbPath, "-e", `localStorage.setItem("init","1")`).CombinedOutput(); err != nil {
+			t.Fatalf("node webstorage init failed: %v (%s)", err, string(out))
+		}
+		// Hold a read snapshot while generating >4,200 WAL frames (2 SHM regions = 65,536 bytes, <= 32 MiB) via real localStorage.setItem.
+		genJS := fmt.Sprintf(`
+const {DatabaseSync} = require('node:sqlite');
+const reader = new DatabaseSync(%q);
+reader.exec('BEGIN; SELECT count(*) FROM nodejs_webstorage;');
+const pad = 'x'.repeat(2000);
+for (let i = 0; i < 4800; i++) {
+  localStorage.setItem('k' + (i %% 8), i + ':' + pad);
+}
+process.exit(0);
+`, dbPath)
+		if out, err := exec.Command(hostNode, "--experimental-webstorage", "--localstorage-file="+dbPath, "-e", genJS).CombinedOutput(); err != nil {
+			t.Fatalf("multi-region WAL generation failed: %v (%s)", err, string(out))
+		}
+		dbBytes, err := os.ReadFile(dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		walBytes, err := os.ReadFile(dbPath + "-wal")
+		if err != nil {
+			t.Fatal(err)
+		}
+		shmBytes, err := os.ReadFile(dbPath + "-shm")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(shmBytes) < 65536 {
+			t.Fatalf("expected multi-region SHM >= 65536 bytes, got %d (WAL=%d)", len(shmBytes), len(walBytes))
+		}
+		summary, ok := InspectNodeWebStorageSQLiteWithWAL(dbBytes, walBytes)
+		if !ok {
+			t.Fatalf("InspectNodeWebStorageSQLiteWithWAL rejected genuine multi-region DB+WAL (WAL=%d)", len(walBytes))
+		}
+		if !summary.HasWAL || summary.WALHeaderOnly || summary.CommittedFrames <= 4062 {
+			t.Fatalf("unexpected WAL summary: %+v (want HasWAL=true, WALHeaderOnly=false, CommittedFrames>4062)", summary)
+		}
+		if !IsValidNodeWebStorageSQLiteSHMHeader(shmBytes[:96], int64(len(shmBytes)), summary) {
+			t.Fatalf("IsValidNodeWebStorageSQLiteSHMHeader rejected intact %d-byte multi-region SHM (mxFrame=%d)", len(shmBytes), summary.CommittedFrames)
+		}
+		if !IsValidNodeWebStorageSQLiteSHM(shmBytes, summary.PageSize, walBytes) {
+			t.Fatal("IsValidNodeWebStorageSQLiteSHM rejected intact multi-region SHM")
+		}
+		// Truncated SHM (first 32,768 bytes only) -> MUST reject!
+		if IsValidNodeWebStorageSQLiteSHMHeader(shmBytes[:96], 32768, summary) {
+			t.Fatal("IsValidNodeWebStorageSQLiteSHMHeader accepted truncated 32 KiB SHM for >4062 frames")
+		}
+		if IsValidNodeWebStorageSQLiteSHM(shmBytes[:32768], summary.PageSize, walBytes) {
+			t.Fatal("IsValidNodeWebStorageSQLiteSHM accepted truncated 32 KiB SHM for >4062 frames")
+		}
+		// Forged 32,768-byte SHM with lowered mxFrame=1 and recomputed valid aCksum -> MUST reject!
+		forgedShm := append([]byte(nil), shmBytes[:32768]...)
+		binary.LittleEndian.PutUint32(forgedShm[16:20], 1)
+		fc0, fc1 := sqliteWALChecksum(forgedShm[0:40], false, 0, 0)
+		binary.LittleEndian.PutUint32(forgedShm[40:44], fc0)
+		binary.LittleEndian.PutUint32(forgedShm[44:48], fc1)
+		copy(forgedShm[48:96], forgedShm[0:48])
+		if IsValidNodeWebStorageSQLiteSHMHeader(forgedShm[:96], 32768, summary) {
+			t.Fatal("IsValidNodeWebStorageSQLiteSHMHeader accepted forged mxFrame=1 SHM")
+		}
+		if IsValidNodeWebStorageSQLiteSHM(forgedShm, summary.PageSize, walBytes) {
+			t.Fatal("IsValidNodeWebStorageSQLiteSHM accepted forged mxFrame=1 SHM")
+		}
+		// Tampered nPage or aFrameCksum with valid aCksum -> MUST reject!
+		badNPage := append([]byte(nil), shmBytes[:96]...)
+		binary.LittleEndian.PutUint32(badNPage[20:24], summary.CommittedDBPages+1)
+		nc0, nc1 := sqliteWALChecksum(badNPage[0:40], false, 0, 0)
+		binary.LittleEndian.PutUint32(badNPage[40:44], nc0)
+		binary.LittleEndian.PutUint32(badNPage[44:48], nc1)
+		copy(badNPage[48:96], badNPage[0:48])
+		if IsValidNodeWebStorageSQLiteSHMHeader(badNPage, int64(len(shmBytes)), summary) {
+			t.Fatal("IsValidNodeWebStorageSQLiteSHMHeader accepted SHM with mismatched nPage")
+		}
+		badFrameCk := append([]byte(nil), shmBytes[:96]...)
+		binary.LittleEndian.PutUint32(badFrameCk[24:28], summary.CommittedCk1^1)
+		kc0, kc1 := sqliteWALChecksum(badFrameCk[0:40], false, 0, 0)
+		binary.LittleEndian.PutUint32(badFrameCk[40:44], kc0)
+		binary.LittleEndian.PutUint32(badFrameCk[44:48], kc1)
+		copy(badFrameCk[48:96], badFrameCk[0:48])
+		if IsValidNodeWebStorageSQLiteSHMHeader(badFrameCk, int64(len(shmBytes)), summary) {
+			t.Fatal("IsValidNodeWebStorageSQLiteSHMHeader accepted SHM with mismatched aFrameCksum")
+		}
+		// Non-zero mxFrame paired with no WAL -> MUST reject!
+		if IsValidNodeWebStorageSQLiteSHM(shmBytes, summary.PageSize, nil) {
+			t.Fatal("IsValidNodeWebStorageSQLiteSHM accepted mxFrame>0 SHM with nil WAL")
+		}
+
+		// Oversized WAL prefix check using bounded 1 MiB prefix of the genuine WAL + simulated >32 MiB frame-aligned size.
+		prefixLen := len(walBytes)
+		if prefixLen > MaxNodeDiagnosticWALPrefixBytes {
+			prefixLen = MaxNodeDiagnosticWALPrefixBytes
+		}
+		frameSize := int64(24 + summary.PageSize)
+		oversizedWALTotal := int64(32) + int64(14369)*frameSize // ~59 MiB, frame-aligned
+		ovSummary, ok := InspectNodeWebStorageSQLiteWithOversizedWALPrefix(dbBytes, walBytes[:prefixLen], oversizedWALTotal)
+		if !ok || !ovSummary.HasWAL || !ovSummary.WALHeaderOnly || ovSummary.WALTotalSize != oversizedWALTotal {
+			t.Fatalf("InspectNodeWebStorageSQLiteWithOversizedWALPrefix failed: ok=%v summary=%+v", ok, ovSummary)
+		}
+		if !IsValidNodeWebStorageSQLiteSHMHeader(shmBytes[:96], int64(len(shmBytes)), ovSummary) {
+			t.Fatal("IsValidNodeWebStorageSQLiteSHMHeader rejected valid SHM against oversized WAL summary")
+		}
+		if IsValidNodeWebStorageSQLiteSHMHeader(shmBytes[:96], 32768, ovSummary) {
+			t.Fatal("IsValidNodeWebStorageSQLiteSHMHeader accepted truncated 32 KiB SHM against oversized WAL summary")
+		}
+		if _, ok := InspectNodeWebStorageSQLiteWithOversizedWALPrefix(dbBytes, walBytes[:prefixLen], oversizedWALTotal+7); ok {
+			t.Fatal("InspectNodeWebStorageSQLiteWithOversizedWALPrefix accepted non-frame-aligned walTotalSize")
+		}
+		// Oversized DB header check.
+		if ps, ok := IsValidOversizedNodeWebStorageSQLiteHeader(dbBytes[:4096], 64<<20); !ok || ps != 4096 {
+			t.Fatalf("IsValidOversizedNodeWebStorageSQLiteHeader = (%d, %v), want (4096, true)", ps, ok)
+		}
+		if _, ok := IsValidOversizedNodeWebStorageSQLiteHeader(dbBytes[:4096], (64<<20)+13); ok {
+			t.Fatal("IsValidOversizedNodeWebStorageSQLiteHeader accepted unaligned dbTotalSize")
+		}
+
+		// Real PASSIVE / FULL / RESTART checkpoints and same-connection RESTART+write with stale tail frames.
+		for _, mode := range []string{"PASSIVE", "FULL", "RESTART"} {
+			ckptJS := fmt.Sprintf(`const {DatabaseSync} = require('node:sqlite'); const db = new DatabaseSync(%q); db.exec('PRAGMA wal_checkpoint(%s);'); process.exit(0);`, dbPath, mode)
+			if out, err := exec.Command(hostNode, "-e", ckptJS).CombinedOutput(); err != nil {
+				t.Fatalf("wal_checkpoint(%s) failed: %v (%s)", mode, err, string(out))
+			}
+			cDB, _ := os.ReadFile(dbPath)
+			cWAL, _ := os.ReadFile(dbPath + "-wal")
+			cSHM, _ := os.ReadFile(dbPath + "-shm")
+			cSum, ok := InspectNodeWebStorageSQLiteWithWAL(cDB, cWAL)
+			if !ok {
+				t.Fatalf("InspectNodeWebStorageSQLiteWithWAL failed after wal_checkpoint(%s)", mode)
+			}
+			if !IsValidNodeWebStorageSQLiteSHMHeader(cSHM[:96], int64(len(cSHM)), cSum) {
+				t.Fatalf("IsValidNodeWebStorageSQLiteSHMHeader rejected real SHM after wal_checkpoint(%s): summary=%+v", mode, cSum)
+			}
+		}
+		// Same-connection RESTART followed by a fresh write leaves stale old-salt tail frames in WAL.
+		restartWriteJS := fmt.Sprintf(`const {DatabaseSync} = require('node:sqlite'); const db = new DatabaseSync(%q); db.exec('PRAGMA wal_checkpoint(RESTART);'); db.prepare('INSERT OR REPLACE INTO nodejs_webstorage(key, value) VALUES (?, ?)').run(Buffer.from('after', 'utf16le'), Buffer.from('val', 'utf16le')); process.exit(0);`, dbPath)
+		if out, err := exec.Command(hostNode, "-e", restartWriteJS).CombinedOutput(); err != nil {
+			t.Fatalf("RESTART+write failed: %v (%s)", err, string(out))
+		}
+		rDB, _ := os.ReadFile(dbPath)
+		rWAL, _ := os.ReadFile(dbPath + "-wal")
+		rSHM, _ := os.ReadFile(dbPath + "-shm")
+		rSum, ok := InspectNodeWebStorageSQLiteWithWAL(rDB, rWAL)
+		if !ok || rSum.CommittedFrames == 0 {
+			t.Fatalf("InspectNodeWebStorageSQLiteWithWAL failed after RESTART+write: ok=%v sum=%+v", ok, rSum)
+		}
+		if !IsValidNodeWebStorageSQLiteSHMHeader(rSHM[:96], int64(len(rSHM)), rSum) {
+			t.Fatalf("IsValidNodeWebStorageSQLiteSHMHeader rejected real SHM after RESTART+write (stale tail): sum=%+v", rSum)
+		}
 	})
 }
