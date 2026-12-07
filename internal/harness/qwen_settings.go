@@ -2,12 +2,15 @@ package harness
 
 import (
 	"bytes"
+	"context"
+	"debug/elf"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -16,7 +19,9 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -898,23 +903,23 @@ func cloneOrderedJSONValue(v any) any {
 	}
 }
 
-func resolveEnvVarsInOrderedJSONValue(v any, bootEnv, homeEnv map[string]string) any {
+func resolveEnvVarsInOrderedJSONValue(v any, bootEnv, homeEnv map[string]string, getMode func() qwenProcessEnvEqualsMode) any {
 	switch x := v.(type) {
 	case string:
-		return resolveQwenEnvVarsWithEnv(x, bootEnv, homeEnv)
+		return resolveQwenEnvVarsWithEnvAndMode(x, bootEnv, homeEnv, getMode)
 	case *orderedJSONObj:
 		if x == nil {
 			return nil
 		}
 		out := newOrderedJSONObj()
 		for _, f := range x.Fields {
-			out.Set(f.Key, resolveEnvVarsInOrderedJSONValue(f.Val, bootEnv, homeEnv))
+			out.Set(f.Key, resolveEnvVarsInOrderedJSONValue(f.Val, bootEnv, homeEnv, getMode))
 		}
 		return out
 	case []any:
 		out := make([]any, len(x))
 		for i, item := range x {
-			out[i] = resolveEnvVarsInOrderedJSONValue(item, bootEnv, homeEnv)
+			out[i] = resolveEnvVarsInOrderedJSONValue(item, bootEnv, homeEnv, getMode)
 		}
 		return out
 	default:
@@ -2459,13 +2464,39 @@ func normalizeNodeProcessEnvWriteKey(key string) (string, bool) {
 	return k, true
 }
 
-// lookupNodeProcessEnvRead mirrors Node 22 process.env[rawName] (getenv) semantics:
-// names are truncated at the first NUL byte, and on Linux (glibc) getenv scans
-// environ entries "KEY=VALUE\0" for strncmp(ep, name, len) == 0 && ep[len] == '='
-// without rejecting '=' inside name (unlike setenv). Non-Linux libc getenv rejects
-// '=' in lookup names. Returns baseKey (the underlying environ key when matched or
-// probed) so callers can enforce protected-variable checks on the underlying key.
-func lookupNodeProcessEnvRead(env map[string]string, rawName string) (baseKey, val string, ok bool) {
+type qwenProcessEnvEqualsMode uint8
+
+const (
+	qwenEnvEqualsReject      qwenProcessEnvEqualsMode = iota // musl, FreeBSD, Windows: reject '='
+	qwenEnvEqualsValuePrefix                                 // glibc (Linux): CutPrefix(env[K], P+"=")
+	qwenEnvEqualsBaseKey                                     // Darwin (Apple Libc __findenv): env[K]
+)
+
+type qwenNodeEqualsProbeCacheKey struct {
+	path      string
+	pathEnv   string
+	size      int64
+	mtimeNano int64
+}
+
+var (
+	qwenNodeEqualsProbeCacheMu sync.Mutex
+	qwenNodeEqualsProbeCache   = map[qwenNodeEqualsProbeCacheKey]qwenProcessEnvEqualsMode{}
+)
+
+// lookupNodeProcessEnvReadWithMode mirrors Node 22 process.env[rawName] (uv_os_getenv -> libc getenv)
+// semantics for a given libc '='-in-key mode:
+//   - names are truncated at the first NUL byte;
+//   - empty names and leading '=' return not found;
+//   - without '=', exact env[name] lookup is performed;
+//   - with '=' at eq > 0:
+//     - qwenEnvEqualsValuePrefix (Linux glibc): matches env[K] with prefix P+"=" and returns suffix;
+//     - qwenEnvEqualsBaseKey (Darwin Apple Libc __findenv): stops at first '=' and returns full env[K];
+//     - qwenEnvEqualsReject (Linux musl, FreeBSD, Windows): rejects '=' and returns not found.
+//
+// Returns baseKey (the underlying environ key when matched or probed) so callers can enforce
+// protected-variable checks on the underlying key in all three modes.
+func lookupNodeProcessEnvReadWithMode(env map[string]string, rawName string, mode qwenProcessEnvEqualsMode) (baseKey, val string, ok bool) {
 	name := truncateAtNUL(rawName)
 	if name == "" {
 		return "", "", false
@@ -2475,20 +2506,380 @@ func lookupNodeProcessEnvRead(env map[string]string, rawName string) (baseKey, v
 		v, exists := env[name]
 		return name, v, exists
 	}
-	if eq == 0 || runtime.GOOS != "linux" {
-		// POSIX/glibc environ cannot have an empty key before '='; non-Linux
-		// libc getenv (Darwin/FreeBSD/Windows) rejects '=' in lookup names.
+	if eq == 0 {
 		return "", "", false
 	}
 	baseKey = name[:eq]
-	rawVal, exists := env[baseKey]
-	if !exists {
+	switch mode {
+	case qwenEnvEqualsValuePrefix:
+		rawVal, exists := env[baseKey]
+		if !exists {
+			return baseKey, "", false
+		}
+		if after, matched := strings.CutPrefix(rawVal, name[eq+1:]+"="); matched {
+			return baseKey, after, true
+		}
+		return baseKey, "", false
+	case qwenEnvEqualsBaseKey:
+		rawVal, exists := env[baseKey]
+		return baseKey, rawVal, exists
+	default:
 		return baseKey, "", false
 	}
-	if after, matched := strings.CutPrefix(rawVal, name[eq+1:]+"="); matched {
-		return baseKey, after, true
+}
+
+func lookupExecInPATH(pathEnv, name string) string {
+	if pathEnv == "" || name == "" {
+		return ""
 	}
-	return baseKey, "", false
+	for _, dir := range filepath.SplitList(pathEnv) {
+		if dir == "" {
+			dir = "."
+		}
+		cand := filepath.Join(dir, name)
+		st, err := os.Stat(cand)
+		if err == nil && st.Mode().IsRegular() && st.Mode()&0o111 != 0 {
+			return cand
+		}
+	}
+	return ""
+}
+
+func classifyLinuxELFEqualsMode(binPath string) (qwenProcessEnvEqualsMode, bool) {
+	if binPath == "" {
+		return qwenEnvEqualsReject, false
+	}
+	st, err := os.Stat(binPath)
+	if err != nil || !st.Mode().IsRegular() {
+		return qwenEnvEqualsReject, false
+	}
+	f, err := os.Open(binPath)
+	if err != nil {
+		return qwenEnvEqualsReject, false
+	}
+	defer f.Close()
+	fst, err := f.Stat()
+	if err != nil || !fst.Mode().IsRegular() {
+		return qwenEnvEqualsReject, false
+	}
+	ef, err := elf.NewFile(f)
+	if err != nil {
+		return qwenEnvEqualsReject, false
+	}
+	defer ef.Close()
+
+	for _, p := range ef.Progs {
+		if p.Type != elf.PT_INTERP || p.Filesz == 0 || p.Filesz > 4096 {
+			continue
+		}
+		interpBytes, rerr := io.ReadAll(io.LimitReader(p.Open(), 4096))
+		if rerr != nil {
+			continue
+		}
+		lower := strings.ToLower(strings.TrimRight(string(interpBytes), "\x00"))
+		if strings.Contains(lower, "musl") {
+			return qwenEnvEqualsReject, true
+		}
+		if strings.Contains(lower, "ld-linux") || strings.Contains(lower, "ld64.so") {
+			return qwenEnvEqualsValuePrefix, true
+		}
+	}
+
+	if libs, lerr := ef.ImportedLibraries(); lerr == nil {
+		hasGlibc := false
+		for _, lib := range libs {
+			lower := strings.ToLower(lib)
+			if strings.Contains(lower, "musl") {
+				return qwenEnvEqualsReject, true
+			}
+			if lower == "libc.so.6" {
+				hasGlibc = true
+			}
+		}
+		if hasGlibc {
+			return qwenEnvEqualsValuePrefix, true
+		}
+	}
+
+	return qwenEnvEqualsReject, false
+}
+
+func isPathInsideWorkspace(cand, absWS, realWS string) bool {
+	if cand == "" || (absWS == "" && realWS == "") {
+		return false
+	}
+	absCand := cand
+	if !filepath.IsAbs(absCand) {
+		if a, err := filepath.Abs(absCand); err == nil && a != "" {
+			absCand = a
+		}
+	}
+	if _, inside := workspaceRelFromLexicalPath(absCand, absWS, realWS); inside {
+		return true
+	}
+	if realCand, err := filepath.EvalSymlinks(absCand); err == nil && realCand != "" {
+		if _, inside := workspaceRelFromLexicalPath(realCand, absWS, realWS); inside {
+			return true
+		}
+	}
+	return false
+}
+
+func readRegularFilePrefix(filePath string, limit int64) ([]byte, error) {
+	if filePath == "" || limit <= 0 {
+		return nil, os.ErrNotExist
+	}
+	st, err := os.Stat(filePath)
+	if err != nil {
+		return nil, err
+	}
+	if !st.Mode().IsRegular() {
+		return nil, fmt.Errorf("file %q is not a regular file", filePath)
+	}
+	if st.Size() <= maxQwenEnvFileBytes {
+		raw, rerr := readExternalRegularFileFollowingSymlinks(nil, "", filePath, maxQwenEnvFileBytes)
+		if rerr != nil {
+			return nil, rerr
+		}
+		if int64(len(raw)) > limit {
+			return raw[:limit], nil
+		}
+		return raw, nil
+	}
+	f, err := os.Open(filePath)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	fst, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !fst.Mode().IsRegular() {
+		return nil, fmt.Errorf("file %q is not a regular file", filePath)
+	}
+	return io.ReadAll(io.LimitReader(f, limit))
+}
+
+func isNodeBinaryName(base string) bool {
+	if base == "node" || base == "nodejs" {
+		return true
+	}
+	if strings.HasPrefix(base, "node") && len(base) > 4 {
+		c := base[4]
+		return (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_'
+	}
+	return false
+}
+
+func parseShebangLine(data []byte) (interp, rest string, ok bool) {
+	if len(data) < 2 || data[0] != '#' || data[1] != '!' {
+		return "", "", false
+	}
+	line := string(data[2:])
+	if nl := strings.IndexByte(line, '\n'); nl >= 0 {
+		line = line[:nl]
+	}
+	line = strings.TrimSpace(strings.TrimSuffix(line, "\r"))
+	if line == "" {
+		return "", "", false
+	}
+	if idx := strings.IndexAny(line, " \t"); idx >= 0 {
+		return line[:idx], strings.TrimSpace(line[idx+1:]), true
+	}
+	return line, "", true
+}
+
+func parseEnvShebangTarget(rest string) string {
+	fields := strings.Fields(rest)
+	for i := 0; i < len(fields); i++ {
+		tok := fields[i]
+		if tok == "--" {
+			if i+1 < len(fields) {
+				return fields[i+1]
+			}
+			return ""
+		}
+		if tok == "-u" || tok == "--unset" || tok == "-C" || tok == "--chdir" || tok == "-a" || tok == "--argv0" {
+			i++
+			continue
+		}
+		if strings.HasPrefix(tok, "-") || strings.Contains(tok, "=") {
+			continue
+		}
+		return tok
+	}
+	return ""
+}
+
+func probeNodeProcessEnvEqualsMode(nodePath, pathEnv string) (qwenProcessEnvEqualsMode, bool) {
+	st, err := os.Stat(nodePath)
+	if err != nil || !st.Mode().IsRegular() || st.Mode()&0o111 == 0 {
+		return qwenEnvEqualsReject, false
+	}
+	cleanPath := filepath.Clean(nodePath)
+	if realPath, rerr := filepath.EvalSymlinks(cleanPath); rerr == nil && realPath != "" {
+		cleanPath = realPath
+	}
+	key := qwenNodeEqualsProbeCacheKey{
+		path:      cleanPath,
+		pathEnv:   pathEnv,
+		size:      st.Size(),
+		mtimeNano: st.ModTime().UnixNano(),
+	}
+	qwenNodeEqualsProbeCacheMu.Lock()
+	if cached, ok := qwenNodeEqualsProbeCache[key]; ok {
+		qwenNodeEqualsProbeCacheMu.Unlock()
+		return cached, true
+	}
+	qwenNodeEqualsProbeCacheMu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, nodePath, "-e",
+		`process.stdout.write(process.env["LMARK_P=a"]===undefined?"R":process.env["LMARK_P=a"]==="b"?"V":process.env["LMARK_P=a"]==="a=b"?"B":"U")`)
+	cmd.Env = []string{"PATH=" + pathEnv, "LMARK_P=a=b"}
+	out, err := cmd.Output()
+	if err != nil {
+		return qwenEnvEqualsReject, false
+	}
+	var mode qwenProcessEnvEqualsMode
+	switch strings.TrimSpace(string(out)) {
+	case "V":
+		mode = qwenEnvEqualsValuePrefix
+	case "R":
+		mode = qwenEnvEqualsReject
+	case "B":
+		mode = qwenEnvEqualsBaseKey
+	default:
+		return qwenEnvEqualsReject, false
+	}
+
+	qwenNodeEqualsProbeCacheMu.Lock()
+	if len(qwenNodeEqualsProbeCache) >= 64 {
+		clear(qwenNodeEqualsProbeCache)
+	}
+	qwenNodeEqualsProbeCache[key] = mode
+	qwenNodeEqualsProbeCacheMu.Unlock()
+	return mode, true
+}
+
+// detectQwenProcessEnvEqualsMode determines how Qwen's active Node runtime handles '=' in
+// process.env lookup names (uv_os_getenv -> libc getenv) across Darwin, FreeBSD, Windows,
+// and Linux (glibc vs musl, including wrapped/patched runtimes). Never executes any file
+// located inside the benchmark workspace.
+func detectQwenProcessEnvEqualsMode(env map[string]string, absWS, realWS string) qwenProcessEnvEqualsMode {
+	switch runtime.GOOS {
+	case "darwin":
+		return qwenEnvEqualsBaseKey
+	case "freebsd", "windows":
+		return qwenEnvEqualsReject
+	case "linux":
+	default:
+		return qwenEnvEqualsReject
+	}
+
+	pathEnv, hasPath := env["PATH"]
+	if !hasPath {
+		pathEnv = os.Getenv("PATH")
+	}
+
+	var nodePath string
+	if qwenPath := lookupExecInPATH(pathEnv, "qwen"); qwenPath != "" {
+		if mode, ok := classifyLinuxELFEqualsMode(qwenPath); ok {
+			return mode
+		}
+		if prefix, err := readRegularFilePrefix(qwenPath, 4096); err == nil {
+			if interp, rest, ok := parseShebangLine(prefix); ok {
+				base := filepath.Base(interp)
+				switch {
+				case base == "env":
+					if prog := parseEnvShebangTarget(rest); prog != "" {
+						progBase := filepath.Base(prog)
+						if progBase == "node" || progBase == "nodejs" {
+							if strings.ContainsRune(prog, '/') {
+								nodePath = prog
+							} else {
+								nodePath = lookupExecInPATH(pathEnv, prog)
+							}
+						}
+					}
+				case isNodeBinaryName(base):
+					nodePath = interp
+				case base == "sh" || base == "bash" || base == "dash" || base == "ash" || base == "zsh":
+					if strings.Contains(strings.ToLower(string(prefix)), "ld-musl") {
+						return qwenEnvEqualsReject
+					}
+					for _, line := range strings.Split(string(prefix), "\n") {
+						trimmed := strings.TrimSpace(line)
+						if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+							continue
+						}
+						for _, tok := range strings.FieldsFunc(trimmed, func(r rune) bool {
+							return unicode.IsSpace(r) || r == '"' || r == '\'' || r == '`' || r == ';' || r == '|' || r == '&' || r == '(' || r == ')' || r == '='
+						}) {
+							if !strings.ContainsRune(tok, '/') {
+								continue
+							}
+							tb := filepath.Base(tok)
+							if tb != "node" && tb != "nodejs" {
+								continue
+							}
+							if st, serr := os.Stat(tok); serr == nil && st.Mode().IsRegular() && st.Mode()&0o111 != 0 {
+								nodePath = tok
+								break
+							}
+						}
+						if nodePath != "" {
+							break
+						}
+					}
+				}
+			}
+		}
+	}
+
+	if nodePath == "" {
+		nodePath = lookupExecInPATH(pathEnv, "node")
+	}
+
+	if nodePath != "" {
+		if mode, ok := classifyLinuxELFEqualsMode(nodePath); ok {
+			return mode
+		}
+		if !isPathInsideWorkspace(nodePath, absWS, realWS) {
+			if mode, ok := probeNodeProcessEnvEqualsMode(nodePath, pathEnv); ok {
+				return mode
+			}
+		}
+		if prefix, err := readRegularFilePrefix(nodePath, 4096); err == nil {
+			if strings.Contains(strings.ToLower(string(prefix)), "ld-musl") {
+				return qwenEnvEqualsReject
+			}
+		}
+		return qwenEnvEqualsReject
+	}
+
+	for _, fallbackBin := range []string{"/usr/bin/env", "/bin/sh"} {
+		if mode, ok := classifyLinuxELFEqualsMode(fallbackBin); ok {
+			return mode
+		}
+	}
+	return qwenEnvEqualsReject
+}
+
+func memoizedQwenProcessEnvEqualsMode(env map[string]string, absWS, realWS string) func() qwenProcessEnvEqualsMode {
+	var (
+		resolved bool
+		mode     qwenProcessEnvEqualsMode
+	)
+	return func() qwenProcessEnvEqualsMode {
+		if !resolved {
+			mode = detectQwenProcessEnvEqualsMode(env, absWS, realWS)
+			resolved = true
+		}
+		return mode
+	}
 }
 
 // preResolveQwenHomeEnvBootInRoot matches Qwen 0.29.5 preResolveHomeEnvOverrides without mutating
@@ -2737,12 +3128,13 @@ func loadQwenHomeEnvFallback(globalQwenDir string, bootEnv map[string]string) ma
 	return out
 }
 
-// resolveQwenEnvVarsWithEnv interpolates $VAR and ${VAR} references in a Qwen settings string
-// matching Qwen 0.29.5 resolveEnvVarsInString under Node 22: skipping protected session/broker/
-// daemon tokens (on both raw and resolved process-env base keys), checking homeEnv by exact JS
-// property name, checking bootEnv with Node 22 process.env read (getenv) semantics (NUL
-// truncation, plus glibc '='-prefix matching on Linux), and preserving unset placeholders verbatim.
-func resolveQwenEnvVarsWithEnv(s string, bootEnv, homeEnv map[string]string) string {
+// resolveQwenEnvVarsWithEnvAndMode interpolates $VAR and ${VAR} references in a Qwen settings
+// string matching Qwen 0.29.5 resolveEnvVarsInString under Node 22: skipping protected session/
+// broker/daemon tokens (on both raw and resolved process-env base keys), checking homeEnv by exact
+// JS property name, checking bootEnv with Node 22 process.env read (getenv) semantics using the
+// lazily supplied libc '='-in-key mode (only invoked when the NUL-truncated varName contains '='),
+// and preserving unset placeholders verbatim.
+func resolveQwenEnvVarsWithEnvAndMode(s string, bootEnv, homeEnv map[string]string, getMode func() qwenProcessEnvEqualsMode) string {
 	if !strings.Contains(s, "$") {
 		return s
 	}
@@ -2758,7 +3150,17 @@ func resolveQwenEnvVarsWithEnv(s string, bootEnv, homeEnv map[string]string) str
 		if val, ok := homeEnv[varName]; ok {
 			return val
 		}
-		baseKey, val, ok := lookupNodeProcessEnvRead(bootEnv, varName)
+		mode := qwenEnvEqualsReject
+		truncated := truncateAtNUL(varName)
+		if eq := strings.IndexByte(truncated, '='); eq > 0 {
+			if qwenProtectedEnvVars[strings.ToUpper(truncated[:eq])] {
+				return match
+			}
+			if getMode != nil {
+				mode = getMode()
+			}
+		}
+		baseKey, val, ok := lookupNodeProcessEnvReadWithMode(bootEnv, varName, mode)
 		if qwenProtectedEnvVars[strings.ToUpper(baseKey)] {
 			return match
 		}
@@ -2767,6 +3169,12 @@ func resolveQwenEnvVarsWithEnv(s string, bootEnv, homeEnv map[string]string) str
 		}
 		return match
 	})
+}
+
+// resolveQwenEnvVarsWithEnv interpolates $VAR and ${VAR} references using lazy runtime detection
+// of the active Node binary's libc '='-in-key getenv behavior.
+func resolveQwenEnvVarsWithEnv(s string, bootEnv, homeEnv map[string]string) string {
+	return resolveQwenEnvVarsWithEnvAndMode(s, bootEnv, homeEnv, memoizedQwenProcessEnvEqualsMode(bootEnv, "", ""))
 }
 
 func resolveQwenEnvVars(s string, homeEnv map[string]string) string {
@@ -5662,17 +6070,18 @@ func LoadEffectiveQwenSettingsInRoot(root *os.Root, workspaceDir string) (QwenSe
 		}
 	}
 
+	getEqualsMode := memoizedQwenProcessEnvEqualsMode(procEnv, absWS, realWS)
 	if systemObj != nil {
-		systemObj = resolveEnvVarsInOrderedJSONValue(systemObj, bootEnv, homeEnvFallback).(*orderedJSONObj)
+		systemObj = resolveEnvVarsInOrderedJSONValue(systemObj, bootEnv, homeEnvFallback, getEqualsMode).(*orderedJSONObj)
 	}
 	if systemDefaultsObj != nil {
-		systemDefaultsObj = resolveEnvVarsInOrderedJSONValue(systemDefaultsObj, bootEnv, homeEnvFallback).(*orderedJSONObj)
+		systemDefaultsObj = resolveEnvVarsInOrderedJSONValue(systemDefaultsObj, bootEnv, homeEnvFallback, getEqualsMode).(*orderedJSONObj)
 	}
 	if userObj != nil {
-		userObj = resolveEnvVarsInOrderedJSONValue(userObj, bootEnv, homeEnvFallback).(*orderedJSONObj)
+		userObj = resolveEnvVarsInOrderedJSONValue(userObj, bootEnv, homeEnvFallback, getEqualsMode).(*orderedJSONObj)
 	}
 	if wsObj != nil {
-		wsObj = resolveEnvVarsInOrderedJSONValue(wsObj, bootEnv, homeEnvFallback).(*orderedJSONObj)
+		wsObj = resolveEnvVarsInOrderedJSONValue(wsObj, bootEnv, homeEnvFallback, getEqualsMode).(*orderedJSONObj)
 	}
 
 	trustCheckObj := mergeOrderedJSONObjects(systemDefaultsObj, userObj, systemObj)
