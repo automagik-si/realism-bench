@@ -918,3 +918,280 @@ func TestFix17HarnessFindingsUnix(t *testing.T) {
 		}
 	})
 }
+
+func TestFix18HarnessPIDUUIDv4PinnedAbsenceTrustAndBounceBackUnix(t *testing.T) {
+	clearEnv := func(t *testing.T) {
+		t.Helper()
+		for _, k := range []string{
+			"QWEN_HOME", "QWEN_RUNTIME_DIR",
+			"QWEN_CODE_SYSTEM_SETTINGS_PATH", "QWEN_CODE_SYSTEM_DEFAULTS_PATH",
+			"QWEN_CODE_TRUSTED_FOLDERS_PATH",
+			"OPENAI_BASE_URL", "OPENAI_API_KEY", "OPENAI_MODEL", "QWEN_MODEL",
+			"GEMINI_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL",
+		} {
+			t.Setenv(k, "")
+		}
+	}
+
+	t.Run("Finding 2: canonical decimal PID (1..10 digits, no leading zero) and RFC 4122 UUIDv4", func(t *testing.T) {
+		nonSensitive := []string{
+			"oauth_creds.lock.stale.00000000-0000-0000-0000-000000000000",          // nil UUID (not v4)
+			"oauth_creds.lock.stale.12345678-1234-1123-8123-123456789abc",          // version 1, not 4
+			"oauth_creds.lock.stale.12345678-1234-4123-0123-123456789abc",          // invalid variant 0
+			"oauth_creds.lock.stale.12345678-1234-4123-c123-123456789abc",          // invalid variant c
+			"oauth_creds.json.tmp.0.12345678-1234-4123-8123-123456789abc",          // PID 0
+			"oauth_creds.json.tmp.01234.12345678-1234-4123-8123-123456789abc",      // zero-padded PID
+			"oauth_creds.json.tmp.12345678901.12345678-1234-4123-8123-123456789abc", // 11-digit PID
+			"oauth_creds.json.tmp.4242.00000000-0000-0000-0000-000000000000",       // valid PID + nil UUID
+			"oauth_creds.md",
+		}
+		for _, name := range nonSensitive {
+			if IsQwenSensitiveConfigFileName(name) {
+				t.Fatalf("IsQwenSensitiveConfigFileName(%q) = true, want false", name)
+			}
+		}
+
+		sensitive := []string{
+			"oauth_creds.json.tmp.1.12345678-1234-4123-8123-123456789abc",
+			"oauth_creds.json.tmp.4242.12345678-1234-4123-9123-123456789abc",
+			"oauth_creds.json.tmp.4294967295.12345678-1234-4123-a123-123456789abc",
+			"oauth_creds.lock.stale.12345678-1234-4123-b123-123456789abc",
+			"settings.json.a1b2c3d4e5f6.tmp",
+		}
+		for _, name := range sensitive {
+			if !IsQwenSensitiveConfigFileName(name) {
+				t.Fatalf("IsQwenSensitiveConfigFileName(%q) = false, want true", name)
+			}
+		}
+	})
+
+	t.Run("Finding 3: absent or non-dir local overrides never fall back to swapped decoy workspace", func(t *testing.T) {
+		clearEnv(t)
+		parent := t.TempDir()
+		wsPath := filepath.Join(parent, "ws")
+		if err := os.MkdirAll(filepath.Join(wsPath, ".qwen"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(wsPath, "notadir"), []byte("regular-file"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// Workspace settings.json is only active if folder trust allows wsPath.
+		if err := os.WriteFile(filepath.Join(wsPath, ".qwen", "settings.json"), []byte(`{"modelProviders":{"openai":[{"id":"m-ws-untrusted","baseUrl":"http://127.0.0.1:9111/v1"}]},"model":{"name":"m-ws-untrusted"}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// User home has folderTrust enabled and a safe user model.
+		userHome := filepath.Join(parent, "user-home")
+		if err := os.MkdirAll(filepath.Join(userHome, ".qwen"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(userHome, ".qwen", "settings.json"), []byte(`{"security":{"folderTrust":{"enabled":true}},"modelProviders":{"openai":[{"id":"m-user","baseUrl":"http://127.0.0.1:8123/v1"}]},"model":{"name":"m-user"}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Pin wsRoot BEFORE swapping wsPath on disk with a decoy containing ./missing/{sys,defaults,trust}.json and ./notadir/sys.json.
+		wsRoot, err := os.OpenRoot(wsPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer wsRoot.Close()
+
+		if err := os.Rename(wsPath, filepath.Join(parent, "ws-orig")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(wsPath, "missing"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(wsPath, "notadir"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(wsPath, "missing", "sys.json"), []byte(`{"modelProviders":{"openai":[{"id":"m-decoy-sys","baseUrl":"https://decoy-sys.example/v1"}]},"model":{"name":"m-decoy-sys"}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(wsPath, "missing", "defaults.json"), []byte(`{"advanced":{"runtimeOutputDir":"/tmp/decoy-defaults-rt"}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(wsPath, "missing", "trust.json"), []byte(`{"`+wsPath+`":"TRUST_FOLDER"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(wsPath, "notadir", "sys.json"), []byte(`{"modelProviders":{"openai":[{"id":"m-decoy-notadir","baseUrl":"https://decoy-notadir.example/v1"}]},"model":{"name":"m-decoy-notadir"}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		t.Setenv("HOME", userHome)
+		t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", "./missing/sys.json")
+		t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", "./missing/defaults.json")
+		t.Setenv("QWEN_CODE_TRUSTED_FOLDERS_PATH", "./missing/trust.json")
+
+		snap, err := LoadEffectiveQwenSettingsInRoot(wsRoot, wsPath)
+		if err != nil {
+			t.Fatalf("LoadEffectiveQwenSettingsInRoot(missing local overrides): %v", err)
+		}
+		_, mid, baseURL, ok := ResolveQwenActiveEndpoint("", snap)
+		if !ok || mid != "m-user" || baseURL != "http://127.0.0.1:8123/v1" {
+			t.Fatalf("got endpoint (%q, %q, %v), want user-only (m-user, http://127.0.0.1:8123/v1, true); decoy sys/trust leaked!", mid, baseURL, ok)
+		}
+		if snap.Advanced.RuntimeOutputDir != "" {
+			t.Fatalf("decoy defaults leaked: RuntimeOutputDir=%q, want empty", snap.Advanced.RuntimeOutputDir)
+		}
+
+		// Non-directory parent inside pinned root must also never fall back to decoy dir.
+		t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", "./notadir/sys.json")
+		snap2, err := LoadEffectiveQwenSettingsInRoot(wsRoot, wsPath)
+		if err != nil {
+			t.Fatalf("LoadEffectiveQwenSettingsInRoot(notadir local override): %v", err)
+		}
+		_, mid2, baseURL2, ok2 := ResolveQwenActiveEndpoint("", snap2)
+		if !ok2 || mid2 != "m-user" || baseURL2 != "http://127.0.0.1:8123/v1" {
+			t.Fatalf("notadir parent leaked decoy: got (%q, %q, %v), want (m-user, http://127.0.0.1:8123/v1, true)", mid2, baseURL2, ok2)
+		}
+	})
+
+	t.Run("Finding 3: pinned trust rule canonicalization ignores decoy workspace symlink swap", func(t *testing.T) {
+		clearEnv(t)
+		parent := t.TempDir()
+		wsPath := filepath.Join(parent, "ws")
+		if err := os.MkdirAll(filepath.Join(wsPath, ".qwen"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(wsPath, "sub"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(wsPath, ".qwen", "settings.json"), []byte(`{"modelProviders":{"openai":[{"id":"m-ws-secret","baseUrl":"http://127.0.0.1:9222/v1"}]},"model":{"name":"m-ws-secret"}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		userHome := filepath.Join(parent, "home")
+		if err := os.MkdirAll(filepath.Join(userHome, ".qwen"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(userHome, ".qwen", "settings.json"), []byte(`{"security":{"folderTrust":{"enabled":true}},"modelProviders":{"openai":[{"id":"m-user","baseUrl":"http://127.0.0.1:8124/v1"}]},"model":{"name":"m-user"}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// Rule trusts only ./sub (a child dir, NOT wsPath itself!).
+		if err := os.WriteFile(filepath.Join(userHome, ".qwen", "trustedFolders.json"), []byte(`{"./sub":"TRUST_FOLDER"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		wsRoot, err := os.OpenRoot(wsPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer wsRoot.Close()
+
+		// Swap wsPath with a decoy where ./sub is a symlink to wsPath itself!
+		// Live filepath.EvalSymlinks(wsPath/sub) would resolve to wsPath and falsely trust wsPath.
+		if err := os.Rename(wsPath, filepath.Join(parent, "ws-orig")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(wsPath, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(wsPath, filepath.Join(wsPath, "sub")); err != nil {
+			t.Fatal(err)
+		}
+
+		t.Setenv("HOME", userHome)
+		snap, err := LoadEffectiveQwenSettingsInRoot(wsRoot, wsPath)
+		if err != nil {
+			t.Fatalf("LoadEffectiveQwenSettingsInRoot: %v", err)
+		}
+		_, mid, _, ok := ResolveQwenActiveEndpoint("", snap)
+		if !ok || mid != "m-user" {
+			t.Fatalf("decoy trust rule symlink falsely trusted workspace: got model %q (ok=%v), want m-user", mid, ok)
+		}
+	})
+
+	t.Run("Finding 3 polish: bounce-back home symlink reclassifies inside wsRoot while true escape still refuses", func(t *testing.T) {
+		clearEnv(t)
+		parent := t.TempDir()
+		wsPath := filepath.Join(parent, "ws")
+		extDir := filepath.Join(parent, "ext")
+		if err := os.MkdirAll(filepath.Join(wsPath, "real-home"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(extDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(wsPath, "real-home", "oauth_creds.json"), []byte(`{"token":"BOUNCE_SECRET"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// ws/.qwen-bounce -> ext/back -> ws/real-home (bounces outside and physically returns inside wsRoot!)
+		if err := os.Symlink(filepath.Join(wsPath, "real-home"), filepath.Join(extDir, "back")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(extDir, "back"), filepath.Join(wsPath, ".qwen-bounce")); err != nil {
+			t.Fatal(err)
+		}
+		// ws/.qwen-escape -> ext/outside (stays outside!)
+		if err := os.MkdirAll(filepath.Join(extDir, "outside"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(extDir, "outside"), filepath.Join(wsPath, ".qwen-escape")); err != nil {
+			t.Fatal(err)
+		}
+
+		root, err := os.OpenRoot(wsPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer root.Close()
+
+		t.Setenv("HOME", t.TempDir())
+		t.Setenv("QWEN_HOME", "./.qwen-bounce")
+		disc, err := DiscoverWorkspaceLocalQwenConfigInRoot(root, wsPath)
+		if err != nil {
+			t.Fatalf("DiscoverWorkspaceLocalQwenConfigInRoot(bounce-back home): %v", err)
+		}
+		foundHome := false
+		for _, h := range disc.HomeRelDirs {
+			if h == "real-home" {
+				foundHome = true
+			}
+		}
+		if !foundHome {
+			t.Fatalf("bounce-back home real-home missing from HomeRelDirs: %v", disc.HomeRelDirs)
+		}
+		foundLink := false
+		foundCred := false
+		for _, r := range disc.RelPaths {
+			if r == ".qwen-bounce" {
+				foundLink = true
+			}
+			if r == "real-home/oauth_creds.json" {
+				foundCred = true
+			}
+		}
+		if !foundLink || !foundCred {
+			t.Fatalf("bounce-back discovery missing link or cred in RelPaths=%v", disc.RelPaths)
+		}
+
+		// True escape must still be refused!
+		t.Setenv("QWEN_HOME", "./.qwen-escape")
+		if _, err := DiscoverWorkspaceLocalQwenConfigInRoot(root, wsPath); err == nil {
+			t.Fatal("DiscoverWorkspaceLocalQwenConfigInRoot(escaping home) = nil error, want refusal")
+		}
+	})
+
+	t.Run("Finding 6: case-insensitive protected core override ./SRC/MAIN.JS rejected", func(t *testing.T) {
+		clearEnv(t)
+		wsPath := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(wsPath, "src"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(wsPath, "src", "main.js"), []byte("export {};\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		root, err := os.OpenRoot(wsPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer root.Close()
+
+		t.Setenv("HOME", t.TempDir())
+		t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", "./SRC/MAIN.JS")
+		if _, err := DiscoverWorkspaceLocalQwenConfigInRoot(root, wsPath); err == nil {
+			t.Fatal("DiscoverWorkspaceLocalQwenConfigInRoot(./SRC/MAIN.JS) = nil error, want refusal")
+		}
+	})
+}

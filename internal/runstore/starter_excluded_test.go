@@ -86,7 +86,11 @@ func TestStarterExcludedManifestSchemaAndSizeLimits(t *testing.T) {
 	})
 
 	t.Run("IsProtectedCoreStarterPath identifies core scene files cleanly", func(t *testing.T) {
-		for _, core := range []string{"src/main.js", "./src/main.js", "realism.json", "./realism.json", "lmark.json", "./lmark.json"} {
+		for _, core := range []string{
+			"src/main.js", "./src/main.js", "SRC/MAIN.JS", "./SRC/MAIN.JS", "Src/Main.Js",
+			"realism.json", "./realism.json", "Realism.json", "./Realism.json", "REALISM.JSON",
+			"lmark.json", "./lmark.json", "LMARK.JSON", "./Lmark.Json",
+		} {
 			if !IsProtectedCoreStarterPath(core) {
 				t.Fatalf("IsProtectedCoreStarterPath(%q) = false, want true", core)
 			}
@@ -99,12 +103,17 @@ func TestStarterExcludedManifestSchemaAndSizeLimits(t *testing.T) {
 	})
 
 	t.Run("CoversProtectedCoreStarterPath catches both core files and ancestor directories", func(t *testing.T) {
-		for _, covered := range []string{"src", "./src", "src/", "src/main.js", "./src/main.js", "realism.json", "lmark.json"} {
+		for _, covered := range []string{
+			"src", "./src", "src/", "SRC", "./SRC", "SRC/", "Src",
+			"src/main.js", "./src/main.js", "SRC/MAIN.JS", "./SRC/MAIN.JS",
+			"realism.json", "Realism.json", "./Realism.json",
+			"lmark.json", "LMARK.JSON",
+		} {
 			if !CoversProtectedCoreStarterPath(covered) {
 				t.Fatalf("CoversProtectedCoreStarterPath(%q) = false, want true", covered)
 			}
 		}
-		for _, uncovered := range []string{"", ".", "./", "src2", "src/other.js", "cfg", "cfg/sys.json", "oauth_creds.md"} {
+		for _, uncovered := range []string{"", ".", "./", "src2", "SRC2", "src/other.js", "cfg", "cfg/sys.json", "oauth_creds.md"} {
 			if CoversProtectedCoreStarterPath(uncovered) {
 				t.Fatalf("CoversProtectedCoreStarterPath(%q) = true, want false", uncovered)
 			}

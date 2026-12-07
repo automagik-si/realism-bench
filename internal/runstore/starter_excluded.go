@@ -40,11 +40,13 @@ var protectedCoreStarterPaths = []string{
 // IsProtectedCoreStarterPath reports whether rel names a core scene file
 // (src/main.js, realism.json, or lmark.json) that must never be excluded from Git,
 // scrubbed as runtime config, or omitted from starter-modification verification.
+// Comparison is case-insensitive so alternate spellings (e.g. SRC/MAIN.JS or Realism.json)
+// cannot bypass protection on case-insensitive volumes.
 func IsProtectedCoreStarterPath(rel string) bool {
 	if rel == "" {
 		return false
 	}
-	clean := filepath.ToSlash(filepath.Clean(rel))
+	clean := strings.ToLower(filepath.ToSlash(filepath.Clean(rel)))
 	for _, core := range protectedCoreStarterPaths {
 		if clean == core {
 			return true
@@ -55,12 +57,12 @@ func IsProtectedCoreStarterPath(rel string) bool {
 
 // CoversProtectedCoreStarterPath reports whether rel names a protected core starter file
 // (src/main.js, realism.json, or lmark.json) OR an ancestor directory prefix of one
-// (for example, "src" covers "src/main.js").
+// (for example, "src" or "SRC" covers "src/main.js"). Comparison is case-insensitive.
 func CoversProtectedCoreStarterPath(rel string) bool {
 	if rel == "" {
 		return false
 	}
-	clean := filepath.ToSlash(filepath.Clean(rel))
+	clean := strings.ToLower(filepath.ToSlash(filepath.Clean(rel)))
 	if clean == "" || clean == "." {
 		return false
 	}

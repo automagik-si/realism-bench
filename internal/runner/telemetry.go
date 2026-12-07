@@ -2688,10 +2688,9 @@ func canonicalWorkDirs(workDir string) []string {
 // When runtimeDir is non-empty (pre-captured before agent launch), it is used directly so post-run
 // telemetry never re-reads child-writable settings.json.
 func findQwenSessionFiles(workDir, runtimeDir string, startedAt, endedAt time.Time) (topFiles, subagentFiles []string) {
-	if strings.TrimSpace(workDir) == "" {
+	if workDir == "" {
 		return nil, nil
 	}
-	runtimeDir = strings.TrimSpace(runtimeDir)
 	if runtimeDir == "" {
 		runtimeDir = harness.QwenRuntimeDirWithCWD(workDir)
 	}

@@ -331,10 +331,18 @@ func collectBundlePrivateFileInfos(root *os.Root) ([]os.FileInfo, error) {
 	return infos, nil
 }
 
+func validateMediaLinkCount(rel string, nlink uint64) error {
+	if nlink != 1 {
+		return fmt.Errorf("refusing media file %q with invalid link count (links=%d, want 1)", rel, nlink)
+	}
+	return nil
+}
+
 // openBundleMediaFile opens a validated media file strictly inside root (*os.Root) using a
 // nonblocking, no-follow descriptor open (never blocking on FIFOs, never following symlinks on
-// parent media directories or leaves), rejects hardlinked files (nlink > 1), and refuses any
-// file sharing an inode with runner-owned private run metadata/sidecars.
+// parent media directories or leaves), requires an exact single-link invariant (nlink == 1,
+// rejecting both 0 and > 1), and refuses any file sharing an inode with runner-owned private
+// run metadata/sidecars.
 func openBundleMediaFile(root *os.Root, privateInfos []os.FileInfo, kind, rel string) (*os.File, os.FileInfo, error) {
 	if err := validateBundleMediaRelPath(kind, rel); err != nil {
 		return nil, nil, err
@@ -346,9 +354,9 @@ func openBundleMediaFile(root *os.Root, privateInfos []os.FileInfo, kind, rel st
 	if err != nil {
 		return nil, nil, err
 	}
-	if nlink > 1 {
+	if err := validateMediaLinkCount(rel, nlink); err != nil {
 		_ = f.Close()
-		return nil, nil, fmt.Errorf("refusing hardlinked media file %q (links=%d)", rel, nlink)
+		return nil, nil, err
 	}
 	for _, priv := range privateInfos {
 		if os.SameFile(statInfo, priv) {

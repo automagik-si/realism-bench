@@ -128,3 +128,15 @@ func TestSubmitRejectsHardlinksAndFIFOsInBothUploadModesUnix(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateMediaLinkCountStrictSingleLink(t *testing.T) {
+	if err := validateMediaLinkCount("screenshots/shot.png", 1); err != nil {
+		t.Fatalf("validateMediaLinkCount(nlink=1) = %v, want nil", err)
+	}
+	if err := validateMediaLinkCount("screenshots/shot.png", 0); err == nil {
+		t.Fatal("validateMediaLinkCount(nlink=0) = nil, want rejection error")
+	}
+	if err := validateMediaLinkCount("screenshots/shot.png", 2); err == nil {
+		t.Fatal("validateMediaLinkCount(nlink=2) = nil, want rejection error")
+	}
+}

@@ -580,7 +580,7 @@ func TestFix16RunnerWorkspaceConfigExclusionsScrubAndGuards(t *testing.T) {
 		if err := initGitRepoWithHomes(preWS, preDisc.HomeRelDirs, preDisc.RelPaths); err != nil {
 			t.Fatalf("initGitRepoWithHomes(pre-existing link): %v", err)
 		}
-		if err := scrubWorkspaceRuntimeConfigInRoot(preRoot, preDisc.RelPaths); err != nil {
+		if _, err := scrubWorkspaceRuntimeConfigInRoot(preRoot, preDisc.RelPaths, preDisc.HomeRelDirs); err != nil {
 			t.Fatalf("scrub(pre-existing link): %v", err)
 		}
 		if err := verifyNoSensitivePathsInGit(preWS, preDisc.RelPaths, preDisc.HomeRelDirs); err != nil {
@@ -1044,6 +1044,594 @@ func TestFix17RunnerFindingsUnix(t *testing.T) {
 		}
 		if len(entries) != 0 {
 			t.Fatalf("partial staging runDir was left behind after CopyStarter failure: %v", entries)
+		}
+	})
+}
+
+func TestFix18RunnerAllFindingsUnix(t *testing.T) {
+	clearEnv := func(t *testing.T) {
+		t.Helper()
+		for _, k := range []string{
+			"QWEN_HOME", "QWEN_RUNTIME_DIR",
+			"QWEN_CODE_SYSTEM_SETTINGS_PATH", "QWEN_CODE_SYSTEM_DEFAULTS_PATH",
+			"QWEN_CODE_TRUSTED_FOLDERS_PATH",
+			"OPENAI_BASE_URL", "OPENAI_API_KEY", "OPENAI_MODEL", "QWEN_MODEL",
+			"GEMINI_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL",
+		} {
+			t.Setenv(k, "")
+		}
+	}
+
+	makeStarter := func(t *testing.T) (string, string) {
+		t.Helper()
+		taskDir := t.TempDir()
+		starterDir := filepath.Join(taskDir, "starter")
+		if err := os.MkdirAll(filepath.Join(starterDir, "src"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(starterDir, "src", "main.js"), []byte("export const scene = 1;\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(starterDir, "realism.json"), []byte(`{"name":"demo"}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(starterDir, "lmark.json"), []byte(`{"id":"r-rain-window"}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return taskDir, starterDir
+	}
+
+	t.Run("Finding 1: literal trailing-space QWEN_RUNTIME_DIR preserves Child 1 direct 60 tokens", func(t *testing.T) {
+		clearEnv(t)
+		parent := t.TempDir()
+		runtimeDir := filepath.Join(parent, "runtime ")
+		workDir1 := filepath.Join(parent, "ws-child1")
+		workDir2 := filepath.Join(parent, "ws-child2")
+		if err := os.MkdirAll(workDir1, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(workDir2, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		chatsDir1 := filepath.Join(runtimeDir, "projects", encodeQwenDir(workDir1), "chats")
+		if err := os.MkdirAll(chatsDir1, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		now := time.Now()
+		sessionLine := `{"type":"assistant","cwd":"` + workDir1 + `","usageMetadata":{"promptTokenCount":40,"candidatesTokenCount":20,"totalTokenCount":60}}` + "\n"
+		if err := os.WriteFile(filepath.Join(chatsDir1, "chat1.jsonl"), []byte(sessionLine), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		opts1 := TelemetryOpts{Harness: "qwen", WorkDir: workDir1, QwenRuntimeDir: runtimeDir}
+		u1, dm1 := collectUsageWithDirectMeta(opts1, now.Add(-time.Second), now.Add(time.Second), true, vllmSnapshot{}, vllmSnapshot{}, nil)
+		if u1 == nil || u1.TotalTokens != 60 || dm1.directTotalTokens != 60 {
+			t.Fatalf("Child 1 with literal runtimeDir %q got usage=%+v direct=%+v, want total=60 direct=60", runtimeDir, u1, dm1)
+		}
+		opts2 := TelemetryOpts{Harness: "qwen", WorkDir: workDir2, QwenRuntimeDir: runtimeDir}
+		u2, dm2 := collectUsageWithDirectMeta(opts2, now.Add(-time.Second), now.Add(time.Second), true, vllmSnapshot{}, vllmSnapshot{}, nil)
+		if (u2 != nil && u2.TotalTokens != 0) || dm2.directTotalTokens != 0 {
+			t.Fatalf("Child 2 without session got usage=%+v direct=%+v, want 0", u2, dm2)
+		}
+		// With suite total = 100 and Child 1 direct = 60, Child 2 residual = 100 - 60 = 40 (NOT 50/50!).
+		suiteTotal := int64(100)
+		child1Final := dm1.directTotalTokens
+		child2Final := suiteTotal - child1Final
+		if child1Final != 60 || child2Final != 40 {
+			t.Fatalf("two-child allocation = %d/%d, want 60/40", child1Final, child2Final)
+		}
+	})
+
+	t.Run("Finding 2: workspace-root QWEN_HOME=. preserves non-UUIDv4/non-canonical-PID scratch notes and scrubs real Qwen files", func(t *testing.T) {
+		clearEnv(t)
+		t.Setenv("HOME", t.TempDir())
+		t.Setenv("QWEN_HOME", ".")
+
+		taskDir, starterDir := makeStarter(t)
+		scratchFiles := map[string]string{
+			"oauth_creds.lock.stale.00000000-0000-0000-0000-000000000000":           "NIL_UUID_SCRATCH",
+			"oauth_creds.json.tmp.01234.12345678-1234-4123-8123-123456789abc":       "ZERO_PADDED_PID_SCRATCH",
+			"oauth_creds.json.tmp.12345678901.12345678-1234-4123-8123-123456789abc": "ELEVEN_DIGIT_PID_SCRATCH",
+			"oauth_creds.md": "MARKDOWN_SCRATCH",
+		}
+		realQwenFiles := []string{
+			"oauth_creds.json.tmp.4242.12345678-1234-4123-8123-123456789abc",
+			"oauth_creds.lock.stale.12345678-1234-4123-8123-123456789abc",
+			"settings.json.a1b2c3d4e5f6.tmp",
+		}
+		for name, content := range scratchFiles {
+			if err := os.WriteFile(filepath.Join(starterDir, name), []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		orig := runAgent
+		runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
+			for _, name := range realQwenFiles {
+				if err := os.WriteFile(filepath.Join(opts.WorkDir, name), []byte("SECRET_TMP"), 0o600); err != nil {
+					return hud.Result{}, err
+				}
+			}
+			// Verify git check-ignore agrees 100% identically with IsQwenSensitiveConfigFileName.
+			for name := range scratchFiles {
+				cmd := exec.Command("git", "check-ignore", "-q", "--no-index", name)
+				cmd.Dir = opts.WorkDir
+				if err := cmd.Run(); err == nil {
+					t.Errorf("git check-ignore unexpectedly matched scratch file %q", name)
+				}
+			}
+			for _, name := range realQwenFiles {
+				cmd := exec.Command("git", "check-ignore", "-q", "--no-index", name)
+				cmd.Dir = opts.WorkDir
+				if err := cmd.Run(); err != nil {
+					t.Errorf("git check-ignore failed to match real Qwen file %q: %v", name, err)
+				}
+			}
+			now := time.Now()
+			return hud.Result{ExitCode: 0, StartedAt: now, EndedAt: now, WallS: 0.1}, nil
+		}
+		t.Cleanup(func() { runAgent = orig })
+
+		st, err := runstore.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		bundle, err := Execute(context.Background(), st, RunRequest{
+			Task:        tasks.Task{ID: "r-rain-window", Dir: taskDir, StarterDir: "starter", Prompt: "build"},
+			User:        "tester",
+			Harness:     "qwen",
+			Model:       "test-model",
+			Headless:    true,
+			DisableHUD:  true,
+			SkipPower:   true,
+			SkipMetrics: true,
+		})
+		if err != nil {
+			t.Fatalf("Execute(QWEN_HOME=.): %v", err)
+		}
+		pubWS := filepath.Join(bundle.Dir, "workspace")
+		for name, want := range scratchFiles {
+			got, rerr := os.ReadFile(filepath.Join(pubWS, name))
+			if rerr != nil || string(got) != want {
+				t.Fatalf("scratch file %q after publish = (%q, %v), want (%q, nil)", name, string(got), rerr, want)
+			}
+		}
+		for _, name := range realQwenFiles {
+			if _, serr := os.Lstat(filepath.Join(pubWS, name)); !errors.Is(serr, os.ErrNotExist) {
+				t.Fatalf("real Qwen file %q was not scrubbed from published workspace (err=%v)", name, serr)
+			}
+		}
+	})
+
+	t.Run("Finding 4: Git verifier refuses historical commit, reflog-only reset commit, and standalone dangling tree", func(t *testing.T) {
+		clearEnv(t)
+		t.Setenv("HOME", t.TempDir())
+		t.Setenv("QWEN_HOME", "./real-profile")
+
+		runGit := func(t *testing.T, dir string, args ...string) string {
+			t.Helper()
+			c := exec.Command("git", args...)
+			c.Dir = dir
+			out, err := c.CombinedOutput()
+			if err != nil {
+				t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+			}
+			return strings.TrimSpace(string(out))
+		}
+
+		// Unit check 1: older commit retains sensitive file after `git rm && git commit` (index & HEAD clean).
+		wsHist := t.TempDir()
+		if err := initGitRepoWithHomes(wsHist, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(wsHist, "real-profile"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(wsHist, "real-profile", "oauth_creds.json"), []byte(`{"token":"HIST_SECRET"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runGit(t, wsHist, "add", "-f", "real-profile/oauth_creds.json")
+		runGit(t, wsHist, "commit", "-m", "leak")
+		runGit(t, wsHist, "rm", "-f", "real-profile/oauth_creds.json")
+		runGit(t, wsHist, "commit", "-m", "rm")
+		if err := verifyNoSensitivePathsInGit(wsHist, []string{"real-profile/oauth_creds.json"}, []string{"real-profile"}); err == nil {
+			t.Fatal("verifyNoSensitivePathsInGit(historical commit) = nil error, want refusal")
+		}
+
+		// Unit check 2: `git reset --hard HEAD~1` leaves commit ONLY in reflog & .git/objects/ (index, HEAD, rev-list --all ALL clean).
+		wsReflog := t.TempDir()
+		if err := initGitRepoWithHomes(wsReflog, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(wsReflog, "real-profile"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(wsReflog, "real-profile", "oauth_creds.json"), []byte(`{"token":"REFLOG_SECRET"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runGit(t, wsReflog, "add", "-f", "real-profile/oauth_creds.json")
+		runGit(t, wsReflog, "commit", "-m", "leak")
+		runGit(t, wsReflog, "reset", "--hard", "HEAD~1")
+		if err := verifyNoSensitivePathsInGit(wsReflog, []string{"real-profile/oauth_creds.json"}, []string{"real-profile"}); err == nil {
+			t.Fatal("verifyNoSensitivePathsInGit(reflog-only commit) = nil error, want refusal")
+		}
+
+		// Unit check 3: standalone dangling tree from `git write-tree` + `git reset`.
+		wsTree := t.TempDir()
+		if err := initGitRepoWithHomes(wsTree, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(wsTree, "real-profile"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(wsTree, "real-profile", "oauth_creds.json"), []byte(`{"token":"TREE_SECRET"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runGit(t, wsTree, "add", "-f", "real-profile/oauth_creds.json")
+		_ = runGit(t, wsTree, "write-tree")
+		runGit(t, wsTree, "reset")
+		if err := verifyNoSensitivePathsInGit(wsTree, []string{"real-profile/oauth_creds.json"}, []string{"real-profile"}); err == nil {
+			t.Fatal("verifyNoSensitivePathsInGit(standalone dangling tree) = nil error, want refusal")
+		}
+
+		// Control: ordinary non-home sub/settings.json committed with QWEN_HOME=. must NOT false-positive.
+		wsCtrl := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(wsCtrl, "sub"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(wsCtrl, "sub", "settings.json"), []byte(`{"ok":true}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := initGitRepoWithHomes(wsCtrl, []string{"."}, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := verifyNoSensitivePathsInGit(wsCtrl, nil, []string{"."}); err != nil {
+			t.Fatalf("verifyNoSensitivePathsInGit false-positived on ordinary sub/settings.json: %v", err)
+		}
+
+		// End-to-end Execute check: commit + git reset --hard HEAD~1 refused on BOTH normal and agent-error outcomes!
+		taskDir, _ := makeStarter(t)
+		for _, agentFailed := range []bool{false, true} {
+			orig := runAgent
+			runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
+				if err := os.MkdirAll(filepath.Join(opts.WorkDir, "real-profile"), 0o755); err != nil {
+					return hud.Result{}, err
+				}
+				if err := os.WriteFile(filepath.Join(opts.WorkDir, "real-profile", "oauth_creds.json"), []byte(`{"token":"RESET_SECRET"}`), 0o600); err != nil {
+					return hud.Result{}, err
+				}
+				runGit(t, opts.WorkDir, "add", "-f", "real-profile/oauth_creds.json")
+				runGit(t, opts.WorkDir, "commit", "-m", "leak")
+				runGit(t, opts.WorkDir, "reset", "--hard", "HEAD~1")
+				now := time.Now()
+				if agentFailed {
+					return hud.Result{ExitCode: 1, StartedAt: now, EndedAt: now, WallS: 0.1}, errors.New("agent exited 1")
+				}
+				return hud.Result{ExitCode: 0, StartedAt: now, EndedAt: now, WallS: 0.1}, nil
+			}
+			t.Cleanup(func() { runAgent = orig })
+
+			st, err := runstore.Open(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, execErr := Execute(context.Background(), st, RunRequest{
+				Task:        tasks.Task{ID: "r-rain-window", Dir: taskDir, StarterDir: "starter", Prompt: "build"},
+				User:        "tester",
+				Harness:     "qwen",
+				Model:       "test-model",
+				Headless:    true,
+				DisableHUD:  true,
+				SkipPower:   true,
+				SkipMetrics: true,
+			})
+			if execErr == nil || !strings.Contains(execErr.Error(), "git commit") {
+				t.Fatalf("Execute(reset --hard reflog leak, agentFailed=%v) err = %v, want git commit refusal", agentFailed, execErr)
+			}
+			runs, err := st.List("r-rain-window")
+			if err != nil || len(runs) != 0 {
+				t.Fatalf("expected 0 published runs on reflog leak (agentFailed=%v), got %d (err=%v)", agentFailed, len(runs), err)
+			}
+		}
+	})
+
+	t.Run("Finding 5: retargeting effective home from homeA to homeB still scrubs former homeA temp on both outcomes", func(t *testing.T) {
+		clearEnv(t)
+		t.Setenv("HOME", t.TempDir())
+
+		// Direct pinned-root check with .qwen-link -> homeA retargeted to homeB mid-run.
+		{
+			t.Setenv("QWEN_HOME", "./.qwen-link")
+			ws := t.TempDir()
+			if err := os.MkdirAll(filepath.Join(ws, "homeA"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(filepath.Join(ws, "homeB"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(ws, "homeA", "keep.txt"), []byte("KEEP_A"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink("homeA", filepath.Join(ws, ".qwen-link")); err != nil {
+				t.Fatal(err)
+			}
+			wsRoot, err := os.OpenRoot(ws)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer wsRoot.Close()
+
+			preDisc, err := harness.DiscoverWorkspaceLocalQwenConfigInRoot(wsRoot, ws)
+			if err != nil {
+				t.Fatalf("pre DiscoverWorkspaceLocalQwenConfigInRoot: %v", err)
+			}
+			tempRel := "homeA/oauth_creds.json.a1b2c3d4e5f6.tmp"
+			if err := os.WriteFile(filepath.Join(ws, tempRel), []byte(`{"token":"RETARGET_TMP"}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(filepath.Join(ws, ".qwen-link")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink("homeB", filepath.Join(ws, ".qwen-link")); err != nil {
+				t.Fatal(err)
+			}
+			postDisc, err := harness.DiscoverWorkspaceLocalQwenConfigInRoot(wsRoot, ws)
+			if err != nil {
+				t.Fatalf("post DiscoverWorkspaceLocalQwenConfigInRoot: %v", err)
+			}
+			allRel := mergeWorkspaceRelPaths(preDisc.RelPaths, postDisc.RelPaths)
+			allHomes := mergeWorkspaceHomeRelDirs(preDisc.HomeRelDirs, postDisc.HomeRelDirs)
+			scrubbed, err := scrubWorkspaceRuntimeConfigInRoot(wsRoot, allRel, allHomes)
+			if err != nil {
+				t.Fatalf("scrubWorkspaceRuntimeConfigInRoot: %v", err)
+			}
+			if _, serr := os.Lstat(filepath.Join(ws, tempRel)); !errors.Is(serr, os.ErrNotExist) {
+				t.Fatalf("retargeted former homeA temp %q survived scrub (err=%v)", tempRel, serr)
+			}
+			foundScrubbed := false
+			for _, p := range scrubbed {
+				if p == tempRel {
+					foundScrubbed = true
+				}
+			}
+			if !foundScrubbed {
+				t.Fatalf("scrubbed paths %v missing %q", scrubbed, tempRel)
+			}
+			t.Setenv("QWEN_HOME", "")
+			_ = os.Unsetenv("QWEN_HOME")
+		}
+
+		// End-to-end Execute on BOTH normal and agent-error outcomes: HOME/.qwen/.env sets
+		// QWEN_HOME=./homeA at pre-run; during the run the agent writes a temp in homeA and
+		// retargets HOME/.qwen/.env to QWEN_HOME=./.qwen-link -> homeB so post-run discovery
+		// only sees homeB.
+		for _, agentFailed := range []bool{false, true} {
+			fakeHome := t.TempDir()
+			t.Setenv("HOME", fakeHome)
+			_ = os.Unsetenv("QWEN_HOME")
+			if err := os.MkdirAll(filepath.Join(fakeHome, ".qwen"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			homeEnvFile := filepath.Join(fakeHome, ".qwen", ".env")
+			if err := os.WriteFile(homeEnvFile, []byte("QWEN_HOME=./homeA\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			taskDir, starterDir := makeStarter(t)
+			if err := os.MkdirAll(filepath.Join(starterDir, "homeA"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(filepath.Join(starterDir, "homeB"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(starterDir, "homeA", "keep.txt"), []byte("KEEP_A"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			tempRel := "homeA/oauth_creds.json.a1b2c3d4e5f6.tmp"
+			orig := runAgent
+			runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
+				if err := os.WriteFile(filepath.Join(opts.WorkDir, tempRel), []byte(`{"token":"FORMER_HOME_TMP"}`), 0o600); err != nil {
+					return hud.Result{}, err
+				}
+				if err := os.Symlink("homeB", filepath.Join(opts.WorkDir, ".qwen-link")); err != nil {
+					return hud.Result{}, err
+				}
+				if err := os.WriteFile(homeEnvFile, []byte("QWEN_HOME=./.qwen-link\n"), 0o600); err != nil {
+					return hud.Result{}, err
+				}
+				now := time.Now()
+				if agentFailed {
+					return hud.Result{ExitCode: 1, StartedAt: now, EndedAt: now, WallS: 0.1}, errors.New("agent failed")
+				}
+				return hud.Result{ExitCode: 0, StartedAt: now, EndedAt: now, WallS: 0.1}, nil
+			}
+			t.Cleanup(func() { runAgent = orig })
+
+			st, err := runstore.Open(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			bundle, execErr := Execute(context.Background(), st, RunRequest{
+				Task:        tasks.Task{ID: "r-rain-window", Dir: taskDir, StarterDir: "starter", Prompt: "build"},
+				User:        "tester",
+				Harness:     "qwen",
+				Model:       "test-model",
+				Headless:    true,
+				DisableHUD:  true,
+				SkipPower:   true,
+				SkipMetrics: true,
+			})
+			if agentFailed {
+				if execErr == nil {
+					t.Fatal("expected agent error")
+				}
+				runs, lerr := st.List("r-rain-window")
+				if lerr != nil || len(runs) != 1 {
+					t.Fatalf("expected 1 published run on agent error, got %d (err=%v, execErr=%v)", len(runs), lerr, execErr)
+				}
+				bundle = runs[0]
+			} else if execErr != nil {
+				t.Fatalf("Execute(retarget home, agentFailed=false): %v", execErr)
+			}
+
+			pubWS := filepath.Join(bundle.Dir, "workspace")
+			if _, serr := os.Lstat(filepath.Join(pubWS, tempRel)); !errors.Is(serr, os.ErrNotExist) {
+				t.Fatalf("former home temp %q survived publication (agentFailed=%v, err=%v)", tempRel, agentFailed, serr)
+			}
+			if raw, rerr := os.ReadFile(filepath.Join(pubWS, "homeA", "keep.txt")); rerr != nil || string(raw) != "KEEP_A" {
+				t.Fatalf("non-sensitive homeA/keep.txt harmed (agentFailed=%v): err=%v raw=%q", agentFailed, rerr, string(raw))
+			}
+			manifestRaw, merr := os.ReadFile(filepath.Join(bundle.Dir, runstore.StarterExcludedFile))
+			if merr != nil {
+				t.Fatalf("read starter_excluded.json: %v", merr)
+			}
+			hashes, perr := runstore.ParseStarterExcludedHashes(manifestRaw)
+			if perr != nil {
+				t.Fatalf("ParseStarterExcludedHashes: %v", perr)
+			}
+			if !hashes[runstore.HashStarterExcludedRelPath(tempRel)] {
+				t.Fatalf("starter_excluded.json missing hash for former-home scrubbed temp %q", tempRel)
+			}
+		}
+
+		// Former homeA replaced with escaping symlink after effective home switches to homeB must fail closed.
+		fakeHome := t.TempDir()
+		t.Setenv("HOME", fakeHome)
+		if err := os.MkdirAll(filepath.Join(fakeHome, ".qwen"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		homeEnvFile := filepath.Join(fakeHome, ".qwen", ".env")
+		if err := os.WriteFile(homeEnvFile, []byte("QWEN_HOME=./homeA\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		taskDir, starterDir := makeStarter(t)
+		if err := os.MkdirAll(filepath.Join(starterDir, "homeA"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(starterDir, "homeB"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		extTarget := t.TempDir()
+		orig := runAgent
+		runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
+			if err := os.WriteFile(homeEnvFile, []byte("QWEN_HOME=./homeB\n"), 0o600); err != nil {
+				return hud.Result{}, err
+			}
+			if err := os.RemoveAll(filepath.Join(opts.WorkDir, "homeA")); err != nil {
+				return hud.Result{}, err
+			}
+			if err := os.Symlink(extTarget, filepath.Join(opts.WorkDir, "homeA")); err != nil {
+				return hud.Result{}, err
+			}
+			now := time.Now()
+			return hud.Result{ExitCode: 0, StartedAt: now, EndedAt: now, WallS: 0.1}, nil
+		}
+		t.Cleanup(func() { runAgent = orig })
+
+		st, err := runstore.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Execute(context.Background(), st, RunRequest{
+			Task:        tasks.Task{ID: "r-rain-window", Dir: taskDir, StarterDir: "starter", Prompt: "build"},
+			User:        "tester",
+			Harness:     "qwen",
+			Model:       "test-model",
+			Headless:    true,
+			DisableHUD:  true,
+			SkipPower:   true,
+			SkipMetrics: true,
+		}); err == nil {
+			t.Fatal("Execute(former homeA replaced by escaping symlink) = nil error, want refusal")
+		}
+		runs, err := st.List("r-rain-window")
+		if err != nil || len(runs) != 0 {
+			t.Fatalf("expected 0 published runs when former home became symlink, got %d (err=%v)", len(runs), err)
+		}
+	})
+
+	t.Run("Finding 6: case-insensitive core overrides and inode-aliased core files are refused", func(t *testing.T) {
+		clearEnv(t)
+		t.Setenv("HOME", t.TempDir())
+		taskDir, _ := makeStarter(t)
+
+		orig := runAgent
+		runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
+			t.Fatal("runAgent should not execute on case-insensitive protected core collision")
+			return hud.Result{}, nil
+		}
+		t.Cleanup(func() { runAgent = orig })
+
+		for _, override := range []string{"./SRC/MAIN.JS", "./Realism.json", "./SRC"} {
+			t.Run(override, func(t *testing.T) {
+				t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", override)
+				st, err := runstore.Open(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := Execute(context.Background(), st, RunRequest{
+					Task:        tasks.Task{ID: "r-rain-window", Dir: taskDir, StarterDir: "starter", Prompt: "build"},
+					User:        "tester",
+					Harness:     "qwen",
+					Model:       "test-model",
+					Headless:    true,
+					DisableHUD:  true,
+					SkipPower:   true,
+					SkipMetrics: true,
+				}); err == nil {
+					t.Fatalf("Execute(%s) = nil error, want protected core refusal", override)
+				}
+				runs, err := st.List("r-rain-window")
+				if err != nil || len(runs) != 0 {
+					t.Fatalf("expected 0 published runs for %s, got %d (err=%v)", override, len(runs), err)
+				}
+
+				// Direct scrub must also refuse alternate-case spelling.
+				ws := t.TempDir()
+				if err := os.MkdirAll(filepath.Join(ws, "src"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(ws, "src", "main.js"), []byte("CORE_MAIN"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(ws, "realism.json"), []byte(`{"core":true}`), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				cleanRel := strings.TrimPrefix(override, "./")
+				if err := scrubWorkspaceRuntimeConfig(ws, []string{cleanRel}); err == nil {
+					t.Fatalf("scrubWorkspaceRuntimeConfig(%s) = nil error, want refusal", cleanRel)
+				}
+				if err := initGitRepoWithHomes(ws, nil, []string{cleanRel}); err == nil {
+					t.Fatalf("initGitRepoWithHomes(%s) = nil error, want refusal", cleanRel)
+				}
+				if _, serr := os.Stat(filepath.Join(ws, ".git")); !errors.Is(serr, os.ErrNotExist) {
+					t.Fatalf(".git should not be created for refused %s (err=%v)", cleanRel, serr)
+				}
+			})
+		}
+
+		// Inode-based core protection: hardlink alias of src/main.js must be refused by os.SameFile.
+		wsAlias := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(wsAlias, "src"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		mainJS := filepath.Join(wsAlias, "src", "main.js")
+		if err := os.WriteFile(mainJS, []byte("CORE_INODE"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		aliasPath := filepath.Join(wsAlias, "alias-core.json")
+		if err := os.Link(mainJS, aliasPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := scrubWorkspaceRuntimeConfig(wsAlias, []string{"alias-core.json"}); err == nil {
+			t.Fatal("scrubWorkspaceRuntimeConfig(hardlink alias of src/main.js) = nil error, want os.SameFile core refusal")
+		}
+		if raw, err := os.ReadFile(mainJS); err != nil || string(raw) != "CORE_INODE" {
+			t.Fatalf("src/main.js damaged: err=%v raw=%q", err, string(raw))
+		}
+		if raw, err := os.ReadFile(aliasPath); err != nil || string(raw) != "CORE_INODE" {
+			t.Fatalf("hardlink alias was removed despite core inode refusal: err=%v raw=%q", err, string(raw))
 		}
 	})
 }

@@ -148,7 +148,7 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 	scrubNeeded := true
 	defer func() {
 		if scrubNeeded && wsRoot != nil {
-			_ = scrubWorkspaceRuntimeConfigInRoot(wsRoot, extraConfigRelPaths)
+			_, _ = scrubWorkspaceRuntimeConfigInRoot(wsRoot, extraConfigRelPaths, extraHomeRelDirs)
 		}
 	}()
 
@@ -156,7 +156,9 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 	if req.Task.StarterDir != "" || len(req.Task.RailBytes) > 0 {
 		if err := req.Task.CopyStarter(workDir); err != nil {
 			scrubNeeded = false
-			_ = os.RemoveAll(runDir)
+			if rmErr := os.RemoveAll(runDir); rmErr != nil {
+				err = errors.Join(err, fmt.Errorf("remove partial staging dir: %w", rmErr))
+			}
 			return runstore.RunBundle{}, err
 		}
 	}
@@ -247,8 +249,12 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 			if cerr := req.Task.CopyStarter(newWorkDir); cerr != nil {
 				_ = wsRoot.Close()
 				wsRoot = nil
-				_ = os.RemoveAll(oldRunDir)
-				_ = os.RemoveAll(newRunDir)
+				if rmErr := os.RemoveAll(oldRunDir); rmErr != nil {
+					cerr = errors.Join(cerr, fmt.Errorf("remove previous staging dir: %w", rmErr))
+				}
+				if rmErr := os.RemoveAll(newRunDir); rmErr != nil {
+					cerr = errors.Join(cerr, fmt.Errorf("remove partial staging dir: %w", rmErr))
+				}
 				return runstore.RunBundle{}, cerr
 			}
 		}
@@ -479,18 +485,19 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 			}
 			scrubPaths := mergeWorkspaceRelPaths(extraConfigRelPaths, postDiscover.RelPaths)
 			allHomeRelDirs := mergeWorkspaceHomeRelDirs(extraHomeRelDirs, postDiscover.HomeRelDirs)
-			scrubErr := scrubWorkspaceRuntimeConfigInRoot(wsRoot, scrubPaths)
+			scrubbedPaths, scrubErr := scrubWorkspaceRuntimeConfigInRoot(wsRoot, scrubPaths, allHomeRelDirs)
 			scrubNeeded = false
 			if scrubErr != nil {
 				return runstore.RunBundle{}, errors.Join(err, unpublishedRunError(runDir, fmt.Errorf("scrub workspace runtime config: %w", scrubErr)))
 			}
+			allSensitivePaths := mergeWorkspaceRelPaths(scrubPaths, scrubbedPaths)
 			if ierr := verifyWorkspaceIdentity(wsInfo, workDir); ierr != nil {
 				return runstore.RunBundle{}, errors.Join(err, unpublishedRunError(runDir, ierr))
 			}
-			if gerr := verifyNoSensitivePathsInGit(workDir, scrubPaths, allHomeRelDirs); gerr != nil {
+			if gerr := verifyNoSensitivePathsInGit(workDir, allSensitivePaths, allHomeRelDirs); gerr != nil {
 				return runstore.RunBundle{}, errors.Join(err, unpublishedRunError(runDir, gerr))
 			}
-			if merr := runstore.WriteStarterExcludedManifest(runDir, scrubPaths); merr != nil {
+			if merr := runstore.WriteStarterExcludedManifest(runDir, allSensitivePaths); merr != nil {
 				return runstore.RunBundle{}, errors.Join(err, unpublishedRunError(runDir, fmt.Errorf("write starter excluded manifest: %w", merr)))
 			}
 			if ierr := verifyWorkspaceIdentity(wsInfo, workDir); ierr != nil {
@@ -630,18 +637,19 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 	}
 	scrubPaths := mergeWorkspaceRelPaths(extraConfigRelPaths, postDiscover.RelPaths)
 	allHomeRelDirs := mergeWorkspaceHomeRelDirs(extraHomeRelDirs, postDiscover.HomeRelDirs)
-	scrubErr := scrubWorkspaceRuntimeConfigInRoot(wsRoot, scrubPaths)
+	scrubbedPaths, scrubErr := scrubWorkspaceRuntimeConfigInRoot(wsRoot, scrubPaths, allHomeRelDirs)
 	scrubNeeded = false
 	if scrubErr != nil {
 		return runstore.RunBundle{}, unpublishedRunError(runDir, fmt.Errorf("scrub workspace runtime config: %w", scrubErr))
 	}
+	allSensitivePaths := mergeWorkspaceRelPaths(scrubPaths, scrubbedPaths)
 	if ierr := verifyWorkspaceIdentity(wsInfo, workDir); ierr != nil {
 		return runstore.RunBundle{}, unpublishedRunError(runDir, ierr)
 	}
-	if gerr := verifyNoSensitivePathsInGit(workDir, scrubPaths, allHomeRelDirs); gerr != nil {
+	if gerr := verifyNoSensitivePathsInGit(workDir, allSensitivePaths, allHomeRelDirs); gerr != nil {
 		return runstore.RunBundle{}, unpublishedRunError(runDir, gerr)
 	}
-	if merr := runstore.WriteStarterExcludedManifest(runDir, scrubPaths); merr != nil {
+	if merr := runstore.WriteStarterExcludedManifest(runDir, allSensitivePaths); merr != nil {
 		return runstore.RunBundle{}, unpublishedRunError(runDir, fmt.Errorf("write starter excluded manifest: %w", merr))
 	}
 
@@ -973,7 +981,55 @@ func validateWorkspaceConfigPaths(relLists [][]string, homeLists [][]string) err
 	return nil
 }
 
-func removeEntryInRoot(root *os.Root, leaf, displayRel string) (bool, error) {
+func collectProtectedCoreInfosInRoot(root *os.Root) ([]os.FileInfo, error) {
+	if root == nil {
+		return nil, nil
+	}
+	var infos []os.FileInfo
+	for _, top := range []string{"realism.json", "lmark.json", "src"} {
+		st, err := root.Lstat(top)
+		if err != nil {
+			if isWorkspaceNotExistOrNotDir(err) {
+				continue
+			}
+			return nil, fmt.Errorf("stat protected core entry %q: %w", top, err)
+		}
+		infos = append(infos, st)
+	}
+	srcRoot, closeSrc, serr := openRealSubdirRoot(root, []string{"src"})
+	if serr == nil {
+		if st, err := srcRoot.Lstat("main.js"); err == nil {
+			infos = append(infos, st)
+		} else if !isWorkspaceNotExistOrNotDir(err) {
+			closeSrc()
+			return nil, fmt.Errorf("stat protected core entry %q: %w", "src/main.js", err)
+		}
+		closeSrc()
+	} else if !isWorkspaceNotExistOrNotDir(serr) {
+		// If "src" is a symlink, it was already pinned above via root.Lstat("src"); ignore only symlink-ancestor refusal here.
+		if !strings.Contains(serr.Error(), "refusing symlink ancestor") {
+			return nil, fmt.Errorf("open protected core dir %q: %w", "src", serr)
+		}
+	}
+	return infos, nil
+}
+
+func matchesProtectedCoreInfo(fi os.FileInfo, protectedInfos []os.FileInfo) bool {
+	if fi == nil {
+		return false
+	}
+	for _, coreInfo := range protectedInfos {
+		if coreInfo != nil && os.SameFile(fi, coreInfo) {
+			return true
+		}
+	}
+	return false
+}
+
+func removeEntryInRoot(root *os.Root, leaf, displayRel string, protectedCoreInfos []os.FileInfo) (bool, error) {
+	if runstore.CoversProtectedCoreStarterPath(displayRel) {
+		return false, fmt.Errorf("refusing removal of protected core starter path %q", displayRel)
+	}
 	st, err := root.Lstat(leaf)
 	if err != nil {
 		if isWorkspaceNotExistOrNotDir(err) {
@@ -981,11 +1037,14 @@ func removeEntryInRoot(root *os.Root, leaf, displayRel string) (bool, error) {
 		}
 		return false, err
 	}
+	if matchesProtectedCoreInfo(st, protectedCoreInfos) {
+		return false, fmt.Errorf("refusing removal of %q aliasing protected core starter entry", displayRel)
+	}
 	if st.IsDir() {
 		// Qwen Code 0.29.5's proper-lockfile wrapper creates empty lock directories
 		// (<sensitive.json>.lock, e.g. subscription_credentials.json.lock). Verify the lock
-		// directory is empty strictly through *os.Root before removing it; refuse publication
-		// if unexpected files exist inside it.
+		// directory identity and emptiness strictly through *os.Root before removing it;
+		// refuse publication if unexpected files exist inside it or its identity changes.
 		if !harness.IsQwenLockDirName(leaf) {
 			return false, nil
 		}
@@ -995,6 +1054,22 @@ func removeEntryInRoot(root *os.Root, leaf, displayRel string) (bool, error) {
 				return false, nil
 			}
 			return false, oerr
+		}
+		openedInfo, serr := dRoot.Stat(".")
+		if serr != nil {
+			_ = dRoot.Close()
+			if isWorkspaceNotExistOrNotDir(serr) {
+				return false, nil
+			}
+			return false, serr
+		}
+		if !os.SameFile(st, openedInfo) {
+			_ = dRoot.Close()
+			return false, fmt.Errorf("Qwen lock directory %q changed during scrub", displayRel)
+		}
+		if matchesProtectedCoreInfo(openedInfo, protectedCoreInfos) {
+			_ = dRoot.Close()
+			return false, fmt.Errorf("refusing removal of %q aliasing protected core starter entry", displayRel)
 		}
 		df, ferr := dRoot.Open(".")
 		if ferr != nil {
@@ -1034,8 +1109,9 @@ func removeEntryInRoot(root *os.Root, leaf, displayRel string) (bool, error) {
 }
 
 // openRealSubdirRoot steps strictly through real (non-symlink) directories beneath root using
-// chained *os.Root handles so every subsequent Lstat, ReadDir, and Remove is descriptor-anchored
-// by the kernel and can never escape workDir under concurrent symlink swaps.
+// chained *os.Root handles, confirming directory identity via os.SameFile at every step so every
+// subsequent Lstat, ReadDir, and Remove is descriptor-anchored by the kernel and can never escape
+// workDir under concurrent directory or symlink swaps.
 func openRealSubdirRoot(root *os.Root, segs []string) (*os.Root, func(), error) {
 	if len(segs) == 0 {
 		return root, func() {}, nil
@@ -1077,39 +1153,71 @@ func openRealSubdirRoot(root *os.Root, segs []string) (*os.Root, func(), error) 
 			return nil, nil, err
 		}
 		opened = append(opened, next)
+		nextSt, serr := next.Stat(".")
+		if serr != nil {
+			closeAll()
+			if isWorkspaceNotExistOrNotDir(serr) {
+				return nil, nil, os.ErrNotExist
+			}
+			return nil, nil, serr
+		}
+		if !os.SameFile(st, nextSt) {
+			closeAll()
+			return nil, nil, fmt.Errorf("workspace directory component %q changed during scrub", seg)
+		}
 		cur = next
 	}
 	return cur, closeAll, nil
 }
 
 // scrubWorkspaceRuntimeConfigInRoot removes staged Qwen runtime config, dotenv, credential cache
-// files, and verified empty Qwen lock directories (.qwen/* sensitive entries, .env, .env.*, plus
-// any workspace-local Qwen config paths in extraRelPaths) strictly through the caller's single
-// pinned *os.Root workspace handle. Protected core scene file collisions are refused before any
-// file is removed. Any failure other than os.ErrNotExist/ENOTDIR is returned so callers refuse to
-// publish an unscrubbed run.
-func scrubWorkspaceRuntimeConfigInRoot(root *os.Root, extraRelPaths []string) error {
+// files, and verified empty Qwen lock directories (.qwen/* sensitive entries, .env, .env.*, every
+// retained physical Qwen home in homeRelDirs, plus any explicit paths in extraRelPaths) strictly
+// through the caller's single pinned *os.Root workspace handle. Protected core scene files and
+// ancestor directories are protected both case-insensitively by path and by inode (os.SameFile).
+// Returns all workspace-relative paths discovered/removed during scrub so callers can include them
+// in both Git verification and starter_excluded.json. Any failure other than os.ErrNotExist/ENOTDIR
+// is returned so callers refuse to publish an unscrubbed run.
+func scrubWorkspaceRuntimeConfigInRoot(root *os.Root, extraRelPaths, homeRelDirs []string) ([]string, error) {
 	if root == nil {
-		return nil
+		return nil, nil
 	}
 	if err := validateNoProtectedCoreCollision(extraRelPaths); err != nil {
-		return err
+		return nil, err
+	}
+	if err := validateGitExcludableRelPaths(extraRelPaths, homeRelDirs); err != nil {
+		return nil, err
+	}
+
+	protectedCoreInfos, err := collectProtectedCoreInfosInRoot(root)
+	if err != nil {
+		return nil, err
 	}
 
 	var errs []error
+	scrubbedSet := map[string]bool{}
+	pruneDirs := map[string]bool{}
+	recordScrubbed := func(rel string) {
+		if norm, ok := normalizeWorkspaceRelPath(rel); ok {
+			scrubbedSet[norm] = true
+		}
+	}
+
 	rootDirFile, err := root.Open(".")
 	if err != nil {
-		return err
+		return nil, err
 	}
 	entries, err := rootDirFile.ReadDir(-1)
 	_ = rootDirFile.Close()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	for _, e := range entries {
 		if isWorkspaceDotEnvName(e.Name()) {
-			if _, rerr := removeEntryInRoot(root, e.Name(), e.Name()); rerr != nil {
+			if removed, rerr := removeEntryInRoot(root, e.Name(), e.Name(), protectedCoreInfos); rerr != nil {
 				errs = append(errs, rerr)
+			} else if removed {
+				recordScrubbed(e.Name())
 			}
 		}
 	}
@@ -1119,8 +1227,12 @@ func scrubWorkspaceRuntimeConfigInRoot(root *os.Root, extraRelPaths []string) er
 			errs = append(errs, lerr)
 		}
 	} else if qst.Mode()&os.ModeSymlink != 0 {
-		if rerr := root.Remove(".qwen"); rerr != nil && !isWorkspaceNotExistOrNotDir(rerr) {
+		if matchesProtectedCoreInfo(qst, protectedCoreInfos) {
+			errs = append(errs, fmt.Errorf("refusing removal of %q aliasing protected core starter entry", ".qwen"))
+		} else if rerr := root.Remove(".qwen"); rerr != nil && !isWorkspaceNotExistOrNotDir(rerr) {
 			errs = append(errs, rerr)
+		} else if rerr == nil {
+			recordScrubbed(".qwen")
 		}
 	} else if qst.IsDir() {
 		qRoot, oerr := root.OpenRoot(".qwen")
@@ -1129,41 +1241,61 @@ func scrubWorkspaceRuntimeConfigInRoot(root *os.Root, extraRelPaths []string) er
 				errs = append(errs, oerr)
 			}
 		} else {
-			qf, ferr := qRoot.Open(".")
-			if ferr != nil {
-				if !isWorkspaceNotExistOrNotDir(ferr) {
-					errs = append(errs, ferr)
+			qOpened, serr := qRoot.Stat(".")
+			if serr != nil {
+				if !isWorkspaceNotExistOrNotDir(serr) {
+					errs = append(errs, serr)
 				}
+			} else if !os.SameFile(qst, qOpened) {
+				errs = append(errs, fmt.Errorf("workspace directory component %q changed during scrub", ".qwen"))
 			} else {
-				qEntries, rerr := qf.ReadDir(-1)
-				_ = qf.Close()
-				if rerr != nil {
-					if !isWorkspaceNotExistOrNotDir(rerr) {
-						errs = append(errs, rerr)
+				qf, ferr := qRoot.Open(".")
+				if ferr != nil {
+					if !isWorkspaceNotExistOrNotDir(ferr) {
+						errs = append(errs, ferr)
 					}
 				} else {
-					for _, e := range qEntries {
-						if harness.IsQwenSensitiveConfigFileName(e.Name()) {
-							if _, derr := removeEntryInRoot(qRoot, e.Name(), ".qwen/"+e.Name()); derr != nil {
-								errs = append(errs, derr)
-							}
-						}
-					}
-					qf2, ferr2 := qRoot.Open(".")
-					if ferr2 != nil {
-						if !isWorkspaceNotExistOrNotDir(ferr2) {
-							errs = append(errs, ferr2)
+					qEntries, rerr := qf.ReadDir(-1)
+					_ = qf.Close()
+					if rerr != nil {
+						if !isWorkspaceNotExistOrNotDir(rerr) {
+							errs = append(errs, rerr)
 						}
 					} else {
-						remaining, rerr2 := qf2.ReadDir(-1)
-						_ = qf2.Close()
-						if rerr2 != nil {
-							if !isWorkspaceNotExistOrNotDir(rerr2) {
-								errs = append(errs, rerr2)
+						for _, e := range qEntries {
+							if harness.IsQwenSensitiveConfigFileName(e.Name()) || harness.IsQwenLockDirName(e.Name()) {
+								rel := ".qwen/" + e.Name()
+								if verr := validateNoProtectedCoreCollision([]string{rel}); verr != nil {
+									errs = append(errs, verr)
+									continue
+								}
+								if verr := validateGitExcludableRelPaths([]string{rel}); verr != nil {
+									errs = append(errs, verr)
+									continue
+								}
+								if removed, derr := removeEntryInRoot(qRoot, e.Name(), rel, protectedCoreInfos); derr != nil {
+									errs = append(errs, derr)
+								} else if removed {
+									recordScrubbed(rel)
+								}
 							}
-						} else if len(remaining) == 0 {
-							if derr := root.Remove(".qwen"); derr != nil && !isWorkspaceNotExistOrNotDir(derr) {
-								errs = append(errs, derr)
+						}
+						qf2, ferr2 := qRoot.Open(".")
+						if ferr2 != nil {
+							if !isWorkspaceNotExistOrNotDir(ferr2) {
+								errs = append(errs, ferr2)
+							}
+						} else {
+							remaining, rerr2 := qf2.ReadDir(-1)
+							_ = qf2.Close()
+							if rerr2 != nil {
+								if !isWorkspaceNotExistOrNotDir(rerr2) {
+									errs = append(errs, rerr2)
+								}
+							} else if len(remaining) == 0 && !matchesProtectedCoreInfo(qOpened, protectedCoreInfos) {
+								if derr := root.Remove(".qwen"); derr != nil && !isWorkspaceNotExistOrNotDir(derr) {
+									errs = append(errs, derr)
+								}
 							}
 						}
 					}
@@ -1173,7 +1305,105 @@ func scrubWorkspaceRuntimeConfigInRoot(root *os.Root, extraRelPaths []string) er
 		}
 	}
 
-	pruneDirs := map[string]bool{}
+	extraRelSet := make(map[string]bool, len(extraRelPaths))
+	for _, rawRel := range extraRelPaths {
+		if rel, ok := normalizeWorkspaceRelPath(rawRel); ok {
+			extraRelSet[rel] = true
+		}
+	}
+
+	// Re-enumerate every retained physical Qwen home (pre-run ∪ post-run HomeRelDirs) so
+	// writer temps or lock entries created under a former home before a symlink retarget are
+	// always discovered, validated, scrubbed, and recorded.
+	for _, homeRel := range mergeWorkspaceHomeRelDirs(homeRelDirs) {
+		if homeRel == ".qwen" {
+			continue
+		}
+		var (
+			dirRoot  *os.Root
+			closeDir func()
+			oerr     error
+		)
+		if homeRel == "." {
+			dirRoot = root
+			closeDir = func() {}
+		} else {
+			parts := strings.Split(homeRel, "/")
+			// If homeRel itself was already validated by discovery as a workspace-internal
+			// symlink (so it appears in extraRelSet and its physical target is also in
+			// homeRelDirs), skip directory enumeration of the symlink itself — it will be
+			// unlinked in the extraRelPaths pass below. Any unvalidated symlink (e.g. a former
+			// physical home replaced by a symlink) still fails closed in openRealSubdirRoot.
+			if extraRelSet[homeRel] {
+				if pRoot, closeP, perr := openRealSubdirRoot(root, parts[:len(parts)-1]); perr == nil {
+					if lst, lerr := pRoot.Lstat(parts[len(parts)-1]); lerr == nil && lst.Mode()&os.ModeSymlink != 0 {
+						closeP()
+						continue
+					}
+					closeP()
+				}
+			}
+			dirRoot, closeDir, oerr = openRealSubdirRoot(root, parts)
+			if oerr != nil {
+				if !isWorkspaceNotExistOrNotDir(oerr) {
+					errs = append(errs, oerr)
+				}
+				continue
+			}
+		}
+		df, ferr := dirRoot.Open(".")
+		if ferr != nil {
+			closeDir()
+			if !isWorkspaceNotExistOrNotDir(ferr) {
+				errs = append(errs, ferr)
+			}
+			continue
+		}
+		hEntries, rerr := df.ReadDir(-1)
+		_ = df.Close()
+		if rerr != nil {
+			closeDir()
+			if !isWorkspaceNotExistOrNotDir(rerr) {
+				errs = append(errs, rerr)
+			}
+			continue
+		}
+		removedAny := false
+		for _, e := range hEntries {
+			if !harness.IsQwenSensitiveConfigFileName(e.Name()) && !harness.IsQwenLockDirName(e.Name()) {
+				continue
+			}
+			rel := e.Name()
+			if homeRel != "." {
+				rel = homeRel + "/" + e.Name()
+			}
+			if verr := validateNoProtectedCoreCollision([]string{rel}); verr != nil {
+				errs = append(errs, verr)
+				continue
+			}
+			if verr := validateGitExcludableRelPaths([]string{rel}); verr != nil {
+				errs = append(errs, verr)
+				continue
+			}
+			removed, derr := removeEntryInRoot(dirRoot, e.Name(), rel, protectedCoreInfos)
+			if derr != nil {
+				errs = append(errs, derr)
+				continue
+			}
+			if removed {
+				removedAny = true
+				recordScrubbed(rel)
+			}
+		}
+		closeDir()
+		if removedAny && homeRel != "." {
+			parts := strings.Split(homeRel, "/")
+			for d := len(parts); d >= 1; d-- {
+				pruneDirs[strings.Join(parts[:d], "/")] = true
+			}
+		}
+	}
+
 	for _, rawRel := range extraRelPaths {
 		rel, ok := normalizeWorkspaceRelPath(rawRel)
 		if !ok {
@@ -1187,13 +1417,14 @@ func scrubWorkspaceRuntimeConfigInRoot(root *os.Root, extraRelPaths []string) er
 			}
 			continue
 		}
-		removed, rerr := removeEntryInRoot(parentRoot, parts[len(parts)-1], rel)
+		removed, rerr := removeEntryInRoot(parentRoot, parts[len(parts)-1], rel, protectedCoreInfos)
 		closeParent()
 		if rerr != nil {
 			errs = append(errs, rerr)
 			continue
 		}
 		if removed {
+			recordScrubbed(rel)
 			for d := len(parts) - 1; d >= 1; d-- {
 				pruneDirs[strings.Join(parts[:d], "/")] = true
 			}
@@ -1217,6 +1448,9 @@ func scrubWorkspaceRuntimeConfigInRoot(root *os.Root, extraRelPaths []string) er
 			return dirs[i] < dirs[j]
 		})
 		for _, dirRel := range dirs {
+			if runstore.CoversProtectedCoreStarterPath(dirRel) {
+				continue
+			}
 			parts := strings.Split(dirRel, "/")
 			parentRoot, closeParent, perr := openRealSubdirRoot(root, parts[:len(parts)-1])
 			if perr != nil {
@@ -1234,7 +1468,7 @@ func scrubWorkspaceRuntimeConfigInRoot(root *os.Root, extraRelPaths []string) er
 				}
 				continue
 			}
-			if dst.Mode()&os.ModeSymlink != 0 || !dst.IsDir() {
+			if dst.Mode()&os.ModeSymlink != 0 || !dst.IsDir() || matchesProtectedCoreInfo(dst, protectedCoreInfos) {
 				closeParent()
 				continue
 			}
@@ -1244,6 +1478,26 @@ func scrubWorkspaceRuntimeConfigInRoot(root *os.Root, extraRelPaths []string) er
 				if !isWorkspaceNotExistOrNotDir(oerr) {
 					errs = append(errs, oerr)
 				}
+				continue
+			}
+			dOpened, serr := dRoot.Stat(".")
+			if serr != nil {
+				_ = dRoot.Close()
+				closeParent()
+				if !isWorkspaceNotExistOrNotDir(serr) {
+					errs = append(errs, serr)
+				}
+				continue
+			}
+			if !os.SameFile(dst, dOpened) {
+				_ = dRoot.Close()
+				closeParent()
+				errs = append(errs, fmt.Errorf("workspace directory component %q changed during prune", dirRel))
+				continue
+			}
+			if matchesProtectedCoreInfo(dOpened, protectedCoreInfos) {
+				_ = dRoot.Close()
+				closeParent()
 				continue
 			}
 			df, ferr := dRoot.Open(".")
@@ -1274,7 +1528,15 @@ func scrubWorkspaceRuntimeConfigInRoot(root *os.Root, extraRelPaths []string) er
 		}
 	}
 
-	return errors.Join(errs...)
+	var scrubbed []string
+	if len(scrubbedSet) > 0 {
+		scrubbed = make([]string, 0, len(scrubbedSet))
+		for rel := range scrubbedSet {
+			scrubbed = append(scrubbed, rel)
+		}
+		sort.Strings(scrubbed)
+	}
+	return scrubbed, errors.Join(errs...)
 }
 
 func scrubWorkspaceRuntimeConfig(workDir string, extraRelPaths []string) error {
@@ -1286,7 +1548,8 @@ func scrubWorkspaceRuntimeConfig(workDir string, extraRelPaths []string) error {
 		return err
 	}
 	defer root.Close()
-	return scrubWorkspaceRuntimeConfigInRoot(root, extraRelPaths)
+	_, err = scrubWorkspaceRuntimeConfigInRoot(root, extraRelPaths, nil)
+	return err
 }
 
 func escapeGitExcludePattern(rel string) string {
@@ -1392,10 +1655,11 @@ func initGitRepoWithHomes(dir string, homeRelDirs, extraRelPaths []string) error
 	return nil
 }
 
-// verifyNoSensitivePathsInGit verifies that neither the Git index nor any commit tree reachable
-// from any ref (or HEAD) contains any path in sensitiveRelPaths or any Qwen-sensitive entry
-// inside any discovered Qwen home directory (preserving exact case and literal whitespace).
-// If .git exists and any git inspection command fails, returns an explicit error so callers fail closed.
+// verifyNoSensitivePathsInGit verifies that neither the Git index nor ANY retained Git history
+// (refs, HEAD, reflogs, and every commit or standalone tree object in .git/objects/) contains any
+// path in sensitiveRelPaths or any Qwen-sensitive entry inside any discovered Qwen home directory
+// (preserving exact case and literal whitespace). If .git exists and any git inspection command
+// fails, returns an explicit error so callers fail closed.
 func verifyNoSensitivePathsInGit(workDir string, sensitiveRelPaths, homeRelDirs []string) error {
 	if _, err := os.Lstat(filepath.Join(workDir, ".git")); err != nil {
 		if os.IsNotExist(err) {
@@ -1458,40 +1722,150 @@ func verifyNoSensitivePathsInGit(workDir string, sensitiveRelPaths, homeRelDirs 
 		}
 	}
 
-	revCmd := exec.Command("git", "rev-list", "--all")
-	revCmd.Dir = workDir
-	revOut, err := revCmd.Output()
-	if err != nil {
-		return fmt.Errorf("verify git commit history: %w", err)
-	}
 	seenCommits := map[string]bool{}
 	var commits []string
-	for _, sha := range strings.Fields(string(revOut)) {
-		if sha != "" && !seenCommits[sha] {
-			seenCommits[sha] = true
-			commits = append(commits, sha)
-		}
-	}
-	headCmd := exec.Command("git", "rev-parse", "--verify", "-q", "HEAD")
-	headCmd.Dir = workDir
-	if headOut, herr := headCmd.Output(); herr == nil {
-		sha := strings.TrimSpace(string(headOut))
+	addCommit := func(sha string) {
 		if sha != "" && !seenCommits[sha] {
 			seenCommits[sha] = true
 			commits = append(commits, sha)
 		}
 	}
 
+	revCmd := exec.Command("git", "rev-list", "--all", "--reflog")
+	revCmd.Dir = workDir
+	revOut, err := revCmd.Output()
+	if err != nil {
+		return fmt.Errorf("verify git commit history and reflogs: %w", err)
+	}
+	for _, sha := range strings.Fields(string(revOut)) {
+		addCommit(sha)
+	}
+	headCmd := exec.Command("git", "rev-parse", "--verify", "-q", "HEAD")
+	headCmd.Dir = workDir
+	if headOut, herr := headCmd.Output(); herr == nil {
+		addCommit(strings.TrimSpace(string(headOut)))
+	}
+
+	catCmd := exec.Command("git", "cat-file", "--batch-all-objects", "--batch-check=%(objecttype) %(objectname)")
+	catCmd.Dir = workDir
+	catOut, err := catCmd.Output()
+	if err != nil {
+		return fmt.Errorf("verify git object store: %w", err)
+	}
+	seenTrees := map[string]bool{}
+	var allTrees []string
+	for _, line := range strings.Split(string(catOut), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		objType, sha := fields[0], fields[1]
+		switch objType {
+		case "commit":
+			addCommit(sha)
+		case "tree":
+			if !seenTrees[sha] {
+				seenTrees[sha] = true
+				allTrees = append(allTrees, sha)
+			}
+		}
+	}
+
+	type lsTreeEntry struct {
+		typ  string
+		sha  string
+		path string
+	}
+	parseLsTreeEntries := func(raw []byte) ([]lsTreeEntry, error) {
+		var out []lsTreeEntry
+		for _, rec := range strings.Split(string(raw), "\x00") {
+			if rec == "" {
+				continue
+			}
+			tab := strings.IndexByte(rec, '\t')
+			if tab <= 0 {
+				return nil, fmt.Errorf("unexpected git ls-tree record %q", rec)
+			}
+			meta := strings.Fields(rec[:tab])
+			if len(meta) < 3 {
+				return nil, fmt.Errorf("unexpected git ls-tree header %q", rec[:tab])
+			}
+			out = append(out, lsTreeEntry{
+				typ:  meta[1],
+				sha:  meta[2],
+				path: rec[tab+1:],
+			})
+		}
+		return out, nil
+	}
+
+	visitedTrees := map[string]bool{}
 	for _, sha := range commits {
-		treeCmd := exec.Command("git", "ls-tree", "-r", "--name-only", "-z", sha)
+		rootTreeCmd := exec.Command("git", "rev-parse", "--verify", sha+"^{tree}")
+		rootTreeCmd.Dir = workDir
+		rootTreeOut, rterr := rootTreeCmd.Output()
+		if rterr != nil {
+			return fmt.Errorf("verify git commit root tree %s: %w", sha, rterr)
+		}
+		if rt := strings.TrimSpace(string(rootTreeOut)); rt != "" {
+			visitedTrees[rt] = true
+		}
+
+		treeCmd := exec.Command("git", "ls-tree", "-r", "-t", "-z", sha)
 		treeCmd.Dir = workDir
 		treeOut, terr := treeCmd.Output()
 		if terr != nil {
 			return fmt.Errorf("verify git commit tree %s: %w", sha, terr)
 		}
-		for _, entry := range strings.Split(string(treeOut), "\x00") {
-			if matchesSensitive(entry) {
-				return fmt.Errorf("refusing publication: sensitive workspace path %q is present in git commit %s", entry, sha)
+		entries, perr := parseLsTreeEntries(treeOut)
+		if perr != nil {
+			return fmt.Errorf("parse git commit tree %s: %w", sha, perr)
+		}
+		for _, e := range entries {
+			if e.typ == "tree" {
+				visitedTrees[e.sha] = true
+			}
+			if matchesSensitive(e.path) {
+				return fmt.Errorf("refusing publication: sensitive workspace path %q is present in git commit %s", e.path, sha)
+			}
+		}
+	}
+
+	var unvisitedTrees []string
+	for _, tsha := range allTrees {
+		if !visitedTrees[tsha] {
+			unvisitedTrees = append(unvisitedTrees, tsha)
+		}
+	}
+	if len(unvisitedTrees) > 0 {
+		unvisitedEntries := make(map[string][]lsTreeEntry, len(unvisitedTrees))
+		childOfUnvisited := map[string]bool{}
+		for _, tsha := range unvisitedTrees {
+			treeCmd := exec.Command("git", "ls-tree", "-r", "-t", "-z", tsha)
+			treeCmd.Dir = workDir
+			treeOut, terr := treeCmd.Output()
+			if terr != nil {
+				return fmt.Errorf("verify standalone git tree %s: %w", tsha, terr)
+			}
+			entries, perr := parseLsTreeEntries(treeOut)
+			if perr != nil {
+				return fmt.Errorf("parse standalone git tree %s: %w", tsha, perr)
+			}
+			unvisitedEntries[tsha] = entries
+			for _, e := range entries {
+				if e.typ == "tree" {
+					childOfUnvisited[e.sha] = true
+				}
+			}
+		}
+		for _, tsha := range unvisitedTrees {
+			if childOfUnvisited[tsha] {
+				continue
+			}
+			for _, e := range unvisitedEntries[tsha] {
+				if matchesSensitive(e.path) {
+					return fmt.Errorf("refusing publication: sensitive workspace path %q is present in standalone git tree %s", e.path, tsha)
+				}
 			}
 		}
 	}

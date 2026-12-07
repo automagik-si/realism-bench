@@ -40,6 +40,34 @@ func TestOpenAndReadRegularFileNonBlockInRootUnix(t *testing.T) {
 	}
 	defer root.Close()
 
+	// Regular file with single link returns nlink == 1.
+	singlePath := filepath.Join(sub, "single.txt")
+	if err := os.WriteFile(singlePath, []byte("one"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sf, sinfo, snlink, err := OpenRegularFileNonBlockInRoot(root, "sub/single.txt")
+	if err != nil {
+		t.Fatalf("OpenRegularFileNonBlockInRoot(sub/single.txt): %v", err)
+	}
+	if sinfo.Size() != 3 || snlink != 1 {
+		_ = sf.Close()
+		t.Fatalf("single.txt got (size=%d, nlink=%d), want (3, 1)", sinfo.Size(), snlink)
+	}
+	// Verify Unix fstat reports nlink == 0 once the directory entry is unlinked while open.
+	if err := os.Remove(singlePath); err != nil {
+		_ = sf.Close()
+		t.Fatal(err)
+	}
+	var unlinkedSt unix.Stat_t
+	if err := fstatNoIntr(int(sf.Fd()), &unlinkedSt); err != nil {
+		_ = sf.Close()
+		t.Fatalf("fstat unlinked fd: %v", err)
+	}
+	_ = sf.Close()
+	if uint64(unlinkedSt.Nlink) != 0 {
+		t.Fatalf("unlinked fd nlink = %d, want 0", unlinkedSt.Nlink)
+	}
+
 	// Regular file with hardlink returns nlink == 2.
 	f, info, nlink, err := OpenRegularFileNonBlockInRoot(root, "sub/data.txt")
 	if err != nil {
