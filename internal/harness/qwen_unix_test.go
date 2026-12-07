@@ -5,6 +5,7 @@ package harness
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -1192,6 +1193,250 @@ func TestFix18HarnessPIDUUIDv4PinnedAbsenceTrustAndBounceBackUnix(t *testing.T) 
 		t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", "./SRC/MAIN.JS")
 		if _, err := DiscoverWorkspaceLocalQwenConfigInRoot(root, wsPath); err == nil {
 			t.Fatal("DiscoverWorkspaceLocalQwenConfigInRoot(./SRC/MAIN.JS) = nil error, want refusal")
+		}
+	})
+}
+
+func TestFix19Final6AstraHarnessFindings(t *testing.T) {
+	clearEnv := func(t *testing.T) {
+		t.Helper()
+		for _, k := range []string{
+			"QWEN_HOME", "QWEN_RUNTIME_DIR",
+			"QWEN_CODE_SYSTEM_SETTINGS_PATH", "QWEN_CODE_SYSTEM_DEFAULTS_PATH",
+			"QWEN_CODE_TRUSTED_FOLDERS_PATH",
+			"QWEN_AUTH_TYPE", "OPENAI_BASE_URL", "OPENAI_API_KEY", "OPENAI_MODEL",
+			"ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "GEMINI_API_KEY",
+		} {
+			t.Setenv(k, "")
+			_ = os.Unsetenv(k)
+		}
+	}
+
+	t.Run("Finding 1: wsPathLocalAbsent retains clean intendedRel without collapsing missingdir/..", func(t *testing.T) {
+		clearEnv(t)
+		t.Setenv("HOME", t.TempDir())
+
+		wsPath := t.TempDir()
+		if err := os.WriteFile(filepath.Join(wsPath, "scene.json"), []byte(`{"scene":"KEEP"}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		root, err := os.OpenRoot(wsPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer root.Close()
+
+		// config/ is absent, so config/team.json is wsPathLocalAbsent with clean intendedRel.
+		t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", "config/team.json")
+		disc, err := DiscoverWorkspaceLocalQwenConfigInRoot(root, wsPath)
+		if err != nil {
+			t.Fatalf("DiscoverWorkspaceLocalQwenConfigInRoot(config/team.json): %v", err)
+		}
+		foundTeam := false
+		foundDefaults := false
+		for _, r := range disc.RelPaths {
+			if r == "config/team.json" {
+				foundTeam = true
+			}
+			if r == "config/system-defaults.json" {
+				foundDefaults = true
+			}
+		}
+		if !foundTeam || !foundDefaults {
+			t.Fatalf("expected config/team.json and derived config/system-defaults.json in RelPaths, got %v", disc.RelPaths)
+		}
+
+		// Settings load must still treat config/team.json as absent (never falling back to process pathname).
+		wsSwapParent := t.TempDir()
+		wsLive := filepath.Join(wsSwapParent, "ws")
+		if err := os.MkdirAll(wsLive, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		pinnedRoot, err := os.OpenRoot(wsLive)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pinnedRoot.Close()
+		wsMoved := filepath.Join(wsSwapParent, "ws-moved")
+		if err := os.Rename(wsLive, wsMoved); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(wsLive, "config"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(wsLive, "config", "team.json"), []byte(`{"modelProviders":{"openai":[{"id":"decoy","baseUrl":"http://127.0.0.1:9999/v1"}]}}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cfg, _ := LoadEffectiveQwenSettingsInRoot(pinnedRoot, wsLive)
+		if cfg.WorkspaceDiscoveryErr != nil {
+			t.Fatalf("unexpected WorkspaceDiscoveryErr for absent config/team.json: %v", cfg.WorkspaceDiscoveryErr)
+		}
+		if _, _, ep, ok := ResolveQwenActiveEndpoint("", cfg); ok && strings.Contains(ep, "9999") {
+			t.Fatalf("LoadEffectiveQwenSettingsInRoot fell back to swapped decoy config/team.json: %q", ep)
+		}
+
+		// Control: missingdir/../scene.json MUST NEVER collapse onto existing scene.json.
+		t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", "missingdir/../scene.json")
+		discCtrl, err := DiscoverWorkspaceLocalQwenConfigInRoot(root, wsPath)
+		if err != nil {
+			t.Fatalf("DiscoverWorkspaceLocalQwenConfigInRoot(missingdir/../scene.json): %v", err)
+		}
+		for _, r := range discCtrl.RelPaths {
+			if r == "scene.json" {
+				t.Fatalf("missingdir/../scene.json erroneously collapsed into scene.json in RelPaths: %v", discCtrl.RelPaths)
+			}
+		}
+	})
+
+	t.Run("Finding 3: DiscoverWorkspaceLocalQwenConfigInRoot records verified HomeIdentities for existing physical homes only", func(t *testing.T) {
+		clearEnv(t)
+		t.Setenv("HOME", t.TempDir())
+		wsPath := t.TempDir()
+		homeAPath := filepath.Join(wsPath, "homeA")
+		if err := os.MkdirAll(homeAPath, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("homeA", filepath.Join(wsPath, ".qwen-link")); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("QWEN_HOME", "./.qwen-link")
+
+		root, err := os.OpenRoot(wsPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer root.Close()
+
+		disc, err := DiscoverWorkspaceLocalQwenConfigInRoot(root, wsPath)
+		if err != nil {
+			t.Fatalf("DiscoverWorkspaceLocalQwenConfigInRoot: %v", err)
+		}
+		homeAInfo, err := os.Stat(homeAPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		recorded, ok := disc.HomeIdentities["homeA"]
+		if !ok || recorded == nil || !os.SameFile(homeAInfo, recorded) {
+			t.Fatalf("expected HomeIdentities[homeA] matching physical homeA inode, got ok=%v recorded=%v", ok, recorded)
+		}
+		if _, hasAbsent := disc.HomeIdentities[".qwen"]; hasAbsent {
+			t.Fatalf("absent .qwen should not be recorded in HomeIdentities: %v", disc.HomeIdentities)
+		}
+		if _, hasLink := disc.HomeIdentities[".qwen-link"]; hasLink {
+			t.Fatalf("symlink .qwen-link should not be recorded in HomeIdentities: %v", disc.HomeIdentities)
+		}
+	})
+
+	t.Run("Finding 4: TRUST_PARENT applies dirname before canonicalization (Qwen 0.29.5 parity) and propagates re-entry error", func(t *testing.T) {
+		clearEnv(t)
+		fakeHome := t.TempDir()
+		t.Setenv("HOME", fakeHome)
+		userQwen := filepath.Join(fakeHome, ".qwen")
+		if err := os.MkdirAll(userQwen, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(userQwen, "settings.json"), []byte(`{
+			"security": {"folderTrust": {"enabled": true}, "auth": {"selectedType": "openai"}},
+			"model": {"name": "user-model"},
+			"modelProviders": {"openai": [{"id": "user-model", "baseUrl": "https://user.example.com/v1"}]}
+		}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		wsPath := t.TempDir()
+		extSub := filepath.Join(t.TempDir(), "ext", "sub")
+		if err := os.MkdirAll(extSub, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		symlinkedChild := filepath.Join(wsPath, "symlinked-child")
+		if err := os.Symlink(extSub, symlinkedChild); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(wsPath, ".qwen"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(wsPath, ".qwen", "settings.json"), []byte(`{
+			"model": {"name": "ws-model"},
+			"modelProviders": {"openai": [{"id": "ws-model", "baseUrl": "http://127.0.0.1:8123/v1"}]}
+		}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		writeTrust := func(content string) {
+			t.Helper()
+			if err := os.WriteFile(filepath.Join(userQwen, "trustedFolders.json"), []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		root, err := os.OpenRoot(wsPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer root.Close()
+
+		// 1. TRUST_PARENT on <workspace>/symlinked-child -> dirname is <workspace> -> trusted!
+		writeTrust(`{"` + symlinkedChild + `": "TRUST_PARENT"}`)
+		cfg, err := LoadEffectiveQwenSettingsInRoot(root, wsPath)
+		if err != nil {
+			t.Fatalf("LoadEffectiveQwenSettingsInRoot(TRUST_PARENT symlinked-child): %v", err)
+		}
+		if _, _, ep, ok := ResolveQwenActiveEndpoint("", cfg); !ok || ep != "http://127.0.0.1:8123/v1" {
+			t.Fatalf("TRUST_PARENT symlinked-child endpoint = (%q, %v), want workspace provider http://127.0.0.1:8123/v1", ep, ok)
+		}
+
+		// 2. Direct TRUST_FOLDER control -> trusted!
+		writeTrust(`{"` + wsPath + `": "TRUST_FOLDER"}`)
+		cfg, err = LoadEffectiveQwenSettingsInRoot(root, wsPath)
+		if err != nil {
+			t.Fatalf("LoadEffectiveQwenSettingsInRoot(TRUST_FOLDER): %v", err)
+		}
+		if _, _, ep, ok := ResolveQwenActiveEndpoint("", cfg); !ok || ep != "http://127.0.0.1:8123/v1" {
+			t.Fatalf("TRUST_FOLDER endpoint = (%q, %v), want workspace provider http://127.0.0.1:8123/v1", ep, ok)
+		}
+
+		// 3. DO_NOT_TRUST control (and tie with TRUST_PARENT on symlinked-child) -> untrusted (user provider)!
+		writeTrust(`{"` + symlinkedChild + `": "TRUST_PARENT", "` + wsPath + `": "DO_NOT_TRUST"}`)
+		cfg, err = LoadEffectiveQwenSettingsInRoot(root, wsPath)
+		if err != nil {
+			t.Fatalf("LoadEffectiveQwenSettingsInRoot(DO_NOT_TRUST tie): %v", err)
+		}
+		if _, _, ep, ok := ResolveQwenActiveEndpoint("", cfg); !ok || ep != "https://user.example.com/v1" {
+			t.Fatalf("DO_NOT_TRUST tie endpoint = (%q, %v), want user provider https://user.example.com/v1", ep, ok)
+		}
+
+		// 4. Propagated re-entry identity error at canonicalQwenTrustPathInRoot (:1768):
+		// wsRoot is pinned to origWS containing bounce -> extAlias -> wsPath; then wsPath is
+		// moved and replaced with a decoy directory so resolveExternalPathIntoWorkspace detects
+		// workspace root identity mismatch and MUST propagate the error instead of falling through.
+		swapBase := t.TempDir()
+		swapWS := filepath.Join(swapBase, "ws")
+		if err := os.MkdirAll(swapWS, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		extAlias := filepath.Join(t.TempDir(), "ext-to-ws")
+		if err := os.Symlink(swapWS, extAlias); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(extAlias, filepath.Join(swapWS, "bounce")); err != nil {
+			t.Fatal(err)
+		}
+		pinnedRoot, err := os.OpenRoot(swapWS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pinnedRoot.Close()
+
+		if err := os.Rename(swapWS, filepath.Join(swapBase, "ws-moved")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(swapWS, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeTrust(`{"` + filepath.Join(swapWS, "bounce") + `": "TRUST_FOLDER"}`)
+		cfgSwap, _ := LoadEffectiveQwenSettingsInRoot(pinnedRoot, swapWS)
+		if cfgSwap.WorkspaceDiscoveryErr == nil || !strings.Contains(cfgSwap.WorkspaceDiscoveryErr.Error(), "workspace root identity mismatch") {
+			t.Fatalf("expected propagated workspace root identity mismatch error from trust re-entry, got %v", cfgSwap.WorkspaceDiscoveryErr)
 		}
 	})
 }

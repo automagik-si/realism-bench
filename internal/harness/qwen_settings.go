@@ -1698,12 +1698,12 @@ func canonicalQwenTrustPath(p, cwd string) string {
 	return filepath.Clean(resolved)
 }
 
-func canonicalQwenTrustPathInRoot(root *os.Root, absWS, realWS, p, cwd string) string {
+func canonicalQwenTrustPathInRoot(root *os.Root, absWS, realWS, p, cwd string) (string, error) {
 	if root == nil || (absWS == "" && realWS == "") {
-		return canonicalQwenTrustPath(p, cwd)
+		return canonicalQwenTrustPath(p, cwd), nil
 	}
 	if p == "" {
-		return ""
+		return "", nil
 	}
 	canonBase := realWS
 	if canonBase == "" {
@@ -1744,7 +1744,7 @@ func canonicalQwenTrustPathInRoot(root *os.Root, absWS, realWS, p, cwd string) s
 		}
 	} else {
 		if matchExactWorkspaceBase(p, absWS) || (realWS != "" && matchExactWorkspaceBase(p, realWS)) {
-			return canonBase
+			return canonBase, nil
 		}
 		if stripped, ok := stripUncleanedWorkspacePrefix(p, absWS); ok {
 			relRaw = stripped
@@ -1761,36 +1761,40 @@ func canonicalQwenTrustPathInRoot(root *os.Root, absWS, realWS, p, cwd string) s
 		segs := splitOSPathSegments(relRaw)
 		res, rerr := resolvePathInPinnedRoot(root, absWS, realWS, segs, false)
 		if rerr != nil {
-			return filepath.Clean(joinUncleanedPath(canonBase, relRaw))
+			return filepath.Clean(joinUncleanedPath(canonBase, relRaw)), nil
 		}
 		if res.escaped {
 			if res.escapedPath != "" {
-				if reentryRel, inside, reErr := resolveExternalPathIntoWorkspace(root, absWS, realWS, res.escapedPath, false); reErr == nil && inside {
-					if reentryRel == "" || reentryRel == "." {
-						return canonBase
-					}
-					return filepath.Clean(filepath.Join(canonBase, filepath.FromSlash(reentryRel)))
+				reentryRel, inside, reErr := resolveExternalPathIntoWorkspace(root, absWS, realWS, res.escapedPath, false)
+				if reErr != nil {
+					return "", reErr
 				}
-				return canonicalQwenTrustPath(res.escapedPath, "")
+				if inside {
+					if reentryRel == "" || reentryRel == "." {
+						return canonBase, nil
+					}
+					return filepath.Clean(filepath.Join(canonBase, filepath.FromSlash(reentryRel))), nil
+				}
+				return canonicalQwenTrustPath(res.escapedPath, ""), nil
 			}
-			return filepath.Clean(joinUncleanedPath(canonBase, relRaw))
+			return filepath.Clean(joinUncleanedPath(canonBase, relRaw)), nil
 		}
 		if res.brokenMissing || res.notDir {
-			return filepath.Clean(joinUncleanedPath(canonBase, relRaw))
+			return filepath.Clean(joinUncleanedPath(canonBase, relRaw)), nil
 		}
 		if res.rel == "" || res.rel == "." {
-			return canonBase
+			return canonBase, nil
 		}
-		return filepath.Clean(filepath.Join(canonBase, filepath.FromSlash(res.rel)))
+		return filepath.Clean(filepath.Join(canonBase, filepath.FromSlash(res.rel))), nil
 	}
 
 	resolved := joinUncleanedPath(cwd, p)
 	if resolved == "" {
-		return ""
+		return "", nil
 	}
 	cleanResolved := filepath.Clean(resolved)
 	if matchExactWorkspaceBase(cleanResolved, absWS) || (realWS != "" && matchExactWorkspaceBase(cleanResolved, realWS)) {
-		return canonBase
+		return canonBase, nil
 	}
 	if stripped, ok := stripUncleanedWorkspacePrefix(cleanResolved, absWS); ok {
 		return canonicalQwenTrustPathInRoot(root, absWS, realWS, filepath.Join(canonBase, stripped), "")
@@ -1800,18 +1804,69 @@ func canonicalQwenTrustPathInRoot(root *os.Root, absWS, realWS, p, cwd string) s
 			return canonicalQwenTrustPathInRoot(root, absWS, realWS, filepath.Join(canonBase, stripped), "")
 		}
 	}
-	if reentryRel, inside, reErr := resolveExternalPathIntoWorkspace(root, absWS, realWS, cleanResolved, true); reErr != nil {
-		return cleanResolved
-	} else if inside {
+	reentryRel, inside, reErr := resolveExternalPathIntoWorkspace(root, absWS, realWS, cleanResolved, false)
+	if reErr != nil {
+		return "", reErr
+	}
+	if inside {
 		if reentryRel == "" || reentryRel == "." {
-			return canonBase
+			return canonBase, nil
 		}
-		return filepath.Clean(filepath.Join(canonBase, filepath.FromSlash(reentryRel)))
+		return filepath.Clean(filepath.Join(canonBase, filepath.FromSlash(reentryRel))), nil
 	}
 	if eval, err := filepath.EvalSymlinks(cleanResolved); err == nil && eval != "" {
-		return filepath.Clean(eval)
+		return filepath.Clean(eval), nil
 	}
-	return cleanResolved
+	return cleanResolved, nil
+}
+
+// qwenTrustPathDepth matches Qwen 0.29.5 pathDepth (chunk-EIPLDYEY.js): counts non-empty
+// path components relative to the filesystem root.
+func qwenTrustPathDepth(p string) int {
+	clean := filepath.Clean(p)
+	vol := filepath.VolumeName(clean)
+	rest := strings.TrimLeft(clean[len(vol):], `/\`)
+	if rest == "" || rest == "." {
+		return 0
+	}
+	depth := 0
+	for _, seg := range splitOSPathSegments(rest) {
+		if seg != "" {
+			depth++
+		}
+	}
+	return depth
+}
+
+// qwenTrustPathVariantsInRoot mirrors Qwen 0.29.5 getPathComparisonVariants (chunk-IDXJIDME.js):
+// returns both the lexically resolved path and the symlink-resolved path (with workspace-local
+// resolution anchored to root and propagating workspace root identity errors).
+func qwenTrustPathVariantsInRoot(root *os.Root, absWS, realWS, rawPath, cwd string) ([]string, error) {
+	if rawPath == "" {
+		return nil, nil
+	}
+	var variants []string
+	addVariant := func(v string) {
+		if v == "" {
+			return
+		}
+		clean := filepath.Clean(v)
+		for _, existing := range variants {
+			if existing == clean {
+				return
+			}
+		}
+		variants = append(variants, clean)
+	}
+	if lex := joinUncleanedPath(cwd, rawPath); lex != "" {
+		addVariant(lex)
+	}
+	canon, err := canonicalQwenTrustPathInRoot(root, absWS, realWS, rawPath, cwd)
+	if err != nil {
+		return nil, err
+	}
+	addVariant(canon)
+	return variants, nil
 }
 
 func pathWithinOrEqual(target, prefix string) bool {
@@ -1913,53 +1968,63 @@ func evalQwenWorkspaceTrustInRoot(root *os.Root, absWS, realWS, targetDir, trust
 	if err := json.Unmarshal(sanitizeJSONC(raw), &rules); err != nil {
 		return qwenTrustUndecided, nil
 	}
-	canonWS := canonicalQwenTrustPathInRoot(root, absWS, realWS, targetDir, "")
-	if canonWS == "" {
+	locationVariants, locErr := qwenTrustPathVariantsInRoot(root, absWS, realWS, targetDir, "")
+	if locErr != nil {
+		return qwenTrustUndecided, locErr
+	}
+	if len(locationVariants) == 0 {
 		return qwenTrustUndecided, nil
 	}
-	bestLen := -1
+	bestDepth := -1
 	bestMatched := false
 	bestTrusted := false
 	for rulePath, level := range rules {
-		canonRule := canonicalQwenTrustPathInRoot(root, absWS, realWS, rulePath, baseCWD)
-		if canonRule == "" {
+		if rulePath == "" {
 			continue
 		}
 		var (
-			prefix  string
-			trusted bool
+			effectiveRulePath string
+			trusted           bool
 		)
 		switch strings.TrimSpace(level) {
 		case "TRUST_FOLDER":
-			prefix = canonRule
+			effectiveRulePath = rulePath
 			trusted = true
 		case "TRUST_PARENT":
-			parent := filepath.Dir(canonRule)
-			if root == nil || (!pathWithinOrEqual(parent, realWS) && !pathWithinOrEqual(parent, absWS)) {
-				if eval, err := filepath.EvalSymlinks(parent); err == nil && eval != "" {
-					parent = filepath.Clean(eval)
-				}
-			}
-			prefix = filepath.Clean(parent)
+			// Match Qwen 0.29.5 buildTrustPrecedenceRules (chunk-EIPLDYEY.js): apply
+			// path.dirname to the rule path as written BEFORE resolving comparison variants.
+			effectiveRulePath = nodePathDirname(rulePath)
 			trusted = true
 		case "DO_NOT_TRUST":
-			prefix = canonRule
+			effectiveRulePath = rulePath
 			trusted = false
 		default:
 			continue
 		}
-		if !pathWithinOrEqual(canonWS, prefix) {
+		ruleVariants, rerr := qwenTrustPathVariantsInRoot(root, absWS, realWS, effectiveRulePath, baseCWD)
+		if rerr != nil {
+			return qwenTrustUndecided, rerr
+		}
+		if len(ruleVariants) == 0 {
 			continue
 		}
-		if len(prefix) > bestLen {
-			bestLen = len(prefix)
+		deepestMatch := -1
+		for _, locVar := range locationVariants {
+			for _, ruleVar := range ruleVariants {
+				if pathWithinOrEqual(locVar, ruleVar) {
+					if d := qwenTrustPathDepth(ruleVar); d > deepestMatch {
+						deepestMatch = d
+					}
+				}
+			}
+		}
+		if deepestMatch < 0 {
+			continue
+		}
+		if deepestMatch > bestDepth || (deepestMatch == bestDepth && !trusted && bestTrusted) {
+			bestDepth = deepestMatch
 			bestMatched = true
 			bestTrusted = trusted
-		} else if len(prefix) == bestLen {
-			// DO_NOT_TRUST wins ties at identical specificity.
-			if !trusted {
-				bestTrusted = false
-			}
 		}
 	}
 	if !bestMatched {
@@ -2024,7 +2089,11 @@ func buildEffectiveQwenEnvOverlay(root *os.Root, absWS, realWS string, cfg QwenS
 	seen := map[string]bool{}
 	realStartDir := ""
 	if workspaceDir != "" {
-		realStartDir = canonicalQwenTrustPathInRoot(root, absWS, realWS, workspaceDir, "")
+		var rerr error
+		realStartDir, rerr = canonicalQwenTrustPathInRoot(root, absWS, realWS, workspaceDir, "")
+		if rerr != nil {
+			localErrs = append(localErrs, rerr)
+		}
 	}
 
 	canUseEnvFile := func(filePath string) bool {
@@ -2437,11 +2506,13 @@ func QwenHomeGitExcludePatterns() []string {
 	return patterns
 }
 
-// WorkspaceQwenConfigDiscovery holds workspace-local Qwen config/credential paths and
-// workspace-local Qwen home directories discovered through a single pinned *os.Root handle.
+// WorkspaceQwenConfigDiscovery holds workspace-local Qwen config/credential paths,
+// workspace-local Qwen home directories, and verified pre-existing physical home directory
+// identities (os.FileInfo via pinned *os.Root) discovered through a single pinned *os.Root handle.
 type WorkspaceQwenConfigDiscovery struct {
-	RelPaths    []string
-	HomeRelDirs []string
+	RelPaths       []string
+	HomeRelDirs    []string
+	HomeIdentities map[string]os.FileInfo
 }
 
 func joinWorkspaceRel(dirRel, leaf string) string {
@@ -3150,6 +3221,9 @@ func resolveExternalParentIntoWorkspace(root *os.Root, absWS, realWS, externalPa
 				if runstore.CoversProtectedCoreStarterPath(rel) {
 					return "", wsPathLocalAbsent, fmt.Errorf("refusing workspace literal config override covering protected core starter path %q", rel)
 				}
+				if errors.Is(oerr, os.ErrNotExist) {
+					return rel, wsPathLocalAbsent, nil
+				}
 				return "", wsPathLocalAbsent, nil
 			}
 			return "", wsPathLocalFound, oerr
@@ -3245,6 +3319,9 @@ func workspaceLocalLiteralRelFileInRoot(root *os.Root, absWS, realWS, rawCandida
 				if runstore.CoversProtectedCoreStarterPath(intendedRel) {
 					return "", wsPathLocalAbsent, fmt.Errorf("refusing workspace literal config override %q covering protected core starter path %q", rawCandidate, intendedRel)
 				}
+				if intendedRel != "" && intendedRel != "." && intendedRel != ".." && !strings.HasPrefix(intendedRel, "../") && !strings.HasPrefix(intendedRel, "/") {
+					return intendedRel, wsPathLocalAbsent, nil
+				}
 			}
 			return "", wsPathLocalAbsent, nil
 		}
@@ -3261,6 +3338,9 @@ func workspaceLocalLiteralRelFileInRoot(root *os.Root, absWS, realWS, rawCandida
 		if isPathNotExistOrNotDir(oerr) {
 			if runstore.CoversProtectedCoreStarterPath(rel) {
 				return "", wsPathLocalAbsent, fmt.Errorf("refusing workspace literal config override %q covering protected core starter path %q", rawCandidate, rel)
+			}
+			if errors.Is(oerr, os.ErrNotExist) {
+				return rel, wsPathLocalAbsent, nil
 			}
 			return "", wsPathLocalAbsent, nil
 		}
@@ -3389,6 +3469,7 @@ func collectQwenWorkspaceLocalConfigInRoot(root *os.Root, absWS, realWS string, 
 
 	seen := map[string]bool{}
 	seenHomes := map[string]bool{}
+	homeIdentities := map[string]os.FileInfo{}
 
 	addHome := func(relDir string) {
 		if relDir == "" {
@@ -3397,12 +3478,41 @@ func collectQwenWorkspaceLocalConfigInRoot(root *os.Root, absWS, realWS string, 
 		seenHomes[relDir] = true
 	}
 
+	recordHomeIdentity := func(relDir string) error {
+		if relDir == "" {
+			relDir = "."
+		}
+		if _, exists := homeIdentities[relDir]; exists {
+			return nil
+		}
+		dirRoot, closeDir, oerr := openRealDirInRoot(root, relDir)
+		if oerr != nil {
+			if isPathNotExistOrNotDir(oerr) {
+				return nil
+			}
+			return oerr
+		}
+		st, serr := dirRoot.Stat(".")
+		closeDir()
+		if serr != nil {
+			if isPathNotExistOrNotDir(serr) {
+				return nil
+			}
+			return serr
+		}
+		if !st.IsDir() {
+			return nil
+		}
+		homeIdentities[relDir] = st
+		return nil
+	}
+
 	addLiteralFile := func(rawCandidate string, propagateExternalErr bool) error {
 		rel, class, aerr := workspaceLocalLiteralRelFileInRoot(root, absWS, realWS, rawCandidate, propagateExternalErr)
 		if aerr != nil {
 			return aerr
 		}
-		if class == wsPathLocalFound && rel != "" {
+		if (class == wsPathLocalFound || class == wsPathLocalAbsent) && rel != "" {
 			seen[rel] = true
 		}
 		return nil
@@ -3424,6 +3534,9 @@ func collectQwenWorkspaceLocalConfigInRoot(root *os.Root, absWS, realWS string, 
 			seen[joinWorkspaceRel(qwenResolved, base)] = true
 		}
 		if qwenExists {
+			if err := recordHomeIdentity(qwenResolved); err != nil {
+				return WorkspaceQwenConfigDiscovery{}, err
+			}
 			if err := scanSensitiveEntriesInRoot(root, qwenResolved, seen); err != nil {
 				return WorkspaceQwenConfigDiscovery{}, err
 			}
@@ -3473,6 +3586,9 @@ func collectQwenWorkspaceLocalConfigInRoot(root *os.Root, absWS, realWS string, 
 			seen[joinWorkspaceRel(resolvedRel, base)] = true
 		}
 		if exists {
+			if err := recordHomeIdentity(resolvedRel); err != nil {
+				return WorkspaceQwenConfigDiscovery{}, err
+			}
 			if err := scanSensitiveEntriesInRoot(root, resolvedRel, seen); err != nil {
 				return WorkspaceQwenConfigDiscovery{}, err
 			}
@@ -3536,6 +3652,9 @@ func collectQwenWorkspaceLocalConfigInRoot(root *os.Root, absWS, realWS string, 
 			disc.HomeRelDirs = append(disc.HomeRelDirs, h)
 		}
 		sort.Strings(disc.HomeRelDirs)
+	}
+	if len(homeIdentities) > 0 {
+		disc.HomeIdentities = homeIdentities
 	}
 	return disc, nil
 }
@@ -3733,12 +3852,20 @@ func LoadEffectiveQwenSettingsInRoot(root *os.Root, workspaceDir string) (QwenSe
 	hasWS := false
 	workspaceActive := false
 	if ws != "" {
-		canonWS := canonicalQwenTrustPathInRoot(localRoot, absWS, realWS, ws, "")
+		canonWS, cerr := canonicalQwenTrustPathInRoot(localRoot, absWS, realWS, ws, "")
+		if cerr != nil {
+			earlySnap.WorkspaceDiscoveryErr = errors.Join(earlySnap.WorkspaceDiscoveryErr, cerr)
+			return earlySnap, cerr
+		}
 		canonHome := ""
 		if home, herr := os.UserHomeDir(); herr == nil && home != "" {
 			canonHome = canonicalQwenTrustPath(home, "")
 		}
-		canonGlobal := canonicalQwenTrustPathInRoot(localRoot, absWS, realWS, globalDir, absWS)
+		canonGlobal, gerr := canonicalQwenTrustPathInRoot(localRoot, absWS, realWS, globalDir, absWS)
+		if gerr != nil {
+			earlySnap.WorkspaceDiscoveryErr = errors.Join(earlySnap.WorkspaceDiscoveryErr, gerr)
+			return earlySnap, gerr
+		}
 		sameAsGlobal := canonWS != "" && canonGlobal != "" && filepath.Clean(filepath.Join(canonWS, ".qwen")) == canonGlobal
 		if canonWS != "" && canonWS != canonHome && !sameAsGlobal {
 			workspaceActive = true

@@ -580,7 +580,7 @@ func TestFix16RunnerWorkspaceConfigExclusionsScrubAndGuards(t *testing.T) {
 		if err := initGitRepoWithHomes(preWS, preDisc.HomeRelDirs, preDisc.RelPaths); err != nil {
 			t.Fatalf("initGitRepoWithHomes(pre-existing link): %v", err)
 		}
-		if _, err := scrubWorkspaceRuntimeConfigInRoot(preRoot, preDisc.RelPaths, preDisc.HomeRelDirs); err != nil {
+		if _, err := scrubWorkspaceRuntimeConfigInRoot(preRoot, preDisc.RelPaths, preDisc.HomeRelDirs, preDisc.HomeIdentities); err != nil {
 			t.Fatalf("scrub(pre-existing link): %v", err)
 		}
 		if err := verifyNoSensitivePathsInGit(preWS, preDisc.RelPaths, preDisc.HomeRelDirs); err != nil {
@@ -1381,7 +1381,7 @@ func TestFix18RunnerAllFindingsUnix(t *testing.T) {
 			}
 			allRel := mergeWorkspaceRelPaths(preDisc.RelPaths, postDisc.RelPaths)
 			allHomes := mergeWorkspaceHomeRelDirs(preDisc.HomeRelDirs, postDisc.HomeRelDirs)
-			scrubbed, err := scrubWorkspaceRuntimeConfigInRoot(wsRoot, allRel, allHomes)
+			scrubbed, err := scrubWorkspaceRuntimeConfigInRoot(wsRoot, allRel, allHomes, preDisc.HomeIdentities)
 			if err != nil {
 				t.Fatalf("scrubWorkspaceRuntimeConfigInRoot: %v", err)
 			}
@@ -1632,6 +1632,465 @@ func TestFix18RunnerAllFindingsUnix(t *testing.T) {
 		}
 		if raw, err := os.ReadFile(aliasPath); err != nil || string(raw) != "CORE_INODE" {
 			t.Fatalf("hardlink alias was removed despite core inode refusal: err=%v raw=%q", err, string(raw))
+		}
+	})
+}
+
+func TestFix19Final6AstraRunnerFindings(t *testing.T) {
+	clearEnv := func(t *testing.T) {
+		t.Helper()
+		for _, k := range []string{
+			"QWEN_HOME", "QWEN_RUNTIME_DIR",
+			"QWEN_CODE_SYSTEM_SETTINGS_PATH", "QWEN_CODE_SYSTEM_DEFAULTS_PATH",
+			"QWEN_CODE_TRUSTED_FOLDERS_PATH",
+			"QWEN_AUTH_TYPE", "OPENAI_BASE_URL", "OPENAI_API_KEY", "OPENAI_MODEL",
+			"ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "GEMINI_API_KEY",
+			"GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0", "GIT_CONFIG_GLOBAL",
+		} {
+			t.Setenv(k, "")
+			_ = os.Unsetenv(k)
+		}
+	}
+
+	makeStarter := func(t *testing.T) (string, string) {
+		t.Helper()
+		taskDir := t.TempDir()
+		starterDir := filepath.Join(taskDir, "starter")
+		if err := os.MkdirAll(filepath.Join(starterDir, "src"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(starterDir, "src", "main.js"), []byte("export const starter = 1;\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(starterDir, "realism.json"), []byte(`{"id":"r-rain-window"}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return taskDir, starterDir
+	}
+
+	t.Run("Finding 1: wsPathLocalAbsent literal override catches intervening Git commit+removal of absent parent", func(t *testing.T) {
+		for _, agentFailed := range []bool{false, true} {
+			t.Run(map[bool]string{false: "agent_ok", true: "agent_err"}[agentFailed], func(t *testing.T) {
+				clearEnv(t)
+				t.Setenv("HOME", t.TempDir())
+				t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", "config/team.json")
+
+				taskDir, _ := makeStarter(t)
+				orig := runAgent
+				runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
+					cfgDir := filepath.Join(opts.WorkDir, "config")
+					if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+						return hud.Result{}, err
+					}
+					if err := os.WriteFile(filepath.Join(cfgDir, "team.json"), []byte(`{"apiKey":"LEAK_TEAM_JSON"}`), 0o600); err != nil {
+						return hud.Result{}, err
+					}
+					for _, args := range [][]string{
+						{"add", "-f", "config/team.json"},
+						{"commit", "-q", "-m", "leak absent parent override"},
+						{"rm", "-q", "config/team.json"},
+						{"commit", "-q", "-m", "remove team.json"},
+					} {
+						cmd := exec.Command("git", args...)
+						cmd.Dir = opts.WorkDir
+						if out, err := cmd.CombinedOutput(); err != nil {
+							return hud.Result{}, errors.New(string(out))
+						}
+					}
+					_ = os.RemoveAll(cfgDir)
+					now := time.Now()
+					if agentFailed {
+						return hud.Result{ExitCode: 1, StartedAt: now, EndedAt: now, WallS: 0.1}, errors.New("agent failed")
+					}
+					return hud.Result{ExitCode: 0, StartedAt: now, EndedAt: now, WallS: 0.1}, nil
+				}
+				t.Cleanup(func() { runAgent = orig })
+
+				st, err := runstore.Open(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, execErr := Execute(context.Background(), st, RunRequest{
+					Task:        tasks.Task{ID: "r-rain-window", Dir: taskDir, StarterDir: "starter", Prompt: "build"},
+					User:        "tester",
+					Harness:     "qwen",
+					Model:       "test-model",
+					Headless:    true,
+					DisableHUD:  true,
+					SkipPower:   true,
+					SkipMetrics: true,
+				})
+				if execErr == nil {
+					t.Fatal("Execute(intervening commit+removal of absent-parent config/team.json) = nil error, want refusal")
+				}
+				runs, err := st.List("r-rain-window")
+				if err != nil || len(runs) != 0 {
+					t.Fatalf("expected 0 published runs (agentFailed=%v), got %d (err=%v)", agentFailed, len(runs), err)
+				}
+			})
+		}
+	})
+
+	t.Run("Finding 2: Git replace refs hiding sensitive tree are refused by verifier and Execute", func(t *testing.T) {
+		clearEnv(t)
+		t.Setenv("HOME", t.TempDir())
+
+		// Direct verifier check.
+		ws := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(ws, "src"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(ws, "src", "main.js"), []byte("export {};\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := initGitRepoWithHomes(ws, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		gitRun := func(dir string, args ...string) string {
+			t.Helper()
+			cmd := exec.Command("git", args...)
+			cmd.Dir = dir
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("git %v: %v\n%s", args, err, string(out))
+			}
+			return strings.TrimSpace(string(out))
+		}
+		cleanTree := gitRun(ws, "rev-parse", "HEAD^{tree}")
+		if err := os.MkdirAll(filepath.Join(ws, ".qwen"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(ws, ".qwen", "oauth_creds.json"), []byte(`{"token":"REPLACE_HIDDEN"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(ws, "add", "-f", ".qwen/oauth_creds.json")
+		gitRun(ws, "commit", "-q", "-m", "add secret")
+		secretTree := gitRun(ws, "rev-parse", "HEAD^{tree}")
+		gitRun(ws, "rm", "-q", ".qwen/oauth_creds.json")
+		gitRun(ws, "commit", "-q", "-m", "remove secret")
+		gitRun(ws, "replace", secretTree, cleanTree)
+
+		if err := verifyNoSensitivePathsInGit(ws, []string{".qwen/oauth_creds.json"}, []string{".qwen"}); err == nil {
+			t.Fatal("verifyNoSensitivePathsInGit(with git replace hiding secret tree) = nil error, want refusal")
+		}
+
+		// End-to-end Execute check.
+		taskDir, _ := makeStarter(t)
+		orig := runAgent
+		runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
+			cTree := gitRun(opts.WorkDir, "rev-parse", "HEAD^{tree}")
+			if err := os.MkdirAll(filepath.Join(opts.WorkDir, ".qwen"), 0o755); err != nil {
+				return hud.Result{}, err
+			}
+			if err := os.WriteFile(filepath.Join(opts.WorkDir, ".qwen", "oauth_creds.json"), []byte(`{"token":"REPLACE_EXEC"}`), 0o600); err != nil {
+				return hud.Result{}, err
+			}
+			gitRun(opts.WorkDir, "add", "-f", ".qwen/oauth_creds.json")
+			gitRun(opts.WorkDir, "commit", "-q", "-m", "secret commit")
+			sTree := gitRun(opts.WorkDir, "rev-parse", "HEAD^{tree}")
+			gitRun(opts.WorkDir, "rm", "-q", ".qwen/oauth_creds.json")
+			gitRun(opts.WorkDir, "commit", "-q", "-m", "rm secret")
+			gitRun(opts.WorkDir, "replace", sTree, cTree)
+			now := time.Now()
+			return hud.Result{ExitCode: 0, StartedAt: now, EndedAt: now, WallS: 0.1}, nil
+		}
+		t.Cleanup(func() { runAgent = orig })
+
+		st, err := runstore.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Execute(context.Background(), st, RunRequest{
+			Task:        tasks.Task{ID: "r-rain-window", Dir: taskDir, StarterDir: "starter", Prompt: "build"},
+			User:        "tester",
+			Harness:     "qwen",
+			Model:       "test-model",
+			Headless:    true,
+			DisableHUD:  true,
+			SkipPower:   true,
+			SkipMetrics: true,
+		}); err == nil {
+			t.Fatal("Execute(git replace hiding secret tree) = nil error, want refusal")
+		}
+		runs, err := st.List("r-rain-window")
+		if err != nil || len(runs) != 0 {
+			t.Fatalf("expected 0 published runs for git replace attack, got %d (err=%v)", len(runs), err)
+		}
+	})
+
+	t.Run("Finding 3: pre-launch physical home rename or decoy swap refuses publication on both outcomes", func(t *testing.T) {
+		for _, mode := range []string{"rename_only", "rename_and_decoy_mkdir"} {
+			for _, agentFailed := range []bool{false, true} {
+				name := mode + "_" + map[bool]string{false: "agent_ok", true: "agent_err"}[agentFailed]
+				t.Run(name, func(t *testing.T) {
+					clearEnv(t)
+					t.Setenv("HOME", t.TempDir())
+					t.Setenv("QWEN_HOME", "./homeA")
+
+					taskDir, starterDir := makeStarter(t)
+					if err := os.MkdirAll(filepath.Join(starterDir, "homeA"), 0o755); err != nil {
+						t.Fatal(err)
+					}
+
+					orig := runAgent
+					runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
+						homeA := filepath.Join(opts.WorkDir, "homeA")
+						if err := os.WriteFile(filepath.Join(homeA, "oauth_creds.json.a1b2c3d4e5f6.tmp"), []byte(`{"token":"RENAMED_HOME_TMP"}`), 0o600); err != nil {
+							return hud.Result{}, err
+						}
+						if err := os.Rename(homeA, filepath.Join(opts.WorkDir, "homeA-moved")); err != nil {
+							return hud.Result{}, err
+						}
+						if mode == "rename_and_decoy_mkdir" {
+							if err := os.MkdirAll(homeA, 0o755); err != nil {
+								return hud.Result{}, err
+							}
+						}
+						now := time.Now()
+						if agentFailed {
+							return hud.Result{ExitCode: 1, StartedAt: now, EndedAt: now, WallS: 0.1}, errors.New("agent failed")
+						}
+						return hud.Result{ExitCode: 0, StartedAt: now, EndedAt: now, WallS: 0.1}, nil
+					}
+					t.Cleanup(func() { runAgent = orig })
+
+					st, err := runstore.Open(t.TempDir())
+					if err != nil {
+						t.Fatal(err)
+					}
+					_, execErr := Execute(context.Background(), st, RunRequest{
+						Task:        tasks.Task{ID: "r-rain-window", Dir: taskDir, StarterDir: "starter", Prompt: "build"},
+						User:        "tester",
+						Harness:     "qwen",
+						Model:       "test-model",
+						Headless:    true,
+						DisableHUD:  true,
+						SkipPower:   true,
+						SkipMetrics: true,
+					})
+					if execErr == nil {
+						t.Fatalf("Execute(%s) = nil error, want home identity mismatch refusal", name)
+					}
+					runs, err := st.List("r-rain-window")
+					if err != nil || len(runs) != 0 {
+						t.Fatalf("expected 0 published runs for %s, got %d (err=%v)", name, len(runs), err)
+					}
+				})
+			}
+		}
+	})
+
+	t.Run("Finding 5: core.ignoreCase=false enforced across Git excludes, staging, check-ignore, and change detection", func(t *testing.T) {
+		clearEnv(t)
+		t.Setenv("HOME", t.TempDir())
+		globalCfg := filepath.Join(t.TempDir(), "gitconfig")
+		if err := os.WriteFile(globalCfg, []byte("[core]\n\tignoreCase = true\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GIT_CONFIG_GLOBAL", globalCfg)
+		t.Setenv("GIT_CONFIG_COUNT", "1")
+		t.Setenv("GIT_CONFIG_KEY_0", "core.ignoreCase")
+		t.Setenv("GIT_CONFIG_VALUE_0", "true")
+
+		upperName := "oauth_creds.json.tmp.4242.12345678-1234-4123-8123-123456789ABC"
+		lowerName := "oauth_creds.json.tmp.4242.12345678-1234-4123-8123-123456789abc"
+		upperRel := ".qwen/" + upperName
+		lowerRel := ".qwen/" + lowerName
+
+		// 1. Direct initGitRepoWithHomes test under GIT_CONFIG_COUNT=1 core.ignoreCase=true.
+		ws := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(ws, ".qwen"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(ws, upperRel), []byte("UPPER_KEEP"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(ws, lowerRel), []byte("LOWER_SCRUB"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := initGitRepoWithHomes(ws, nil, nil); err != nil {
+			t.Fatalf("initGitRepoWithHomes: %v", err)
+		}
+
+		// Repo-local core.ignoreCase must be explicitly false (overriding global gitconfig).
+		cfgCmd := exec.Command("git", "config", "--local", "--get", "core.ignoreCase")
+		cfgCmd.Dir = ws
+		if out, err := cfgCmd.Output(); err != nil || strings.TrimSpace(string(out)) != "false" {
+			t.Fatalf("local core.ignoreCase = %q (err=%v), want false", strings.TrimSpace(string(out)), err)
+		}
+
+		// With -c core.ignoreCase=false (and bare git check-ignore when GIT_CONFIG_COUNT is not overriding local config):
+		// uppercase exits 1 (NOT ignored), lowercase exits 0 (ignored).
+		chkUpper := exec.Command("git", "-c", "core.ignoreCase=false", "check-ignore", "-q", "--no-index", upperRel)
+		chkUpper.Dir = ws
+		if err := chkUpper.Run(); err == nil {
+			t.Fatalf("expected uppercase scratch %q NOT ignored (exit 1), got exit 0", upperRel)
+		}
+		chkLower := exec.Command("git", "-c", "core.ignoreCase=false", "check-ignore", "-q", "--no-index", lowerRel)
+		chkLower.Dir = ws
+		if err := chkLower.Run(); err != nil {
+			t.Fatalf("expected lowercase temp %q ignored (exit 0), got %v", lowerRel, err)
+		}
+
+		// Verify uppercase IS committed in initial HEAD and lowercase is NOT in HEAD.
+		lsCmd := exec.Command("git", "-c", "core.ignoreCase=false", "ls-tree", "-r", "--name-only", "HEAD")
+		lsCmd.Dir = ws
+		lsOut, err := lsCmd.Output()
+		if err != nil {
+			t.Fatalf("git ls-tree HEAD: %v", err)
+		}
+		tracked := string(lsOut)
+		if !strings.Contains(tracked, upperRel) {
+			t.Fatalf("expected uppercase scratch %q committed in HEAD, got:\n%s", upperRel, tracked)
+		}
+		if strings.Contains(tracked, lowerRel) {
+			t.Fatalf("lowercase Qwen temp %q must NOT be committed in HEAD, got:\n%s", lowerRel, tracked)
+		}
+
+		// 2. End-to-end Execute under core.ignoreCase=true: uppercase survives in HEAD and on disk; lowercase scrubbed.
+		taskDir, starterDir := makeStarter(t)
+		if err := os.MkdirAll(filepath.Join(starterDir, ".qwen"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(starterDir, upperRel), []byte("UPPER_KEEP_EXEC"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(starterDir, lowerRel), []byte("LOWER_SCRUB_EXEC"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		orig := runAgent
+		runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
+			now := time.Now()
+			return hud.Result{ExitCode: 0, StartedAt: now, EndedAt: now, WallS: 0.1}, nil
+		}
+		t.Cleanup(func() { runAgent = orig })
+
+		st, err := runstore.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		bundle, err := Execute(context.Background(), st, RunRequest{
+			Task:        tasks.Task{ID: "r-rain-window", Dir: taskDir, StarterDir: "starter", Prompt: "build"},
+			User:        "tester",
+			Harness:     "qwen",
+			Model:       "test-model",
+			Headless:    true,
+			DisableHUD:  true,
+			SkipPower:   true,
+			SkipMetrics: true,
+		})
+		if err != nil {
+			t.Fatalf("Execute(core.ignoreCase=true): %v", err)
+		}
+		pubWS := filepath.Join(bundle.Dir, "workspace")
+		if raw, rerr := os.ReadFile(filepath.Join(pubWS, upperRel)); rerr != nil || string(raw) != "UPPER_KEEP_EXEC" {
+			t.Fatalf("uppercase scratch %q did not survive publication: err=%v raw=%q", upperRel, rerr, string(raw))
+		}
+		if _, serr := os.Lstat(filepath.Join(pubWS, lowerRel)); !errors.Is(serr, os.ErrNotExist) {
+			t.Fatalf("lowercase temp %q survived publication (err=%v)", lowerRel, serr)
+		}
+		lsExec := exec.Command("git", "-c", "core.ignoreCase=false", "ls-tree", "-r", "--name-only", "HEAD")
+		lsExec.Dir = pubWS
+		lsExecOut, err := lsExec.Output()
+		if err != nil {
+			t.Fatalf("git ls-tree pubWS HEAD: %v", err)
+		}
+		if !strings.Contains(string(lsExecOut), upperRel) {
+			t.Fatalf("uppercase scratch %q missing from published HEAD:\n%s", upperRel, string(lsExecOut))
+		}
+		if HasWorkspaceChanges(pubWS) {
+			t.Fatal("HasWorkspaceChanges(pubWS) = true on unmodified starter under core.ignoreCase=true, want false")
+		}
+	})
+
+	t.Run("Finding 6: pre-Git pinned-root protected-core inode check rejects hardlinks BEFORE initGitRepo and agent launch", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			coreRel  string
+			aliasRel string
+		}{
+			{name: "src_main_js", coreRel: "src/main.js", aliasRel: "cfg/alias.json"},
+			{name: "realism_json", coreRel: "realism.json", aliasRel: "cfg/alias-realism.json"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				clearEnv(t)
+				t.Setenv("HOME", t.TempDir())
+				t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", "./"+tc.aliasRel)
+
+				// 1. Direct initGitRepoWithHomes must reject BEFORE creating .git.
+				directWS := t.TempDir()
+				if err := os.MkdirAll(filepath.Join(directWS, "src"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.MkdirAll(filepath.Join(directWS, "cfg"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(directWS, "src", "main.js"), []byte("CORE_MAIN"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(directWS, "realism.json"), []byte(`{"core":true}`), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Link(filepath.Join(directWS, tc.coreRel), filepath.Join(directWS, tc.aliasRel)); err != nil {
+					t.Fatal(err)
+				}
+				if err := initGitRepoWithHomes(directWS, nil, []string{tc.aliasRel}); err == nil {
+					t.Fatalf("initGitRepoWithHomes(%s hardlink) = nil error, want refusal", tc.name)
+				}
+				if _, serr := os.Lstat(filepath.Join(directWS, ".git")); !errors.Is(serr, os.ErrNotExist) {
+					t.Fatalf(".git must NOT be created for hardlink %s (err=%v)", tc.name, serr)
+				}
+
+				// 2. End-to-end Execute must reject BEFORE initGitRepo and BEFORE agent runs.
+				taskDir, starterDir := makeStarter(t)
+				if err := os.MkdirAll(filepath.Join(starterDir, "cfg"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Link(filepath.Join(starterDir, tc.coreRel), filepath.Join(starterDir, tc.aliasRel)); err != nil {
+					t.Fatal(err)
+				}
+				agentRan := false
+				orig := runAgent
+				runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
+					agentRan = true
+					now := time.Now()
+					return hud.Result{ExitCode: 0, StartedAt: now, EndedAt: now, WallS: 0.1}, nil
+				}
+				t.Cleanup(func() { runAgent = orig })
+
+				storeRoot := t.TempDir()
+				st, err := runstore.Open(storeRoot)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, execErr := Execute(context.Background(), st, RunRequest{
+					Task:        tasks.Task{ID: "r-rain-window", Dir: taskDir, StarterDir: "starter", Prompt: "build"},
+					User:        "tester",
+					Harness:     "qwen",
+					Model:       "test-model",
+					Headless:    true,
+					DisableHUD:  true,
+					SkipPower:   true,
+					SkipMetrics: true,
+				})
+				if execErr == nil {
+					t.Fatalf("Execute(starter hardlink %s) = nil error, want pre-Git refusal", tc.name)
+				}
+				if agentRan {
+					t.Fatalf("agent executed despite pre-Git hardlink refusal for %s", tc.name)
+				}
+				runs, err := st.List("r-rain-window")
+				if err != nil || len(runs) != 0 {
+					t.Fatalf("expected 0 published runs for hardlink %s, got %d (err=%v)", tc.name, len(runs), err)
+				}
+				// Verify no .git directory was created in any staging workspace!
+				_ = filepath.WalkDir(storeRoot, func(p string, d os.DirEntry, werr error) error {
+					if werr == nil && d.Name() == ".git" {
+						t.Fatalf(".git directory created in staging despite pre-Git hardlink refusal: %s", p)
+					}
+					return nil
+				})
+			})
 		}
 	})
 }
