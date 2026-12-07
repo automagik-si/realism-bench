@@ -7673,3 +7673,153 @@ func TestFix37RunnerQwenProcessEnvNULTruncation(t *testing.T) {
 		})
 	}
 }
+
+func TestFix38RunnerQwenInterpolationNULProcessEnvKey(t *testing.T) {
+	clearEnv := func(t *testing.T) {
+		t.Helper()
+		for _, kv := range os.Environ() {
+			k, _, _ := strings.Cut(kv, "=")
+			uk := strings.ToUpper(k)
+			if strings.HasPrefix(uk, "QWEN_") || strings.HasPrefix(uk, "OPENAI_") ||
+				strings.HasPrefix(uk, "ANTHROPIC_") || strings.HasPrefix(uk, "GEMINI_") ||
+				strings.HasPrefix(uk, "DASHSCOPE_") || strings.HasPrefix(uk, "REALISM_BENCH_") ||
+				uk == "HOME" || uk == "USERPROFILE" || uk == "XDG_CONFIG_HOME" ||
+				uk == "D15_ROUTE" || uk == "HOME_ONLY" {
+				t.Setenv(k, "")
+				_ = os.Unsetenv(k)
+			}
+		}
+	}
+
+	makeReq := func(t *testing.T) RunRequest {
+		t.Helper()
+		taskDir := t.TempDir()
+		starterDir := filepath.Join(taskDir, "starter")
+		if err := os.MkdirAll(starterDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(starterDir, "index.html"), []byte("<!doctype html>\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return RunRequest{
+			Task: tasks.Task{
+				ID:         "alpha",
+				Dir:        taskDir,
+				StarterDir: "starter",
+				Prompt:     "alpha",
+			},
+			User:        "d15",
+			Harness:     "qwen",
+			Model:       "station/weights",
+			Headless:    true,
+			DisableHUD:  true,
+			SkipPower:   true,
+			SkipMetrics: true,
+		}
+	}
+
+	runStubbed := func(t *testing.T, st *runstore.Store, req RunRequest) (runstore.RunBundle, error) {
+		t.Helper()
+		orig := runAgent
+		runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
+			now := time.Now()
+			return hud.Result{ExitCode: 0, StartedAt: now, EndedAt: now, WallS: 0.01}, nil
+		}
+		t.Cleanup(func() { runAgent = orig })
+
+		type res struct {
+			b   runstore.RunBundle
+			err error
+		}
+		ch := make(chan res, 1)
+		go func() {
+			b, err := Execute(context.Background(), st, req)
+			ch <- res{b: b, err: err}
+		}()
+		select {
+		case r := <-ch:
+			return r.b, r.err
+		case <-time.After(2 * time.Second):
+			t.Fatal("Execute blocked")
+			return runstore.RunBundle{}, nil
+		}
+	}
+
+	loopbackURL := "http://127.0.0.1:8389"
+	cases := []struct {
+		name         string
+		userSettings string
+	}{
+		{
+			name:         "settings_env_nul_suffixed_process_env",
+			userSettings: `{"$version":4,"advanced":{"excludedEnvVars":false},"env":{"OPENAI_BASE_URL":"${D15_ROUTE\u0000suffix}"}}`,
+		},
+		{
+			name:         "settings_env_plain_process_env_control",
+			userSettings: `{"$version":4,"advanced":{"excludedEnvVars":false},"env":{"OPENAI_BASE_URL":"${D15_ROUTE}"}}`,
+		},
+		{
+			name:         "security_auth_baseUrl_nul_suffixed_process_env",
+			userSettings: `{"$version":4,"advanced":{"excludedEnvVars":false},"security":{"auth":{"selectedType":"openai","baseUrl":"${D15_ROUTE\u0000suffix}"}}}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clearEnv(t)
+			homeDir := t.TempDir()
+			qHome := filepath.Join(homeDir, "qwen-home")
+			sysDir := filepath.Join(homeDir, "sys")
+			storeRoot := t.TempDir()
+			for _, d := range []string{qHome, sysDir} {
+				if err := os.MkdirAll(d, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(filepath.Join(qHome, "settings.json"), []byte(tc.userSettings), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(storeRoot, ".env"), []byte("# comment-only dotenv\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			t.Setenv("HOME", homeDir)
+			t.Setenv("QWEN_HOME", qHome)
+			t.Setenv("OPENAI_API_KEY", "dummy-key")
+			t.Setenv("D15_ROUTE", loopbackURL)
+			t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", filepath.Join(sysDir, "absent-sys.json"))
+			t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", filepath.Join(sysDir, "absent-def.json"))
+
+			probeWS := filepath.Join(storeRoot, ".staging", "alpha", "probe", "workspace")
+			if err := os.MkdirAll(probeWS, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			snap, lerr := harness.LoadEffectiveQwenSettings(probeWS)
+			if lerr != nil || snap.LoadErr != nil {
+				t.Fatalf("LoadEffectiveQwenSettings = (lerr=%v, LoadErr=%v), want nil", lerr, snap.LoadErr)
+			}
+			isLocal, explicitRemote, metricsURL := ResolveEndpointLocalityWithSettings(TelemetryOpts{
+				Harness: "qwen",
+				Model:   "station/weights",
+			}, snap)
+			wantMetricsURL := loopbackURL + "/metrics"
+			if !isLocal || explicitRemote || metricsURL != wantMetricsURL {
+				t.Fatalf("ResolveEndpointLocalityWithSettings = (%v, %v, %q), want (true, false, %q)", isLocal, explicitRemote, metricsURL, wantMetricsURL)
+			}
+			_ = os.RemoveAll(filepath.Join(storeRoot, ".staging"))
+
+			st, err := runstore.Open(storeRoot)
+			if err != nil {
+				t.Fatal(err)
+			}
+			bundle, err := runStubbed(t, st, makeReq(t))
+			if err != nil {
+				t.Fatalf("Execute = %v, want nil", err)
+			}
+			if bundle.Meta.Model != "local/weights" || !bundle.Meta.IsLocal || bundle.Meta.EndpointLocality != "local" || bundle.Meta.ExitCode != 0 {
+				t.Fatalf("manifest = (Model=%q, IsLocal=%v, EndpointLocality=%q, ExitCode=%d), want (\"local/weights\", true, \"local\", 0)",
+					bundle.Meta.Model, bundle.Meta.IsLocal, bundle.Meta.EndpointLocality, bundle.Meta.ExitCode)
+			}
+		})
+	}
+}

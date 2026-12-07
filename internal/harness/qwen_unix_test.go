@@ -7105,3 +7105,263 @@ func TestFix37QwenProcessEnvNULTruncation(t *testing.T) {
 		}
 	})
 }
+
+func TestFix38QwenInterpolationProcessEnvKeyNormalization(t *testing.T) {
+	clearEnv := func(t *testing.T) {
+		t.Helper()
+		for _, kv := range os.Environ() {
+			k, _, _ := strings.Cut(kv, "=")
+			uk := strings.ToUpper(k)
+			if strings.HasPrefix(uk, "QWEN_") || strings.HasPrefix(uk, "OPENAI_") ||
+				strings.HasPrefix(uk, "ANTHROPIC_") || strings.HasPrefix(uk, "GEMINI_") ||
+				strings.HasPrefix(uk, "DASHSCOPE_") || uk == "HOME" || uk == "USERPROFILE" ||
+				uk == "XDG_CONFIG_HOME" || uk == "D15_ROUTE" || uk == "HOME_ONLY" ||
+				uk == "SESSION_ID" {
+				t.Setenv(k, "")
+				_ = os.Unsetenv(k)
+			}
+		}
+	}
+
+	t.Run("direct resolveQwenEnvVarsWithEnv matches Node 22 process.env key normalization and blocks protected normalized names", func(t *testing.T) {
+		bootEnv := map[string]string{
+			"D15_ROUTE":         "http://127.0.0.1:8380",
+			"SESSION_ID":        "secret-session-id",
+			"QWEN_SERVER_TOKEN": "secret-server-token",
+		}
+		homeEnv := map[string]string{
+			"HOME_ONLY": "http://127.0.0.1:8381",
+		}
+
+		cases := []struct {
+			name string
+			in   string
+			want string
+		}{
+			{
+				name: "plain_process_env",
+				in:   "${D15_ROUTE}",
+				want: "http://127.0.0.1:8380",
+			},
+			{
+				name: "nul_suffixed_process_env",
+				in:   "${D15_ROUTE\x00suffix}",
+				want: "http://127.0.0.1:8380",
+			},
+			{
+				name: "nul_then_equals_process_env",
+				in:   "${D15_ROUTE\x00=suffix}",
+				want: "http://127.0.0.1:8380",
+			},
+			{
+				name: "leading_nul_stays_verbatim",
+				in:   "${\x00D15_ROUTE}",
+				want: "${\x00D15_ROUTE}",
+			},
+			{
+				name: "equals_before_nul_stays_verbatim",
+				in:   "${D15_ROUTE=1}",
+				want: "${D15_ROUTE=1}",
+			},
+			{
+				name: "exact_home_env",
+				in:   "${HOME_ONLY}",
+				want: "http://127.0.0.1:8381",
+			},
+			{
+				name: "nul_suffixed_home_env_stays_verbatim",
+				in:   "${HOME_ONLY\x00suffix}",
+				want: "${HOME_ONLY\x00suffix}",
+			},
+			{
+				name: "nul_suffixed_session_id_protected",
+				in:   "${SESSION_ID\x00suffix}",
+				want: "${SESSION_ID\x00suffix}",
+			},
+			{
+				name: "nul_suffixed_server_token_protected",
+				in:   "${QWEN_SERVER_TOKEN\x00suffix}",
+				want: "${QWEN_SERVER_TOKEN\x00suffix}",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if got := resolveQwenEnvVarsWithEnv(tc.in, bootEnv, homeEnv); got != tc.want {
+					t.Fatalf("resolveQwenEnvVarsWithEnv(%q) = %q, want %q", tc.in, got, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("differential parity against installed Qwen 0.29.5 chunk-U5CLHIFL.js resolveEnvVarsInString for non-protected cases", func(t *testing.T) {
+		nodePath, err := exec.LookPath("node")
+		if err != nil {
+			t.Skip("node not installed")
+		}
+		qwenPath, err := exec.LookPath("qwen")
+		if err != nil {
+			t.Skip("qwen not installed")
+		}
+		realQwen, err := filepath.EvalSymlinks(qwenPath)
+		if err != nil {
+			t.Skipf("eval symlinks for qwen: %v", err)
+		}
+		chunkPath := filepath.Join(filepath.Dir(realQwen), "chunks", "chunk-U5CLHIFL.js")
+		if _, err := os.Stat(chunkPath); err != nil {
+			t.Skipf("Qwen interpolation chunk not found at %s: %v", chunkPath, err)
+		}
+
+		bootEnv := map[string]string{
+			"D15_ROUTE": "http://127.0.0.1:8382",
+		}
+		homeEnv := map[string]string{
+			"HOME_ONLY": "http://127.0.0.1:8383",
+		}
+		inputs := []string{
+			"${D15_ROUTE}",
+			"${D15_ROUTE\x00suffix}",
+			"${D15_ROUTE\x00=suffix}",
+			"${\x00D15_ROUTE}",
+			"${D15_ROUTE=1}",
+			"${HOME_ONLY}",
+			"${HOME_ONLY\x00suffix}",
+		}
+
+		payload, err := json.Marshal(struct {
+			HomeEnv map[string]string `json:"homeEnv"`
+			Inputs  []string          `json:"inputs"`
+		}{
+			HomeEnv: homeEnv,
+			Inputs:  inputs,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		nodeScript := `
+import { readFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+const mod = await import(pathToFileURL(process.argv[1]).href);
+const req = JSON.parse(readFileSync(0, "utf8"));
+const results = req.inputs.map((s) => mod.resolveEnvVarsInString(s, req.homeEnv));
+process.stdout.write(JSON.stringify(results));
+`
+		cmd := exec.Command(nodePath, "--input-type=module", "-e", nodeScript, chunkPath)
+		cmd.Env = []string{
+			"PATH=" + os.Getenv("PATH"),
+			"D15_ROUTE=" + bootEnv["D15_ROUTE"],
+		}
+		cmd.Stdin = strings.NewReader(string(payload))
+		outBytes, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("node chunk-U5CLHIFL oracle failed: %v\n%s", err, string(outBytes))
+		}
+		var nodeResults []string
+		if err := json.Unmarshal(outBytes, &nodeResults); err != nil {
+			t.Fatalf("unmarshal node results: %v\n%s", err, string(outBytes))
+		}
+		if len(nodeResults) != len(inputs) {
+			t.Fatalf("node results len = %d, want %d", len(nodeResults), len(inputs))
+		}
+		for i, in := range inputs {
+			got := resolveQwenEnvVarsWithEnv(in, bootEnv, homeEnv)
+			if got != nodeResults[i] {
+				t.Errorf("input %q: Go=%q != Node=%q", in, got, nodeResults[i])
+			}
+		}
+	})
+
+	t.Run("LoadEffectiveQwenSettingsInRoot and ResolveQwenActiveEndpoint resolve NUL-suffixed process env in settings.env and security.auth.baseUrl", func(t *testing.T) {
+		wantURL := "http://127.0.0.1:8384"
+		cases := []struct {
+			name         string
+			userSettings string
+			homeDotEnv   string
+			setD15Route  bool
+			wantEP       string
+			wantOK       bool
+		}{
+			{
+				name:         "settings_env_nul_suffixed_process_env",
+				userSettings: `{"$version":4,"advanced":{"excludedEnvVars":false},"env":{"OPENAI_BASE_URL":"${D15_ROUTE\u0000suffix}"}}`,
+				setD15Route:  true,
+				wantEP:       wantURL,
+				wantOK:       true,
+			},
+			{
+				name:         "settings_env_plain_process_env_control",
+				userSettings: `{"$version":4,"advanced":{"excludedEnvVars":false},"env":{"OPENAI_BASE_URL":"${D15_ROUTE}"}}`,
+				setD15Route:  true,
+				wantEP:       wantURL,
+				wantOK:       true,
+			},
+			{
+				name:         "security_auth_baseUrl_nul_suffixed_process_env",
+				userSettings: `{"$version":4,"advanced":{"excludedEnvVars":false},"security":{"auth":{"selectedType":"openai","baseUrl":"${D15_ROUTE\u0000suffix}"}}}`,
+				setD15Route:  true,
+				wantEP:       wantURL,
+				wantOK:       true,
+			},
+			{
+				name:         "home_only_nul_suffixed_stays_unresolved",
+				userSettings: `{"$version":4,"advanced":{"excludedEnvVars":false},"env":{"OPENAI_BASE_URL":"${HOME_ONLY\u0000suffix}"}}`,
+				homeDotEnv:   "HOME_ONLY=" + wantURL + "\n",
+				setD15Route:  false,
+				wantEP:       "${HOME_ONLY",
+				wantOK:       true,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				clearEnv(t)
+				homeDir := t.TempDir()
+				qHome := filepath.Join(homeDir, "qwen-home")
+				sysDir := filepath.Join(homeDir, "sys")
+				storeDir := t.TempDir()
+				wsDir := filepath.Join(storeDir, ".staging", "alpha", "run-1", "workspace")
+				for _, d := range []string{qHome, sysDir, wsDir} {
+					if err := os.MkdirAll(d, 0o755); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := os.WriteFile(filepath.Join(qHome, "settings.json"), []byte(tc.userSettings), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(storeDir, ".env"), []byte("# comment-only dotenv\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if tc.homeDotEnv != "" {
+					if err := os.WriteFile(filepath.Join(homeDir, ".env"), []byte(tc.homeDotEnv), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				t.Setenv("HOME", homeDir)
+				t.Setenv("QWEN_HOME", qHome)
+				t.Setenv("OPENAI_API_KEY", "dummy-key")
+				t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", filepath.Join(sysDir, "absent-sys.json"))
+				t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", filepath.Join(sysDir, "absent-def.json"))
+				if tc.setD15Route {
+					t.Setenv("D15_ROUTE", wantURL)
+				}
+
+				root, err := os.OpenRoot(wsDir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = root.Close() })
+
+				snap, lerr := LoadEffectiveQwenSettingsInRoot(root, wsDir)
+				if lerr != nil || snap.LoadErr != nil || snap.BlockingIOErr != nil {
+					t.Fatalf("LoadEffectiveQwenSettingsInRoot = (err=%v, LoadErr=%v, BlockingIOErr=%v), want nil", lerr, snap.LoadErr, snap.BlockingIOErr)
+				}
+				_, _, ep, ok := ResolveQwenActiveEndpoint("station/weights", snap)
+				if ok != tc.wantOK || ep != tc.wantEP {
+					t.Fatalf("ResolveQwenActiveEndpoint = (ep=%q, ok=%v), want (%q, %v)", ep, ok, tc.wantEP, tc.wantOK)
+				}
+			})
+		}
+	})
+}

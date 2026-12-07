@@ -2703,8 +2703,10 @@ func loadQwenHomeEnvFallback(globalQwenDir string, bootEnv map[string]string) ma
 }
 
 // resolveQwenEnvVarsWithEnv interpolates $VAR and ${VAR} references in a Qwen settings string
-// matching Qwen 0.29.5 resolveEnvVarsInString, skipping protected session/broker/daemon tokens,
-// checking homeEnv fallback and bootEnv, and preserving unset placeholders verbatim.
+// matching Qwen 0.29.5 resolveEnvVarsInString under Node 22: skipping protected session/broker/
+// daemon tokens (on both raw and Node-normalized process-env keys), checking homeEnv by exact JS
+// property name, checking bootEnv with Node 22 process.env key normalization (NUL truncation and
+// rejection of empty or '='-containing keys), and preserving unset placeholders verbatim.
 func resolveQwenEnvVarsWithEnv(s string, bootEnv, homeEnv map[string]string) string {
 	if !strings.Contains(s, "$") {
 		return s
@@ -2721,8 +2723,13 @@ func resolveQwenEnvVarsWithEnv(s string, bootEnv, homeEnv map[string]string) str
 		if val, ok := homeEnv[varName]; ok {
 			return val
 		}
-		if val, ok := bootEnv[varName]; ok {
-			return val
+		if envKey, valid := normalizeNodeProcessEnvKey(varName); valid {
+			if qwenProtectedEnvVars[strings.ToUpper(envKey)] {
+				return match
+			}
+			if val, ok := bootEnv[envKey]; ok {
+				return val
+			}
 		}
 		return match
 	})
