@@ -1325,6 +1325,13 @@ func readBoundedRegularFileAtPath(filePath string, maxBytes int64) ([]byte, erro
 	}
 	parentDir, leaf, ok := splitUncleanedParentAndLeaf(p)
 	if !ok {
+		st, serr := os.Stat(p)
+		if serr != nil {
+			return nil, serr
+		}
+		if st.IsDir() {
+			return nil, fmt.Errorf("file %q is a directory", filePath)
+		}
 		return nil, fmt.Errorf("file %q is not a regular file", filePath)
 	}
 	return tasks.ReadBoundedRegularFileLeafInDir(parentDir, leaf, maxBytes)
@@ -3646,7 +3653,7 @@ func workspaceLocalLiteralRelFileInRoot(root *os.Root, absWS, realWS, rawCandida
 	relRaw := rawCandidate
 	if filepath.IsAbs(rawCandidate) {
 		if matchExactWorkspaceBase(rawCandidate, absWS) || (realWS != "" && matchExactWorkspaceBase(rawCandidate, realWS)) {
-			return "", wsPathLocalAbsent, nil
+			return "", wsPathLocalNotDir, nil
 		}
 		if stripped, ok := stripUncleanedWorkspacePrefix(rawCandidate, absWS); ok {
 			relRaw = stripped
@@ -3671,6 +3678,16 @@ func workspaceLocalLiteralRelFileInRoot(root *os.Root, absWS, realWS, rawCandida
 
 	parentPart, leaf, ok := splitUncleanedParentAndLeaf(relRaw)
 	if !ok {
+		res, rerr := resolvePathInPinnedRoot(root, absWS, realWS, splitOSPathSegments(relRaw), true)
+		if rerr != nil {
+			return "", wsPathLocalFound, rerr
+		}
+		if res.escaped {
+			return "", wsPathExternal, nil
+		}
+		if res.notDir || res.exists {
+			return "", wsPathLocalNotDir, nil
+		}
 		return "", wsPathLocalAbsent, nil
 	}
 	parentRel := "."

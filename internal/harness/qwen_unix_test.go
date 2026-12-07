@@ -3063,3 +3063,199 @@ func TestFix26OperatorExecutionSandboxAndENOTDIR(t *testing.T) {
 		})
 	})
 }
+
+func TestFix27TrailingSlashOperatorSettingsPaths(t *testing.T) {
+	clearEnv := func(t *testing.T) {
+		t.Helper()
+		for _, k := range []string{
+			"QWEN_HOME", "QWEN_RUNTIME_DIR", "QWEN_CODE_SYSTEM_SETTINGS_PATH",
+			"QWEN_CODE_SYSTEM_DEFAULTS_PATH", "QWEN_CODE_TRUSTED_FOLDERS_PATH",
+			"OPENAI_BASE_URL", "OPENAI_MODEL", "QWEN_MODEL", "QWEN_AUTH_TYPE",
+		} {
+			t.Setenv(k, "")
+			_ = os.Unsetenv(k)
+		}
+	}
+
+	loopbackJSON := `{"security":{"auth":{"selectedType":"openai"}},"model":{"name":"station/weights"},"modelProviders":{"openai":[{"id":"station/weights","baseUrl":"http://127.0.0.1:8242/v1"}]}}`
+
+	type pathCase struct {
+		name      string
+		makePath  func(extDir, wsDir string) string
+		wantError bool
+	}
+
+	cases := []pathCase{
+		// Local optional absence (ENOENT)
+		{name: "local_missing_slash", makePath: func(_, _ string) string { return "./missing/" }, wantError: false},
+		{name: "local_missing_double_slash", makePath: func(_, _ string) string { return "./missing//" }, wantError: false},
+		{name: "local_missing_dot", makePath: func(_, _ string) string { return "./missing/." }, wantError: false},
+		{name: "local_missing_dotdot", makePath: func(_, _ string) string { return "./missing/.." }, wantError: false},
+		{name: "local_sym_missing_slash", makePath: func(_, _ string) string { return "./sym_missing/" }, wantError: false},
+		{name: "local_sym_to_ext_missing_slash", makePath: func(_, _ string) string { return "./sym_to_ext_missing/" }, wantError: false},
+
+		// Local non-dir / dir / FIFO errors (ENOTDIR / EISDIR)
+		{name: "local_operator_slash", makePath: func(_, _ string) string { return "./operator/" }, wantError: true},
+		{name: "local_operator_double_slash", makePath: func(_, _ string) string { return "./operator//" }, wantError: true},
+		{name: "local_operator_dot", makePath: func(_, _ string) string { return "./operator/." }, wantError: true},
+		{name: "local_operator_dotdot", makePath: func(_, _ string) string { return "./operator/.." }, wantError: true},
+		{name: "local_sym_file_slash", makePath: func(_, _ string) string { return "./sym_file/" }, wantError: true},
+		{name: "local_dir_slash", makePath: func(_, _ string) string { return "./dir/" }, wantError: true},
+		{name: "local_dir_dot", makePath: func(_, _ string) string { return "./dir/." }, wantError: true},
+		{name: "local_dir_dotdot", makePath: func(_, _ string) string { return "./dir/.." }, wantError: true},
+		{name: "local_sym_dir_slash", makePath: func(_, _ string) string { return "./sym_dir/" }, wantError: true},
+		{name: "local_dot_slash", makePath: func(_, _ string) string { return "./" }, wantError: true},
+		{name: "local_dot", makePath: func(_, _ string) string { return "." }, wantError: true},
+		{name: "local_dotdot", makePath: func(_, _ string) string { return ".." }, wantError: true},
+		{name: "local_abs_ws_exact", makePath: func(_, wsDir string) string { return wsDir }, wantError: true},
+		{name: "local_abs_ws_slash", makePath: func(_, wsDir string) string { return wsDir + "/" }, wantError: true},
+		{name: "local_sym_to_ext_file_slash", makePath: func(_, _ string) string { return "./sym_to_ext_file/" }, wantError: true},
+		{name: "local_sym_to_ext_dir_slash", makePath: func(_, _ string) string { return "./sym_to_ext_dir/" }, wantError: true},
+		{name: "local_pipe_fifo_slash", makePath: func(_, _ string) string { return "./pipe.fifo/" }, wantError: true},
+
+		// External optional absence (ENOENT)
+		{name: "ext_missing_slash", makePath: func(extDir, _ string) string { return filepath.Join(extDir, "missing") + "/" }, wantError: false},
+		{name: "ext_missing_dot", makePath: func(extDir, _ string) string { return filepath.Join(extDir, "missing") + "/." }, wantError: false},
+		{name: "ext_missing_dotdot", makePath: func(extDir, _ string) string { return filepath.Join(extDir, "missing") + "/.." }, wantError: false},
+		{name: "ext_sym_missing_slash", makePath: func(extDir, _ string) string { return filepath.Join(extDir, "sym_missing") + "/" }, wantError: false},
+
+		// External non-dir / dir / FIFO errors (ENOTDIR / EISDIR)
+		{name: "ext_operator_slash", makePath: func(extDir, _ string) string { return filepath.Join(extDir, "operator") + "/" }, wantError: true},
+		{name: "ext_operator_dot", makePath: func(extDir, _ string) string { return filepath.Join(extDir, "operator") + "/." }, wantError: true},
+		{name: "ext_operator_dotdot", makePath: func(extDir, _ string) string { return filepath.Join(extDir, "operator") + "/.." }, wantError: true},
+		{name: "ext_sym_file_slash", makePath: func(extDir, _ string) string { return filepath.Join(extDir, "sym_file") + "/" }, wantError: true},
+		{name: "ext_dir_slash", makePath: func(extDir, _ string) string { return filepath.Join(extDir, "dir") + "/" }, wantError: true},
+		{name: "ext_sym_dir_slash", makePath: func(extDir, _ string) string { return filepath.Join(extDir, "sym_dir") + "/" }, wantError: true},
+		{name: "ext_pipe_fifo_slash", makePath: func(extDir, _ string) string { return filepath.Join(extDir, "pipe.fifo") + "/" }, wantError: true},
+		{name: "ext_root_slash", makePath: func(_, _ string) string { return "/" }, wantError: true},
+	}
+
+	scopes := []struct {
+		name   string
+		envKey string
+		other  string
+	}{
+		{name: "system", envKey: "QWEN_CODE_SYSTEM_SETTINGS_PATH", other: "QWEN_CODE_SYSTEM_DEFAULTS_PATH"},
+		{name: "systemDefaults", envKey: "QWEN_CODE_SYSTEM_DEFAULTS_PATH", other: "QWEN_CODE_SYSTEM_SETTINGS_PATH"},
+	}
+
+	extDir := t.TempDir()
+	wsDir := t.TempDir()
+
+	// Setup valid user home with loopback provider.
+	userDir := filepath.Join(extDir, "valid-user")
+	if err := os.MkdirAll(userDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(userDir, "settings.json"), []byte(loopbackJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Setup external fixtures.
+	if err := os.WriteFile(filepath.Join(extDir, "operator"), []byte("not-a-dir\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(extDir, "dir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(extDir, "operator"), filepath.Join(extDir, "sym_file")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(extDir, "dir"), filepath.Join(extDir, "sym_dir")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(extDir, "missing"), filepath.Join(extDir, "sym_missing")); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Mkfifo(filepath.Join(extDir, "pipe.fifo"), 0o600); err != nil {
+		t.Fatalf("mkfifo ext pipe.fifo: %v", err)
+	}
+
+	// Setup workspace-local fixtures.
+	if err := os.WriteFile(filepath.Join(wsDir, "operator"), []byte("not-a-dir\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(wsDir, "dir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("operator", filepath.Join(wsDir, "sym_file")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("dir", filepath.Join(wsDir, "sym_dir")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("missing", filepath.Join(wsDir, "sym_missing")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(extDir, "operator"), filepath.Join(wsDir, "sym_to_ext_file")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(extDir, "dir"), filepath.Join(wsDir, "sym_to_ext_dir")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(extDir, "missing"), filepath.Join(wsDir, "sym_to_ext_missing")); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Mkfifo(filepath.Join(wsDir, "pipe.fifo"), 0o600); err != nil {
+		t.Fatalf("mkfifo ws pipe.fifo: %v", err)
+	}
+
+	root, err := os.OpenRoot(wsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = root.Close() })
+
+	for _, sc := range scopes {
+		for _, tc := range cases {
+			t.Run(sc.name+"/"+tc.name, func(t *testing.T) {
+				clearEnv(t)
+				t.Setenv("HOME", extDir)
+				t.Setenv("QWEN_HOME", userDir)
+				t.Setenv(sc.envKey, tc.makePath(extDir, wsDir))
+				t.Setenv(sc.other, filepath.Join(extDir, "absent-other.json"))
+
+				// Discovery must remain non-fatal for all trailing-slash/dot/FIFO operator paths.
+				if _, derr := DiscoverWorkspaceLocalQwenConfigInRoot(root, wsDir); derr != nil {
+					t.Fatalf("DiscoverWorkspaceLocalQwenConfigInRoot = %v, want nil", derr)
+				}
+
+				type loadRes struct {
+					snap QwenSettings
+					err  error
+				}
+				doneCh := make(chan loadRes, 1)
+				go func() {
+					snap, lerr := LoadEffectiveQwenSettingsInRoot(root, wsDir)
+					doneCh <- loadRes{snap: snap, err: lerr}
+				}()
+
+				var res loadRes
+				select {
+				case res = <-doneCh:
+				case <-time.After(3 * time.Second):
+					t.Fatalf("LoadEffectiveQwenSettingsInRoot timed out (blocked on FIFO/path %q)", tc.makePath(extDir, wsDir))
+				}
+
+				if res.snap.WorkspaceDiscoveryErr != nil {
+					t.Fatalf("WorkspaceDiscoveryErr = %v, want nil", res.snap.WorkspaceDiscoveryErr)
+				}
+				if tc.wantError {
+					if res.err == nil || res.snap.LoadErr == nil {
+						t.Fatalf("LoadEffectiveQwenSettingsInRoot = (err=%v, LoadErr=%v), want both non-nil", res.err, res.snap.LoadErr)
+					}
+					if auth, model, ep, ok := ResolveQwenActiveEndpoint("station/weights", res.snap); ok || auth != "" || model != "" || ep != "" {
+						t.Fatalf("ResolveQwenActiveEndpoint = (%q, %q, %q, %v), want empty/false", auth, model, ep, ok)
+					}
+					return
+				}
+				if res.err != nil || res.snap.LoadErr != nil {
+					t.Fatalf("LoadEffectiveQwenSettingsInRoot = (err=%v, LoadErr=%v), want both nil", res.err, res.snap.LoadErr)
+				}
+				if _, model, ep, ok := ResolveQwenActiveEndpoint("station/weights", res.snap); !ok || model != "station/weights" || ep != "http://127.0.0.1:8242/v1" {
+					t.Fatalf("ResolveQwenActiveEndpoint = (%q, %q, %v), want loopback", model, ep, ok)
+				}
+			})
+		}
+	}
+}
