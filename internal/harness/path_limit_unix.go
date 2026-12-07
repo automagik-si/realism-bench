@@ -383,3 +383,55 @@ func readExternalRegularFileFollowingSymlinks(root *os.Root, rawPath, fullPath s
 	}
 	return data, nil
 }
+
+// openExternalRegularFileNonBlockFollowingSymlinks opens filePath following symlinks using
+// O_RDONLY|O_NONBLOCK|O_CLOEXEC (never blocking on FIFOs or special files) and verifies via
+// fstat on the opened descriptor that the file is a regular file (S_IFREG), returning an
+// error wrapping tasks.ErrFIFO on S_IFIFO. Callers operate directly on the returned *os.File
+// without any stat-before-open TOCTOU window.
+func openExternalRegularFileNonBlockFollowingSymlinks(filePath string) (*os.File, error) {
+	if filePath == "" {
+		return nil, os.ErrNotExist
+	}
+	if strings.ContainsRune(filePath, '\x00') {
+		return nil, &os.PathError{Op: "open", Path: filePath, Err: unix.EINVAL}
+	}
+
+	var (
+		fd   int
+		oerr error
+	)
+	for {
+		fd, oerr = unix.Open(filePath, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+		if oerr != unix.EINTR {
+			break
+		}
+	}
+	if oerr != nil {
+		return nil, &os.PathError{Op: "open", Path: filePath, Err: oerr}
+	}
+
+	var (
+		st   unix.Stat_t
+		ferr error
+	)
+	for {
+		ferr = unix.Fstat(fd, &st)
+		if ferr != unix.EINTR {
+			break
+		}
+	}
+	if ferr != nil {
+		_ = unix.Close(fd)
+		return nil, &os.PathError{Op: "fstat", Path: filePath, Err: ferr}
+	}
+	if (uint32(st.Mode) & unix.S_IFMT) == unix.S_IFIFO {
+		_ = unix.Close(fd)
+		return nil, fmt.Errorf("file %q is a %w (non-regular)", filePath, tasks.ErrFIFO)
+	}
+	if (uint32(st.Mode) & unix.S_IFMT) != unix.S_IFREG {
+		_ = unix.Close(fd)
+		return nil, fmt.Errorf("file %q is not a regular file", filePath)
+	}
+	return os.NewFile(uintptr(fd), filePath), nil
+}

@@ -63,3 +63,26 @@ func readExternalRegularFileFollowingSymlinks(_ *os.Root, _, fullPath string, ma
 	}
 	return data, nil
 }
+
+func openExternalRegularFileNonBlockFollowingSymlinks(filePath string) (*os.File, error) {
+	if filePath == "" {
+		return nil, os.ErrNotExist
+	}
+	if strings.ContainsRune(filePath, '\x00') {
+		return nil, &os.PathError{Op: "open", Path: filePath, Err: syscall.EINVAL}
+	}
+	f, err := os.Open(filePath)
+	if err != nil {
+		return nil, err
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, fmt.Errorf("file %q is not a regular file", filePath)
+	}
+	return f, nil
+}

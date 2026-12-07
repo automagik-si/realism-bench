@@ -5,6 +5,8 @@ package runner
 import (
 	"bytes"
 	"context"
+	"debug/elf"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -8037,6 +8039,60 @@ func TestFix39RunnerQwenInterpolationEqualsProcessEnv(t *testing.T) {
 	}
 }
 
+func writeRunnerMinimalELF64WithInterp(t *testing.T, path, interp string) {
+	t.Helper()
+	interpBytes := append([]byte(interp), 0)
+	const (
+		ehdrSize = 64
+		phdrSize = 56
+		dataOff  = ehdrSize + phdrSize
+	)
+	buf := make([]byte, dataOff+len(interpBytes))
+	copy(buf[0:4], []byte{0x7f, 'E', 'L', 'F'})
+	buf[4] = byte(elf.ELFCLASS64)
+	buf[5] = byte(elf.ELFDATA2LSB)
+	buf[6] = byte(elf.EV_CURRENT)
+	binary.LittleEndian.PutUint16(buf[16:18], uint16(elf.ET_DYN))
+	binary.LittleEndian.PutUint16(buf[18:20], uint16(elf.EM_X86_64))
+	binary.LittleEndian.PutUint32(buf[20:24], uint32(elf.EV_CURRENT))
+	binary.LittleEndian.PutUint64(buf[32:40], ehdrSize)
+	binary.LittleEndian.PutUint16(buf[52:54], ehdrSize)
+	binary.LittleEndian.PutUint16(buf[54:56], phdrSize)
+	binary.LittleEndian.PutUint16(buf[56:58], 1)
+
+	ph := buf[ehdrSize : ehdrSize+phdrSize]
+	binary.LittleEndian.PutUint32(ph[0:4], uint32(elf.PT_INTERP))
+	binary.LittleEndian.PutUint32(ph[4:8], uint32(elf.PF_R))
+	binary.LittleEndian.PutUint64(ph[8:16], dataOff)
+	binary.LittleEndian.PutUint64(ph[16:24], dataOff)
+	binary.LittleEndian.PutUint64(ph[24:32], dataOff)
+	binary.LittleEndian.PutUint64(ph[32:40], uint64(len(interpBytes)))
+	binary.LittleEndian.PutUint64(ph[40:48], uint64(len(interpBytes)))
+	binary.LittleEndian.PutUint64(ph[48:56], 1)
+
+	copy(buf[dataOff:], interpBytes)
+	if err := os.WriteFile(path, buf, 0o755); err != nil {
+		t.Fatalf("write synthetic ELF %s: %v", path, err)
+	}
+}
+
+func writeRunnerMinimalELF64HeaderOnly(t *testing.T, path string, typ elf.Type) {
+	t.Helper()
+	const ehdrSize = 64
+	buf := make([]byte, ehdrSize)
+	copy(buf[0:4], []byte{0x7f, 'E', 'L', 'F'})
+	buf[4] = byte(elf.ELFCLASS64)
+	buf[5] = byte(elf.ELFDATA2LSB)
+	buf[6] = byte(elf.EV_CURRENT)
+	binary.LittleEndian.PutUint16(buf[16:18], uint16(typ))
+	binary.LittleEndian.PutUint16(buf[18:20], uint16(elf.EM_X86_64))
+	binary.LittleEndian.PutUint32(buf[20:24], uint32(elf.EV_CURRENT))
+	binary.LittleEndian.PutUint16(buf[52:54], ehdrSize)
+	if err := os.WriteFile(path, buf, 0o755); err != nil {
+		t.Fatalf("write synthetic ELF %s: %v", path, err)
+	}
+}
+
 func TestFix40RunnerQwenRuntimeLibcMetricsAndLocality(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("Linux runtime libc wrapper detection test")
@@ -8058,11 +8114,34 @@ func TestFix40RunnerQwenRuntimeLibcMetricsAndLocality(t *testing.T) {
 		}
 	}
 
-	makeBinDir := func(t *testing.T, probeOutput string) string {
+	glibcNodeForTest := func(t *testing.T) string {
+		t.Helper()
+		if hostNode, err := exec.LookPath("node"); err == nil {
+			if ef, eerr := elf.Open(hostNode); eerr == nil {
+				defer ef.Close()
+				for _, p := range ef.Progs {
+					if p.Type == elf.PT_INTERP && p.Filesz > 0 && p.Filesz <= 4096 {
+						buf := make([]byte, p.Filesz)
+						if n, rerr := p.Open().Read(buf); rerr == nil && n > 0 {
+							lower := strings.ToLower(strings.TrimRight(string(buf[:n]), "\x00"))
+							if strings.Contains(lower, "ld-linux") || strings.Contains(lower, "ld64.so") {
+								return hostNode
+							}
+						}
+					}
+				}
+			}
+		}
+		p := filepath.Join(t.TempDir(), "node-glibc")
+		writeRunnerMinimalELF64WithInterp(t, p, "/lib64/ld-linux-x86-64.so.2")
+		return p
+	}
+
+	makeHostGlibcBinDir := func(t *testing.T, _ string) string {
 		t.Helper()
 		dir := t.TempDir()
-		nodeScript := fmt.Sprintf("#!/bin/sh\nprintf %s\n", probeOutput)
-		if err := os.WriteFile(filepath.Join(dir, "node"), []byte(nodeScript), 0o755); err != nil {
+		hostNode := glibcNodeForTest(t)
+		if err := os.Symlink(hostNode, filepath.Join(dir, "node")); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.WriteFile(filepath.Join(dir, "qwen"), []byte("#!/usr/bin/env node\n"), 0o755); err != nil {
@@ -8071,41 +8150,119 @@ func TestFix40RunnerQwenRuntimeLibcMetricsAndLocality(t *testing.T) {
 		return dir
 	}
 
+	makeMuslLauncherBinDir := func(t *testing.T, _ string) string {
+		t.Helper()
+		dir := t.TempDir()
+		ldMusl := filepath.Join(dir, "ld-musl-x86_64.so.1")
+		writeRunnerMinimalELF64HeaderOnly(t, ldMusl, elf.ET_DYN)
+		muslNode := filepath.Join(dir, "node-musl")
+		writeRunnerMinimalELF64WithInterp(t, muslNode, "/lib/ld-musl-x86_64.so.1")
+		script := fmt.Sprintf("#!/bin/sh\nexec %q %q /opt/qwen/cli.js \"$@\"\n", ldMusl, muslNode)
+		if err := os.WriteFile(filepath.Join(dir, "qwen"), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+
+	makeHomeConditionalShimBinDir := func(t *testing.T, homeDir string) string {
+		t.Helper()
+		dir := t.TempDir()
+		hostNode := glibcNodeForTest(t)
+		// Place a synthetic musl ELF at $HOME/node so the fixture mirrors Astra's HIGH 1 setup.
+		writeRunnerMinimalELF64WithInterp(t, filepath.Join(homeDir, "node"), "/lib/ld-musl-x86_64.so.1")
+		shim := fmt.Sprintf("#!/bin/sh\nif [ -x \"$HOME/node\" ]; then exec \"$HOME/node\" \"$@\"; fi\nexec %q \"$@\"\n", hostNode)
+		if err := os.WriteFile(filepath.Join(dir, "node"), []byte(shim), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "qwen"), []byte("#!/usr/bin/env node\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+
+	makeCommentedGlibcLauncherBinDir := func(t *testing.T, _ string) string {
+		t.Helper()
+		dir := t.TempDir()
+		hostNode := glibcNodeForTest(t)
+		script := fmt.Sprintf("#!/bin/sh\n# On Alpine the loader is ld-musl.\nexec %q /opt/qwen/cli.js \"$@\"\n", hostNode)
+		if err := os.WriteFile(filepath.Join(dir, "qwen"), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+
 	cases := []struct {
 		name            string
-		probeOutput     string
+		setupBinDir     func(t *testing.T, homeDir string) string
 		userSettings    string
 		childExitCode   int
+		wantLoadErr     bool
 		wantLocal       bool
 		wantModel       string
 		wantLocality    string
 		wantMetricsHits int64
 	}{
 		{
-			name:            "glibc_node_equals_prefix_resolves_local_and_fetches_metrics",
-			probeOutput:     "V",
+			name:            "host_glibc_node_equals_prefix_resolves_local_and_fetches_metrics",
+			setupBinDir:     makeHostGlibcBinDir,
 			userSettings:    `{"$version":4,"advanced":{"excludedEnvVars":false},"env":{"OPENAI_BASE_URL":"${D15_PAIR=west}"}}`,
 			childExitCode:   0,
+			wantLoadErr:     false,
 			wantLocal:       true,
 			wantModel:       "local/weights",
 			wantLocality:    "local",
 			wantMetricsHits: 2,
 		},
 		{
-			name:            "musl_node_equals_prefix_stays_literal_zero_metrics_and_non_local",
-			probeOutput:     "R",
+			name:            "musl_loader_launcher_equals_prefix_stays_literal_zero_metrics_and_non_local",
+			setupBinDir:     makeMuslLauncherBinDir,
 			userSettings:    `{"$version":4,"advanced":{"excludedEnvVars":false},"env":{"OPENAI_BASE_URL":"${D15_PAIR=west}"}}`,
 			childExitCode:   1,
+			wantLoadErr:     false,
 			wantLocal:       false,
 			wantModel:       "station/weights",
 			wantLocality:    "",
 			wantMetricsHits: 0,
 		},
 		{
-			name:            "musl_node_plain_route_control_resolves_local_and_fetches_metrics",
-			probeOutput:     "R",
+			name:            "musl_loader_launcher_plain_route_control_resolves_local_and_fetches_metrics",
+			setupBinDir:     makeMuslLauncherBinDir,
 			userSettings:    `{"$version":4,"advanced":{"excludedEnvVars":false},"env":{"OPENAI_BASE_URL":"${D15_ROUTE}"}}`,
 			childExitCode:   0,
+			wantLoadErr:     false,
+			wantLocal:       true,
+			wantModel:       "local/weights",
+			wantLocality:    "local",
+			wantMetricsHits: 2,
+		},
+		{
+			name:            "home_selected_conditional_shim_equals_prefix_fails_closed_zero_metrics_and_unclassified",
+			setupBinDir:     makeHomeConditionalShimBinDir,
+			userSettings:    `{"$version":4,"advanced":{"excludedEnvVars":false},"env":{"OPENAI_BASE_URL":"${D15_PAIR=west}"}}`,
+			childExitCode:   1,
+			wantLoadErr:     true,
+			wantLocal:       false,
+			wantModel:       "station/weights",
+			wantLocality:    "",
+			wantMetricsHits: 0,
+		},
+		{
+			name:            "home_selected_conditional_shim_plain_route_control_resolves_local_and_fetches_metrics",
+			setupBinDir:     makeHomeConditionalShimBinDir,
+			userSettings:    `{"$version":4,"advanced":{"excludedEnvVars":false},"env":{"OPENAI_BASE_URL":"${D15_ROUTE}"}}`,
+			childExitCode:   0,
+			wantLoadErr:     false,
+			wantLocal:       true,
+			wantModel:       "local/weights",
+			wantLocality:    "local",
+			wantMetricsHits: 2,
+		},
+		{
+			name:            "commented_glibc_shell_launcher_equals_prefix_resolves_local_and_fetches_metrics",
+			setupBinDir:     makeCommentedGlibcLauncherBinDir,
+			userSettings:    `{"$version":4,"advanced":{"excludedEnvVars":false},"env":{"OPENAI_BASE_URL":"${D15_PAIR=west}"}}`,
+			childExitCode:   0,
+			wantLoadErr:     false,
 			wantLocal:       true,
 			wantModel:       "local/weights",
 			wantLocality:    "local",
@@ -8129,10 +8286,10 @@ func TestFix40RunnerQwenRuntimeLibcMetricsAndLocality(t *testing.T) {
 			}))
 			t.Cleanup(srv.Close)
 
-			binDir := makeBinDir(t, tc.probeOutput)
+			homeDir := t.TempDir()
+			binDir := tc.setupBinDir(t, homeDir)
 			t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-			homeDir := t.TempDir()
 			qHome := filepath.Join(homeDir, "qwen-home")
 			sysDir := filepath.Join(homeDir, "sys")
 			storeRoot := t.TempDir()
@@ -8161,7 +8318,15 @@ func TestFix40RunnerQwenRuntimeLibcMetricsAndLocality(t *testing.T) {
 				t.Fatal(err)
 			}
 			snap, lerr := harness.LoadEffectiveQwenSettings(probeWS)
-			if lerr != nil || snap.LoadErr != nil {
+			if tc.wantLoadErr {
+				if lerr == nil || snap.LoadErr == nil {
+					t.Fatalf("LoadEffectiveQwenSettings = (%v, %v), want non-nil LoadErr", lerr, snap.LoadErr)
+				}
+				if snap.BlockingIOErr != nil || snap.WorkspaceDiscoveryErr != nil {
+					t.Fatalf("ambiguous LoadErr unexpectedly set BlockingIOErr=%v or WorkspaceDiscoveryErr=%v",
+						snap.BlockingIOErr, snap.WorkspaceDiscoveryErr)
+				}
+			} else if lerr != nil || snap.LoadErr != nil {
 				t.Fatalf("LoadEffectiveQwenSettings = (%v, %v), want nil", lerr, snap.LoadErr)
 			}
 			wantMetricsURL := ""

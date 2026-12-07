@@ -2,7 +2,6 @@ package harness
 
 import (
 	"bytes"
-	"context"
 	"debug/elf"
 	"encoding/json"
 	"errors"
@@ -10,7 +9,6 @@ import (
 	"io"
 	"math"
 	"os"
-	"os/exec"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -19,9 +17,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
-	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -903,23 +899,27 @@ func cloneOrderedJSONValue(v any) any {
 	}
 }
 
-func resolveEnvVarsInOrderedJSONValue(v any, bootEnv, homeEnv map[string]string, getMode func() qwenProcessEnvEqualsMode) any {
+func resolveEnvVarsInOrderedJSONValue(v any, bootEnv, homeEnv map[string]string, getMode func() qwenProcessEnvEqualsMode, ambiguous *bool) any {
 	switch x := v.(type) {
 	case string:
-		return resolveQwenEnvVarsWithEnvAndMode(x, bootEnv, homeEnv, getMode)
+		resolved, amb := resolveQwenEnvVarsWithEnvAndModeTracked(x, bootEnv, homeEnv, getMode)
+		if amb && ambiguous != nil {
+			*ambiguous = true
+		}
+		return resolved
 	case *orderedJSONObj:
 		if x == nil {
 			return nil
 		}
 		out := newOrderedJSONObj()
 		for _, f := range x.Fields {
-			out.Set(f.Key, resolveEnvVarsInOrderedJSONValue(f.Val, bootEnv, homeEnv, getMode))
+			out.Set(f.Key, resolveEnvVarsInOrderedJSONValue(f.Val, bootEnv, homeEnv, getMode, ambiguous))
 		}
 		return out
 	case []any:
 		out := make([]any, len(x))
 		for i, item := range x {
-			out[i] = resolveEnvVarsInOrderedJSONValue(item, bootEnv, homeEnv, getMode)
+			out[i] = resolveEnvVarsInOrderedJSONValue(item, bootEnv, homeEnv, getMode, ambiguous)
 		}
 		return out
 	default:
@@ -2467,21 +2467,15 @@ func normalizeNodeProcessEnvWriteKey(key string) (string, bool) {
 type qwenProcessEnvEqualsMode uint8
 
 const (
-	qwenEnvEqualsReject      qwenProcessEnvEqualsMode = iota // musl, FreeBSD, Windows: reject '='
+	qwenEnvEqualsUnknown     qwenProcessEnvEqualsMode = iota // opaque/ambiguous launcher -> fail closed when glibc vs musl diverge
+	qwenEnvEqualsReject                                      // musl, FreeBSD, Windows: getenv("K=P") -> not found
 	qwenEnvEqualsValuePrefix                                 // glibc (Linux): CutPrefix(env[K], P+"=")
 	qwenEnvEqualsBaseKey                                     // Darwin (Apple Libc __findenv): env[K]
 )
 
-type qwenNodeEqualsProbeCacheKey struct {
-	path      string
-	pathEnv   string
-	size      int64
-	mtimeNano int64
-}
-
-var (
-	qwenNodeEqualsProbeCacheMu sync.Mutex
-	qwenNodeEqualsProbeCache   = map[qwenNodeEqualsProbeCacheKey]qwenProcessEnvEqualsMode{}
+const (
+	maxLinuxExecClassifyDepth = 4
+	maxShellLauncherBytes     = 4096
 )
 
 // lookupNodeProcessEnvReadWithMode mirrors Node 22 process.env[rawName] (uv_os_getenv -> libc getenv)
@@ -2492,39 +2486,46 @@ var (
 //   - with '=' at eq > 0:
 //     - qwenEnvEqualsValuePrefix (Linux glibc): matches env[K] with prefix P+"=" and returns suffix;
 //     - qwenEnvEqualsBaseKey (Darwin Apple Libc __findenv): stops at first '=' and returns full env[K];
-//     - qwenEnvEqualsReject (Linux musl, FreeBSD, Windows): rejects '=' and returns not found.
+//     - qwenEnvEqualsReject (Linux musl, FreeBSD, Windows): rejects '=' and returns not found;
+//     - qwenEnvEqualsUnknown (opaque Linux launcher): marks ambiguous=true iff glibc and musl would
+//       diverge on this exact input (env[K] exists and has prefix P+"="), never asserting a resolved value.
 //
 // Returns baseKey (the underlying environ key when matched or probed) so callers can enforce
-// protected-variable checks on the underlying key in all three modes.
-func lookupNodeProcessEnvReadWithMode(env map[string]string, rawName string, mode qwenProcessEnvEqualsMode) (baseKey, val string, ok bool) {
+// protected-variable checks on the underlying key in all four modes.
+func lookupNodeProcessEnvReadWithMode(env map[string]string, rawName string, mode qwenProcessEnvEqualsMode) (baseKey, val string, ok, ambiguous bool) {
 	name := truncateAtNUL(rawName)
 	if name == "" {
-		return "", "", false
+		return "", "", false, false
 	}
 	eq := strings.IndexByte(name, '=')
 	if eq < 0 {
 		v, exists := env[name]
-		return name, v, exists
+		return name, v, exists, false
 	}
 	if eq == 0 {
-		return "", "", false
+		return "", "", false, false
 	}
 	baseKey = name[:eq]
 	switch mode {
 	case qwenEnvEqualsValuePrefix:
 		rawVal, exists := env[baseKey]
 		if !exists {
-			return baseKey, "", false
+			return baseKey, "", false, false
 		}
 		if after, matched := strings.CutPrefix(rawVal, name[eq+1:]+"="); matched {
-			return baseKey, after, true
+			return baseKey, after, true, false
 		}
-		return baseKey, "", false
+		return baseKey, "", false, false
 	case qwenEnvEqualsBaseKey:
 		rawVal, exists := env[baseKey]
-		return baseKey, rawVal, exists
-	default:
-		return baseKey, "", false
+		return baseKey, rawVal, exists, false
+	case qwenEnvEqualsReject:
+		return baseKey, "", false, false
+	default: // qwenEnvEqualsUnknown
+		if rawVal, exists := env[baseKey]; exists && strings.HasPrefix(rawVal, name[eq+1:]+"=") {
+			return baseKey, "", false, true
+		}
+		return baseKey, "", false, false
 	}
 }
 
@@ -2538,127 +2539,29 @@ func lookupExecInPATH(pathEnv, name string) string {
 		}
 		cand := filepath.Join(dir, name)
 		st, err := os.Stat(cand)
-		if err == nil && st.Mode().IsRegular() && st.Mode()&0o111 != 0 {
+		if err == nil && !st.IsDir() && st.Mode()&0o111 != 0 {
 			return cand
 		}
 	}
 	return ""
 }
 
-func classifyLinuxELFEqualsMode(binPath string) (qwenProcessEnvEqualsMode, bool) {
-	if binPath == "" {
-		return qwenEnvEqualsReject, false
-	}
-	st, err := os.Stat(binPath)
-	if err != nil || !st.Mode().IsRegular() {
-		return qwenEnvEqualsReject, false
-	}
-	f, err := os.Open(binPath)
-	if err != nil {
-		return qwenEnvEqualsReject, false
-	}
-	defer f.Close()
-	fst, err := f.Stat()
-	if err != nil || !fst.Mode().IsRegular() {
-		return qwenEnvEqualsReject, false
-	}
-	ef, err := elf.NewFile(f)
-	if err != nil {
-		return qwenEnvEqualsReject, false
-	}
-	defer ef.Close()
-
-	for _, p := range ef.Progs {
-		if p.Type != elf.PT_INTERP || p.Filesz == 0 || p.Filesz > 4096 {
-			continue
-		}
-		interpBytes, rerr := io.ReadAll(io.LimitReader(p.Open(), 4096))
-		if rerr != nil {
-			continue
-		}
-		lower := strings.ToLower(strings.TrimRight(string(interpBytes), "\x00"))
-		if strings.Contains(lower, "musl") {
-			return qwenEnvEqualsReject, true
-		}
-		if strings.Contains(lower, "ld-linux") || strings.Contains(lower, "ld64.so") {
-			return qwenEnvEqualsValuePrefix, true
-		}
-	}
-
-	if libs, lerr := ef.ImportedLibraries(); lerr == nil {
-		hasGlibc := false
-		for _, lib := range libs {
-			lower := strings.ToLower(lib)
-			if strings.Contains(lower, "musl") {
-				return qwenEnvEqualsReject, true
-			}
-			if lower == "libc.so.6" {
-				hasGlibc = true
-			}
-		}
-		if hasGlibc {
-			return qwenEnvEqualsValuePrefix, true
-		}
-	}
-
-	return qwenEnvEqualsReject, false
-}
-
-func isPathInsideWorkspace(cand, absWS, realWS string) bool {
-	if cand == "" || (absWS == "" && realWS == "") {
+func isPOSIXShellName(base string) bool {
+	switch base {
+	case "sh", "bash", "dash", "ash", "zsh":
+		return true
+	default:
 		return false
 	}
-	absCand := cand
-	if !filepath.IsAbs(absCand) {
-		if a, err := filepath.Abs(absCand); err == nil && a != "" {
-			absCand = a
-		}
-	}
-	if _, inside := workspaceRelFromLexicalPath(absCand, absWS, realWS); inside {
-		return true
-	}
-	if realCand, err := filepath.EvalSymlinks(absCand); err == nil && realCand != "" {
-		if _, inside := workspaceRelFromLexicalPath(realCand, absWS, realWS); inside {
-			return true
-		}
-	}
-	return false
 }
 
-func readRegularFilePrefix(filePath string, limit int64) ([]byte, error) {
-	if filePath == "" || limit <= 0 {
-		return nil, os.ErrNotExist
+func isAnyShellBinaryName(base string) bool {
+	switch base {
+	case "sh", "bash", "dash", "ash", "zsh", "ksh", "csh", "tcsh", "fish":
+		return true
+	default:
+		return false
 	}
-	st, err := os.Stat(filePath)
-	if err != nil {
-		return nil, err
-	}
-	if !st.Mode().IsRegular() {
-		return nil, fmt.Errorf("file %q is not a regular file", filePath)
-	}
-	if st.Size() <= maxQwenEnvFileBytes {
-		raw, rerr := readExternalRegularFileFollowingSymlinks(nil, "", filePath, maxQwenEnvFileBytes)
-		if rerr != nil {
-			return nil, rerr
-		}
-		if int64(len(raw)) > limit {
-			return raw[:limit], nil
-		}
-		return raw, nil
-	}
-	f, err := os.Open(filePath)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	fst, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if !fst.Mode().IsRegular() {
-		return nil, fmt.Errorf("file %q is not a regular file", filePath)
-	}
-	return io.ReadAll(io.LimitReader(f, limit))
 }
 
 func isNodeBinaryName(base string) bool {
@@ -2670,6 +2573,117 @@ func isNodeBinaryName(base string) bool {
 		return (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_'
 	}
 	return false
+}
+
+func isDisallowedShellLauncherCommand(cmd string) bool {
+	switch cmd {
+	case "if", "then", "else", "elif", "fi",
+		"case", "esac", "in",
+		"for", "while", "until", "do", "done", "select",
+		"eval", "source", ".", "test", "[", "[[",
+		"set", "export", "unset", "cd", "shift", "return", "exit",
+		"true", "false", ":", "!",
+		"exec", "command", "builtin", "alias", "unalias",
+		"readonly", "local", "typeset", "declare", "read",
+		"trap", "umask", "ulimit", "wait", "break", "continue",
+		"function", "time", "printf", "echo":
+		return true
+	}
+	return isAnyShellBinaryName(filepath.Base(cmd))
+}
+
+func classifyLoaderName(name string) qwenProcessEnvEqualsMode {
+	lower := strings.ToLower(name)
+	if strings.Contains(lower, "ld-musl") || strings.Contains(lower, "libc.musl") {
+		return qwenEnvEqualsReject
+	}
+	if strings.Contains(lower, "ld-linux") || strings.Contains(lower, "ld64.so") {
+		return qwenEnvEqualsValuePrefix
+	}
+	return qwenEnvEqualsUnknown
+}
+
+func classifyOpenLinuxELF(ef *elf.File, binPath string) qwenProcessEnvEqualsMode {
+	// Never classify a POSIX shell ELF as Node's libc runtime (e.g. a launcher invoking `/bin/sh ...`).
+	if isAnyShellBinaryName(filepath.Base(binPath)) {
+		return qwenEnvEqualsUnknown
+	}
+	resolvedPath := binPath
+	if realPath, err := filepath.EvalSymlinks(binPath); err == nil && realPath != "" {
+		resolvedPath = realPath
+		if isAnyShellBinaryName(filepath.Base(resolvedPath)) {
+			return qwenEnvEqualsUnknown
+		}
+	}
+
+	hasInterp := false
+	for _, p := range ef.Progs {
+		if p.Type != elf.PT_INTERP || p.Filesz == 0 || p.Filesz > 4096 {
+			continue
+		}
+		hasInterp = true
+		interpBytes, rerr := io.ReadAll(io.LimitReader(p.Open(), 4096))
+		if rerr != nil {
+			continue
+		}
+		lower := strings.ToLower(strings.TrimRight(string(interpBytes), "\x00"))
+		if strings.Contains(lower, "musl") {
+			return qwenEnvEqualsReject
+		}
+		if strings.Contains(lower, "ld-linux") || strings.Contains(lower, "ld64.so") {
+			return qwenEnvEqualsValuePrefix
+		}
+	}
+
+	if libs, lerr := ef.ImportedLibraries(); lerr == nil {
+		hasGlibc := false
+		for _, lib := range libs {
+			lower := strings.ToLower(lib)
+			if strings.Contains(lower, "musl") {
+				return qwenEnvEqualsReject
+			}
+			if lower == "libc.so.6" {
+				hasGlibc = true
+			}
+		}
+		if hasGlibc {
+			return qwenEnvEqualsValuePrefix
+		}
+	}
+
+	// Dynamic linker invoked directly (e.g. `exec /tmp/alpine/lib/ld-musl-x86_64.so.1 ...`),
+	// which is itself ET_DYN with no PT_INTERP or DT_NEEDED.
+	if ef.Type == elf.ET_DYN && !hasInterp {
+		if sonames, serr := ef.DynString(elf.DT_SONAME); serr == nil {
+			for _, soname := range sonames {
+				if mode := classifyLoaderName(soname); mode != qwenEnvEqualsUnknown {
+					return mode
+				}
+			}
+		}
+		if mode := classifyLoaderName(filepath.Base(resolvedPath)); mode != qwenEnvEqualsUnknown {
+			return mode
+		}
+	}
+
+	return qwenEnvEqualsUnknown
+}
+
+func classifyLinuxELFEqualsMode(binPath string) qwenProcessEnvEqualsMode {
+	if binPath == "" {
+		return qwenEnvEqualsUnknown
+	}
+	f, err := openExternalRegularFileNonBlockFollowingSymlinks(binPath)
+	if err != nil {
+		return qwenEnvEqualsUnknown
+	}
+	defer f.Close()
+	ef, err := elf.NewFile(f)
+	if err != nil {
+		return qwenEnvEqualsUnknown
+	}
+	defer ef.Close()
+	return classifyOpenLinuxELF(ef, binPath)
 }
 
 func parseShebangLine(data []byte) (interp, rest string, ok bool) {
@@ -2690,85 +2704,326 @@ func parseShebangLine(data []byte) (interp, rest string, ok bool) {
 	return line, "", true
 }
 
-func parseEnvShebangTarget(rest string) string {
+// parseStrictEnvShebangTarget parses arguments after `#!<path>/env` strictly:
+// allows optional `-S` only, rejects all other flags (`-i`, `-u`, etc.), `VAR=VAL`
+// assignments, and shell/expansion syntax, and returns the target program and trailing args.
+func parseStrictEnvShebangTarget(rest string) (prog string, trailing []string, ok bool) {
 	fields := strings.Fields(rest)
-	for i := 0; i < len(fields); i++ {
-		tok := fields[i]
-		if tok == "--" {
-			if i+1 < len(fields) {
-				return fields[i+1]
-			}
-			return ""
-		}
-		if tok == "-u" || tok == "--unset" || tok == "-C" || tok == "--chdir" || tok == "-a" || tok == "--argv0" {
-			i++
-			continue
-		}
-		if strings.HasPrefix(tok, "-") || strings.Contains(tok, "=") {
-			continue
-		}
-		return tok
+	if len(fields) == 0 {
+		return "", nil, false
 	}
-	return ""
+	idx := 0
+	if fields[idx] == "-S" {
+		idx++
+		if idx >= len(fields) {
+			return "", nil, false
+		}
+	}
+	prog = fields[idx]
+	if prog == "" || strings.HasPrefix(prog, "-") || strings.Contains(prog, "=") || strings.ContainsAny(prog, "$'\"\\") {
+		return "", nil, false
+	}
+	return prog, fields[idx+1:], true
 }
 
-func probeNodeProcessEnvEqualsMode(nodePath, pathEnv string) (qwenProcessEnvEqualsMode, bool) {
-	st, err := os.Stat(nodePath)
-	if err != nil || !st.Mode().IsRegular() || st.Mode()&0o111 == 0 {
-		return qwenEnvEqualsReject, false
+func matchExactArgForwardToken(line string, i int) (tok string, adv int, ok bool) {
+	rest := line[i:]
+	for _, cand := range []string{`"$@"`, `"$*"`, `$@`, `$*`} {
+		if strings.HasPrefix(rest, cand) {
+			end := i + len(cand)
+			if end == len(line) || line[end] == ' ' || line[end] == '\t' {
+				return cand, len(cand), true
+			}
+		}
 	}
-	cleanPath := filepath.Clean(nodePath)
-	if realPath, rerr := filepath.EvalSymlinks(cleanPath); rerr == nil && realPath != "" {
-		cleanPath = realPath
-	}
-	key := qwenNodeEqualsProbeCacheKey{
-		path:      cleanPath,
-		pathEnv:   pathEnv,
-		size:      st.Size(),
-		mtimeNano: st.ModTime().UnixNano(),
-	}
-	qwenNodeEqualsProbeCacheMu.Lock()
-	if cached, ok := qwenNodeEqualsProbeCache[key]; ok {
-		qwenNodeEqualsProbeCacheMu.Unlock()
-		return cached, true
-	}
-	qwenNodeEqualsProbeCacheMu.Unlock()
+	return "", 0, false
+}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, nodePath, "-e",
-		`process.stdout.write(process.env["LMARK_P=a"]===undefined?"R":process.env["LMARK_P=a"]==="b"?"V":process.env["LMARK_P=a"]==="a=b"?"B":"U")`)
-	cmd.Env = []string{"PATH=" + pathEnv, "LMARK_P=a=b"}
-	out, err := cmd.Output()
-	if err != nil {
-		return qwenEnvEqualsReject, false
+type strictShellWord struct {
+	text   string
+	quoted bool
+}
+
+// tokenizeStrictShellLine tokenizes a single POSIX shell launcher line with single/double-quote
+// and backslash handling, stripping inline `#` comments ONLY when `#` is unquoted at the start
+// of a new word. Rejects unterminated quotes, trailing bare `\`, unquoted shell metacharacters,
+// unquoted glob/tilde expansions, and any `$` or backtick expansion outside single quotes except
+// exact standalone argument-forwarding tokens (`"$@"`, `$@`, `"$*"`, `$*`).
+func tokenizeStrictShellLine(line string) ([]strictShellWord, bool) {
+	var words []strictShellWord
+	i := 0
+	n := len(line)
+	for i < n {
+		for i < n && (line[i] == ' ' || line[i] == '\t') {
+			i++
+		}
+		if i >= n {
+			break
+		}
+		if line[i] == '#' {
+			break
+		}
+		if tok, adv, ok := matchExactArgForwardToken(line, i); ok {
+			words = append(words, strictShellWord{text: tok, quoted: true})
+			i += adv
+			continue
+		}
+
+		var buf strings.Builder
+		quoted := false
+		for i < n && line[i] != ' ' && line[i] != '\t' {
+			ch := line[i]
+			switch ch {
+			case '\'':
+				quoted = true
+				i++
+				start := i
+				for i < n && line[i] != '\'' {
+					i++
+				}
+				if i >= n {
+					return nil, false
+				}
+				buf.WriteString(line[start:i])
+				i++
+			case '"':
+				quoted = true
+				i++
+				for i < n && line[i] != '"' {
+					c := line[i]
+					if c == '$' || c == '`' {
+						return nil, false
+					}
+					if c == '\\' {
+						if i+1 >= n {
+							return nil, false
+						}
+						next := line[i+1]
+						if next == '$' || next == '`' {
+							return nil, false
+						}
+						switch next {
+						case '"', '\\':
+							buf.WriteByte(next)
+						default:
+							buf.WriteByte('\\')
+							buf.WriteByte(next)
+						}
+						i += 2
+						continue
+					}
+					buf.WriteByte(c)
+					i++
+				}
+				if i >= n {
+					return nil, false
+				}
+				i++
+			case '\\':
+				quoted = true
+				if i+1 >= n {
+					return nil, false
+				}
+				if line[i+1] == '$' || line[i+1] == '`' {
+					return nil, false
+				}
+				buf.WriteByte(line[i+1])
+				i += 2
+			case ';', '&', '|', '<', '>', '(', ')', '`', '{', '}', '$', '*', '?', '[', '~':
+				return nil, false
+			default:
+				buf.WriteByte(ch)
+				i++
+			}
+		}
+		words = append(words, strictShellWord{text: buf.String(), quoted: quoted})
 	}
-	var mode qwenProcessEnvEqualsMode
-	switch strings.TrimSpace(string(out)) {
-	case "V":
-		mode = qwenEnvEqualsValuePrefix
-	case "R":
-		mode = qwenEnvEqualsReject
-	case "B":
-		mode = qwenEnvEqualsBaseKey
+	if len(words) == 0 {
+		return nil, false
+	}
+	return words, true
+}
+
+// parseSingleCommandShellLauncher parses a bounded (<= 4 KiB) POSIX shell launcher script
+// containing strictly one non-empty, non-comment command line and returns its unambiguous
+// target executable command. Any multi-line script, conditional, variable expansion, pipeline,
+// redirection, env assignment, builtin, or shell sub-invocation returns ("", false).
+func parseSingleCommandShellLauncher(data []byte) (string, bool) {
+	if len(data) > maxShellLauncherBytes || bytes.IndexByte(data, 0) >= 0 {
+		return "", false
+	}
+	nl := bytes.IndexByte(data, '\n')
+	if nl < 0 {
+		return "", false
+	}
+	body := string(data[nl+1:])
+	var singleLine string
+	found := false
+	for _, rawLine := range strings.Split(body, "\n") {
+		line := strings.TrimSuffix(rawLine, "\r")
+		trimmed := strings.TrimLeft(line, " \t")
+		if trimmed == "" || trimmed[0] == '#' {
+			continue
+		}
+		if found {
+			return "", false
+		}
+		singleLine = trimmed
+		found = true
+	}
+	if !found {
+		return "", false
+	}
+
+	words, ok := tokenizeStrictShellLine(singleLine)
+	if !ok || len(words) == 0 {
+		return "", false
+	}
+	// Reject any leading VAR=VAL assignment word before the command.
+	if strings.Contains(words[0].text, "=") {
+		return "", false
+	}
+	if words[0].text == "exec" && !words[0].quoted {
+		words = words[1:]
+		if len(words) == 0 {
+			return "", false
+		}
+		if words[0].text == "--" && !words[0].quoted {
+			words = words[1:]
+			if len(words) == 0 {
+				return "", false
+			}
+		} else if strings.HasPrefix(words[0].text, "-") {
+			return "", false
+		}
+	}
+
+	cmd := words[0].text
+	if cmd == "" || strings.HasPrefix(cmd, "-") || strings.Contains(cmd, "=") || strings.Contains(cmd, "$") || isDisallowedShellLauncherCommand(cmd) {
+		return "", false
+	}
+	if filepath.Base(cmd) == "env" {
+		if cmd != "env" && !filepath.IsAbs(cmd) {
+			return "", false
+		}
+		if len(words) < 2 || words[1].text == "" || strings.HasPrefix(words[1].text, "-") || strings.Contains(words[1].text, "=") || strings.Contains(words[1].text, "$") {
+			return "", false
+		}
+		cmd = words[1].text
+		if filepath.Base(cmd) == "env" || isDisallowedShellLauncherCommand(cmd) {
+			return "", false
+		}
+	}
+	return cmd, true
+}
+
+func isAllowedShellShebangRest(rest string) bool {
+	switch rest {
+	case "", "-e", "--":
+		return true
 	default:
-		return qwenEnvEqualsReject, false
+		return false
+	}
+}
+
+// classifyLinuxExecutable performs pure-static, zero-exec, nonblocking libc classification
+// on a Linux executable or unambiguous launcher script. Never spawns subprocesses and never
+// blocks on FIFOs; returns qwenEnvEqualsUnknown on any opaque, conditional, or ambiguous target.
+func classifyLinuxExecutable(binPath, pathEnv string, depth int) qwenProcessEnvEqualsMode {
+	if depth > maxLinuxExecClassifyDepth || binPath == "" {
+		return qwenEnvEqualsUnknown
+	}
+	f, err := openExternalRegularFileNonBlockFollowingSymlinks(binPath)
+	if err != nil {
+		return qwenEnvEqualsUnknown
+	}
+	defer f.Close()
+
+	if ef, err := elf.NewFile(f); err == nil {
+		defer ef.Close()
+		return classifyOpenLinuxELF(ef, binPath)
 	}
 
-	qwenNodeEqualsProbeCacheMu.Lock()
-	if len(qwenNodeEqualsProbeCache) >= 64 {
-		clear(qwenNodeEqualsProbeCache)
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return qwenEnvEqualsUnknown
 	}
-	qwenNodeEqualsProbeCache[key] = mode
-	qwenNodeEqualsProbeCacheMu.Unlock()
-	return mode, true
+	data, err := io.ReadAll(io.LimitReader(f, maxShellLauncherBytes+1))
+	if err != nil || len(data) < 2 || data[0] != '#' || data[1] != '!' {
+		return qwenEnvEqualsUnknown
+	}
+
+	interp, rest, ok := parseShebangLine(data)
+	if !ok || !filepath.IsAbs(interp) {
+		return qwenEnvEqualsUnknown
+	}
+	base := filepath.Base(interp)
+
+	parseShellBody := func() qwenProcessEnvEqualsMode {
+		cmd, ok := parseSingleCommandShellLauncher(data)
+		if !ok {
+			return qwenEnvEqualsUnknown
+		}
+		var target string
+		if strings.Contains(cmd, "/") {
+			if !filepath.IsAbs(cmd) {
+				return qwenEnvEqualsUnknown
+			}
+			target = cmd
+		} else {
+			target = lookupExecInPATH(pathEnv, cmd)
+		}
+		if target == "" {
+			return qwenEnvEqualsUnknown
+		}
+		return classifyLinuxExecutable(target, pathEnv, depth+1)
+	}
+
+	switch {
+	case base == "env":
+		prog, trailing, ok := parseStrictEnvShebangTarget(rest)
+		if !ok {
+			return qwenEnvEqualsUnknown
+		}
+		progBase := filepath.Base(prog)
+		if isPOSIXShellName(progBase) {
+			if len(trailing) > 0 && !(len(trailing) == 1 && isAllowedShellShebangRest(trailing[0])) {
+				return qwenEnvEqualsUnknown
+			}
+			return parseShellBody()
+		}
+		if !isNodeBinaryName(progBase) {
+			return qwenEnvEqualsUnknown
+		}
+		var target string
+		if strings.Contains(prog, "/") {
+			if !filepath.IsAbs(prog) {
+				return qwenEnvEqualsUnknown
+			}
+			target = prog
+		} else {
+			target = lookupExecInPATH(pathEnv, prog)
+		}
+		if target == "" {
+			return qwenEnvEqualsUnknown
+		}
+		return classifyLinuxExecutable(target, pathEnv, depth+1)
+	case isNodeBinaryName(base):
+		return classifyLinuxExecutable(interp, pathEnv, depth+1)
+	case isPOSIXShellName(base):
+		if !isAllowedShellShebangRest(rest) {
+			return qwenEnvEqualsUnknown
+		}
+		return parseShellBody()
+	default:
+		return qwenEnvEqualsUnknown
+	}
 }
 
 // detectQwenProcessEnvEqualsMode determines how Qwen's active Node runtime handles '=' in
 // process.env lookup names (uv_os_getenv -> libc getenv) across Darwin, FreeBSD, Windows,
-// and Linux (glibc vs musl, including wrapped/patched runtimes). Never executes any file
-// located inside the benchmark workspace.
-func detectQwenProcessEnvEqualsMode(env map[string]string, absWS, realWS string) qwenProcessEnvEqualsMode {
+// and Linux (pure-static ELF + unambiguous single-command launcher classification). Never
+// spawns any subprocess and never blocks on FIFOs.
+func detectQwenProcessEnvEqualsMode(env map[string]string, _, _ string) qwenProcessEnvEqualsMode {
 	switch runtime.GOOS {
 	case "darwin":
 		return qwenEnvEqualsBaseKey
@@ -2784,88 +3039,13 @@ func detectQwenProcessEnvEqualsMode(env map[string]string, absWS, realWS string)
 		pathEnv = os.Getenv("PATH")
 	}
 
-	var nodePath string
 	if qwenPath := lookupExecInPATH(pathEnv, "qwen"); qwenPath != "" {
-		if mode, ok := classifyLinuxELFEqualsMode(qwenPath); ok {
-			return mode
-		}
-		if prefix, err := readRegularFilePrefix(qwenPath, 4096); err == nil {
-			if interp, rest, ok := parseShebangLine(prefix); ok {
-				base := filepath.Base(interp)
-				switch {
-				case base == "env":
-					if prog := parseEnvShebangTarget(rest); prog != "" {
-						progBase := filepath.Base(prog)
-						if progBase == "node" || progBase == "nodejs" {
-							if strings.ContainsRune(prog, '/') {
-								nodePath = prog
-							} else {
-								nodePath = lookupExecInPATH(pathEnv, prog)
-							}
-						}
-					}
-				case isNodeBinaryName(base):
-					nodePath = interp
-				case base == "sh" || base == "bash" || base == "dash" || base == "ash" || base == "zsh":
-					if strings.Contains(strings.ToLower(string(prefix)), "ld-musl") {
-						return qwenEnvEqualsReject
-					}
-					for _, line := range strings.Split(string(prefix), "\n") {
-						trimmed := strings.TrimSpace(line)
-						if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-							continue
-						}
-						for _, tok := range strings.FieldsFunc(trimmed, func(r rune) bool {
-							return unicode.IsSpace(r) || r == '"' || r == '\'' || r == '`' || r == ';' || r == '|' || r == '&' || r == '(' || r == ')' || r == '='
-						}) {
-							if !strings.ContainsRune(tok, '/') {
-								continue
-							}
-							tb := filepath.Base(tok)
-							if tb != "node" && tb != "nodejs" {
-								continue
-							}
-							if st, serr := os.Stat(tok); serr == nil && st.Mode().IsRegular() && st.Mode()&0o111 != 0 {
-								nodePath = tok
-								break
-							}
-						}
-						if nodePath != "" {
-							break
-						}
-					}
-				}
-			}
-		}
+		return classifyLinuxExecutable(qwenPath, pathEnv, 0)
 	}
-
-	if nodePath == "" {
-		nodePath = lookupExecInPATH(pathEnv, "node")
+	if nodePath := lookupExecInPATH(pathEnv, "node"); nodePath != "" {
+		return classifyLinuxExecutable(nodePath, pathEnv, 0)
 	}
-
-	if nodePath != "" {
-		if mode, ok := classifyLinuxELFEqualsMode(nodePath); ok {
-			return mode
-		}
-		if !isPathInsideWorkspace(nodePath, absWS, realWS) {
-			if mode, ok := probeNodeProcessEnvEqualsMode(nodePath, pathEnv); ok {
-				return mode
-			}
-		}
-		if prefix, err := readRegularFilePrefix(nodePath, 4096); err == nil {
-			if strings.Contains(strings.ToLower(string(prefix)), "ld-musl") {
-				return qwenEnvEqualsReject
-			}
-		}
-		return qwenEnvEqualsReject
-	}
-
-	for _, fallbackBin := range []string{"/usr/bin/env", "/bin/sh"} {
-		if mode, ok := classifyLinuxELFEqualsMode(fallbackBin); ok {
-			return mode
-		}
-	}
-	return qwenEnvEqualsReject
+	return qwenEnvEqualsUnknown
 }
 
 func memoizedQwenProcessEnvEqualsMode(env map[string]string, absWS, realWS string) func() qwenProcessEnvEqualsMode {
@@ -3128,17 +3308,19 @@ func loadQwenHomeEnvFallback(globalQwenDir string, bootEnv map[string]string) ma
 	return out
 }
 
-// resolveQwenEnvVarsWithEnvAndMode interpolates $VAR and ${VAR} references in a Qwen settings
-// string matching Qwen 0.29.5 resolveEnvVarsInString under Node 22: skipping protected session/
-// broker/daemon tokens (on both raw and resolved process-env base keys), checking homeEnv by exact
-// JS property name, checking bootEnv with Node 22 process.env read (getenv) semantics using the
-// lazily supplied libc '='-in-key mode (only invoked when the NUL-truncated varName contains '='),
-// and preserving unset placeholders verbatim.
-func resolveQwenEnvVarsWithEnvAndMode(s string, bootEnv, homeEnv map[string]string, getMode func() qwenProcessEnvEqualsMode) string {
+// resolveQwenEnvVarsWithEnvAndModeTracked interpolates $VAR and ${VAR} references in a Qwen
+// settings string matching Qwen 0.29.5 resolveEnvVarsInString under Node 22: skipping protected
+// session/broker/daemon tokens (on both raw and resolved process-env base keys), checking homeEnv
+// by exact JS property name, checking bootEnv with Node 22 process.env read (getenv) semantics
+// using the lazily supplied libc '='-in-key mode (only invoked when the NUL-truncated varName
+// contains '='), and preserving unset placeholders verbatim. Reports ambiguous=true iff mode is
+// qwenEnvEqualsUnknown and glibc vs musl would diverge on an interpolated reference.
+func resolveQwenEnvVarsWithEnvAndModeTracked(s string, bootEnv, homeEnv map[string]string, getMode func() qwenProcessEnvEqualsMode) (string, bool) {
 	if !strings.Contains(s, "$") {
-		return s
+		return s, false
 	}
-	return qwenEnvVarPattern.ReplaceAllStringFunc(s, func(match string) string {
+	ambiguous := false
+	resolved := qwenEnvVarPattern.ReplaceAllStringFunc(s, func(match string) string {
 		sub := qwenEnvVarPattern.FindStringSubmatch(match)
 		varName := sub[1]
 		if varName == "" {
@@ -3158,10 +3340,16 @@ func resolveQwenEnvVarsWithEnvAndMode(s string, bootEnv, homeEnv map[string]stri
 			}
 			if getMode != nil {
 				mode = getMode()
+			} else {
+				mode = qwenEnvEqualsUnknown
 			}
 		}
-		baseKey, val, ok := lookupNodeProcessEnvReadWithMode(bootEnv, varName, mode)
+		baseKey, val, ok, amb := lookupNodeProcessEnvReadWithMode(bootEnv, varName, mode)
 		if qwenProtectedEnvVars[strings.ToUpper(baseKey)] {
+			return match
+		}
+		if amb {
+			ambiguous = true
 			return match
 		}
 		if ok {
@@ -3169,6 +3357,12 @@ func resolveQwenEnvVarsWithEnvAndMode(s string, bootEnv, homeEnv map[string]stri
 		}
 		return match
 	})
+	return resolved, ambiguous
+}
+
+func resolveQwenEnvVarsWithEnvAndMode(s string, bootEnv, homeEnv map[string]string, getMode func() qwenProcessEnvEqualsMode) string {
+	resolved, _ := resolveQwenEnvVarsWithEnvAndModeTracked(s, bootEnv, homeEnv, getMode)
+	return resolved
 }
 
 // resolveQwenEnvVarsWithEnv interpolates $VAR and ${VAR} references using lazy runtime detection
@@ -6070,18 +6264,22 @@ func LoadEffectiveQwenSettingsInRoot(root *os.Root, workspaceDir string) (QwenSe
 		}
 	}
 
+	var (
+		ambiguousEnvRead   bool
+		wsAmbiguousEnvRead bool
+	)
 	getEqualsMode := memoizedQwenProcessEnvEqualsMode(procEnv, absWS, realWS)
 	if systemObj != nil {
-		systemObj = resolveEnvVarsInOrderedJSONValue(systemObj, bootEnv, homeEnvFallback, getEqualsMode).(*orderedJSONObj)
+		systemObj = resolveEnvVarsInOrderedJSONValue(systemObj, bootEnv, homeEnvFallback, getEqualsMode, &ambiguousEnvRead).(*orderedJSONObj)
 	}
 	if systemDefaultsObj != nil {
-		systemDefaultsObj = resolveEnvVarsInOrderedJSONValue(systemDefaultsObj, bootEnv, homeEnvFallback, getEqualsMode).(*orderedJSONObj)
+		systemDefaultsObj = resolveEnvVarsInOrderedJSONValue(systemDefaultsObj, bootEnv, homeEnvFallback, getEqualsMode, &ambiguousEnvRead).(*orderedJSONObj)
 	}
 	if userObj != nil {
-		userObj = resolveEnvVarsInOrderedJSONValue(userObj, bootEnv, homeEnvFallback, getEqualsMode).(*orderedJSONObj)
+		userObj = resolveEnvVarsInOrderedJSONValue(userObj, bootEnv, homeEnvFallback, getEqualsMode, &ambiguousEnvRead).(*orderedJSONObj)
 	}
 	if wsObj != nil {
-		wsObj = resolveEnvVarsInOrderedJSONValue(wsObj, bootEnv, homeEnvFallback, getEqualsMode).(*orderedJSONObj)
+		wsObj = resolveEnvVarsInOrderedJSONValue(wsObj, bootEnv, homeEnvFallback, getEqualsMode, &wsAmbiguousEnvRead).(*orderedJSONObj)
 	}
 
 	trustCheckObj := mergeOrderedJSONObjects(systemDefaultsObj, userObj, systemObj)
@@ -6106,6 +6304,9 @@ func LoadEffectiveQwenSettingsInRoot(root *os.Root, workspaceDir string) (QwenSe
 	var safeWorkspaceObj *orderedJSONObj
 	if workspaceActive && isTrusted && wsObj != nil {
 		safeWorkspaceObj = stripWorkspaceRestrictedJSON(wsObj)
+		if wsAmbiguousEnvRead {
+			ambiguousEnvRead = true
+		}
 	} else {
 		hasWS = false
 	}
@@ -6143,6 +6344,10 @@ func LoadEffectiveQwenSettingsInRoot(root *os.Root, workspaceDir string) (QwenSe
 	}
 	if overlayLoadErr != nil {
 		effective.LoadErr = errors.Join(effective.LoadErr, overlayLoadErr)
+		return effective, effective.LoadErr
+	}
+	if ambiguousEnvRead {
+		effective.LoadErr = errors.Join(effective.LoadErr, errors.New("qwen settings interpolation depends on ambiguous runtime libc getenv('=') behavior"))
 		return effective, effective.LoadErr
 	}
 
