@@ -3,7 +3,6 @@ package eval
 import (
 	"bytes"
 	"crypto/sha256"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -19,8 +18,7 @@ import (
 
 const (
 	starterUnmodifiedFailureReason = "starter scene unmodified (src/main.js matches starter template)"
-	maxStarterFileBytes            = 4 << 20  // 4 MiB cap for starter/workspace reads
-	maxNodeDiagnosticJSONBytes     = 32 << 20 // 32 MiB cap for Node/V8 diagnostic JSON inspection
+	maxStarterFileBytes            = 4 << 20 // 4 MiB cap for starter/workspace reads
 )
 
 func isStarterHarness(harness string) bool {
@@ -231,14 +229,6 @@ func isStarterGeneratedDiagnosticFile(rel, base string) bool {
 	if isNodeDefaultDiagnosticReportName(base) {
 		return true
 	}
-	if strings.HasPrefix(base, "isolate-") && strings.HasSuffix(base, "-v8.log") && len(base) > len("isolate-")+len("-v8.log") {
-		return true
-	}
-	if strings.HasPrefix(base, "node_trace.") && strings.HasSuffix(base, ".log") &&
-		len(base) > len("node_trace.")+len(".log") &&
-		isASCIIDigits(base[len("node_trace."):len(base)-len(".log")]) {
-		return true
-	}
 	if strings.Contains(rel, "/") {
 		return false
 	}
@@ -246,220 +236,6 @@ func isStarterGeneratedDiagnosticFile(rel, base string) bool {
 		strings.HasPrefix(base, "yarn-debug.log") ||
 		strings.HasPrefix(base, "yarn-error.log") ||
 		strings.HasPrefix(base, "pnpm-debug.log")
-}
-
-var (
-	v8CPUProfileTopKeys = map[string]bool{
-		"nodes":      true,
-		"startTime":  true,
-		"endTime":    true,
-		"samples":    true,
-		"timeDeltas": true,
-	}
-	v8SamplingHeapProfileTopKeys = map[string]bool{
-		"head":    true,
-		"samples": true,
-	}
-	nodeTraceEventsTopKeys = map[string]bool{
-		"traceEvents": true,
-		"metadata":    true,
-	}
-	nodeDiagnosticReportTopKeys = map[string]bool{
-		"header":                true,
-		"javascriptStack":       true,
-		"javascriptHeap":        true,
-		"nativeStack":           true,
-		"resourceUsage":         true,
-		"uvthreadResourceUsage": true,
-		"libuv":                 true,
-		"workers":               true,
-		"environmentVariables":  true,
-		"userLimits":            true,
-		"sharedObjects":         true,
-	}
-	v8HeapSnapshotTopKeys = map[string]bool{
-		"snapshot":             true,
-		"nodes":                true,
-		"edges":                true,
-		"trace_function_infos": true,
-		"trace_tree":           true,
-		"samples":              true,
-		"locations":            true,
-		"strings":              true,
-	}
-)
-
-func allJSONKeysIn(m map[string]json.RawMessage, allowed map[string]bool) bool {
-	if len(m) == 0 {
-		return false
-	}
-	for k := range m {
-		if !allowed[k] {
-			return false
-		}
-	}
-	return true
-}
-
-func isJSONNumber(raw json.RawMessage) bool {
-	b := bytes.TrimSpace(raw)
-	if len(b) == 0 || (b[0] != '-' && (b[0] < '0' || b[0] > '9')) {
-		return false
-	}
-	var v float64
-	return json.Unmarshal(b, &v) == nil
-}
-
-func isJSONString(raw json.RawMessage) bool {
-	b := bytes.TrimSpace(raw)
-	if len(b) < 2 || b[0] != '"' {
-		return false
-	}
-	var s string
-	return json.Unmarshal(b, &s) == nil
-}
-
-func isJSONArray(raw json.RawMessage) bool {
-	b := bytes.TrimSpace(raw)
-	return len(b) >= 2 && b[0] == '['
-}
-
-func isJSONObject(raw json.RawMessage) bool {
-	b := bytes.TrimSpace(raw)
-	return len(b) >= 2 && b[0] == '{'
-}
-
-func parseJSONObject(raw json.RawMessage) (map[string]json.RawMessage, bool) {
-	if !isJSONObject(raw) {
-		return nil, false
-	}
-	var m map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &m); err != nil || m == nil {
-		return nil, false
-	}
-	return m, true
-}
-
-func parseJSONArray(raw json.RawMessage) ([]json.RawMessage, bool) {
-	if !isJSONArray(raw) {
-		return nil, false
-	}
-	var arr []json.RawMessage
-	if err := json.Unmarshal(raw, &arr); err != nil {
-		return nil, false
-	}
-	return arr, true
-}
-
-func isV8CallFrameObject(raw json.RawMessage) bool {
-	cf, ok := parseJSONObject(raw)
-	if !ok {
-		return false
-	}
-	return isJSONString(cf["functionName"]) &&
-		isJSONString(cf["scriptId"]) &&
-		isJSONString(cf["url"])
-}
-
-func isNodeDiagnosticJSONBytes(raw []byte) bool {
-	b := bytes.TrimSpace(raw)
-	if len(b) < 2 || b[0] != '{' {
-		return false
-	}
-	var top map[string]json.RawMessage
-	if err := json.Unmarshal(b, &top); err != nil || len(top) == 0 {
-		return false
-	}
-
-	// 1. V8 CPU Profile (--cpu-prof --cpu-prof-name=<any.json>)
-	if allJSONKeysIn(top, v8CPUProfileTopKeys) {
-		if nodesRaw, hasNodes := top["nodes"]; hasNodes {
-			if startRaw, hasStart := top["startTime"]; hasStart && isJSONNumber(startRaw) {
-				if endRaw, hasEnd := top["endTime"]; hasEnd && isJSONNumber(endRaw) {
-					if samplesRaw, hasSamples := top["samples"]; hasSamples && !isJSONArray(samplesRaw) {
-						return false
-					}
-					if deltasRaw, hasDeltas := top["timeDeltas"]; hasDeltas && !isJSONArray(deltasRaw) {
-						return false
-					}
-					if nodes, ok := parseJSONArray(nodesRaw); ok && len(nodes) > 0 {
-						if first, ok := parseJSONObject(nodes[0]); ok &&
-							isJSONNumber(first["id"]) &&
-							isV8CallFrameObject(first["callFrame"]) {
-							return true
-						}
-					}
-				}
-			}
-		}
-	}
-
-	// 2. V8 Sampling Heap Profile (--heap-prof --heap-prof-name=<any.json>)
-	if allJSONKeysIn(top, v8SamplingHeapProfileTopKeys) {
-		if headRaw, hasHead := top["head"]; hasHead {
-			if samplesRaw, hasSamples := top["samples"]; hasSamples && isJSONArray(samplesRaw) {
-				if head, ok := parseJSONObject(headRaw); ok &&
-					isV8CallFrameObject(head["callFrame"]) &&
-					isJSONNumber(head["selfSize"]) &&
-					isJSONNumber(head["id"]) &&
-					isJSONArray(head["children"]) {
-					return true
-				}
-			}
-		}
-	}
-
-	// 3. Node Trace Events (--trace-event-categories / --trace-events-enabled + --trace-event-file-pattern=<any.json>)
-	if allJSONKeysIn(top, nodeTraceEventsTopKeys) {
-		if metaRaw, hasMeta := top["metadata"]; hasMeta && !isJSONObject(metaRaw) {
-			return false
-		}
-		if eventsRaw, hasEvents := top["traceEvents"]; hasEvents {
-			if events, ok := parseJSONArray(eventsRaw); ok {
-				if len(events) == 0 {
-					return true
-				}
-				if first, ok := parseJSONObject(events[0]); ok &&
-					isJSONNumber(first["pid"]) &&
-					isJSONNumber(first["tid"]) &&
-					isJSONNumber(first["ts"]) &&
-					isJSONString(first["ph"]) &&
-					isJSONString(first["cat"]) &&
-					isJSONString(first["name"]) {
-					return true
-				}
-			}
-		}
-	}
-
-	// 4. Node Diagnostic Report (--report-filename=<any.json>)
-	if allJSONKeysIn(top, nodeDiagnosticReportTopKeys) {
-		if headerRaw, hasHeader := top["header"]; hasHeader {
-			if header, ok := parseJSONObject(headerRaw); ok &&
-				isJSONNumber(header["reportVersion"]) &&
-				isJSONString(header["event"]) &&
-				isJSONString(header["nodejsVersion"]) {
-				return true
-			}
-		}
-	}
-
-	// 5. V8 Heap Snapshot (--heapsnapshot-*)
-	if allJSONKeysIn(top, v8HeapSnapshotTopKeys) {
-		if snapRaw, hasSnap := top["snapshot"]; hasSnap &&
-			isJSONArray(top["nodes"]) &&
-			isJSONArray(top["edges"]) &&
-			isJSONArray(top["strings"]) {
-			if snap, ok := parseJSONObject(snapRaw); ok &&
-				isJSONObject(snap["meta"]) &&
-				isJSONNumber(snap["node_count"]) &&
-				isJSONNumber(snap["edge_count"]) {
-				return true
-			}
-		}
-	}
-
-	return false
 }
 
 // isSceneSourceOrAssetExt reports whether name has a known first-party scene code, markup,
@@ -475,12 +251,13 @@ func isSceneSourceOrAssetExt(name string) bool {
 	}
 }
 
-// isNodeDiagnosticJSONInRoot safely opens a regular non-symlink file inside cur using a
+// isNodeDiagnosticArtifactInRoot safely opens a regular non-symlink file inside cur using a
 // nonblocking no-follow open, re-validates regular-file + inode identity to prevent TOCTOU
-// swaps, peeks the first 64 bytes for a JSON object prefix, reads bounded bytes, and reports
-// whether its content strictly matches a Node v22 / V8 diagnostic JSON schema.
-func isNodeDiagnosticJSONInRoot(cur *os.Root, name string, st os.FileInfo) bool {
-	if cur == nil || st == nil || st.Size() <= 2 || st.Size() > maxNodeDiagnosticJSONBytes {
+// swaps, peeks the first 64 bytes for either a JSON object prefix or a V8 `--prof` log header
+// (`v8-version,`), reads bounded bytes, and reports whether its content strictly matches a
+// Node v22 / V8 diagnostic JSON schema or V8 `--prof` CSV tick log format.
+func isNodeDiagnosticArtifactInRoot(cur *os.Root, name string, st os.FileInfo) bool {
+	if cur == nil || st == nil || st.Size() <= 2 || st.Size() > harness.MaxNodeDiagnosticBytes {
 		return false
 	}
 	f, fst, _, err := tasks.OpenRegularFileNonBlockInRoot(cur, name)
@@ -491,7 +268,7 @@ func isNodeDiagnosticJSONInRoot(cur *os.Root, name string, st os.FileInfo) bool 
 	if !fst.Mode().IsRegular() || !os.SameFile(st, fst) {
 		return false
 	}
-	if fst.Size() <= 2 || fst.Size() > maxNodeDiagnosticJSONBytes {
+	if fst.Size() <= 2 || fst.Size() > harness.MaxNodeDiagnosticBytes {
 		return false
 	}
 
@@ -501,6 +278,14 @@ func isNodeDiagnosticJSONInRoot(cur *os.Root, name string, st os.FileInfo) bool 
 		return false
 	}
 	head := peek[:n]
+	if bytes.HasPrefix(head, []byte("v8-version,")) {
+		if errors.Is(rerr, io.EOF) || errors.Is(rerr, io.ErrUnexpectedEOF) {
+			return harness.IsValidV8ProfileLogReader(bytes.NewReader(head))
+		}
+		remainingLimit := int64(harness.MaxNodeDiagnosticBytes) - int64(len(head)) + 1
+		return harness.IsValidV8ProfileLogReader(io.MultiReader(bytes.NewReader(head), io.LimitReader(f, remainingLimit)))
+	}
+
 	firstNonWS := byte(0)
 	for _, b := range head {
 		if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
@@ -513,29 +298,29 @@ func isNodeDiagnosticJSONInRoot(cur *os.Root, name string, st os.FileInfo) bool 
 		return false
 	}
 	if errors.Is(rerr, io.EOF) || errors.Is(rerr, io.ErrUnexpectedEOF) {
-		return isNodeDiagnosticJSONBytes(head)
+		return harness.IsAnyNodeDiagnosticJSON(head)
 	}
 
-	remainingLimit := int64(maxNodeDiagnosticJSONBytes) - int64(n) + 1
+	remainingLimit := int64(harness.MaxNodeDiagnosticBytes) - int64(n) + 1
 	rest, rerr := io.ReadAll(io.LimitReader(f, remainingLimit))
 	if rerr != nil {
 		return false
 	}
-	if n+len(rest) > maxNodeDiagnosticJSONBytes {
+	if n+len(rest) > harness.MaxNodeDiagnosticBytes {
 		return false
 	}
 	data := make([]byte, 0, n+len(rest))
 	data = append(data, head...)
 	data = append(data, rest...)
-	return isNodeDiagnosticJSONBytes(data)
+	return harness.IsAnyNodeDiagnosticJSON(data)
 }
 
 // workspaceHasAddedSceneFile walks cur using pure directory listings and Lstat (never following
 // symlinks and never opening non-regular files, so FIFOs cannot block) to report whether any
 // non-excluded file or special entry exists outside hasStarterFile. Regular non-symlink
 // non-protected files without first-party scene source/asset extensions whose contents strictly
-// match a Node v22 / V8 diagnostic JSON schema are discounted independently of launcher
-// complexity via nonblocking open + bounded read.
+// match a Node v22 / V8 diagnostic JSON schema or V8 `--prof` log format are discounted
+// independently of launcher complexity via nonblocking open + bounded read.
 func workspaceHasAddedSceneFile(cur *os.Root, relDir string, isExcluded func(rel, base string) bool) (bool, error) {
 	df, err := cur.Open(".")
 	if err != nil {
@@ -589,7 +374,7 @@ func workspaceHasAddedSceneFile(cur *os.Root, relDir string, isExcluded func(rel
 		if st.Mode()&os.ModeSymlink == 0 && st.Mode().IsRegular() &&
 			!runstore.IsProtectedCoreStarterPath(rel) &&
 			!isSceneSourceOrAssetExt(name) {
-			if isNodeDiagnosticJSONInRoot(cur, name, st) {
+			if isNodeDiagnosticArtifactInRoot(cur, name, st) {
 				continue
 			}
 		}

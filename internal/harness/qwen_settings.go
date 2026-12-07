@@ -1,6 +1,7 @@
 package harness
 
 import (
+	"bufio"
 	"bytes"
 	"debug/elf"
 	"encoding/json"
@@ -3038,6 +3039,7 @@ var qwenSafeNodeV8BoolOpts = map[string]bool{
 	"--huge-max-old-generation-size":          true,
 	"--abort-on-uncaught-exception":           true,
 	"--prof":                                  true,
+	"--logfile-per-isolate":                   true,
 	"--interpreted-frames-native-stack":       true,
 }
 
@@ -3103,6 +3105,7 @@ func resolveNodeBoolOpt(normOpt string) (canonKey string, setVal bool, isV8 bool
 			qwenSafeNodeOptionalEqOpts[pos] ||
 			qwenSafeNodeOneArgOpts[pos] ||
 			qwenSafeNodeEqualsOnlyOpts[pos] ||
+			qwenSafeNodeV8StringEqualsOnlyOpts[pos] ||
 			qwenNodeNonExecNonBoolOpts[pos] {
 			return "", false, false, false, true, true
 		}
@@ -3158,6 +3161,8 @@ var qwenNodeDisallowedInNodeOptions = map[string]bool{
 	"-p":                                        true,
 	"--print":                                   true,
 	"--prof":                                    true,
+	"--logfile":                                 true,
+	"--logfile-per-isolate":                     true,
 	"--expose-wasm":                             true,
 	"--test":                                    true,
 	"--watch":                                   true,
@@ -3175,6 +3180,14 @@ var qwenNodeDisallowedInNodeOptions = map[string]bool{
 var qwenSafeNodeEqualsOnlyOpts = map[string]bool{
 	"--max-old-space-size":  true,
 	"--max-semi-space-size": true,
+}
+
+// Known safe Node v22 V8 string flags that accept `--opt=<val>` (including empty `--opt=`) on CLI,
+// are disallowed in NODE_OPTIONS (exit 9), reject `--no-*`/`--no*` negations (exit 9), and are
+// NOT 1-arg Node options (bare `--logfile` without `=` does not consume the next CLI arg as a
+// Node option value).
+var qwenSafeNodeV8StringEqualsOnlyOpts = map[string]bool{
+	"--logfile": true,
 }
 
 // isValidV8SizeTFlagValue matches V8 flags.cc TryParseUnsigned for size_t flags
@@ -4057,6 +4070,11 @@ func (s *nodeOptionEvalState) parseStageWords(args []strictShellWord, inNodeOpti
 				i++
 				continue
 			}
+			if qwenSafeNodeV8StringEqualsOnlyOpts[normOpt] {
+				s.recordScalar(normOpt, val, true)
+				i++
+				continue
+			}
 			if qwenSafeNodeOptionalEqOpts[normOpt] {
 				if val == "" || !isValidNodeInspectorHostPort(val) {
 					return "", false, nodeArgsNonExec
@@ -4077,12 +4095,12 @@ func (s *nodeOptionEvalState) parseStageWords(args []strictShellWord, inNodeOpti
 			}
 			if strings.HasPrefix(normOpt, "--no-") {
 				baseOpt := "--" + strings.TrimPrefix(normOpt, "--no-")
-				if qwenSafeNodeOptionalEqOpts[baseOpt] || qwenSafeNodeOneArgOpts[baseOpt] || qwenSafeNodeEqualsOnlyOpts[baseOpt] {
+				if qwenSafeNodeOptionalEqOpts[baseOpt] || qwenSafeNodeOneArgOpts[baseOpt] || qwenSafeNodeEqualsOnlyOpts[baseOpt] || qwenSafeNodeV8StringEqualsOnlyOpts[baseOpt] {
 					return "", false, nodeArgsNonExec
 				}
 				if strings.HasPrefix(baseOpt, "--no-") {
 					innerOpt := "--" + strings.TrimPrefix(baseOpt, "--no-")
-					if qwenSafeNodeOptionalEqOpts[innerOpt] || qwenSafeNodeOneArgOpts[innerOpt] || qwenSafeNodeEqualsOnlyOpts[innerOpt] {
+					if qwenSafeNodeOptionalEqOpts[innerOpt] || qwenSafeNodeOneArgOpts[innerOpt] || qwenSafeNodeEqualsOnlyOpts[innerOpt] || qwenSafeNodeV8StringEqualsOnlyOpts[innerOpt] {
 						return "", false, nodeArgsNonExec
 					}
 				}
@@ -4131,12 +4149,12 @@ func (s *nodeOptionEvalState) parseStageWords(args []strictShellWord, inNodeOpti
 				i++
 				continue
 			}
-			if qwenSafeNodeOneArgOpts[baseOpt] || qwenSafeNodeEqualsOnlyOpts[baseOpt] {
+			if qwenSafeNodeOneArgOpts[baseOpt] || qwenSafeNodeEqualsOnlyOpts[baseOpt] || qwenSafeNodeV8StringEqualsOnlyOpts[baseOpt] {
 				return "", false, nodeArgsNonExec
 			}
 			if strings.HasPrefix(baseOpt, "--no-") {
 				innerOpt := "--" + strings.TrimPrefix(baseOpt, "--no-")
-				if qwenSafeNodeOptionalEqOpts[innerOpt] || qwenSafeNodeOneArgOpts[innerOpt] || qwenSafeNodeEqualsOnlyOpts[innerOpt] {
+				if qwenSafeNodeOptionalEqOpts[innerOpt] || qwenSafeNodeOneArgOpts[innerOpt] || qwenSafeNodeEqualsOnlyOpts[innerOpt] || qwenSafeNodeV8StringEqualsOnlyOpts[innerOpt] {
 					return "", false, nodeArgsNonExec
 				}
 			}
@@ -4630,9 +4648,10 @@ func isPOSIXShellVarName(s string) bool {
 }
 
 // splitDiagnosticShellLogicalLines splits a POSIX shell script body into non-empty logical
-// command lines for diagnostic output path extraction, joining POSIX backslash-newline line
-// continuations (`\` followed by `\n` or `\r\n`) outside single quotes and outside `#` comments
-// (including inside double quotes), while preserving single-quoted regions and `#` comments.
+// command lines for diagnostic output path extraction, joining POSIX backslash-LF line
+// continuations (`\` immediately followed by `\n`) outside single quotes and outside `#`
+// comments (including inside double quotes), while preserving single-quoted regions, `#`
+// comments, and literal `\` followed by `\r\n` (which POSIX `/bin/sh` does NOT collapse).
 func splitDiagnosticShellLogicalLines(body string) ([]string, bool) {
 	var (
 		lines       []string
@@ -4643,7 +4662,7 @@ func splitDiagnosticShellLogicalLines(body string) ([]string, bool) {
 		atWordStart = true
 	)
 	flushLine := func() {
-		line := strings.TrimSuffix(cur.String(), "\r")
+		line := cur.String()
 		cur.Reset()
 		trimmed := strings.TrimLeft(line, " \t")
 		if trimmed != "" {
@@ -4677,10 +4696,6 @@ func splitDiagnosticShellLogicalLines(body string) ([]string, bool) {
 					i += 2
 					continue
 				}
-				if i+2 < n && body[i+1] == '\r' && body[i+2] == '\n' {
-					i += 3
-					continue
-				}
 				if i+1 < n {
 					cur.WriteByte('\\')
 					cur.WriteByte(body[i+1])
@@ -4700,10 +4715,6 @@ func splitDiagnosticShellLogicalLines(body string) ([]string, bool) {
 		if ch == '\\' {
 			if i+1 < n && body[i+1] == '\n' {
 				i += 2
-				continue
-			}
-			if i+2 < n && body[i+1] == '\r' && body[i+2] == '\n' {
-				i += 3
 				continue
 			}
 			if i+1 < n {
@@ -4744,7 +4755,7 @@ func splitDiagnosticShellLogicalLines(body string) ([]string, bool) {
 		}
 		if ch == ' ' || ch == '\t' {
 			atWordStart = true
-		} else if ch != '\r' {
+		} else {
 			atWordStart = false
 		}
 		cur.WriteByte(ch)
@@ -5284,6 +5295,638 @@ func collectQwenLauncherNodeOptionStateFromPath(binPath, pathEnv, nodeOpts strin
 	}
 }
 
+// MaxNodeDiagnosticBytes caps bounded reads when validating Node/V8 diagnostic output content.
+const MaxNodeDiagnosticBytes = 32 << 20 // 32 MiB
+
+// NodeDiagnosticKind identifies the exact Node/V8 diagnostic artifact format expected at a
+// configured output path or pattern.
+type NodeDiagnosticKind string
+
+const (
+	NodeDiagCPUProfile   NodeDiagnosticKind = "cpu-profile"
+	NodeDiagHeapProfile  NodeDiagnosticKind = "heap-profile"
+	NodeDiagTraceEvents  NodeDiagnosticKind = "trace-events"
+	NodeDiagReport       NodeDiagnosticKind = "report"
+	NodeDiagV8ProfLog    NodeDiagnosticKind = "v8-prof-log"
+	NodeDiagTLSKeylog    NodeDiagnosticKind = "tls-keylog"
+	NodeDiagWarnings     NodeDiagnosticKind = "warnings"
+	NodeDiagLocalStorage NodeDiagnosticKind = "localstorage"
+)
+
+// NodeDiagnosticOutput describes a workspace-relative Node/V8 diagnostic output target
+// extracted from NODE_OPTIONS and the active `qwen` launcher.
+type NodeDiagnosticOutput struct {
+	RelPath   string
+	Kind      NodeDiagnosticKind
+	IsPattern bool
+}
+
+var (
+	v8CPUProfileTopKeys = map[string]bool{
+		"nodes":      true,
+		"startTime":  true,
+		"endTime":    true,
+		"samples":    true,
+		"timeDeltas": true,
+	}
+	v8SamplingHeapProfileTopKeys = map[string]bool{
+		"head":    true,
+		"samples": true,
+	}
+	nodeTraceEventsTopKeys = map[string]bool{
+		"traceEvents": true,
+		"metadata":    true,
+	}
+	nodeDiagnosticReportTopKeys = map[string]bool{
+		"header":                true,
+		"javascriptStack":       true,
+		"javascriptHeap":        true,
+		"nativeStack":           true,
+		"resourceUsage":         true,
+		"uvthreadResourceUsage": true,
+		"libuv":                 true,
+		"workers":               true,
+		"environmentVariables":  true,
+		"userLimits":            true,
+		"sharedObjects":         true,
+	}
+	v8HeapSnapshotTopKeys = map[string]bool{
+		"snapshot":             true,
+		"nodes":                true,
+		"edges":                true,
+		"trace_function_infos": true,
+		"trace_tree":           true,
+		"samples":              true,
+		"locations":            true,
+		"strings":              true,
+	}
+	v8ProfileLogAllowedPrefixes = []string{
+		"shared-library,",
+		"code-creation,",
+		"code-move,",
+		"code-delete,",
+		"code-source-info,",
+		"code-disassemble,",
+		"code-deopt,",
+		"sfi-move,",
+		"tick,",
+		"profiler,",
+		"heap-capacity,",
+		"heap-available,",
+		"new,",
+		"delete,",
+		"script-source,",
+		"script-details,",
+		"function,",
+		"timer-event",
+		"current-time,",
+		"active-runtime-timer,",
+		"cpp,",
+		"map-",
+		"ic-",
+		"property-",
+		"v8-version,",
+		"v8-platform,",
+		"distortion,",
+		"repeat,",
+		"feedback-vector,",
+		"wasm-",
+		"regexp-",
+		"script,",
+		"heap-sample-",
+	}
+	v8ProfileLogRuntimePrefixes = []string{
+		"shared-library,",
+		"code-creation,",
+		"tick,",
+		"profiler,",
+		"new,",
+		"delete,",
+	}
+	nssTLSKeylogLabels = map[string]bool{
+		"CLIENT_RANDOM":                   true,
+		"CLIENT_HANDSHAKE_TRAFFIC_SECRET": true,
+		"SERVER_HANDSHAKE_TRAFFIC_SECRET": true,
+		"CLIENT_TRAFFIC_SECRET_0":         true,
+		"SERVER_TRAFFIC_SECRET_0":         true,
+		"EXPORTER_SECRET":                 true,
+		"EARLY_EXPORTER_SECRET":           true,
+		"CLIENT_EARLY_TRAFFIC_SECRET":     true,
+	}
+)
+
+func allDiagJSONKeysIn(m map[string]json.RawMessage, allowed map[string]bool) bool {
+	if len(m) == 0 {
+		return false
+	}
+	for k := range m {
+		if !allowed[k] {
+			return false
+		}
+	}
+	return true
+}
+
+func isDiagJSONNumber(raw json.RawMessage) bool {
+	b := bytes.TrimSpace(raw)
+	if len(b) == 0 || (b[0] != '-' && (b[0] < '0' || b[0] > '9')) {
+		return false
+	}
+	var v float64
+	return json.Unmarshal(b, &v) == nil
+}
+
+func isDiagJSONString(raw json.RawMessage) bool {
+	b := bytes.TrimSpace(raw)
+	if len(b) < 2 || b[0] != '"' {
+		return false
+	}
+	var s string
+	return json.Unmarshal(b, &s) == nil
+}
+
+func isDiagJSONArray(raw json.RawMessage) bool {
+	b := bytes.TrimSpace(raw)
+	return len(b) >= 2 && b[0] == '['
+}
+
+func isDiagJSONObject(raw json.RawMessage) bool {
+	b := bytes.TrimSpace(raw)
+	return len(b) >= 2 && b[0] == '{'
+}
+
+func parseDiagJSONObject(raw json.RawMessage) (map[string]json.RawMessage, bool) {
+	if !isDiagJSONObject(raw) {
+		return nil, false
+	}
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &m); err != nil || m == nil {
+		return nil, false
+	}
+	return m, true
+}
+
+func parseDiagJSONArray(raw json.RawMessage) ([]json.RawMessage, bool) {
+	if !isDiagJSONArray(raw) {
+		return nil, false
+	}
+	var arr []json.RawMessage
+	if err := json.Unmarshal(raw, &arr); err != nil {
+		return nil, false
+	}
+	return arr, true
+}
+
+func isDiagV8CallFrameObject(raw json.RawMessage) bool {
+	cf, ok := parseDiagJSONObject(raw)
+	if !ok {
+		return false
+	}
+	return isDiagJSONString(cf["functionName"]) &&
+		isDiagJSONString(cf["scriptId"]) &&
+		isDiagJSONString(cf["url"])
+}
+
+func parseDiagTopJSONObject(raw []byte) (map[string]json.RawMessage, bool) {
+	b := bytes.TrimSpace(raw)
+	if len(b) < 2 || b[0] != '{' {
+		return nil, false
+	}
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(b, &top); err != nil || len(top) == 0 {
+		return nil, false
+	}
+	return top, true
+}
+
+func isV8CPUProfileTopJSON(top map[string]json.RawMessage) bool {
+	if !allDiagJSONKeysIn(top, v8CPUProfileTopKeys) {
+		return false
+	}
+	nodesRaw, hasNodes := top["nodes"]
+	startRaw, hasStart := top["startTime"]
+	endRaw, hasEnd := top["endTime"]
+	if !hasNodes || !hasStart || !hasEnd || !isDiagJSONNumber(startRaw) || !isDiagJSONNumber(endRaw) {
+		return false
+	}
+	if samplesRaw, hasSamples := top["samples"]; hasSamples && !isDiagJSONArray(samplesRaw) {
+		return false
+	}
+	if deltasRaw, hasDeltas := top["timeDeltas"]; hasDeltas && !isDiagJSONArray(deltasRaw) {
+		return false
+	}
+	nodes, ok := parseDiagJSONArray(nodesRaw)
+	if !ok || len(nodes) == 0 {
+		return false
+	}
+	first, ok := parseDiagJSONObject(nodes[0])
+	return ok && isDiagJSONNumber(first["id"]) && isDiagV8CallFrameObject(first["callFrame"])
+}
+
+func isV8SamplingHeapProfileTopJSON(top map[string]json.RawMessage) bool {
+	if !allDiagJSONKeysIn(top, v8SamplingHeapProfileTopKeys) {
+		return false
+	}
+	headRaw, hasHead := top["head"]
+	samplesRaw, hasSamples := top["samples"]
+	if !hasHead || !hasSamples || !isDiagJSONArray(samplesRaw) {
+		return false
+	}
+	head, ok := parseDiagJSONObject(headRaw)
+	return ok &&
+		isDiagV8CallFrameObject(head["callFrame"]) &&
+		isDiagJSONNumber(head["selfSize"]) &&
+		isDiagJSONNumber(head["id"]) &&
+		isDiagJSONArray(head["children"])
+}
+
+func isNodeTraceEventsTopJSON(top map[string]json.RawMessage) bool {
+	if !allDiagJSONKeysIn(top, nodeTraceEventsTopKeys) {
+		return false
+	}
+	if metaRaw, hasMeta := top["metadata"]; hasMeta && !isDiagJSONObject(metaRaw) {
+		return false
+	}
+	eventsRaw, hasEvents := top["traceEvents"]
+	if !hasEvents {
+		return false
+	}
+	events, ok := parseDiagJSONArray(eventsRaw)
+	if !ok {
+		return false
+	}
+	if len(events) == 0 {
+		return true
+	}
+	first, ok := parseDiagJSONObject(events[0])
+	return ok &&
+		isDiagJSONNumber(first["pid"]) &&
+		isDiagJSONNumber(first["tid"]) &&
+		isDiagJSONNumber(first["ts"]) &&
+		isDiagJSONString(first["ph"]) &&
+		isDiagJSONString(first["cat"]) &&
+		isDiagJSONString(first["name"])
+}
+
+func isNodeDiagnosticReportTopJSON(top map[string]json.RawMessage) bool {
+	if !allDiagJSONKeysIn(top, nodeDiagnosticReportTopKeys) {
+		return false
+	}
+	headerRaw, hasHeader := top["header"]
+	if !hasHeader {
+		return false
+	}
+	header, ok := parseDiagJSONObject(headerRaw)
+	return ok &&
+		isDiagJSONNumber(header["reportVersion"]) &&
+		isDiagJSONString(header["event"]) &&
+		isDiagJSONString(header["nodejsVersion"])
+}
+
+func isV8HeapSnapshotTopJSON(top map[string]json.RawMessage) bool {
+	if !allDiagJSONKeysIn(top, v8HeapSnapshotTopKeys) {
+		return false
+	}
+	snapRaw, hasSnap := top["snapshot"]
+	if !hasSnap || !isDiagJSONArray(top["nodes"]) || !isDiagJSONArray(top["edges"]) || !isDiagJSONArray(top["strings"]) {
+		return false
+	}
+	snap, ok := parseDiagJSONObject(snapRaw)
+	return ok &&
+		isDiagJSONObject(snap["meta"]) &&
+		isDiagJSONNumber(snap["node_count"]) &&
+		isDiagJSONNumber(snap["edge_count"])
+}
+
+// IsAnyNodeDiagnosticJSON reports whether data strictly matches one of the 5 Node v22 / V8
+// diagnostic JSON schemas: CpuProfile, SamplingHeapProfile, TraceEvents, DiagnosticReport,
+// or HeapSnapshot.
+func IsAnyNodeDiagnosticJSON(data []byte) bool {
+	top, ok := parseDiagTopJSONObject(data)
+	if !ok {
+		return false
+	}
+	return isV8CPUProfileTopJSON(top) ||
+		isV8SamplingHeapProfileTopJSON(top) ||
+		isNodeTraceEventsTopJSON(top) ||
+		isNodeDiagnosticReportTopJSON(top) ||
+		isV8HeapSnapshotTopJSON(top)
+}
+
+func isAllASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isAllASCIIHex(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+func hasASCIIControlOrNUL(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func isValidV8VersionLine(line string) bool {
+	if !strings.HasPrefix(line, "v8-version,") {
+		return false
+	}
+	fields := strings.Split(line, ",")
+	if len(fields) != 7 {
+		return false
+	}
+	if fields[0] != "v8-version" {
+		return false
+	}
+	if !isAllASCIIDigits(fields[1]) || !isAllASCIIDigits(fields[2]) ||
+		!isAllASCIIDigits(fields[3]) || !isAllASCIIDigits(fields[4]) {
+		return false
+	}
+	if hasASCIIControlOrNUL(fields[5]) {
+		return false
+	}
+	return fields[6] == "0" || fields[6] == "1"
+}
+
+func isValidV8PlatformLine(line string) bool {
+	if !strings.HasPrefix(line, "v8-platform,") {
+		return false
+	}
+	fields := strings.Split(line, ",")
+	if len(fields) != 3 {
+		return false
+	}
+	return fields[0] == "v8-platform" &&
+		fields[1] != "" && !hasASCIIControlOrNUL(fields[1]) &&
+		fields[2] != "" && !hasASCIIControlOrNUL(fields[2])
+}
+
+func isRecognizedV8ProfileLogPrefix(prefix string, truncated bool) (valid bool, isRuntime bool) {
+	if strings.IndexByte(prefix, 0) >= 0 {
+		return false, false
+	}
+	if !truncated && prefix == "shared-library-end" {
+		return true, false
+	}
+	matched := false
+	for _, p := range v8ProfileLogAllowedPrefixes {
+		if strings.HasPrefix(prefix, p) {
+			matched = true
+			break
+		}
+	}
+	if !matched {
+		return false, false
+	}
+	for _, rp := range v8ProfileLogRuntimePrefixes {
+		if strings.HasPrefix(prefix, rp) {
+			return true, true
+		}
+	}
+	return true, false
+}
+
+// IsValidV8ProfileLogReader validates a V8 `--prof` CSV tick log stream (matching Node v22 /
+// V8 `v8/src/logging/log.cc`) within a 32 MiB cap without requiring huge buffers for long
+// `script-source,` lines. Line 1 must be `v8-version,...`, line 2 must be `v8-platform,...`,
+// every remaining non-empty line must start with a recognized V8 log event prefix (or exact
+// `shared-library-end`), and at least one runtime record (`shared-library,`, `code-creation,`,
+// `tick,`, `profiler,`, `new,`, or `delete,`) must appear.
+func IsValidV8ProfileLogReader(r io.Reader) bool {
+	if r == nil {
+		return false
+	}
+	br := bufio.NewReaderSize(r, 16*1024)
+	var totalBytes int64
+	readNextLinePrefix := func() (prefix string, truncated bool, eof bool, ok bool) {
+		chunk, err := br.ReadSlice('\n')
+		totalBytes += int64(len(chunk))
+		if totalBytes > MaxNodeDiagnosticBytes {
+			return "", false, false, false
+		}
+		if err == nil {
+			s := string(chunk)
+			s = strings.TrimSuffix(s, "\n")
+			s = strings.TrimSuffix(s, "\r")
+			return s, false, false, true
+		}
+		if errors.Is(err, io.EOF) {
+			if len(chunk) == 0 {
+				return "", false, true, true
+			}
+			s := strings.TrimSuffix(string(chunk), "\r")
+			return s, false, false, true
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			// Preserve the leading prefix (16 KiB) for validation and drain the rest of the
+			// physical line while enforcing the 32 MiB total byte budget.
+			prefix = string(chunk)
+			for errors.Is(err, bufio.ErrBufferFull) {
+				var more []byte
+				more, err = br.ReadSlice('\n')
+				totalBytes += int64(len(more))
+				if totalBytes > MaxNodeDiagnosticBytes {
+					return "", true, false, false
+				}
+			}
+			if err != nil && !errors.Is(err, io.EOF) {
+				return "", true, false, false
+			}
+			return prefix, true, false, true
+		}
+		return "", false, false, false
+	}
+
+	line1, trunc1, eof1, ok := readNextLinePrefix()
+	if !ok || eof1 || trunc1 || !isValidV8VersionLine(line1) {
+		return false
+	}
+	line2, trunc2, eof2, ok := readNextLinePrefix()
+	if !ok || eof2 || trunc2 || !isValidV8PlatformLine(line2) {
+		return false
+	}
+
+	hasRuntime := false
+	for {
+		line, trunc, eof, ok := readNextLinePrefix()
+		if !ok {
+			return false
+		}
+		if eof {
+			break
+		}
+		if !trunc && line == "" {
+			continue
+		}
+		valid, rt := isRecognizedV8ProfileLogPrefix(line, trunc)
+		if !valid {
+			return false
+		}
+		if rt {
+			hasRuntime = true
+		}
+	}
+	return hasRuntime
+}
+
+func readBoundedDiagnosticBytes(r io.Reader) ([]byte, bool) {
+	if r == nil {
+		return nil, false
+	}
+	data, err := io.ReadAll(io.LimitReader(r, MaxNodeDiagnosticBytes+1))
+	if err != nil || len(data) == 0 || len(data) > MaxNodeDiagnosticBytes {
+		return nil, false
+	}
+	return data, true
+}
+
+func isValidTLSKeylogReader(r io.Reader) bool {
+	data, ok := readBoundedDiagnosticBytes(r)
+	if !ok {
+		return false
+	}
+	validEntries := 0
+	for _, rawLine := range strings.Split(string(data), "\n") {
+		line := strings.TrimSuffix(rawLine, "\r")
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "#") {
+			continue
+		}
+		fields := strings.Split(line, " ")
+		if len(fields) != 3 {
+			return false
+		}
+		if !nssTLSKeylogLabels[fields[0]] {
+			return false
+		}
+		if len(fields[1]) < 16 || len(fields[1])%2 != 0 || !isAllASCIIHex(fields[1]) {
+			return false
+		}
+		if len(fields[2]) < 16 || len(fields[2])%2 != 0 || !isAllASCIIHex(fields[2]) {
+			return false
+		}
+		validEntries++
+	}
+	return validEntries > 0
+}
+
+func isNodeWarningHeaderLine(line string) bool {
+	if !strings.HasPrefix(line, "(node:") {
+		return false
+	}
+	rest := line[len("(node:"):]
+	closeIdx := strings.Index(rest, ") ")
+	if closeIdx <= 0 {
+		return false
+	}
+	return isAllASCIIDigits(rest[:closeIdx]) && closeIdx+2 < len(rest)
+}
+
+func isValidNodeWarningsReader(r io.Reader) bool {
+	data, ok := readBoundedDiagnosticBytes(r)
+	if !ok {
+		return false
+	}
+	sawWarning := false
+	for _, rawLine := range strings.Split(string(data), "\n") {
+		line := strings.TrimSuffix(rawLine, "\r")
+		if line == "" {
+			continue
+		}
+		if isNodeWarningHeaderLine(line) {
+			sawWarning = true
+			continue
+		}
+		if strings.HasPrefix(line, "(Use `node --trace-") && strings.HasSuffix(line, ")") {
+			continue
+		}
+		if sawWarning && (strings.HasPrefix(line, "    at ") || strings.HasPrefix(line, "\tat ")) {
+			continue
+		}
+		return false
+	}
+	return sawWarning
+}
+
+func isValidSQLiteHeaderReader(r io.Reader) bool {
+	if r == nil {
+		return false
+	}
+	var hdr [16]byte
+	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+		return false
+	}
+	return bytes.Equal(hdr[:], []byte("SQLite format 3\x00"))
+}
+
+// ValidateNodeDiagnosticContent strictly verifies that r's contents match the exact Node/V8
+// diagnostic format identified by kind within the 32 MiB cap. Used as the single source of
+// truth by both runner manifest generation and evaluator content inspection.
+func ValidateNodeDiagnosticContent(kind NodeDiagnosticKind, r io.Reader) bool {
+	switch kind {
+	case NodeDiagCPUProfile:
+		data, ok := readBoundedDiagnosticBytes(r)
+		if !ok {
+			return false
+		}
+		top, ok := parseDiagTopJSONObject(data)
+		return ok && isV8CPUProfileTopJSON(top)
+	case NodeDiagHeapProfile:
+		data, ok := readBoundedDiagnosticBytes(r)
+		if !ok {
+			return false
+		}
+		top, ok := parseDiagTopJSONObject(data)
+		return ok && isV8SamplingHeapProfileTopJSON(top)
+	case NodeDiagTraceEvents:
+		data, ok := readBoundedDiagnosticBytes(r)
+		if !ok {
+			return false
+		}
+		top, ok := parseDiagTopJSONObject(data)
+		return ok && isNodeTraceEventsTopJSON(top)
+	case NodeDiagReport:
+		data, ok := readBoundedDiagnosticBytes(r)
+		if !ok {
+			return false
+		}
+		top, ok := parseDiagTopJSONObject(data)
+		return ok && isNodeDiagnosticReportTopJSON(top)
+	case NodeDiagV8ProfLog:
+		return IsValidV8ProfileLogReader(r)
+	case NodeDiagTLSKeylog:
+		return isValidTLSKeylogReader(r)
+	case NodeDiagWarnings:
+		return isValidNodeWarningsReader(r)
+	case NodeDiagLocalStorage:
+		return isValidSQLiteHeaderReader(r)
+	default:
+		return false
+	}
+}
+
 func hasNodeTracePlaceholder(s string) bool {
 	return strings.Contains(s, "${pid}") || strings.Contains(s, "${rotation}")
 }
@@ -5351,7 +5994,10 @@ func MatchNodeTracePatternRelPath(pattern, rel string) bool {
 	if pattern == "" || rel == "" || !hasNodeTracePlaceholder(pattern) {
 		return false
 	}
-	if strings.ContainsAny(pattern, "\\\x00") || strings.ContainsAny(rel, "\\\x00") {
+	if strings.ContainsRune(pattern, '\x00') || strings.ContainsRune(rel, '\x00') {
+		return false
+	}
+	if runtime.GOOS == "windows" && (strings.ContainsRune(pattern, '\\') || strings.ContainsRune(rel, '\\')) {
 		return false
 	}
 	if strings.HasPrefix(pattern, "/") || strings.HasSuffix(pattern, "/") ||
@@ -5375,7 +6021,61 @@ func MatchNodeTracePatternRelPath(pattern, rel string) bool {
 	return true
 }
 
-func extractNodeDiagnosticOutputs(state nodeOptionEvalState, workDir string) ([]string, []string) {
+// MatchV8IsolateProfileRelPath reports whether workspace-relative path rel matches a V8
+// per-isolate `--prof` log file generated for workspace-relative targetRel (e.g.
+// targetRel="qwen-profile.log" -> "isolate-0x15082000-2269415-qwen-profile.log", or
+// targetRel="sub/qwen-profile.log" -> "sub/isolate-0x17770000-2269447-qwen-profile.log").
+func MatchV8IsolateProfileRelPath(targetRel, rel string) bool {
+	if targetRel == "" || rel == "" {
+		return false
+	}
+	if strings.ContainsRune(targetRel, '\x00') || strings.ContainsRune(rel, '\x00') {
+		return false
+	}
+	if runtime.GOOS == "windows" && (strings.ContainsRune(targetRel, '\\') || strings.ContainsRune(rel, '\\')) {
+		return false
+	}
+	if strings.HasPrefix(targetRel, "/") || strings.HasSuffix(targetRel, "/") ||
+		strings.HasPrefix(rel, "/") || strings.HasSuffix(rel, "/") {
+		return false
+	}
+	if path.Dir(targetRel) != path.Dir(rel) {
+		return false
+	}
+	targetBase := path.Base(targetRel)
+	relBase := path.Base(rel)
+	suffix := "-" + targetBase
+	if len(relBase) <= len("isolate-")+len(suffix) || !strings.HasPrefix(relBase, "isolate-") || !strings.HasSuffix(relBase, suffix) {
+		return false
+	}
+	mid := relBase[len("isolate-") : len(relBase)-len(suffix)]
+	addr, pid, hasDash := strings.Cut(mid, "-")
+	if !hasDash || addr == "" || !isAllASCIIDigits(pid) {
+		return false
+	}
+	if strings.HasPrefix(addr, "0x") || strings.HasPrefix(addr, "0X") {
+		addr = addr[2:]
+	}
+	return isAllASCIIHex(addr)
+}
+
+// MatchNodeDiagnosticPatternRelPath reports whether workspace-relative path rel matches a
+// pattern NodeDiagnosticOutput target (trace placeholder template or per-isolate V8 profile log).
+func MatchNodeDiagnosticPatternRelPath(target NodeDiagnosticOutput, rel string) bool {
+	if !target.IsPattern {
+		return false
+	}
+	switch target.Kind {
+	case NodeDiagTraceEvents:
+		return MatchNodeTracePatternRelPath(target.RelPath, rel)
+	case NodeDiagV8ProfLog:
+		return MatchV8IsolateProfileRelPath(target.RelPath, rel)
+	default:
+		return false
+	}
+}
+
+func extractNodeDiagnosticOutputs(state nodeOptionEvalState, workDir string) ([]NodeDiagnosticOutput, []NodeDiagnosticOutput) {
 	if workDir == "" {
 		return nil, nil
 	}
@@ -5383,15 +6083,20 @@ func extractNodeDiagnosticOutputs(state nodeOptionEvalState, workDir string) ([]
 	if absWS == "" {
 		return nil, nil
 	}
-	var rawPaths []string
-	var rawTracePatterns []string
+	type rawTarget struct {
+		path string
+		kind NodeDiagnosticKind
+	}
+	var rawExact []rawTarget
+	var rawPatterns []rawTarget
+
 	if state.boolState["--cpu-prof"] {
 		if name := state.scalars["--cpu-prof-name"].val; name != "" {
 			dir := firstNonEmptyString(state.scalars["--cpu-prof-dir"].val, state.scalars["--diagnostic-dir"].val)
 			if dir != "" {
-				rawPaths = append(rawPaths, filepath.Join(dir, name))
+				rawExact = append(rawExact, rawTarget{path: filepath.Join(dir, name), kind: NodeDiagCPUProfile})
 			} else {
-				rawPaths = append(rawPaths, name)
+				rawExact = append(rawExact, rawTarget{path: name, kind: NodeDiagCPUProfile})
 			}
 		}
 	}
@@ -5399,40 +6104,70 @@ func extractNodeDiagnosticOutputs(state nodeOptionEvalState, workDir string) ([]
 		if name := state.scalars["--heap-prof-name"].val; name != "" {
 			dir := firstNonEmptyString(state.scalars["--heap-prof-dir"].val, state.scalars["--diagnostic-dir"].val)
 			if dir != "" {
-				rawPaths = append(rawPaths, filepath.Join(dir, name))
+				rawExact = append(rawExact, rawTarget{path: filepath.Join(dir, name), kind: NodeDiagHeapProfile})
 			} else {
-				rawPaths = append(rawPaths, name)
+				rawExact = append(rawExact, rawTarget{path: name, kind: NodeDiagHeapProfile})
 			}
 		}
 	}
 	if name := state.scalars["--report-filename"].val; name != "" && name != "stdout" && name != "stderr" {
 		dir := firstNonEmptyString(state.scalars["--report-directory"].val, state.scalars["--diagnostic-dir"].val)
 		if dir != "" {
-			rawPaths = append(rawPaths, filepath.Join(dir, name))
+			rawExact = append(rawExact, rawTarget{path: filepath.Join(dir, name), kind: NodeDiagReport})
 		} else {
-			rawPaths = append(rawPaths, name)
+			rawExact = append(rawExact, rawTarget{path: name, kind: NodeDiagReport})
 		}
 	}
 	if state.boolState["--trace-events-enabled"] || state.scalars["--trace-event-categories"].val != "" {
 		if pat := state.scalars["--trace-event-file-pattern"].val; pat != "" {
 			if hasNodeTracePlaceholder(pat) {
-				rawTracePatterns = append(rawTracePatterns, pat)
+				rawPatterns = append(rawPatterns, rawTarget{path: pat, kind: NodeDiagTraceEvents})
 			} else if !strings.Contains(pat, "${") {
-				rawPaths = append(rawPaths, pat)
+				rawExact = append(rawExact, rawTarget{path: pat, kind: NodeDiagTraceEvents})
 			}
 		}
 	}
-	for _, opt := range []string{"--redirect-warnings", "--tls-keylog", "--localstorage-file"} {
-		if p := state.scalars[opt].val; p != "" {
-			rawPaths = append(rawPaths, p)
+	if state.boolState["--prof"] {
+		logfile := "v8.log"
+		if sv, hasLogfile := state.scalars["--logfile"]; hasLogfile {
+			logfile = sv.val
+		}
+		if logfile != "" {
+			logfilePerIsolate := true
+			if v, set := state.boolState["--logfile-per-isolate"]; set {
+				logfilePerIsolate = v
+			}
+			if logfilePerIsolate {
+				rawPatterns = append(rawPatterns, rawTarget{path: logfile, kind: NodeDiagV8ProfLog})
+			} else {
+				rawExact = append(rawExact, rawTarget{path: logfile, kind: NodeDiagV8ProfLog})
+			}
+		}
+	}
+	for _, spec := range []struct {
+		opt  string
+		kind NodeDiagnosticKind
+	}{
+		{"--redirect-warnings", NodeDiagWarnings},
+		{"--tls-keylog", NodeDiagTLSKeylog},
+		{"--localstorage-file", NodeDiagLocalStorage},
+	} {
+		if p := state.scalars[spec.opt].val; p != "" {
+			rawExact = append(rawExact, rawTarget{path: p, kind: spec.kind})
 		}
 	}
 
-	var exactOut []string
-	if len(rawPaths) > 0 {
-		seen := make(map[string]bool, len(rawPaths))
-		exactOut = make([]string, 0, len(rawPaths))
-		for _, raw := range rawPaths {
+	type dedupKey struct {
+		rel  string
+		kind NodeDiagnosticKind
+	}
+
+	var exactOut []NodeDiagnosticOutput
+	if len(rawExact) > 0 {
+		seen := make(map[dedupKey]bool, len(rawExact))
+		exactOut = make([]NodeDiagnosticOutput, 0, len(rawExact))
+		for _, item := range rawExact {
+			raw := item.path
 			if raw == "" || strings.IndexByte(raw, 0) >= 0 {
 				continue
 			}
@@ -5447,19 +6182,26 @@ func extractNodeDiagnosticOutputs(state nodeOptionEvalState, workDir string) ([]
 			if runstore.IsProtectedCoreStarterPath(rel) {
 				continue
 			}
-			if !seen[rel] {
-				seen[rel] = true
-				exactOut = append(exactOut, rel)
+			k := dedupKey{rel: rel, kind: item.kind}
+			if !seen[k] {
+				seen[k] = true
+				exactOut = append(exactOut, NodeDiagnosticOutput{RelPath: rel, Kind: item.kind, IsPattern: false})
 			}
 		}
-		sort.Strings(exactOut)
+		sort.Slice(exactOut, func(i, j int) bool {
+			if exactOut[i].RelPath != exactOut[j].RelPath {
+				return exactOut[i].RelPath < exactOut[j].RelPath
+			}
+			return exactOut[i].Kind < exactOut[j].Kind
+		})
 	}
 
-	var tracePatterns []string
-	if len(rawTracePatterns) > 0 {
-		seenPat := make(map[string]bool, len(rawTracePatterns))
-		tracePatterns = make([]string, 0, len(rawTracePatterns))
-		for _, raw := range rawTracePatterns {
+	var patternOut []NodeDiagnosticOutput
+	if len(rawPatterns) > 0 {
+		seenPat := make(map[dedupKey]bool, len(rawPatterns))
+		patternOut = make([]NodeDiagnosticOutput, 0, len(rawPatterns))
+		for _, item := range rawPatterns {
+			raw := item.path
 			if raw == "" || strings.IndexByte(raw, 0) >= 0 {
 				continue
 			}
@@ -5474,29 +6216,37 @@ func extractNodeDiagnosticOutputs(state nodeOptionEvalState, workDir string) ([]
 			if runstore.IsProtectedCoreStarterPath(rel) {
 				continue
 			}
-			if !hasNodeTracePlaceholder(path.Base(rel)) || hasNodeTracePlaceholder(path.Dir(rel)) {
-				continue
+			if item.kind == NodeDiagTraceEvents {
+				if !hasNodeTracePlaceholder(path.Base(rel)) || hasNodeTracePlaceholder(path.Dir(rel)) {
+					continue
+				}
 			}
-			if !seenPat[rel] {
-				seenPat[rel] = true
-				tracePatterns = append(tracePatterns, rel)
+			k := dedupKey{rel: rel, kind: item.kind}
+			if !seenPat[k] {
+				seenPat[k] = true
+				patternOut = append(patternOut, NodeDiagnosticOutput{RelPath: rel, Kind: item.kind, IsPattern: true})
 			}
 		}
-		sort.Strings(tracePatterns)
+		sort.Slice(patternOut, func(i, j int) bool {
+			if patternOut[i].RelPath != patternOut[j].RelPath {
+				return patternOut[i].RelPath < patternOut[j].RelPath
+			}
+			return patternOut[i].Kind < patternOut[j].Kind
+		})
 	}
 
-	return exactOut, tracePatterns
+	return exactOut, patternOut
 }
 
 // QwenLauncherDiagnosticOutputs performs pure-static, zero-exec, nonblocking inspection of
-// NODE_OPTIONS and the active `qwen` launcher in PATH to return:
-//   - exactRelPaths: sorted, slash-normalized workspace-relative paths of explicitly configured
-//     literal Node diagnostic output files
-//   - tracePatternRelPaths: sorted, slash-normalized workspace-relative `--trace-event-file-pattern`
-//     templates containing `${pid}` and/or `${rotation}` placeholders in the filename
+// NODE_OPTIONS and the active `qwen` launcher in PATH to return typed diagnostic output targets:
+//   - exact: sorted workspace-relative paths of explicitly configured literal Node/V8 diagnostic
+//     output files (tagged with their exact NodeDiagnosticKind)
+//   - patterns: sorted workspace-relative pattern targets (`--trace-event-file-pattern` templates
+//     with `${pid}`/`${rotation}` placeholders and per-isolate `--prof` log targets)
 //
-// All returned paths resolve strictly inside workDir and never name protected core starter paths.
-func QwenLauncherDiagnosticOutputs(env map[string]string, workDir string) ([]string, []string) {
+// All returned targets resolve strictly inside workDir and never name protected core starter paths.
+func QwenLauncherDiagnosticOutputs(env map[string]string, workDir string) ([]NodeDiagnosticOutput, []NodeDiagnosticOutput) {
 	if workDir == "" {
 		return nil, nil
 	}
@@ -5526,11 +6276,23 @@ func QwenLauncherDiagnosticOutputs(env map[string]string, workDir string) ([]str
 // NODE_OPTIONS and the active `qwen` launcher in PATH to return sorted, slash-normalized
 // workspace-relative paths of explicitly configured literal Node diagnostic output files (such as
 // `--cpu-prof --cpu-prof-name=...`, `--heap-prof --heap-prof-name=...`, `--report-filename=...`,
-// `--redirect-warnings=...`, `--tls-keylog=...`, `--localstorage-file=...`) that resolve strictly
-// inside workDir and never name protected core starter paths.
+// `--prof --no-logfile-per-isolate --logfile=...`, `--redirect-warnings=...`, `--tls-keylog=...`,
+// `--localstorage-file=...`) that resolve strictly inside workDir and never name protected core
+// starter paths.
 func QwenLauncherDiagnosticFileRelPaths(env map[string]string, workDir string) []string {
 	exact, _ := QwenLauncherDiagnosticOutputs(env, workDir)
-	return exact
+	if len(exact) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(exact))
+	out := make([]string, 0, len(exact))
+	for _, item := range exact {
+		if !seen[item.RelPath] {
+			seen[item.RelPath] = true
+			out = append(out, item.RelPath)
+		}
+	}
+	return out
 }
 
 func memoizedQwenProcessEnvEqualsMode(env map[string]string, absWS, realWS string) func() qwenProcessEnvEqualsMode {

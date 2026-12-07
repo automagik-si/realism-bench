@@ -12560,46 +12560,55 @@ func TestFix52ShellContinuationsTracePatternsAndTraceEventsBoundary(t *testing.T
 		// 1. Backslash-newline continuation on single command extracts qwen.prof without relaxing libc classification.
 		dCont := makeWrapper(t, fmt.Sprintf("#!/bin/sh\nexec %q \\\n  --cpu-prof --cpu-prof-name=qwen.prof %q \"$@\"\n", hostNode, scriptFile))
 		exact, pats := QwenLauncherDiagnosticOutputs(map[string]string{"PATH": dCont + ":/usr/bin:/bin"}, wsDir)
-		if !slices.Equal(exact, []string{"qwen.prof"}) || len(pats) != 0 {
-			t.Fatalf("line-continued wrapper = (exact=%v, pats=%v), want ([qwen.prof], nil)", exact, pats)
+		wantCPU := []NodeDiagnosticOutput{{RelPath: "qwen.prof", Kind: NodeDiagCPUProfile, IsPattern: false}}
+		if !slices.Equal(exact, wantCPU) || len(pats) != 0 {
+			t.Fatalf("line-continued wrapper = (exact=%+v, pats=%+v), want (%+v, nil)", exact, pats, wantCPU)
 		}
 		eqMode, lStatus := classifyLinuxExecutableWithStatusAndNodeOpts(filepath.Join(dCont, "qwen"), dCont+":/usr/bin:/bin", "", 0)
 		if eqMode != qwenEnvEqualsUnknown || lStatus != qwenLauncherNormal {
 			t.Fatalf("line-continued classifyLinuxExecutableWithStatusAndNodeOpts = (%v, %v), want (unknown, normal)", eqMode, lStatus)
 		}
 
-		// 2. Backslash-newline inside double quotes joins per POSIX rules, and CRLF works in the body too.
-		dDQuote := makeWrapper(t, fmt.Sprintf("#!/bin/sh\nexec %q --cpu-prof --cpu-prof-name=\"qw\\\r\nen.prof\" %q \"$@\"\r\n", hostNode, scriptFile))
-		exactDQ, _ := QwenLauncherDiagnosticOutputs(map[string]string{"PATH": dDQuote + ":/usr/bin:/bin"}, wsDir)
-		if !slices.Equal(exactDQ, []string{"qwen.prof"}) {
-			t.Fatalf("double-quoted continuation = %v, want [qwen.prof]", exactDQ)
+		// 2. Backslash-LF inside double quotes joins per POSIX rules; backslash-CRLF preserves literal bytes!
+		dDQuoteLF := makeWrapper(t, fmt.Sprintf("#!/bin/sh\nexec %q --cpu-prof --cpu-prof-name=\"qw\\\nen.prof\" %q \"$@\"\n", hostNode, scriptFile))
+		exactDQLF, _ := QwenLauncherDiagnosticOutputs(map[string]string{"PATH": dDQuoteLF + ":/usr/bin:/bin"}, wsDir)
+		if !slices.Equal(exactDQLF, wantCPU) {
+			t.Fatalf("double-quoted LF continuation = %+v, want %+v", exactDQLF, wantCPU)
+		}
+		dDQuoteCRLF := makeWrapper(t, fmt.Sprintf("#!/bin/sh\nexec %q --cpu-prof --cpu-prof-name=\"qw\\\r\nen.prof\" %q \"$@\"\n", hostNode, scriptFile))
+		exactDQCRLF, _ := QwenLauncherDiagnosticOutputs(map[string]string{"PATH": dDQuoteCRLF + ":/usr/bin:/bin"}, wsDir)
+		wantCRLF := []NodeDiagnosticOutput{{RelPath: "qw\\\r\nen.prof", Kind: NodeDiagCPUProfile, IsPattern: false}}
+		if !slices.Equal(exactDQCRLF, wantCRLF) {
+			t.Fatalf("double-quoted CRLF must preserve literal bytes: got %+v, want %+v", exactDQCRLF, wantCRLF)
 		}
 
 		// 3. Backslash-newline inside single quotes is NOT joined.
 		dSQuote := makeWrapper(t, fmt.Sprintf("#!/bin/sh\nexec %q --cpu-prof --cpu-prof-name='qw\\\nen.prof' %q \"$@\"\n", hostNode, scriptFile))
 		exactSQ, _ := QwenLauncherDiagnosticOutputs(map[string]string{"PATH": dSQuote + ":/usr/bin:/bin"}, wsDir)
-		if slices.Contains(exactSQ, "qwen.prof") {
-			t.Fatalf("single-quoted backslash-newline must not join: got %v", exactSQ)
+		if slices.Contains(exactSQ, wantCPU[0]) {
+			t.Fatalf("single-quoted backslash-newline must not join: got %+v", exactSQ)
 		}
 
 		// 4. Trailing backslash on a `#` comment line does NOT continue the comment into the exec line.
 		dCommentBS := makeWrapper(t, fmt.Sprintf("#!/bin/sh\n# comment with trailing backslash \\\nexec %q --cpu-prof --cpu-prof-name=qwen.prof %q \"$@\"\n", hostNode, scriptFile))
 		exactCB, _ := QwenLauncherDiagnosticOutputs(map[string]string{"PATH": dCommentBS + ":/usr/bin:/bin"}, wsDir)
-		if !slices.Equal(exactCB, []string{"qwen.prof"}) {
-			t.Fatalf("comment trailing backslash = %v, want [qwen.prof]", exactCB)
+		if !slices.Equal(exactCB, wantCPU) {
+			t.Fatalf("comment trailing backslash = %+v, want %+v", exactCB, wantCPU)
 		}
 
-		// 5. Single-quoted ${rotation} and ${pid} trace patterns extracted into tracePatternRelPaths.
+		// 5. Single-quoted ${rotation} and ${pid} trace patterns extracted into pattern outputs.
 		dRot := makeWrapper(t, fmt.Sprintf("#!/bin/sh\nexec %q --trace-event-categories=v8 '--trace-event-file-pattern=timeline.${rotation}.log' %q \"$@\"\n", hostNode, scriptFile))
 		exactRot, patsRot := QwenLauncherDiagnosticOutputs(map[string]string{"PATH": dRot + ":/usr/bin:/bin"}, wsDir)
-		if len(exactRot) != 0 || !slices.Equal(patsRot, []string{"timeline.${rotation}.log"}) {
-			t.Fatalf("rotated trace pattern = (exact=%v, pats=%v), want (nil, [timeline.${rotation}.log])", exactRot, patsRot)
+		wantRot := []NodeDiagnosticOutput{{RelPath: "timeline.${rotation}.log", Kind: NodeDiagTraceEvents, IsPattern: true}}
+		if len(exactRot) != 0 || !slices.Equal(patsRot, wantRot) {
+			t.Fatalf("rotated trace pattern = (exact=%+v, pats=%+v), want (nil, %+v)", exactRot, patsRot, wantRot)
 		}
 
 		dNested := makeWrapper(t, fmt.Sprintf("#!/bin/sh\nexec %q --trace-events-enabled --trace-event-file-pattern='traces/t-${pid}-${rotation}.log' %q \"$@\"\n", hostNode, scriptFile))
 		exactNested, patsNested := QwenLauncherDiagnosticOutputs(map[string]string{"PATH": dNested + ":/usr/bin:/bin"}, wsDir)
-		if len(exactNested) != 0 || !slices.Equal(patsNested, []string{"traces/t-${pid}-${rotation}.log"}) {
-			t.Fatalf("nested trace pattern = (exact=%v, pats=%v), want (nil, [traces/t-${pid}-${rotation}.log])", exactNested, patsNested)
+		wantNested := []NodeDiagnosticOutput{{RelPath: "traces/t-${pid}-${rotation}.log", Kind: NodeDiagTraceEvents, IsPattern: true}}
+		if len(exactNested) != 0 || !slices.Equal(patsNested, wantNested) {
+			t.Fatalf("nested trace pattern = (exact=%+v, pats=%+v), want (nil, %+v)", exactNested, patsNested, wantNested)
 		}
 
 		// 6. Trace pattern outside workspace or without tracing enabled is omitted.
@@ -12732,6 +12741,323 @@ func TestFix52ShellContinuationsTracePatternsAndTraceEventsBoundary(t *testing.T
 					}
 				}
 			})
+		}
+	})
+}
+
+func TestFix53V8ProfLogfileValidatorsAndPOSIXShellCRLF(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("linux-specific launcher and /bin/sh oracle test")
+	}
+	hostNode, err := exec.LookPath("node")
+	hasGlibcNode := err == nil && classifyLinuxELFEqualsMode(hostNode) == qwenEnvEqualsValuePrefix
+
+	runNode := func(t *testing.T, nodeOpts string, args []string) (int, string) {
+		t.Helper()
+		cmd := exec.Command(hostNode, args...)
+		env := make([]string, 0, len(os.Environ())+1)
+		for _, kv := range os.Environ() {
+			if strings.HasPrefix(kv, "NODE_OPTIONS=") {
+				continue
+			}
+			env = append(env, kv)
+		}
+		if nodeOpts != "" {
+			env = append(env, "NODE_OPTIONS="+nodeOpts)
+		}
+		cmd.Env = env
+		out, err := cmd.CombinedOutput()
+		if err == nil {
+			return 0, string(out)
+		}
+		var ee *exec.ExitError
+		if !errors.As(err, &ee) {
+			t.Fatalf("exec node %v failed: %v", args, err)
+		}
+		return ee.ExitCode(), string(out)
+	}
+
+	t.Run("HIGH 1: V8 --logfile and --logfile-per-isolate Node v22 CLI & NODE_OPTIONS oracle", func(t *testing.T) {
+		if !hasGlibcNode {
+			t.Skip("glibc host node not available")
+		}
+		scriptFile := filepath.Join(t.TempDir(), "entry.js")
+		if err := os.WriteFile(scriptFile, []byte("console.log('ok');\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cases := []struct {
+			name         string
+			nodeOpts     string
+			args         []string
+			wantExitCode int
+			wantStatus   qwenNodeArgsStatus
+		}{
+			{name: "prof_logfile_cli", args: []string{"--prof", "--logfile=qwen-profile.log", scriptFile}, wantExitCode: 0, wantStatus: nodeArgsValid},
+			{name: "prof_empty_logfile_cli", args: []string{"--prof", "--logfile=", scriptFile}, wantExitCode: 0, wantStatus: nodeArgsValid},
+			{name: "prof_no_per_isolate_cli", args: []string{"--prof", "--no-logfile-per-isolate", "--logfile=single.log", scriptFile}, wantExitCode: 0, wantStatus: nodeArgsValid},
+			{name: "prof_compact_no_per_isolate_cli", args: []string{"--prof", "--nologfile-per-isolate", "--logfile=single.log", scriptFile}, wantExitCode: 0, wantStatus: nodeArgsValid},
+			{name: "prof_underscore_no_per_isolate_cli", args: []string{"--prof", "--no_logfile_per_isolate", "--logfile=single.log", scriptFile}, wantExitCode: 0, wantStatus: nodeArgsValid},
+			{name: "per_isolate_eq_rejected", args: []string{"--logfile-per-isolate=true", scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+			{name: "no_logfile_rejected", args: []string{"--no-logfile", scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+			{name: "nologfile_rejected", args: []string{"--nologfile", scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+			{name: "no_logfile_eq_rejected", args: []string{"--no-logfile=a.log", scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+			{name: "logfile_disallowed_in_node_options", nodeOpts: "--logfile=a.log", args: []string{scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+			{name: "per_isolate_disallowed_in_node_options", nodeOpts: "--logfile-per-isolate", args: []string{scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+			{name: "no_per_isolate_disallowed_in_node_options", nodeOpts: "--no-logfile-per-isolate", args: []string{scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+			{name: "bare_logfile_not_one_arg_opaque", args: []string{"--logfile", scriptFile}, wantExitCode: 0, wantStatus: nodeArgsOpaque},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Chdir(t.TempDir())
+				gotExit, out := runNode(t, tc.nodeOpts, tc.args)
+				if gotExit != tc.wantExitCode {
+					t.Fatalf("real node (NODE_OPTIONS=%q) %v exit=%d (out=%q), want %d", tc.nodeOpts, tc.args, gotExit, out, tc.wantExitCode)
+				}
+				if got := validateNodeLauncherArgsWithEnv(tc.args, tc.nodeOpts, true, ""); got != tc.wantStatus {
+					t.Fatalf("validateNodeLauncherArgsWithEnv(%v, %q) = %v, want %v", tc.args, tc.nodeOpts, got, tc.wantStatus)
+				}
+			})
+		}
+	})
+
+	t.Run("HIGH 1: QwenLauncherDiagnosticOutputs tracks --prof --logfile and MatchV8IsolateProfileRelPath", func(t *testing.T) {
+		if !hasGlibcNode {
+			t.Skip("glibc host node not available")
+		}
+		wsDir := t.TempDir()
+		scriptFile := filepath.Join(t.TempDir(), "entry.js")
+		if err := os.WriteFile(scriptFile, []byte("console.log('ok');\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		makeWrapper := func(flags string) string {
+			d := t.TempDir()
+			body := fmt.Sprintf("#!/bin/sh\nexec %q %s %q \"$@\"\n", hostNode, flags, scriptFile)
+			if err := os.WriteFile(filepath.Join(d, "qwen"), []byte(body), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			return d
+		}
+
+		// Default --prof -> per-isolate v8.log pattern.
+		dDefault := makeWrapper("--prof")
+		exact, pats := QwenLauncherDiagnosticOutputs(map[string]string{"PATH": dDefault + ":/usr/bin:/bin"}, wsDir)
+		wantDef := []NodeDiagnosticOutput{{RelPath: "v8.log", Kind: NodeDiagV8ProfLog, IsPattern: true}}
+		if len(exact) != 0 || !slices.Equal(pats, wantDef) {
+			t.Fatalf("--prof default = (exact=%+v, pats=%+v), want (nil, %+v)", exact, pats, wantDef)
+		}
+
+		// --prof --logfile=qwen-profile.log -> per-isolate pattern.
+		dCustom := makeWrapper("--prof --logfile=qwen-profile.log")
+		exact, pats = QwenLauncherDiagnosticOutputs(map[string]string{"PATH": dCustom + ":/usr/bin:/bin"}, wsDir)
+		wantCust := []NodeDiagnosticOutput{{RelPath: "qwen-profile.log", Kind: NodeDiagV8ProfLog, IsPattern: true}}
+		if len(exact) != 0 || !slices.Equal(pats, wantCust) {
+			t.Fatalf("--prof --logfile=qwen-profile.log = (exact=%+v, pats=%+v), want (nil, %+v)", exact, pats, wantCust)
+		}
+
+		// --prof --no-logfile-per-isolate --logfile=single.log -> exact file.
+		dSingle := makeWrapper("--prof --no-logfile-per-isolate --logfile=single.log")
+		exact, pats = QwenLauncherDiagnosticOutputs(map[string]string{"PATH": dSingle + ":/usr/bin:/bin"}, wsDir)
+		wantSingle := []NodeDiagnosticOutput{{RelPath: "single.log", Kind: NodeDiagV8ProfLog, IsPattern: false}}
+		if !slices.Equal(exact, wantSingle) || len(pats) != 0 {
+			t.Fatalf("--prof --no-logfile-per-isolate = (exact=%+v, pats=%+v), want (%+v, nil)", exact, pats, wantSingle)
+		}
+
+		// --prof --nologfile-per-isolate --logfile=sub/single.log -> exact nested file.
+		dCompact := makeWrapper("--prof --nologfile-per-isolate --logfile=sub/single.log")
+		exact, pats = QwenLauncherDiagnosticOutputs(map[string]string{"PATH": dCompact + ":/usr/bin:/bin"}, wsDir)
+		wantCompact := []NodeDiagnosticOutput{{RelPath: "sub/single.log", Kind: NodeDiagV8ProfLog, IsPattern: false}}
+		if !slices.Equal(exact, wantCompact) || len(pats) != 0 {
+			t.Fatalf("--prof --nologfile-per-isolate = (exact=%+v, pats=%+v), want (%+v, nil)", exact, pats, wantCompact)
+		}
+
+		// --prof --logfile= (stdout) -> no file target.
+		dEmpty := makeWrapper("--prof --logfile=")
+		exact, pats = QwenLauncherDiagnosticOutputs(map[string]string{"PATH": dEmpty + ":/usr/bin:/bin"}, wsDir)
+		if len(exact) != 0 || len(pats) != 0 {
+			t.Fatalf("--prof --logfile= = (exact=%+v, pats=%+v), want empty", exact, pats)
+		}
+
+		// --logfile=qwen-profile.log without --prof -> no file target.
+		dNoProf := makeWrapper("--logfile=qwen-profile.log")
+		exact, pats = QwenLauncherDiagnosticOutputs(map[string]string{"PATH": dNoProf + ":/usr/bin:/bin"}, wsDir)
+		if len(exact) != 0 || len(pats) != 0 {
+			t.Fatalf("--logfile without --prof = (exact=%+v, pats=%+v), want empty", exact, pats)
+		}
+
+		matchCases := []struct {
+			target string
+			rel    string
+			want   bool
+		}{
+			{"qwen-profile.log", "isolate-0x15082000-2269415-qwen-profile.log", true},
+			{"qwen-profile.log", "isolate-0XABCDEF-42-qwen-profile.log", true},
+			{"sub/qwen-profile.log", "sub/isolate-0x17770000-2269447-qwen-profile.log", true},
+			{"qwen-profile.log", "sub/isolate-0x15082000-2269415-qwen-profile.log", false},
+			{"qwen-profile.log", "isolate-zzz-2269415-qwen-profile.log", false},
+			{"qwen-profile.log", "isolate-0x15082000-abc-qwen-profile.log", false},
+			{"qwen-profile.log", "qwen-profile.log", false},
+		}
+		for _, tc := range matchCases {
+			if got := MatchV8IsolateProfileRelPath(tc.target, tc.rel); got != tc.want {
+				t.Fatalf("MatchV8IsolateProfileRelPath(%q, %q) = %v, want %v", tc.target, tc.rel, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("HIGH 2: ValidateNodeDiagnosticContent strictly validates all 8 diagnostic kinds", func(t *testing.T) {
+		longScriptSource := "script-source,1,/opt/qwen/bundle.js," + strings.Repeat("a", 32*1024) + "\n"
+		validByKind := map[NodeDiagnosticKind]string{
+			NodeDiagCPUProfile:   `{"nodes":[{"id":1,"callFrame":{"functionName":"(root)","scriptId":"0","url":""}}],"startTime":1,"endTime":2,"samples":[1],"timeDeltas":[10]}`,
+			NodeDiagHeapProfile:  `{"head":{"callFrame":{"functionName":"(root)","scriptId":"0","url":""},"selfSize":0,"id":1,"children":[]},"samples":[]}`,
+			NodeDiagTraceEvents:  `{"traceEvents":[{"pid":1,"tid":1,"ts":10,"ph":"X","cat":"v8","name":"V8.Execute"}]}`,
+			NodeDiagReport:       `{"header":{"reportVersion":4,"event":"Api","nodejsVersion":"v22.23.1"}}`,
+			NodeDiagV8ProfLog:    "v8-version,12,4,254,21,-node.56,0\nv8-platform,linux,linux\nshared-library,/usr/bin/node,0x400000,0x500000,0\nshared-library-end\n" + longScriptSource + "tick,0x1,100,0,0x0,0\n",
+			NodeDiagTLSKeylog:    "# SSL/TLS secrets log file\nCLIENT_RANDOM 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210\n",
+			NodeDiagWarnings:     "(node:2271593) Warning: test warning\n    at Object.<anonymous> (/tmp/a.js:1:1)\n(Use `node --trace-warnings ...` to show where the warning was created)\n",
+			NodeDiagLocalStorage: "SQLite format 3\x00\x10\x00\x02\x02\x00@  \x00\x00\x00\x02",
+		}
+		sceneAsset := `{"frame":2,"rain":0.8}`
+		for kind, body := range validByKind {
+			if !ValidateNodeDiagnosticContent(kind, strings.NewReader(body)) {
+				t.Fatalf("ValidateNodeDiagnosticContent(%s) rejected valid content", kind)
+			}
+			if ValidateNodeDiagnosticContent(kind, strings.NewReader(sceneAsset)) {
+				t.Fatalf("ValidateNodeDiagnosticContent(%s) accepted scene asset JSON", kind)
+			}
+			if ValidateNodeDiagnosticContent(kind, strings.NewReader("export const drops = 20;\n")) {
+				t.Fatalf("ValidateNodeDiagnosticContent(%s) accepted JS source", kind)
+			}
+			if ValidateNodeDiagnosticContent(kind, strings.NewReader("")) {
+				t.Fatalf("ValidateNodeDiagnosticContent(%s) accepted empty input", kind)
+			}
+			// Cross-kind check: CPUProfile must not pass as TraceEvents, etc.
+			for otherKind, otherBody := range validByKind {
+				if otherKind == kind {
+					continue
+				}
+				if ValidateNodeDiagnosticContent(kind, strings.NewReader(otherBody)) {
+					t.Fatalf("ValidateNodeDiagnosticContent(%s) accepted content for %s", kind, otherKind)
+				}
+			}
+		}
+		// V8 profile log missing runtime record or with trailing JS must fail.
+		if IsValidV8ProfileLogReader(strings.NewReader("v8-version,12,4,254,21,-node.56,0\nv8-platform,linux,linux\n")) {
+			t.Fatal("IsValidV8ProfileLogReader accepted header-only log without runtime record")
+		}
+		if IsValidV8ProfileLogReader(strings.NewReader(validByKind[NodeDiagV8ProfLog] + "export const rain = 1;\n")) {
+			t.Fatal("IsValidV8ProfileLogReader accepted log with appended JS")
+		}
+	})
+
+	t.Run("HIGH 3: live /bin/sh argv oracle for backslash-LF vs backslash-CRLF", func(t *testing.T) {
+		pyPath, err := exec.LookPath("python3")
+		if err != nil {
+			t.Skip("python3 not on PATH")
+		}
+		runShellArgvOracle := func(t *testing.T, script string) ([]string, bool) {
+			t.Helper()
+			p := filepath.Join(t.TempDir(), "wrapper.sh")
+			if err := os.WriteFile(p, []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command("/bin/sh", p)
+			out, err := cmd.Output()
+			if err != nil {
+				return nil, false
+			}
+			var argv []string
+			if err := json.Unmarshal(out, &argv); err != nil {
+				t.Fatalf("unmarshal /bin/sh oracle output %q: %v", string(out), err)
+			}
+			return argv, true
+		}
+
+		probeCode := "import json,sys; print(json.dumps(sys.argv[1:]))"
+		cases := []struct {
+			name        string
+			argSnippet  string
+			wantParseOK bool
+			wantArg     string
+		}{
+			{
+				name:        "double_quoted_backslash_crlf_preserves_bytes",
+				argSnippet:  "--trace-event-file-pattern=\"time\\\r\nline.json\"",
+				wantParseOK: true,
+				wantArg:     "--trace-event-file-pattern=time\\\r\nline.json",
+			},
+			{
+				name:        "double_quoted_backslash_lf_collapses",
+				argSnippet:  "--trace-event-file-pattern=\"time\\\nline.json\"",
+				wantParseOK: true,
+				wantArg:     "--trace-event-file-pattern=timeline.json",
+			},
+			{
+				name:        "unquoted_backslash_lf_collapses",
+				argSnippet:  "\\\n  --trace-event-file-pattern=timeline.json",
+				wantParseOK: true,
+				wantArg:     "--trace-event-file-pattern=timeline.json",
+			},
+			{
+				name:        "single_quoted_backslash_lf_preserves_bytes",
+				argSnippet:  "--trace-event-file-pattern='time\\\nline.json'",
+				wantParseOK: true,
+				wantArg:     "--trace-event-file-pattern=time\\\nline.json",
+			},
+			{
+				name:        "single_quoted_backslash_crlf_preserves_bytes",
+				argSnippet:  "--trace-event-file-pattern='time\\\r\nline.json'",
+				wantParseOK: true,
+				wantArg:     "--trace-event-file-pattern=time\\\r\nline.json",
+			},
+			{
+				name:        "unquoted_backslash_crlf_does_not_collapse",
+				argSnippet:  "--trace-event-file-pattern=time\\\r\nline.json",
+				wantParseOK: false,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				// 1. Run real /bin/sh to observe ground-truth argv.
+				oracleScript := fmt.Sprintf("#!/bin/sh\nexec %q -c %q %s\n", pyPath, probeCode, tc.argSnippet)
+				shArgv, shOK := runShellArgvOracle(t, oracleScript)
+
+				// 2. Parse the exact same shell syntax via parseDiagnosticShellLauncherWords.
+				wrapperScript := fmt.Sprintf("#!/bin/sh\nexec /usr/bin/node %s /opt/qwen/cli.js \"$@\"\n", tc.argSnippet)
+				cmd, words, _, parseOK := parseDiagnosticShellLauncherWords([]byte(wrapperScript), "")
+				if parseOK != tc.wantParseOK {
+					t.Fatalf("parseDiagnosticShellLauncherWords ok=%v, want %v (cmd=%q words=%+v)", parseOK, tc.wantParseOK, cmd, words)
+				}
+				if tc.wantParseOK {
+					if !shOK || len(shArgv) != 1 {
+						t.Fatalf("/bin/sh oracle failed or wrong len: ok=%v argv=%q", shOK, shArgv)
+					}
+					if shArgv[0] != tc.wantArg {
+						t.Fatalf("/bin/sh oracle argv[0] = %q, want %q", shArgv[0], tc.wantArg)
+					}
+					if len(words) < 1 || words[0].text != shArgv[0] {
+						t.Fatalf("parseDiagnosticShellLauncherWords words[0]=%q != /bin/sh oracle %q", words[0].text, shArgv[0])
+					}
+				} else if shOK && len(shArgv) == 1 && shArgv[0] == "--trace-event-file-pattern=timeline.json" {
+					t.Fatalf("/bin/sh oracle unexpectedly collapsed unquoted backslash-CRLF to timeline.json")
+				}
+			})
+		}
+
+		// End-to-end QwenLauncherDiagnosticOutputs check for double-quoted backslash-CRLF:
+		// must extract literal `time\\\r\nline.json` and NEVER `timeline.json`.
+		if hasGlibcNode {
+			wsDir := t.TempDir()
+			binDir := t.TempDir()
+			wrapper := fmt.Sprintf("#!/bin/sh\nexec %q --trace-event-categories=v8 --trace-event-file-pattern=\"time\\\r\nline.json\" /opt/qwen/cli.js \"$@\"\n", hostNode)
+			if err := os.WriteFile(filepath.Join(binDir, "qwen"), []byte(wrapper), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			exact, pats := QwenLauncherDiagnosticOutputs(map[string]string{"PATH": binDir + ":/usr/bin:/bin"}, wsDir)
+			want := []NodeDiagnosticOutput{{RelPath: "time\\\r\nline.json", Kind: NodeDiagTraceEvents, IsPattern: false}}
+			if !slices.Equal(exact, want) || len(pats) != 0 {
+				t.Fatalf("CRLF double-quoted wrapper outputs = (exact=%+v, pats=%+v), want (%+v, nil)", exact, pats, want)
+			}
 		}
 	})
 }

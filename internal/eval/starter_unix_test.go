@@ -207,9 +207,10 @@ func TestCheckStarterExcludedManifestRejectsSymlinkAndFIFOWithoutBlocking(t *tes
 	})
 }
 
-func TestIsNodeDiagnosticJSONInRootNonBlockingAndIdentity(t *testing.T) {
+func TestIsNodeDiagnosticArtifactInRootNonBlockingAndIdentity(t *testing.T) {
 	validCPUProfile := []byte(`{"nodes":[{"id":1,"callFrame":{"functionName":"(root)","scriptId":"0","url":""}}],"startTime":1,"endTime":2}`)
 	validTraceEvents := []byte(`{"traceEvents":[{"pid":1,"tid":1,"ts":10,"ph":"X","cat":"v8","name":"V8.Execute"}]}`)
+	validV8ProfLog := []byte("v8-version,12,4,254,21,-node.56,0\nv8-platform,linux,linux\nshared-library,/usr/bin/node,0x400000,0x500000,0\nshared-library-end\ntick,0x1,100,0,0x0,0\n")
 
 	t.Run("FIFO replacement returns false promptly without blocking", func(t *testing.T) {
 		dir := t.TempDir()
@@ -236,15 +237,15 @@ func TestIsNodeDiagnosticJSONInRootNonBlockingAndIdentity(t *testing.T) {
 
 		done := make(chan bool, 1)
 		go func() {
-			done <- isNodeDiagnosticJSONInRoot(root, leaf, staleSt)
+			done <- isNodeDiagnosticArtifactInRoot(root, leaf, staleSt)
 		}()
 		select {
 		case got := <-done:
 			if got {
-				t.Fatal("isNodeDiagnosticJSONInRoot on FIFO replacement = true, want false")
+				t.Fatal("isNodeDiagnosticArtifactInRoot on FIFO replacement = true, want false")
 			}
 		case <-time.After(100 * time.Millisecond):
-			t.Fatal("isNodeDiagnosticJSONInRoot blocked on FIFO replacement")
+			t.Fatal("isNodeDiagnosticArtifactInRoot blocked on FIFO replacement")
 		}
 	})
 
@@ -274,8 +275,8 @@ func TestIsNodeDiagnosticJSONInRootNonBlockingAndIdentity(t *testing.T) {
 		if err := os.Symlink(target, p); err != nil {
 			t.Fatal(err)
 		}
-		if isNodeDiagnosticJSONInRoot(root, leaf, staleSt) {
-			t.Fatal("isNodeDiagnosticJSONInRoot on symlink replacement = true, want false")
+		if isNodeDiagnosticArtifactInRoot(root, leaf, staleSt) {
+			t.Fatal("isNodeDiagnosticArtifactInRoot on symlink replacement = true, want false")
 		}
 	})
 
@@ -313,11 +314,50 @@ func TestIsNodeDiagnosticJSONInRootNonBlockingAndIdentity(t *testing.T) {
 		if os.SameFile(staleSt, newSt) {
 			t.Skip("filesystem reused inode unexpectedly")
 		}
-		if isNodeDiagnosticJSONInRoot(root, leaf, staleSt) {
-			t.Fatal("isNodeDiagnosticJSONInRoot on replaced inode = true, want false")
+		if isNodeDiagnosticArtifactInRoot(root, leaf, staleSt) {
+			t.Fatal("isNodeDiagnosticArtifactInRoot on replaced inode = true, want false")
 		}
-		if !isNodeDiagnosticJSONInRoot(root, leaf, newSt) {
-			t.Fatal("isNodeDiagnosticJSONInRoot on matching inode = false, want true")
+		if !isNodeDiagnosticArtifactInRoot(root, leaf, newSt) {
+			t.Fatal("isNodeDiagnosticArtifactInRoot on matching inode = false, want true")
+		}
+	})
+
+	t.Run("V8 profile log respects nonblocking open and inode identity", func(t *testing.T) {
+		dir := t.TempDir()
+		leaf := "isolate-0x1234-99-qwen-profile.log"
+		p := filepath.Join(dir, leaf)
+		if err := os.WriteFile(p, validV8ProfLog, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		root, err := os.OpenRoot(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer root.Close()
+		st, err := root.Lstat(leaf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !isNodeDiagnosticArtifactInRoot(root, leaf, st) {
+			t.Fatal("isNodeDiagnosticArtifactInRoot on valid V8 profile log = false, want true")
+		}
+		if err := os.Remove(p); err != nil {
+			t.Fatal(err)
+		}
+		if err := unix.Mkfifo(p, 0o600); err != nil {
+			t.Fatalf("mkfifo: %v", err)
+		}
+		done := make(chan bool, 1)
+		go func() {
+			done <- isNodeDiagnosticArtifactInRoot(root, leaf, st)
+		}()
+		select {
+		case got := <-done:
+			if got {
+				t.Fatal("isNodeDiagnosticArtifactInRoot on V8 log FIFO replacement = true, want false")
+			}
+		case <-time.After(100 * time.Millisecond):
+			t.Fatal("isNodeDiagnosticArtifactInRoot blocked on V8 log FIFO replacement")
 		}
 	})
 }

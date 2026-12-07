@@ -10507,10 +10507,11 @@ func TestFix50RunnerDiagnosticProvenanceAndLauncherAttribution(t *testing.T) {
 					t.Fatal(err)
 				}
 
+				const validCPUProfile = `{"nodes":[{"id":1,"callFrame":{"functionName":"(root)","scriptId":"0","url":""}}],"startTime":1,"endTime":2,"samples":[1]}`
 				origRunAgent := runAgent
 				runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
 					// Write real regular diagnostic file qwen-profile.json AND a symlink link.log.
-					if err := os.WriteFile(filepath.Join(opts.WorkDir, "qwen-profile.json"), []byte(`{"nodes":[],"samples":[]}`), 0o644); err != nil {
+					if err := os.WriteFile(filepath.Join(opts.WorkDir, "qwen-profile.json"), []byte(validCPUProfile), 0o644); err != nil {
 						return hud.Result{}, err
 					}
 					if err := os.Symlink("src/main.js", filepath.Join(opts.WorkDir, "link.log")); err != nil {
@@ -10564,7 +10565,7 @@ func TestFix50RunnerDiagnosticProvenanceAndLauncherAttribution(t *testing.T) {
 				}
 
 				// Diagnostic file qwen-profile.json MUST remain intact on disk (never scrubbed/deleted).
-				if raw, rerr := os.ReadFile(filepath.Join(runDir, "workspace", "qwen-profile.json")); rerr != nil || string(raw) != `{"nodes":[],"samples":[]}` {
+				if raw, rerr := os.ReadFile(filepath.Join(runDir, "workspace", "qwen-profile.json")); rerr != nil || string(raw) != validCPUProfile {
 					t.Fatalf("qwen-profile.json missing or modified: err=%v raw=%q", rerr, string(raw))
 				}
 
@@ -10798,7 +10799,7 @@ func TestFix51RunnerMultilineTraceCompactWasmAndSecureHeapPersist(t *testing.T) 
 				wrapper: fmt.Sprintf("#!/bin/sh\nexport NO_COLOR=1\nexec %q --cpu-prof --cpu-prof-name=qwen-profile.json --redirect-warnings=warn.log /opt/qwen/cli.js \"$@\"\n", hostNode),
 				files: map[string]string{
 					"qwen-profile.json": `{"nodes":[{"id":1,"callFrame":{"functionName":"(root)","scriptId":"0","url":""}}],"startTime":1,"endTime":2}`,
-					"warn.log":          "warning\n",
+					"warn.log":          "(node:12345) Warning: test warning\n",
 				},
 			},
 			{
@@ -11383,4 +11384,177 @@ func TestFix52RunnerTracePatternContinuationsAndValuedTraceEventsBoundary(t *tes
 			})
 		}
 	})
+}
+
+func TestFix53RunnerStrictDiagnosticVerificationAndCRLF(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("linux-only runner launcher test")
+	}
+	hostNode, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("host node not available")
+	}
+	clearEnv := func(t *testing.T) {
+		t.Helper()
+		for _, kv := range os.Environ() {
+			k, _, _ := strings.Cut(kv, "=")
+			uk := strings.ToUpper(k)
+			if strings.HasPrefix(uk, "QWEN_") || strings.HasPrefix(uk, "OPENAI_") ||
+				strings.HasPrefix(uk, "ANTHROPIC_") || strings.HasPrefix(uk, "GEMINI_") ||
+				strings.HasPrefix(uk, "DASHSCOPE_") || strings.HasPrefix(uk, "D15_") ||
+				uk == "HOME" || uk == "USERPROFILE" || uk == "XDG_CONFIG_HOME" ||
+				uk == "NODE_OPTIONS" {
+				t.Setenv(k, "")
+				_ = os.Unsetenv(k)
+			}
+		}
+	}
+
+	validV8Log := "v8-version,12,4,254,21,-node.56,0\nv8-platform,linux,linux\nshared-library,/usr/bin/node,0x400000,0x500000,0\nshared-library-end\ntick,0x1,100,0,0x0,0\n"
+	validTrace := `{"traceEvents":[{"pid":1,"tid":1,"ts":10,"ph":"X","cat":"v8","name":"V8.Execute"}]}`
+
+	cases := []struct {
+		name        string
+		wrapper     string
+		files       map[string]string
+		fifoPath    string
+		wantPresent []string
+		wantAbsent  []string
+	}{
+		{
+			name:    "H1_prof_custom_logfile_verifies_content",
+			wrapper: fmt.Sprintf("#!/bin/sh\nexec %q --prof --logfile=qwen-profile.log /opt/qwen/cli.js \"$@\"\n", hostNode),
+			files: map[string]string{
+				"isolate-0x15082000-1234-qwen-profile.log": validV8Log,
+				"isolate-0x15082000-9999-qwen-profile.log": `{"frame":2,"rain":0.8}`,
+			},
+			wantPresent: []string{"isolate-0x15082000-1234-qwen-profile.log"},
+			wantAbsent:  []string{"isolate-0x15082000-9999-qwen-profile.log"},
+		},
+		{
+			name:    "H1_prof_no_per_isolate_single_log",
+			wrapper: fmt.Sprintf("#!/bin/sh\nexec %q --prof --no-logfile-per-isolate --logfile=single.log /opt/qwen/cli.js \"$@\"\n", hostNode),
+			files: map[string]string{
+				"single.log": validV8Log,
+			},
+			wantPresent: []string{"single.log"},
+		},
+		{
+			name:    "H2_rotated_trace_excludes_only_verified_trace_never_scene_asset_or_fifo",
+			wrapper: fmt.Sprintf("#!/bin/sh\nexec %q --trace-event-categories=v8 '--trace-event-file-pattern=frame.${rotation}.json' /opt/qwen/cli.js \"$@\"\n", hostNode),
+			files: map[string]string{
+				"frame.1.json": validTrace,
+				"frame.2.json": `{"frame":2,"rain":0.8}`,
+			},
+			fifoPath:    "frame.3.json",
+			wantPresent: []string{"frame.1.json"},
+			wantAbsent:  []string{"frame.2.json", "frame.3.json"},
+		},
+		{
+			name:    "H3_double_quoted_backslash_crlf_excludes_literal_trace_never_timeline_json",
+			wrapper: fmt.Sprintf("#!/bin/sh\nexec %q --trace-event-categories=v8 --trace-event-file-pattern=\"time\\\r\nline.json\" /opt/qwen/cli.js \"$@\"\n", hostNode),
+			files: map[string]string{
+				"time\\\r\nline.json": validTrace,
+				"timeline.json":       `{"scene":"rain","drops":20}`,
+			},
+			wantPresent: []string{"time\\\r\nline.json"},
+			wantAbsent:  []string{"timeline.json"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clearEnv(t)
+			t.Chdir(t.TempDir())
+			homeDir := t.TempDir()
+			qHome := filepath.Join(homeDir, "qwen-home")
+			sysDir := filepath.Join(homeDir, "sys")
+			binDir := t.TempDir()
+			for _, d := range []string{qHome, sysDir} {
+				if err := os.MkdirAll(d, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(filepath.Join(binDir, "qwen"), []byte(tc.wrapper), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(qHome, "settings.json"), []byte(`{"$version":4}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+			t.Setenv("HOME", homeDir)
+			t.Setenv("QWEN_HOME", qHome)
+			t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", filepath.Join(sysDir, "absent-sys.json"))
+			t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", filepath.Join(sysDir, "absent-def.json"))
+
+			taskDir := t.TempDir()
+			starterDir := filepath.Join(taskDir, "starter")
+			if err := os.MkdirAll(filepath.Join(starterDir, "src"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(starterDir, "src", "main.js"), []byte("export const x = 1;\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(starterDir, "index.html"), []byte("<!doctype html>\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			origRunAgent := runAgent
+			runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
+				for rel, body := range tc.files {
+					full := filepath.Join(opts.WorkDir, filepath.FromSlash(rel))
+					if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+						return hud.Result{}, err
+					}
+					if err := os.WriteFile(full, []byte(body), 0o644); err != nil {
+						return hud.Result{}, err
+					}
+				}
+				if tc.fifoPath != "" {
+					if err := unix.Mkfifo(filepath.Join(opts.WorkDir, filepath.FromSlash(tc.fifoPath)), 0o600); err != nil {
+						return hud.Result{}, err
+					}
+				}
+				now := time.Now()
+				return hud.Result{ExitCode: 0, StartedAt: now, EndedAt: now, WallS: 0.05}, nil
+			}
+			t.Cleanup(func() { runAgent = origRunAgent })
+
+			st, err := runstore.Open(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			bundle, err := Execute(context.Background(), st, RunRequest{
+				Task:        tasks.Task{ID: "r-rain-window", Dir: taskDir, StarterDir: "starter", Prompt: "alpha"},
+				User:        "d15",
+				Harness:     "qwen",
+				Model:       "station/weights",
+				Headless:    true,
+				DisableHUD:  true,
+				SkipPower:   true,
+				SkipMetrics: true,
+			})
+			if err != nil {
+				t.Fatalf("Execute(%s) = %v, want nil", tc.name, err)
+			}
+			manifestRaw, err := os.ReadFile(filepath.Join(bundle.Dir, runstore.StarterExcludedFile))
+			if err != nil {
+				t.Fatalf("read starter_excluded.json: %v", err)
+			}
+			hashes, err := runstore.ParseStarterExcludedHashes(manifestRaw)
+			if err != nil {
+				t.Fatalf("ParseStarterExcludedHashes: %v", err)
+			}
+			for _, rel := range tc.wantPresent {
+				if !hashes[runstore.HashStarterExcludedRelPath(rel)] {
+					t.Fatalf("starter_excluded.json missing hash for %q", rel)
+				}
+			}
+			for _, rel := range tc.wantAbsent {
+				if hashes[runstore.HashStarterExcludedRelPath(rel)] {
+					t.Fatalf("starter_excluded.json unexpectedly contains hash for %q", rel)
+				}
+			}
+		})
+	}
 }

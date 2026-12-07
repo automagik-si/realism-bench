@@ -428,16 +428,16 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 	}
 
 	var (
-		qwenDiagFileRelPaths  []string
-		qwenDiagTracePatterns []string
-		starterFileSet        map[string]bool
-		starterFilesLoaded    bool
+		qwenDiagExact      []harness.NodeDiagnosticOutput
+		qwenDiagPatterns   []harness.NodeDiagnosticOutput
+		starterFileSet     map[string]bool
+		starterFilesLoaded bool
 	)
 	if isQwenHarness {
 		telOpts.QwenRuntimeDir = harness.QwenRuntimeDirFromSettings(qwenSettingsSnap, workDir)
 		telOpts.QwenRuntimeDirs = harness.QwenCandidateRuntimeDirsFromSettings(qwenSettingsSnap, workDir)
-		qwenDiagFileRelPaths, qwenDiagTracePatterns = harness.QwenLauncherDiagnosticOutputs(nil, workDir)
-		if len(qwenDiagFileRelPaths) > 0 || len(qwenDiagTracePatterns) > 0 {
+		qwenDiagExact, qwenDiagPatterns = harness.QwenLauncherDiagnosticOutputs(nil, workDir)
+		if len(qwenDiagExact) > 0 || len(qwenDiagPatterns) > 0 {
 			if req.Task.StarterDir == "" {
 				starterFilesLoaded = true
 			} else if files, lerr := req.Task.ListStarterFiles(); lerr == nil {
@@ -625,8 +625,8 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 				return runstore.RunBundle{}, errors.Join(err, unpublishedRunError(runDir, rerr))
 			}
 			var diagRelPaths []string
-			if starterFilesLoaded && (len(qwenDiagFileRelPaths) > 0 || len(qwenDiagTracePatterns) > 0) {
-				diagRelPaths = collectExistingRegularDiagnosticPathsInRoot(wsRoot, qwenDiagFileRelPaths, qwenDiagTracePatterns, starterFileSet)
+			if starterFilesLoaded && (len(qwenDiagExact) > 0 || len(qwenDiagPatterns) > 0) {
+				diagRelPaths = collectExistingRegularDiagnosticPathsInRoot(wsRoot, qwenDiagExact, qwenDiagPatterns, starterFileSet)
 			}
 			if merr := runstore.WriteStarterExcludedManifest(runDir, mergeWorkspaceRelPaths(allSensitivePaths, diagRelPaths)); merr != nil {
 				return runstore.RunBundle{}, errors.Join(err, unpublishedRunError(runDir, fmt.Errorf("write starter excluded manifest: %w", merr)))
@@ -790,8 +790,8 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 		return runstore.RunBundle{}, unpublishedRunError(runDir, rerr)
 	}
 	var diagRelPaths []string
-	if starterFilesLoaded && (len(qwenDiagFileRelPaths) > 0 || len(qwenDiagTracePatterns) > 0) {
-		diagRelPaths = collectExistingRegularDiagnosticPathsInRoot(wsRoot, qwenDiagFileRelPaths, qwenDiagTracePatterns, starterFileSet)
+	if starterFilesLoaded && (len(qwenDiagExact) > 0 || len(qwenDiagPatterns) > 0) {
+		diagRelPaths = collectExistingRegularDiagnosticPathsInRoot(wsRoot, qwenDiagExact, qwenDiagPatterns, starterFileSet)
 	}
 	if merr := runstore.WriteStarterExcludedManifest(runDir, mergeWorkspaceRelPaths(allSensitivePaths, diagRelPaths)); merr != nil {
 		return runstore.RunBundle{}, unpublishedRunError(runDir, fmt.Errorf("write starter excluded manifest: %w", merr))
@@ -1065,37 +1065,25 @@ func mergeWorkspaceRelPaths(lists ...[]string) []string {
 	return out
 }
 
-// isRealRegularPathInRoot verifies through wsRoot.Lstat that every parent component of rel is
-// a real non-symlink directory and that the leaf entry itself is a regular file (never a symlink,
-// directory, or FIFO).
-func isRealRegularPathInRoot(wsRoot *os.Root, rel string) bool {
-	if wsRoot == nil || rel == "" {
+// isVerifiedDiagnosticLeafInRoot nonblockingly opens leaf inside a verified *os.Root directory
+// (refusing symlinks and FIFOs), confirms regular-file + inode identity against st via
+// os.SameFile, and strictly validates its content against the expected Node/V8 diagnostic kind.
+func isVerifiedDiagnosticLeafInRoot(dirRoot *os.Root, leaf string, st os.FileInfo, kind harness.NodeDiagnosticKind) bool {
+	if dirRoot == nil || leaf == "" || st == nil {
 		return false
 	}
-	parts := strings.Split(rel, "/")
-	cur := ""
-	for i, part := range parts {
-		if part == "" || part == "." || part == ".." {
-			return false
-		}
-		if cur == "" {
-			cur = part
-		} else {
-			cur += "/" + part
-		}
-		st, err := wsRoot.Lstat(cur)
-		if err != nil {
-			return false
-		}
-		if i < len(parts)-1 {
-			if st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
-				return false
-			}
-		} else if !st.Mode().IsRegular() {
-			return false
-		}
+	if st.Mode()&os.ModeSymlink != 0 || !st.Mode().IsRegular() || st.Size() <= 0 || st.Size() > harness.MaxNodeDiagnosticBytes {
+		return false
 	}
-	return true
+	f, fst, _, err := tasks.OpenRegularFileNonBlockInRoot(dirRoot, leaf)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	if !fst.Mode().IsRegular() || !os.SameFile(st, fst) || fst.Size() <= 0 || fst.Size() > harness.MaxNodeDiagnosticBytes {
+		return false
+	}
+	return harness.ValidateNodeDiagnosticContent(kind, io.LimitReader(f, harness.MaxNodeDiagnosticBytes+1))
 }
 
 // openRealDirInRoot steps safely through relDir inside wsRoot using Lstat + OpenRoot +
@@ -1142,15 +1130,16 @@ func openRealDirInRoot(wsRoot *os.Root, relDir string) (*os.Root, func(), bool) 
 	return cur, closeAll, true
 }
 
-// collectExistingRegularDiagnosticPathsInRoot filters configured Node diagnostic output paths
-// and `--trace-event-file-pattern` templates (containing `${pid}` / `${rotation}`) to concrete
-// real regular files inside wsRoot, never following symlinks and never colliding with shipped
-// starter files or protected core starter paths.
-func collectExistingRegularDiagnosticPathsInRoot(wsRoot *os.Root, relPaths []string, tracePatterns []string, starterFiles map[string]bool) []string {
-	if wsRoot == nil || (len(relPaths) == 0 && len(tracePatterns) == 0) {
+// collectExistingRegularDiagnosticPathsInRoot filters configured Node/V8 diagnostic output
+// targets (both literal paths and pattern targets such as `--trace-event-file-pattern` templates
+// or per-isolate `--prof` logs) to concrete real regular files inside wsRoot whose contents
+// strictly match the expected diagnostic format, never following symlinks, never blocking on
+// FIFOs, and never colliding with shipped starter files or protected core starter paths.
+func collectExistingRegularDiagnosticPathsInRoot(wsRoot *os.Root, exact []harness.NodeDiagnosticOutput, patterns []harness.NodeDiagnosticOutput, starterFiles map[string]bool) []string {
+	if wsRoot == nil || (len(exact) == 0 && len(patterns) == 0) {
 		return nil
 	}
-	seen := make(map[string]bool, len(relPaths))
+	seen := make(map[string]bool, len(exact))
 	var out []string
 	addIfValid := func(rel string) {
 		if rel == "" || seen[rel] || starterFiles[rel] || runstore.IsProtectedCoreStarterPath(rel) {
@@ -1159,20 +1148,30 @@ func collectExistingRegularDiagnosticPathsInRoot(wsRoot *os.Root, relPaths []str
 		seen[rel] = true
 		out = append(out, rel)
 	}
-	for _, rel := range relPaths {
-		if rel == "" || starterFiles[rel] || runstore.IsProtectedCoreStarterPath(rel) {
+	for _, target := range exact {
+		rel := target.RelPath
+		if rel == "" || seen[rel] || starterFiles[rel] || runstore.IsProtectedCoreStarterPath(rel) {
 			continue
 		}
-		if !isRealRegularPathInRoot(wsRoot, rel) {
+		parentDir := path.Dir(rel)
+		leaf := path.Base(rel)
+		dirRoot, closeDir, ok := openRealDirInRoot(wsRoot, parentDir)
+		if !ok {
+			continue
+		}
+		st, lerr := dirRoot.Lstat(leaf)
+		valid := lerr == nil && isVerifiedDiagnosticLeafInRoot(dirRoot, leaf, st, target.Kind)
+		closeDir()
+		if !valid {
 			continue
 		}
 		addIfValid(rel)
 	}
-	for _, pattern := range tracePatterns {
-		if pattern == "" {
+	for _, pat := range patterns {
+		if pat.RelPath == "" || !pat.IsPattern {
 			continue
 		}
-		parentDir := path.Dir(pattern)
+		parentDir := path.Dir(pat.RelPath)
 		dirRoot, closeDir, ok := openRealDirInRoot(wsRoot, parentDir)
 		if !ok {
 			continue
@@ -1194,14 +1193,14 @@ func collectExistingRegularDiagnosticPathsInRoot(wsRoot *os.Root, relPaths []str
 			if parentDir != "" && parentDir != "." {
 				rel = parentDir + "/" + name
 			}
-			if !harness.MatchNodeTracePatternRelPath(pattern, rel) {
+			if seen[rel] || starterFiles[rel] || runstore.IsProtectedCoreStarterPath(rel) {
 				continue
 			}
-			if starterFiles[rel] || runstore.IsProtectedCoreStarterPath(rel) {
+			if !harness.MatchNodeDiagnosticPatternRelPath(pat, rel) {
 				continue
 			}
 			st, lerr := dirRoot.Lstat(name)
-			if lerr != nil || st.Mode()&os.ModeSymlink != 0 || !st.Mode().IsRegular() {
+			if lerr != nil || !isVerifiedDiagnosticLeafInRoot(dirRoot, name, st, pat.Kind) {
 				continue
 			}
 			addIfValid(rel)

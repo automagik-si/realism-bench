@@ -1480,36 +1480,37 @@ func TestFix47StarterGateNewlyAddedSceneFiles(t *testing.T) {
 		}
 
 		// Excluded generated Node/V8 profiling, coverage & diagnostic outputs must keep untouched starter unmodified.
-		excludedFiles := []string{
-			"CPU.20261207.153012.12345.0.001.cpuprofile",
-			"Heap.20261207.153012.12345.0.001.heapprofile",
-			"Heap.20261207.153012.12345.0.001.heapsnapshot",
-			"profiles/CPU.20261207.153012.12345.0.002.CPUPROFILE",
-			"profiles/Heap.20261207.153012.12345.0.002.HeapSnapshot",
-			"coverage/coverage-12345-1765123456789-0.json",
-			"coverage-99-1765123456789-1.json",
-			"isolate-0x555-1234-v8.log",
-			"diag/isolate-0x555-1234-v8.log",
-			"node_trace.1.log",
-			"diag/node_trace.42.log",
-			"report.20261207.153012.12345.0.001.json",
-			"reports/report.20261207.153012.12345.0.001.json",
-			"npm-debug.log",
-			"npm-debug.log.1",
-			"yarn-debug.log",
-			"yarn-error.log",
-			"pnpm-debug.log",
+		validV8Log := "v8-version,12,4,254,21,-node.56,0\nv8-platform,linux,linux\ntick,0x1,100,0,0x0,0\n"
+		excludedFiles := map[string]string{
+			"CPU.20261207.153012.12345.0.001.cpuprofile":           "{}\n",
+			"Heap.20261207.153012.12345.0.001.heapprofile":         "{}\n",
+			"Heap.20261207.153012.12345.0.001.heapsnapshot":        "{}\n",
+			"profiles/CPU.20261207.153012.12345.0.002.CPUPROFILE":  "{}\n",
+			"profiles/Heap.20261207.153012.12345.0.002.HeapSnapshot": "{}\n",
+			"coverage/coverage-12345-1765123456789-0.json":         "{}\n",
+			"coverage-99-1765123456789-1.json":                     "{}\n",
+			"isolate-0x555-1234-v8.log":                            validV8Log,
+			"diag/isolate-0x555-1234-v8.log":                       validV8Log,
+			"node_trace.1.log":                                     `{"traceEvents":[]}` + "\n",
+			"diag/node_trace.42.log":                               `{"traceEvents":[]}` + "\n",
+			"report.20261207.153012.12345.0.001.json":              "{}\n",
+			"reports/report.20261207.153012.12345.0.001.json":      "{}\n",
+			"npm-debug.log":                                        "{}\n",
+			"npm-debug.log.1":                                      "{}\n",
+			"yarn-debug.log":                                       "{}\n",
+			"yarn-error.log":                                       "{}\n",
+			"pnpm-debug.log":                                       "{}\n",
 		}
 		dir := t.TempDir()
 		if err := task.CopyStarter(dir); err != nil {
 			t.Fatalf("CopyStarter: %v", err)
 		}
-		for _, rel := range excludedFiles {
+		for rel, body := range excludedFiles {
 			dst := filepath.Join(dir, filepath.FromSlash(rel))
 			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(dst, []byte("{}\n"), 0o644); err != nil {
+			if err := os.WriteFile(dst, []byte(body), 0o644); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -1965,6 +1966,109 @@ func TestFix52ExtensionAgnosticNodeDiagnosticJSONAndSceneGuards(t *testing.T) {
 		}
 		if unmod, err := checkStarterSceneUnmodified(d, task, c.Entry, cf, cr); err != nil || unmod {
 			t.Fatalf("workspace with live diagnostics + src/rain.mjs = (%v, %v), want (false, nil)", unmod, err)
+		}
+	})
+}
+
+func TestFix53V8ProfileLogAndContentValidation(t *testing.T) {
+	task, err := tasks.Load("r-rain-window")
+	if err != nil {
+		t.Fatalf("tasks.Load(r-rain-window): %v", err)
+	}
+
+	validV8Log := "v8-version,12,4,254,21,-node.56,0\nv8-platform,linux,linux\nshared-library,/usr/bin/node,0x400000,0x500000,0\nshared-library-end\nprofiler,begin,1000\ntick,0x1,100,0,0x0,0\n"
+
+	t.Run("custom V8 profile log and single non-per-isolate log discounted without manifest", func(t *testing.T) {
+		d := t.TempDir()
+		if err := task.CopyStarter(d); err != nil {
+			t.Fatalf("CopyStarter: %v", err)
+		}
+		for _, rel := range []string{"isolate-0x15082000-12345-qwen-profile.log", "single.log", "profiles/custom.prof"} {
+			full := filepath.Join(d, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(full, []byte(validV8Log), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		c, cf, cr, err := loadSceneConfigBounded(d)
+		if err != nil {
+			t.Fatalf("loadSceneConfigBounded: %v", err)
+		}
+		if unmod, err := checkStarterSceneUnmodified(d, task, c.Entry, cf, cr); err != nil || !unmod {
+			t.Fatalf("untouched workspace with V8 profile logs = (%v, %v), want (true, nil)", unmod, err)
+		}
+		if err := os.WriteFile(filepath.Join(d, "rain.mjs"), []byte("export const drops = 10;\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if unmod, err := checkStarterSceneUnmodified(d, task, c.Entry, cf, cr); err != nil || unmod {
+			t.Fatalf("workspace with V8 profile logs + rain.mjs = (%v, %v), want (false, nil)", unmod, err)
+		}
+	})
+
+	t.Run("fake content behind V8 or trace filenames and scene extensions never discounted", func(t *testing.T) {
+		badFiles := map[string]string{
+			"isolate-0x555-1234-v8.log":           `{"frame":2,"rain":0.8}`,
+			"isolate-0x555-1234-qwen-profile.log": "export const rain = 1;\n",
+			"node_trace.1.log":                    `{"frame":2,"rain":0.8}`,
+			"frame.2.json":                        `{"frame":2,"rain":0.8}`,
+			"single.log":                          "v8-version,12,4,254,21,-node.56,0\nv8-platform,linux,linux\n",
+			"tampered.log":                        validV8Log + "export const hiddenScene = true;\n",
+			"rain.mjs":                            validV8Log,
+		}
+		for rel, body := range badFiles {
+			t.Run(rel, func(t *testing.T) {
+				d := t.TempDir()
+				if err := task.CopyStarter(d); err != nil {
+					t.Fatalf("CopyStarter: %v", err)
+				}
+				if err := os.WriteFile(filepath.Join(d, rel), []byte(body), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				c, cf, cr, err := loadSceneConfigBounded(d)
+				if err != nil {
+					t.Fatalf("loadSceneConfigBounded: %v", err)
+				}
+				if unmod, err := checkStarterSceneUnmodified(d, task, c.Entry, cf, cr); err != nil || unmod {
+					t.Fatalf("workspace with non-diagnostic %q = (%v, %v), want (false, nil)", rel, unmod, err)
+				}
+			})
+		}
+	})
+
+	t.Run("live host Node --prof --logfile and --no-logfile-per-isolate discounted", func(t *testing.T) {
+		nodePath, err := exec.LookPath("node")
+		if err != nil {
+			t.Skip("node not on PATH")
+		}
+		d := t.TempDir()
+		if err := task.CopyStarter(d); err != nil {
+			t.Fatalf("CopyStarter: %v", err)
+		}
+		cmds := [][]string{
+			{"--prof", "--logfile=qwen-profile.log", "-e", "for(let i=0;i<2e5;i++){}"},
+			{"--prof", "--no-logfile-per-isolate", "--logfile=single.log", "-e", "for(let i=0;i<1e5;i++){}"},
+		}
+		for _, args := range cmds {
+			cmd := exec.Command(nodePath, args...)
+			cmd.Dir = d
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("node %v failed: %v (%s)", args, err, string(out))
+			}
+		}
+		c, cf, cr, err := loadSceneConfigBounded(d)
+		if err != nil {
+			t.Fatalf("loadSceneConfigBounded: %v", err)
+		}
+		if unmod, err := checkStarterSceneUnmodified(d, task, c.Entry, cf, cr); err != nil || !unmod {
+			t.Fatalf("untouched workspace with live V8 --prof logs = (%v, %v), want (true, nil)", unmod, err)
+		}
+		if err := os.WriteFile(filepath.Join(d, "src", "rain.mjs"), []byte("export const drops = 20;\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if unmod, err := checkStarterSceneUnmodified(d, task, c.Entry, cf, cr); err != nil || unmod {
+			t.Fatalf("workspace with live V8 --prof logs + src/rain.mjs = (%v, %v), want (false, nil)", unmod, err)
 		}
 	})
 }
