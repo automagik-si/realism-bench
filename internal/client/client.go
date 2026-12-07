@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"automagik.si/lmark/internal/runstore"
+	"automagik.si/lmark/internal/tasks"
 )
 
 // ChunkSize caps each raw HTTP upload chunk well below proxy/CDN limits (e.g. Cloudflare 100 MiB).
@@ -66,14 +67,35 @@ func Submit(cloudURL, token string, bundle runstore.RunBundle) (SubmitResult, er
 	if err := validateBundleMediaPaths(bundle.Eval); err != nil {
 		return SubmitResult{}, err
 	}
-	var bundleRoot *os.Root
+	var (
+		bundleRoot   *os.Root
+		privateInfos []os.FileInfo
+	)
 	if bundle.Dir != "" && hasBundleMediaRefs(bundle.Eval) {
+		dirLstat, err := os.Lstat(bundle.Dir)
+		if err != nil {
+			return SubmitResult{}, fmt.Errorf("stat bundle directory: %w", err)
+		}
+		if dirLstat.Mode()&os.ModeSymlink != 0 || !dirLstat.IsDir() {
+			return SubmitResult{}, fmt.Errorf("refusing symlink or non-directory bundle path %q", bundle.Dir)
+		}
 		r, err := os.OpenRoot(bundle.Dir)
 		if err != nil {
 			return SubmitResult{}, fmt.Errorf("open bundle directory: %w", err)
 		}
 		defer r.Close()
-		if err := preflightBundleMediaFiles(r, bundle.Eval); err != nil {
+		rootStat, err := r.Stat(".")
+		if err != nil {
+			return SubmitResult{}, fmt.Errorf("stat pinned bundle root: %w", err)
+		}
+		if !os.SameFile(dirLstat, rootStat) {
+			return SubmitResult{}, fmt.Errorf("bundle directory %q changed during open", bundle.Dir)
+		}
+		privateInfos, err = collectBundlePrivateFileInfos(r)
+		if err != nil {
+			return SubmitResult{}, err
+		}
+		if err := preflightBundleMediaFiles(r, privateInfos, bundle.Eval); err != nil {
 			return SubmitResult{}, err
 		}
 		bundleRoot = r
@@ -82,9 +104,9 @@ func Submit(cloudURL, token string, bundle runstore.RunBundle) (SubmitResult, er
 	httpClient := &http.Client{Timeout: 5 * time.Minute}
 
 	if supportsChunkedUpload(httpClient, cloudURL) {
-		return submitChunked(httpClient, cloudURL, token, bundle, bundleRoot)
+		return submitChunked(httpClient, cloudURL, token, bundle, bundleRoot, privateInfos)
 	}
-	return submitMonolithic(httpClient, cloudURL, token, bundle, bundleRoot)
+	return submitMonolithic(httpClient, cloudURL, token, bundle, bundleRoot, privateInfos)
 }
 
 // wireMeta returns the metadata both upload paths send: a sanitized copy of meta. The
@@ -284,69 +306,65 @@ func validateBundleMediaPaths(ev *runstore.EvalReport) error {
 	return nil
 }
 
-// openBundleMediaFile opens a validated media file strictly inside root (*os.Root), refusing
-// symlinks on both the media subdirectory and the file itself, and verifying regular-file
-// identity via Lstat + Open + f.Stat + os.SameFile.
-func openBundleMediaFile(root *os.Root, kind, rel string) (*os.File, os.FileInfo, error) {
+var bundlePrivateRunFiles = []string{
+	runstore.StarterExcludedFile,
+	"meta.json",
+	"eval.json",
+	"judge.json",
+}
+
+func collectBundlePrivateFileInfos(root *os.Root) ([]os.FileInfo, error) {
+	if root == nil {
+		return nil, nil
+	}
+	var infos []os.FileInfo
+	for _, name := range bundlePrivateRunFiles {
+		fi, err := root.Lstat(name)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return nil, fmt.Errorf("stat private run file %q: %w", name, err)
+		}
+		infos = append(infos, fi)
+	}
+	return infos, nil
+}
+
+// openBundleMediaFile opens a validated media file strictly inside root (*os.Root) using a
+// nonblocking, no-follow descriptor open (never blocking on FIFOs, never following symlinks on
+// parent media directories or leaves), rejects hardlinked files (nlink > 1), and refuses any
+// file sharing an inode with runner-owned private run metadata/sidecars.
+func openBundleMediaFile(root *os.Root, privateInfos []os.FileInfo, kind, rel string) (*os.File, os.FileInfo, error) {
 	if err := validateBundleMediaRelPath(kind, rel); err != nil {
 		return nil, nil, err
 	}
 	if root == nil {
 		return nil, nil, os.ErrNotExist
 	}
-	segs := strings.Split(rel, "/")
-	parentRoot := root
-	var closeParent func()
-	leaf := segs[0]
-	if len(segs) == 2 {
-		dirSt, err := root.Lstat(segs[0])
-		if err != nil {
-			return nil, nil, err
-		}
-		if dirSt.Mode()&os.ModeSymlink != 0 || !dirSt.IsDir() {
-			return nil, nil, fmt.Errorf("refusing non-directory or symlink media folder %q", segs[0])
-		}
-		sub, err := root.OpenRoot(segs[0])
-		if err != nil {
-			return nil, nil, err
-		}
-		parentRoot = sub
-		closeParent = func() { _ = sub.Close() }
-		leaf = segs[1]
-	}
-	if closeParent != nil {
-		defer closeParent()
-	}
-
-	lstatInfo, err := parentRoot.Lstat(leaf)
+	f, statInfo, nlink, err := tasks.OpenRegularFileNonBlockInRoot(root, rel)
 	if err != nil {
 		return nil, nil, err
 	}
-	if lstatInfo.Mode()&os.ModeSymlink != 0 || !lstatInfo.Mode().IsRegular() {
-		return nil, nil, fmt.Errorf("refusing symlink or non-regular media file %q", rel)
-	}
-	f, err := parentRoot.Open(leaf)
-	if err != nil {
-		return nil, nil, err
-	}
-	statInfo, err := f.Stat()
-	if err != nil {
+	if nlink > 1 {
 		_ = f.Close()
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("refusing hardlinked media file %q (links=%d)", rel, nlink)
 	}
-	if !statInfo.Mode().IsRegular() || !os.SameFile(lstatInfo, statInfo) {
-		_ = f.Close()
-		return nil, nil, fmt.Errorf("media file %q changed or is not a regular file", rel)
+	for _, priv := range privateInfos {
+		if os.SameFile(statInfo, priv) {
+			_ = f.Close()
+			return nil, nil, fmt.Errorf("refusing media file %q aliasing private run file", rel)
+		}
 	}
 	return f, statInfo, nil
 }
 
-func preflightBundleMediaFiles(root *os.Root, ev *runstore.EvalReport) error {
+func preflightBundleMediaFiles(root *os.Root, privateInfos []os.FileInfo, ev *runstore.EvalReport) error {
 	if ev == nil {
 		return nil
 	}
 	check := func(kind, rel string) error {
-		f, _, err := openBundleMediaFile(root, kind, rel)
+		f, _, err := openBundleMediaFile(root, privateInfos, kind, rel)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				return nil
@@ -378,7 +396,7 @@ func preflightBundleMediaFiles(root *os.Root, ev *runstore.EvalReport) error {
 	return nil
 }
 
-func submitChunked(httpClient *http.Client, cloudURL, token string, bundle runstore.RunBundle, bundleRoot *os.Root) (SubmitResult, error) {
+func submitChunked(httpClient *http.Client, cloudURL, token string, bundle runstore.RunBundle, bundleRoot *os.Root, privateInfos []os.FileInfo) (SubmitResult, error) {
 	// 1. Create the run with metadata + eval + judge JSON only (a few KB).
 	var body bytes.Buffer
 	mw := multipart.NewWriter(&body)
@@ -429,7 +447,7 @@ func submitChunked(httpClient *http.Client, cloudURL, token string, bundle runst
 	if bundle.Eval != nil && bundleRoot != nil {
 		var videoSHA string
 		if bundle.Eval.VideoFile != "" {
-			vf, vst, err := openBundleMediaFile(bundleRoot, "video", bundle.Eval.VideoFile)
+			vf, vst, err := openBundleMediaFile(bundleRoot, privateInfos, "video", bundle.Eval.VideoFile)
 			if err != nil {
 				if !errors.Is(err, os.ErrNotExist) {
 					return SubmitResult{}, fmt.Errorf("open showcase.mp4: %w", err)
@@ -448,7 +466,7 @@ func submitChunked(httpClient *http.Client, cloudURL, token string, bundle runst
 			}
 		}
 		for _, rel := range bundle.Eval.Screenshots {
-			sf, sst, err := openBundleMediaFile(bundleRoot, "screenshots", rel)
+			sf, sst, err := openBundleMediaFile(bundleRoot, privateInfos, "screenshots", rel)
 			if err != nil {
 				if !errors.Is(err, os.ErrNotExist) {
 					return SubmitResult{}, fmt.Errorf("open screenshot %s: %w", rel, err)
@@ -463,7 +481,7 @@ func submitChunked(httpClient *http.Client, cloudURL, token string, bundle runst
 			}
 		}
 		for _, rel := range bundle.Eval.OffRailShots {
-			sf, sst, err := openBundleMediaFile(bundleRoot, "offrail", rel)
+			sf, sst, err := openBundleMediaFile(bundleRoot, privateInfos, "offrail", rel)
 			if err != nil {
 				if !errors.Is(err, os.ErrNotExist) {
 					return SubmitResult{}, fmt.Errorf("open offrail %s: %w", rel, err)
@@ -478,7 +496,7 @@ func submitChunked(httpClient *http.Client, cloudURL, token string, bundle runst
 			}
 		}
 		for _, rel := range bundle.Eval.SegmentVideos {
-			sf, sst, err := openBundleMediaFile(bundleRoot, "segments", rel)
+			sf, sst, err := openBundleMediaFile(bundleRoot, privateInfos, "segments", rel)
 			if err != nil {
 				if !errors.Is(err, os.ErrNotExist) {
 					return SubmitResult{}, fmt.Errorf("open segment %s: %w", rel, err)
@@ -589,7 +607,7 @@ func copySegmentFromVideo(httpClient *http.Client, cloudURL, token, runID, segNa
 	return nil
 }
 
-func submitMonolithic(httpClient *http.Client, cloudURL, token string, bundle runstore.RunBundle, bundleRoot *os.Root) (SubmitResult, error) {
+func submitMonolithic(httpClient *http.Client, cloudURL, token string, bundle runstore.RunBundle, bundleRoot *os.Root, privateInfos []os.FileInfo) (SubmitResult, error) {
 	var body bytes.Buffer
 	mw := multipart.NewWriter(&body)
 
@@ -608,7 +626,7 @@ func submitMonolithic(httpClient *http.Client, cloudURL, token string, bundle ru
 		_ = mw.WriteField("judge", string(b))
 	}
 	appendMediaPart := func(kind, rel, fieldName, partFileName string) error {
-		f, _, err := openBundleMediaFile(bundleRoot, kind, rel)
+		f, _, err := openBundleMediaFile(bundleRoot, privateInfos, kind, rel)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				return nil

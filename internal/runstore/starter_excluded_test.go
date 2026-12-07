@@ -19,8 +19,16 @@ func TestStarterExcludedManifestSchemaAndSizeLimits(t *testing.T) {
 			{name: "non-array path_hashes", raw: `{"version":1,"path_hashes":"sha256:0000000000000000000000000000000000000000000000000000000000000000"}`},
 			{name: "missing version", raw: `{"path_hashes":[]}`},
 			{name: "wrong version", raw: `{"version":2,"path_hashes":[]}`},
+			{name: "float version", raw: `{"version":1.0,"path_hashes":[]}`},
+			{name: "string version", raw: `{"version":"1","path_hashes":[]}`},
+			{name: "case-folded keys", raw: `{"Version":1,"PATH_HASHES":[]}`},
+			{name: "duplicate path_hashes null then array", raw: `{"version":1,"path_hashes":null,"path_hashes":[]}`},
+			{name: "duplicate path_hashes arrays", raw: `{"version":1,"path_hashes":[],"path_hashes":[]}`},
+			{name: "duplicate version", raw: `{"version":1,"version":1,"path_hashes":[]}`},
 			{name: "unknown field", raw: `{"version":1,"path_hashes":[],"extra":1}`},
 			{name: "invalid hash entry", raw: `{"version":1,"path_hashes":["not-a-hash"]}`},
+			{name: "non-string hash entry", raw: `{"version":1,"path_hashes":[123]}`},
+			{name: "trailing JSON value", raw: `{"version":1,"path_hashes":[]} {}`},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				if _, err := ParseStarterExcludedHashes([]byte(tc.raw)); err == nil {
@@ -86,6 +94,19 @@ func TestStarterExcludedManifestSchemaAndSizeLimits(t *testing.T) {
 		for _, nonCore := range []string{"", "src/other.js", "cfg/sys.json", "src/main.js ", "oauth_creds.md"} {
 			if IsProtectedCoreStarterPath(nonCore) {
 				t.Fatalf("IsProtectedCoreStarterPath(%q) = true, want false", nonCore)
+			}
+		}
+	})
+
+	t.Run("CoversProtectedCoreStarterPath catches both core files and ancestor directories", func(t *testing.T) {
+		for _, covered := range []string{"src", "./src", "src/", "src/main.js", "./src/main.js", "realism.json", "lmark.json"} {
+			if !CoversProtectedCoreStarterPath(covered) {
+				t.Fatalf("CoversProtectedCoreStarterPath(%q) = false, want true", covered)
+			}
+		}
+		for _, uncovered := range []string{"", ".", "./", "src2", "src/other.js", "cfg", "cfg/sys.json", "oauth_creds.md"} {
+			if CoversProtectedCoreStarterPath(uncovered) {
+				t.Fatalf("CoversProtectedCoreStarterPath(%q) = true, want false", uncovered)
 			}
 		}
 	})

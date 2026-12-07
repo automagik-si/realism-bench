@@ -155,6 +155,8 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 	// Copy starter workspace & scene rail.json if declared
 	if req.Task.StarterDir != "" || len(req.Task.RailBytes) > 0 {
 		if err := req.Task.CopyStarter(workDir); err != nil {
+			scrubNeeded = false
+			_ = os.RemoveAll(runDir)
 			return runstore.RunBundle{}, err
 		}
 	}
@@ -476,10 +478,17 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 				return runstore.RunBundle{}, errors.Join(err, unpublishedRunError(runDir, verr))
 			}
 			scrubPaths := mergeWorkspaceRelPaths(extraConfigRelPaths, postDiscover.RelPaths)
+			allHomeRelDirs := mergeWorkspaceHomeRelDirs(extraHomeRelDirs, postDiscover.HomeRelDirs)
 			scrubErr := scrubWorkspaceRuntimeConfigInRoot(wsRoot, scrubPaths)
 			scrubNeeded = false
 			if scrubErr != nil {
 				return runstore.RunBundle{}, errors.Join(err, unpublishedRunError(runDir, fmt.Errorf("scrub workspace runtime config: %w", scrubErr)))
+			}
+			if ierr := verifyWorkspaceIdentity(wsInfo, workDir); ierr != nil {
+				return runstore.RunBundle{}, errors.Join(err, unpublishedRunError(runDir, ierr))
+			}
+			if gerr := verifyNoSensitivePathsInGit(workDir, scrubPaths, allHomeRelDirs); gerr != nil {
+				return runstore.RunBundle{}, errors.Join(err, unpublishedRunError(runDir, gerr))
 			}
 			if merr := runstore.WriteStarterExcludedManifest(runDir, scrubPaths); merr != nil {
 				return runstore.RunBundle{}, errors.Join(err, unpublishedRunError(runDir, fmt.Errorf("write starter excluded manifest: %w", merr)))
@@ -620,10 +629,17 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 		return runstore.RunBundle{}, unpublishedRunError(runDir, verr)
 	}
 	scrubPaths := mergeWorkspaceRelPaths(extraConfigRelPaths, postDiscover.RelPaths)
+	allHomeRelDirs := mergeWorkspaceHomeRelDirs(extraHomeRelDirs, postDiscover.HomeRelDirs)
 	scrubErr := scrubWorkspaceRuntimeConfigInRoot(wsRoot, scrubPaths)
 	scrubNeeded = false
 	if scrubErr != nil {
 		return runstore.RunBundle{}, unpublishedRunError(runDir, fmt.Errorf("scrub workspace runtime config: %w", scrubErr))
+	}
+	if ierr := verifyWorkspaceIdentity(wsInfo, workDir); ierr != nil {
+		return runstore.RunBundle{}, unpublishedRunError(runDir, ierr)
+	}
+	if gerr := verifyNoSensitivePathsInGit(workDir, scrubPaths, allHomeRelDirs); gerr != nil {
+		return runstore.RunBundle{}, unpublishedRunError(runDir, gerr)
 	}
 	if merr := runstore.WriteStarterExcludedManifest(runDir, scrubPaths); merr != nil {
 		return runstore.RunBundle{}, unpublishedRunError(runDir, fmt.Errorf("write starter excluded manifest: %w", merr))
@@ -922,8 +938,8 @@ func validateNoProtectedCoreCollision(paths []string) error {
 		if !ok {
 			continue
 		}
-		if runstore.IsProtectedCoreStarterPath(rel) {
-			return fmt.Errorf("refusing workspace runtime config collision with protected core file %q", rel)
+		if runstore.CoversProtectedCoreStarterPath(rel) {
+			return fmt.Errorf("refusing workspace runtime config collision covering protected core file %q", rel)
 		}
 	}
 	return nil
@@ -1329,13 +1345,10 @@ func writeWorkspaceGitExclude(dir string, homeRelDirs, extraRelPaths []string) e
 	if len(existing) > 0 && existing[len(existing)-1] != '\n' {
 		b.WriteByte('\n')
 	}
-	b.WriteString(".qwen/\n.qwen\n.env\n.env.*\n")
+	b.WriteString(".env\n.env.*\n")
 
 	homePatterns := harness.QwenHomeGitExcludePatterns()
-	for _, homeRel := range mergeWorkspaceHomeRelDirs(homeRelDirs) {
-		if homeRel == ".qwen" {
-			continue
-		}
+	for _, homeRel := range mergeWorkspaceHomeRelDirs([]string{".qwen"}, homeRelDirs) {
 		prefix := ""
 		if homeRel == "." {
 			prefix = "/"
@@ -1363,19 +1376,125 @@ func initGitRepoWithHomes(dir string, homeRelDirs, extraRelPaths []string) error
 		return err
 	}
 	runQuiet(dir, "git", "init", "-q")
-	cleanHomes := mergeWorkspaceHomeRelDirs(homeRelDirs)
+	cleanHomes := mergeWorkspaceHomeRelDirs([]string{".qwen"}, homeRelDirs)
 	cleanExtras := mergeWorkspaceRelPaths(extraRelPaths)
 	if err := writeWorkspaceGitExclude(dir, cleanHomes, cleanExtras); err != nil {
 		return err
 	}
 	runQuiet(dir, "git", "config", "user.name", "lmark")
 	runQuiet(dir, "git", "config", "user.email", "lmark@local")
-	addArgs := []string{"add", "--", ".", ":(exclude).qwen", ":(exclude).qwen/**", ":(exclude).env", ":(exclude).env.*"}
+	addArgs := []string{"add", "--", ".", ":(exclude).env", ":(exclude).env.*"}
 	for _, rel := range cleanExtras {
 		addArgs = append(addArgs, ":(exclude,literal)"+rel)
 	}
 	runQuiet(dir, "git", addArgs...)
 	runQuiet(dir, "git", "commit", "-q", "-m", "lmark: initial workspace", "--allow-empty")
+	return nil
+}
+
+// verifyNoSensitivePathsInGit verifies that neither the Git index nor any commit tree reachable
+// from any ref (or HEAD) contains any path in sensitiveRelPaths or any Qwen-sensitive entry
+// inside any discovered Qwen home directory (preserving exact case and literal whitespace).
+// If .git exists and any git inspection command fails, returns an explicit error so callers fail closed.
+func verifyNoSensitivePathsInGit(workDir string, sensitiveRelPaths, homeRelDirs []string) error {
+	if _, err := os.Lstat(filepath.Join(workDir, ".git")); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("stat workspace .git: %w", err)
+	}
+
+	sensitiveSet := make(map[string]bool, len(sensitiveRelPaths))
+	sensitiveList := make([]string, 0, len(sensitiveRelPaths))
+	for _, raw := range sensitiveRelPaths {
+		rel, ok := normalizeWorkspaceRelPath(raw)
+		if !ok || sensitiveSet[rel] {
+			continue
+		}
+		sensitiveSet[rel] = true
+		sensitiveList = append(sensitiveList, rel)
+	}
+	homes := mergeWorkspaceHomeRelDirs([]string{".qwen"}, homeRelDirs)
+
+	matchesSensitive := func(entry string) bool {
+		if entry == "" {
+			return false
+		}
+		p := filepath.ToSlash(entry)
+		if isWorkspaceDotEnvName(p) {
+			return true
+		}
+		if sensitiveSet[p] {
+			return true
+		}
+		for _, s := range sensitiveList {
+			if strings.HasPrefix(p, s+"/") {
+				return true
+			}
+		}
+		for _, h := range homes {
+			if h == "." {
+				if !strings.Contains(p, "/") && harness.IsQwenSensitiveConfigFileName(p) {
+					return true
+				}
+				continue
+			}
+			if rest, ok := strings.CutPrefix(p, h+"/"); ok && !strings.Contains(rest, "/") && harness.IsQwenSensitiveConfigFileName(rest) {
+				return true
+			}
+		}
+		return false
+	}
+
+	idxCmd := exec.Command("git", "ls-files", "-z")
+	idxCmd.Dir = workDir
+	idxOut, err := idxCmd.Output()
+	if err != nil {
+		return fmt.Errorf("verify git index cleanliness: %w", err)
+	}
+	for _, entry := range strings.Split(string(idxOut), "\x00") {
+		if matchesSensitive(entry) {
+			return fmt.Errorf("refusing publication: sensitive workspace path %q is present in git index", entry)
+		}
+	}
+
+	revCmd := exec.Command("git", "rev-list", "--all")
+	revCmd.Dir = workDir
+	revOut, err := revCmd.Output()
+	if err != nil {
+		return fmt.Errorf("verify git commit history: %w", err)
+	}
+	seenCommits := map[string]bool{}
+	var commits []string
+	for _, sha := range strings.Fields(string(revOut)) {
+		if sha != "" && !seenCommits[sha] {
+			seenCommits[sha] = true
+			commits = append(commits, sha)
+		}
+	}
+	headCmd := exec.Command("git", "rev-parse", "--verify", "-q", "HEAD")
+	headCmd.Dir = workDir
+	if headOut, herr := headCmd.Output(); herr == nil {
+		sha := strings.TrimSpace(string(headOut))
+		if sha != "" && !seenCommits[sha] {
+			seenCommits[sha] = true
+			commits = append(commits, sha)
+		}
+	}
+
+	for _, sha := range commits {
+		treeCmd := exec.Command("git", "ls-tree", "-r", "--name-only", "-z", sha)
+		treeCmd.Dir = workDir
+		treeOut, terr := treeCmd.Output()
+		if terr != nil {
+			return fmt.Errorf("verify git commit tree %s: %w", sha, terr)
+		}
+		for _, entry := range strings.Split(string(treeOut), "\x00") {
+			if matchesSensitive(entry) {
+				return fmt.Errorf("refusing publication: sensitive workspace path %q is present in git commit %s", entry, sha)
+			}
+		}
+	}
 	return nil
 }
 

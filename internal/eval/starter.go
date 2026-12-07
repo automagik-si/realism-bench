@@ -64,7 +64,7 @@ func checkStarterSceneUnmodified(workDir string, task tasks.Task, entry, cfgFile
 }
 
 func checkStarterSceneUnmodifiedInRun(runDir, workDir string, task tasks.Task, entry, cfgFile string, cfgRaw []byte) (bool, error) {
-	if strings.TrimSpace(task.StarterDir) == "" {
+	if task.StarterDir == "" {
 		return false, nil
 	}
 	if !isDefaultIndexEntry(entry) {
@@ -126,16 +126,17 @@ func checkStarterSceneUnmodifiedInRun(runDir, workDir string, task tasks.Task, e
 		for _, p := range workPaths {
 			legacyExcluded[p] = true
 		}
-		if strings.TrimSpace(task.Dir) != "" && strings.TrimSpace(task.StarterDir) != "" {
-			starterRoot := filepath.Join(task.Dir, filepath.FromSlash(strings.TrimSpace(task.StarterDir)))
-			if st, serr := os.Stat(starterRoot); serr == nil && st.IsDir() {
-				starterPaths, derr := harness.DiscoverWorkspaceLocalQwenConfigRelPaths(starterRoot)
-				if derr != nil {
-					return false, fmt.Errorf("discover legacy starter excluded paths: %w", derr)
-				}
-				for _, p := range starterPaths {
-					legacyExcluded[p] = true
-				}
+		starterRoot, hasDiskStarter, serr := task.DiskStarterDir()
+		if serr != nil {
+			return false, fmt.Errorf("resolve legacy starter directory: %w", serr)
+		}
+		if hasDiskStarter {
+			starterPaths, derr := harness.DiscoverWorkspaceLocalQwenConfigRelPaths(starterRoot)
+			if derr != nil {
+				return false, fmt.Errorf("discover legacy starter excluded paths: %w", derr)
+			}
+			for _, p := range starterPaths {
+				legacyExcluded[p] = true
 			}
 		}
 	}

@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"automagik.si/lmark/internal/harness"
 	"automagik.si/lmark/internal/hud"
 	"automagik.si/lmark/internal/runstore"
 	"automagik.si/lmark/internal/tasks"
@@ -472,7 +473,10 @@ func TestFix16RunnerWorkspaceConfigExclusionsScrubAndGuards(t *testing.T) {
 			t.Fatalf(".qwen-profile/settings.json survived scrub: err=%v", err)
 		}
 
-		// 2b: workspace-internal symlink .qwen-link -> real-profile
+		// 2b: runtime-created .qwen-link -> real-profile where real-profile/oauth_creds.json was
+		// ALREADY committed in HEAD must REFUSE PUBLICATION on BOTH normal and agent-error paths;
+		// pre-existing .qwen-link -> real-profile (excluded pre-Git) and runtime-written creds
+		// (never in Git) publish cleanly with 0 Git occurrences!
 		taskDir2, starterDir2 := makeStarter(t)
 		if err := os.MkdirAll(filepath.Join(starterDir2, "real-profile"), 0o755); err != nil {
 			t.Fatal(err)
@@ -481,16 +485,61 @@ func TestFix16RunnerWorkspaceConfigExclusionsScrubAndGuards(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Setenv("QWEN_HOME", "./.qwen-link")
+		for _, agentFailed := range []bool{false, true} {
+			stRefuse, err := runstore.Open(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
+				if err := os.Symlink("real-profile", filepath.Join(opts.WorkDir, ".qwen-link")); err != nil {
+					t.Fatal(err)
+				}
+				now := time.Now()
+				if agentFailed {
+					return hud.Result{ExitCode: 1, StartedAt: now, EndedAt: now, WallS: 0.1}, errors.New("agent failed")
+				}
+				return hud.Result{StartedAt: now, EndedAt: now, WallS: 0.1}, nil
+			}
+			_, err = Execute(context.Background(), stRefuse, RunRequest{
+				Task:        tasks.Task{ID: "r-rain-window", Dir: taskDir2, StarterDir: "starter", Prompt: "build"},
+				User:        "tester",
+				Harness:     "qwen",
+				Model:       "test-model",
+				Headless:    true,
+				DisableHUD:  true,
+				SkipPower:   true,
+				SkipMetrics: true,
+			})
+			if err == nil || !strings.Contains(err.Error(), "present in git") {
+				t.Fatalf("Execute(runtime .qwen-link over committed creds, agentFailed=%v) err = %v, want git cleanliness refusal", agentFailed, err)
+			}
+			runsRefuse, rerr := stRefuse.List("r-rain-window")
+			if rerr != nil || len(runsRefuse) != 0 {
+				t.Fatalf("expected 0 published runs when runtime symlink overlaps HEAD (agentFailed=%v), got %d (err=%v)", agentFailed, len(runsRefuse), rerr)
+			}
+		}
+
+		// Runtime-created .qwen-link -> real-profile where oauth_creds.json is created DURING run (0 in Git) publishes cleanly.
+		taskDir2Clean, _ := makeStarter(t)
+		stCleanLink, err := runstore.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
 		runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
-			// Agent creates internal symlink .qwen-link -> real-profile during run (CopyStarter skips symlinks).
+			if err := os.MkdirAll(filepath.Join(opts.WorkDir, "real-profile"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(opts.WorkDir, "real-profile", "oauth_creds.json"), []byte(`{"tok":"RUNTIME_ONLY_SECRET"}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
 			if err := os.Symlink("real-profile", filepath.Join(opts.WorkDir, ".qwen-link")); err != nil {
 				t.Fatal(err)
 			}
 			now := time.Now()
 			return hud.Result{StartedAt: now, EndedAt: now, WallS: 0.1}, nil
 		}
-		bundle2, err := Execute(context.Background(), st, RunRequest{
-			Task:        tasks.Task{ID: "r-rain-window", Dir: taskDir2, StarterDir: "starter", Prompt: "build"},
+		bundle2, err := Execute(context.Background(), stCleanLink, RunRequest{
+			Task:        tasks.Task{ID: "r-rain-window", Dir: taskDir2Clean, StarterDir: "starter", Prompt: "build"},
 			User:        "tester",
 			Harness:     "qwen",
 			Model:       "test-model",
@@ -500,12 +549,42 @@ func TestFix16RunnerWorkspaceConfigExclusionsScrubAndGuards(t *testing.T) {
 			SkipMetrics: true,
 		})
 		if err != nil {
-			t.Fatalf("Execute(internal symlink): %v", err)
+			t.Fatalf("Execute(clean runtime internal symlink): %v", err)
 		}
 		for _, gone := range []string{".qwen-link", "real-profile/oauth_creds.json"} {
 			if _, err := os.Lstat(filepath.Join(bundle2.Dir, "workspace", gone)); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("expected %q removed after internal symlink scrub, lstat err=%v", gone, err)
 			}
+		}
+
+		// Pre-existing .qwen-link -> real-profile BEFORE initGitRepoWithHomes excludes real-profile/oauth_creds.json pre-Git (0 Git occurrences).
+		preWS := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(preWS, "real-profile"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(preWS, "real-profile", "oauth_creds.json"), []byte(`{"tok":"PRE_GIT_EXCLUDED"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("real-profile", filepath.Join(preWS, ".qwen-link")); err != nil {
+			t.Fatal(err)
+		}
+		preRoot, err := os.OpenRoot(preWS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer preRoot.Close()
+		preDisc, err := harness.DiscoverWorkspaceLocalQwenConfigInRoot(preRoot, preWS)
+		if err != nil {
+			t.Fatalf("pre-Git Discover: %v", err)
+		}
+		if err := initGitRepoWithHomes(preWS, preDisc.HomeRelDirs, preDisc.RelPaths); err != nil {
+			t.Fatalf("initGitRepoWithHomes(pre-existing link): %v", err)
+		}
+		if err := scrubWorkspaceRuntimeConfigInRoot(preRoot, preDisc.RelPaths); err != nil {
+			t.Fatalf("scrub(pre-existing link): %v", err)
+		}
+		if err := verifyNoSensitivePathsInGit(preWS, preDisc.RelPaths, preDisc.HomeRelDirs); err != nil {
+			t.Fatalf("verifyNoSensitivePathsInGit(pre-existing link): %v", err)
 		}
 
 		// 2c: escaping symlink .qwen-escape -> externalDir must refuse publication and leave external untouched.
@@ -775,6 +854,196 @@ func TestFix16RunnerWorkspaceConfigExclusionsScrubAndGuards(t *testing.T) {
 		runs, err := st.List("r-rain-window")
 		if err != nil || len(runs) != 0 {
 			t.Fatalf("expected 0 published runs on unreadable .qwen-ws/.env, got %d (err=%v)", len(runs), err)
+		}
+	})
+}
+
+func TestFix17RunnerFindingsUnix(t *testing.T) {
+	clearEnv := func(t *testing.T) {
+		t.Helper()
+		for _, k := range []string{
+			"QWEN_HOME",
+			"QWEN_RUNTIME_DIR",
+			"QWEN_CODE_SYSTEM_SETTINGS_PATH",
+			"QWEN_CODE_SYSTEM_DEFAULTS_PATH",
+			"QWEN_CODE_TRUSTED_FOLDERS_PATH",
+		} {
+			t.Setenv(k, "")
+		}
+	}
+
+	makeStarter := func(t *testing.T) (string, string) {
+		t.Helper()
+		taskDir := t.TempDir()
+		starterDir := filepath.Join(taskDir, "starter")
+		if err := os.MkdirAll(filepath.Join(starterDir, "src"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(starterDir, "index.html"), []byte("<!doctype html><html></html>\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(starterDir, "src", "main.js"), []byte("export const untouched = true;\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(starterDir, "realism.json"), []byte(`{"entry":"/index.html"}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return taskDir, starterDir
+	}
+
+	t.Run("Finding 2: exact git check-ignore precision across .qwen/, .qwen-ws/, and root .", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			home   string
+			prefix string
+		}{
+			{name: "default .qwen", home: ".qwen", prefix: ".qwen/"},
+			{name: "alternate .qwen-ws", home: ".qwen-ws", prefix: ".qwen-ws/"},
+			{name: "workspace root .", home: ".", prefix: ""},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ws := t.TempDir()
+				if err := initGitRepoWithHomes(ws, []string{tc.home}, nil); err != nil {
+					t.Fatalf("initGitRepoWithHomes: %v", err)
+				}
+				notIgnored := []string{
+					tc.prefix + "settings.json.notes.tmp",
+					tc.prefix + "oauth_creds.json.tmp.notes",
+					tc.prefix + "oauth_creds.lock.stale.notes",
+					tc.prefix + "oauth_creds.md",
+					tc.prefix + "notes.md",
+					tc.prefix + "oauth_creds.json.tmp.1abc.12345678-1234-4123-8123-123456789abc",
+				}
+				for _, rel := range notIgnored {
+					cmd := exec.Command("git", "check-ignore", "-q", rel)
+					cmd.Dir = ws
+					if err := cmd.Run(); err == nil {
+						t.Fatalf("git check-ignore(%q) exited 0 (ignored), want exit 1 (NOT ignored)", rel)
+					}
+				}
+				ignored := []string{
+					tc.prefix + "settings.json.a1b2c3d4e5f6.tmp",
+					tc.prefix + "oauth_creds.json.tmp.4242.12345678-1234-4123-8123-123456789abc",
+					tc.prefix + "oauth_creds.lock.stale.12345678-1234-4123-8123-123456789abc",
+					tc.prefix + "oauth_creds.lock",
+					tc.prefix + "settings.json",
+					tc.prefix + ".env",
+				}
+				for _, rel := range ignored {
+					cmd := exec.Command("git", "check-ignore", "-q", rel)
+					cmd.Dir = ws
+					if err := cmd.Run(); err != nil {
+						t.Fatalf("git check-ignore(%q) exited non-zero (%v), want exit 0 (ignored)", rel, err)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("Finding 7: QWEN_CODE_SYSTEM_SETTINGS_PATH=./src rejected before Git init and in direct scrub", func(t *testing.T) {
+		clearEnv(t)
+		t.Setenv("HOME", t.TempDir())
+		t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", "./src")
+
+		taskDir, _ := makeStarter(t)
+		orig := runAgent
+		runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
+			t.Fatal("runAgent should not execute when QWEN_CODE_SYSTEM_SETTINGS_PATH=./src collides with src/main.js")
+			return hud.Result{}, nil
+		}
+		t.Cleanup(func() { runAgent = orig })
+
+		st, err := runstore.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Execute(context.Background(), st, RunRequest{
+			Task:        tasks.Task{ID: "r-rain-window", Dir: taskDir, StarterDir: "starter", Prompt: "build"},
+			User:        "tester",
+			Harness:     "qwen",
+			Model:       "test-model",
+			Headless:    true,
+			DisableHUD:  true,
+			SkipPower:   true,
+			SkipMetrics: true,
+		}); err == nil {
+			t.Fatal("Execute(QWEN_CODE_SYSTEM_SETTINGS_PATH=./src) = nil error, want refusal")
+		}
+		runs, err := st.List("r-rain-window")
+		if err != nil || len(runs) != 0 {
+			t.Fatalf("expected 0 published runs, got %d (err=%v)", len(runs), err)
+		}
+
+		// Direct initGitRepoWithHomes and scrubWorkspaceRuntimeConfig must also refuse "src".
+		ws := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(ws, "src"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(ws, "src", "main.js"), []byte("CORE_SRC"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := initGitRepoWithHomes(ws, nil, []string{"src"}); err == nil {
+			t.Fatal("initGitRepoWithHomes([src]) = nil error, want protected core refusal")
+		}
+		if _, err := os.Stat(filepath.Join(ws, ".git")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf(".git should not be created on refused core collision (err=%v)", err)
+		}
+		if err := scrubWorkspaceRuntimeConfig(ws, []string{"src"}); err == nil {
+			t.Fatal("scrubWorkspaceRuntimeConfig([src]) = nil error, want protected core refusal")
+		}
+		if raw, err := os.ReadFile(filepath.Join(ws, "src", "main.js")); err != nil || string(raw) != "CORE_SRC" {
+			t.Fatalf("src/main.js harmed during refused scrub: err=%v raw=%q", err, string(raw))
+		}
+	})
+
+	t.Run("Finding 11: partial CopyStarter failure removes staging run directory cleanly", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root bypasses POSIX file permission checks")
+		}
+		clearEnv(t)
+		t.Setenv("HOME", t.TempDir())
+
+		taskDir, starterDir := makeStarter(t)
+		// Put a sensitive .qwen/settings.json copied BEFORE an unreadable zz_unreadable.txt.
+		if err := os.MkdirAll(filepath.Join(starterDir, ".qwen"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(starterDir, ".qwen", "settings.json"), []byte(`{"env":{"API_KEY":"STAGING_SECRET"}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		unreadable := filepath.Join(starterDir, "zz_unreadable.txt")
+		if err := os.WriteFile(unreadable, []byte("blocked"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(unreadable, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(unreadable, 0o600) })
+
+		storeRoot := t.TempDir()
+		st, err := runstore.Open(storeRoot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Execute(context.Background(), st, RunRequest{
+			Task:        tasks.Task{ID: "r-rain-window", Dir: taskDir, StarterDir: "starter", Prompt: "build"},
+			User:        "tester",
+			Harness:     "qwen",
+			Model:       "test-model",
+			Headless:    true,
+			DisableHUD:  true,
+			SkipPower:   true,
+			SkipMetrics: true,
+		}); err == nil {
+			t.Fatal("Execute(partial CopyStarter failure) = nil error, want error")
+		}
+		stagingTaskDir := filepath.Join(storeRoot, ".staging", "r-rain-window")
+		entries, err := os.ReadDir(stagingTaskDir)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("ReadDir(%s): %v", stagingTaskDir, err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("partial staging runDir was left behind after CopyStarter failure: %v", entries)
 		}
 	})
 }

@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -30,6 +31,12 @@ type StarterExcludedManifest struct {
 	PathHashes []string `json:"path_hashes"`
 }
 
+var protectedCoreStarterPaths = []string{
+	"src/main.js",
+	"realism.json",
+	"lmark.json",
+}
+
 // IsProtectedCoreStarterPath reports whether rel names a core scene file
 // (src/main.js, realism.json, or lmark.json) that must never be excluded from Git,
 // scrubbed as runtime config, or omitted from starter-modification verification.
@@ -38,12 +45,31 @@ func IsProtectedCoreStarterPath(rel string) bool {
 		return false
 	}
 	clean := filepath.ToSlash(filepath.Clean(rel))
-	switch clean {
-	case "src/main.js", "realism.json", "lmark.json":
-		return true
-	default:
+	for _, core := range protectedCoreStarterPaths {
+		if clean == core {
+			return true
+		}
+	}
+	return false
+}
+
+// CoversProtectedCoreStarterPath reports whether rel names a protected core starter file
+// (src/main.js, realism.json, or lmark.json) OR an ancestor directory prefix of one
+// (for example, "src" covers "src/main.js").
+func CoversProtectedCoreStarterPath(rel string) bool {
+	if rel == "" {
 		return false
 	}
+	clean := filepath.ToSlash(filepath.Clean(rel))
+	if clean == "" || clean == "." {
+		return false
+	}
+	for _, core := range protectedCoreStarterPaths {
+		if clean == core || strings.HasPrefix(core, clean+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 // IsProtectedStarterCoreRelPath is an alias for IsProtectedCoreStarterPath.
@@ -133,41 +159,114 @@ func WriteStarterExcludedManifest(runDir string, relPaths []string) error {
 	return nil
 }
 
-// ParseStarterExcludedHashes strictly decodes and validates starter_excluded.json bytes.
-// Version 1 requires an explicit, non-null JSON array for "path_hashes" and enforces
+// ParseStarterExcludedHashes strictly decodes and validates starter_excluded.json bytes using
+// a case-sensitive, duplicate-rejecting streaming JSON token parser.
+// Version 1 requires exact keys "version" (integer 1) and "path_hashes" (non-null array of
+// sha256:<64 lower hex>) once each, no unknown keys, no trailing tokens, and enforces
 // MaxStarterExcludedManifestSize.
 func ParseStarterExcludedHashes(raw []byte) (map[string]bool, error) {
 	if len(raw) > MaxStarterExcludedManifestSize {
 		return nil, fmt.Errorf("%s exceeds %d byte limit (%d bytes)", StarterExcludedFile, MaxStarterExcludedManifestSize, len(raw))
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	var m struct {
-		Version    *int      `json:"version"`
-		PathHashes *[]string `json:"path_hashes"`
-	}
-	if err := dec.Decode(&m); err != nil {
+	dec.UseNumber()
+
+	tok, err := dec.Token()
+	if err != nil {
 		return nil, fmt.Errorf("decode %s: %w", StarterExcludedFile, err)
 	}
-	var extra any
-	if err := dec.Decode(&extra); err != io.EOF {
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return nil, fmt.Errorf("decode %s: expected JSON object", StarterExcludedFile)
+	}
+
+	var (
+		seenVersion    bool
+		seenPathHashes bool
+		out            map[string]bool
+	)
+
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return nil, fmt.Errorf("decode %s: %w", StarterExcludedFile, err)
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return nil, fmt.Errorf("decode %s: expected string key", StarterExcludedFile)
+		}
+		switch key {
+		case "version":
+			if seenVersion {
+				return nil, fmt.Errorf("duplicate version field in %s", StarterExcludedFile)
+			}
+			seenVersion = true
+			valTok, err := dec.Token()
+			if err != nil {
+				return nil, fmt.Errorf("decode %s version: %w", StarterExcludedFile, err)
+			}
+			num, ok := valTok.(json.Number)
+			if !ok {
+				return nil, fmt.Errorf("invalid version type in %s", StarterExcludedFile)
+			}
+			numStr := num.String()
+			ver, perr := strconv.ParseInt(numStr, 10, 64)
+			if perr != nil {
+				return nil, fmt.Errorf("invalid version %q in %s", numStr, StarterExcludedFile)
+			}
+			if ver != StarterExcludedManifestVersion {
+				return nil, fmt.Errorf("unsupported %s version %d", StarterExcludedFile, ver)
+			}
+		case "path_hashes":
+			if seenPathHashes {
+				return nil, fmt.Errorf("duplicate path_hashes field in %s", StarterExcludedFile)
+			}
+			seenPathHashes = true
+			arrStart, err := dec.Token()
+			if err != nil {
+				return nil, fmt.Errorf("decode %s path_hashes: %w", StarterExcludedFile, err)
+			}
+			if delim, ok := arrStart.(json.Delim); !ok || delim != '[' {
+				return nil, fmt.Errorf("missing or null path_hashes in %s", StarterExcludedFile)
+			}
+			out = make(map[string]bool)
+			for dec.More() {
+				elemTok, err := dec.Token()
+				if err != nil {
+					return nil, fmt.Errorf("decode %s path_hashes element: %w", StarterExcludedFile, err)
+				}
+				h, ok := elemTok.(string)
+				if !ok || !isValidStarterExcludedHash(h) {
+					return nil, fmt.Errorf("invalid hash entry in %s", StarterExcludedFile)
+				}
+				out[h] = true
+			}
+			arrEnd, err := dec.Token()
+			if err != nil {
+				return nil, fmt.Errorf("decode %s path_hashes end: %w", StarterExcludedFile, err)
+			}
+			if delim, ok := arrEnd.(json.Delim); !ok || delim != ']' {
+				return nil, fmt.Errorf("decode %s: expected closing ']'", StarterExcludedFile)
+			}
+		default:
+			return nil, fmt.Errorf("unknown field %q in %s", key, StarterExcludedFile)
+		}
+	}
+
+	endTok, err := dec.Token()
+	if err != nil {
+		return nil, fmt.Errorf("decode %s: %w", StarterExcludedFile, err)
+	}
+	if delim, ok := endTok.(json.Delim); !ok || delim != '}' {
+		return nil, fmt.Errorf("decode %s: expected closing '}'", StarterExcludedFile)
+	}
+	if _, err := dec.Token(); err != io.EOF {
 		return nil, fmt.Errorf("trailing data in %s", StarterExcludedFile)
 	}
-	if m.Version == nil {
+	if !seenVersion {
 		return nil, fmt.Errorf("missing version in %s", StarterExcludedFile)
 	}
-	if *m.Version != StarterExcludedManifestVersion {
-		return nil, fmt.Errorf("unsupported %s version %d", StarterExcludedFile, *m.Version)
-	}
-	if m.PathHashes == nil {
+	if !seenPathHashes {
 		return nil, fmt.Errorf("missing or null path_hashes in %s", StarterExcludedFile)
-	}
-	out := make(map[string]bool, len(*m.PathHashes))
-	for _, h := range *m.PathHashes {
-		if !isValidStarterExcludedHash(h) {
-			return nil, fmt.Errorf("invalid hash entry in %s", StarterExcludedFile)
-		}
-		out[h] = true
 	}
 	return out, nil
 }

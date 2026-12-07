@@ -1142,4 +1142,94 @@ func TestStarterUnmodifiedWithScrubbedRelativeQwenHome(t *testing.T) {
 			t.Fatalf("EvalScene executed cfg.Install despite starter_unmodified=true (marker stat err=%v)", serr)
 		}
 	})
+
+	t.Run("Finding 5 legacy-space: manifestless run with disk starter dir literally named ' starter ' detects starter_unmodified=true before install", func(t *testing.T) {
+		spaceTasksDir := t.TempDir()
+		spaceTaskID := "r-legacy-space-starter"
+		spaceTaskDir := filepath.Join(spaceTasksDir, spaceTaskID)
+		spaceStarterDir := filepath.Join(spaceTaskDir, " starter ")
+		if err := os.MkdirAll(filepath.Join(spaceStarterDir, "src"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(spaceStarterDir, "cfg"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		installMarker := filepath.Join(t.TempDir(), "install-should-not-run")
+		cfgBody := fmt.Sprintf(`{"install":"touch %s && exit 99","build":"true","serve":"true","port":4173,"entry":"/index.html"}`, installMarker)
+		if err := os.WriteFile(filepath.Join(spaceStarterDir, "realism.json"), []byte(cfgBody), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(spaceStarterDir, "index.html"), []byte("<!doctype html><html></html>\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(spaceStarterDir, "src", "main.js"), []byte("export const untouched = true;\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(spaceStarterDir, "cfg", "sys.json"), []byte(`{"env":{"TOKEN":"SECRET"}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(spaceTaskDir, "PROMPT.md"), []byte("build a scene\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(spaceTaskDir, "task.json"), []byte(`{"id":"r-legacy-space-starter","title":"Legacy Space","kind":"scene","starter_dir":" starter ","scene":{"tier":"anchored","duration_s":8}}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		t.Setenv("REALISM_BENCH_TASKS_DIR", spaceTasksDir)
+		t.Setenv("QWEN_HOME", "")
+		t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", "./cfg/sys.json")
+		t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", "")
+		t.Setenv("QWEN_CODE_TRUSTED_FOLDERS_PATH", "")
+
+		spaceTask, err := tasks.Load(spaceTaskID)
+		if err != nil {
+			t.Fatalf("tasks.Load(%s): %v", spaceTaskID, err)
+		}
+		diskRoot, ok, err := spaceTask.DiskStarterDir()
+		if err != nil || !ok || filepath.Base(diskRoot) != " starter " {
+			t.Fatalf("DiskStarterDir() = (%q, %v, %v), want basename ' starter '", diskRoot, ok, err)
+		}
+
+		store, err := runstore.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		runID, runDir, err := store.NewRunDir(spaceTaskID, "qwen", "test-model")
+		if err != nil {
+			t.Fatal(err)
+		}
+		workDir := filepath.Join(runDir, "workspace")
+		if err := spaceTask.CopyStarter(workDir); err != nil {
+			t.Fatalf("CopyStarter: %v", err)
+		}
+		// Simulate historical scrubbed run without starter_excluded.json.
+		_ = os.RemoveAll(filepath.Join(workDir, "cfg"))
+		meta := runstore.RunMeta{
+			ID:              runID,
+			Task:            spaceTaskID,
+			SuiteVersion:    spaceTask.SuiteVersion,
+			TaskVersion:     spaceTask.TaskVersion,
+			ProtocolVersion: spaceTask.ProtocolVersion,
+			User:            "tester",
+			Harness:         "qwen",
+			Model:           "test-model",
+			StartedAt:       time.Now().UTC(),
+			EndedAt:         time.Now().UTC(),
+		}
+		if err := store.SaveMeta(runDir, meta); err != nil {
+			t.Fatal(err)
+		}
+
+		rep, err := Run(context.Background(), store, runID, Options{})
+		if err != nil {
+			t.Fatalf("EvalScene(legacy-space): %v", err)
+		}
+		if !rep.StarterUnmodified || rep.Passed {
+			t.Fatalf("EvalScene(legacy-space) = {StarterUnmodified:%v Passed:%v Reason:%q}, want {true false}",
+				rep.StarterUnmodified, rep.Passed, rep.FailureReason)
+		}
+		if _, serr := os.Stat(installMarker); !errors.Is(serr, os.ErrNotExist) {
+			t.Fatalf("EvalScene(legacy-space) executed install despite starter_unmodified=true (stat err=%v)", serr)
+		}
+	})
 }

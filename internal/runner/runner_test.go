@@ -1743,7 +1743,7 @@ func TestFix15CredentialsWhitespaceMissingIntermediateAndStarterManifest(t *test
 			if err := os.WriteFile(filepath.Join(opts.WorkDir, ".qwen", "google_accounts.json"), []byte(`{"token":"RUNTIME_GOOGLE_SECRET"}`), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(filepath.Join(opts.WorkDir, ".qwen-ws", "oauth_creds.json.tmp.999"), []byte(`{"token":"RUNTIME_ALT_TMP_SECRET"}`), 0o600); err != nil {
+			if err := os.WriteFile(filepath.Join(opts.WorkDir, ".qwen-ws", "oauth_creds.json.tmp.999.12345678-1234-4123-8123-123456789abc"), []byte(`{"token":"RUNTIME_ALT_TMP_SECRET"}`), 0o600); err != nil {
 				t.Fatal(err)
 			}
 			// Attempt to plant forged starter_excluded.json in runDir outside workspace/.

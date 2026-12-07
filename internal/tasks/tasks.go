@@ -304,60 +304,76 @@ func (t Task) CopyStarter(workDir string) error {
 	return nil
 }
 
+// DiskStarterDir returns the literal on-disk starter directory path when t.Dir and t.StarterDir
+// are non-empty and the resolved directory exists on disk. It never trims whitespace from
+// t.StarterDir, matching CopyStarter, ListStarterFiles, and ReadStarterFile. Returns ("", false, nil)
+// when unset or os.ErrNotExist, and returns an error on non-directory targets or unexpected stat errors.
+func (t Task) DiskStarterDir() (string, bool, error) {
+	if t.Dir == "" || t.StarterDir == "" {
+		return "", false, nil
+	}
+	starterRoot := filepath.Clean(filepath.Join(t.Dir, t.StarterDir))
+	st, err := os.Stat(starterRoot)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", false, nil
+		}
+		return "", false, err
+	}
+	if !st.IsDir() {
+		return "", false, fmt.Errorf("starter directory %q is not a directory", starterRoot)
+	}
+	return starterRoot, true, nil
+}
+
 // ListStarterFiles returns the sorted relative slash paths of all regular files in the task's
 // starter template, checking the on-disk starter directory first (when t.Dir is set) and falling
 // back to the embedded BuiltinFS. It excludes rail.json (overlaid per task by CopyStarter) and
 // package-lock.json (which may be rewritten by npm install).
 func (t Task) ListStarterFiles() ([]string, error) {
-	if strings.TrimSpace(t.StarterDir) == "" {
+	if t.StarterDir == "" {
 		return nil, nil
 	}
 	isExcluded := func(rel string) bool {
 		return rel == "rail.json" || rel == "package-lock.json" ||
 			rel == ".env" || strings.HasPrefix(rel, ".env.")
 	}
-	if t.Dir != "" {
-		starterRoot := filepath.Clean(filepath.Join(t.Dir, t.StarterDir))
-		st, err := os.Stat(starterRoot)
-		if err == nil {
-			if !st.IsDir() {
-				return nil, fmt.Errorf("starter directory %q is not a directory", starterRoot)
+	starterRoot, hasDisk, err := t.DiskStarterDir()
+	if err != nil {
+		return nil, err
+	}
+	if hasDisk {
+		var files []string
+		err := filepath.WalkDir(starterRoot, func(p string, d os.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
 			}
-			var files []string
-			err := filepath.WalkDir(starterRoot, func(p string, d os.DirEntry, walkErr error) error {
-				if walkErr != nil {
-					return walkErr
+			rel, err := filepath.Rel(starterRoot, p)
+			if err != nil || rel == "." {
+				return err
+			}
+			if d.IsDir() {
+				n := d.Name()
+				if n == "node_modules" || n == "dist" || n == ".git" || n == ".qwen" {
+					return filepath.SkipDir
 				}
-				rel, err := filepath.Rel(starterRoot, p)
-				if err != nil || rel == "." {
-					return err
-				}
-				if d.IsDir() {
-					n := d.Name()
-					if n == "node_modules" || n == "dist" || n == ".git" || n == ".qwen" {
-						return filepath.SkipDir
-					}
-					return nil
-				}
-				if !d.Type().IsRegular() {
-					return nil
-				}
-				slashRel := filepath.ToSlash(rel)
-				if isExcluded(slashRel) {
-					return nil
-				}
-				files = append(files, slashRel)
 				return nil
-			})
-			if err != nil {
-				return nil, err
 			}
-			sort.Strings(files)
-			return files, nil
-		}
-		if !errors.Is(err, os.ErrNotExist) {
+			if !d.Type().IsRegular() {
+				return nil
+			}
+			slashRel := filepath.ToSlash(rel)
+			if isExcluded(slashRel) {
+				return nil
+			}
+			files = append(files, slashRel)
+			return nil
+		})
+		if err != nil {
 			return nil, err
 		}
+		sort.Strings(files)
+		return files, nil
 	}
 	if bFS := builtintasks.BuiltinFS(); bFS != nil {
 		embRoot := strings.TrimPrefix(path.Clean(path.Join(t.ID, t.StarterDir)), "/")
@@ -411,18 +427,10 @@ func (t Task) ReadStarterFile(relPath string) ([]byte, error) {
 	if t.StarterDir == "" {
 		return nil, os.ErrNotExist
 	}
-	if t.Dir != "" {
-		starterRoot := filepath.Clean(filepath.Join(t.Dir, t.StarterDir))
-		st, err := os.Stat(starterRoot)
-		if err == nil {
-			if !st.IsDir() {
-				return nil, fmt.Errorf("starter directory %q is not a directory", starterRoot)
-			}
-			return ReadBoundedRegularFileInDir(starterRoot, clean, maxStarterFileBytes)
-		}
-		if !errors.Is(err, os.ErrNotExist) {
-			return nil, err
-		}
+	if starterRoot, hasDisk, err := t.DiskStarterDir(); err != nil {
+		return nil, err
+	} else if hasDisk {
+		return ReadBoundedRegularFileInDir(starterRoot, clean, maxStarterFileBytes)
 	}
 	if bFS := builtintasks.BuiltinFS(); bFS != nil {
 		embRoot := strings.TrimPrefix(path.Clean(path.Join(t.ID, t.StarterDir)), "/")
