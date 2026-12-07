@@ -1676,3 +1676,184 @@ func TestFix50StarterGateCompileCacheAndDiagnosticManifest(t *testing.T) {
 		}
 	})
 }
+
+func TestFix51StarterDiagnosticJSONSchemaDetection(t *testing.T) {
+	task, err := tasks.Load("r-rain-window")
+	if err != nil {
+		t.Fatalf("tasks.Load(r-rain-window): %v", err)
+	}
+
+	validSchemas := map[string]string{
+		"qwen-profile.json":         `{"nodes":[{"id":1,"callFrame":{"functionName":"(root)","scriptId":"0","url":"","lineNumber":-1,"columnNumber":-1}}],"startTime":1000,"endTime":2000,"samples":[1],"timeDeltas":[100]}`,
+		"profiles/heap.json":        `{"head":{"callFrame":{"functionName":"(root)","scriptId":"0","url":""},"selfSize":0,"id":1,"children":[]},"samples":[]}`,
+		"timeline.json":             `{"traceEvents":[{"pid":123,"tid":123,"ts":1000,"ph":"X","cat":"v8","name":"V8.DeserializeIsolate","dur":10,"args":{}}]}`,
+		"traces/empty-trace.json":   `{"traceEvents":[],"metadata":{"clock-domain":"LINUX_CLOCK_MONOTONIC"}}`,
+		"custom-report.json":        `{"header":{"reportVersion":5,"event":"JavaScript API","nodejsVersion":"v22.23.1"},"javascriptHeap":{},"sharedObjects":[]}`,
+		"snapshots/custom-snap.json": `{"snapshot":{"meta":{"node_fields":[]},"node_count":1,"edge_count":0},"nodes":[],"edges":[],"strings":[]}`,
+	}
+
+	t.Run("all 5 V8/Node diagnostic JSON schemas discounted without starter_excluded.json", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := task.CopyStarter(dir); err != nil {
+			t.Fatalf("CopyStarter: %v", err)
+		}
+		for rel, body := range validSchemas {
+			dst := filepath.Join(dir, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(dst, []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cfg, cfgFile, cfgRaw, err := loadSceneConfigBounded(dir)
+		if err != nil {
+			t.Fatalf("loadSceneConfigBounded: %v", err)
+		}
+		if unmod, err := checkStarterSceneUnmodified(dir, task, cfg.Entry, cfgFile, cfgRaw); err != nil || !unmod {
+			t.Fatalf("untouched workspace with all 5 diagnostic JSON schemas = (%v, %v), want (true, nil)", unmod, err)
+		}
+
+		// Adding rain.mjs or src/rain.mjs in the same workspace MUST mark modified.
+		for _, added := range []string{"rain.mjs", "src/rain.mjs", "traces/rain.mjs"} {
+			t.Run("sibling_"+strings.ReplaceAll(added, "/", "_"), func(t *testing.T) {
+				d := t.TempDir()
+				if err := task.CopyStarter(d); err != nil {
+					t.Fatalf("CopyStarter: %v", err)
+				}
+				if err := os.WriteFile(filepath.Join(d, "qwen-profile.json"), []byte(validSchemas["qwen-profile.json"]), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(d, "timeline.json"), []byte(validSchemas["timeline.json"]), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				dst := filepath.Join(d, filepath.FromSlash(added))
+				if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(dst, []byte("export const rain = 1;\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				c, cf, cr, err := loadSceneConfigBounded(d)
+				if err != nil {
+					t.Fatalf("loadSceneConfigBounded: %v", err)
+				}
+				if unmod, err := checkStarterSceneUnmodified(d, task, c.Entry, cf, cr); err != nil || unmod {
+					t.Fatalf("workspace with diagnostic JSON + %q = (%v, %v), want (false, nil)", added, unmod, err)
+				}
+			})
+		}
+	})
+
+	t.Run("ordinary scene JSON, unknown top-level keys, malformed fields, symlinks, and FIFOs never discounted", func(t *testing.T) {
+		nonDiagnosticJSON := map[string]string{
+			"scene_data.json":         `{"drops":20,"wind":0.5}`,
+			"nodes_numbers.json":      `{"nodes":[1,2,3]}`,
+			"empty_cpu_nodes.json":    `{"nodes":[],"startTime":1,"endTime":2}`,
+			"cpu_extra_key.json":      `{"nodes":[{"id":1,"callFrame":{"functionName":"(root)","scriptId":"0","url":""}}],"startTime":1,"endTime":2,"extra":true}`,
+			"heap_extra_key.json":     `{"head":{"callFrame":{"functionName":"(root)","scriptId":"0","url":""},"selfSize":0,"id":1,"children":[]},"samples":[],"extra":1}`,
+			"trace_extra_key.json":    `{"traceEvents":[],"extra":true}`,
+			"trace_null_events.json":  `{"traceEvents":null}`,
+			"trace_bad_event.json":    `{"traceEvents":[{"pid":"1","tid":1,"ts":1,"ph":"X","cat":"v8","name":"x"}]}`,
+			"report_extra_key.json":   `{"header":{"reportVersion":5,"event":"e","nodejsVersion":"v22"},"scene":true}`,
+			"snap_extra_key.json":     `{"snapshot":{"meta":{},"node_count":1,"edge_count":0},"nodes":[],"edges":[],"strings":[],"extra":1}`,
+			"json_array.json":         `[{"nodes":[]}]`,
+			"invalid.json":            `{not valid json`,
+		}
+		for rel, body := range nonDiagnosticJSON {
+			t.Run(rel, func(t *testing.T) {
+				d := t.TempDir()
+				if err := task.CopyStarter(d); err != nil {
+					t.Fatalf("CopyStarter: %v", err)
+				}
+				if err := os.WriteFile(filepath.Join(d, rel), []byte(body), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				c, cf, cr, err := loadSceneConfigBounded(d)
+				if err != nil {
+					t.Fatalf("loadSceneConfigBounded: %v", err)
+				}
+				if unmod, err := checkStarterSceneUnmodified(d, task, c.Entry, cf, cr); err != nil || unmod {
+					t.Fatalf("workspace with non-diagnostic %q = (%v, %v), want (false, nil)", rel, unmod, err)
+				}
+			})
+		}
+
+		if runtime.GOOS != "windows" {
+			t.Run("symlink_json_not_discounted", func(t *testing.T) {
+				d := t.TempDir()
+				if err := task.CopyStarter(d); err != nil {
+					t.Fatalf("CopyStarter: %v", err)
+				}
+				target := filepath.Join(t.TempDir(), "real-prof.json")
+				if err := os.WriteFile(target, []byte(validSchemas["qwen-profile.json"]), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(target, filepath.Join(d, "qwen-profile.json")); err != nil {
+					t.Fatal(err)
+				}
+				c, cf, cr, err := loadSceneConfigBounded(d)
+				if err != nil {
+					t.Fatalf("loadSceneConfigBounded: %v", err)
+				}
+				if unmod, err := checkStarterSceneUnmodified(d, task, c.Entry, cf, cr); err != nil || unmod {
+					t.Fatalf("workspace with symlinked qwen-profile.json = (%v, %v), want (false, nil)", unmod, err)
+				}
+			})
+
+			t.Run("fifo_json_does_not_block_and_counts_as_added", func(t *testing.T) {
+				if _, err := exec.LookPath("mkfifo"); err != nil {
+					t.Skip("mkfifo not available")
+				}
+				d := t.TempDir()
+				if err := task.CopyStarter(d); err != nil {
+					t.Fatalf("CopyStarter: %v", err)
+				}
+				fifoPath := filepath.Join(d, "pipe.json")
+				if out, err := exec.Command("mkfifo", fifoPath).CombinedOutput(); err != nil {
+					t.Fatalf("mkfifo: %v (%s)", err, string(out))
+				}
+				c, cf, cr, err := loadSceneConfigBounded(d)
+				if err != nil {
+					t.Fatalf("loadSceneConfigBounded: %v", err)
+				}
+				if unmod, err := checkStarterSceneUnmodified(d, task, c.Entry, cf, cr); err != nil || unmod {
+					t.Fatalf("workspace with FIFO pipe.json = (%v, %v), want (false, nil)", unmod, err)
+				}
+			})
+		}
+	})
+
+	t.Run("real host Node-generated diagnostic JSON outputs recognized", func(t *testing.T) {
+		nodePath, err := exec.LookPath("node")
+		if err != nil {
+			t.Skip("node not on PATH")
+		}
+		d := t.TempDir()
+		if err := task.CopyStarter(d); err != nil {
+			t.Fatalf("CopyStarter: %v", err)
+		}
+		cmds := [][]string{
+			{"--cpu-prof", "--cpu-prof-name=live-cpu.json", "-e", "for(let i=0;i<2e5;i++){}"},
+			{"--heap-prof", "--heap-prof-name=live-heap.json", "-e", "const a=[]; for(let i=0;i<1e4;i++) a.push({i});"},
+			{"--trace-event-categories=v8", "--trace-event-file-pattern=live-trace-cat.json", "-e", "1+1"},
+			{"--trace-events-enabled", "--trace-event-file-pattern=live-trace-en.json", "-e", "1+1"},
+			{"--report-filename=live-report.json", "-e", "process.report.writeReport()"},
+			{"-e", "require('v8').writeHeapSnapshot('live-snap.json')"},
+		}
+		for _, args := range cmds {
+			cmd := exec.Command(nodePath, args...)
+			cmd.Dir = d
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("node %v failed: %v (%s)", args, err, string(out))
+			}
+		}
+		c, cf, cr, err := loadSceneConfigBounded(d)
+		if err != nil {
+			t.Fatalf("loadSceneConfigBounded: %v", err)
+		}
+		if unmod, err := checkStarterSceneUnmodified(d, task, c.Entry, cf, cr); err != nil || !unmod {
+			t.Fatalf("untouched workspace with all 6 live Node JSON diagnostics = (%v, %v), want (true, nil)", unmod, err)
+		}
+	})
+}

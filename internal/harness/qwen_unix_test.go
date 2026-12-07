@@ -12189,3 +12189,276 @@ func TestFix50QwenDiagnosticPathsWasmSecureHeapAndNoInspect(t *testing.T) {
 		}
 	})
 }
+
+func TestFix51MultilineDiagTraceCompactV8NegAndSecureHeapPersist(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux-only launcher tests")
+	}
+
+	clearEnv := func(t *testing.T) {
+		t.Helper()
+		for _, kv := range os.Environ() {
+			k, _, _ := strings.Cut(kv, "=")
+			uk := strings.ToUpper(k)
+			if strings.HasPrefix(uk, "QWEN_") || strings.HasPrefix(uk, "OPENAI_") ||
+				strings.HasPrefix(uk, "ANTHROPIC_") || strings.HasPrefix(uk, "GEMINI_") ||
+				strings.HasPrefix(uk, "DASHSCOPE_") || strings.HasPrefix(uk, "D15_") ||
+				uk == "HOME" || uk == "USERPROFILE" || uk == "XDG_CONFIG_HOME" ||
+				uk == "NODE_OPTIONS" {
+				t.Setenv(k, "")
+			}
+		}
+	}
+
+	hostNode, nodeErr := exec.LookPath("node")
+	hasGlibcNode := nodeErr == nil && classifyLinuxELFEqualsMode(hostNode) == qwenEnvEqualsValuePrefix
+
+	runNode := func(t *testing.T, nodeOpts string, args []string) (int, string) {
+		t.Helper()
+		cmd := exec.Command(hostNode, args...)
+		env := make([]string, 0, len(os.Environ())+1)
+		for _, kv := range os.Environ() {
+			if !strings.HasPrefix(kv, "NODE_OPTIONS=") {
+				env = append(env, kv)
+			}
+		}
+		if nodeOpts != "" {
+			env = append(env, "NODE_OPTIONS="+nodeOpts)
+		}
+		cmd.Env = env
+		out, err := cmd.CombinedOutput()
+		if err == nil {
+			return 0, string(out)
+		}
+		var ee *exec.ExitError
+		if !errors.As(err, &ee) {
+			t.Fatalf("exec node %v failed: %v", args, err)
+		}
+		return ee.ExitCode(), string(out)
+	}
+
+	t.Run("HIGH 1 + HIGH 2: multiline diagnostic path extraction and trace-event-file-pattern without relaxing libc classification", func(t *testing.T) {
+		if !hasGlibcNode {
+			t.Skip("glibc host node not available")
+		}
+		wsDir := t.TempDir()
+		scriptFile := filepath.Join(t.TempDir(), "entry.js")
+		if err := os.WriteFile(scriptFile, []byte("console.log('ok');\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		makeWrapper := func(t *testing.T, script string) string {
+			t.Helper()
+			d := t.TempDir()
+			if err := os.WriteFile(filepath.Join(d, "qwen"), []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			return d
+		}
+
+		// 1. Multiline export wrapper extracts both JSON and non-JSON custom filenames,
+		// while classifyLinuxExecutableWithStatusAndNodeOpts remains strictly fail-closed.
+		dMulti := makeWrapper(t, fmt.Sprintf("#!/bin/sh\n# launcher comment\nFOO=bar\nexport NO_COLOR=1\nexec %q --cpu-prof --cpu-prof-name=qwen-profile.json --redirect-warnings=warn.log --heap-prof --heap-prof-name=prof.out %q \"$@\"\n", hostNode, scriptFile))
+		gotMulti := QwenLauncherDiagnosticFileRelPaths(map[string]string{"PATH": dMulti + ":/usr/bin:/bin"}, wsDir)
+		wantMulti := []string{"prof.out", "qwen-profile.json", "warn.log"}
+		if !slices.Equal(gotMulti, wantMulti) {
+			t.Fatalf("multiline diagnostic paths = %v, want %v", gotMulti, wantMulti)
+		}
+		eqMode, lStatus := classifyLinuxExecutableWithStatusAndNodeOpts(filepath.Join(dMulti, "qwen"), dMulti+":/usr/bin:/bin", "", 0)
+		if eqMode != qwenEnvEqualsUnknown || lStatus != qwenLauncherNormal {
+			t.Fatalf("multiline classifyLinuxExecutableWithStatusAndNodeOpts = (%v, %v), want (unknown, normal)", eqMode, lStatus)
+		}
+
+		// 2. Complex multiline wrapper (conditional) still falls back safely to inherited NODE_OPTIONS.
+		dComplex := makeWrapper(t, fmt.Sprintf("#!/bin/sh\nif true; then\n  exec %q --cpu-prof --cpu-prof-name=ignored.json %q \"$@\"\nfi\n", hostNode, scriptFile))
+		gotComplex := QwenLauncherDiagnosticFileRelPaths(map[string]string{
+			"PATH":         dComplex + ":/usr/bin:/bin",
+			"NODE_OPTIONS": "--cpu-prof --cpu-prof-name=env-only.json",
+		}, wsDir)
+		if !slices.Equal(gotComplex, []string{"env-only.json"}) {
+			t.Fatalf("complex multiline fallback = %v, want [env-only.json]", gotComplex)
+		}
+
+		// 3. --trace-event-categories + --trace-event-file-pattern=timeline.json
+		dTraceCat := makeWrapper(t, fmt.Sprintf("#!/bin/sh\nexec %q --trace-event-categories=v8 --trace-event-file-pattern=timeline.json %q \"$@\"\n", hostNode, scriptFile))
+		gotTraceCat := QwenLauncherDiagnosticFileRelPaths(map[string]string{"PATH": dTraceCat + ":/usr/bin:/bin"}, wsDir)
+		if !slices.Equal(gotTraceCat, []string{"timeline.json"}) {
+			t.Fatalf("trace-event-categories pattern = %v, want [timeline.json]", gotTraceCat)
+		}
+
+		// 4. --trace-events-enabled + --trace-event-file-pattern=traces/timeline.json
+		dTraceEn := makeWrapper(t, fmt.Sprintf("#!/bin/sh\nexec %q --trace-events-enabled --trace-event-file-pattern=traces/timeline.json %q \"$@\"\n", hostNode, scriptFile))
+		gotTraceEn := QwenLauncherDiagnosticFileRelPaths(map[string]string{"PATH": dTraceEn + ":/usr/bin:/bin"}, wsDir)
+		if !slices.Equal(gotTraceEn, []string{"traces/timeline.json"}) {
+			t.Fatalf("trace-events-enabled pattern = %v, want [traces/timeline.json]", gotTraceEn)
+		}
+
+		// 5. Template pattern containing ${pid}/${rotation} or pattern without tracing enabled is omitted.
+		dTraceTpl := makeWrapper(t, fmt.Sprintf("#!/bin/sh\nexec %q --trace-events-enabled --trace-event-file-pattern=trace-${pid}.json %q \"$@\"\n", hostNode, scriptFile))
+		if got := QwenLauncherDiagnosticFileRelPaths(map[string]string{"PATH": dTraceTpl + ":/usr/bin:/bin"}, wsDir); len(got) != 0 {
+			t.Fatalf("trace pattern with ${pid} = %v, want empty", got)
+		}
+		dTracePatOnly := makeWrapper(t, fmt.Sprintf("#!/bin/sh\nexec %q --trace-event-file-pattern=timeline.json %q \"$@\"\n", hostNode, scriptFile))
+		if got := QwenLauncherDiagnosticFileRelPaths(map[string]string{"PATH": dTracePatOnly + ":/usr/bin:/bin"}, wsDir); len(got) != 0 {
+			t.Fatalf("trace pattern without tracing enabled = %v, want empty", got)
+		}
+	})
+
+	t.Run("HIGH 2, HIGH 3, HIGH 4: live Node parity for trace-events-enabled, V8 compact negation, and persisted secure-heap-min clamp", func(t *testing.T) {
+		if !hasGlibcNode {
+			t.Skip("glibc host node not available")
+		}
+		tmp := t.TempDir()
+		scriptFile := filepath.Join(tmp, "entry.js")
+		if err := os.WriteFile(scriptFile, []byte("console.log('ok');\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		cases := []struct {
+			name         string
+			nodeOpts     string
+			args         []string
+			wantExitCode int
+			wantStatus   qwenNodeArgsStatus
+		}{
+			// HIGH 2: --trace-events-enabled
+			{name: "trace_events_enabled_valid", args: []string{"--trace-events-enabled", scriptFile}, wantExitCode: 0, wantStatus: nodeArgsValid},
+			{name: "trace_events_enabled_underscore_valid", args: []string{"--trace_events_enabled", scriptFile}, wantExitCode: 0, wantStatus: nodeArgsValid},
+			{name: "trace_events_enabled_eq_val_valid", args: []string{"--trace-events-enabled=1", scriptFile}, wantExitCode: 0, wantStatus: nodeArgsValid},
+			{name: "trace_events_enabled_eq_empty_nonexec", args: []string{"--trace-events-enabled=", scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+			{name: "node_options_trace_events_enabled_valid", nodeOpts: "--trace-events-enabled", args: []string{scriptFile}, wantExitCode: 0, wantStatus: nodeArgsValid},
+			{name: "node_options_trace_events_enabled_eq_val_valid", nodeOpts: "--trace-events-enabled=foo", args: []string{scriptFile}, wantExitCode: 0, wantStatus: nodeArgsValid},
+			{name: "node_options_trace_events_enabled_eq_empty_nonexec", nodeOpts: "--trace-events-enabled=", args: []string{scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+			{name: "no_trace_events_enabled_nonexec", args: []string{"--no-trace-events-enabled", scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+			{name: "no_trace_events_enabled_eq_nonexec", args: []string{"--no-trace-events-enabled=true", scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+			{name: "node_options_no_trace_events_enabled_nonexec", nodeOpts: "--no-trace-events-enabled", args: []string{scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+			{name: "compact_notrace_events_enabled_nonexec", args: []string{"--notrace-events-enabled", scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+			{name: "double_no_trace_events_enabled_nonexec", args: []string{"--no-no-trace-events-enabled", scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+
+			// HIGH 3: V8 compact negation (--no<v8bool>) vs Node-native compact rejection
+			{name: "compact_noexpose_wasm_nonexec", args: []string{"--noexpose-wasm", scriptFile}, wantExitCode: 0, wantStatus: nodeArgsNonExec},
+			{name: "compact_noexpose_wasm_underscore_nonexec", args: []string{"--noexpose_wasm", scriptFile}, wantExitCode: 0, wantStatus: nodeArgsNonExec},
+			{name: "compact_noexpose_wasm_restored_valid", args: []string{"--noexpose-wasm", "--expose-wasm", scriptFile}, wantExitCode: 0, wantStatus: nodeArgsValid},
+			{name: "compact_jitless_nojitless_valid", args: []string{"--jitless", "--nojitless", scriptFile}, wantExitCode: 0, wantStatus: nodeArgsValid},
+			{name: "compact_noexpose_gc_valid", args: []string{"--noexpose-gc", scriptFile}, wantExitCode: 0, wantStatus: nodeArgsValid},
+			{name: "compact_noprof_valid", args: []string{"--noprof", scriptFile}, wantExitCode: 0, wantStatus: nodeArgsValid},
+			{name: "compact_noexpose_wasm_eq_nonexec", args: []string{"--noexpose-wasm=true", scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+			{name: "compact_nojitless_eq_nonexec", args: []string{"--nojitless=true", scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+			{name: "node_options_compact_noexpose_wasm_nonexec", nodeOpts: "--noexpose-wasm", args: []string{scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+			{name: "node_options_compact_nojitless_nonexec", nodeOpts: "--nojitless", args: []string{scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+			{name: "node_options_compact_noexpose_gc_nonexec", nodeOpts: "--noexpose-gc", args: []string{scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+			{name: "node_options_compact_noprof_nonexec", nodeOpts: "--noprof", args: []string{scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+			{name: "node_options_hyphen_no_jitless_valid", nodeOpts: "--no-jitless", args: []string{scriptFile}, wantExitCode: 0, wantStatus: nodeArgsValid},
+			{name: "compact_noenable_source_maps_nonexec", args: []string{"--noenable-source-maps", scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+			{name: "compact_noinspect_nonexec", args: []string{"--noinspect", scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+			{name: "compact_noversion_nonexec", args: []string{"--noversion", scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+			{name: "compact_notitle_nonexec", args: []string{"--notitle", scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+			{name: "compact_nomax_old_space_size_nonexec", args: []string{"--nomax-old-space-size=1024", scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+			{name: "double_nonoexpose_wasm_nonexec", args: []string{"--nonoexpose-wasm", scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+			{name: "double_no_noexpose_wasm_nonexec", args: []string{"--no-noexpose-wasm", scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+			{name: "double_nono_expose_wasm_nonexec", args: []string{"--nono-expose-wasm", scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+			{name: "node_memory_debug_positive_still_valid", args: []string{"--node-memory-debug", scriptFile}, wantExitCode: 0, wantStatus: nodeArgsValid},
+			{name: "no_node_memory_debug_nonexec", args: []string{"--no-node-memory-debug", scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+			{name: "compact_nonode_memory_debug_nonexec", args: []string{"--nonode-memory-debug", scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+
+			// HIGH 4: Persisted --secure-heap-min clamping from Stage 1 (NODE_OPTIONS) into Stage 2 (CLI)
+			{name: "secure_heap_stage1_clamped_stage2_8192_valid", nodeOpts: "--secure-heap=4096 --secure-heap-min=4097", args: []string{"--secure-heap=8192", scriptFile}, wantExitCode: 0, wantStatus: nodeArgsValid},
+			{name: "secure_heap_stage1_clamped_stage2_2048_valid", nodeOpts: "--secure-heap=4096 --secure-heap-min=4097", args: []string{"--secure-heap=2048", scriptFile}, wantExitCode: 0, wantStatus: nodeArgsValid},
+			{name: "secure_heap_stage1_clamped_stage2_reoverride_4097_nonexec", nodeOpts: "--secure-heap=4096 --secure-heap-min=4097", args: []string{"--secure-heap=8192", "--secure-heap-min=4097", scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+			{name: "secure_heap_single_stage_4096_4097_8192_nonexec", args: []string{"--secure-heap=4096", "--secure-heap-min=4097", "--secure-heap=8192", scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+			{name: "secure_heap_stage1_min_only_4097_stage2_8192_nonexec", nodeOpts: "--secure-heap-min=4097", args: []string{"--secure-heap=8192", scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				// Run in temp dir so --trace-events-enabled does not pollute repo worktree.
+				t.Chdir(t.TempDir())
+				gotExit, out := runNode(t, tc.nodeOpts, tc.args)
+				if gotExit != tc.wantExitCode {
+					t.Fatalf("real node (NODE_OPTIONS=%q) %v exit=%d (out=%q), want %d", tc.nodeOpts, tc.args, gotExit, out, tc.wantExitCode)
+				}
+				if got := validateNodeLauncherArgsWithEnv(tc.args, tc.nodeOpts, true, ""); got != tc.wantStatus {
+					t.Fatalf("validateNodeLauncherArgsWithEnv(%v, %q) = %v, want %v", tc.args, tc.nodeOpts, got, tc.wantStatus)
+				}
+			})
+		}
+
+		// End-to-end LoadEffectiveQwenSettingsInRoot verification on glibc-dependent ${D15_PAIR=west} and ${D15_ROUTE}.
+		e2eCases := []struct {
+			name        string
+			nodeOpts    string
+			flags       string
+			expr        string
+			wantNonExec bool
+			wantEP      string
+		}{
+			{name: "H2a_trace_cat_pair_local", flags: "--trace-event-categories=v8 --trace-event-file-pattern=timeline.json", expr: "${D15_PAIR=west}", wantNonExec: false, wantEP: "http://127.0.0.1:38501/v1"},
+			{name: "H2b_trace_enabled_pair_local", flags: "--trace-events-enabled --trace-event-file-pattern=timeline.json", expr: "${D15_PAIR=west}", wantNonExec: false, wantEP: "http://127.0.0.1:38501/v1"},
+			{name: "H2c_no_trace_enabled_route_nonexec", flags: "--no-trace-events-enabled", expr: "${D15_ROUTE}", wantNonExec: true, wantEP: ""},
+			{name: "H3a_compact_noexpose_wasm_route_nonexec", flags: "--noexpose-wasm", expr: "${D15_ROUTE}", wantNonExec: true, wantEP: ""},
+			{name: "H3b_compact_noexpose_wasm_restored_pair_local", flags: "--noexpose-wasm --expose-wasm", expr: "${D15_PAIR=west}", wantNonExec: false, wantEP: "http://127.0.0.1:38501/v1"},
+			{name: "H3c_compact_jitless_nojitless_pair_local", flags: "--jitless --nojitless", expr: "${D15_PAIR=west}", wantNonExec: false, wantEP: "http://127.0.0.1:38501/v1"},
+			{name: "H3c_node_options_noexpose_wasm_route_nonexec", nodeOpts: "--noexpose-wasm", expr: "${D15_ROUTE}", wantNonExec: true, wantEP: ""},
+			{name: "H4a_secure_heap_clamped_persist_pair_local", nodeOpts: "--secure-heap=4096 --secure-heap-min=4097", flags: "--secure-heap=8192", expr: "${D15_PAIR=west}", wantNonExec: false, wantEP: "http://127.0.0.1:38501/v1"},
+			{name: "H4b_secure_heap_reoverride_4097_route_nonexec", nodeOpts: "--secure-heap=4096 --secure-heap-min=4097", flags: "--secure-heap=8192 --secure-heap-min=4097", expr: "${D15_ROUTE}", wantNonExec: true, wantEP: ""},
+		}
+		for _, tc := range e2eCases {
+			t.Run("e2e_"+tc.name, func(t *testing.T) {
+				clearEnv(t)
+				binDir := t.TempDir()
+				qwenScript := fmt.Sprintf("#!/bin/sh\nexec %q %s %q \"$@\"\n", hostNode, tc.flags, scriptFile)
+				if tc.flags == "" {
+					qwenScript = fmt.Sprintf("#!/bin/sh\nexec %q %q \"$@\"\n", hostNode, scriptFile)
+				}
+				if err := os.WriteFile(filepath.Join(binDir, "qwen"), []byte(qwenScript), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				homeDir := t.TempDir()
+				qHome := filepath.Join(homeDir, "qwen-home")
+				sysDir := filepath.Join(homeDir, "sys")
+				wsDir := t.TempDir()
+				for _, d := range []string{qHome, sysDir} {
+					if err := os.MkdirAll(d, 0o755); err != nil {
+						t.Fatal(err)
+					}
+				}
+				t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+				t.Setenv("HOME", homeDir)
+				t.Setenv("QWEN_HOME", qHome)
+				t.Setenv("OPENAI_API_KEY", "dummy-key")
+				t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", filepath.Join(sysDir, "absent-sys.json"))
+				t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", filepath.Join(sysDir, "absent-def.json"))
+				t.Setenv("D15_ROUTE", "http://127.0.0.1:38501/v1")
+				t.Setenv("D15_PAIR", "west=http://127.0.0.1:38501/v1")
+				if tc.nodeOpts != "" {
+					t.Setenv("NODE_OPTIONS", tc.nodeOpts)
+				}
+				if err := os.WriteFile(filepath.Join(qHome, "settings.json"),
+					[]byte(fmt.Sprintf(`{"$version":4,"advanced":{"excludedEnvVars":false},"env":{"OPENAI_BASE_URL":%q}}`, tc.expr)), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				root, err := os.OpenRoot(wsDir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = root.Close() })
+				snap, lerr := LoadEffectiveQwenSettingsInRoot(root, wsDir)
+				if tc.wantNonExec {
+					if lerr == nil || !snap.NonExecLauncher {
+						t.Fatalf("LoadEffectiveQwenSettingsInRoot(%s) = (lerr=%v, NonExec=%v), want err + NonExec=true", tc.name, lerr, snap.NonExecLauncher)
+					}
+					if _, _, ep, ok := ResolveQwenActiveEndpoint("station/weights", snap); ok || ep != "" {
+						t.Fatalf("ResolveQwenActiveEndpoint(%s) = (%q, %v), want (\"\", false)", tc.name, ep, ok)
+					}
+				} else {
+					if lerr != nil || snap.LoadErr != nil || snap.NonExecLauncher {
+						t.Fatalf("LoadEffectiveQwenSettingsInRoot(%s) = (lerr=%v, LoadErr=%v, NonExec=%v), want valid", tc.name, lerr, snap.LoadErr, snap.NonExecLauncher)
+					}
+					if _, _, ep, ok := ResolveQwenActiveEndpoint("station/weights", snap); !ok || ep != tc.wantEP {
+						t.Fatalf("ResolveQwenActiveEndpoint(%s) = (%q, %v), want (%q, true)", tc.name, ep, ok, tc.wantEP)
+					}
+				}
+			})
+		}
+	})
+}

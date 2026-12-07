@@ -2976,7 +2976,6 @@ var qwenNodePositiveBoolOpts = map[string]bool{
 	"--trace-env":                               true,
 	"--trace-env-js-stack":                      true,
 	"--trace-env-native-stack":                  true,
-	"--node-memory-debug":                       true,
 	"--experimental-eventsource":                true,
 	"--experimental-import-meta-resolve":        true,
 	"--experimental-inspector-network-resource": true,
@@ -3020,8 +3019,17 @@ var qwenNodeNegativeDefaultBoolOpts = map[string]bool{
 	"--no-experimental-global-webcrypto":   true,
 }
 
-// Known Node v22 V8 boolean flags that accept bare `--foo` / `--no-foo` (hyphen or underscore)
-// but reject `=<val>` with exit 9 (`illegal value for flag ... of type bool`).
+// Known Node v22 non-negatable safe flags (such as --trace-events-enabled) that accept bare
+// form or `=<non-empty>` in both CLI and NODE_OPTIONS, but exit 9 on empty `=` or any
+// `--no-`/`--no` negation (`is an invalid negation` / `bad option`).
+var qwenNodeNonNegatableBoolOpts = map[string]bool{
+	"--trace-events-enabled": true,
+	"--node-memory-debug":    true,
+}
+
+// Known Node v22 V8 boolean flags that accept bare `--foo`, `--no-foo`, and compact `--nofoo`
+// on CLI (hyphen or underscore) but reject `=<val>` with exit 9 (`illegal value for flag ...
+// of type bool`) and reject compact `--nofoo` inside NODE_OPTIONS with exit 9.
 var qwenSafeNodeV8BoolOpts = map[string]bool{
 	"--expose-gc":                             true,
 	"--expose-wasm":                           true,
@@ -3033,52 +3041,84 @@ var qwenSafeNodeV8BoolOpts = map[string]bool{
 	"--interpreted-frames-native-stack":       true,
 }
 
-// resolveNodeBoolOpt resolves a normalized long boolean option (`--foo` or `--no-foo`)
-// against Node v22's positive, negative-default, and V8 boolean flag tables. Double-negated
-// spellings such as `--no-no-warnings` return invalid=true (Node v22 exits 9: bad option).
-func resolveNodeBoolOpt(normOpt string) (canonKey string, setVal bool, isV8 bool, invalid bool, ok bool) {
+// resolveNodeBoolOpt resolves a normalized long boolean option (`--foo`, `--no-foo`, or V8
+// compact `--nofoo`) against Node v22's positive, negative-default, non-negatable, and V8
+// boolean flag tables. Invalid negations such as `--no-no-warnings`, `--no-trace-events-enabled`,
+// `--noenable-source-maps`, or `--noinspect` return invalid=true (Node v22 exits 9).
+func resolveNodeBoolOpt(normOpt string) (canonKey string, setVal bool, isV8 bool, isCompactV8Neg bool, invalid bool, ok bool) {
 	if !strings.HasPrefix(normOpt, "--") {
-		return "", false, false, false, false
+		return "", false, false, false, false, false
 	}
 	if normOpt == "--experimental-permission" {
-		return "--permission", true, false, false, true
+		return "--permission", true, false, false, false, true
 	}
 	if normOpt == "--no-experimental-permission" {
-		return "--permission", false, false, false, true
+		return "--permission", false, false, false, false, true
 	}
 	if qwenNodeNegativeDefaultBoolOpts[normOpt] {
-		return normOpt, true, false, false, true
+		return normOpt, true, false, false, false, true
 	}
 	if strings.HasPrefix(normOpt, "--no-") {
 		base := "--" + strings.TrimPrefix(normOpt, "--no-")
-		if qwenNodeNegativeDefaultBoolOpts[base] {
-			return "", false, false, true, true
+		if qwenNodeNegativeDefaultBoolOpts[base] || qwenNodeNonNegatableBoolOpts[base] {
+			return "", false, false, false, true, true
 		}
 		if strings.HasPrefix(base, "--no-") {
 			inner := "--" + strings.TrimPrefix(base, "--no-")
-			if qwenNodePositiveBoolOpts[inner] || qwenSafeNodeV8BoolOpts[inner] {
-				return "", false, false, true, true
+			if qwenNodePositiveBoolOpts[inner] || qwenSafeNodeV8BoolOpts[inner] || qwenNodeNonNegatableBoolOpts[inner] {
+				return "", false, false, false, true, true
+			}
+		} else if strings.HasPrefix(base, "--no") {
+			inner := "--" + strings.TrimPrefix(base, "--no")
+			if qwenNodePositiveBoolOpts[inner] || qwenSafeNodeV8BoolOpts[inner] || qwenNodeNonNegatableBoolOpts[inner] {
+				return "", false, false, false, true, true
 			}
 		}
 		if qwenNodePositiveBoolOpts[base] {
-			return base, false, false, false, true
+			return base, false, false, false, false, true
 		}
 		if qwenSafeNodeV8BoolOpts[base] {
-			return base, false, true, false, true
+			return base, false, true, false, false, true
 		}
-		return "", false, false, false, false
+		return "", false, false, false, false, false
 	}
 	negForm := "--no-" + strings.TrimPrefix(normOpt, "--")
 	if qwenNodeNegativeDefaultBoolOpts[negForm] {
-		return negForm, false, false, false, true
+		return negForm, false, false, false, false, true
 	}
 	if qwenNodePositiveBoolOpts[normOpt] {
-		return normOpt, true, false, false, true
+		return normOpt, true, false, false, false, true
 	}
 	if qwenSafeNodeV8BoolOpts[normOpt] {
-		return normOpt, true, true, false, true
+		return normOpt, true, true, false, false, true
 	}
-	return "", false, false, false, false
+	if strings.HasPrefix(normOpt, "--no") {
+		pos := "--" + strings.TrimPrefix(normOpt, "--no")
+		if qwenSafeNodeV8BoolOpts[pos] {
+			return pos, false, true, true, false, true
+		}
+		if qwenNodePositiveBoolOpts[pos] ||
+			qwenNodeNegativeDefaultBoolOpts[pos] ||
+			qwenNodeNonNegatableBoolOpts[pos] ||
+			qwenSafeNodeOptionalEqOpts[pos] ||
+			qwenSafeNodeOneArgOpts[pos] ||
+			qwenSafeNodeEqualsOnlyOpts[pos] ||
+			qwenNodeNonExecNonBoolOpts[pos] {
+			return "", false, false, false, true, true
+		}
+		if strings.HasPrefix(pos, "--no-") {
+			inner := "--" + strings.TrimPrefix(pos, "--no-")
+			if qwenNodePositiveBoolOpts[inner] || qwenSafeNodeV8BoolOpts[inner] || qwenNodeNonNegatableBoolOpts[inner] {
+				return "", false, false, false, true, true
+			}
+		} else if strings.HasPrefix(pos, "--no") {
+			inner := "--" + strings.TrimPrefix(pos, "--no")
+			if qwenNodePositiveBoolOpts[inner] || qwenSafeNodeV8BoolOpts[inner] || qwenNodeNonNegatableBoolOpts[inner] {
+				return "", false, false, false, true, true
+			}
+		}
+	}
+	return "", false, false, false, false, false
 }
 
 // Known safe Node v22 options that accept either bare form or =non-empty-value without consuming next arg.
@@ -3751,8 +3791,12 @@ func (s *nodeOptionEvalState) checkStageOptions(finalStage bool) qwenNodeArgsSta
 	}
 	if secureHeap > 0 {
 		if sv, ok := s.scalars["--secure-heap-min"]; ok && sv.val != "" {
-			minVal := parseCStrtollBase10(sv.val)
-			if minVal > 0 && minVal < secureHeap && (minVal&(minVal-1)) != 0 {
+			secureHeapMin := parseCStrtollBase10(sv.val)
+			if secureHeapMin > secureHeap {
+				s.scalars["--secure-heap-min"] = nodeScalarOptVal{val: strconv.FormatInt(secureHeap, 10)}
+				secureHeapMin = secureHeap
+			}
+			if secureHeapMin > 0 && (secureHeapMin&(secureHeapMin-1)) != 0 {
 				return nodeArgsNonExec
 			}
 		}
@@ -3941,11 +3985,19 @@ func (s *nodeOptionEvalState) parseStageWords(args []strictShellWord, inNodeOpti
 			// Node v22 rejects `=` on all short single-dash options with exit 9.
 			return "", false, nodeArgsNonExec
 		}
-		if canonKey, setVal, isV8, invalid, ok := resolveNodeBoolOpt(normOpt); ok {
+		if qwenNodeNonNegatableBoolOpts[normOpt] {
+			if normOpt == "--trace-events-enabled" && hasEq && val == "" {
+				return "", false, nodeArgsNonExec
+			}
+			s.setBool(normOpt, true)
+			i++
+			continue
+		}
+		if canonKey, setVal, isV8, isCompactV8Neg, invalid, ok := resolveNodeBoolOpt(normOpt); ok {
 			if invalid {
 				return "", false, nodeArgsNonExec
 			}
-			if inNodeOptions && qwenNodeDisallowedInNodeOptions[canonKey] {
+			if inNodeOptions && (isCompactV8Neg || qwenNodeDisallowedInNodeOptions[canonKey]) {
 				return "", false, nodeArgsNonExec
 			}
 			if isV8 && hasEq {
@@ -4465,38 +4517,7 @@ func tokenizeStrictShellLine(line string) ([]strictShellWord, bool) {
 	return words, true
 }
 
-// parseSingleCommandShellLauncherWords parses a bounded (<= 4 KiB) POSIX shell launcher script
-// containing strictly one non-empty, non-comment command line and returns its unambiguous
-// target executable command and trailing argument words (preserving per-word glob flags). Any
-// multi-line script, conditional, variable expansion, pipeline, redirection, env assignment,
-// builtin, shell sub-invocation, or glob in the command word returns ("", nil, false).
-func parseSingleCommandShellLauncherWords(data []byte) (string, []strictShellWord, bool) {
-	if len(data) > maxShellLauncherBytes || bytes.IndexByte(data, 0) >= 0 {
-		return "", nil, false
-	}
-	nl := bytes.IndexByte(data, '\n')
-	if nl < 0 {
-		return "", nil, false
-	}
-	body := string(data[nl+1:])
-	var singleLine string
-	found := false
-	for _, rawLine := range strings.Split(body, "\n") {
-		line := strings.TrimSuffix(rawLine, "\r")
-		trimmed := strings.TrimLeft(line, " \t")
-		if trimmed == "" || trimmed[0] == '#' {
-			continue
-		}
-		if found {
-			return "", nil, false
-		}
-		singleLine = trimmed
-		found = true
-	}
-	if !found {
-		return "", nil, false
-	}
-
+func parseStrictShellCommandLineWords(singleLine string) (string, []strictShellWord, bool) {
 	words, ok := tokenizeStrictShellLine(singleLine)
 	if !ok || len(words) == 0 {
 		return "", nil, false
@@ -4546,6 +4567,125 @@ func parseSingleCommandShellLauncherWords(data []byte) (string, []strictShellWor
 		args = words[startIdx:]
 	}
 	return cmd, args, true
+}
+
+func isPOSIXShellVarName(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if i == 0 {
+			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_') {
+				return false
+			}
+		} else {
+			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// parseDiagnosticShellLauncherWords parses a bounded (<= 4 KiB) simple multiline POSIX shell
+// wrapper strictly for diagnostic output path extraction (NEVER for libc/locality classification).
+// It allows preceding simple `export ...` / `VAR=...` / blank / `#` comment lines before a final
+// unambiguous command line (`exec`, `node`, `ld-*`, or `qwen`).
+func parseDiagnosticShellLauncherWords(data []byte, inheritedNodeOpts string) (string, []strictShellWord, string, bool) {
+	if len(data) > maxShellLauncherBytes || bytes.IndexByte(data, 0) >= 0 {
+		return "", nil, inheritedNodeOpts, false
+	}
+	nl := bytes.IndexByte(data, '\n')
+	if nl < 0 {
+		return "", nil, inheritedNodeOpts, false
+	}
+	body := string(data[nl+1:])
+	var lines []string
+	for _, rawLine := range strings.Split(body, "\n") {
+		line := strings.TrimSuffix(rawLine, "\r")
+		trimmed := strings.TrimLeft(line, " \t")
+		if trimmed == "" || trimmed[0] == '#' {
+			continue
+		}
+		lines = append(lines, trimmed)
+	}
+	if len(lines) < 2 {
+		return "", nil, inheritedNodeOpts, false
+	}
+	effNodeOpts := inheritedNodeOpts
+	for _, line := range lines[:len(lines)-1] {
+		words, ok := tokenizeStrictShellLine(line)
+		if !ok || len(words) == 0 {
+			return "", nil, inheritedNodeOpts, false
+		}
+		if words[0].text == "export" && !words[0].quoted {
+			if len(words) < 2 {
+				return "", nil, inheritedNodeOpts, false
+			}
+			for _, w := range words[1:] {
+				if w.glob || w.text == "" || strings.HasPrefix(w.text, "-") || w.text == "$@" {
+					return "", nil, inheritedNodeOpts, false
+				}
+				name, val, hasEq := strings.Cut(w.text, "=")
+				if !isPOSIXShellVarName(name) || name == "PATH" {
+					return "", nil, inheritedNodeOpts, false
+				}
+				if name == "NODE_OPTIONS" && hasEq {
+					effNodeOpts = val
+				}
+			}
+			continue
+		}
+		for _, w := range words {
+			if w.glob || w.text == "$@" {
+				return "", nil, inheritedNodeOpts, false
+			}
+			name, _, hasEq := strings.Cut(w.text, "=")
+			if !hasEq || !isPOSIXShellVarName(name) || name == "PATH" || name == "NODE_OPTIONS" {
+				return "", nil, inheritedNodeOpts, false
+			}
+		}
+	}
+	cmd, args, ok := parseStrictShellCommandLineWords(lines[len(lines)-1])
+	if !ok {
+		return "", nil, inheritedNodeOpts, false
+	}
+	return cmd, args, effNodeOpts, true
+}
+
+// parseSingleCommandShellLauncherWords parses a bounded (<= 4 KiB) POSIX shell launcher script
+// containing strictly one non-empty, non-comment command line and returns its unambiguous
+// target executable command and trailing argument words (preserving per-word glob flags). Any
+// multi-line script, conditional, variable expansion, pipeline, redirection, env assignment,
+// builtin, shell sub-invocation, or glob in the command word returns ("", nil, false).
+func parseSingleCommandShellLauncherWords(data []byte) (string, []strictShellWord, bool) {
+	if len(data) > maxShellLauncherBytes || bytes.IndexByte(data, 0) >= 0 {
+		return "", nil, false
+	}
+	nl := bytes.IndexByte(data, '\n')
+	if nl < 0 {
+		return "", nil, false
+	}
+	body := string(data[nl+1:])
+	var singleLine string
+	found := false
+	for _, rawLine := range strings.Split(body, "\n") {
+		line := strings.TrimSuffix(rawLine, "\r")
+		trimmed := strings.TrimLeft(line, " \t")
+		if trimmed == "" || trimmed[0] == '#' {
+			continue
+		}
+		if found {
+			return "", nil, false
+		}
+		singleLine = trimmed
+		found = true
+	}
+	if !found {
+		return "", nil, false
+	}
+	return parseStrictShellCommandLineWords(singleLine)
 }
 
 // parseSingleCommandShellLauncher parses a bounded (<= 4 KiB) POSIX shell launcher script
@@ -4892,21 +5032,25 @@ func collectQwenLauncherNodeOptionStateFromPath(binPath, pathEnv, nodeOpts strin
 	base := filepath.Base(interp)
 
 	parseShellBody := func() nodeOptionEvalState {
+		effNodeOpts := nodeOpts
 		cmd, args, ok := parseSingleCommandShellLauncherWords(data)
 		if !ok {
-			return parseNodeOptionsOnlyState(nodeOpts)
+			cmd, args, effNodeOpts, ok = parseDiagnosticShellLauncherWords(data, nodeOpts)
+			if !ok {
+				return parseNodeOptionsOnlyState(nodeOpts)
+			}
 		}
 		var target string
 		if strings.Contains(cmd, "/") {
 			if !filepath.IsAbs(cmd) {
-				return parseNodeOptionsOnlyState(nodeOpts)
+				return parseNodeOptionsOnlyState(effNodeOpts)
 			}
 			target = cmd
 		} else {
 			target = lookupExecInPATH(pathEnv, cmd)
 		}
 		if target == "" {
-			return parseNodeOptionsOnlyState(nodeOpts)
+			return parseNodeOptionsOnlyState(effNodeOpts)
 		}
 		targetBase := filepath.Base(target)
 		realBase := ""
@@ -4919,12 +5063,12 @@ func collectQwenLauncherNodeOptionStateFromPath(binPath, pathEnv, nodeOpts strin
 		}
 		switch {
 		case isNodeBinaryName(targetBase) || isNodeBinaryName(realBase):
-			state, _ := evalNodeLauncherWordsWithEnv(args, nodeOpts, true, "")
+			state, _ := evalNodeLauncherWordsWithEnv(args, effNodeOpts, true, "")
 			return state
 		case loaderMode != qwenEnvEqualsUnknown:
 			prog, progArgs, loaderStatus := parseDirectLoaderTargetWords(args, loaderMode)
 			if loaderStatus != loaderArgsValid {
-				return parseNodeOptionsOnlyState(nodeOpts)
+				return parseNodeOptionsOnlyState(effNodeOpts)
 			}
 			progBase := filepath.Base(prog)
 			progRealBase := ""
@@ -4934,14 +5078,14 @@ func collectQwenLauncherNodeOptionStateFromPath(binPath, pathEnv, nodeOpts strin
 				}
 			}
 			if isNodeBinaryName(progBase) || isNodeBinaryName(progRealBase) {
-				state, _ := evalNodeLauncherWordsWithEnv(progArgs, nodeOpts, true, "")
+				state, _ := evalNodeLauncherWordsWithEnv(progArgs, effNodeOpts, true, "")
 				return state
 			}
-			return parseNodeOptionsOnlyState(nodeOpts)
+			return parseNodeOptionsOnlyState(effNodeOpts)
 		case targetBase == "qwen" || realBase == "qwen":
-			return collectQwenLauncherNodeOptionStateFromPath(target, pathEnv, nodeOpts, depth+1)
+			return collectQwenLauncherNodeOptionStateFromPath(target, pathEnv, effNodeOpts, depth+1)
 		default:
-			return parseNodeOptionsOnlyState(nodeOpts)
+			return parseNodeOptionsOnlyState(effNodeOpts)
 		}
 	}
 
@@ -5014,6 +5158,11 @@ func extractNodeDiagnosticFileRelPaths(state nodeOptionEvalState, workDir string
 			rawPaths = append(rawPaths, filepath.Join(dir, name))
 		} else {
 			rawPaths = append(rawPaths, name)
+		}
+	}
+	if state.boolState["--trace-events-enabled"] || state.scalars["--trace-event-categories"].val != "" {
+		if pat := state.scalars["--trace-event-file-pattern"].val; pat != "" && !strings.Contains(pat, "${") {
+			rawPaths = append(rawPaths, pat)
 		}
 	}
 	for _, opt := range []string{"--redirect-warnings", "--tls-keylog", "--localstorage-file"} {
