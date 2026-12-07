@@ -5666,36 +5666,15 @@ func TestFix34QwenDotEnvGrammarLineTerminatorsAndStringExcludedEnvVars(t *testin
 			t.Fatal(err)
 		}
 		nodeScript := `
-const fs = require("fs");
-const src = fs.readFileSync(process.argv[1], "utf8");
-const m = src.match(/var LINE=(\/.*?\/mg);/);
-if (!m) { console.error("LINE regex not found"); process.exit(2); }
-const LINE = eval(m[1]);
-function parse(input) {
-  const obj = {};
-  let lines = input.toString();
-  lines = lines.replace(/\r\n?/mg, "\n");
-  let match;
-  LINE.lastIndex = 0;
-  while ((match = LINE.exec(lines)) != null) {
-    const key = match[1];
-    let value = match[2] || "";
-    value = value.trim();
-    const maybeQuote = value[0];
-    value = value.replace(/^(['"` + "`" + `"])([\s\S]*)\1$/mg, "$2");
-    if (maybeQuote === '"') {
-      value = value.replace(/\\n/g, "\n");
-      value = value.replace(/\\r/g, "\r");
-    }
-    obj[key] = value;
-  }
-  return obj;
-}
-const cases = JSON.parse(fs.readFileSync(0, "utf8"));
-const results = cases.map(parse);
+import { readFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+const mod = await import(pathToFileURL(process.argv[1]).href);
+const dotenv = mod.require_main();
+const cases = JSON.parse(readFileSync(0, "utf8"));
+const results = cases.map((c) => dotenv.parse(c));
 process.stdout.write(JSON.stringify(results));
 `
-		cmd := exec.Command(nodePath, "-e", nodeScript, chunkPath)
+		cmd := exec.Command(nodePath, "--input-type=module", "-e", nodeScript, chunkPath)
 		cmd.Stdin = strings.NewReader(string(payload))
 		outBytes, err := cmd.CombinedOutput()
 		if err != nil {
@@ -6008,6 +5987,452 @@ process.stdout.write(JSON.stringify(results));
 				}
 				if _, got := snap.lookupEnv("VAR_B"); got != tc.wantB {
 					t.Fatalf("lookupEnv(VAR_B) = %v, want %v", got, tc.wantB)
+				}
+			})
+		}
+	})
+}
+
+func TestFix35QwenInvalidTruthyExcludedEnvVars(t *testing.T) {
+	clearEnv := func(t *testing.T) {
+		t.Helper()
+		for _, k := range []string{
+			"QWEN_HOME",
+			"QWEN_RUNTIME_DIR",
+			"QWEN_CODE_SYSTEM_SETTINGS_PATH",
+			"QWEN_CODE_SYSTEM_DEFAULTS_PATH",
+			"QWEN_CODE_TRUSTED_FOLDERS_PATH",
+			"QWEN_CODE_DISABLE_SETTINGS_CACHE",
+			"OPENAI_BASE_URL",
+			"OPENAI_MODEL",
+			"OPENAI_API_KEY",
+			"DEBUG",
+			"DEBUG_MODE",
+			"D15_MARKER",
+			"SESSION_ID",
+		} {
+			t.Setenv(k, "")
+			_ = os.Unsetenv(k)
+		}
+	}
+
+	mustLoadNonBlocking := func(t *testing.T, root *os.Root, ws string) (QwenSettings, error) {
+		t.Helper()
+		type res struct {
+			s   QwenSettings
+			err error
+		}
+		ch := make(chan res, 1)
+		go func() {
+			s, err := LoadEffectiveQwenSettingsInRoot(root, ws)
+			ch <- res{s: s, err: err}
+		}()
+		select {
+		case r := <-ch:
+			return r.s, r.err
+		case <-time.After(2 * time.Second):
+			t.Fatalf("LoadEffectiveQwenSettingsInRoot(%q) blocked", ws)
+			return QwenSettings{}, nil
+		}
+	}
+
+	t.Run("UnmarshalJSON flags truthy invalid excludedEnvVars and preserves UseNumber on folderTrust", func(t *testing.T) {
+		truthyInvalid := []struct {
+			name string
+			raw  string
+		}{
+			{name: "true", raw: `{"advanced":{"excludedEnvVars":true}}`},
+			{name: "one", raw: `{"advanced":{"excludedEnvVars":1}}`},
+			{name: "neg_one", raw: `{"advanced":{"excludedEnvVars":-1}}`},
+			{name: "half", raw: `{"advanced":{"excludedEnvVars":0.5}}`},
+			{name: "pos_overflow", raw: `{"advanced":{"excludedEnvVars":1e309}}`},
+			{name: "neg_overflow", raw: `{"advanced":{"excludedEnvVars":-1e309}}`},
+			{name: "empty_object", raw: `{"advanced":{"excludedEnvVars":{}}}`},
+			{name: "nonempty_object", raw: `{"advanced":{"excludedEnvVars":{"a":1e309}}}`},
+		}
+		for _, tc := range truthyInvalid {
+			var s QwenSettings
+			if err := json.Unmarshal([]byte(tc.raw), &s); err != nil {
+				t.Fatalf("%s: Unmarshal failed: %v", tc.name, err)
+			}
+			if !s.Advanced.excludedEnvVarsInvalid {
+				t.Fatalf("%s: excludedEnvVarsInvalid = false, want true", tc.name)
+			}
+			if s.Advanced.ExcludedEnvVars != nil || s.Advanced.excludedEnvVarsString != "" {
+				t.Fatalf("%s: unexpected array/string state: arr=%#v str=%q", tc.name, s.Advanced.ExcludedEnvVars, s.Advanced.excludedEnvVarsString)
+			}
+		}
+
+		falsyOrValid := []struct {
+			name string
+			raw  string
+		}{
+			{name: "false", raw: `{"advanced":{"excludedEnvVars":false}}`},
+			{name: "zero", raw: `{"advanced":{"excludedEnvVars":0}}`},
+			{name: "neg_zero", raw: `{"advanced":{"excludedEnvVars":-0}}`},
+			{name: "underflow", raw: `{"advanced":{"excludedEnvVars":1e-400}}`},
+			{name: "empty_string", raw: `{"advanced":{"excludedEnvVars":""}}`},
+			{name: "null", raw: `{"advanced":{"excludedEnvVars":null}}`},
+			{name: "empty_array", raw: `{"advanced":{"excludedEnvVars":[]}}`},
+			{name: "nonempty_string", raw: `{"advanced":{"excludedEnvVars":"OPENAI_BASE_URL"}}`},
+		}
+		for _, tc := range falsyOrValid {
+			var s QwenSettings
+			if err := json.Unmarshal([]byte(tc.raw), &s); err != nil {
+				t.Fatalf("%s: Unmarshal failed: %v", tc.name, err)
+			}
+			if s.Advanced.excludedEnvVarsInvalid {
+				t.Fatalf("%s: excludedEnvVarsInvalid = true, want false", tc.name)
+			}
+		}
+
+		var ftOverflow QwenSettings
+		if err := json.Unmarshal([]byte(`{"security":{"folderTrust":{"enabled":1e309}}}`), &ftOverflow); err != nil {
+			t.Fatalf("Unmarshal folderTrust overflow: %v", err)
+		}
+		if !ftOverflow.Security.FolderTrust.Enabled {
+			t.Fatalf("Security.FolderTrust.Enabled = false for 1e309, want true")
+		}
+	})
+
+	ancestorURL := "http://127.0.0.1:8351/v1/ancestor"
+	fallbackURL := "http://127.0.0.1:8352/v1/fallback"
+	sysLoopback := `{"security":{"auth":{"selectedType":"openai","baseUrl":"` + fallbackURL + `"}}}`
+
+	t.Run("Truthy non-array non-string excludedEnvVars with regular ancestor dotenv returns LoadErr", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			userJSON string
+			dotEnv   string
+		}{
+			{
+				name:     "v4_bool_true",
+				userJSON: `{"$version":4,"advanced":{"excludedEnvVars":true},"env":{"OPENAI_BASE_URL":"` + fallbackURL + `"}}`,
+				dotEnv:   "OPENAI_BASE_URL=" + ancestorURL + "\n",
+			},
+			{
+				name:     "v4_int_1",
+				userJSON: `{"$version":4,"advanced":{"excludedEnvVars":1}}`,
+				dotEnv:   "OPENAI_BASE_URL=" + ancestorURL + "\n",
+			},
+			{
+				name:     "v4_int_neg1",
+				userJSON: `{"$version":4,"advanced":{"excludedEnvVars":-1}}`,
+				dotEnv:   "OPENAI_BASE_URL=" + ancestorURL + "\n",
+			},
+			{
+				name:     "v4_float_0_5",
+				userJSON: `{"$version":4,"advanced":{"excludedEnvVars":0.5}}`,
+				dotEnv:   "OPENAI_BASE_URL=" + ancestorURL + "\n",
+			},
+			{
+				name:     "v4_overflow_1e309",
+				userJSON: `{"$version":4,"advanced":{"excludedEnvVars":1e309}}`,
+				dotEnv:   "OPENAI_BASE_URL=" + ancestorURL + "\n",
+			},
+			{
+				name:     "v4_neg_overflow_1e309",
+				userJSON: `{"$version":4,"advanced":{"excludedEnvVars":-1e309}}`,
+				dotEnv:   "OPENAI_BASE_URL=" + ancestorURL + "\n",
+			},
+			{
+				name:     "v4_empty_object",
+				userJSON: `{"$version":4,"advanced":{"excludedEnvVars":{}}}`,
+				dotEnv:   "OPENAI_BASE_URL=" + ancestorURL + "\n",
+			},
+			{
+				name:     "v1_legacy_excludedProjectEnvVars_true",
+				userJSON: `{"excludedProjectEnvVars":true}`,
+				dotEnv:   "OPENAI_BASE_URL=" + ancestorURL + "\n",
+			},
+			{
+				name:     "v4_bool_true_only_protected_session_id_key_still_throws",
+				userJSON: `{"$version":4,"advanced":{"excludedEnvVars":true}}`,
+				dotEnv:   "SESSION_ID=x\n",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				clearEnv(t)
+				homeDir := t.TempDir()
+				qHome := filepath.Join(homeDir, "qwen-home")
+				sysDir := filepath.Join(homeDir, "sys")
+				storeDir := t.TempDir()
+				wsDir := filepath.Join(storeDir, ".staging", "alpha", "run-1", "workspace")
+				for _, d := range []string{qHome, sysDir, wsDir} {
+					if err := os.MkdirAll(d, 0o755); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := os.WriteFile(filepath.Join(qHome, "settings.json"), []byte(tc.userJSON), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				sysPath := filepath.Join(sysDir, "settings.json")
+				if err := os.WriteFile(sysPath, []byte(sysLoopback), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(storeDir, ".env"), []byte(tc.dotEnv), 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				t.Setenv("HOME", homeDir)
+				t.Setenv("QWEN_HOME", qHome)
+				t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", sysPath)
+				t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", filepath.Join(sysDir, "absent-def.json"))
+
+				root, err := os.OpenRoot(wsDir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = root.Close() })
+
+				snap, lerr := mustLoadNonBlocking(t, root, wsDir)
+				if lerr == nil || snap.LoadErr == nil {
+					t.Fatalf("expected LoadErr for %s, got lerr=%v snap.LoadErr=%v", tc.name, lerr, snap.LoadErr)
+				}
+				if snap.BlockingIOErr != nil {
+					t.Fatalf("BlockingIOErr = %v, want nil", snap.BlockingIOErr)
+				}
+				if snap.WorkspaceDiscoveryErr != nil {
+					t.Fatalf("WorkspaceDiscoveryErr = %v, want nil", snap.WorkspaceDiscoveryErr)
+				}
+				if _, _, ep, hasEP := ResolveQwenActiveEndpoint("station/weights", snap); hasEP {
+					t.Fatalf("ResolveQwenActiveEndpoint = (ep=%q, hasEP=true), want hasEP=false", ep)
+				}
+				if val, ok := snap.lookupEnv("OPENAI_BASE_URL"); ok {
+					t.Fatalf("lookupEnv(OPENAI_BASE_URL) = (%q, true), want unset when overlay threw", val)
+				}
+			})
+		}
+	})
+
+	t.Run("Passing controls with excludedEnvVars true succeed without LoadErr", func(t *testing.T) {
+		cases := []struct {
+			name         string
+			userJSON     string
+			storeDotEnv  string
+			qHomeDotEnv  string
+			wsQwenDotEnv string
+			homeDotEnv   string
+			wantEP       string
+		}{
+			{
+				name:        "comment_only_project_dotenv_reaches_fallback",
+				userJSON:    `{"$version":4,"advanced":{"excludedEnvVars":true}}`,
+				storeDotEnv: "# only a comment\n   \n",
+				wantEP:      fallbackURL,
+			},
+			{
+				name:        "url_only_in_qwen_home_dotenv_isQwenScoped",
+				userJSON:    `{"$version":4,"advanced":{"excludedEnvVars":true}}`,
+				qHomeDotEnv: "OPENAI_BASE_URL=" + ancestorURL + "\n",
+				wantEP:      ancestorURL,
+			},
+			{
+				name:       "url_only_in_home_dotenv_isHomeScoped",
+				userJSON:   `{"$version":4,"advanced":{"excludedEnvVars":true}}`,
+				homeDotEnv: "OPENAI_BASE_URL=" + ancestorURL + "\n",
+				wantEP:     ancestorURL,
+			},
+			{
+				name:         "url_only_in_workspace_dotqwen_dotenv_isQwenScoped",
+				userJSON:     `{"$version":4,"advanced":{"excludedEnvVars":true}}`,
+				wsQwenDotEnv: "OPENAI_BASE_URL=" + ancestorURL + "\n",
+				wantEP:       ancestorURL,
+			},
+			{
+				name:        "project_dotenv_only_loader_private_hardcoded_keys_short_circuits",
+				userJSON:    `{"$version":4,"advanced":{"excludedEnvVars":true}}`,
+				storeDotEnv: "NODE_OPTIONS=--x\nQWEN_HOME=/tmp/x\nQWEN_CODE_CONVERSATIONS_RUNTIME=1\n",
+				wantEP:      fallbackURL,
+			},
+			{
+				name:        "untrusted_workspace_skips_ancestor_dotenv",
+				userJSON:    `{"$version":4,"security":{"folderTrust":{"enabled":true}},"advanced":{"excludedEnvVars":true}}`,
+				storeDotEnv: "OPENAI_BASE_URL=" + ancestorURL + "\n",
+				wantEP:      fallbackURL,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				clearEnv(t)
+				homeDir := t.TempDir()
+				qHome := filepath.Join(homeDir, "qwen-home")
+				sysDir := filepath.Join(homeDir, "sys")
+				storeDir := t.TempDir()
+				wsDir := filepath.Join(storeDir, ".staging", "alpha", "run-1", "workspace")
+				for _, d := range []string{qHome, sysDir, wsDir} {
+					if err := os.MkdirAll(d, 0o755); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := os.WriteFile(filepath.Join(qHome, "settings.json"), []byte(tc.userJSON), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				sysPath := filepath.Join(sysDir, "settings.json")
+				if err := os.WriteFile(sysPath, []byte(sysLoopback), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if tc.storeDotEnv != "" {
+					if err := os.WriteFile(filepath.Join(storeDir, ".env"), []byte(tc.storeDotEnv), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if tc.qHomeDotEnv != "" {
+					if err := os.WriteFile(filepath.Join(qHome, ".env"), []byte(tc.qHomeDotEnv), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if tc.homeDotEnv != "" {
+					if err := os.WriteFile(filepath.Join(homeDir, ".env"), []byte(tc.homeDotEnv), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if tc.wsQwenDotEnv != "" {
+					if err := os.MkdirAll(filepath.Join(wsDir, ".qwen"), 0o755); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(filepath.Join(wsDir, ".qwen", ".env"), []byte(tc.wsQwenDotEnv), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				t.Setenv("HOME", homeDir)
+				t.Setenv("QWEN_HOME", qHome)
+				t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", sysPath)
+				t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", filepath.Join(sysDir, "absent-def.json"))
+
+				root, err := os.OpenRoot(wsDir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = root.Close() })
+
+				snap, lerr := mustLoadNonBlocking(t, root, wsDir)
+				if lerr != nil || snap.LoadErr != nil || snap.BlockingIOErr != nil {
+					t.Fatalf("load = (err=%v, LoadErr=%v, BlockingIOErr=%v), want nil", lerr, snap.LoadErr, snap.BlockingIOErr)
+				}
+				_, _, ep, hasEP := ResolveQwenActiveEndpoint("station/weights", snap)
+				if !hasEP || ep != tc.wantEP {
+					t.Fatalf("ResolveQwenActiveEndpoint = (ep=%q, hasEP=%v), want (%q, true)", ep, hasEP, tc.wantEP)
+				}
+			})
+		}
+	})
+
+	t.Run("Falsy excludedEnvVars controls fall back to defaults and admit OPENAI_BASE_URL", func(t *testing.T) {
+		falsyVals := []struct {
+			name string
+			expr string
+		}{
+			{name: "false", expr: "false"},
+			{name: "zero", expr: "0"},
+			{name: "neg_zero", expr: "-0"},
+			{name: "underflow_1e_400", expr: "1e-400"},
+			{name: "empty_string", expr: `""`},
+			{name: "null", expr: "null"},
+		}
+		for _, tc := range falsyVals {
+			t.Run(tc.name, func(t *testing.T) {
+				clearEnv(t)
+				homeDir := t.TempDir()
+				qHome := filepath.Join(homeDir, "qwen-home")
+				sysDir := filepath.Join(homeDir, "sys")
+				storeDir := t.TempDir()
+				wsDir := filepath.Join(storeDir, ".staging", "alpha", "run-1", "workspace")
+				for _, d := range []string{qHome, sysDir, wsDir} {
+					if err := os.MkdirAll(d, 0o755); err != nil {
+						t.Fatal(err)
+					}
+				}
+				userJSON := `{"$version":4,"advanced":{"excludedEnvVars":` + tc.expr + `}}`
+				if err := os.WriteFile(filepath.Join(qHome, "settings.json"), []byte(userJSON), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				sysPath := filepath.Join(sysDir, "settings.json")
+				if err := os.WriteFile(sysPath, []byte(sysLoopback), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(storeDir, ".env"), []byte("OPENAI_BASE_URL="+ancestorURL+"\nDEBUG=1\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				t.Setenv("HOME", homeDir)
+				t.Setenv("QWEN_HOME", qHome)
+				t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", sysPath)
+				t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", filepath.Join(sysDir, "absent-def.json"))
+
+				root, err := os.OpenRoot(wsDir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = root.Close() })
+
+				snap, lerr := mustLoadNonBlocking(t, root, wsDir)
+				if lerr != nil || snap.LoadErr != nil || snap.BlockingIOErr != nil {
+					t.Fatalf("load = (err=%v, LoadErr=%v, BlockingIOErr=%v), want nil", lerr, snap.LoadErr, snap.BlockingIOErr)
+				}
+				_, _, ep, hasEP := ResolveQwenActiveEndpoint("station/weights", snap)
+				if !hasEP || ep != ancestorURL {
+					t.Fatalf("ResolveQwenActiveEndpoint = (ep=%q, hasEP=%v), want (%q, true)", ep, hasEP, ancestorURL)
+				}
+				if _, ok := snap.lookupEnv("DEBUG"); ok {
+					t.Fatalf("DEBUG should be excluded by default exclusion list for falsy %s", tc.name)
+				}
+			})
+		}
+	})
+
+	t.Run("FIFO in QWEN_HOME or home dotenv still sets BlockingIOErr when excludedEnvVars is true", func(t *testing.T) {
+		for _, fifoLoc := range []string{"qwen_home", "home_env"} {
+			t.Run(fifoLoc, func(t *testing.T) {
+				clearEnv(t)
+				homeDir := t.TempDir()
+				qHome := filepath.Join(homeDir, "qwen-home")
+				sysDir := filepath.Join(homeDir, "sys")
+				storeDir := t.TempDir()
+				wsDir := filepath.Join(storeDir, ".staging", "alpha", "run-1", "workspace")
+				for _, d := range []string{qHome, sysDir, wsDir} {
+					if err := os.MkdirAll(d, 0o755); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := os.WriteFile(filepath.Join(qHome, "settings.json"), []byte(`{"$version":4,"advanced":{"excludedEnvVars":true}}`), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				sysPath := filepath.Join(sysDir, "settings.json")
+				if err := os.WriteFile(sysPath, []byte(sysLoopback), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(storeDir, ".env"), []byte("OPENAI_BASE_URL="+ancestorURL+"\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				fifoTarget := filepath.Join(qHome, ".env")
+				if fifoLoc == "home_env" {
+					// ~/.env is read after storeDir/.env in buildEffectiveQwenEnvOverlay
+					// (not during bootstrap when QWEN_HOME is set).
+					fifoTarget = filepath.Join(homeDir, ".env")
+				}
+				if err := unix.Mkfifo(fifoTarget, 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				t.Setenv("HOME", homeDir)
+				t.Setenv("QWEN_HOME", qHome)
+				t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", sysPath)
+				t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", filepath.Join(sysDir, "absent-def.json"))
+
+				root, err := os.OpenRoot(wsDir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = root.Close() })
+
+				snap, lerr := mustLoadNonBlocking(t, root, wsDir)
+				if lerr == nil || snap.BlockingIOErr == nil {
+					t.Fatalf("expected BlockingIOErr for %s FIFO, got lerr=%v BlockingIOErr=%v LoadErr=%v", fifoLoc, lerr, snap.BlockingIOErr, snap.LoadErr)
 				}
 			})
 		}

@@ -495,9 +495,10 @@ type QwenSettings struct {
 		} `json:"folderTrust"`
 	} `json:"security"`
 	Advanced struct {
-		RuntimeOutputDir      string   `json:"runtimeOutputDir"`
-		ExcludedEnvVars       []string `json:"excludedEnvVars,omitempty"`
-		excludedEnvVarsString string
+		RuntimeOutputDir       string   `json:"runtimeOutputDir"`
+		ExcludedEnvVars        []string `json:"excludedEnvVars,omitempty"`
+		excludedEnvVarsString  string
+		excludedEnvVarsInvalid bool
 	} `json:"advanced"`
 	Env map[string]string `json:"env,omitempty"`
 
@@ -610,8 +611,10 @@ func (s *QwenSettings) UnmarshalJSON(data []byte) error {
 			if rawFT, okFT := secObj["folderTrust"]; okFT {
 				if ftObj, isFTObj := decodeExactJSONObject(rawFT); isFTObj {
 					if v, exists := ftObj["enabled"]; exists && len(v) > 0 {
+						dec := json.NewDecoder(bytes.NewReader(v))
+						dec.UseNumber()
 						var enabledVal any
-						if json.Unmarshal(v, &enabledVal) == nil {
+						if dec.Decode(&enabledVal) == nil {
 							s.Security.FolderTrust.Enabled = jsTruthyValue(enabledVal)
 						}
 					}
@@ -636,12 +639,18 @@ func (s *QwenSettings) UnmarshalJSON(data []byte) error {
 					}
 					s.Advanced.ExcludedEnvVars = excl
 					s.Advanced.excludedEnvVarsString = ""
+					s.Advanced.excludedEnvVarsInvalid = false
 				} else if str, _, okStr := decodeOptionalJSONString(v); okStr && str != "" {
 					s.Advanced.ExcludedEnvVars = nil
 					s.Advanced.excludedEnvVarsString = str
+					s.Advanced.excludedEnvVarsInvalid = false
 				} else {
 					s.Advanced.ExcludedEnvVars = nil
 					s.Advanced.excludedEnvVarsString = ""
+					dec := json.NewDecoder(bytes.NewReader(v))
+					dec.UseNumber()
+					var rawVal any
+					s.Advanced.excludedEnvVarsInvalid = dec.Decode(&rawVal) == nil && jsTruthyValue(rawVal)
 				}
 			}
 		}
@@ -3352,7 +3361,7 @@ func isQwenEnvVarExcluded(cfg QwenSettings, key string) bool {
 	return slices.Contains(qwenDefaultExcludedEnvVars, key)
 }
 
-func buildEffectiveQwenEnvOverlay(root *os.Root, absWS, realWS string, cfg QwenSettings, workspaceDir, globalQwenDir string, folderTrustEnabled, workspaceTrusted bool, procEnv, bootEnv map[string]string) (map[string]string, []string, error, error) {
+func buildEffectiveQwenEnvOverlay(root *os.Root, absWS, realWS string, cfg QwenSettings, workspaceDir, globalQwenDir string, folderTrustEnabled, workspaceTrusted bool, procEnv, bootEnv map[string]string) (map[string]string, []string, error, error, error) {
 	overlay := map[string]string{}
 	for _, key := range qwenHomeEnvBootstrapKeys {
 		if val, ok := bootEnv[key]; ok {
@@ -3532,6 +3541,7 @@ func buildEffectiveQwenEnvOverlay(root *os.Root, absWS, realWS string, cfg QwenS
 		}
 	}
 
+	var overlayLoadErr error
 	for _, envPath := range found {
 		var (
 			raw []byte
@@ -3598,20 +3608,29 @@ func buildEffectiveQwenEnvOverlay(root *os.Root, absWS, realWS string, cfg QwenS
 				continue
 			}
 		}
+		if overlayLoadErr != nil {
+			continue
+		}
 		parsed := parseQwenDotEnv(raw)
 		isHomeScoped := userLevelPaths[envPath]
 		isQwenScoped := isHomeScoped || filepath.Base(filepath.Dir(envPath)) == ".qwen"
 		for key, val := range parsed {
-			if qwenProtectedEnvVars[strings.ToUpper(key)] {
-				continue
-			}
 			if isQwenLoaderEnvKey(key) || isQwenPrivateProvenanceEnvKey(key) {
 				continue
 			}
 			if !isHomeScoped && isQwenHardcodedProjectEnvExclusion(key) {
 				continue
 			}
-			if !isQwenScoped && isQwenEnvVarExcluded(cfg, key) {
+			if !isQwenScoped {
+				if cfg.Advanced.excludedEnvVarsInvalid {
+					overlayLoadErr = fmt.Errorf("qwen settings advanced.excludedEnvVars has unsupported truthy type (excludedVars.includes is not a function)")
+					break
+				}
+				if isQwenEnvVarExcluded(cfg, key) {
+					continue
+				}
+			}
+			if qwenProtectedEnvVars[strings.ToUpper(key)] {
 				continue
 			}
 			existing, has := overlay[key]
@@ -3620,6 +3639,10 @@ func buildEffectiveQwenEnvOverlay(root *os.Root, absWS, realWS string, cfg QwenS
 				overlay[key] = val
 			}
 		}
+	}
+
+	if overlayLoadErr != nil {
+		return nil, found, errors.Join(localErrs...), errors.Join(blockingErrs...), overlayLoadErr
 	}
 
 	for key, val := range cfg.Env {
@@ -3635,7 +3658,7 @@ func buildEffectiveQwenEnvOverlay(root *os.Root, absWS, realWS string, cfg QwenS
 		}
 	}
 
-	return overlay, found, errors.Join(localErrs...), errors.Join(blockingErrs...)
+	return overlay, found, errors.Join(localErrs...), errors.Join(blockingErrs...), nil
 }
 
 var errOperatorNotDir = errors.New("not a directory")
@@ -5608,8 +5631,9 @@ func LoadEffectiveQwenSettingsInRoot(root *os.Root, workspaceDir string) (QwenSe
 		foundEnvFiles        []string
 		overlayLocalErr      error
 		overlayBlockingIOErr error
+		overlayLoadErr       error
 	)
-	effective.envOverlay, foundEnvFiles, overlayLocalErr, overlayBlockingIOErr = buildEffectiveQwenEnvOverlay(localRoot, absWS, realWS, effective, workspaceDir, globalDir, folderTrustEnabled, isTrusted, procEnv, bootEnv)
+	effective.envOverlay, foundEnvFiles, overlayLocalErr, overlayBlockingIOErr, overlayLoadErr = buildEffectiveQwenEnvOverlay(localRoot, absWS, realWS, effective, workspaceDir, globalDir, folderTrustEnabled, isTrusted, procEnv, bootEnv)
 	effective.envLoaded = true
 	effective.globalQwenDir = globalDir
 	disc, discErr := collectQwenWorkspaceLocalConfigInRoot(localRoot, absWS, realWS, procEnv, bootEnv, foundEnvFiles, false)
@@ -5619,6 +5643,10 @@ func LoadEffectiveQwenSettingsInRoot(root *os.Root, workspaceDir string) (QwenSe
 	effective.BlockingIOErr = errors.Join(earlySnap.BlockingIOErr, overlayBlockingIOErr)
 	if effective.BlockingIOErr != nil {
 		effective.LoadErr = errors.Join(effective.LoadErr, effective.BlockingIOErr)
+		return effective, effective.LoadErr
+	}
+	if overlayLoadErr != nil {
+		effective.LoadErr = errors.Join(effective.LoadErr, overlayLoadErr)
 		return effective, effective.LoadErr
 	}
 
