@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -5638,6 +5639,9 @@ func TestFix34QwenDotEnvGrammarLineTerminatorsAndStringExcludedEnvVars(t *testin
 			"K=a\n  #c1\n  #c2\nNEXT=b\n",
 			"K=first\nK=second\n",
 			"a.b-c_1=ok\n",
+			"__proto__=ordinary-text\n",
+			"__proto__=ordinary-text\nOPENAI_BASE_URL=http://127.0.0.1:8080/v1\n",
+			"constructor=x\ntoString=y\nhasOwnProperty=z\n",
 		)
 
 		// Every ECMA-262 WhiteSpace & LineTerminator + U+0085 tested in 5 distinct positions
@@ -6242,9 +6246,21 @@ func TestFix35QwenInvalidTruthyExcludedEnvVars(t *testing.T) {
 				wantEP:       ancestorURL,
 			},
 			{
-				name:        "project_dotenv_only_loader_private_hardcoded_keys_short_circuits",
+				name:        "project_dotenv_only_loader_key_short_circuits",
 				userJSON:    `{"$version":4,"advanced":{"excludedEnvVars":true}}`,
-				storeDotEnv: "NODE_OPTIONS=--x\nQWEN_HOME=/tmp/x\nQWEN_CODE_CONVERSATIONS_RUNTIME=1\n",
+				storeDotEnv: "NODE_OPTIONS=--x\n",
+				wantEP:      fallbackURL,
+			},
+			{
+				name:        "project_dotenv_only_hardcoded_key_short_circuits",
+				userJSON:    `{"$version":4,"advanced":{"excludedEnvVars":true}}`,
+				storeDotEnv: "QWEN_HOME=/tmp/x\n",
+				wantEP:      fallbackURL,
+			},
+			{
+				name:        "project_dotenv_only_private_provenance_key_short_circuits",
+				userJSON:    `{"$version":4,"advanced":{"excludedEnvVars":true}}`,
+				storeDotEnv: "QWEN_CODE_PRIVATE_CONVERSATIONS_RUNTIME=1\n",
 				wantEP:      fallbackURL,
 			},
 			{
@@ -6433,6 +6449,365 @@ func TestFix35QwenInvalidTruthyExcludedEnvVars(t *testing.T) {
 				snap, lerr := mustLoadNonBlocking(t, root, wsDir)
 				if lerr == nil || snap.BlockingIOErr == nil {
 					t.Fatalf("expected BlockingIOErr for %s FIFO, got lerr=%v BlockingIOErr=%v LoadErr=%v", fifoLoc, lerr, snap.BlockingIOErr, snap.LoadErr)
+				}
+			})
+		}
+	})
+}
+
+func TestFix36QwenExclusionTablesParityAndProtoDotEnv(t *testing.T) {
+	t.Run("Differential parity against installed Qwen 0.29.5 chunk-EGKXI5JA.js", func(t *testing.T) {
+		nodePath, err := exec.LookPath("node")
+		if err != nil {
+			t.Skip("node not installed")
+		}
+		qwenPath, err := exec.LookPath("qwen")
+		if err != nil {
+			t.Skip("qwen not installed")
+		}
+		realQwen, err := filepath.EvalSymlinks(qwenPath)
+		if err != nil {
+			t.Skipf("eval symlinks for qwen: %v", err)
+		}
+		chunkPath := filepath.Join(filepath.Dir(realQwen), "chunks", "chunk-EGKXI5JA.js")
+		if _, err := os.Stat(chunkPath); err != nil {
+			t.Skipf("Qwen env-exclusion chunk not found at %s: %v", chunkPath, err)
+		}
+
+		// Build comprehensive probe keys covering all Go tables + formerly wrong names +
+		// newly added keys + dynamic patterns + regular keys.
+		seen := map[string]bool{}
+		var probeKeys []string
+		addProbe := func(k string) {
+			if !seen[k] {
+				seen[k] = true
+				probeKeys = append(probeKeys, k)
+			}
+		}
+		for k := range qwenHardcodedProjectEnvExclusions {
+			addProbe(k)
+			addProbe(strings.ToUpper(k))
+		}
+		for k := range qwenPrivateProvenanceEnvKeys {
+			addProbe(k)
+			addProbe(strings.ToUpper(k))
+		}
+		for k := range qwenLoaderEnvKeys {
+			addProbe(k)
+			addProbe(strings.ToUpper(strings.ReplaceAll(k, "-", "_")))
+		}
+		for _, k := range qwenHomeEnvBootstrapKeys {
+			addProbe(k)
+			addProbe(strings.ToLower(k))
+		}
+		for _, k := range []string{
+			"npm_lifecycle_event",
+			"QWEN_CODE_CONVERSATIONS_RUNTIME",
+			"QWEN_CODE_RELAUNCH_ENV_PROVENANCE",
+			"QWEN_CODE_NPM_RUNTIME_CONTEXT",
+			"QWEN_CODE_MEMORY_EXTRACT_NOOP_SKIP_TURNS",
+			"QWEN_CODE_PRIVATE_CONVERSATIONS_RUNTIME",
+			"QWEN_CODE_PRIVATE_RELAUNCH_ENV_PROVENANCE",
+			"QWEN_CODE_RELAUNCH_SUPERVISED",
+			"git_config_key_0",
+			"git_config_value_12",
+			"GIT_CONFIG_KEY_7",
+			"git_config_key_abc",
+			"BASH_FUNC_foo%%",
+			"bash_func_bar",
+			"OPENAI_BASE_URL",
+			"__proto__",
+		} {
+			addProbe(k)
+		}
+
+		payload, err := json.Marshal(probeKeys)
+		if err != nil {
+			t.Fatal(err)
+		}
+		nodeScript := `
+import { readFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+const mod = await import(pathToFileURL(process.argv[1]).href);
+const probes = JSON.parse(readFileSync(0, "utf8"));
+const allProbes = Array.from(new Set([...probes, ...mod.PROJECT_ENV_HARDCODED_EXCLUSIONS]));
+const predicates = {};
+for (const k of allProbes) {
+  predicates[k] = {
+    hardcoded: mod.isHardcodedProjectEnvExclusion(k),
+    private: mod.isPrivateProvenanceEnvKey(k),
+    loader: mod.isLoaderEnvKey(k),
+    keepsEmptyHome: mod.keepsEmptyHomeEnvValue(k),
+  };
+}
+process.stdout.write(JSON.stringify({
+  hardcodedSet: [...mod.PROJECT_ENV_HARDCODED_EXCLUSIONS],
+  homeBootstrap: [...mod.HOME_ENV_BOOTSTRAP_KEYS],
+  defaultExcluded: [...mod.DEFAULT_EXCLUDED_ENV_VARS],
+  predicates,
+}));
+`
+		cmd := exec.Command(nodePath, "--input-type=module", "-e", nodeScript, chunkPath)
+		cmd.Stdin = strings.NewReader(string(payload))
+		outBytes, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("node chunk-EGKXI5JA oracle failed: %v\n%s", err, string(outBytes))
+		}
+		var oracle struct {
+			HardcodedSet    []string `json:"hardcodedSet"`
+			HomeBootstrap   []string `json:"homeBootstrap"`
+			DefaultExcluded []string `json:"defaultExcluded"`
+			Predicates      map[string]struct {
+				Hardcoded      bool `json:"hardcoded"`
+				Private        bool `json:"private"`
+				Loader         bool `json:"loader"`
+				KeepsEmptyHome bool `json:"keepsEmptyHome"`
+			} `json:"predicates"`
+		}
+		if err := json.Unmarshal(outBytes, &oracle); err != nil {
+			t.Fatalf("unmarshal node oracle output: %v", err)
+		}
+
+		// 1. Exact 1:1 set equality for PROJECT_ENV_HARDCODED_EXCLUSIONS (112 keys).
+		wantHardcoded := make(map[string]bool, len(oracle.HardcodedSet))
+		for _, k := range oracle.HardcodedSet {
+			wantHardcoded[strings.ToLower(k)] = true
+		}
+		if len(wantHardcoded) != 112 {
+			t.Fatalf("installed Qwen PROJECT_ENV_HARDCODED_EXCLUSIONS size = %d, want 112", len(wantHardcoded))
+		}
+		if len(qwenHardcodedProjectEnvExclusions) != len(wantHardcoded) {
+			t.Fatalf("Go qwenHardcodedProjectEnvExclusions size = %d, want %d", len(qwenHardcodedProjectEnvExclusions), len(wantHardcoded))
+		}
+		for k := range wantHardcoded {
+			if !qwenHardcodedProjectEnvExclusions[k] {
+				t.Errorf("Go qwenHardcodedProjectEnvExclusions missing Qwen key %q", k)
+			}
+		}
+		for k := range qwenHardcodedProjectEnvExclusions {
+			if !wantHardcoded[k] {
+				t.Errorf("Go qwenHardcodedProjectEnvExclusions has extra non-Qwen key %q", k)
+			}
+		}
+
+		// 2. Exact equality for HOME_ENV_BOOTSTRAP_KEYS and DEFAULT_EXCLUDED_ENV_VARS.
+		if !slices.Equal(qwenHomeEnvBootstrapKeys, oracle.HomeBootstrap) {
+			t.Fatalf("qwenHomeEnvBootstrapKeys = %v, want %v", qwenHomeEnvBootstrapKeys, oracle.HomeBootstrap)
+		}
+		if !slices.Equal(qwenDefaultExcludedEnvVars, oracle.DefaultExcluded) {
+			t.Fatalf("qwenDefaultExcludedEnvVars = %v, want %v", qwenDefaultExcludedEnvVars, oracle.DefaultExcluded)
+		}
+
+		// 3. 100% predicate agreement across all probed keys.
+		for k, want := range oracle.Predicates {
+			if got := isQwenHardcodedProjectEnvExclusion(k); got != want.Hardcoded {
+				t.Errorf("isQwenHardcodedProjectEnvExclusion(%q) = %v, want %v", k, got, want.Hardcoded)
+			}
+			if got := isQwenPrivateProvenanceEnvKey(k); got != want.Private {
+				t.Errorf("isQwenPrivateProvenanceEnvKey(%q) = %v, want %v", k, got, want.Private)
+			}
+			if got := isQwenLoaderEnvKey(k); got != want.Loader {
+				t.Errorf("isQwenLoaderEnvKey(%q) = %v, want %v", k, got, want.Loader)
+			}
+			if got := keepsEmptyHomeEnvValue(k); got != want.KeepsEmptyHome {
+				t.Errorf("keepsEmptyHomeEnvValue(%q) = %v, want %v", k, got, want.KeepsEmptyHome)
+			}
+		}
+	})
+
+	clearEnv := func(t *testing.T) {
+		t.Helper()
+		for _, kv := range os.Environ() {
+			k, _, _ := strings.Cut(kv, "=")
+			uk := strings.ToUpper(k)
+			if strings.HasPrefix(uk, "QWEN_") || strings.HasPrefix(uk, "OPENAI_") ||
+				strings.HasPrefix(uk, "ANTHROPIC_") || strings.HasPrefix(uk, "GEMINI_") ||
+				strings.HasPrefix(uk, "DASHSCOPE_") || strings.HasPrefix(uk, "NPM_LIFECYCLE_") ||
+				uk == "HOME" || uk == "USERPROFILE" || uk == "XDG_CONFIG_HOME" ||
+				uk == "NODE_OPTIONS" || uk == "SANDBOX" || uk == "SANDBOX_ENFORCEMENT" {
+				t.Setenv(k, "")
+				_ = os.Unsetenv(k)
+			}
+		}
+	}
+
+	mustLoadNonBlocking := func(t *testing.T, root *os.Root, wsDir string) (QwenSettings, error) {
+		t.Helper()
+		type res struct {
+			snap QwenSettings
+			err  error
+		}
+		ch := make(chan res, 1)
+		go func() {
+			s, err := LoadEffectiveQwenSettingsInRoot(root, wsDir)
+			ch <- res{snap: s, err: err}
+		}()
+		select {
+		case r := <-ch:
+			return r.snap, r.err
+		case <-time.After(2 * time.Second):
+			t.Fatal("LoadEffectiveQwenSettingsInRoot blocked")
+			return QwenSettings{}, nil
+		}
+	}
+
+	fallbackURL := "http://127.0.0.1:8366/v1/fallback"
+	sysLoopback := `{"security":{"auth":{"selectedType":"openai","baseUrl":"` + fallbackURL + `"}}}`
+	userExcludedTrue := `{"$version":4,"advanced":{"excludedEnvVars":true}}`
+
+	t.Run("Single-key and combination fixtures that throw native TypeError", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			storeDotEnv string
+		}{
+			{
+				name:        "npm_lifecycle_event",
+				storeDotEnv: "npm_lifecycle_event=build\n",
+			},
+			{
+				name:        "qwen_code_conversations_runtime",
+				storeDotEnv: "QWEN_CODE_CONVERSATIONS_RUNTIME=1\n",
+			},
+			{
+				name:        "qwen_code_relaunch_env_provenance",
+				storeDotEnv: "QWEN_CODE_RELAUNCH_ENV_PROVENANCE=1\n",
+			},
+			{
+				name:        "three_line_loader_hardcoded_and_unrecognized_conversations_runtime",
+				storeDotEnv: "NODE_OPTIONS=\nQWEN_HOME=/unused\nQWEN_CODE_CONVERSATIONS_RUNTIME=1\n",
+			},
+			{
+				name:        "constructor_is_normal_own_property",
+				storeDotEnv: "constructor=x\n",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				clearEnv(t)
+				homeDir := t.TempDir()
+				qHome := filepath.Join(homeDir, "qwen-home")
+				sysDir := filepath.Join(homeDir, "sys")
+				storeDir := t.TempDir()
+				wsDir := filepath.Join(storeDir, ".staging", "alpha", "run-1", "workspace")
+				for _, d := range []string{qHome, sysDir, wsDir} {
+					if err := os.MkdirAll(d, 0o755); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := os.WriteFile(filepath.Join(qHome, "settings.json"), []byte(userExcludedTrue), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				sysPath := filepath.Join(sysDir, "settings.json")
+				if err := os.WriteFile(sysPath, []byte(sysLoopback), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(storeDir, ".env"), []byte(tc.storeDotEnv), 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				t.Setenv("HOME", homeDir)
+				t.Setenv("QWEN_HOME", qHome)
+				t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", sysPath)
+				t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", filepath.Join(sysDir, "absent-def.json"))
+
+				root, err := os.OpenRoot(wsDir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = root.Close() })
+
+				snap, lerr := mustLoadNonBlocking(t, root, wsDir)
+				if lerr == nil || snap.LoadErr == nil {
+					t.Fatalf("load = (err=%v, LoadErr=%v), want non-nil LoadErr", lerr, snap.LoadErr)
+				}
+				if snap.BlockingIOErr != nil {
+					t.Fatalf("BlockingIOErr = %v, want nil", snap.BlockingIOErr)
+				}
+				if _, _, ep, hasEP := ResolveQwenActiveEndpoint("station/weights", snap); hasEP {
+					t.Fatalf("ResolveQwenActiveEndpoint = (ep=%q, hasEP=true), want hasEP=false", ep)
+				}
+			})
+		}
+	})
+
+	t.Run("Single-key native skip and __proto__ fixtures reach loopback fallback", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			storeDotEnv string
+		}{
+			{
+				name:        "qwen_code_npm_runtime_context",
+				storeDotEnv: "QWEN_CODE_NPM_RUNTIME_CONTEXT=\n",
+			},
+			{
+				name:        "qwen_code_memory_extract_noop_skip_turns",
+				storeDotEnv: "QWEN_CODE_MEMORY_EXTRACT_NOOP_SKIP_TURNS=\n",
+			},
+			{
+				name:        "qwen_code_private_conversations_runtime",
+				storeDotEnv: "QWEN_CODE_PRIVATE_CONVERSATIONS_RUNTIME=1\n",
+			},
+			{
+				name:        "qwen_code_private_relaunch_env_provenance",
+				storeDotEnv: "QWEN_CODE_PRIVATE_RELAUNCH_ENV_PROVENANCE=1\n",
+			},
+			{
+				name:        "qwen_code_relaunch_supervised",
+				storeDotEnv: "QWEN_CODE_RELAUNCH_SUPERVISED=1\n",
+			},
+			{
+				name:        "proto_only_ignored_like_js_dotenv_parse",
+				storeDotEnv: "__proto__=ordinary-text\n",
+			},
+			{
+				name:        "two_line_loader_and_hardcoded_control",
+				storeDotEnv: "NODE_OPTIONS=\nQWEN_HOME=/unused\n",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				clearEnv(t)
+				homeDir := t.TempDir()
+				qHome := filepath.Join(homeDir, "qwen-home")
+				sysDir := filepath.Join(homeDir, "sys")
+				storeDir := t.TempDir()
+				wsDir := filepath.Join(storeDir, ".staging", "alpha", "run-1", "workspace")
+				for _, d := range []string{qHome, sysDir, wsDir} {
+					if err := os.MkdirAll(d, 0o755); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := os.WriteFile(filepath.Join(qHome, "settings.json"), []byte(userExcludedTrue), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				sysPath := filepath.Join(sysDir, "settings.json")
+				if err := os.WriteFile(sysPath, []byte(sysLoopback), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(storeDir, ".env"), []byte(tc.storeDotEnv), 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				t.Setenv("HOME", homeDir)
+				t.Setenv("QWEN_HOME", qHome)
+				t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", sysPath)
+				t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", filepath.Join(sysDir, "absent-def.json"))
+
+				root, err := os.OpenRoot(wsDir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = root.Close() })
+
+				snap, lerr := mustLoadNonBlocking(t, root, wsDir)
+				if lerr != nil || snap.LoadErr != nil || snap.BlockingIOErr != nil {
+					t.Fatalf("load = (err=%v, LoadErr=%v, BlockingIOErr=%v), want nil", lerr, snap.LoadErr, snap.BlockingIOErr)
+				}
+				_, _, ep, hasEP := ResolveQwenActiveEndpoint("station/weights", snap)
+				if !hasEP || ep != fallbackURL {
+					t.Fatalf("ResolveQwenActiveEndpoint = (ep=%q, hasEP=%v), want (%q, true)", ep, hasEP, fallbackURL)
 				}
 			})
 		}

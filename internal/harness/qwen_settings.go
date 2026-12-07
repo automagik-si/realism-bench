@@ -79,12 +79,12 @@ var (
 
 	// Qwen 0.29.5 PRIVATE_PROVENANCE_ENV_KEYS (lowercased).
 	qwenPrivateProvenanceEnvKeys = map[string]bool{
-		"qwen_code_conversations_runtime":       true,
-		"qwen_code_relaunch_env_provenance":     true,
-		"qwen_code_relaunch_supervised":         true,
-		"npm_lifecycle_event":                   true,
-		"sandbox":                               true,
-		"sandbox_enforcement":                   true,
+		"qwen_code_private_conversations_runtime":   true,
+		"qwen_code_private_relaunch_env_provenance": true,
+		"qwen_code_relaunch_supervised":             true,
+		"qwen_code_npm_runtime_context":             true,
+		"sandbox":                                   true,
+		"sandbox_enforcement":                       true,
 	}
 
 	// Qwen 0.29.5 PROJECT_ENV_HARDCODED_EXCLUSIONS (lowercased): blocked in project .env and settings.env.
@@ -109,6 +109,11 @@ var (
 		"qwen_code_settings_corrupted_path":            true,
 		"qwen_code_settings_was_recovered":             true,
 		"qwen_code_memory_project_scope":               true,
+		"qwen_code_memory_extract_noop_skip_turns":     true,
+		"qwen_code_private_conversations_runtime":      true,
+		"qwen_code_private_relaunch_env_provenance":    true,
+		"qwen_code_relaunch_supervised":                true,
+		"qwen_code_npm_runtime_context":                true,
 		"qwen_code_enable_workflows":                   true,
 		"qwen_code_disable_workflows":                  true,
 		"qwen_code_enable_lsp":                         true,
@@ -2385,7 +2390,12 @@ func parseQwenDotEnv(raw []byte) map[string]string {
 			val = strings.ReplaceAll(val, `\n`, "\n")
 			val = strings.ReplaceAll(val, `\r`, "\r")
 		}
-		out[key] = val
+		// In JavaScript's dotenv.parse (chunks/chunk-U5CLHIFL.js), obj["__proto__"] = value
+		// invokes Object.prototype.__proto__'s setter, which ignores primitive strings and
+		// creates no own property.
+		if key != "__proto__" {
+			out[key] = val
+		}
 		pos = endPos
 	}
 	return out
