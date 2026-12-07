@@ -206,3 +206,118 @@ func TestCheckStarterExcludedManifestRejectsSymlinkAndFIFOWithoutBlocking(t *tes
 		}
 	})
 }
+
+func TestIsNodeDiagnosticJSONInRootNonBlockingAndIdentity(t *testing.T) {
+	validCPUProfile := []byte(`{"nodes":[{"id":1,"callFrame":{"functionName":"(root)","scriptId":"0","url":""}}],"startTime":1,"endTime":2}`)
+	validTraceEvents := []byte(`{"traceEvents":[{"pid":1,"tid":1,"ts":10,"ph":"X","cat":"v8","name":"V8.Execute"}]}`)
+
+	t.Run("FIFO replacement returns false promptly without blocking", func(t *testing.T) {
+		dir := t.TempDir()
+		leaf := "qwen.prof"
+		p := filepath.Join(dir, leaf)
+		if err := os.WriteFile(p, validCPUProfile, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		root, err := os.OpenRoot(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer root.Close()
+		staleSt, err := root.Lstat(leaf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(p); err != nil {
+			t.Fatal(err)
+		}
+		if err := unix.Mkfifo(p, 0o600); err != nil {
+			t.Fatalf("mkfifo: %v", err)
+		}
+
+		done := make(chan bool, 1)
+		go func() {
+			done <- isNodeDiagnosticJSONInRoot(root, leaf, staleSt)
+		}()
+		select {
+		case got := <-done:
+			if got {
+				t.Fatal("isNodeDiagnosticJSONInRoot on FIFO replacement = true, want false")
+			}
+		case <-time.After(100 * time.Millisecond):
+			t.Fatal("isNodeDiagnosticJSONInRoot blocked on FIFO replacement")
+		}
+	})
+
+	t.Run("symlink replacement returns false", func(t *testing.T) {
+		dir := t.TempDir()
+		leaf := "timeline.1.log"
+		p := filepath.Join(dir, leaf)
+		if err := os.WriteFile(p, validTraceEvents, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		root, err := os.OpenRoot(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer root.Close()
+		staleSt, err := root.Lstat(leaf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		target := filepath.Join(t.TempDir(), "real.log")
+		if err := os.WriteFile(target, validTraceEvents, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(p); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, p); err != nil {
+			t.Fatal(err)
+		}
+		if isNodeDiagnosticJSONInRoot(root, leaf, staleSt) {
+			t.Fatal("isNodeDiagnosticJSONInRoot on symlink replacement = true, want false")
+		}
+	})
+
+	t.Run("replaced regular inode returns false", func(t *testing.T) {
+		dir := t.TempDir()
+		leaf := "qwen.prof"
+		p := filepath.Join(dir, leaf)
+		if err := os.WriteFile(p, validCPUProfile, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		root, err := os.OpenRoot(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer root.Close()
+		staleSt, err := root.Lstat(leaf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Keep a temp link so the original inode stays allocated and the new file gets a distinct inode.
+		keepInode := filepath.Join(dir, ".keep-old-inode")
+		if err := os.Link(p, keepInode); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(p); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, validCPUProfile, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		newSt, err := root.Lstat(leaf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if os.SameFile(staleSt, newSt) {
+			t.Skip("filesystem reused inode unexpectedly")
+		}
+		if isNodeDiagnosticJSONInRoot(root, leaf, staleSt) {
+			t.Fatal("isNodeDiagnosticJSONInRoot on replaced inode = true, want false")
+		}
+		if !isNodeDiagnosticJSONInRoot(root, leaf, newSt) {
+			t.Fatal("isNodeDiagnosticJSONInRoot on matching inode = false, want true")
+		}
+	})
+}

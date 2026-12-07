@@ -462,40 +462,80 @@ func isNodeDiagnosticJSONBytes(raw []byte) bool {
 	return false
 }
 
-// isNodeDiagnosticJSONInRoot safely opens a regular non-symlink .json file inside cur,
-// re-validates regular-file + inode identity to prevent TOCTOU swaps, reads bounded bytes,
-// and reports whether its content strictly matches a Node v22 / V8 diagnostic JSON schema.
-func isNodeDiagnosticJSONInRoot(cur *os.Root, name string, st os.FileInfo) (bool, error) {
-	if st.Size() > maxNodeDiagnosticJSONBytes {
-		return false, nil
+// isSceneSourceOrAssetExt reports whether name has a known first-party scene code, markup,
+// shader, asset, or documentation extension that must never be discounted as a Node diagnostic.
+func isSceneSourceOrAssetExt(name string) bool {
+	switch strings.ToLower(path.Ext(name)) {
+	case ".js", ".mjs", ".cjs", ".ts", ".jsx", ".tsx",
+		".html", ".htm", ".css", ".scss", ".less",
+		".svg", ".glsl", ".vert", ".frag", ".wgsl", ".wasm", ".md":
+		return true
+	default:
+		return false
 	}
-	f, err := cur.Open(name)
+}
+
+// isNodeDiagnosticJSONInRoot safely opens a regular non-symlink file inside cur using a
+// nonblocking no-follow open, re-validates regular-file + inode identity to prevent TOCTOU
+// swaps, peeks the first 64 bytes for a JSON object prefix, reads bounded bytes, and reports
+// whether its content strictly matches a Node v22 / V8 diagnostic JSON schema.
+func isNodeDiagnosticJSONInRoot(cur *os.Root, name string, st os.FileInfo) bool {
+	if cur == nil || st == nil || st.Size() <= 2 || st.Size() > maxNodeDiagnosticJSONBytes {
+		return false
+	}
+	f, fst, _, err := tasks.OpenRegularFileNonBlockInRoot(cur, name)
 	if err != nil {
-		return false, err
+		return false
 	}
 	defer f.Close()
-	fst, err := f.Stat()
-	if err != nil {
-		return false, err
-	}
 	if !fst.Mode().IsRegular() || !os.SameFile(st, fst) {
-		return false, fmt.Errorf("workspace file %q changed during scan", name)
+		return false
 	}
-	raw, err := io.ReadAll(io.LimitReader(f, maxNodeDiagnosticJSONBytes+1))
-	if err != nil {
-		return false, err
+	if fst.Size() <= 2 || fst.Size() > maxNodeDiagnosticJSONBytes {
+		return false
 	}
-	if len(raw) > maxNodeDiagnosticJSONBytes {
-		return false, nil
+
+	var peek [64]byte
+	n, rerr := io.ReadFull(f, peek[:])
+	if rerr != nil && !errors.Is(rerr, io.EOF) && !errors.Is(rerr, io.ErrUnexpectedEOF) {
+		return false
 	}
-	return isNodeDiagnosticJSONBytes(raw), nil
+	head := peek[:n]
+	firstNonWS := byte(0)
+	for _, b := range head {
+		if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+			continue
+		}
+		firstNonWS = b
+		break
+	}
+	if firstNonWS != '{' {
+		return false
+	}
+	if errors.Is(rerr, io.EOF) || errors.Is(rerr, io.ErrUnexpectedEOF) {
+		return isNodeDiagnosticJSONBytes(head)
+	}
+
+	remainingLimit := int64(maxNodeDiagnosticJSONBytes) - int64(n) + 1
+	rest, rerr := io.ReadAll(io.LimitReader(f, remainingLimit))
+	if rerr != nil {
+		return false
+	}
+	if n+len(rest) > maxNodeDiagnosticJSONBytes {
+		return false
+	}
+	data := make([]byte, 0, n+len(rest))
+	data = append(data, head...)
+	data = append(data, rest...)
+	return isNodeDiagnosticJSONBytes(data)
 }
 
 // workspaceHasAddedSceneFile walks cur using pure directory listings and Lstat (never following
 // symlinks and never opening non-regular files, so FIFOs cannot block) to report whether any
-// non-excluded file or special entry exists outside hasStarterFile. Regular non-symlink .json
-// files that strictly match a Node v22 / V8 diagnostic JSON schema are discounted independently
-// of launcher complexity.
+// non-excluded file or special entry exists outside hasStarterFile. Regular non-symlink
+// non-protected files without first-party scene source/asset extensions whose contents strictly
+// match a Node v22 / V8 diagnostic JSON schema are discounted independently of launcher
+// complexity via nonblocking open + bounded read.
 func workspaceHasAddedSceneFile(cur *os.Root, relDir string, isExcluded func(rel, base string) bool) (bool, error) {
 	df, err := cur.Open(".")
 	if err != nil {
@@ -548,12 +588,8 @@ func workspaceHasAddedSceneFile(cur *os.Root, relDir string, isExcluded func(rel
 		}
 		if st.Mode()&os.ModeSymlink == 0 && st.Mode().IsRegular() &&
 			!runstore.IsProtectedCoreStarterPath(rel) &&
-			strings.HasSuffix(strings.ToLower(name), ".json") {
-			isDiag, derr := isNodeDiagnosticJSONInRoot(cur, name, st)
-			if derr != nil {
-				return false, derr
-			}
-			if isDiag {
+			!isSceneSourceOrAssetExt(name) {
+			if isNodeDiagnosticJSONInRoot(cur, name, st) {
 				continue
 			}
 		}

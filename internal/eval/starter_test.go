@@ -1857,3 +1857,114 @@ func TestFix51StarterDiagnosticJSONSchemaDetection(t *testing.T) {
 		}
 	})
 }
+
+func TestFix52ExtensionAgnosticNodeDiagnosticJSONAndSceneGuards(t *testing.T) {
+	task, err := tasks.Load("r-rain-window")
+	if err != nil {
+		t.Fatalf("load r-rain-window: %v", err)
+	}
+
+	validCPU := `{"nodes":[{"id":1,"callFrame":{"functionName":"(root)","scriptId":"0","url":""}}],"startTime":100,"endTime":200,"samples":[1],"timeDeltas":[10]}`
+	validTrace := `{"traceEvents":[{"pid":42,"tid":42,"ts":123,"ph":"X","cat":"v8","name":"V8.Execute"}]}`
+
+	t.Run("non-json diagnostic extensions discounted on untouched starter", func(t *testing.T) {
+		diagFiles := map[string]string{
+			"timeline.1.log":  validTrace,
+			"qwen.prof":       validCPU,
+			"diag/trace.out":  validTrace,
+			"trace-run.trace": validTrace,
+			"cpu-dump.txt":    validCPU,
+			"rawcpuprofile":   validCPU,
+		}
+		for rel, body := range diagFiles {
+			t.Run(rel, func(t *testing.T) {
+				d := t.TempDir()
+				if err := task.CopyStarter(d); err != nil {
+					t.Fatalf("CopyStarter: %v", err)
+				}
+				full := filepath.Join(d, filepath.FromSlash(rel))
+				if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(full, []byte(body), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				c, cf, cr, err := loadSceneConfigBounded(d)
+				if err != nil {
+					t.Fatalf("loadSceneConfigBounded: %v", err)
+				}
+				if unmod, err := checkStarterSceneUnmodified(d, task, c.Entry, cf, cr); err != nil || !unmod {
+					t.Fatalf("untouched workspace with %q = (%v, %v), want (true, nil)", rel, unmod, err)
+				}
+			})
+		}
+	})
+
+	t.Run("ordinary logs, scene JSON, and scene source extensions never discounted", func(t *testing.T) {
+		addedFiles := map[string]string{
+			"notes.log":    "hello world\n",
+			"scene.json":   `{"drops":20}`,
+			"rain.mjs":     validTrace,
+			"src/rain.mjs": "export const drops = 20;\n",
+			"shader.glsl":  validCPU,
+			"README.md":    validTrace,
+		}
+		for rel, body := range addedFiles {
+			t.Run(rel, func(t *testing.T) {
+				d := t.TempDir()
+				if err := task.CopyStarter(d); err != nil {
+					t.Fatalf("CopyStarter: %v", err)
+				}
+				full := filepath.Join(d, filepath.FromSlash(rel))
+				if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(full, []byte(body), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				c, cf, cr, err := loadSceneConfigBounded(d)
+				if err != nil {
+					t.Fatalf("loadSceneConfigBounded: %v", err)
+				}
+				if unmod, err := checkStarterSceneUnmodified(d, task, c.Entry, cf, cr); err != nil || unmod {
+					t.Fatalf("workspace with %q = (%v, %v), want (false, nil)", rel, unmod, err)
+				}
+			})
+		}
+	})
+
+	t.Run("live Node rotated trace log and qwen.prof discounted while sibling source clears flag", func(t *testing.T) {
+		nodePath, err := exec.LookPath("node")
+		if err != nil {
+			t.Skip("node not on PATH")
+		}
+		d := t.TempDir()
+		if err := task.CopyStarter(d); err != nil {
+			t.Fatalf("CopyStarter: %v", err)
+		}
+		cmds := [][]string{
+			{"--trace-event-categories=v8", "--trace-event-file-pattern=timeline.${rotation}.log", "-e", "1+1"},
+			{"--cpu-prof", "--cpu-prof-name=qwen.prof", "-e", "for(let i=0;i<2e5;i++){}"},
+		}
+		for _, args := range cmds {
+			cmd := exec.Command(nodePath, args...)
+			cmd.Dir = d
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("node %v failed: %v (%s)", args, err, string(out))
+			}
+		}
+		c, cf, cr, err := loadSceneConfigBounded(d)
+		if err != nil {
+			t.Fatalf("loadSceneConfigBounded: %v", err)
+		}
+		if unmod, err := checkStarterSceneUnmodified(d, task, c.Entry, cf, cr); err != nil || !unmod {
+			t.Fatalf("untouched workspace with live timeline.1.log + qwen.prof = (%v, %v), want (true, nil)", unmod, err)
+		}
+		if err := os.WriteFile(filepath.Join(d, "src", "rain.mjs"), []byte("export const drops = 20;\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if unmod, err := checkStarterSceneUnmodified(d, task, c.Entry, cf, cr); err != nil || unmod {
+			t.Fatalf("workspace with live diagnostics + src/rain.mjs = (%v, %v), want (false, nil)", unmod, err)
+		}
+	})
+}

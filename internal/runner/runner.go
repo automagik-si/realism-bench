@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -427,15 +428,16 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 	}
 
 	var (
-		qwenDiagFileRelPaths []string
-		starterFileSet       map[string]bool
-		starterFilesLoaded   bool
+		qwenDiagFileRelPaths  []string
+		qwenDiagTracePatterns []string
+		starterFileSet        map[string]bool
+		starterFilesLoaded    bool
 	)
 	if isQwenHarness {
 		telOpts.QwenRuntimeDir = harness.QwenRuntimeDirFromSettings(qwenSettingsSnap, workDir)
 		telOpts.QwenRuntimeDirs = harness.QwenCandidateRuntimeDirsFromSettings(qwenSettingsSnap, workDir)
-		qwenDiagFileRelPaths = harness.QwenLauncherDiagnosticFileRelPaths(nil, workDir)
-		if len(qwenDiagFileRelPaths) > 0 {
+		qwenDiagFileRelPaths, qwenDiagTracePatterns = harness.QwenLauncherDiagnosticOutputs(nil, workDir)
+		if len(qwenDiagFileRelPaths) > 0 || len(qwenDiagTracePatterns) > 0 {
 			if req.Task.StarterDir == "" {
 				starterFilesLoaded = true
 			} else if files, lerr := req.Task.ListStarterFiles(); lerr == nil {
@@ -623,8 +625,8 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 				return runstore.RunBundle{}, errors.Join(err, unpublishedRunError(runDir, rerr))
 			}
 			var diagRelPaths []string
-			if starterFilesLoaded && len(qwenDiagFileRelPaths) > 0 {
-				diagRelPaths = collectExistingRegularDiagnosticPathsInRoot(wsRoot, qwenDiagFileRelPaths, starterFileSet)
+			if starterFilesLoaded && (len(qwenDiagFileRelPaths) > 0 || len(qwenDiagTracePatterns) > 0) {
+				diagRelPaths = collectExistingRegularDiagnosticPathsInRoot(wsRoot, qwenDiagFileRelPaths, qwenDiagTracePatterns, starterFileSet)
 			}
 			if merr := runstore.WriteStarterExcludedManifest(runDir, mergeWorkspaceRelPaths(allSensitivePaths, diagRelPaths)); merr != nil {
 				return runstore.RunBundle{}, errors.Join(err, unpublishedRunError(runDir, fmt.Errorf("write starter excluded manifest: %w", merr)))
@@ -788,8 +790,8 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 		return runstore.RunBundle{}, unpublishedRunError(runDir, rerr)
 	}
 	var diagRelPaths []string
-	if starterFilesLoaded && len(qwenDiagFileRelPaths) > 0 {
-		diagRelPaths = collectExistingRegularDiagnosticPathsInRoot(wsRoot, qwenDiagFileRelPaths, starterFileSet)
+	if starterFilesLoaded && (len(qwenDiagFileRelPaths) > 0 || len(qwenDiagTracePatterns) > 0) {
+		diagRelPaths = collectExistingRegularDiagnosticPathsInRoot(wsRoot, qwenDiagFileRelPaths, qwenDiagTracePatterns, starterFileSet)
 	}
 	if merr := runstore.WriteStarterExcludedManifest(runDir, mergeWorkspaceRelPaths(allSensitivePaths, diagRelPaths)); merr != nil {
 		return runstore.RunBundle{}, unpublishedRunError(runDir, fmt.Errorf("write starter excluded manifest: %w", merr))
@@ -1096,14 +1098,67 @@ func isRealRegularPathInRoot(wsRoot *os.Root, rel string) bool {
 	return true
 }
 
+// openRealDirInRoot steps safely through relDir inside wsRoot using Lstat + OpenRoot +
+// SameFile so symlinks are never followed. When relDir is "." or "", it returns wsRoot directly
+// with a no-op closer.
+func openRealDirInRoot(wsRoot *os.Root, relDir string) (*os.Root, func(), bool) {
+	if wsRoot == nil {
+		return nil, func() {}, false
+	}
+	if relDir == "" || relDir == "." {
+		return wsRoot, func() {}, true
+	}
+	parts := strings.Split(relDir, "/")
+	cur := wsRoot
+	var opened []*os.Root
+	closeAll := func() {
+		for i := len(opened) - 1; i >= 0; i-- {
+			_ = opened[i].Close()
+		}
+	}
+	for _, seg := range parts {
+		if seg == "" || seg == "." || seg == ".." {
+			closeAll()
+			return nil, func() {}, false
+		}
+		st, err := cur.Lstat(seg)
+		if err != nil || st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
+			closeAll()
+			return nil, func() {}, false
+		}
+		next, err := cur.OpenRoot(seg)
+		if err != nil {
+			closeAll()
+			return nil, func() {}, false
+		}
+		opened = append(opened, next)
+		nextSt, err := next.Stat(".")
+		if err != nil || !os.SameFile(st, nextSt) {
+			closeAll()
+			return nil, func() {}, false
+		}
+		cur = next
+	}
+	return cur, closeAll, true
+}
+
 // collectExistingRegularDiagnosticPathsInRoot filters configured Node diagnostic output paths
-// to those that actually exist as real regular files inside wsRoot and never collide with
-// shipped starter files or protected core starter paths.
-func collectExistingRegularDiagnosticPathsInRoot(wsRoot *os.Root, relPaths []string, starterFiles map[string]bool) []string {
-	if wsRoot == nil || len(relPaths) == 0 {
+// and `--trace-event-file-pattern` templates (containing `${pid}` / `${rotation}`) to concrete
+// real regular files inside wsRoot, never following symlinks and never colliding with shipped
+// starter files or protected core starter paths.
+func collectExistingRegularDiagnosticPathsInRoot(wsRoot *os.Root, relPaths []string, tracePatterns []string, starterFiles map[string]bool) []string {
+	if wsRoot == nil || (len(relPaths) == 0 && len(tracePatterns) == 0) {
 		return nil
 	}
+	seen := make(map[string]bool, len(relPaths))
 	var out []string
+	addIfValid := func(rel string) {
+		if rel == "" || seen[rel] || starterFiles[rel] || runstore.IsProtectedCoreStarterPath(rel) {
+			return
+		}
+		seen[rel] = true
+		out = append(out, rel)
+	}
 	for _, rel := range relPaths {
 		if rel == "" || starterFiles[rel] || runstore.IsProtectedCoreStarterPath(rel) {
 			continue
@@ -1111,8 +1166,49 @@ func collectExistingRegularDiagnosticPathsInRoot(wsRoot *os.Root, relPaths []str
 		if !isRealRegularPathInRoot(wsRoot, rel) {
 			continue
 		}
-		out = append(out, rel)
+		addIfValid(rel)
 	}
+	for _, pattern := range tracePatterns {
+		if pattern == "" {
+			continue
+		}
+		parentDir := path.Dir(pattern)
+		dirRoot, closeDir, ok := openRealDirInRoot(wsRoot, parentDir)
+		if !ok {
+			continue
+		}
+		df, err := dirRoot.Open(".")
+		if err != nil {
+			closeDir()
+			continue
+		}
+		entries, rerr := df.ReadDir(-1)
+		_ = df.Close()
+		if rerr != nil {
+			closeDir()
+			continue
+		}
+		for _, entry := range entries {
+			name := entry.Name()
+			rel := name
+			if parentDir != "" && parentDir != "." {
+				rel = parentDir + "/" + name
+			}
+			if !harness.MatchNodeTracePatternRelPath(pattern, rel) {
+				continue
+			}
+			if starterFiles[rel] || runstore.IsProtectedCoreStarterPath(rel) {
+				continue
+			}
+			st, lerr := dirRoot.Lstat(name)
+			if lerr != nil || st.Mode()&os.ModeSymlink != 0 || !st.Mode().IsRegular() {
+				continue
+			}
+			addIfValid(rel)
+		}
+		closeDir()
+	}
+	sort.Strings(out)
 	return out
 }
 

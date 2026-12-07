@@ -12462,3 +12462,276 @@ func TestFix51MultilineDiagTraceCompactV8NegAndSecureHeapPersist(t *testing.T) {
 		}
 	})
 }
+
+func TestFix52ShellContinuationsTracePatternsAndTraceEventsBoundary(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux-only launcher tests")
+	}
+
+	clearEnv := func(t *testing.T) {
+		t.Helper()
+		for _, kv := range os.Environ() {
+			k, _, _ := strings.Cut(kv, "=")
+			uk := strings.ToUpper(k)
+			if strings.HasPrefix(uk, "QWEN_") || strings.HasPrefix(uk, "OPENAI_") ||
+				strings.HasPrefix(uk, "ANTHROPIC_") || strings.HasPrefix(uk, "GEMINI_") ||
+				strings.HasPrefix(uk, "DASHSCOPE_") || strings.HasPrefix(uk, "D15_") ||
+				uk == "HOME" || uk == "USERPROFILE" || uk == "XDG_CONFIG_HOME" ||
+				uk == "NODE_OPTIONS" {
+				t.Setenv(k, "")
+			}
+		}
+	}
+
+	hostNode, nodeErr := exec.LookPath("node")
+	hasGlibcNode := nodeErr == nil && classifyLinuxELFEqualsMode(hostNode) == qwenEnvEqualsValuePrefix
+
+	runNode := func(t *testing.T, nodeOpts string, args []string) (int, string) {
+		t.Helper()
+		cmd := exec.Command(hostNode, args...)
+		env := make([]string, 0, len(os.Environ())+1)
+		for _, kv := range os.Environ() {
+			if !strings.HasPrefix(kv, "NODE_OPTIONS=") {
+				env = append(env, kv)
+			}
+		}
+		if nodeOpts != "" {
+			env = append(env, "NODE_OPTIONS="+nodeOpts)
+		}
+		cmd.Env = env
+		out, err := cmd.CombinedOutput()
+		if err == nil {
+			return 0, string(out)
+		}
+		var ee *exec.ExitError
+		if !errors.As(err, &ee) {
+			t.Fatalf("exec node %v failed: %v", args, err)
+		}
+		return ee.ExitCode(), string(out)
+	}
+
+	t.Run("MatchNodeTracePatternRelPath unit cases", func(t *testing.T) {
+		cases := []struct {
+			pat  string
+			rel  string
+			want bool
+		}{
+			{"timeline.${rotation}.log", "timeline.1.log", true},
+			{"timeline.${rotation}.log", "timeline.42.log", true},
+			{"timeline.${rotation}.log", "timeline..log", false},
+			{"timeline.${rotation}.log", "timeline.a.log", false},
+			{"timeline.${rotation}.log", "sub/timeline.1.log", false},
+			{"timeline.${rotation}.log", "timeline.1/2.log", false},
+			{"traces/t-${pid}-${rotation}.log", "traces/t-12345-1.log", true},
+			{"traces/t-${pid}-${rotation}.log", "traces/t-12345-x.log", false},
+			{"traces/t-${pid}-${rotation}.log", "other/t-12345-1.log", false},
+			{"t-${pid}${rotation}.log", "t-123.log", true},
+			{"t-${pid}${rotation}.log", "t-1.log", false},
+			{"timeline.json", "timeline.json", false},
+			{"", "timeline.1.log", false},
+			{"timeline.${rotation}.log", "", false},
+			{"/timeline.${rotation}.log", "/timeline.1.log", false},
+		}
+		for _, tc := range cases {
+			if got := MatchNodeTracePatternRelPath(tc.pat, tc.rel); got != tc.want {
+				t.Fatalf("MatchNodeTracePatternRelPath(%q, %q) = %v, want %v", tc.pat, tc.rel, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("HIGH 1 + HIGH 2: shell line continuations and trace placeholder patterns", func(t *testing.T) {
+		if !hasGlibcNode {
+			t.Skip("glibc host node not available")
+		}
+		wsDir := t.TempDir()
+		scriptFile := filepath.Join(t.TempDir(), "entry.js")
+		if err := os.WriteFile(scriptFile, []byte("console.log('ok');\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		makeWrapper := func(t *testing.T, script string) string {
+			t.Helper()
+			d := t.TempDir()
+			if err := os.WriteFile(filepath.Join(d, "qwen"), []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			return d
+		}
+
+		// 1. Backslash-newline continuation on single command extracts qwen.prof without relaxing libc classification.
+		dCont := makeWrapper(t, fmt.Sprintf("#!/bin/sh\nexec %q \\\n  --cpu-prof --cpu-prof-name=qwen.prof %q \"$@\"\n", hostNode, scriptFile))
+		exact, pats := QwenLauncherDiagnosticOutputs(map[string]string{"PATH": dCont + ":/usr/bin:/bin"}, wsDir)
+		if !slices.Equal(exact, []string{"qwen.prof"}) || len(pats) != 0 {
+			t.Fatalf("line-continued wrapper = (exact=%v, pats=%v), want ([qwen.prof], nil)", exact, pats)
+		}
+		eqMode, lStatus := classifyLinuxExecutableWithStatusAndNodeOpts(filepath.Join(dCont, "qwen"), dCont+":/usr/bin:/bin", "", 0)
+		if eqMode != qwenEnvEqualsUnknown || lStatus != qwenLauncherNormal {
+			t.Fatalf("line-continued classifyLinuxExecutableWithStatusAndNodeOpts = (%v, %v), want (unknown, normal)", eqMode, lStatus)
+		}
+
+		// 2. Backslash-newline inside double quotes joins per POSIX rules, and CRLF works in the body too.
+		dDQuote := makeWrapper(t, fmt.Sprintf("#!/bin/sh\nexec %q --cpu-prof --cpu-prof-name=\"qw\\\r\nen.prof\" %q \"$@\"\r\n", hostNode, scriptFile))
+		exactDQ, _ := QwenLauncherDiagnosticOutputs(map[string]string{"PATH": dDQuote + ":/usr/bin:/bin"}, wsDir)
+		if !slices.Equal(exactDQ, []string{"qwen.prof"}) {
+			t.Fatalf("double-quoted continuation = %v, want [qwen.prof]", exactDQ)
+		}
+
+		// 3. Backslash-newline inside single quotes is NOT joined.
+		dSQuote := makeWrapper(t, fmt.Sprintf("#!/bin/sh\nexec %q --cpu-prof --cpu-prof-name='qw\\\nen.prof' %q \"$@\"\n", hostNode, scriptFile))
+		exactSQ, _ := QwenLauncherDiagnosticOutputs(map[string]string{"PATH": dSQuote + ":/usr/bin:/bin"}, wsDir)
+		if slices.Contains(exactSQ, "qwen.prof") {
+			t.Fatalf("single-quoted backslash-newline must not join: got %v", exactSQ)
+		}
+
+		// 4. Trailing backslash on a `#` comment line does NOT continue the comment into the exec line.
+		dCommentBS := makeWrapper(t, fmt.Sprintf("#!/bin/sh\n# comment with trailing backslash \\\nexec %q --cpu-prof --cpu-prof-name=qwen.prof %q \"$@\"\n", hostNode, scriptFile))
+		exactCB, _ := QwenLauncherDiagnosticOutputs(map[string]string{"PATH": dCommentBS + ":/usr/bin:/bin"}, wsDir)
+		if !slices.Equal(exactCB, []string{"qwen.prof"}) {
+			t.Fatalf("comment trailing backslash = %v, want [qwen.prof]", exactCB)
+		}
+
+		// 5. Single-quoted ${rotation} and ${pid} trace patterns extracted into tracePatternRelPaths.
+		dRot := makeWrapper(t, fmt.Sprintf("#!/bin/sh\nexec %q --trace-event-categories=v8 '--trace-event-file-pattern=timeline.${rotation}.log' %q \"$@\"\n", hostNode, scriptFile))
+		exactRot, patsRot := QwenLauncherDiagnosticOutputs(map[string]string{"PATH": dRot + ":/usr/bin:/bin"}, wsDir)
+		if len(exactRot) != 0 || !slices.Equal(patsRot, []string{"timeline.${rotation}.log"}) {
+			t.Fatalf("rotated trace pattern = (exact=%v, pats=%v), want (nil, [timeline.${rotation}.log])", exactRot, patsRot)
+		}
+
+		dNested := makeWrapper(t, fmt.Sprintf("#!/bin/sh\nexec %q --trace-events-enabled --trace-event-file-pattern='traces/t-${pid}-${rotation}.log' %q \"$@\"\n", hostNode, scriptFile))
+		exactNested, patsNested := QwenLauncherDiagnosticOutputs(map[string]string{"PATH": dNested + ":/usr/bin:/bin"}, wsDir)
+		if len(exactNested) != 0 || !slices.Equal(patsNested, []string{"traces/t-${pid}-${rotation}.log"}) {
+			t.Fatalf("nested trace pattern = (exact=%v, pats=%v), want (nil, [traces/t-${pid}-${rotation}.log])", exactNested, patsNested)
+		}
+
+		// 6. Trace pattern outside workspace or without tracing enabled is omitted.
+		dEsc := makeWrapper(t, fmt.Sprintf("#!/bin/sh\nexec %q --trace-events-enabled '--trace-event-file-pattern=../escape.${rotation}.log' %q \"$@\"\n", hostNode, scriptFile))
+		exactEsc, patsEsc := QwenLauncherDiagnosticOutputs(map[string]string{"PATH": dEsc + ":/usr/bin:/bin"}, wsDir)
+		if len(exactEsc) != 0 || len(patsEsc) != 0 {
+			t.Fatalf("escaping trace pattern = (exact=%v, pats=%v), want empty", exactEsc, patsEsc)
+		}
+		dNoEnable := makeWrapper(t, fmt.Sprintf("#!/bin/sh\nexec %q '--trace-event-file-pattern=timeline.${rotation}.log' %q \"$@\"\n", hostNode, scriptFile))
+		exactNE, patsNE := QwenLauncherDiagnosticOutputs(map[string]string{"PATH": dNoEnable + ":/usr/bin:/bin"}, wsDir)
+		if len(exactNE) != 0 || len(patsNE) != 0 {
+			t.Fatalf("disabled trace pattern = (exact=%v, pats=%v), want empty", exactNE, patsNE)
+		}
+	})
+
+	t.Run("HIGH 3: exact Node v22 CLI and NODE_OPTIONS boundary for --trace-events-enabled=<val>", func(t *testing.T) {
+		if !hasGlibcNode {
+			t.Skip("glibc host node not available")
+		}
+		tmp := t.TempDir()
+		scriptFile := filepath.Join(tmp, "entry.js")
+		if err := os.WriteFile(scriptFile, []byte("console.log('ok');\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		cases := []struct {
+			name         string
+			nodeOpts     string
+			args         []string
+			wantExitCode int
+			wantStatus   qwenNodeArgsStatus
+		}{
+			{name: "valued_before_pattern_nonexec", args: []string{"--trace-events-enabled=true", "--trace-event-file-pattern=timeline.json", scriptFile}, wantExitCode: 1, wantStatus: nodeArgsNonExec},
+			{name: "valued_before_no_warnings_nonexec", args: []string{"--trace-events-enabled=true", "--no-warnings", scriptFile}, wantExitCode: 1, wantStatus: nodeArgsNonExec},
+			{name: "valued_before_double_dash_nonexec", args: []string{"--trace-events-enabled=true", "--", scriptFile}, wantExitCode: 1, wantStatus: nodeArgsNonExec},
+			{name: "pattern_before_valued_valid", args: []string{"--trace-event-file-pattern=timeline.json", "--trace-events-enabled=true", scriptFile}, wantExitCode: 0, wantStatus: nodeArgsValid},
+			{name: "valued_direct_script_valid", args: []string{"--trace-events-enabled=true", scriptFile}, wantExitCode: 0, wantStatus: nodeArgsValid},
+			{name: "bare_before_pattern_valid", args: []string{"--trace-events-enabled", "--trace-event-file-pattern=timeline.json", scriptFile}, wantExitCode: 0, wantStatus: nodeArgsValid},
+			{name: "bare_before_no_warnings_valid", args: []string{"--trace-events-enabled", "--no-warnings", scriptFile}, wantExitCode: 0, wantStatus: nodeArgsValid},
+			{name: "node_options_valued_breaks_before_version", nodeOpts: "--trace-events-enabled=true --version", args: []string{scriptFile}, wantExitCode: 0, wantStatus: nodeArgsValid},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Chdir(t.TempDir())
+				gotExit, out := runNode(t, tc.nodeOpts, tc.args)
+				if gotExit != tc.wantExitCode {
+					t.Fatalf("real node (NODE_OPTIONS=%q) %v exit=%d (out=%q), want %d", tc.nodeOpts, tc.args, gotExit, out, tc.wantExitCode)
+				}
+				if got := validateNodeLauncherArgsWithEnv(tc.args, tc.nodeOpts, true, ""); got != tc.wantStatus {
+					t.Fatalf("validateNodeLauncherArgsWithEnv(%v, %q) = %v, want %v", tc.args, tc.nodeOpts, got, tc.wantStatus)
+				}
+			})
+		}
+
+		// Missing script in requireScript=true and shebang mode checks.
+		if got := validateNodeLauncherArgsWithEnv([]string{"--trace-events-enabled=true"}, "", true, ""); got != nodeArgsNonExec {
+			t.Fatalf("valued --trace-events-enabled=true with no script = %v, want nodeArgsNonExec", got)
+		}
+		if got := validateNodeLauncherArgsWithEnv([]string{"--trace-events-enabled=true"}, "", false, scriptFile); got != nodeArgsValid {
+			t.Fatalf("shebang valued --trace-events-enabled=true = %v, want nodeArgsValid", got)
+		}
+		if got := validateNodeLauncherArgsWithEnv([]string{"--trace-events-enabled=true", "--no-warnings"}, "", false, scriptFile); got != nodeArgsNonExec {
+			t.Fatalf("shebang valued --trace-events-enabled=true --no-warnings = %v, want nodeArgsNonExec", got)
+		}
+		if got := validateNodeLauncherArgsWithEnv([]string{"--trace-events-enabled=true", "extra.js"}, "", false, scriptFile); got != nodeArgsOpaque {
+			t.Fatalf("shebang valued --trace-events-enabled=true extra.js = %v, want nodeArgsOpaque", got)
+		}
+
+		// E2E LoadEffectiveQwenSettingsInRoot verification for H3a, H3b, H3c.
+		e2eCases := []struct {
+			name        string
+			flags       string
+			expr        string
+			wantNonExec bool
+			wantEP      string
+		}{
+			{name: "H3a_valued_before_pattern_nonexec", flags: "--trace-events-enabled=true --trace-event-file-pattern=timeline.json", expr: "${D15_ROUTE}", wantNonExec: true, wantEP: ""},
+			{name: "H3b_pattern_before_valued_local", flags: "--trace-event-file-pattern=timeline.json --trace-events-enabled=true", expr: "${D15_PAIR=west}", wantNonExec: false, wantEP: "http://127.0.0.1:38501/v1"},
+			{name: "H3c_valued_before_no_warnings_nonexec", flags: "--trace-events-enabled=true --no-warnings", expr: "${D15_ROUTE}", wantNonExec: true, wantEP: ""},
+			{name: "H3c_bare_before_pattern_local", flags: "--trace-events-enabled --trace-event-file-pattern=timeline.json", expr: "${D15_PAIR=west}", wantNonExec: false, wantEP: "http://127.0.0.1:38501/v1"},
+		}
+		for _, tc := range e2eCases {
+			t.Run("e2e_"+tc.name, func(t *testing.T) {
+				clearEnv(t)
+				binDir := t.TempDir()
+				qwenScript := fmt.Sprintf("#!/bin/sh\nexec %q %s %q \"$@\"\n", hostNode, tc.flags, scriptFile)
+				if err := os.WriteFile(filepath.Join(binDir, "qwen"), []byte(qwenScript), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				homeDir := t.TempDir()
+				qHome := filepath.Join(homeDir, "qwen-home")
+				sysDir := filepath.Join(homeDir, "sys")
+				wsDir := t.TempDir()
+				for _, d := range []string{qHome, sysDir} {
+					if err := os.MkdirAll(d, 0o755); err != nil {
+						t.Fatal(err)
+					}
+				}
+				t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+				t.Setenv("HOME", homeDir)
+				t.Setenv("QWEN_HOME", qHome)
+				t.Setenv("OPENAI_API_KEY", "dummy-key")
+				t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", filepath.Join(sysDir, "absent-sys.json"))
+				t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", filepath.Join(sysDir, "absent-def.json"))
+				t.Setenv("D15_ROUTE", "http://127.0.0.1:38501/v1")
+				t.Setenv("D15_PAIR", "west=http://127.0.0.1:38501/v1")
+				if err := os.WriteFile(filepath.Join(qHome, "settings.json"),
+					[]byte(fmt.Sprintf(`{"$version":4,"advanced":{"excludedEnvVars":false},"env":{"OPENAI_BASE_URL":%q}}`, tc.expr)), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				root, err := os.OpenRoot(wsDir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = root.Close() })
+				snap, lerr := LoadEffectiveQwenSettingsInRoot(root, wsDir)
+				if tc.wantNonExec {
+					if lerr == nil || !snap.NonExecLauncher {
+						t.Fatalf("LoadEffectiveQwenSettingsInRoot(%s) = (lerr=%v, NonExec=%v), want err + NonExec=true", tc.name, lerr, snap.NonExecLauncher)
+					}
+					if _, _, ep, ok := ResolveQwenActiveEndpoint("station/weights", snap); ok || ep != "" {
+						t.Fatalf("ResolveQwenActiveEndpoint(%s) = (%q, %v), want (\"\", false)", tc.name, ep, ok)
+					}
+				} else {
+					if lerr != nil || snap.LoadErr != nil || snap.NonExecLauncher {
+						t.Fatalf("LoadEffectiveQwenSettingsInRoot(%s) = (lerr=%v, LoadErr=%v, NonExec=%v), want valid", tc.name, lerr, snap.LoadErr, snap.NonExecLauncher)
+					}
+					if _, _, ep, ok := ResolveQwenActiveEndpoint("station/weights", snap); !ok || ep != tc.wantEP {
+						t.Fatalf("ResolveQwenActiveEndpoint(%s) = (%q, %v), want (%q, true)", tc.name, ep, ok, tc.wantEP)
+					}
+				}
+			})
+		}
+	})
+}

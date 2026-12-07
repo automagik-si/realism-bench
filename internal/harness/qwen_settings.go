@@ -3986,8 +3986,49 @@ func (s *nodeOptionEvalState) parseStageWords(args []strictShellWord, inNodeOpti
 			return "", false, nodeArgsNonExec
 		}
 		if qwenNodeNonNegatableBoolOpts[normOpt] {
-			if normOpt == "--trace-events-enabled" && hasEq && val == "" {
-				return "", false, nodeArgsNonExec
+			if normOpt == "--trace-events-enabled" && hasEq {
+				if val == "" {
+					return "", false, nodeArgsNonExec
+				}
+				s.setBool(normOpt, true)
+				if inNodeOptions {
+					// In Node v22, valued --trace-events-enabled=<val> is an alias that stops
+					// parsing the remaining NODE_OPTIONS tokens without failing.
+					break
+				}
+				// In Node v22 CLI mode, valued --trace-events-enabled=<val> stops CLI option
+				// parsing immediately and treats the very next argv token as the script operand.
+				if requireScript {
+					if i+1 >= len(args) {
+						return "", false, nodeArgsNonExec
+					}
+					if args[i+1].glob {
+						s.sawOpaque = true
+						foundScript = true
+						break
+					}
+					if args[i+1].text == "" || strings.HasPrefix(args[i+1].text, "-") {
+						return "", false, nodeArgsNonExec
+					}
+					scriptPath = args[i+1].text
+					foundScript = true
+					break
+				}
+				// Shebang mode: kernel appends script path after trailing args.
+				if i == len(args)-1 {
+					scriptPath = shebangScriptPath
+					break
+				}
+				if args[i+1].glob {
+					s.sawOpaque = true
+					break
+				}
+				if args[i+1].text == "" || strings.HasPrefix(args[i+1].text, "-") {
+					return "", false, nodeArgsNonExec
+				}
+				scriptPath = args[i+1].text
+				s.sawOpaque = true
+				break
 			}
 			s.setBool(normOpt, true)
 			i++
@@ -4588,10 +4629,139 @@ func isPOSIXShellVarName(s string) bool {
 	return true
 }
 
-// parseDiagnosticShellLauncherWords parses a bounded (<= 4 KiB) simple multiline POSIX shell
-// wrapper strictly for diagnostic output path extraction (NEVER for libc/locality classification).
-// It allows preceding simple `export ...` / `VAR=...` / blank / `#` comment lines before a final
-// unambiguous command line (`exec`, `node`, `ld-*`, or `qwen`).
+// splitDiagnosticShellLogicalLines splits a POSIX shell script body into non-empty logical
+// command lines for diagnostic output path extraction, joining POSIX backslash-newline line
+// continuations (`\` followed by `\n` or `\r\n`) outside single quotes and outside `#` comments
+// (including inside double quotes), while preserving single-quoted regions and `#` comments.
+func splitDiagnosticShellLogicalLines(body string) ([]string, bool) {
+	var (
+		lines       []string
+		cur         strings.Builder
+		inSingle    bool
+		inDouble    bool
+		inComment   bool
+		atWordStart = true
+	)
+	flushLine := func() {
+		line := strings.TrimSuffix(cur.String(), "\r")
+		cur.Reset()
+		trimmed := strings.TrimLeft(line, " \t")
+		if trimmed != "" {
+			lines = append(lines, trimmed)
+		}
+		atWordStart = true
+	}
+
+	n := len(body)
+	for i := 0; i < n; {
+		ch := body[i]
+		if inComment {
+			if ch == '\n' {
+				inComment = false
+				flushLine()
+			}
+			i++
+			continue
+		}
+		if inSingle {
+			if ch == '\'' {
+				inSingle = false
+			}
+			cur.WriteByte(ch)
+			i++
+			continue
+		}
+		if inDouble {
+			if ch == '\\' {
+				if i+1 < n && body[i+1] == '\n' {
+					i += 2
+					continue
+				}
+				if i+2 < n && body[i+1] == '\r' && body[i+2] == '\n' {
+					i += 3
+					continue
+				}
+				if i+1 < n {
+					cur.WriteByte('\\')
+					cur.WriteByte(body[i+1])
+					i += 2
+					continue
+				}
+			}
+			if ch == '"' {
+				inDouble = false
+			}
+			cur.WriteByte(ch)
+			i++
+			continue
+		}
+
+		// Unquoted state
+		if ch == '\\' {
+			if i+1 < n && body[i+1] == '\n' {
+				i += 2
+				continue
+			}
+			if i+2 < n && body[i+1] == '\r' && body[i+2] == '\n' {
+				i += 3
+				continue
+			}
+			if i+1 < n {
+				cur.WriteByte('\\')
+				cur.WriteByte(body[i+1])
+				atWordStart = false
+				i += 2
+				continue
+			}
+			cur.WriteByte('\\')
+			atWordStart = false
+			i++
+			continue
+		}
+		if ch == '\n' {
+			flushLine()
+			i++
+			continue
+		}
+		if ch == '#' && atWordStart {
+			inComment = true
+			i++
+			continue
+		}
+		if ch == '\'' {
+			inSingle = true
+			atWordStart = false
+			cur.WriteByte(ch)
+			i++
+			continue
+		}
+		if ch == '"' {
+			inDouble = true
+			atWordStart = false
+			cur.WriteByte(ch)
+			i++
+			continue
+		}
+		if ch == ' ' || ch == '\t' {
+			atWordStart = true
+		} else if ch != '\r' {
+			atWordStart = false
+		}
+		cur.WriteByte(ch)
+		i++
+	}
+	if inSingle || inDouble {
+		return nil, false
+	}
+	flushLine()
+	return lines, true
+}
+
+// parseDiagnosticShellLauncherWords parses a bounded (<= 4 KiB) simple multiline or
+// line-continued POSIX shell wrapper strictly for diagnostic output path extraction (NEVER for
+// libc/locality classification). It allows preceding simple `export ...` / `VAR=...` / blank /
+// `#` comment lines and POSIX backslash-newline continuations before a final unambiguous command
+// line (`exec`, `node`, `ld-*`, or `qwen`).
 func parseDiagnosticShellLauncherWords(data []byte, inheritedNodeOpts string) (string, []strictShellWord, string, bool) {
 	if len(data) > maxShellLauncherBytes || bytes.IndexByte(data, 0) >= 0 {
 		return "", nil, inheritedNodeOpts, false
@@ -4600,17 +4770,8 @@ func parseDiagnosticShellLauncherWords(data []byte, inheritedNodeOpts string) (s
 	if nl < 0 {
 		return "", nil, inheritedNodeOpts, false
 	}
-	body := string(data[nl+1:])
-	var lines []string
-	for _, rawLine := range strings.Split(body, "\n") {
-		line := strings.TrimSuffix(rawLine, "\r")
-		trimmed := strings.TrimLeft(line, " \t")
-		if trimmed == "" || trimmed[0] == '#' {
-			continue
-		}
-		lines = append(lines, trimmed)
-	}
-	if len(lines) < 2 {
+	lines, ok := splitDiagnosticShellLogicalLines(string(data[nl+1:]))
+	if !ok || len(lines) == 0 {
 		return "", nil, inheritedNodeOpts, false
 	}
 	effNodeOpts := inheritedNodeOpts
@@ -5123,15 +5284,107 @@ func collectQwenLauncherNodeOptionStateFromPath(binPath, pathEnv, nodeOpts strin
 	}
 }
 
-func extractNodeDiagnosticFileRelPaths(state nodeOptionEvalState, workDir string) []string {
+func hasNodeTracePlaceholder(s string) bool {
+	return strings.Contains(s, "${pid}") || strings.Contains(s, "${rotation}")
+}
+
+func matchNodeTracePatternSegment(patternSeg, relSeg string) bool {
+	if patternSeg == "" || relSeg == "" {
+		return false
+	}
+	type tok struct {
+		isDigits bool
+		lit      string
+	}
+	var toks []tok
+	for i := 0; i < len(patternSeg); {
+		if strings.HasPrefix(patternSeg[i:], "${pid}") {
+			toks = append(toks, tok{isDigits: true})
+			i += len("${pid}")
+			continue
+		}
+		if strings.HasPrefix(patternSeg[i:], "${rotation}") {
+			toks = append(toks, tok{isDigits: true})
+			i += len("${rotation}")
+			continue
+		}
+		start := i
+		for i < len(patternSeg) &&
+			!strings.HasPrefix(patternSeg[i:], "${pid}") &&
+			!strings.HasPrefix(patternSeg[i:], "${rotation}") {
+			i++
+		}
+		toks = append(toks, tok{lit: patternSeg[start:i]})
+	}
+	if len(toks) == 0 {
+		return false
+	}
+
+	reachable := make([]bool, len(relSeg)+1)
+	reachable[0] = true
+	for _, tk := range toks {
+		next := make([]bool, len(relSeg)+1)
+		if !tk.isDigits {
+			litLen := len(tk.lit)
+			for j := 0; j+litLen <= len(relSeg); j++ {
+				if reachable[j] && relSeg[j:j+litLen] == tk.lit {
+					next[j+litLen] = true
+				}
+			}
+		} else {
+			for j := 0; j < len(relSeg); j++ {
+				if relSeg[j] >= '0' && relSeg[j] <= '9' && (reachable[j] || next[j]) {
+					next[j+1] = true
+				}
+			}
+		}
+		reachable = next
+	}
+	return reachable[len(relSeg)]
+}
+
+// MatchNodeTracePatternRelPath reports whether workspace-relative path rel matches a normalized
+// Node `--trace-event-file-pattern` relative path containing `${pid}` and/or `${rotation}`
+// placeholders. Each placeholder matches one or more ASCII digits and never crosses a `/`
+// path separator; all other bytes match literally.
+func MatchNodeTracePatternRelPath(pattern, rel string) bool {
+	if pattern == "" || rel == "" || !hasNodeTracePlaceholder(pattern) {
+		return false
+	}
+	if strings.ContainsAny(pattern, "\\\x00") || strings.ContainsAny(rel, "\\\x00") {
+		return false
+	}
+	if strings.HasPrefix(pattern, "/") || strings.HasSuffix(pattern, "/") ||
+		strings.HasPrefix(rel, "/") || strings.HasSuffix(rel, "/") {
+		return false
+	}
+	pSegs := strings.Split(pattern, "/")
+	rSegs := strings.Split(rel, "/")
+	if len(pSegs) != len(rSegs) {
+		return false
+	}
+	for i := range pSegs {
+		if pSegs[i] == "" || pSegs[i] == "." || pSegs[i] == ".." ||
+			rSegs[i] == "" || rSegs[i] == "." || rSegs[i] == ".." {
+			return false
+		}
+		if !matchNodeTracePatternSegment(pSegs[i], rSegs[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func extractNodeDiagnosticOutputs(state nodeOptionEvalState, workDir string) ([]string, []string) {
 	if workDir == "" {
-		return nil
+		return nil, nil
 	}
 	absWS, realWS := resolveWorkspaceBounds(workDir)
 	if absWS == "" {
-		return nil
+		return nil, nil
 	}
 	var rawPaths []string
+	var rawTracePatterns []string
 	if state.boolState["--cpu-prof"] {
 		if name := state.scalars["--cpu-prof-name"].val; name != "" {
 			dir := firstNonEmptyString(state.scalars["--cpu-prof-dir"].val, state.scalars["--diagnostic-dir"].val)
@@ -5161,8 +5414,12 @@ func extractNodeDiagnosticFileRelPaths(state nodeOptionEvalState, workDir string
 		}
 	}
 	if state.boolState["--trace-events-enabled"] || state.scalars["--trace-event-categories"].val != "" {
-		if pat := state.scalars["--trace-event-file-pattern"].val; pat != "" && !strings.Contains(pat, "${") {
-			rawPaths = append(rawPaths, pat)
+		if pat := state.scalars["--trace-event-file-pattern"].val; pat != "" {
+			if hasNodeTracePlaceholder(pat) {
+				rawTracePatterns = append(rawTracePatterns, pat)
+			} else if !strings.Contains(pat, "${") {
+				rawPaths = append(rawPaths, pat)
+			}
 		}
 	}
 	for _, opt := range []string{"--redirect-warnings", "--tls-keylog", "--localstorage-file"} {
@@ -5170,44 +5427,78 @@ func extractNodeDiagnosticFileRelPaths(state nodeOptionEvalState, workDir string
 			rawPaths = append(rawPaths, p)
 		}
 	}
-	if len(rawPaths) == 0 {
-		return nil
+
+	var exactOut []string
+	if len(rawPaths) > 0 {
+		seen := make(map[string]bool, len(rawPaths))
+		exactOut = make([]string, 0, len(rawPaths))
+		for _, raw := range rawPaths {
+			if raw == "" || strings.IndexByte(raw, 0) >= 0 {
+				continue
+			}
+			cand := raw
+			if !filepath.IsAbs(cand) {
+				cand = filepath.Join(absWS, cand)
+			}
+			rel, ok := workspaceRelFromLexicalPath(cand, absWS, realWS)
+			if !ok || rel == "" || rel == "." || rel == ".." || strings.HasPrefix(rel, "../") {
+				continue
+			}
+			if runstore.IsProtectedCoreStarterPath(rel) {
+				continue
+			}
+			if !seen[rel] {
+				seen[rel] = true
+				exactOut = append(exactOut, rel)
+			}
+		}
+		sort.Strings(exactOut)
 	}
-	seen := make(map[string]bool, len(rawPaths))
-	out := make([]string, 0, len(rawPaths))
-	for _, raw := range rawPaths {
-		if raw == "" || strings.IndexByte(raw, 0) >= 0 {
-			continue
+
+	var tracePatterns []string
+	if len(rawTracePatterns) > 0 {
+		seenPat := make(map[string]bool, len(rawTracePatterns))
+		tracePatterns = make([]string, 0, len(rawTracePatterns))
+		for _, raw := range rawTracePatterns {
+			if raw == "" || strings.IndexByte(raw, 0) >= 0 {
+				continue
+			}
+			cand := raw
+			if !filepath.IsAbs(cand) {
+				cand = filepath.Join(absWS, cand)
+			}
+			rel, ok := workspaceRelFromLexicalPath(cand, absWS, realWS)
+			if !ok || rel == "" || rel == "." || rel == ".." || strings.HasPrefix(rel, "../") {
+				continue
+			}
+			if runstore.IsProtectedCoreStarterPath(rel) {
+				continue
+			}
+			if !hasNodeTracePlaceholder(path.Base(rel)) || hasNodeTracePlaceholder(path.Dir(rel)) {
+				continue
+			}
+			if !seenPat[rel] {
+				seenPat[rel] = true
+				tracePatterns = append(tracePatterns, rel)
+			}
 		}
-		cand := raw
-		if !filepath.IsAbs(cand) {
-			cand = filepath.Join(absWS, cand)
-		}
-		rel, ok := workspaceRelFromLexicalPath(cand, absWS, realWS)
-		if !ok || rel == "" || rel == "." || rel == ".." || strings.HasPrefix(rel, "../") {
-			continue
-		}
-		if runstore.IsProtectedCoreStarterPath(rel) {
-			continue
-		}
-		if !seen[rel] {
-			seen[rel] = true
-			out = append(out, rel)
-		}
+		sort.Strings(tracePatterns)
 	}
-	sort.Strings(out)
-	return out
+
+	return exactOut, tracePatterns
 }
 
-// QwenLauncherDiagnosticFileRelPaths performs pure-static, zero-exec, nonblocking inspection of
-// NODE_OPTIONS and the active `qwen` launcher in PATH to return sorted, slash-normalized
-// workspace-relative paths of explicitly configured Node diagnostic output files (such as
-// `--cpu-prof --cpu-prof-name=...`, `--heap-prof --heap-prof-name=...`, `--report-filename=...`,
-// `--redirect-warnings=...`, `--tls-keylog=...`, `--localstorage-file=...`) that resolve strictly
-// inside workDir and never name protected core starter paths.
-func QwenLauncherDiagnosticFileRelPaths(env map[string]string, workDir string) []string {
+// QwenLauncherDiagnosticOutputs performs pure-static, zero-exec, nonblocking inspection of
+// NODE_OPTIONS and the active `qwen` launcher in PATH to return:
+//   - exactRelPaths: sorted, slash-normalized workspace-relative paths of explicitly configured
+//     literal Node diagnostic output files
+//   - tracePatternRelPaths: sorted, slash-normalized workspace-relative `--trace-event-file-pattern`
+//     templates containing `${pid}` and/or `${rotation}` placeholders in the filename
+//
+// All returned paths resolve strictly inside workDir and never name protected core starter paths.
+func QwenLauncherDiagnosticOutputs(env map[string]string, workDir string) ([]string, []string) {
 	if workDir == "" {
-		return nil
+		return nil, nil
 	}
 	var pathEnv, nodeOpts string
 	if env == nil {
@@ -5228,7 +5519,18 @@ func QwenLauncherDiagnosticFileRelPaths(env map[string]string, workDir string) [
 	} else {
 		state = parseNodeOptionsOnlyState(nodeOpts)
 	}
-	return extractNodeDiagnosticFileRelPaths(state, workDir)
+	return extractNodeDiagnosticOutputs(state, workDir)
+}
+
+// QwenLauncherDiagnosticFileRelPaths performs pure-static, zero-exec, nonblocking inspection of
+// NODE_OPTIONS and the active `qwen` launcher in PATH to return sorted, slash-normalized
+// workspace-relative paths of explicitly configured literal Node diagnostic output files (such as
+// `--cpu-prof --cpu-prof-name=...`, `--heap-prof --heap-prof-name=...`, `--report-filename=...`,
+// `--redirect-warnings=...`, `--tls-keylog=...`, `--localstorage-file=...`) that resolve strictly
+// inside workDir and never name protected core starter paths.
+func QwenLauncherDiagnosticFileRelPaths(env map[string]string, workDir string) []string {
+	exact, _ := QwenLauncherDiagnosticOutputs(env, workDir)
+	return exact
 }
 
 func memoizedQwenProcessEnvEqualsMode(env map[string]string, absWS, realWS string) func() qwenProcessEnvEqualsMode {
