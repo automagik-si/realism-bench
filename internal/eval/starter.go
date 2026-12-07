@@ -10,7 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"automagik.si/lmark/internal/harness"
+	"automagik.si/lmark/internal/runstore"
 	"automagik.si/lmark/internal/tasks"
 )
 
@@ -42,13 +42,27 @@ func isDefaultIndexEntry(entry string) bool {
 	return cleaned == "/" || cleaned == "/index.html"
 }
 
+func isDefaultStarterExcludedRelPath(rel string) bool {
+	return rel == ".qwen" || strings.HasPrefix(rel, ".qwen/") || rel == ".env" || strings.HasPrefix(rel, ".env.")
+}
+
 // checkStarterSceneUnmodified reports whether workDir still matches every active starter template
 // file (strictly by CRLF-normalized SHA-256 equality, including index.html), uses the starter's
-// active config file and default index.html entry. Active config bytes already read by
-// loadSceneConfigBounded are reused directly via cfgRaw to avoid a second open. Non-ErrNotExist
-// I/O, symlink, FIFO/non-regular, and size-limit errors are returned explicitly so callers fail
-// closed.
+// active config file and default index.html entry. When workDir is a saved run's workspace/
+// directory, it automatically loads the runner-owned starter_excluded.json baseline from its
+// parent run directory. Active config bytes already read by loadSceneConfigBounded are reused
+// directly via cfgRaw to avoid a second open. Non-ErrNotExist I/O, symlink, FIFO/non-regular,
+// corrupt manifest, and size-limit errors are returned explicitly so callers fail closed.
 func checkStarterSceneUnmodified(workDir string, task tasks.Task, entry, cfgFile string, cfgRaw []byte) (bool, error) {
+	runDir := ""
+	cleanWorkDir := filepath.Clean(workDir)
+	if filepath.Base(cleanWorkDir) == "workspace" {
+		runDir = filepath.Dir(cleanWorkDir)
+	}
+	return checkStarterSceneUnmodifiedInRun(runDir, workDir, task, entry, cfgFile, cfgRaw)
+}
+
+func checkStarterSceneUnmodifiedInRun(runDir, workDir string, task tasks.Task, entry, cfgFile string, cfgRaw []byte) (bool, error) {
 	if strings.TrimSpace(task.StarterDir) == "" {
 		return false, nil
 	}
@@ -82,25 +96,41 @@ func checkStarterSceneUnmodified(workDir string, task tasks.Task, entry, cfgFile
 		return false, nil
 	}
 
-	ignoredQwenPaths := make(map[string]bool)
-	for _, rel := range harness.QwenWorkspaceLocalConfigRelPaths(workDir) {
-		ignoredQwenPaths[rel] = true
-	}
-	if task.Dir != "" {
-		starterRoot := filepath.Clean(filepath.Join(task.Dir, task.StarterDir))
-		for _, rel := range harness.QwenWorkspaceLocalConfigRelPaths(starterRoot) {
-			ignoredQwenPaths[rel] = true
+	var (
+		manifestHashes map[string]bool
+		hasManifest    bool
+	)
+	if runDir != "" {
+		raw, rerr := tasks.ReadBoundedRegularFileInDir(runDir, runstore.StarterExcludedFile, runstore.MaxStarterExcludedManifestSize)
+		if rerr != nil {
+			if !errors.Is(rerr, os.ErrNotExist) {
+				return false, fmt.Errorf("read %s: %w", runstore.StarterExcludedFile, rerr)
+			}
+		} else {
+			parsed, perr := runstore.ParseStarterExcludedHashes(raw)
+			if perr != nil {
+				return false, perr
+			}
+			manifestHashes = parsed
+			hasManifest = true
 		}
 	}
 
 	for _, rel := range starterFiles {
 		// Ignore any inactive config file that the starter shipped alongside the active one,
-		// as well as scrubbed workspace-local Qwen config files (e.g. QWEN_HOME=./.qwen-ws).
+		// default .qwen/ and root .env* config files, and (when present) opaque path hashes
+		// recorded by the runner in starter_excluded.json. Core scene files (src/main.js,
+		// active realism.json/lmark.json) are NEVER skipped.
 		if (rel == "realism.json" || rel == "lmark.json") && rel != templateCfgFile {
 			continue
 		}
-		if ignoredQwenPaths[rel] {
-			continue
+		if !runstore.IsProtectedStarterCoreRelPath(rel) {
+			if isDefaultStarterExcludedRelPath(rel) {
+				continue
+			}
+			if hasManifest && manifestHashes[runstore.HashStarterExcludedRelPath(rel)] {
+				continue
+			}
 		}
 		starterBytes, err := task.ReadStarterFile(rel)
 		if err != nil {

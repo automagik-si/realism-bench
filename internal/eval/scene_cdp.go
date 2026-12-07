@@ -545,7 +545,7 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 	}
 
 	if !isStarterHarness(bundle.Meta.Harness) {
-		unmodified, starterErr := checkStarterSceneUnmodified(workDir, task, cfg.Entry, cfgFile, cfgRaw)
+		unmodified, starterErr := checkStarterSceneUnmodifiedInRun(bundle.Dir, workDir, task, cfg.Entry, cfgFile, cfgRaw)
 		if starterErr != nil {
 			rep.Passed = false
 			rep.FailureReason = fmt.Sprintf("starter verification failed: %v", starterErr)

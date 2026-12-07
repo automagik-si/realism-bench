@@ -3,6 +3,8 @@ package eval
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -913,22 +915,160 @@ func TestStarterUnmodifiedWithScrubbedRelativeQwenHome(t *testing.T) {
 	}
 
 	t.Setenv("REALISM_BENCH_TASKS_DIR", tasksRoot)
-	t.Setenv("QWEN_HOME", "./.qwen-ws")
-	t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", "./cfg/sys.json")
 	task, err := tasks.Load(taskID)
 	if err != nil {
 		t.Fatalf("tasks.Load: %v", err)
 	}
-	workDir := t.TempDir()
-	if err := task.CopyStarter(workDir); err != nil {
-		t.Fatalf("CopyStarter: %v", err)
-	}
-	// Simulate pre-publish scrub of workspace-relative .qwen-ws and cfg/sys.json.
-	_ = os.RemoveAll(filepath.Join(workDir, ".qwen-ws"))
-	_ = os.RemoveAll(filepath.Join(workDir, "cfg"))
 
-	unmod, err := checkStarterSceneUnmodified(workDir, task, "", "", nil)
-	if err != nil || !unmod {
-		t.Fatalf("checkStarterSceneUnmodified after scrubbing relative QWEN_HOME/sys.json = (%v, %v), want (true, nil)", unmod, err)
-	}
+	t.Run("runner-owned starter_excluded.json works in completely clean shell env", func(t *testing.T) {
+		t.Setenv("QWEN_HOME", "")
+		t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", "")
+		t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", "")
+		t.Setenv("QWEN_CODE_TRUSTED_FOLDERS_PATH", "")
+
+		runDir := t.TempDir()
+		workDir := filepath.Join(runDir, "workspace")
+		if err := task.CopyStarter(workDir); err != nil {
+			t.Fatalf("CopyStarter: %v", err)
+		}
+		_ = os.RemoveAll(filepath.Join(workDir, ".qwen-ws"))
+		_ = os.RemoveAll(filepath.Join(workDir, "cfg"))
+		if err := runstore.WriteStarterExcludedManifest(runDir, []string{
+			".qwen-ws/settings.json",
+			".qwen-ws/.env",
+			"cfg/sys.json",
+		}); err != nil {
+			t.Fatalf("WriteStarterExcludedManifest: %v", err)
+		}
+
+		// Manifest must contain ONLY opaque sha256 digests, never raw filenames.
+		rawMan, err := os.ReadFile(filepath.Join(runDir, runstore.StarterExcludedFile))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, forbidden := range []string{"sys.json", ".qwen-ws", "settings.json"} {
+			if strings.Contains(string(rawMan), forbidden) {
+				t.Fatalf("starter_excluded.json leaked raw path %q: %s", forbidden, string(rawMan))
+			}
+		}
+
+		unmod, err := checkStarterSceneUnmodified(workDir, task, "", "", nil)
+		if err != nil || !unmod {
+			t.Fatalf("checkStarterSceneUnmodified in clean env = (%v, %v), want (true, nil)", unmod, err)
+		}
+
+		// Core scene files can never be excluded even if their hashes are forged into the manifest.
+		if err := os.WriteFile(filepath.Join(workDir, "src", "main.js"), []byte("export const untouched = false;\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		forged := fmt.Sprintf(`{"version":1,"path_hashes":[%q,%q,%q,%q]}`,
+			runstore.HashStarterExcludedRelPath("src/main.js"),
+			runstore.HashStarterExcludedRelPath(".qwen-ws/settings.json"),
+			runstore.HashStarterExcludedRelPath(".qwen-ws/.env"),
+			runstore.HashStarterExcludedRelPath("cfg/sys.json"),
+		)
+		if err := os.WriteFile(filepath.Join(runDir, runstore.StarterExcludedFile), []byte(forged), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		unmod, err = checkStarterSceneUnmodified(workDir, task, "", "", nil)
+		if err != nil || unmod {
+			t.Fatalf("modified src/main.js with forged hash = (%v, %v), want (false, nil)", unmod, err)
+		}
+	})
+
+	t.Run("ambient shell env cannot alter verdict without manifest", func(t *testing.T) {
+		t.Setenv("QWEN_HOME", "./.qwen-ws")
+		t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", "./cfg/sys.json")
+
+		standaloneWorkDir := t.TempDir()
+		if err := task.CopyStarter(standaloneWorkDir); err != nil {
+			t.Fatalf("CopyStarter: %v", err)
+		}
+		_ = os.RemoveAll(filepath.Join(standaloneWorkDir, ".qwen-ws"))
+		_ = os.RemoveAll(filepath.Join(standaloneWorkDir, "cfg"))
+
+		unmod, err := checkStarterSceneUnmodified(standaloneWorkDir, task, "", "", nil)
+		if err != nil || unmod {
+			t.Fatalf("standalone without manifest should NOT trust shell env: got (%v, %v), want (false, nil)", unmod, err)
+		}
+	})
+
+	t.Run("corrupt starter_excluded.json fails closed", func(t *testing.T) {
+		runDir := t.TempDir()
+		workDir := filepath.Join(runDir, "workspace")
+		if err := task.CopyStarter(workDir); err != nil {
+			t.Fatalf("CopyStarter: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(runDir, runstore.StarterExcludedFile), []byte(`{"version":99,"path_hashes":["bad"]}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := checkStarterSceneUnmodified(workDir, task, "", "", nil); err == nil {
+			t.Fatal("corrupt starter_excluded.json = nil error, want fail-closed error")
+		}
+	})
+
+	t.Run("EvalScene with saved run starter_excluded.json rejects in clean env before npm install", func(t *testing.T) {
+		t.Setenv("QWEN_HOME", "")
+		t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", "")
+		t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", "")
+		t.Setenv("QWEN_CODE_TRUSTED_FOLDERS_PATH", "")
+
+		installMarker := filepath.Join(t.TempDir(), "install-ran")
+		cfgBody := fmt.Sprintf(`{"install":"touch %s && exit 99","build":"true","serve":"true","port":4173,"entry":"/index.html"}`, installMarker)
+		if err := os.WriteFile(filepath.Join(starterDir, "realism.json"), []byte(cfgBody), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		taskWithCfg, err := tasks.Load(taskID)
+		if err != nil {
+			t.Fatalf("tasks.Load(with realism.json): %v", err)
+		}
+
+		store, err := runstore.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		runID, runDir, err := store.NewRunDir(taskID, "qwen", "test-model")
+		if err != nil {
+			t.Fatal(err)
+		}
+		workDir := filepath.Join(runDir, "workspace")
+		if err := taskWithCfg.CopyStarter(workDir); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.RemoveAll(filepath.Join(workDir, ".qwen-ws"))
+		_ = os.RemoveAll(filepath.Join(workDir, "cfg"))
+		if err := runstore.WriteStarterExcludedManifest(runDir, []string{
+			".qwen-ws/settings.json",
+			".qwen-ws/.env",
+			"cfg/sys.json",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		meta := runstore.RunMeta{
+			ID:              runID,
+			Task:            taskID,
+			SuiteVersion:    taskWithCfg.SuiteVersion,
+			TaskVersion:     taskWithCfg.TaskVersion,
+			ProtocolVersion: taskWithCfg.ProtocolVersion,
+			User:            "tester",
+			Harness:         "qwen",
+			Model:           "test-model",
+			StartedAt:       time.Now().UTC(),
+			EndedAt:         time.Now().UTC(),
+		}
+		if err := store.SaveMeta(runDir, meta); err != nil {
+			t.Fatal(err)
+		}
+		rep, err := Run(context.Background(), store, runID, Options{})
+		if err != nil {
+			t.Fatalf("EvalScene: %v", err)
+		}
+		if !rep.StarterUnmodified || rep.Passed {
+			t.Fatalf("EvalScene clean-env report = {StarterUnmodified:%v Passed:%v Reason:%q}, want {true false}",
+				rep.StarterUnmodified, rep.Passed, rep.FailureReason)
+		}
+		if _, serr := os.Stat(installMarker); !errors.Is(serr, os.ErrNotExist) {
+			t.Fatalf("EvalScene executed cfg.Install despite starter_unmodified=true (marker stat err=%v)", serr)
+		}
+	})
 }

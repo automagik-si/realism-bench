@@ -157,3 +157,52 @@ func TestEvalRunAndCheckRejectFIFOConfigAndRailWithoutBlocking(t *testing.T) {
 		})
 	}
 }
+
+func TestCheckStarterExcludedManifestRejectsSymlinkAndFIFOWithoutBlocking(t *testing.T) {
+	task, err := tasks.Load("r-rain-window")
+	if err != nil {
+		t.Fatalf("load r-rain-window: %v", err)
+	}
+
+	t.Run("symlink starter_excluded.json fails closed", func(t *testing.T) {
+		runDir := t.TempDir()
+		workDir := filepath.Join(runDir, "workspace")
+		if err := task.CopyStarter(workDir); err != nil {
+			t.Fatalf("CopyStarter: %v", err)
+		}
+		target := filepath.Join(t.TempDir(), "real-manifest.json")
+		if err := os.WriteFile(target, []byte(`{"version":1,"path_hashes":[]}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, filepath.Join(runDir, runstore.StarterExcludedFile)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := checkStarterSceneUnmodified(workDir, task, "", "realism.json", nil); err == nil {
+			t.Fatal("symlink starter_excluded.json = nil error, want fail-closed error")
+		}
+	})
+
+	t.Run("FIFO starter_excluded.json fails closed without blocking", func(t *testing.T) {
+		runDir := t.TempDir()
+		workDir := filepath.Join(runDir, "workspace")
+		if err := task.CopyStarter(workDir); err != nil {
+			t.Fatalf("CopyStarter: %v", err)
+		}
+		if err := unix.Mkfifo(filepath.Join(runDir, runstore.StarterExcludedFile), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := checkStarterSceneUnmodified(workDir, task, "", "realism.json", nil)
+			errCh <- err
+		}()
+		select {
+		case err := <-errCh:
+			if err == nil {
+				t.Fatal("FIFO starter_excluded.json = nil error, want fail-closed error")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("checkStarterSceneUnmodified blocked on FIFO starter_excluded.json")
+		}
+	})
+}

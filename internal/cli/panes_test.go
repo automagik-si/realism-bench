@@ -5251,3 +5251,278 @@ func TestFix14FinalSixAstraFindings(t *testing.T) {
 		}
 	})
 }
+
+func TestFix15Finding1ParentMatchedDirectReservationCarryOver(t *testing.T) {
+	t.Run("unit matrix: exact-matched child carries direct reservation into missing parent family across TT/TF/FT/FF and respects non-overlap", func(t *testing.T) {
+		sharedID := runner.MetricsSourceID("http://127.0.0.1:9000/shared/metrics")
+		parentCfgID := runner.MetricsSourceID("http://127.0.0.1:9000/parent-alias/metrics")
+		aliasCfgID := runner.MetricsSourceID("http://127.0.0.1:9000/child-alias/metrics")
+
+		for _, tc := range []struct {
+			name           string
+			parentPromptOK bool
+			parentGenOK    bool
+			parentPrompt   int64
+			parentGen      int64
+			overlap        bool
+			wantDirectIn   int64
+			wantDirectOut  int64
+			wantFbIn       int64
+			wantFbOut      int64
+			wantTotalGen   int64
+		}{
+			{name: "TT-overlap", parentPromptOK: true, parentGenOK: true, parentPrompt: 20, parentGen: 100, overlap: true, wantDirectIn: 15, wantDirectOut: 60, wantFbIn: 5, wantFbOut: 40, wantTotalGen: 100},
+			{name: "TF-overlap-astra-mixed", parentPromptOK: true, parentGenOK: false, parentPrompt: 20, parentGen: 0, overlap: true, wantDirectIn: 15, wantDirectOut: 60, wantFbIn: 5, wantFbOut: 40, wantTotalGen: 100},
+			{name: "FT-overlap", parentPromptOK: false, parentGenOK: true, parentPrompt: 0, parentGen: 100, overlap: true, wantDirectIn: 15, wantDirectOut: 60, wantFbIn: 5, wantFbOut: 40, wantTotalGen: 100},
+			{name: "FF-overlap", parentPromptOK: false, parentGenOK: false, parentPrompt: 0, parentGen: 0, overlap: true, wantDirectIn: 15, wantDirectOut: 60, wantFbIn: 5, wantFbOut: 40, wantTotalGen: 100},
+			{name: "TF-sequential-no-overlap", parentPromptOK: true, parentGenOK: false, parentPrompt: 20, parentGen: 0, overlap: false, wantDirectIn: 15, wantDirectOut: 60, wantFbIn: 5, wantFbOut: 100, wantTotalGen: 160},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				c2Start, c2End := int64(1050), int64(2050)
+				if !tc.overlap {
+					c2Start, c2End = 3000, 4000
+				}
+				children := []parallelChildTelemetryState{
+					{
+						bundle:             &runstore.RunBundle{Meta: runstore.RunMeta{ID: "r1", WallSeconds: 1, Usage: &runstore.UsageInfo{IsLocal: true, InputTokens: 15, OutputTokens: 60, TotalTokens: 75}}},
+						summary:            &paneResultSummary{Scene: "s1", RunID: "r1", OutputTokens: 60},
+						isLocal:            true,
+						metricsMatched:     true,
+						promptParentOwned:  tc.parentPromptOK,
+						genParentOwned:     tc.parentGenOK,
+						matchedSourceID:    parentCfgID,
+						matchedEffectiveID: sharedID,
+						wallS:              1,
+						hasTelemetry:       true,
+						telemetry: runner.SuiteChildTelemetry{
+							SuiteMetricsMatched: true,
+							MetricsStartUnixNS:  1000,
+							MetricsEndUnixNS:    2000,
+							DirectInputTokens:   15,
+							DirectOutputTokens:  60,
+							DirectTotalTokens:   75,
+						},
+						hasDirect:    true,
+						directInput:  15,
+						directOutput: 60,
+						directTotal:  75,
+					},
+					{
+						bundle:            &runstore.RunBundle{Meta: runstore.RunMeta{ID: "r2", WallSeconds: 1, Usage: &runstore.UsageInfo{IsLocal: true, InputTokens: 20, OutputTokens: 100, TotalTokens: 120}}},
+						summary:           &paneResultSummary{Scene: "s2", RunID: "r2", OutputTokens: 100},
+						isLocal:           true,
+						promptParentOwned: tc.parentPromptOK,
+						genParentOwned:    tc.parentGenOK,
+						wallS:             1,
+						hasTelemetry:      true,
+						telemetry: runner.SuiteChildTelemetry{
+							MetricsSourceID:           aliasCfgID,
+							MetricsBeforeEffectiveID:  sharedID,
+							MetricsAfterEffectiveID:   sharedID,
+							MetricsBeforeOK:           true,
+							MetricsAfterOK:            true,
+							MetricsBeforeHasPrompt:    true,
+							MetricsBeforeHasGen:       true,
+							MetricsAfterHasPrompt:     true,
+							MetricsAfterHasGen:        true,
+							MetricsBeforePromptSeries: map[string]float64{"sha256:p": 5},
+							MetricsAfterPromptSeries:  map[string]float64{"sha256:p": 25},
+							MetricsBeforeGenSeries:    map[string]float64{"sha256:g": 10},
+							MetricsAfterGenSeries:     map[string]float64{"sha256:g": 110},
+							MetricsStartUnixNS:        c2Start,
+							MetricsEndUnixNS:          c2End,
+							MetricsBeforeStartNS:      c2Start,
+							MetricsBeforeEndNS:        c2Start + 10,
+							MetricsAfterStartNS:       c2End - 10,
+							MetricsAfterEndNS:         c2End,
+						},
+					},
+				}
+				var parentPromptMembers, parentGenMembers []int
+				for i := range children {
+					if children[i].promptParentOwned {
+						parentPromptMembers = append(parentPromptMembers, i)
+					}
+					if children[i].genParentOwned {
+						parentGenMembers = append(parentGenMembers, i)
+					}
+				}
+				if len(parentPromptMembers) > 0 {
+					attributeCounterFamily(children, parentPromptMembers, tc.parentPrompt, false, false, true)
+				}
+				var matchedGen int64
+				if len(parentGenMembers) > 0 {
+					matchedGen = attributeCounterFamily(children, parentGenMembers, tc.parentGen, true, false, true)
+				}
+				unmatchedGen := deduplicateIndependentCounterClusters(children, false)
+				totalGen := matchedGen + unmatchedGen
+				if totalGen != tc.wantTotalGen {
+					t.Fatalf("totalGen = %d, want %d (matched=%d unmatched=%d)", totalGen, tc.wantTotalGen, matchedGen, unmatchedGen)
+				}
+				u0 := children[0].bundle.Meta.Usage
+				u1 := children[1].bundle.Meta.Usage
+				if u0.InputTokens != tc.wantDirectIn || u0.OutputTokens != tc.wantDirectOut {
+					t.Fatalf("exact-matched direct child Usage = (%d, %d), want (%d, %d)", u0.InputTokens, u0.OutputTokens, tc.wantDirectIn, tc.wantDirectOut)
+				}
+				if u1.InputTokens != tc.wantFbIn || u1.OutputTokens != tc.wantFbOut {
+					t.Fatalf("alias fallback child Usage = (%d, %d), want (%d, %d)", u1.InputTokens, u1.OutputTokens, tc.wantFbIn, tc.wantFbOut)
+				}
+			})
+		}
+	})
+
+	t.Run("end-to-end mixed suite: parent prompt-only on /shared, Child 1 exact-matched with 60 direct output, overlapping Child 2 alias measuring gen 10->110", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX shell barrier script required")
+		}
+		clearSuiteEnv := func(t *testing.T) {
+			t.Helper()
+			for _, k := range []string{
+				"QWEN_HOME", "QWEN_RUNTIME_DIR", "QWEN_AUTH_TYPE",
+				"QWEN_CODE_SYSTEM_SETTINGS_PATH", "QWEN_CODE_SYSTEM_DEFAULTS_PATH",
+				"QWEN_CODE_TRUSTED_FOLDERS_PATH",
+				"OPENAI_BASE_URL", "ANTHROPIC_BASE_URL",
+				"REALISM_BENCH_METRICS_URL", "REALISM_BENCH_VLLM_METRICS",
+				"REALISM_BENCH_POWER_CMD", "REALISM_BENCH_SKIP_METRICS",
+				"REALISM_BENCH_SKIP_POWER", "REALISM_BENCH_SUITE_DIR",
+				"REALISM_BENCH_SUITE_METRICS_URL", "REALISM_BENCH_SUITE_METRICS_SOURCE_ID",
+			} {
+				t.Setenv(k, "")
+			}
+		}
+		clearSuiteEnv(t)
+		home := t.TempDir()
+		storeRoot := t.TempDir()
+		qwenHome := filepath.Join(home, ".qwen")
+		qwenRuntime := filepath.Join(home, ".qwen-runtime")
+		_ = os.MkdirAll(qwenHome, 0o755)
+		_ = os.MkdirAll(qwenRuntime, 0o755)
+		tasksRoot := t.TempDir()
+
+		var sharedHits atomic.Int64
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/parent-alias/metrics", "/child-alias/metrics":
+				http.Redirect(w, r, "/shared/metrics", http.StatusFound)
+			case "/shared/metrics":
+				// 1: parent before (prompt=5 only, gen omitted)
+				// 2: child2 (alias) before (prompt=5, gen=10)
+				// 3: child2 (alias) after (prompt=25, gen=110)
+				// 4: parent after (prompt=25 only, gen omitted)
+				n := sharedHits.Add(1)
+				switch n {
+				case 1:
+					fmt.Fprint(w, "vllm:prompt_tokens_total 5\n")
+				case 2:
+					fmt.Fprint(w, "vllm:prompt_tokens_total 5\nvllm:generation_tokens_total 10\n")
+				case 3:
+					fmt.Fprint(w, "vllm:prompt_tokens_total 25\nvllm:generation_tokens_total 110\n")
+				default:
+					fmt.Fprint(w, "vllm:prompt_tokens_total 25\n")
+				}
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		_ = os.WriteFile(filepath.Join(qwenHome, "settings.json"), []byte(fmt.Sprintf(`{"modelProviders":{"openai":[{"id":"station/weights","baseUrl":%q}]}}`, srv.URL+"/parent-alias/v1")), 0o644)
+		// Child 1 inherits parent's configured URL (/parent-alias/v1 -> SuiteMetricsMatched=true);
+		// Child 2 overrides via workspace .qwen/settings.json to /child-alias/v1 (redirects to /shared/metrics).
+		for _, sc := range []struct {
+			id       string
+			settings string
+		}{
+			{id: "scene-mixed-direct", settings: ""},
+			{id: "scene-mixed-alias", settings: fmt.Sprintf(`{"modelProviders":{"openai":[{"id":"station/weights","baseUrl":%q}]}}`, srv.URL+"/child-alias/v1")},
+		} {
+			sDir := filepath.Join(tasksRoot, sc.id)
+			stDir := filepath.Join(sDir, "starter")
+			if err := os.MkdirAll(filepath.Join(stDir, "src"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			_ = os.WriteFile(filepath.Join(sDir, "task.json"), []byte(fmt.Sprintf(`{"id":%q,"title":%q,"kind":"scene","starter_dir":"starter","scene":{"tier":"anchored","duration_s":8}}`, sc.id, sc.id)), 0o644)
+			_ = os.WriteFile(filepath.Join(sDir, "PROMPT.md"), []byte("build scene\n"), 0o644)
+			_ = os.WriteFile(filepath.Join(stDir, "index.html"), []byte("<!doctype html>\n"), 0o644)
+			_ = os.WriteFile(filepath.Join(stDir, "src", "main.js"), []byte("export const x = 1;\n"), 0o644)
+			if sc.settings != "" {
+				_ = os.MkdirAll(filepath.Join(stDir, ".qwen"), 0o755)
+				_ = os.WriteFile(filepath.Join(stDir, ".qwen", "settings.json"), []byte(sc.settings), 0o644)
+			}
+		}
+
+		t.Setenv("HOME", home)
+		t.Setenv("REALISM_BENCH_HOME", storeRoot)
+		t.Setenv("REALISM_BENCH_TASKS_DIR", tasksRoot)
+		t.Setenv("QWEN_HOME", qwenHome)
+		t.Setenv("QWEN_RUNTIME_DIR", qwenRuntime)
+		origRun := runParallelChild
+		runParallelChild = func(ctx context.Context, exe string, args, env []string, logFile *os.File) error {
+			testArgs := append([]string{"-test.run=^TestParallelSuiteCLIHelper$", "--"}, args...)
+			c := exec.CommandContext(ctx, exe, testArgs...)
+			c.Env = append(env, "LMARK_TEST_PARALLEL_HELPER=1")
+			if logFile != nil {
+				c.Stdout = logFile
+				c.Stderr = logFile
+			}
+			return c.Run()
+		}
+		t.Cleanup(func() { runParallelChild = origRun })
+
+		directBody := `san=$(pwd | sed 's/[^a-zA-Z0-9]/-/g'); mkdir -p "$QWEN_RUNTIME_DIR/projects/$san/chats"; ` +
+			`printf '{"type":"assistant","uuid":"u-mixed","cwd":"%s","usageMetadata":{"promptTokenCount":15,"candidatesTokenCount":60,"totalTokenCount":75}}\n' "$(pwd)" > "$QWEN_RUNTIME_DIR/projects/$san/chats/sess.jsonl"`
+		customCmd := twoChildBarrierCmd(t, "scene-mixed-direct", "scene-mixed-alias", directBody, "", "")
+
+		if err := RunHeadlessParallelSuite(context.Background(), []string{"scene-mixed-direct", "scene-mixed-alias"}, SuitePaneOpts{
+			SuiteVersion: "1.0",
+			SuiteID:      "suite-fix15-mixed",
+			Concurrency:  2,
+			Harness:      "qwen",
+			Model:        "station/weights",
+			User:         "tester",
+			CustomCmd:    customCmd,
+			NoEval:       true,
+			NoSubmit:     true,
+		}); err != nil {
+			t.Fatalf("RunHeadlessParallelSuite(mixed): %v", err)
+		}
+
+		suiteDir := filepath.Join(storeRoot, "suites", "suite-fix15-mixed")
+		rawSuite, err := os.ReadFile(filepath.Join(suiteDir, "suite.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var rep SuiteRunReport
+		if err := json.Unmarshal(rawSuite, &rep); err != nil {
+			t.Fatal(err)
+		}
+		if rep.AggregateGenTokens != 100 {
+			t.Fatalf("mixed suite AggregateGenTokens = %d, want 100 (NOT 160)", rep.AggregateGenTokens)
+		}
+		store, err := runstore.Open(storeRoot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		byScene := map[string]*runstore.UsageInfo{}
+		for _, r := range rep.Results {
+			b, err := store.Load(r.RunID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			byScene[r.Scene] = b.Meta.Usage
+		}
+		uDirect := byScene["scene-mixed-direct"]
+		uAlias := byScene["scene-mixed-alias"]
+		if uDirect == nil || uDirect.InputTokens != 15 || uDirect.OutputTokens != 60 {
+			t.Fatalf("scene-mixed-direct Usage = %+v, want InputTokens=15 OutputTokens=60", uDirect)
+		}
+		if uAlias == nil || uAlias.InputTokens != 5 || uAlias.OutputTokens != 40 {
+			t.Fatalf("scene-mixed-alias Usage = %+v, want InputTokens=5 OutputTokens=40", uAlias)
+		}
+		// Verify Child 1 recorded its coding window even though SuiteMetricsMatched=true!
+		telDirect, ok := readPaneTelemetry(suiteDir, "scene-mixed-direct")
+		if !ok || !telDirect.SuiteMetricsMatched || telDirect.MetricsStartUnixNS <= 0 || telDirect.MetricsEndUnixNS < telDirect.MetricsStartUnixNS {
+			t.Fatalf("scene-mixed-direct telemetry = %+v (ok=%v), want SuiteMetricsMatched=true and valid coding window", telDirect, ok)
+		}
+	})
+}

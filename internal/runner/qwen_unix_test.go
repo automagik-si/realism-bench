@@ -3,11 +3,16 @@
 package runner
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"automagik.si/lmark/internal/hud"
+	"automagik.si/lmark/internal/runstore"
+	"automagik.si/lmark/internal/tasks"
 	"golang.org/x/sys/unix"
 )
 
@@ -152,6 +157,147 @@ func TestQwenTelemetryRejectsFIFOWithoutBlocking(t *testing.T) {
 			}
 		case <-time.After(2 * time.Second):
 			t.Fatal("CollectOrchestration blocked on FIFO at Qwen subagent .jsonl")
+		}
+	})
+}
+
+func TestFix15AlternateQwenHomeDiscoveryErrorRefusesPublication(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses POSIX directory permission checks")
+	}
+
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("QWEN_HOME", "./.qwen-ws")
+	t.Setenv("QWEN_RUNTIME_DIR", "")
+	t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", "")
+	t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", "")
+	t.Setenv("QWEN_CODE_TRUSTED_FOLDERS_PATH", "")
+	t.Setenv("OPENAI_BASE_URL", "")
+	t.Setenv("REALISM_BENCH_METRICS_URL", "")
+	t.Setenv("REALISM_BENCH_VLLM_METRICS", "")
+	t.Setenv("REALISM_BENCH_POWER_CMD", "")
+
+	for _, tc := range []struct {
+		name     string
+		agentErr error
+	}{
+		{name: "normal completion path", agentErr: nil},
+		{name: "agent error path", agentErr: errors.New("agent exited 1")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			taskDir := t.TempDir()
+			starterDir := filepath.Join(taskDir, "starter")
+			if err := os.MkdirAll(starterDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(starterDir, "index.html"), []byte("<!doctype html>\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			var lockedDir string
+			t.Cleanup(func() {
+				if lockedDir != "" {
+					_ = os.Chmod(lockedDir, 0o700)
+				}
+			})
+			orig := runAgent
+			runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
+				lockedDir = filepath.Join(opts.WorkDir, ".qwen-ws")
+				if err := os.MkdirAll(lockedDir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(lockedDir, ".env.secret"), []byte("TOP_SECRET=1\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(lockedDir, 0o111); err != nil {
+					t.Fatal(err)
+				}
+				now := time.Now()
+				return hud.Result{StartedAt: now, EndedAt: now, WallS: 0.1}, tc.agentErr
+			}
+			t.Cleanup(func() { runAgent = orig })
+
+			st, err := runstore.Open(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = Execute(context.Background(), st, RunRequest{
+				Task: tasks.Task{
+					ID:         "r-rain-window",
+					Dir:        taskDir,
+					StarterDir: "starter",
+					Prompt:     "build a scene",
+				},
+				User:       "tester",
+				Harness:    "qwen",
+				Model:      "test-model",
+				Headless:   true,
+				DisableHUD: true,
+				SkipPower:  true,
+			})
+			if err == nil {
+				t.Fatal("Execute with chmod 0111 .qwen-ws = nil error, want unpublished error")
+			}
+			runs, lerr := st.List("")
+			if lerr != nil {
+				t.Fatal(lerr)
+			}
+			if len(runs) != 0 {
+				t.Fatalf("published runs = %d, want 0 (must refuse publication when discovery fails)", len(runs))
+			}
+		})
+	}
+}
+
+func TestFix15RootAnchoredScrubSymlinkEscapeAndSpecialFilenames(t *testing.T) {
+	t.Run("Finding 7: symlink escape refuses traversal and leaves external file untouched", func(t *testing.T) {
+		workDir := t.TempDir()
+		extDir := t.TempDir()
+		extFile := filepath.Join(extDir, "settings.json")
+		if err := os.WriteFile(extFile, []byte(`{"external":true}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(extDir, filepath.Join(workDir, "escape-dir")); err != nil {
+			t.Fatal(err)
+		}
+
+		err := scrubWorkspaceRuntimeConfig(workDir, []string{"escape-dir/settings.json"})
+		if err == nil {
+			t.Fatal("scrubWorkspaceRuntimeConfig(escape-dir/settings.json) = nil, want non-nil traversal refusal error")
+		}
+		raw, rerr := os.ReadFile(extFile)
+		if rerr != nil || string(raw) != `{"external":true}` {
+			t.Fatalf("external file was modified or removed: err=%v raw=%q", rerr, string(raw))
+		}
+	})
+
+	t.Run("Finding 7 + 3: os.Root scrubs single-space, trailing-space, and backslash names and prunes empty dirs", func(t *testing.T) {
+		workDir := t.TempDir()
+		nested := filepath.Join(workDir, "nested", "cfg")
+		if err := os.MkdirAll(nested, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		keepFile := filepath.Join(workDir, "opts.json")
+		if err := os.WriteFile(keepFile, []byte(`{"keep":true}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		for _, rel := range []string{" ", "opts.json ", `team\options.json`, "nested/cfg/sys.json"} {
+			if err := os.WriteFile(filepath.Join(workDir, rel), []byte(`{"secret":true}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		if err := scrubWorkspaceRuntimeConfig(workDir, []string{" ", "opts.json ", `team\options.json`, "nested/cfg/sys.json"}); err != nil {
+			t.Fatalf("scrubWorkspaceRuntimeConfig: %v", err)
+		}
+		for _, removed := range []string{" ", "opts.json ", `team\options.json`, "nested/cfg/sys.json", "nested/cfg", "nested"} {
+			if _, err := os.Lstat(filepath.Join(workDir, removed)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("expected %q to be removed/pruned, lstat err=%v", removed, err)
+			}
+		}
+		if raw, err := os.ReadFile(keepFile); err != nil || string(raw) != `{"keep":true}` {
+			t.Fatalf("unrelated opts.json was harmed: err=%v raw=%q", err, string(raw))
 		}
 	})
 }

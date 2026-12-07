@@ -238,3 +238,134 @@ func TestFix10QwenOverridesLegalUnixBackslashFilename(t *testing.T) {
 		}
 	})
 }
+
+func TestFix15WorkspaceConfigDiscovery(t *testing.T) {
+	clearEnv := func(t *testing.T) {
+		t.Helper()
+		for _, k := range []string{
+			"QWEN_HOME",
+			"QWEN_RUNTIME_DIR",
+			"QWEN_CODE_SYSTEM_SETTINGS_PATH",
+			"QWEN_CODE_SYSTEM_DEFAULTS_PATH",
+			"QWEN_CODE_TRUSTED_FOLDERS_PATH",
+		} {
+			t.Setenv(k, "")
+		}
+	}
+
+	t.Run("Finding 2: discovers Qwen credential caches in .qwen and workspace-relative QWEN_HOME only", func(t *testing.T) {
+		clearEnv(t)
+		home := t.TempDir()
+		workDir := t.TempDir()
+		relQwen := filepath.Join(workDir, ".qwen-ws")
+		if err := os.MkdirAll(relQwen, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(relQwen, "oauth_creds.json.tmp.1"), []byte("{}"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("HOME", home)
+		t.Setenv("QWEN_HOME", "./.qwen-ws")
+
+		paths, err := DiscoverWorkspaceLocalQwenConfigRelPaths(workDir)
+		if err != nil {
+			t.Fatalf("DiscoverWorkspaceLocalQwenConfigRelPaths: %v", err)
+		}
+		has := map[string]bool{}
+		for _, p := range paths {
+			has[p] = true
+		}
+		for _, want := range []string{
+			".qwen/oauth_creds.json",
+			".qwen/mcp-oauth-tokens.json",
+			".qwen/subscription_credentials.json",
+			".qwen/google_accounts.json",
+			".qwen-ws/oauth_creds.json",
+			".qwen-ws/oauth_creds.lock",
+			".qwen-ws/oauth_creds.json.tmp.1",
+			".qwen-ws/mcp-oauth-tokens.json",
+			".qwen-ws/subscription_credentials.json",
+			".qwen-ws/google_accounts.json",
+		} {
+			if !has[want] {
+				t.Fatalf("expected %q in discovered paths, got %v", want, paths)
+			}
+		}
+	})
+
+	t.Run("Finding 3: preserves exact whitespace in literal filenames", func(t *testing.T) {
+		clearEnv(t)
+		workDir := t.TempDir()
+		t.Setenv("HOME", t.TempDir())
+		t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", "opts.json ")
+		t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", " ")
+
+		paths, err := DiscoverWorkspaceLocalQwenConfigRelPaths(workDir)
+		if err != nil {
+			t.Fatalf("DiscoverWorkspaceLocalQwenConfigRelPaths: %v", err)
+		}
+		has := map[string]bool{}
+		for _, p := range paths {
+			has[p] = true
+		}
+		if !has["opts.json "] || !has[" "] {
+			t.Fatalf("expected literal \"opts.json \" and \" \" in paths, got %v", paths)
+		}
+		if has["opts.json"] {
+			t.Fatalf("unrelated \"opts.json\" must not be selected when setting is \"opts.json \": %v", paths)
+		}
+	})
+
+	t.Run("Finding 4: missing intermediate dir before .. never collapses onto existing workspace files", func(t *testing.T) {
+		clearEnv(t)
+		workDir := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(workDir, "src"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(workDir, "scene.json"), []byte(`{"keep":true}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(workDir, "src", "main.js"), []byte("export const keep = 1;\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("HOME", t.TempDir())
+		t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", "missingdir/../scene.json")
+		t.Setenv("QWEN_HOME", "missingdir/../src")
+
+		paths, err := DiscoverWorkspaceLocalQwenConfigRelPaths(workDir)
+		if err != nil {
+			t.Fatalf("DiscoverWorkspaceLocalQwenConfigRelPaths: %v", err)
+		}
+		for _, p := range paths {
+			if p == "scene.json" || p == "src/main.js" || p == "src/settings.json" || p == "src/.env" {
+				t.Fatalf("missing intermediate dir collapsed onto real workspace path %q: %v", p, paths)
+			}
+		}
+	})
+
+	t.Run("Finding 6: chmod 0111 alternate Qwen home propagates discovery error", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root bypasses POSIX directory permission checks")
+		}
+		clearEnv(t)
+		workDir := t.TempDir()
+		altHome := filepath.Join(workDir, ".qwen-ws")
+		if err := os.MkdirAll(altHome, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(altHome, ".env.secret"), []byte("SECRET=1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(altHome, 0o111); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(altHome, 0o700) })
+
+		t.Setenv("HOME", t.TempDir())
+		t.Setenv("QWEN_HOME", "./.qwen-ws")
+
+		if _, err := DiscoverWorkspaceLocalQwenConfigRelPaths(workDir); err == nil {
+			t.Fatal("DiscoverWorkspaceLocalQwenConfigRelPaths on chmod 0111 .qwen-ws = nil error, want non-nil error")
+		}
+	})
+}

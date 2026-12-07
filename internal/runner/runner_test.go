@@ -1683,3 +1683,351 @@ func TestFix14ScrubFailureRefusesPublication(t *testing.T) {
 		})
 	}
 }
+
+func TestFix15CredentialsWhitespaceMissingIntermediateAndStarterManifest(t *testing.T) {
+	clearEnv := func(t *testing.T) {
+		t.Helper()
+		for _, k := range []string{
+			"QWEN_HOME",
+			"QWEN_RUNTIME_DIR",
+			"QWEN_CODE_SYSTEM_SETTINGS_PATH",
+			"QWEN_CODE_SYSTEM_DEFAULTS_PATH",
+			"QWEN_CODE_TRUSTED_FOLDERS_PATH",
+			"OPENAI_BASE_URL",
+			"REALISM_BENCH_METRICS_URL",
+			"REALISM_BENCH_VLLM_METRICS",
+			"REALISM_BENCH_POWER_CMD",
+		} {
+			t.Setenv(k, "")
+		}
+	}
+
+	t.Run("Finding 2: scrubs pre-existing and runtime Qwen credential caches in .qwen and ./.qwen-ws while sparing external QWEN_HOME", func(t *testing.T) {
+		clearEnv(t)
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("QWEN_HOME", "./.qwen-ws")
+
+		taskDir := t.TempDir()
+		starterDir := filepath.Join(taskDir, "starter")
+		for _, sub := range []string{".qwen", ".qwen-ws"} {
+			if err := os.MkdirAll(filepath.Join(starterDir, sub), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(starterDir, "index.html"), []byte("<!doctype html>\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(starterDir, ".qwen", "oauth_creds.json"), []byte(`{"access_token":"STARTER_QWEN_OAUTH_SECRET"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(starterDir, ".qwen", "mcp-oauth-tokens.json"), []byte(`{"token":"STARTER_QWEN_MCP_SECRET"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(starterDir, ".qwen", "subscription_credentials.json"), []byte(`{"token":"STARTER_QWEN_SUB_SECRET"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(starterDir, ".qwen-ws", "oauth_creds.json"), []byte(`{"access_token":"STARTER_ALT_OAUTH_SECRET"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(starterDir, ".qwen-ws", "mcp-oauth-tokens.json"), []byte(`{"token":"STARTER_ALT_MCP_SECRET"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(starterDir, ".qwen-ws", "subscription_credentials.json"), []byte(`{"token":"STARTER_ALT_SUB_SECRET"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		orig := runAgent
+		runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
+			// Agent also writes fresh credential caches during the run and attempts to forge starter_excluded.json!
+			if err := os.WriteFile(filepath.Join(opts.WorkDir, ".qwen", "google_accounts.json"), []byte(`{"token":"RUNTIME_GOOGLE_SECRET"}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(opts.WorkDir, ".qwen-ws", "oauth_creds.json.tmp.999"), []byte(`{"token":"RUNTIME_ALT_TMP_SECRET"}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			// Attempt to plant forged starter_excluded.json in runDir outside workspace/.
+			_ = os.WriteFile(filepath.Join(filepath.Dir(opts.WorkDir), runstore.StarterExcludedFile), []byte(`{"version":1,"path_hashes":["forged"]}`), 0o644)
+			now := time.Now()
+			return hud.Result{StartedAt: now, EndedAt: now, WallS: 0.1}, nil
+		}
+		t.Cleanup(func() { runAgent = orig })
+
+		st, err := runstore.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		bundle, err := Execute(context.Background(), st, RunRequest{
+			Task: tasks.Task{
+				ID:         "r-rain-window",
+				Dir:        taskDir,
+				StarterDir: "starter",
+				Prompt:     "build a scene",
+			},
+			User:        "tester",
+			Harness:     "qwen",
+			Model:       "test-model",
+			Headless:    true,
+			DisableHUD:  true,
+			SkipPower:   true,
+			SkipMetrics: true,
+		})
+		if err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		workDir := filepath.Join(bundle.Dir, "workspace")
+		secrets := []string{
+			"STARTER_QWEN_OAUTH_SECRET",
+			"STARTER_QWEN_MCP_SECRET",
+			"STARTER_QWEN_SUB_SECRET",
+			"STARTER_ALT_OAUTH_SECRET",
+			"STARTER_ALT_MCP_SECRET",
+			"STARTER_ALT_SUB_SECRET",
+			"RUNTIME_GOOGLE_SECRET",
+			"RUNTIME_ALT_TMP_SECRET",
+		}
+		if err := filepath.WalkDir(workDir, func(p string, d os.DirEntry, werr error) error {
+			if werr != nil || d.IsDir() {
+				return werr
+			}
+			raw, rerr := os.ReadFile(p)
+			if rerr != nil {
+				return rerr
+			}
+			for _, s := range secrets {
+				if strings.Contains(string(raw), s) {
+					t.Fatalf("saved workspace file %s leaked credential %q", p, s)
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		catCmd := exec.Command("git", "cat-file", "--batch-all-objects", "--batch")
+		catCmd.Dir = workDir
+		catOut, cerr := catCmd.Output()
+		if cerr != nil {
+			t.Fatalf("git cat-file: %v", cerr)
+		}
+		for _, s := range secrets {
+			if strings.Contains(string(catOut), s) {
+				t.Fatalf("git object store leaked credential %q", s)
+			}
+		}
+
+		// Verify runner-owned starter_excluded.json was written (mode 0600, valid hashes only, agent forgery quarantined).
+		manPath := filepath.Join(bundle.Dir, runstore.StarterExcludedFile)
+		stMan, serr := os.Stat(manPath)
+		if serr != nil {
+			t.Fatalf("missing starter_excluded.json: %v", serr)
+		}
+		if runtime.GOOS != "windows" && stMan.Mode().Perm() != 0o600 {
+			t.Fatalf("starter_excluded.json mode = %#o, want 0600", stMan.Mode().Perm())
+		}
+		rawMan, rerr := os.ReadFile(manPath)
+		if rerr != nil {
+			t.Fatal(rerr)
+		}
+		hashes, perr := runstore.ParseStarterExcludedHashes(rawMan)
+		if perr != nil {
+			t.Fatalf("ParseStarterExcludedHashes: %v", perr)
+		}
+		if !hashes[runstore.HashStarterExcludedRelPath(".qwen-ws/oauth_creds.json")] {
+			t.Fatalf("starter_excluded.json missing hash for .qwen-ws/oauth_creds.json: %s", string(rawMan))
+		}
+		for _, leak := range []string{"oauth_creds", ".qwen-ws", "forged"} {
+			if strings.Contains(string(rawMan), leak) {
+				t.Fatalf("starter_excluded.json contains raw/forged content %q: %s", leak, string(rawMan))
+			}
+		}
+
+		// Control: external QWEN_HOME credential files remain completely untouched.
+		extQwen := filepath.Join(t.TempDir(), "ext-qwen")
+		if err := os.MkdirAll(extQwen, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for _, fname := range []string{"oauth_creds.json", "mcp-oauth-tokens.json", "subscription_credentials.json"} {
+			if err := os.WriteFile(filepath.Join(extQwen, fname), []byte(`{"keep":"`+fname+`"}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		t.Setenv("QWEN_HOME", extQwen)
+		runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
+			now := time.Now()
+			return hud.Result{StartedAt: now, EndedAt: now, WallS: 0.1}, nil
+		}
+		if _, err := Execute(context.Background(), st, RunRequest{
+			Task: tasks.Task{
+				ID:         "r-rain-window",
+				Dir:        taskDir,
+				StarterDir: "starter",
+				Prompt:     "build a scene",
+			},
+			User:        "tester",
+			Harness:     "qwen",
+			Model:       "test-model",
+			Headless:    true,
+			DisableHUD:  true,
+			SkipPower:   true,
+			SkipMetrics: true,
+		}); err != nil {
+			t.Fatalf("Execute(external QWEN_HOME): %v", err)
+		}
+		for _, fname := range []string{"oauth_creds.json", "mcp-oauth-tokens.json", "subscription_credentials.json"} {
+			if raw, err := os.ReadFile(filepath.Join(extQwen, fname)); err != nil || string(raw) != `{"keep":"`+fname+`"}` {
+				t.Fatalf("external QWEN_HOME %s altered: err=%v raw=%q", fname, err, string(raw))
+			}
+		}
+	})
+
+	t.Run("Finding 3: preserves exact whitespace on literal filenames without harming unrelated opts.json", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("Windows forbids trailing space in filenames")
+		}
+		clearEnv(t)
+		t.Setenv("HOME", t.TempDir())
+		t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", "opts.json ")
+		t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", " ")
+
+		taskDir := t.TempDir()
+		starterDir := filepath.Join(taskDir, "starter")
+		if err := os.MkdirAll(starterDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(starterDir, "index.html"), []byte("<!doctype html>\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(starterDir, "opts.json"), []byte(`{"unrelated":"KEEP_ME"}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(starterDir, "opts.json "), []byte(`{"secret":"TRAILING_SPACE_SECRET"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(starterDir, " "), []byte(`{"secret":"SINGLE_SPACE_SECRET"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		orig := runAgent
+		runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
+			now := time.Now()
+			return hud.Result{StartedAt: now, EndedAt: now, WallS: 0.1}, nil
+		}
+		t.Cleanup(func() { runAgent = orig })
+
+		st, err := runstore.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		bundle, err := Execute(context.Background(), st, RunRequest{
+			Task: tasks.Task{
+				ID:         "r-rain-window",
+				Dir:        taskDir,
+				StarterDir: "starter",
+				Prompt:     "build a scene",
+			},
+			User:        "tester",
+			Harness:     "qwen",
+			Model:       "test-model",
+			Headless:    true,
+			DisableHUD:  true,
+			SkipPower:   true,
+			SkipMetrics: true,
+		})
+		if err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		workDir := filepath.Join(bundle.Dir, "workspace")
+		// Unrelated "opts.json" MUST be preserved in workspace and Git!
+		if raw, err := os.ReadFile(filepath.Join(workDir, "opts.json")); err != nil || string(raw) != `{"unrelated":"KEEP_ME"}` {
+			t.Fatalf("unrelated opts.json harmed: err=%v raw=%q", err, string(raw))
+		}
+		// Literal "opts.json " and " " MUST be scrubbed from workspace and excluded from Git!
+		for _, gone := range []string{"opts.json ", " "} {
+			if _, err := os.Lstat(filepath.Join(workDir, gone)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("expected literal %q to be scrubbed, lstat err=%v", gone, err)
+			}
+		}
+		catCmd := exec.Command("git", "cat-file", "--batch-all-objects", "--batch")
+		catCmd.Dir = workDir
+		catOut, cerr := catCmd.Output()
+		if cerr != nil {
+			t.Fatalf("git cat-file: %v", cerr)
+		}
+		for _, leak := range []string{"TRAILING_SPACE_SECRET", "SINGLE_SPACE_SECRET"} {
+			if strings.Contains(string(catOut), leak) {
+				t.Fatalf("git object store leaked %q", leak)
+			}
+		}
+		if !strings.Contains(string(catOut), "KEEP_ME") {
+			t.Fatalf("unrelated opts.json was missing from initial Git commit")
+		}
+		if HasWorkspaceChanges(workDir) {
+			t.Fatal("HasWorkspaceChanges = true on untouched starter with literal whitespace config, want false")
+		}
+	})
+
+	t.Run("Finding 4: missing intermediate dir before .. never excludes or deletes real scene.json or src/main.js", func(t *testing.T) {
+		clearEnv(t)
+		t.Setenv("HOME", t.TempDir())
+		t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", "missingdir/../scene.json")
+		t.Setenv("QWEN_HOME", "missingdir/../src")
+
+		taskDir := t.TempDir()
+		starterDir := filepath.Join(taskDir, "starter")
+		if err := os.MkdirAll(filepath.Join(starterDir, "src"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(starterDir, "scene.json"), []byte(`{"scene":"REAL_SCENE"}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(starterDir, "src", "main.js"), []byte("export const real = 1;\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		orig := runAgent
+		runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
+			now := time.Now()
+			return hud.Result{StartedAt: now, EndedAt: now, WallS: 0.1}, nil
+		}
+		t.Cleanup(func() { runAgent = orig })
+
+		st, err := runstore.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		bundle, err := Execute(context.Background(), st, RunRequest{
+			Task: tasks.Task{
+				ID:         "r-rain-window",
+				Dir:        taskDir,
+				StarterDir: "starter",
+				Prompt:     "build a scene",
+			},
+			User:        "tester",
+			Harness:     "qwen",
+			Model:       "test-model",
+			Headless:    true,
+			DisableHUD:  true,
+			SkipPower:   true,
+			SkipMetrics: true,
+		})
+		if err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		workDir := filepath.Join(bundle.Dir, "workspace")
+		if raw, err := os.ReadFile(filepath.Join(workDir, "scene.json")); err != nil || string(raw) != `{"scene":"REAL_SCENE"}` {
+			t.Fatalf("scene.json was altered or deleted: err=%v raw=%q", err, string(raw))
+		}
+		if raw, err := os.ReadFile(filepath.Join(workDir, "src", "main.js")); err != nil || string(raw) != "export const real = 1;\n" {
+			t.Fatalf("src/main.js was altered or deleted: err=%v raw=%q", err, string(raw))
+		}
+		catCmd := exec.Command("git", "cat-file", "--batch-all-objects", "--batch")
+		catCmd.Dir = workDir
+		catOut, cerr := catCmd.Output()
+		if cerr != nil {
+			t.Fatalf("git cat-file: %v", cerr)
+		}
+		if !strings.Contains(string(catOut), "REAL_SCENE") {
+			t.Fatal("scene.json was erroneously excluded from Git commit")
+		}
+	})
+}

@@ -527,13 +527,15 @@ func computeSuiteAggregateTelemetry(localCount, matchedCount int, deltaGen, matc
 }
 
 type parallelChildTelemetryState struct {
-	bundle            *runstore.RunBundle
-	summary           *paneResultSummary
-	isLocal           bool
-	metricsMatched    bool
-	promptParentOwned bool
-	genParentOwned    bool
-	wallS             float64
+	bundle             *runstore.RunBundle
+	summary            *paneResultSummary
+	isLocal            bool
+	metricsMatched     bool
+	promptParentOwned  bool
+	genParentOwned     bool
+	matchedSourceID    string
+	matchedEffectiveID string
+	wallS              float64
 	hasTelemetry      bool
 	telemetry         runner.SuiteChildTelemetry
 	hasDirect         bool
@@ -1105,13 +1107,59 @@ func childSharesCounterSource(a, b runner.SuiteChildTelemetry) bool {
 	return cfgA != "" && cfgA == cfgB
 }
 
-// deduplicateIndependentCounterClusters groups unmatched local children that scraped an
-// independent Prometheus counter into connected overlapping clusters via union-find over
-// shared observed effective source IDs OR shared configured source IDs (catching both
-// converging redirect aliases and 503/failed-scrape siblings), suppresses self-rotated
-// children while preserving direct harness usage, enforces identical effective source IDs
-// inside every cluster, and returns the exact total generated tokens across all unmatched
-// local children.
+func childStateEffectiveIDs(c parallelChildTelemetryState) []string {
+	var out []string
+	b, a := childObservedEffectiveIDs(c.telemetry)
+	if b != "" {
+		out = append(out, b)
+	}
+	if a != "" && a != b {
+		out = append(out, a)
+	}
+	if id := runner.NormalizeMetricsSourceID(c.matchedEffectiveID); id != "" {
+		dup := false
+		for _, existing := range out {
+			if existing == id {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+func childStateConfiguredID(c parallelChildTelemetryState) string {
+	if id := runner.NormalizeMetricsSourceID(c.telemetry.MetricsSourceID); id != "" {
+		return id
+	}
+	return runner.NormalizeMetricsSourceID(c.matchedSourceID)
+}
+
+func childStateSharesCounterSource(a, b parallelChildTelemetryState) bool {
+	effA := childStateEffectiveIDs(a)
+	effB := childStateEffectiveIDs(b)
+	for _, idA := range effA {
+		for _, idB := range effB {
+			if idA == idB {
+				return true
+			}
+		}
+	}
+	cfgA := childStateConfiguredID(a)
+	cfgB := childStateConfiguredID(b)
+	return cfgA != "" && cfgA == cfgB
+}
+
+// deduplicateIndependentCounterClusters groups local children lacking parent ownership on at
+// least one counter family into connected overlapping clusters via union-find over shared
+// observed/parent-matched effective source IDs OR shared configured source IDs (catching both
+// converging redirect aliases, parent-matched siblings carrying direct reservations into a
+// missing parent family, and 503/failed-scrape siblings), suppresses self-rotated children
+// while preserving direct harness usage, enforces identical effective source IDs inside every
+// cluster, and returns the exact total generated tokens across all unowned local children.
 func deduplicateIndependentCounterClusters(children []parallelChildTelemetryState, explicitLocal bool) int64 {
 	var (
 		rotatedIndices []int
@@ -1120,14 +1168,12 @@ func deduplicateIndependentCounterClusters(children []parallelChildTelemetryStat
 	)
 	for i := range children {
 		c := &children[i]
-		promptOwned := c.metricsMatched || c.promptParentOwned
-		genOwned := c.metricsMatched || c.genParentOwned
-		if c.summary == nil || c.summary.RunID == "" || !c.isLocal || (promptOwned && genOwned) {
+		if c.summary == nil || c.summary.RunID == "" || !c.isLocal || (c.promptParentOwned && c.genParentOwned) {
 			continue
 		}
-		cfgID := runner.NormalizeMetricsSourceID(c.telemetry.MetricsSourceID)
-		bEff, aEff := childObservedEffectiveIDs(c.telemetry)
-		if c.hasTelemetry && (cfgID != "" || bEff != "" || aEff != "") {
+		cfgID := childStateConfiguredID(*c)
+		effIDs := childStateEffectiveIDs(*c)
+		if (c.hasTelemetry || c.metricsMatched) && (cfgID != "" || len(effIDs) > 0) {
 			if childSelfRotatedSource(c.telemetry) {
 				rotatedIndices = append(rotatedIndices, i)
 			} else {
@@ -1140,7 +1186,12 @@ func deduplicateIndependentCounterClusters(children []parallelChildTelemetryStat
 
 	var totalGen int64
 	for _, idx := range rotatedIndices {
-		totalGen += attributeCounterCluster(children, []int{idx}, 0, 0, explicitLocal, true)
+		if !children[idx].promptParentOwned {
+			attributeCounterFamily(children, []int{idx}, 0, false, explicitLocal, true)
+		}
+		if !children[idx].genParentOwned {
+			totalGen += attributeCounterFamily(children, []int{idx}, 0, true, explicitLocal, true)
+		}
 	}
 
 	if len(clusterCand) > 0 {
@@ -1168,10 +1219,10 @@ func deduplicateIndependentCounterClusters(children []parallelChildTelemetryStat
 			}
 		}
 		for i := 0; i < len(clusterCand); i++ {
-			ti := children[clusterCand[i]].telemetry
+			ci := children[clusterCand[i]]
 			for j := i + 1; j < len(clusterCand); j++ {
-				tj := children[clusterCand[j]].telemetry
-				if childWindowsOverlap(ti, tj) && childSharesCounterSource(ti, tj) {
+				cj := children[clusterCand[j]]
+				if childWindowsOverlap(ci.telemetry, cj.telemetry) && childStateSharesCounterSource(ci, cj) {
 					union(i, j)
 				}
 			}
@@ -1201,10 +1252,10 @@ func deduplicateIndependentCounterClusters(children []parallelChildTelemetryStat
 			var promptMembers, genMembers []int
 			for _, idx := range cluster {
 				c := &children[idx]
-				if !c.metricsMatched && !c.promptParentOwned {
+				if !c.promptParentOwned {
 					promptMembers = append(promptMembers, idx)
 				}
-				if !c.metricsMatched && !c.genParentOwned {
+				if !c.genParentOwned {
 					genMembers = append(genMembers, idx)
 				}
 			}
@@ -1220,7 +1271,9 @@ func deduplicateIndependentCounterClusters(children []parallelChildTelemetryStat
 	}
 
 	for _, idx := range unmatchedOther {
-		totalGen += childOutputTokens(&children[idx])
+		if !children[idx].genParentOwned {
+			totalGen += childOutputTokens(&children[idx])
+		}
 	}
 	return totalGen
 }
@@ -1545,8 +1598,6 @@ func RunHeadlessParallelSuite(ctx context.Context, sceneIDs []string, opts Suite
 		metricsMatched := isLocal && (explicitMetrics || (hasTel && tel.SuiteMetricsMatched))
 		childInfo[i].isLocal = isLocal
 		childInfo[i].metricsMatched = metricsMatched
-		childInfo[i].promptParentOwned = metricsMatched
-		childInfo[i].genParentOwned = metricsMatched
 		childInfo[i].wallS = wallS
 		if isLocal {
 			localCount++
@@ -1589,6 +1640,28 @@ func RunHeadlessParallelSuite(ctx context.Context, sceneIDs []string, opts Suite
 	parentAfterEffID := ""
 	if metricsAfter.OK {
 		parentAfterEffID = runner.NormalizeMetricsSourceID(metricsAfter.EffectiveSourceID)
+	}
+	parentEffectiveID := ""
+	if parentBeforeEffID != "" && parentAfterEffID != "" {
+		if parentBeforeEffID == parentAfterEffID {
+			parentEffectiveID = parentBeforeEffID
+		}
+	} else if parentBeforeEffID != "" {
+		parentEffectiveID = parentBeforeEffID
+	} else if parentAfterEffID != "" {
+		parentEffectiveID = parentAfterEffID
+	}
+	// Exact-matched children (SuiteMetricsMatched=true) are parent-owned ONLY for the counter
+	// families that parent actually observed. For any missing parent family, they retain the
+	// parent's configured/effective source identity so their direct reservations and wall-time
+	// shares carry into overlapping alias-converged clusters on the same exporter.
+	for i := range childInfo {
+		if childInfo[i].metricsMatched {
+			childInfo[i].promptParentOwned = parentPromptOK
+			childInfo[i].genParentOwned = parentGenOK
+			childInfo[i].matchedSourceID = suiteMetricsSourceID
+			childInfo[i].matchedEffectiveID = parentEffectiveID
+		}
 	}
 	if parentBeforeEffID != "" && parentBeforeEffID == parentAfterEffID && (parentPromptOK || parentGenOK) {
 		var convergedIndices []int
