@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -748,8 +750,14 @@ func TestEvalRunFailsFastOnUntouchedStarterForNonStarterHarnesses(t *testing.T) 
 			if err := task.CopyStarter(workDir); err != nil {
 				t.Fatalf("CopyStarter: %v", err)
 			}
-			// Simulate an agent creating a scratch file without editing starter files.
-			if err := os.WriteFile(filepath.Join(workDir, "src", "unused.js"), []byte("export const scratch = 1;\n"), 0o644); err != nil {
+			// Simulate an agent leaving harness/runner scratch files without editing or adding scene inputs.
+			if err := os.WriteFile(filepath.Join(workDir, "CLAUDE.md"), []byte("# scratch notes\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(filepath.Join(workDir, ".qwen"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(workDir, ".qwen", "scratch.json"), []byte(`{"note":true}`), 0o644); err != nil {
 				t.Fatal(err)
 			}
 			if err := store.SaveMeta(runDir, runstore.RunMeta{
@@ -1230,6 +1238,238 @@ func TestStarterUnmodifiedWithScrubbedRelativeQwenHome(t *testing.T) {
 		}
 		if _, serr := os.Stat(installMarker); !errors.Is(serr, os.ErrNotExist) {
 			t.Fatalf("EvalScene(legacy-space) executed install despite starter_unmodified=true (stat err=%v)", serr)
+		}
+	})
+}
+
+func TestFix47StarterGateNewlyAddedSceneFiles(t *testing.T) {
+	t.Run("additive first-party file src/rain.mjs passes starter gate in checkStarterSceneUnmodified, Check, and Run", func(t *testing.T) {
+		tasksRoot := t.TempDir()
+		taskID := "custom-additive-rain"
+		taskDir := filepath.Join(tasksRoot, taskID)
+		starterDir := filepath.Join(taskDir, "starter")
+		if err := os.MkdirAll(filepath.Join(starterDir, "src"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		railJSON := `{"scene":"custom-additive-rain","duration_s":2,"fps":24,"keys":[{"t":0,"pos":[0,1,3],"target":[0,1,0],"vfov":50},{"t":2,"pos":[0,1,3],"target":[0,1,0],"vfov":50}]}`
+		taskJSON := `{"id":"custom-additive-rain","title":"Additive Rain","kind":"scene","suite_version":"2.0","protocol_version":"1.0","starter_dir":"starter","scene":{"tier":"anchored","duration_s":2,"capture":{"width":640,"height":360,"fps":24},"rail":"rail.json","checkpoints_s":[0.5,1.5],"zero_asset":true}}`
+		cfgBody := `{"install":"","build":"","serve":"node serve.mjs --port {port}","port":0,"entry":"/"}`
+		mainJS := "export async function render() {\n  try {\n    const mod = await import('./rain.mjs');\n    return mod.renderRain();\n  } catch {\n    return '<svg></svg>';\n  }\n}\n"
+		indexHTML := "<!doctype html><html><body><script type=\"module\">import { render } from './src/main.js'; render();</script></body></html>\n"
+		if err := os.WriteFile(filepath.Join(taskDir, "task.json"), []byte(taskJSON), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(taskDir, "PROMPT.md"), []byte("Implement procedural rain in src/rain.mjs\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(taskDir, "rail.json"), []byte(railJSON), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(starterDir, "realism.json"), []byte(cfgBody), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(starterDir, "index.html"), []byte(indexHTML), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(starterDir, "src", "main.js"), []byte(mainJS), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		t.Setenv("REALISM_BENCH_TASKS_DIR", tasksRoot)
+		customTask, err := tasks.Load(taskID)
+		if err != nil {
+			t.Fatalf("tasks.Load(%s): %v", taskID, err)
+		}
+
+		// Untouched custom starter -> (true, nil) and Check fails fast with StarterUnmodified=true.
+		untouchedDir := t.TempDir()
+		if err := customTask.CopyStarter(untouchedDir); err != nil {
+			t.Fatalf("CopyStarter(untouched): %v", err)
+		}
+		cfg, cfgFile, cfgRaw, err := loadSceneConfigBounded(untouchedDir)
+		if err != nil {
+			t.Fatalf("loadSceneConfigBounded(untouched): %v", err)
+		}
+		if unmod, err := checkStarterSceneUnmodified(untouchedDir, customTask, cfg.Entry, cfgFile, cfgRaw); err != nil || !unmod {
+			t.Fatalf("untouched custom starter = (%v, %v), want (true, nil)", unmod, err)
+		}
+		untouchedRep, err := Check(context.Background(), untouchedDir, CheckOptions{TaskID: taskID})
+		if err != nil {
+			t.Fatalf("Check(untouched): %v", err)
+		}
+		if !untouchedRep.StarterUnmodified || untouchedRep.Passed {
+			t.Fatalf("Check(untouched) = {StarterUnmodified:%v Passed:%v}, want {true false}", untouchedRep.StarterUnmodified, untouchedRep.Passed)
+		}
+
+		// Submission adds ONLY src/rain.mjs while leaving every starter file byte-identical.
+		store, err := runstore.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		runID, runDir, err := store.NewRunDir(taskID, "qwen", "station/weights")
+		if err != nil {
+			t.Fatal(err)
+		}
+		workDir := filepath.Join(runDir, "workspace")
+		if err := customTask.CopyStarter(workDir); err != nil {
+			t.Fatalf("CopyStarter(submission): %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(workDir, "src", "rain.mjs"), []byte("export function renderRain() { return '<svg><line x1=\"0\" y1=\"0\" x2=\"1\" y2=\"10\"/></svg>'; }\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.SaveMeta(runDir, runstore.RunMeta{
+			ID:              runID,
+			Task:            taskID,
+			SuiteVersion:    customTask.SuiteVersion,
+			TaskVersion:     customTask.TaskVersion,
+			ProtocolVersion: customTask.ProtocolVersion,
+			User:            "test",
+			Harness:         "qwen",
+			Model:           "station/weights",
+			StartedAt:       time.Now().UTC(),
+			EndedAt:         time.Now().UTC(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		cfg, cfgFile, cfgRaw, err = loadSceneConfigBounded(workDir)
+		if err != nil {
+			t.Fatalf("loadSceneConfigBounded(submission): %v", err)
+		}
+		if unmod, err := checkStarterSceneUnmodified(workDir, customTask, cfg.Entry, cfgFile, cfgRaw); err != nil || unmod {
+			t.Fatalf("submission with added src/rain.mjs = (%v, %v), want (false, nil)", unmod, err)
+		}
+
+		// Both Check and Run must proceed past the starter gate (StarterUnmodified == false).
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		chkRep, err := Check(ctx, workDir, CheckOptions{
+			TaskID:  taskID,
+			NoBuild: true,
+		})
+		if err != nil {
+			t.Fatalf("Check(submission): %v", err)
+		}
+		if chkRep.StarterUnmodified {
+			t.Fatalf("Check(submission) set StarterUnmodified=true despite added src/rain.mjs: %+v", chkRep)
+		}
+		runRep, err := Run(ctx, store, runID, Options{})
+		if err != nil {
+			t.Fatalf("Run(submission): %v", err)
+		}
+		if runRep.StarterUnmodified {
+			t.Fatalf("Run(submission) set StarterUnmodified=true despite added src/rain.mjs: %+v", runRep)
+		}
+	})
+
+	t.Run("untouched r-rain-window with runner, build, VCS, harness, OS extras, inactive lmark.json, and empty dir still returns true", func(t *testing.T) {
+		task, err := tasks.Load("r-rain-window")
+		if err != nil {
+			t.Fatalf("tasks.Load(r-rain-window): %v", err)
+		}
+		dir := t.TempDir()
+		if err := task.CopyStarter(dir); err != nil {
+			t.Fatalf("CopyStarter: %v", err)
+		}
+		extraFiles := map[string]string{
+			"PROMPT.md":                   "prompt\n",
+			"rail.json":                   `{"scene":"r-rain-window"}`,
+			"package-lock.json":           `{"lockfileVersion":3}`,
+			"node_modules/foo/index.js":   "export const x = 1;\n",
+			"dist/bundle.js":              "console.log('dist');\n",
+			".git/HEAD":                   "ref: refs/heads/main\n",
+			".qwen/tmp.json":              `{"ok":true}`,
+			".claude/settings.json":       `{"ok":true}`,
+			".env":                        "KEY=val\n",
+			".env.local":                  "KEY=local\n",
+			".DS_Store":                   "os-meta",
+			"src/.DS_Store":               "nested-os-meta",
+			"src/Thumbs.db":               "win-meta",
+			"CLAUDE.md":                   "# claude\n",
+			"AGENTS.md":                   "# agents\n",
+			"lmark.json":                  `{"serve":"node inactive.mjs"}`,
+		}
+		for rel, content := range extraFiles {
+			p := filepath.Join(dir, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.MkdirAll(filepath.Join(dir, "src", "empty"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		cfg, cfgFile, cfgRaw, err := loadSceneConfigBounded(dir)
+		if err != nil {
+			t.Fatalf("loadSceneConfigBounded: %v", err)
+		}
+		unmod, err := checkStarterSceneUnmodified(dir, task, cfg.Entry, cfgFile, cfgRaw)
+		if err != nil || !unmod {
+			t.Fatalf("untouched r-rain-window with excluded extras = (%v, %v), want (true, nil)", unmod, err)
+		}
+	})
+
+	t.Run("newly added symlink or FIFO outside excluded dirs returns false without following or blocking", func(t *testing.T) {
+		task, err := tasks.Load("r-rain-window")
+		if err != nil {
+			t.Fatalf("tasks.Load(r-rain-window): %v", err)
+		}
+
+		// Symlink outside excluded dirs (even dangling/escaping) returns (false, nil) without following.
+		symDir := t.TempDir()
+		if err := task.CopyStarter(symDir); err != nil {
+			t.Fatalf("CopyStarter(symlink): %v", err)
+		}
+		outsideTarget := filepath.Join(t.TempDir(), "nonexistent-outside.js")
+		if err := os.Symlink(outsideTarget, filepath.Join(symDir, "src", "added-link.js")); err != nil {
+			if runtime.GOOS == "windows" {
+				t.Skipf("symlink creation unavailable on windows: %v", err)
+			}
+			t.Fatal(err)
+		}
+		cfg, cfgFile, cfgRaw, err := loadSceneConfigBounded(symDir)
+		if err != nil {
+			t.Fatalf("loadSceneConfigBounded(symlink): %v", err)
+		}
+		if unmod, err := checkStarterSceneUnmodified(symDir, task, cfg.Entry, cfgFile, cfgRaw); err != nil || unmod {
+			t.Fatalf("newly added symlink src/added-link.js = (%v, %v), want (false, nil)", unmod, err)
+		}
+
+		// FIFO outside excluded dirs returns (false, nil) immediately without blocking.
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX FIFO test skipped on windows")
+		}
+		fifoDir := t.TempDir()
+		if err := task.CopyStarter(fifoDir); err != nil {
+			t.Fatalf("CopyStarter(fifo): %v", err)
+		}
+		fifoPath := filepath.Join(fifoDir, "src", "added-fifo.js")
+		if out, err := exec.Command("mkfifo", fifoPath).CombinedOutput(); err != nil {
+			t.Fatalf("mkfifo %s failed: %v (%s)", fifoPath, err, string(out))
+		}
+		cfg, cfgFile, cfgRaw, err = loadSceneConfigBounded(fifoDir)
+		if err != nil {
+			t.Fatalf("loadSceneConfigBounded(fifo): %v", err)
+		}
+		type result struct {
+			unmod bool
+			err   error
+		}
+		ch := make(chan result, 1)
+		go func() {
+			u, e := checkStarterSceneUnmodified(fifoDir, task, cfg.Entry, cfgFile, cfgRaw)
+			ch <- result{unmod: u, err: e}
+		}()
+		select {
+		case res := <-ch:
+			if res.err != nil || res.unmod {
+				t.Fatalf("newly added FIFO src/added-fifo.js = (%v, %v), want (false, nil)", res.unmod, res.err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("checkStarterSceneUnmodified blocked on newly added FIFO src/added-fifo.js")
 		}
 	})
 }

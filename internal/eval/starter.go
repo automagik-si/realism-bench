@@ -47,6 +47,113 @@ func isDefaultStarterExcludedRelPath(rel string) bool {
 	return rel == ".qwen" || strings.HasPrefix(rel, ".qwen/") || rel == ".env" || strings.HasPrefix(rel, ".env.")
 }
 
+// starterWorkspaceSkipDirs lists build, VCS, dependency, benchmark, cache, harness, and IDE
+// directories that must never be descended into when checking whether a workspace contains
+// newly added first-party scene inputs.
+var starterWorkspaceSkipDirs = map[string]bool{
+	// Build/VCS/dependency/benchmark dirs (matching audit.go + bundler caches)
+	".git":           true,
+	"node_modules":   true,
+	"dist":           true,
+	".lmark":         true,
+	".realism-bench": true,
+	".vite":          true,
+	".cache":         true,
+	".parcel-cache":  true,
+	".turbo":         true,
+	".next":          true,
+	// Harness & IDE state dirs
+	".qwen":     true,
+	".claude":   true,
+	".codex":    true,
+	".gemini":   true,
+	".opencode": true,
+	".cursor":   true,
+	".agents":   true,
+	".agent":    true,
+	".aider":    true,
+	".vscode":   true,
+	".idea":     true,
+}
+
+// starterWorkspaceSkipRootFiles lists root-level runner, install, VCS, and harness files
+// that do not count as newly added scene inputs.
+var starterWorkspaceSkipRootFiles = map[string]bool{
+	"PROMPT.md":           true,
+	"rail.json":           true,
+	"package-lock.json":   true,
+	"npm-shrinkwrap.json": true,
+	"yarn.lock":           true,
+	"pnpm-lock.yaml":      true,
+	"bun.lock":            true,
+	"bun.lockb":           true,
+	".gitignore":          true,
+	".gitattributes":      true,
+	".npmrc":              true,
+	"CLAUDE.md":           true,
+	"AGENTS.md":           true,
+	"GEMINI.md":           true,
+	"QWEN.md":             true,
+}
+
+// workspaceHasAddedSceneFile walks cur using pure directory listings and Lstat (never following
+// symlinks and never opening non-directory files, so FIFOs cannot block) to report whether any
+// non-excluded file or special entry exists outside hasStarterFile.
+func workspaceHasAddedSceneFile(cur *os.Root, relDir string, isExcluded func(rel, base string) bool) (bool, error) {
+	df, err := cur.Open(".")
+	if err != nil {
+		return false, err
+	}
+	entries, rerr := df.ReadDir(-1)
+	_ = df.Close()
+	if rerr != nil {
+		return false, rerr
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		rel := name
+		if relDir != "" {
+			rel = relDir + "/" + name
+		}
+		st, err := cur.Lstat(name)
+		if err != nil {
+			return false, err
+		}
+		if st.Mode()&os.ModeSymlink == 0 && st.IsDir() {
+			if starterWorkspaceSkipDirs[name] {
+				continue
+			}
+			subRoot, err := cur.OpenRoot(name)
+			if err != nil {
+				return false, err
+			}
+			subSt, serr := subRoot.Stat(".")
+			if serr != nil {
+				_ = subRoot.Close()
+				return false, serr
+			}
+			if !os.SameFile(st, subSt) {
+				_ = subRoot.Close()
+				return false, fmt.Errorf("workspace directory %q changed during scan", rel)
+			}
+			added, werr := workspaceHasAddedSceneFile(subRoot, rel, isExcluded)
+			_ = subRoot.Close()
+			if werr != nil {
+				return false, werr
+			}
+			if added {
+				return true, nil
+			}
+			continue
+		}
+		if isExcluded(rel, name) {
+			continue
+		}
+		return true, nil
+	}
+	return false, nil
+}
+
 // checkStarterSceneUnmodified reports whether workDir still matches every active starter template
 // file (strictly by CRLF-normalized SHA-256 equality, including index.html), uses the starter's
 // active config file and default index.html entry. When workDir is a saved run's workspace/
@@ -188,6 +295,44 @@ func checkStarterSceneUnmodifiedInRun(runDir, workDir string, task tasks.Task, e
 		if sha256.Sum256(normalizeCRLF(starterBytes)) != sha256.Sum256(normalizeCRLF(workBytes)) {
 			return false, nil
 		}
+	}
+
+	root, err := os.OpenRoot(workDir)
+	if err != nil {
+		return false, fmt.Errorf("open workspace root: %w", err)
+	}
+	defer root.Close()
+
+	hasAdded, err := workspaceHasAddedSceneFile(root, "", func(rel, base string) bool {
+		if hasStarterFile[rel] {
+			return true
+		}
+		if isDefaultStarterExcludedRelPath(rel) {
+			return true
+		}
+		if templateCfgFile != "" && (rel == "realism.json" || rel == "lmark.json") && rel != templateCfgFile {
+			return true
+		}
+		if hasManifest {
+			if manifestHashes[runstore.HashStarterExcludedRelPath(rel)] {
+				return true
+			}
+		} else if legacyExcluded[rel] {
+			return true
+		}
+		if !strings.Contains(rel, "/") && starterWorkspaceSkipRootFiles[rel] {
+			return true
+		}
+		if base == ".DS_Store" || base == "Thumbs.db" {
+			return true
+		}
+		return false
+	})
+	if err != nil {
+		return false, fmt.Errorf("scan workspace for added files: %w", err)
+	}
+	if hasAdded {
+		return false, nil
 	}
 
 	return true, nil
