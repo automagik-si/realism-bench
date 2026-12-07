@@ -8890,7 +8890,8 @@ func TestFix43QwenPerFieldAmbiguityNodeFlagsAndShebangCRLF(t *testing.T) {
 			{name: "script_with_qwen_p_and_y_after_script", args: []string{"/opt/qwen/cli.js", "-p", "hello", "-y"}, requireScript: true, want: nodeArgsValid},
 			{name: "safe_flags_with_eq_v8_flag_before_script", args: []string{"--no-warnings", "--max-old-space-size=512", "/opt/qwen/cli.js", "-o=text", `"$@"`}, requireScript: true, want: nodeArgsValid},
 			{name: "space_separated_v8_max_old_space_rejected_nonexec", args: []string{"--no-warnings", "--max-old-space-size", "512", "/opt/qwen/cli.js", "-o=text", `"$@"`}, requireScript: true, want: nodeArgsNonExec},
-			{name: "input_type_module_rejected_nonexec", args: []string{"--input-type=module", "/opt/qwen/cli.js"}, requireScript: true, want: nodeArgsNonExec},
+			{name: "input_type_module_accepted_valid", args: []string{"--input-type=module", "/opt/qwen/cli.js"}, requireScript: true, want: nodeArgsValid},
+			{name: "input_type_bogus_rejected_nonexec", args: []string{"--input-type=bogus", "/opt/qwen/cli.js"}, requireScript: true, want: nodeArgsNonExec},
 			{name: "double_dash_before_script", args: []string{"--no-warnings", "--", "/opt/qwen/cli.js", "-o=text"}, requireScript: true, want: nodeArgsValid},
 			{name: "double_dash_with_no_script", args: []string{"--no-warnings", "--"}, requireScript: true, want: nodeArgsNonExec},
 			{name: "no_script_repl_rejected", args: []string{"--no-warnings"}, requireScript: true, want: nodeArgsNonExec},
@@ -9493,9 +9494,9 @@ func TestFix44QwenCounterfactualDiagnosticsAndOptionSpellings(t *testing.T) {
 				wantStatus:   qwenLauncherNormal,
 			},
 			{
-				name:         "input_type_module_with_file_exit1_nonexec",
-				nodeArgs:     []string{"--input-type=module", scriptFile},
-				wantExitCode: 1,
+				name:         "input_type_bogus_with_file_exit9_nonexec",
+				nodeArgs:     []string{"--input-type=bogus", scriptFile},
+				wantExitCode: 9,
 				wantMode:     qwenEnvEqualsUnknown,
 				wantStatus:   qwenLauncherNonExec,
 			},
@@ -10163,5 +10164,504 @@ func TestFix45QwenHeapInteractiveMuslShebangAndCommittedAuth(t *testing.T) {
 				t.Fatalf("ResolveQwenActiveEndpoint(diverging OPENAI_BASE_URL) = (%q, %v), want (\"\", false)", ep, ok)
 			}
 		})
+	})
+}
+
+func TestFix46QwenDirectShebangNodeOptionsAndLoaderPreload(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux-only launcher and ELF tests")
+	}
+
+	clearEnv := func(t *testing.T) {
+		t.Helper()
+		for _, kv := range os.Environ() {
+			k, _, _ := strings.Cut(kv, "=")
+			uk := strings.ToUpper(k)
+			if strings.HasPrefix(uk, "QWEN_") || strings.HasPrefix(uk, "OPENAI_") ||
+				strings.HasPrefix(uk, "ANTHROPIC_") || strings.HasPrefix(uk, "GEMINI_") ||
+				strings.HasPrefix(uk, "DASHSCOPE_") || strings.HasPrefix(uk, "D15_") ||
+				uk == "HOME" || uk == "USERPROFILE" || uk == "XDG_CONFIG_HOME" {
+				t.Setenv(k, "")
+			}
+		}
+	}
+
+	setupQwenEnv := func(t *testing.T, binDir, routeURL, pairURL string) (qHome, wsDir string, root *os.Root) {
+		t.Helper()
+		clearEnv(t)
+		homeDir := t.TempDir()
+		qHome = filepath.Join(homeDir, "qwen-home")
+		sysDir := filepath.Join(homeDir, "sys")
+		wsDir = t.TempDir()
+		for _, d := range []string{qHome, sysDir} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		t.Setenv("HOME", homeDir)
+		t.Setenv("QWEN_HOME", qHome)
+		t.Setenv("OPENAI_API_KEY", "dummy-key")
+		t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", filepath.Join(sysDir, "absent-sys.json"))
+		t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", filepath.Join(sysDir, "absent-def.json"))
+		if routeURL != "" {
+			t.Setenv("D15_ROUTE", routeURL)
+		}
+		if pairURL != "" {
+			t.Setenv("D15_PAIR", "west="+pairURL)
+		}
+		var err error
+		root, err = os.OpenRoot(wsDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = root.Close() })
+		return qHome, wsDir, root
+	}
+
+	hostNode, nodeErr := exec.LookPath("node")
+	hasGlibcNode := nodeErr == nil && classifyLinuxELFEqualsMode(hostNode) == qwenEnvEqualsValuePrefix
+
+	t.Run("HIGH 2: runnable direct Node shebang and env -S script operand", func(t *testing.T) {
+		if !hasGlibcNode {
+			t.Skip("glibc host node not available")
+		}
+		dispatchFile := filepath.Join(t.TempDir(), "dispatch.cjs")
+		if err := os.WriteFile(dispatchFile, []byte("console.log('dispatch-ok');\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		launchers := []struct {
+			name   string
+			script string
+		}{
+			{
+				name:   "direct_node_shebang_script_operand",
+				script: fmt.Sprintf("#!%s %s\n// wrapper body\n", hostNode, dispatchFile),
+			},
+			{
+				name:   "env_split_node_script_operand",
+				script: fmt.Sprintf("#!/usr/bin/env -S node %s\n// wrapper body\n", dispatchFile),
+			},
+		}
+
+		wantRoute := "http://127.0.0.1:38461/v1"
+		wantPair := "http://127.0.0.1:38462/v1"
+		for _, tc := range launchers {
+			t.Run(tc.name, func(t *testing.T) {
+				binDir := t.TempDir()
+				if err := os.Symlink(hostNode, filepath.Join(binDir, "node")); err != nil {
+					t.Fatal(err)
+				}
+				qwenPath := filepath.Join(binDir, "qwen")
+				if err := os.WriteFile(qwenPath, []byte(tc.script), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				// Verify direct execution succeeds on Linux.
+				if out, err := exec.Command(qwenPath).CombinedOutput(); err != nil || strings.TrimSpace(string(out)) != "dispatch-ok" {
+					t.Fatalf("exec %s = (%q, %v), want ('dispatch-ok', nil)", tc.name, string(out), err)
+				}
+				mode, status := detectQwenLauncherRuntime(map[string]string{"PATH": binDir + ":/usr/bin:/bin"})
+				if mode != qwenEnvEqualsUnknown || status != qwenLauncherNormal {
+					t.Fatalf("detectQwenLauncherRuntime(%s) = (%v, %v), want (unknown, normal)", tc.name, mode, status)
+				}
+
+				// Ordinary endpoint `${D15_ROUTE}` agrees across counterfactual branches -> resolves locally.
+				qHome, wsDir, root := setupQwenEnv(t, binDir, wantRoute, wantPair)
+				if err := os.WriteFile(filepath.Join(qHome, "settings.json"),
+					[]byte(`{"$version":4,"advanced":{"excludedEnvVars":false},"env":{"OPENAI_BASE_URL":"${D15_ROUTE}"}}`), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				snap, lerr := LoadEffectiveQwenSettingsInRoot(root, wsDir)
+				if lerr != nil || snap.LoadErr != nil || snap.NonExecLauncher {
+					t.Fatalf("ordinary LoadEffectiveQwenSettingsInRoot = (lerr=%v, LoadErr=%v, NonExec=%v)", lerr, snap.LoadErr, snap.NonExecLauncher)
+				}
+				if _, _, ep, ok := ResolveQwenActiveEndpoint("station/weights", snap); !ok || ep != wantRoute {
+					t.Fatalf("ordinary ResolveQwenActiveEndpoint = (%q, %v), want (%q, true)", ep, ok, wantRoute)
+				}
+
+				// glibc-dependent `${D15_PAIR=west}` diverges across counterfactual branches -> fails closed.
+				if err := os.WriteFile(filepath.Join(qHome, "settings.json"),
+					[]byte(`{"$version":4,"advanced":{"excludedEnvVars":false},"env":{"OPENAI_BASE_URL":"${D15_PAIR=west}"}}`), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				snap2, lerr2 := LoadEffectiveQwenSettingsInRoot(root, wsDir)
+				if lerr2 != nil || snap2.LoadErr != nil {
+					t.Fatalf("glibc-dep LoadEffectiveQwenSettingsInRoot = (%v, %v), want nil", lerr2, snap2.LoadErr)
+				}
+				if _, _, ep, ok := ResolveQwenActiveEndpoint("station/weights", snap2); ok || ep != "" {
+					t.Fatalf("glibc-dep ResolveQwenActiveEndpoint = (%q, %v), want (\"\", false)", ep, ok)
+				}
+			})
+		}
+	})
+
+	t.Run("HIGH 3: exact Node v22 option value validation and parity with real host node", func(t *testing.T) {
+		if !hasGlibcNode {
+			t.Skip("glibc host node not available")
+		}
+		scriptFile := filepath.Join(t.TempDir(), "entry.js")
+		if err := os.WriteFile(scriptFile, []byte("console.log('opt-ok');\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		cases := []struct {
+			name         string
+			nodeArgs     []string
+			wantExitCode int
+			wantStatus   qwenNodeArgsStatus
+		}{
+			{name: "title_eq_empty_exit9", nodeArgs: []string{"--title=", scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+			{name: "title_space_empty_valid", nodeArgs: []string{"--title", "", scriptFile}, wantExitCode: 0, wantStatus: nodeArgsValid},
+			{name: "title_eq_value_valid", nodeArgs: []string{"--title=Qwen Code", scriptFile}, wantExitCode: 0, wantStatus: nodeArgsValid},
+			{name: "pct_eq_101_exit9", nodeArgs: []string{"--max-old-space-size-percentage=101", scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+			{name: "pct_space_101_exit9", nodeArgs: []string{"--max-old-space-size-percentage", "101", scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+			{name: "pct_eq_0_exit9", nodeArgs: []string{"--max-old-space-size-percentage=0", scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+			{name: "pct_eq_neg1_exit9", nodeArgs: []string{"--max-old-space-size-percentage=-1", scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+			{name: "pct_eq_50_valid", nodeArgs: []string{"--max-old-space-size-percentage=50", scriptFile}, wantExitCode: 0, wantStatus: nodeArgsValid},
+			{name: "pct_eq_100_valid", nodeArgs: []string{"--max-old-space-size-percentage=100", scriptFile}, wantExitCode: 0, wantStatus: nodeArgsValid},
+			{name: "pct_space_empty_valid", nodeArgs: []string{"--max-old-space-size-percentage", "", scriptFile}, wantExitCode: 0, wantStatus: nodeArgsValid},
+			{name: "pct_eq_empty_exit9", nodeArgs: []string{"--max-old-space-size-percentage=", scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+			{name: "pct_eq_nan_opaque", nodeArgs: []string{"--max-old-space-size-percentage=NaN", scriptFile}, wantExitCode: 0, wantStatus: nodeArgsOpaque},
+			{name: "disable_proto_eq_typo_exit12", nodeArgs: []string{"--disable-proto=typo", scriptFile}, wantExitCode: 12, wantStatus: nodeArgsNonExec},
+			{name: "disable_proto_space_typo_exit12", nodeArgs: []string{"--disable-proto", "typo", scriptFile}, wantExitCode: 12, wantStatus: nodeArgsNonExec},
+			{name: "disable_proto_eq_throw_valid", nodeArgs: []string{"--disable-proto=throw", scriptFile}, wantExitCode: 0, wantStatus: nodeArgsValid},
+			{name: "disable_proto_eq_delete_valid", nodeArgs: []string{"--disable-proto=delete", scriptFile}, wantExitCode: 0, wantStatus: nodeArgsValid},
+			{name: "disable_proto_space_empty_valid", nodeArgs: []string{"--disable-proto", "", scriptFile}, wantExitCode: 0, wantStatus: nodeArgsValid},
+			{name: "dns_order_bogus_exit1", nodeArgs: []string{"--dns-result-order=bogus", scriptFile}, wantExitCode: 1, wantStatus: nodeArgsNonExec},
+			{name: "dns_order_ipv4first_valid", nodeArgs: []string{"--dns-result-order=ipv4first", scriptFile}, wantExitCode: 0, wantStatus: nodeArgsValid},
+			{name: "unhandled_rejections_bogus_exit9", nodeArgs: []string{"--unhandled-rejections=bogus", scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+			{name: "unhandled_rejections_strict_valid", nodeArgs: []string{"--unhandled-rejections=strict", scriptFile}, wantExitCode: 0, wantStatus: nodeArgsValid},
+			{name: "use_largepages_bogus_exit9", nodeArgs: []string{"--use-largepages=bogus", scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+			{name: "use_largepages_space_empty_exit9", nodeArgs: []string{"--use-largepages", "", scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+			{name: "use_largepages_off_valid", nodeArgs: []string{"--use-largepages=off", scriptFile}, wantExitCode: 0, wantStatus: nodeArgsValid},
+			{name: "experimental_default_type_bogus_exit9", nodeArgs: []string{"--experimental-default-type=bogus", scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+			{name: "experimental_default_type_commonjs_valid", nodeArgs: []string{"--experimental-default-type=commonjs", scriptFile}, wantExitCode: 0, wantStatus: nodeArgsValid},
+			{name: "inspect_eq_empty_exit9", nodeArgs: []string{"--inspect=", scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+			{name: "inspect_brk_eq_empty_exit9", nodeArgs: []string{"--inspect-brk=", scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+			{name: "inspect_wait_eq_empty_exit9", nodeArgs: []string{"--inspect-wait=", scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+			{name: "trace_require_module_bogus_exit9", nodeArgs: []string{"--trace-require-module=bogus", scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+			{name: "trace_require_module_all_valid", nodeArgs: []string{"--trace-require-module=all", scriptFile}, wantExitCode: 0, wantStatus: nodeArgsValid},
+			{name: "inspect_publish_uid_bogus_exit9", nodeArgs: []string{"--inspect-publish-uid=bogus", scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+			{name: "inspect_publish_uid_stderr_http_valid", nodeArgs: []string{"--inspect-publish-uid=stderr,http", scriptFile}, wantExitCode: 0, wantStatus: nodeArgsValid},
+			{name: "input_type_module_valid", nodeArgs: []string{"--input-type=module", scriptFile}, wantExitCode: 0, wantStatus: nodeArgsValid},
+			{name: "input_type_bogus_exit9", nodeArgs: []string{"--input-type=bogus", scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+			{name: "input_type_eq_empty_exit9", nodeArgs: []string{"--input-type=", scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+			{name: "input_type_space_empty_opaque", nodeArgs: []string{"--input-type", "", scriptFile}, wantExitCode: 0, wantStatus: nodeArgsOpaque},
+			{name: "short_C_eq_exit9", nodeArgs: []string{"-C=node", scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+			{name: "short_C_space_valid", nodeArgs: []string{"-C", "node", scriptFile}, wantExitCode: 0, wantStatus: nodeArgsValid},
+			{name: "short_i_eq_exit9", nodeArgs: []string{"-i=true", scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				cmd := exec.Command(hostNode, tc.nodeArgs...)
+				out, runErr := cmd.CombinedOutput()
+				gotExit := 0
+				if runErr != nil {
+					var ee *exec.ExitError
+					if !errors.As(runErr, &ee) {
+						t.Fatalf("exec node %v failed: %v", tc.nodeArgs, runErr)
+					}
+					gotExit = ee.ExitCode()
+				}
+				if gotExit != tc.wantExitCode {
+					t.Fatalf("real node %v exit=%d (out=%q), want %d", tc.nodeArgs, gotExit, string(out), tc.wantExitCode)
+				}
+				if got := validateNodeLauncherArgs(tc.nodeArgs, true); got != tc.wantStatus {
+					t.Fatalf("validateNodeLauncherArgs(%v, true) = %v, want %v", tc.nodeArgs, got, tc.wantStatus)
+				}
+			})
+		}
+
+		// Direct Node shebang ending in `--title=` exits 9 and must be classified non-exec.
+		t.Run("direct_shebang_title_eq_empty_nonexec", func(t *testing.T) {
+			d := t.TempDir()
+			qwenBin := filepath.Join(d, "qwen")
+			if err := os.WriteFile(qwenBin, []byte(fmt.Sprintf("#!%s --title=\nconsole.log('no');\n", hostNode)), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command(qwenBin)
+			out, runErr := cmd.CombinedOutput()
+			var ee *exec.ExitError
+			if !errors.As(runErr, &ee) || ee.ExitCode() != 9 {
+				t.Fatalf("real shebang --title= = (%q, %v), want exit 9", string(out), runErr)
+			}
+			mode, status := detectQwenLauncherRuntime(map[string]string{"PATH": d + ":/usr/bin:/bin"})
+			if mode != qwenEnvEqualsUnknown || status != qwenLauncherNonExec {
+				t.Fatalf("detectQwenLauncherRuntime(shebang --title=) = (%v, %v), want (unknown, nonexec)", mode, status)
+			}
+		})
+
+		// Removed failure-trap options must fail safely as nodeArgsOpaque (not nodeArgsValid).
+		for _, opt := range []string{
+			"--enable-fips", "--force-fips",
+			"--cpu-prof-dir=/tmp", "--heap-prof-dir=/tmp",
+			"--heapsnapshot-signal=BOGUS", "--snapshot-blob=/nonexistent",
+			"--secure-heap=1", "--secure-heap-min=1",
+			"--allow-fs-read=/tmp", "--allow-fs-write=/tmp",
+		} {
+			if got := validateNodeLauncherArgs([]string{opt, scriptFile}, true); got != nodeArgsOpaque {
+				t.Fatalf("validateNodeLauncherArgs([%q, script], true) = %v, want nodeArgsOpaque", opt, got)
+			}
+		}
+	})
+
+	t.Run("HIGH 4: underscore-to-hyphen normalization on long Node options", func(t *testing.T) {
+		if !hasGlibcNode {
+			t.Skip("glibc host node not available")
+		}
+		scriptFile := filepath.Join(t.TempDir(), "entry.js")
+		if err := os.WriteFile(scriptFile, []byte("console.log('us-ok');\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		cases := []struct {
+			name         string
+			nodeArgs     []string
+			wantExitCode int
+			wantMode     qwenProcessEnvEqualsMode
+			wantStatus   qwenLauncherStatus
+		}{
+			{name: "max_old_space_abc_nonexec", nodeArgs: []string{"--max_old_space_size=abc", scriptFile}, wantExitCode: 9, wantMode: qwenEnvEqualsUnknown, wantStatus: qwenLauncherNonExec},
+			{name: "max_old_space_512_glibc", nodeArgs: []string{"--max_old_space_size=512", scriptFile}, wantExitCode: 0, wantMode: qwenEnvEqualsValuePrefix, wantStatus: qwenLauncherNormal},
+			{name: "max_old_space_empty_glibc", nodeArgs: []string{"--max_old_space_size=", scriptFile}, wantExitCode: 0, wantMode: qwenEnvEqualsValuePrefix, wantStatus: qwenLauncherNormal},
+			{name: "max_old_space_space_512_nonexec", nodeArgs: []string{"--max_old_space_size", "512", scriptFile}, wantExitCode: 9, wantMode: qwenEnvEqualsUnknown, wantStatus: qwenLauncherNonExec},
+			{name: "max_semi_space_abc_nonexec", nodeArgs: []string{"--max_semi_space_size=abc", scriptFile}, wantExitCode: 9, wantMode: qwenEnvEqualsUnknown, wantStatus: qwenLauncherNonExec},
+			{name: "max_semi_space_16_glibc", nodeArgs: []string{"--max_semi_space_size=16", scriptFile}, wantExitCode: 0, wantMode: qwenEnvEqualsValuePrefix, wantStatus: qwenLauncherNormal},
+			{name: "max_old_space_pct_101_nonexec", nodeArgs: []string{"--max_old_space_size_percentage=101", scriptFile}, wantExitCode: 9, wantMode: qwenEnvEqualsUnknown, wantStatus: qwenLauncherNonExec},
+			{name: "disable_proto_typo_nonexec", nodeArgs: []string{"--disable_proto=typo", scriptFile}, wantExitCode: 12, wantMode: qwenEnvEqualsUnknown, wantStatus: qwenLauncherNonExec},
+			{name: "v8_options_underscore_nonexec", nodeArgs: []string{"--v8_options", scriptFile}, wantExitCode: 0, wantMode: qwenEnvEqualsUnknown, wantStatus: qwenLauncherNonExec},
+		}
+
+		wantPair := "http://127.0.0.1:38464/v1"
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				cmd := exec.Command(hostNode, tc.nodeArgs...)
+				out, runErr := cmd.CombinedOutput()
+				gotExit := 0
+				if runErr != nil {
+					var ee *exec.ExitError
+					if !errors.As(runErr, &ee) {
+						t.Fatalf("exec node %v failed: %v", tc.nodeArgs, runErr)
+					}
+					gotExit = ee.ExitCode()
+				}
+				if gotExit != tc.wantExitCode {
+					t.Fatalf("real node %v exit=%d (out=%q), want %d", tc.nodeArgs, gotExit, string(out), tc.wantExitCode)
+				}
+				binDir := t.TempDir()
+				var parts []string
+				parts = append(parts, fmt.Sprintf("%q", hostNode))
+				for _, a := range tc.nodeArgs {
+					parts = append(parts, fmt.Sprintf("'%s'", a))
+				}
+				script := "#!/bin/sh\nexec " + strings.Join(parts, " ") + " \"$@\"\n"
+				if err := os.WriteFile(filepath.Join(binDir, "qwen"), []byte(script), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				mode, status := detectQwenLauncherRuntime(map[string]string{"PATH": binDir + ":/usr/bin:/bin"})
+				if mode != tc.wantMode || status != tc.wantStatus {
+					t.Fatalf("detectQwenLauncherRuntime(%s) = (%v, %v), want (%v, %v)", tc.name, mode, status, tc.wantMode, tc.wantStatus)
+				}
+				if tc.wantMode == qwenEnvEqualsValuePrefix {
+					qHome, wsDir, root := setupQwenEnv(t, binDir, "", wantPair)
+					if err := os.WriteFile(filepath.Join(qHome, "settings.json"),
+						[]byte(`{"$version":4,"advanced":{"excludedEnvVars":false},"env":{"OPENAI_BASE_URL":"${D15_PAIR=west}"}}`), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					snap, lerr := LoadEffectiveQwenSettingsInRoot(root, wsDir)
+					if lerr != nil || snap.LoadErr != nil {
+						t.Fatalf("LoadEffectiveQwenSettingsInRoot = (%v, %v)", lerr, snap.LoadErr)
+					}
+					if _, _, ep, ok := ResolveQwenActiveEndpoint("station/weights", snap); !ok || ep != wantPair {
+						t.Fatalf("ResolveQwenActiveEndpoint(%s) = (%q, %v), want (%q, true)", tc.name, ep, ok, wantPair)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("HIGH 5: Node-native vs V8 boolean assignments and terminal option assignments", func(t *testing.T) {
+		if !hasGlibcNode {
+			t.Skip("glibc host node not available")
+		}
+		scriptFile := filepath.Join(t.TempDir(), "entry.js")
+		if err := os.WriteFile(scriptFile, []byte("console.log('bool-ok');\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		cases := []struct {
+			name         string
+			flag         string
+			wantExitCode int
+			wantMode     qwenProcessEnvEqualsMode
+			wantStatus   qwenLauncherStatus
+		}{
+			{name: "interactive_eq_true_glibc", flag: "--interactive=true", wantExitCode: 0, wantMode: qwenEnvEqualsValuePrefix, wantStatus: qwenLauncherNormal},
+			{name: "interactive_eq_false_glibc", flag: "--interactive=false", wantExitCode: 0, wantMode: qwenEnvEqualsValuePrefix, wantStatus: qwenLauncherNormal},
+			{name: "interactive_eq_empty_glibc", flag: "--interactive=", wantExitCode: 0, wantMode: qwenEnvEqualsValuePrefix, wantStatus: qwenLauncherNormal},
+			{name: "no_warnings_eq_true_glibc", flag: "--no-warnings=true", wantExitCode: 0, wantMode: qwenEnvEqualsValuePrefix, wantStatus: qwenLauncherNormal},
+			{name: "no_warnings_eq_false_glibc", flag: "--no-warnings=false", wantExitCode: 0, wantMode: qwenEnvEqualsValuePrefix, wantStatus: qwenLauncherNormal},
+			{name: "no_warnings_underscore_eq_true_glibc", flag: "--no_warnings=true", wantExitCode: 0, wantMode: qwenEnvEqualsValuePrefix, wantStatus: qwenLauncherNormal},
+			{name: "expose_gc_bare_glibc", flag: "--expose-gc", wantExitCode: 0, wantMode: qwenEnvEqualsValuePrefix, wantStatus: qwenLauncherNormal},
+			{name: "expose_gc_underscore_bare_glibc", flag: "--expose_gc", wantExitCode: 0, wantMode: qwenEnvEqualsValuePrefix, wantStatus: qwenLauncherNormal},
+			{name: "expose_gc_eq_true_nonexec", flag: "--expose-gc=true", wantExitCode: 9, wantMode: qwenEnvEqualsUnknown, wantStatus: qwenLauncherNonExec},
+			{name: "expose_gc_underscore_eq_true_nonexec", flag: "--expose_gc=true", wantExitCode: 9, wantMode: qwenEnvEqualsUnknown, wantStatus: qwenLauncherNonExec},
+			{name: "jitless_eq_true_nonexec", flag: "--jitless=true", wantExitCode: 9, wantMode: qwenEnvEqualsUnknown, wantStatus: qwenLauncherNonExec},
+			{name: "expose_gc_eq_empty_nonexec", flag: "--expose-gc=", wantExitCode: 9, wantMode: qwenEnvEqualsUnknown, wantStatus: qwenLauncherNonExec},
+			{name: "version_eq_false_nonexec", flag: "--version=false", wantExitCode: 0, wantMode: qwenEnvEqualsUnknown, wantStatus: qwenLauncherNonExec},
+			{name: "help_eq_false_nonexec", flag: "--help=false", wantExitCode: 0, wantMode: qwenEnvEqualsUnknown, wantStatus: qwenLauncherNonExec},
+			{name: "check_eq_false_nonexec", flag: "--check=false", wantExitCode: 0, wantMode: qwenEnvEqualsUnknown, wantStatus: qwenLauncherNonExec},
+		}
+
+		wantPair := "http://127.0.0.1:38465/v1"
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				cmd := exec.Command(hostNode, tc.flag, scriptFile)
+				out, runErr := cmd.CombinedOutput()
+				gotExit := 0
+				if runErr != nil {
+					var ee *exec.ExitError
+					if !errors.As(runErr, &ee) {
+						t.Fatalf("exec node %s failed: %v", tc.flag, runErr)
+					}
+					gotExit = ee.ExitCode()
+				}
+				if gotExit != tc.wantExitCode {
+					t.Fatalf("real node %s exit=%d (out=%q), want %d", tc.flag, gotExit, string(out), tc.wantExitCode)
+				}
+				binDir := t.TempDir()
+				script := fmt.Sprintf("#!/bin/sh\nexec %q '%s' %q \"$@\"\n", hostNode, tc.flag, scriptFile)
+				if err := os.WriteFile(filepath.Join(binDir, "qwen"), []byte(script), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				mode, status := detectQwenLauncherRuntime(map[string]string{"PATH": binDir + ":/usr/bin:/bin"})
+				if mode != tc.wantMode || status != tc.wantStatus {
+					t.Fatalf("detectQwenLauncherRuntime(%s) = (%v, %v), want (%v, %v)", tc.name, mode, status, tc.wantMode, tc.wantStatus)
+				}
+				if tc.wantMode == qwenEnvEqualsValuePrefix {
+					qHome, wsDir, root := setupQwenEnv(t, binDir, "", wantPair)
+					if err := os.WriteFile(filepath.Join(qHome, "settings.json"),
+						[]byte(`{"$version":4,"advanced":{"excludedEnvVars":false},"env":{"OPENAI_BASE_URL":"${D15_PAIR=west}"}}`), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					snap, lerr := LoadEffectiveQwenSettingsInRoot(root, wsDir)
+					if lerr != nil || snap.LoadErr != nil {
+						t.Fatalf("LoadEffectiveQwenSettingsInRoot = (%v, %v)", lerr, snap.LoadErr)
+					}
+					if _, _, ep, ok := ResolveQwenActiveEndpoint("station/weights", snap); !ok || ep != wantPair {
+						t.Fatalf("ResolveQwenActiveEndpoint(%s) = (%q, %v), want (%q, true)", tc.name, ep, ok, wantPair)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("HIGH 6: continue scanning loader options past --preload and --audit", func(t *testing.T) {
+		muslDir := t.TempDir()
+		ldMusl := filepath.Join(muslDir, "ld-musl-x86_64.so.1")
+		writeMinimalELF64HeaderOnly(t, ldMusl, elf.ET_DYN)
+		muslNode := filepath.Join(muslDir, "node")
+		writeMinimalELF64WithInterp(t, muslNode, "/lib/ld-musl-x86_64.so.1")
+
+		glibcDir := t.TempDir()
+		ldLinux := "/lib64/ld-linux-x86-64.so.2"
+		if _, err := os.Stat(ldLinux); err != nil {
+			ldLinux = filepath.Join(glibcDir, "ld-linux-x86-64.so.2")
+			writeMinimalELF64HeaderOnly(t, ldLinux, elf.ET_DYN)
+		}
+		glibcNode := filepath.Join(glibcDir, "node")
+		writeMinimalELF64WithInterp(t, glibcNode, "/lib64/ld-linux-x86-64.so.2")
+
+		cases := []struct {
+			name       string
+			script     string
+			wantMode   qwenProcessEnvEqualsMode
+			wantStatus qwenLauncherStatus
+		}{
+			{
+				name:       "glibc_preload_empty_then_list_nonexec",
+				script:     fmt.Sprintf("#!/bin/sh\nexec %q --preload '' --list %q /opt/qwen/cli.js \"$@\"\n", ldLinux, glibcNode),
+				wantMode:   qwenEnvEqualsUnknown,
+				wantStatus: qwenLauncherNonExec,
+			},
+			{
+				name:       "glibc_preload_so_then_list_nonexec",
+				script:     fmt.Sprintf("#!/bin/sh\nexec %q --preload /lib/x.so --list %q /opt/qwen/cli.js \"$@\"\n", ldLinux, glibcNode),
+				wantMode:   qwenEnvEqualsUnknown,
+				wantStatus: qwenLauncherNonExec,
+			},
+			{
+				name:       "glibc_audit_empty_then_list_nonexec",
+				script:     fmt.Sprintf("#!/bin/sh\nexec %q --audit '' --list %q /opt/qwen/cli.js \"$@\"\n", ldLinux, glibcNode),
+				wantMode:   qwenEnvEqualsUnknown,
+				wantStatus: qwenLauncherNonExec,
+			},
+			{
+				name:       "glibc_preload_empty_valid_glibc",
+				script:     fmt.Sprintf("#!/bin/sh\nexec %q --preload '' %q /opt/qwen/cli.js \"$@\"\n", ldLinux, glibcNode),
+				wantMode:   qwenEnvEqualsValuePrefix,
+				wantStatus: qwenLauncherNormal,
+			},
+			{
+				name:       "glibc_preload_so_opaque_normal",
+				script:     fmt.Sprintf("#!/bin/sh\nexec %q --preload /lib/x.so %q /opt/qwen/cli.js \"$@\"\n", ldLinux, glibcNode),
+				wantMode:   qwenEnvEqualsUnknown,
+				wantStatus: qwenLauncherNormal,
+			},
+			{
+				name:       "musl_preload_eq_empty_then_inhibit_cache_nonexec",
+				script:     fmt.Sprintf("#!/bin/sh\nexec %q --preload= --inhibit-cache %q /opt/qwen/cli.js \"$@\"\n", ldMusl, muslNode),
+				wantMode:   qwenEnvEqualsUnknown,
+				wantStatus: qwenLauncherNonExec,
+			},
+			{
+				name:       "musl_preload_space_empty_then_inhibit_cache_nonexec",
+				script:     fmt.Sprintf("#!/bin/sh\nexec %q --preload '' --inhibit-cache %q /opt/qwen/cli.js \"$@\"\n", ldMusl, muslNode),
+				wantMode:   qwenEnvEqualsUnknown,
+				wantStatus: qwenLauncherNonExec,
+			},
+			{
+				name:       "musl_preload_eq_so_then_inhibit_cache_nonexec",
+				script:     fmt.Sprintf("#!/bin/sh\nexec %q --preload=/lib/x.so --inhibit-cache %q /opt/qwen/cli.js \"$@\"\n", ldMusl, muslNode),
+				wantMode:   qwenEnvEqualsUnknown,
+				wantStatus: qwenLauncherNonExec,
+			},
+			{
+				name:       "musl_preload_eq_empty_valid_musl",
+				script:     fmt.Sprintf("#!/bin/sh\nexec %q --preload= %q /opt/qwen/cli.js \"$@\"\n", ldMusl, muslNode),
+				wantMode:   qwenEnvEqualsReject,
+				wantStatus: qwenLauncherNormal,
+			},
+		}
+
+		wantPair := "http://127.0.0.1:38466/v1"
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				binDir := t.TempDir()
+				if err := os.WriteFile(filepath.Join(binDir, "qwen"), []byte(tc.script), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				mode, status := detectQwenLauncherRuntime(map[string]string{"PATH": binDir + ":/usr/bin:/bin"})
+				if mode != tc.wantMode || status != tc.wantStatus {
+					t.Fatalf("detectQwenLauncherRuntime(%s) = (%v, %v), want (%v, %v)", tc.name, mode, status, tc.wantMode, tc.wantStatus)
+				}
+				if tc.name == "glibc_preload_empty_valid_glibc" {
+					qHome, wsDir, root := setupQwenEnv(t, binDir, "", wantPair)
+					if err := os.WriteFile(filepath.Join(qHome, "settings.json"),
+						[]byte(`{"$version":4,"advanced":{"excludedEnvVars":false},"env":{"OPENAI_BASE_URL":"${D15_PAIR=west}"}}`), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					snap, lerr := LoadEffectiveQwenSettingsInRoot(root, wsDir)
+					if lerr != nil || snap.LoadErr != nil {
+						t.Fatalf("LoadEffectiveQwenSettingsInRoot = (%v, %v)", lerr, snap.LoadErr)
+					}
+					if _, _, ep, ok := ResolveQwenActiveEndpoint("station/weights", snap); !ok || ep != wantPair {
+						t.Fatalf("ResolveQwenActiveEndpoint = (%q, %v), want (%q, true)", ep, ok, wantPair)
+					}
+				}
+			})
+		}
 	})
 }

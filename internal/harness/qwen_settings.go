@@ -2906,93 +2906,105 @@ func parseStrictEnvShebangTarget(rest string) (prog string, trailing []string, s
 	return rest, nil, envShebangValid
 }
 
-// Known safe Node v22 0-arg execution options (never terminal diagnostic, preload, eval, or REPL).
-var qwenSafeNodeZeroArgOpts = map[string]bool{
-	"--no-warnings":                           true,
-	"--enable-source-maps":                    true,
-	"--no-deprecation":                        true,
-	"--throw-deprecation":                     true,
-	"--pending-deprecation":                   true,
-	"--trace-deprecation":                     true,
-	"--trace-warnings":                        true,
-	"--preserve-symlinks":                     true,
-	"--preserve-symlinks-main":                true,
-	"--expose-gc":                             true,
-	"--no-addons":                             true,
-	"--no-global-search-paths":                true,
-	"--disallow-code-generation-from-strings": true,
-	"--experimental-strip-types":              true,
-	"--no-experimental-strip-types":           true,
-	"--experimental-transform-types":          true,
-	"--experimental-vm-modules":               true,
-	"--no-experimental-detect-module":         true,
-	"--no-experimental-require-module":        true,
-	"--no-experimental-fetch":                 true,
-	"--no-experimental-sqlite":                true,
-	"--no-experimental-websocket":             true,
-	"--experimental-addon-modules":            true,
-	"--experimental-async-context-frame":      true,
-	"--use-bundled-ca":                        true,
-	"--use-openssl-ca":                        true,
-	"--use-system-ca":                         true,
-	"--use-env-proxy":                         true,
-	"--openssl-legacy-provider":               true,
-	"--openssl-shared-config":                 true,
-	"--enable-fips":                           true,
-	"--force-fips":                            true,
-	"--tls-min-v1.0":                          true,
-	"--tls-min-v1.1":                          true,
-	"--tls-min-v1.2":                          true,
-	"--tls-min-v1.3":                          true,
-	"--tls-max-v1.2":                          true,
-	"--tls-max-v1.3":                          true,
-	"--insecure-http-parser":                  true,
-	"--jitless":                               true,
-	"--huge-max-old-generation-size":          true,
-	"--zero-fill-buffers":                     true,
-	"--abort-on-uncaught-exception":           true,
-	"--disable-sigusr1":                       true,
-	"--disable-wasm-trap-handler":             true,
-	"--enable-network-family-autoselection":   true,
-	"--no-network-family-autoselection":       true,
-	"--frozen-intrinsics":                     true,
-	"--cpu-prof":                              true,
-	"--heap-prof":                             true,
-	"--prof":                                  true,
-	"--report-compact":                        true,
-	"--report-exclude-env":                    true,
-	"--report-exclude-network":                true,
-	"--report-on-fatalerror":                  true,
-	"--report-on-signal":                      true,
-	"--report-uncaught-exception":             true,
-	"--allow-addons":                          true,
-	"--allow-child-process":                   true,
-	"--allow-wasi":                            true,
-	"--allow-worker":                          true,
-	"--permission":                            true,
-	"--experimental-permission":               true,
-	"--entry-url":                             true,
-	"--trace-sync-io":                         true,
-	"--trace-tls":                             true,
-	"--trace-uncaught":                        true,
-	"--track-heap-objects":                    true,
-	"--no-force-async-hooks-checks":           true,
-	"--no-extra-info-on-fatal-exception":      true,
-	"--no-experimental-global-navigator":      true,
-	"--no-experimental-repl-await":            true,
-	"-i":                                      true,
-	"--interactive":                           true,
+// normalizeLongNodeOpt folds V8/Node v22 long-option underscore aliases (`--max_old_space_size`)
+// to their canonical hyphenated spelling (`--max-old-space-size`). Short single-dash options are
+// returned unchanged.
+func normalizeLongNodeOpt(opt string) string {
+	if strings.HasPrefix(opt, "--") {
+		return "--" + strings.ReplaceAll(opt[2:], "_", "-")
+	}
+	return opt
 }
 
-// Known safe Node v22 options that accept either bare form or =value without consuming next arg.
+// Known safe Node v22 native long boolean options that accept both bare `--flag`
+// and `--flag=<anything>` (and underscore aliases).
+var qwenSafeNodeLongBoolOpts = map[string]bool{
+	"--no-warnings":                        true,
+	"--enable-source-maps":                 true,
+	"--no-deprecation":                     true,
+	"--throw-deprecation":                  true,
+	"--pending-deprecation":                true,
+	"--trace-deprecation":                  true,
+	"--trace-warnings":                     true,
+	"--preserve-symlinks":                  true,
+	"--preserve-symlinks-main":             true,
+	"--no-addons":                          true,
+	"--no-global-search-paths":             true,
+	"--experimental-strip-types":           true,
+	"--no-experimental-strip-types":        true,
+	"--experimental-transform-types":       true,
+	"--experimental-vm-modules":            true,
+	"--no-experimental-detect-module":      true,
+	"--no-experimental-require-module":     true,
+	"--no-experimental-fetch":              true,
+	"--no-experimental-sqlite":             true,
+	"--no-experimental-websocket":          true,
+	"--experimental-addon-modules":         true,
+	"--experimental-async-context-frame":   true,
+	"--use-bundled-ca":                     true,
+	"--use-openssl-ca":                     true,
+	"--use-system-ca":                      true,
+	"--use-env-proxy":                      true,
+	"--openssl-legacy-provider":            true,
+	"--openssl-shared-config":              true,
+	"--tls-min-v1.0":                       true,
+	"--tls-min-v1.1":                       true,
+	"--tls-min-v1.2":                       true,
+	"--tls-min-v1.3":                       true,
+	"--tls-max-v1.2":                       true,
+	"--tls-max-v1.3":                       true,
+	"--insecure-http-parser":               true,
+	"--zero-fill-buffers":                  true,
+	"--disable-sigusr1":                    true,
+	"--disable-wasm-trap-handler":          true,
+	"--enable-network-family-autoselection": true,
+	"--no-network-family-autoselection":    true,
+	"--frozen-intrinsics":                  true,
+	"--cpu-prof":                           true,
+	"--heap-prof":                          true,
+	"--report-compact":                     true,
+	"--report-exclude-env":                 true,
+	"--report-exclude-network":             true,
+	"--report-on-fatalerror":               true,
+	"--report-on-signal":                   true,
+	"--report-uncaught-exception":          true,
+	"--allow-addons":                       true,
+	"--allow-child-process":                true,
+	"--allow-wasi":                         true,
+	"--allow-worker":                       true,
+	"--permission":                         true,
+	"--experimental-permission":            true,
+	"--entry-url":                          true,
+	"--trace-sync-io":                      true,
+	"--trace-tls":                          true,
+	"--trace-uncaught":                     true,
+	"--track-heap-objects":                 true,
+	"--no-force-async-hooks-checks":        true,
+	"--no-extra-info-on-fatal-exception":   true,
+	"--no-experimental-global-navigator":   true,
+	"--no-experimental-repl-await":         true,
+	"--interactive":                        true,
+}
+
+// Known safe Node v22 V8 boolean flags that accept bare form (hyphen or underscore)
+// but reject `=<val>` with exit 9 (`illegal value for flag ... of type bool`).
+var qwenSafeNodeV8BoolOpts = map[string]bool{
+	"--expose-gc":                             true,
+	"--disallow-code-generation-from-strings": true,
+	"--jitless":                               true,
+	"--huge-max-old-generation-size":          true,
+	"--abort-on-uncaught-exception":           true,
+	"--prof":                                  true,
+}
+
+// Known safe Node v22 options that accept either bare form or =non-empty-value without consuming next arg.
 var qwenSafeNodeOptionalEqOpts = map[string]bool{
 	"--inspect":      true,
 	"--inspect-brk":  true,
 	"--inspect-wait": true,
 }
 
-// Known terminal diagnostic or file-incompatible Node v22 options that always terminate
-// or enter non-script mode before executing Qwen.
+// Known terminal diagnostic Node v22 options that always terminate before executing Qwen.
 var qwenNodeNonExecOpts = map[string]bool{
 	"-v":                        true,
 	"--version":                 true,
@@ -3006,7 +3018,6 @@ var qwenNodeNonExecOpts = map[string]bool{
 	"--experimental-sea-config": true,
 	"-c":                        true,
 	"--check":                   true,
-	"--input-type":              true,
 }
 
 // Known safe Node v22 V8 size_t flags that ONLY accept --opt=<val> parsed by V8 TryParseUnsigned
@@ -3050,7 +3061,8 @@ sign:
 	return true
 }
 
-// Known safe Node v22 1-arg execution options (accept either --opt=val or --opt val).
+// Known safe Node v22 1-arg execution options (accept either --opt=val or --opt val,
+// subject to per-option value validation in validateNodeOneArgOptValue).
 var qwenSafeNodeOneArgOpts = map[string]bool{
 	"-C":                                             true,
 	"--conditions":                                   true,
@@ -3068,41 +3080,122 @@ var qwenSafeNodeOneArgOpts = map[string]bool{
 	"--max-old-space-size-percentage":                true,
 	"--v8-pool-size":                                 true,
 	"--diagnostic-dir":                               true,
-	"--cpu-prof-dir":                                 true,
-	"--cpu-prof-interval":                            true,
-	"--cpu-prof-name":                                true,
-	"--heap-prof-dir":                                true,
-	"--heap-prof-interval":                           true,
-	"--heap-prof-name":                               true,
 	"--heapsnapshot-near-heap-limit":                 true,
-	"--heapsnapshot-signal":                          true,
 	"--localstorage-file":                            true,
 	"--report-directory":                             true,
 	"--report-dir":                                   true,
 	"--report-filename":                              true,
 	"--report-signal":                                true,
-	"--secure-heap":                                  true,
-	"--secure-heap-min":                              true,
-	"--snapshot-blob":                                true,
 	"--trace-event-categories":                       true,
 	"--trace-event-file-pattern":                     true,
 	"--trace-require-module":                         true,
 	"--use-largepages":                               true,
 	"--network-family-autoselection-attempt-timeout": true,
-	"--allow-fs-read":                                true,
-	"--allow-fs-write":                               true,
 	"--experimental-default-type":                    true,
+	"--input-type":                                   true,
 	"--inspect-port":                                 true,
 	"--debug-port":                                   true,
 	"--inspect-publish-uid":                          true,
 }
 
+// validateNodeOneArgOptValue enforces Node v22 empty-value, range, and enumeration
+// constraints for recognized 1-arg options in both `--opt=val` (hasEq=true) and
+// `--opt val` (hasEq=false) forms.
+func validateNodeOneArgOptValue(normOpt, val string, hasEq bool) qwenNodeArgsStatus {
+	if hasEq && val == "" {
+		return nodeArgsNonExec
+	}
+	switch normOpt {
+	case "--max-old-space-size-percentage":
+		if !hasEq && val == "" {
+			return nodeArgsValid
+		}
+		trimmed := strings.TrimLeft(val, " \t\n\v\f\r")
+		if strings.ContainsRune(trimmed, '_') {
+			return nodeArgsNonExec
+		}
+		if strings.HasPrefix(strings.ToLower(strings.TrimLeft(trimmed, "+-")), "0x") {
+			return nodeArgsOpaque
+		}
+		f, err := strconv.ParseFloat(trimmed, 64)
+		if err == nil && math.IsNaN(f) {
+			return nodeArgsOpaque
+		}
+		if err == nil && !math.IsInf(f, 0) && f > 0 && f <= 100 {
+			return nodeArgsValid
+		}
+		return nodeArgsNonExec
+	case "--disable-proto":
+		if val == "delete" || val == "throw" || (!hasEq && val == "") {
+			return nodeArgsValid
+		}
+		return nodeArgsNonExec
+	case "--dns-result-order":
+		if val == "ipv4first" || val == "ipv6first" || val == "verbatim" || (!hasEq && val == "") {
+			return nodeArgsValid
+		}
+		return nodeArgsNonExec
+	case "--unhandled-rejections":
+		if val == "strict" || val == "warn" || val == "none" || val == "throw" || val == "warn-with-error-code" || (!hasEq && val == "") {
+			return nodeArgsValid
+		}
+		return nodeArgsNonExec
+	case "--use-largepages":
+		if val == "off" || val == "on" || val == "silent" {
+			return nodeArgsValid
+		}
+		return nodeArgsNonExec
+	case "--experimental-default-type":
+		if val == "module" || val == "commonjs" || (!hasEq && val == "") {
+			return nodeArgsValid
+		}
+		return nodeArgsNonExec
+	case "--input-type":
+		switch val {
+		case "module", "commonjs", "module-typescript", "commonjs-typescript":
+			return nodeArgsValid
+		case "":
+			if !hasEq {
+				return nodeArgsOpaque
+			}
+			return nodeArgsNonExec
+		default:
+			return nodeArgsNonExec
+		}
+	case "--trace-require-module":
+		if val == "all" || val == "no-node-modules" || (!hasEq && val == "") {
+			return nodeArgsValid
+		}
+		return nodeArgsNonExec
+	case "--inspect-publish-uid":
+		if !hasEq && val == "" {
+			return nodeArgsValid
+		}
+		validCount := 0
+		for _, part := range strings.Split(val, ",") {
+			if part == "" {
+				continue
+			}
+			if part != "stderr" && part != "http" {
+				return nodeArgsNonExec
+			}
+			validCount++
+		}
+		if validCount == 0 {
+			return nodeArgsOpaque
+		}
+		return nodeArgsValid
+	default:
+		return nodeArgsValid
+	}
+}
+
 // validateNodeLauncherArgs parses Node CLI options strictly BEFORE the script operand,
-// respecting exact Node v22 option arity and spelling:
+// respecting exact Node v22 option arity, underscore normalization, and value rules:
 //   - nodeArgsValid: every option before the script operand is a known safe execution flag.
-//   - nodeArgsNonExec: proven terminal diagnostic, file-incompatible (--input-type),
-//     rejected space-separated V8 flag (--max-old-space-size <val>), missing value, or
-//     missing script operand (exits or enters REPL before executing Qwen).
+//   - nodeArgsNonExec: proven terminal diagnostic, rejected option spelling or value
+//     (e.g. short flag with `=`, V8 bool with `=`, empty `=`, out-of-range/invalid enum,
+//     space-separated V8 size_t flag), missing value, or missing script operand.
 //   - nodeArgsOpaque: opaque runnable options (e.g. --require, --import, --loader,
 //     --env-file, -e/--eval, or unrecognized flags).
 //
@@ -3147,39 +3240,62 @@ func validateNodeLauncherArgs(args []string, requireScript bool) qwenNodeArgsSta
 		if strings.ContainsAny(opt, " \t\r\v\f\n\x00") {
 			return nodeArgsNonExec
 		}
+		normOpt := normalizeLongNodeOpt(opt)
+		if qwenNodeNonExecOpts[normOpt] {
+			return nodeArgsNonExec
+		}
 		if hasEq {
-			if qwenNodeNonExecOpts[opt] {
+			if !strings.HasPrefix(opt, "--") {
+				// Node v22 rejects `=` on all short single-dash options with exit 9.
 				return nodeArgsNonExec
 			}
-			if qwenSafeNodeEqualsOnlyOpts[opt] {
+			if qwenSafeNodeV8BoolOpts[normOpt] {
+				// V8 boolean flags reject `=<val>` with exit 9 (illegal value of type bool).
+				return nodeArgsNonExec
+			}
+			if qwenSafeNodeLongBoolOpts[normOpt] {
+				i++
+				continue
+			}
+			if qwenSafeNodeEqualsOnlyOpts[normOpt] {
 				if !isValidV8SizeTFlagValue(val) {
 					return nodeArgsNonExec
 				}
 				i++
 				continue
 			}
-			if qwenSafeNodeOneArgOpts[opt] || qwenSafeNodeOptionalEqOpts[opt] {
+			if qwenSafeNodeOptionalEqOpts[normOpt] {
+				if val == "" {
+					return nodeArgsNonExec
+				}
+				i++
+				continue
+			}
+			if qwenSafeNodeOneArgOpts[normOpt] {
+				if st := validateNodeOneArgOptValue(normOpt, val, true); st != nodeArgsValid {
+					return st
+				}
 				i++
 				continue
 			}
 			return nodeArgsOpaque
 		}
-		if qwenNodeNonExecOpts[arg] {
-			return nodeArgsNonExec
-		}
-		if qwenSafeNodeEqualsOnlyOpts[arg] {
+		if qwenSafeNodeEqualsOnlyOpts[normOpt] {
 			return nodeArgsNonExec
 		}
 		if len(arg) > 2 && arg[0] == '-' && arg[1] != '-' && strings.ContainsAny(arg[1:], "vhc") {
 			return nodeArgsNonExec
 		}
-		if qwenSafeNodeZeroArgOpts[arg] || qwenSafeNodeOptionalEqOpts[arg] {
+		if arg == "-i" || qwenSafeNodeLongBoolOpts[normOpt] || qwenSafeNodeV8BoolOpts[normOpt] || qwenSafeNodeOptionalEqOpts[normOpt] {
 			i++
 			continue
 		}
-		if qwenSafeNodeOneArgOpts[arg] {
+		if qwenSafeNodeOneArgOpts[normOpt] {
 			if i+1 >= len(args) {
 				return nodeArgsNonExec
+			}
+			if st := validateNodeOneArgOptValue(normOpt, args[i+1], false); st != nodeArgsValid {
+				return st
 			}
 			i += 2
 			continue
@@ -3196,6 +3312,7 @@ func parseDirectLoaderTarget(args []string, loaderMode qwenProcessEnvEqualsMode)
 	switch loaderMode {
 	case qwenEnvEqualsReject: // musl ld-musl (ldso/dynlink.c)
 		i := 0
+		sawOpaquePreload := false
 		for i < len(args) {
 			arg := args[i]
 			if arg == "--" {
@@ -3205,13 +3322,17 @@ func parseDirectLoaderTarget(args []string, loaderMode qwenProcessEnvEqualsMode)
 			if !strings.HasPrefix(arg, "-") {
 				break
 			}
-			if opt, _, hasEq := strings.Cut(arg, "="); hasEq {
+			if opt, val, hasEq := strings.Cut(arg, "="); hasEq {
 				switch opt {
 				case "--library-path", "--argv0":
 					i++
 					continue
 				case "--preload":
-					return "", nil, loaderArgsOpaque
+					if strings.Trim(val, " \t:") != "" {
+						sawOpaquePreload = true
+					}
+					i++
+					continue
 				default:
 					return "", nil, loaderArgsNonExec
 				}
@@ -3227,7 +3348,11 @@ func parseDirectLoaderTarget(args []string, loaderMode qwenProcessEnvEqualsMode)
 				if i+1 >= len(args) {
 					return "", nil, loaderArgsNonExec
 				}
-				return "", nil, loaderArgsOpaque
+				if strings.Trim(args[i+1], " \t:") != "" {
+					sawOpaquePreload = true
+				}
+				i += 2
+				continue
 			default:
 				// musl ld-musl terminates on --list and rejects every other flag (including
 				// glibc-only options like --inhibit-cache, --verify, etc.) with exit 1.
@@ -3237,10 +3362,14 @@ func parseDirectLoaderTarget(args []string, loaderMode qwenProcessEnvEqualsMode)
 		if i >= len(args) || args[i] == "" {
 			return "", nil, loaderArgsNonExec
 		}
+		if sawOpaquePreload {
+			return "", nil, loaderArgsOpaque
+		}
 		return args[i], args[i+1:], loaderArgsValid
 
 	case qwenEnvEqualsValuePrefix: // glibc ld-linux / ld64.so (elf/rtld.c)
 		i := 0
+		sawOpaquePreload := false
 		for i < len(args) {
 			arg := args[i]
 			if arg == "--" {
@@ -3269,7 +3398,11 @@ func parseDirectLoaderTarget(args []string, loaderMode qwenProcessEnvEqualsMode)
 				if i+1 >= len(args) {
 					return "", nil, loaderArgsNonExec
 				}
-				return "", nil, loaderArgsOpaque
+				if strings.Trim(args[i+1], " \t:") != "" {
+					sawOpaquePreload = true
+				}
+				i += 2
+				continue
 			default:
 				// Diagnostic flags (--list, --verify, --list-diagnostics, --list-tunables,
 				// --help, --version) and unrecognized flags exit without running the target.
@@ -3278,6 +3411,9 @@ func parseDirectLoaderTarget(args []string, loaderMode qwenProcessEnvEqualsMode)
 		}
 		if i >= len(args) || args[i] == "" {
 			return "", nil, loaderArgsNonExec
+		}
+		if sawOpaquePreload {
+			return "", nil, loaderArgsOpaque
 		}
 		return args[i], args[i+1:], loaderArgsValid
 
@@ -3675,8 +3811,13 @@ func classifyLinuxExecutableWithStatus(binPath, pathEnv string, depth int) (qwen
 		return classifyLinuxExecutableWithStatus(target, pathEnv, depth+1)
 	case isNodeBinaryName(base):
 		if rest != "" {
-			if strings.IndexByte(rest, 0) >= 0 || !strings.HasPrefix(rest, "-") {
+			if strings.IndexByte(rest, 0) >= 0 {
 				return qwenEnvEqualsUnknown, qwenLauncherNonExec
+			}
+			if !strings.HasPrefix(rest, "-") {
+				// Kernel passes rest as argv[1] (script path) and wrapper path as argv[2];
+				// e.g. `#!<node> /abs/dispatch.cjs` executes a runnable JS dispatcher.
+				return qwenEnvEqualsUnknown, qwenLauncherNormal
 			}
 			switch validateNodeLauncherArgs([]string{rest}, false) {
 			case nodeArgsNonExec:

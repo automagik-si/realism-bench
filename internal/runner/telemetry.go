@@ -27,6 +27,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	"golang.org/x/net/idna"
@@ -2645,20 +2646,29 @@ func encodeClaudeDir(workDir string) string {
 	return strings.ReplaceAll(clean, ".", "-")
 }
 
-// encodeQwenDir encodes workDir to Qwen Code's ~/.qwen/projects/<encoded>/ directory naming
-// by replacing every rune outside [A-Za-z0-9-] with '-'.
-func encodeQwenDir(workDir string) string {
-	clean := filepath.Clean(workDir)
+// encodeQwenPathSegment matches Qwen Code 0.29.5's JS sanitizeCwd encoding:
+// lowercase on Windows, then replace each UTF-16 code unit outside [A-Za-z0-9] with '-'.
+// Supplementary Unicode runes encode as UTF-16 surrogate pairs and therefore produce "--".
+func encodeQwenPathSegment(s string) string {
+	if runtime.GOOS == "windows" {
+		s = strings.ToLower(s)
+	}
+	units := utf16.Encode([]rune(s))
 	var b strings.Builder
-	b.Grow(len(clean))
-	for _, r := range clean {
-		if (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' {
-			b.WriteRune(r)
+	b.Grow(len(units))
+	for _, u := range units {
+		if (u >= 'A' && u <= 'Z') || (u >= 'a' && u <= 'z') || (u >= '0' && u <= '9') {
+			b.WriteByte(byte(u))
 		} else {
 			b.WriteByte('-')
 		}
 	}
 	return b.String()
+}
+
+// encodeQwenDir encodes workDir to Qwen Code's ~/.qwen/projects/<encoded>/ directory naming.
+func encodeQwenDir(workDir string) string {
+	return encodeQwenPathSegment(filepath.Clean(workDir))
 }
 
 func canonicalizePath(p string) string {
@@ -2737,8 +2747,10 @@ func findQwenSessionFiles(workDir, runtimeDir string, startedAt, endedAt time.Ti
 		runSlug := filepath.Base(runDir)
 		taskSlug := filepath.Base(filepath.Dir(runDir))
 		if projEntries, err := os.ReadDir(projectsDir); err == nil {
+			encTask := encodeQwenPathSegment(taskSlug)
+			encRun := encodeQwenPathSegment(runSlug)
 			if taskSlug != "" && taskSlug != "." && taskSlug != "/" && runSlug != "" && runSlug != "." && runSlug != "/" {
-				needle := taskSlug + "-" + runSlug
+				needle := encTask + "-" + encRun
 				for _, e := range projEntries {
 					if e.IsDir() && strings.Contains(e.Name(), needle) {
 						addChatsFromProjectDir(filepath.Join(projectsDir, e.Name()))
@@ -2747,7 +2759,7 @@ func findQwenSessionFiles(workDir, runtimeDir string, startedAt, endedAt time.Ti
 			}
 			if len(candidates) == 0 && runSlug != "" && runSlug != "." && runSlug != "/" {
 				for _, e := range projEntries {
-					if e.IsDir() && strings.Contains(e.Name(), runSlug) {
+					if e.IsDir() && strings.Contains(e.Name(), encRun) {
 						addChatsFromProjectDir(filepath.Join(projectsDir, e.Name()))
 					}
 				}
