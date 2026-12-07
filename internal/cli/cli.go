@@ -212,7 +212,7 @@ func cmdCheck(ctx context.Context, args []string) error {
 func cmdRun(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
 	var (
-		harnessID   = fs.String("harness", "", "agent harness (agy, claude, codex, omp, dsh, custom, manual)")
+		harnessID   = fs.String("harness", "", "agent harness (agy, claude, codex, qwen, omp, dsh, custom, manual)")
 		profile     = fs.String("profile", "", "optional harness profile (e.g. omp --profile custom)")
 		model       = fs.String("model", "", "model identifier")
 		effort      = fs.String("effort", "", "reasoning effort (e.g. high, xhigh)")

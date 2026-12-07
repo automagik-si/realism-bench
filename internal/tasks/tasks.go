@@ -641,38 +641,95 @@ func applyDefaults(t *Task) {
 }
 
 func copyDiskTree(src, dst string) error {
-	return filepath.WalkDir(src, func(p string, d os.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		rel, err := filepath.Rel(src, p)
-		if err != nil || rel == "." {
-			return err
-		}
-		if d.IsDir() {
-			n := d.Name()
-			if n == "node_modules" || n == "dist" || n == ".git" {
-				return filepath.SkipDir
-			}
-			return os.MkdirAll(filepath.Join(dst, rel), 0o755)
-		}
-		target := filepath.Join(dst, rel)
-		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-			return err
-		}
-		in, err := os.Open(p)
-		if err != nil {
-			return err
-		}
-		defer in.Close()
-		out, err := os.Create(target)
-		if err != nil {
-			return err
-		}
-		defer out.Close()
-		_, err = io.Copy(out, in)
+	srcRoot, err := os.OpenRoot(src)
+	if err != nil {
 		return err
-	})
+	}
+	defer srcRoot.Close()
+	if err := os.MkdirAll(dst, 0o755); err != nil {
+		return err
+	}
+	return copyDiskTreeInRoot(srcRoot, "", dst)
+}
+
+func copyDiskTreeInRoot(cur *os.Root, relDir, dstDir string) error {
+	df, err := cur.Open(".")
+	if err != nil {
+		return err
+	}
+	entries, rerr := df.ReadDir(-1)
+	_ = df.Close()
+	if rerr != nil {
+		return rerr
+	}
+	for _, e := range entries {
+		name := e.Name()
+		displayRel := name
+		if relDir != "" {
+			displayRel = relDir + "/" + name
+		}
+		st, err := cur.Lstat(name)
+		if err != nil {
+			return err
+		}
+		if st.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("starter entry %q is a symlink; symlinks are not permitted in disk starters", displayRel)
+		}
+		if st.IsDir() {
+			if name == "node_modules" || name == "dist" || name == ".git" {
+				continue
+			}
+			subDst := filepath.Join(dstDir, name)
+			if err := os.MkdirAll(subDst, 0o755); err != nil {
+				return err
+			}
+			subRoot, err := cur.OpenRoot(name)
+			if err != nil {
+				return err
+			}
+			subSt, serr := subRoot.Stat(".")
+			if serr != nil {
+				_ = subRoot.Close()
+				return serr
+			}
+			if !os.SameFile(st, subSt) {
+				_ = subRoot.Close()
+				return fmt.Errorf("starter directory %q changed during copy", displayRel)
+			}
+			cerr := copyDiskTreeInRoot(subRoot, displayRel, subDst)
+			_ = subRoot.Close()
+			if cerr != nil {
+				return cerr
+			}
+			continue
+		}
+		if !st.Mode().IsRegular() {
+			return fmt.Errorf("starter entry %q is not a regular file", displayRel)
+		}
+		in, _, _, err := OpenRegularFileNonBlockInRoot(cur, name)
+		if err != nil {
+			return fmt.Errorf("open starter file %q: %w", displayRel, err)
+		}
+		target := filepath.Join(dstDir, name)
+		out, oerr := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+		if oerr != nil {
+			_ = in.Close()
+			return oerr
+		}
+		_, copyErr := io.Copy(out, in)
+		closeInErr := in.Close()
+		closeOutErr := out.Close()
+		if copyErr != nil {
+			return copyErr
+		}
+		if closeOutErr != nil {
+			return closeOutErr
+		}
+		if closeInErr != nil {
+			return closeInErr
+		}
+	}
+	return nil
 }
 
 func copyEmbeddedTree(fsys fs.FS, dst string) error {

@@ -2598,3 +2598,150 @@ func TestFix24SettingsLoaderAndCorruptedRecovery(t *testing.T) {
 		}
 	})
 }
+
+func TestFix25OperatorSettingsLoadErrAndWorkspaceRecovery(t *testing.T) {
+	clearEnv := func(t *testing.T) {
+		t.Helper()
+		for _, k := range []string{
+			"QWEN_HOME", "QWEN_RUNTIME_DIR", "QWEN_CODE_SYSTEM_SETTINGS_PATH",
+			"QWEN_CODE_SYSTEM_DEFAULTS_PATH", "QWEN_CODE_TRUSTED_FOLDERS_PATH",
+			"OPENAI_BASE_URL", "OPENAI_MODEL", "QWEN_MODEL", "QWEN_AUTH_TYPE",
+		} {
+			t.Setenv(k, "")
+			_ = os.Unsetenv(k)
+		}
+	}
+
+	loopbackJSON := `{"security":{"auth":{"selectedType":"openai"}},"model":{"name":"station/weights"},"modelProviders":{"openai":[{"id":"station/weights","baseUrl":"http://127.0.0.1:8241/v1"}]}}`
+
+	type placement struct {
+		name           string
+		scope          string // "user", "system", "systemDefaults"
+		workspaceLocal bool
+		badBody        string
+	}
+	placements := []placement{
+		{name: "user_external_malformed", scope: "user", workspaceLocal: false, badBody: `{,}`},
+		{name: "user_workspace_local_malformed", scope: "user", workspaceLocal: true, badBody: `{,}`},
+		{name: "system_external_malformed", scope: "system", workspaceLocal: false, badBody: `{,}`},
+		{name: "system_workspace_local_malformed", scope: "system", workspaceLocal: true, badBody: `{,}`},
+		{name: "system_defaults_external_malformed", scope: "systemDefaults", workspaceLocal: false, badBody: `{,}`},
+		{name: "system_defaults_workspace_local_malformed", scope: "systemDefaults", workspaceLocal: true, badBody: `{,}`},
+		{name: "user_external_array_non_object", scope: "user", workspaceLocal: false, badBody: `[]`},
+		{name: "system_external_null_non_object", scope: "system", workspaceLocal: false, badBody: `null`},
+	}
+
+	for _, tc := range placements {
+		t.Run(tc.name, func(t *testing.T) {
+			clearEnv(t)
+			extDir := t.TempDir()
+			wsDir := t.TempDir()
+			t.Setenv("HOME", extDir)
+
+			extUserDir := filepath.Join(extDir, "user-home")
+			extSysPath := filepath.Join(extDir, "sys", "settings.json")
+			extDefPath := filepath.Join(extDir, "sys", "system-defaults.json")
+			for _, d := range []string{extUserDir, filepath.Dir(extSysPath), filepath.Join(wsDir, "ws-user"), filepath.Join(wsDir, "ws-sys")} {
+				if err := os.MkdirAll(d, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			// Put valid loopback settings in a second operator layer so any discarded error would falsely resolve local!
+			userPath := filepath.Join(extUserDir, "settings.json")
+			sysPath := extSysPath
+			defPath := extDefPath
+			t.Setenv("QWEN_HOME", extUserDir)
+			t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", extSysPath)
+			t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", extDefPath)
+
+			switch tc.scope {
+			case "user":
+				if tc.workspaceLocal {
+					t.Setenv("QWEN_HOME", "./ws-user")
+					userPath = filepath.Join(wsDir, "ws-user", "settings.json")
+				}
+				if err := os.WriteFile(userPath, []byte(tc.badBody), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(sysPath, []byte(loopbackJSON), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			case "system":
+				if tc.workspaceLocal {
+					t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", "./ws-sys/settings.json")
+					sysPath = filepath.Join(wsDir, "ws-sys", "settings.json")
+				}
+				if err := os.WriteFile(sysPath, []byte(tc.badBody), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(userPath, []byte(loopbackJSON), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			case "systemDefaults":
+				if tc.workspaceLocal {
+					t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", "./ws-sys/system-defaults.json")
+					defPath = filepath.Join(wsDir, "ws-sys", "system-defaults.json")
+				}
+				if err := os.WriteFile(defPath, []byte(tc.badBody), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(userPath, []byte(loopbackJSON), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			root, err := os.OpenRoot(wsDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = root.Close() })
+
+			snap, err := LoadEffectiveQwenSettingsInRoot(root, wsDir)
+			if err == nil || snap.LoadErr == nil {
+				t.Fatalf("%s: LoadEffectiveQwenSettingsInRoot = (err=%v, LoadErr=%v), want both non-nil", tc.name, err, snap.LoadErr)
+			}
+			if snap.WorkspaceDiscoveryErr != nil {
+				t.Fatalf("%s: pure parse/non-object error set WorkspaceDiscoveryErr=%v, want nil", tc.name, snap.WorkspaceDiscoveryErr)
+			}
+			if auth, model, ep, ok := ResolveQwenActiveEndpoint("station/weights", snap); ok || auth != "" || model != "" || ep != "" {
+				t.Fatalf("%s: ResolveQwenActiveEndpoint = (%q, %q, %q, %v), want empty/false", tc.name, auth, model, ep, ok)
+			}
+		})
+	}
+
+	t.Run("workspace_malformed_still_recovers_to_valid_operator_layer", func(t *testing.T) {
+		clearEnv(t)
+		extDir := t.TempDir()
+		wsDir := t.TempDir()
+		t.Setenv("HOME", extDir)
+		userDir := filepath.Join(extDir, "user-home")
+		if err := os.MkdirAll(userDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(wsDir, ".qwen"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("QWEN_HOME", userDir)
+		t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", filepath.Join(extDir, "missing-sys.json"))
+		t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", filepath.Join(extDir, "missing-def.json"))
+		if err := os.WriteFile(filepath.Join(userDir, "settings.json"), []byte(loopbackJSON), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(wsDir, ".qwen", "settings.json"), []byte(`{,}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		root, err := os.OpenRoot(wsDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = root.Close() })
+		snap, err := LoadEffectiveQwenSettingsInRoot(root, wsDir)
+		if err != nil || snap.LoadErr != nil || snap.WorkspaceDiscoveryErr != nil {
+			t.Fatalf("workspace malformed recovery = (err=%v, LoadErr=%v, discErr=%v), want all nil", err, snap.LoadErr, snap.WorkspaceDiscoveryErr)
+		}
+		if _, model, ep, ok := ResolveQwenActiveEndpoint("station/weights", snap); !ok || model != "station/weights" || ep != "http://127.0.0.1:8241/v1" {
+			t.Fatalf("workspace malformed recovery resolved = (%q, %q, %v), want loopback", model, ep, ok)
+		}
+	})
+}

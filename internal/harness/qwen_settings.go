@@ -526,6 +526,11 @@ type QwenSettings struct {
 	// reading workspace-local bootstrap .env files or enumerating workspace-local Qwen config
 	// directories so callers fail closed rather than publishing an incomplete snapshot.
 	WorkspaceDiscoveryErr error `json:"-"`
+
+	// LoadErr records any non-ENOENT error encountered while loading or validating Qwen's
+	// operator settings layers (systemDefaults, user, system) or decoding merged settings.
+	// When non-nil, callers must NOT attribute an active local/remote endpoint from this snapshot.
+	LoadErr error `json:"-"`
 }
 
 func (s QwenSettings) lookupEnv(key string) (string, bool) {
@@ -4100,9 +4105,10 @@ func loadSettingsLayerJSON(filePath string) (*orderedJSONObj, bool, error) {
 	}
 	obj, err := parseOrderedJSONObject(stripSettingsJSONComments(raw))
 	if err != nil {
-		// Match Qwen 0.29.5 readSettingsLayers (chunk-IH52ZLCU.js): a malformed or non-object
-		// settings layer falls back to empty {} while remaining valid layers still apply.
-		return nil, false, nil
+		// Match Qwen 0.29.5 readOperatorSettingsScopes (chunk-EKRCICRK.js): operator settings
+		// layers (systemDefaults, user, system) fail with InvalidExecutionSandboxConfigError
+		// (exit 52) on invalid JSON or non-object roots; only workspace settings recover to {}.
+		return nil, false, fmt.Errorf("parse operator settings %q: %w", filePath, err)
 	}
 	return obj, true, nil
 }
@@ -4125,7 +4131,7 @@ func loadLiteralSettingsLayerInRoot(root *os.Root, absWS, realWS, rawPath, fullP
 			}
 			obj, perr := parseOrderedJSONObject(stripSettingsJSONComments(raw))
 			if perr != nil {
-				return nil, false, false, nil
+				return nil, false, false, fmt.Errorf("parse operator settings %q: %w", rawPath, perr)
 			}
 			return obj, true, false, nil
 		default:
@@ -4153,7 +4159,7 @@ func loadHomeSettingsLayerInRoot(root *os.Root, absWS, realWS, globalDir string,
 			}
 			obj, perr := parseOrderedJSONObject(stripSettingsJSONComments(raw))
 			if perr != nil {
-				return nil, false, false, nil
+				return nil, false, false, fmt.Errorf("parse operator settings %q: %w", filepath.Join(globalDir, "settings.json"), perr)
 			}
 			return obj, true, false, nil
 		}
@@ -4202,29 +4208,41 @@ func LoadEffectiveQwenSettingsInRoot(root *os.Root, workspaceDir string) (QwenSe
 	systemDefaultsPath := getQwenSystemDefaultsPathWithCWD(procEnv, absWS)
 
 	earlySnap := QwenSettings{
+		globalQwenDir:         globalDir,
 		WorkspaceDiscoveryErr: errors.Join(bootLocalErr, fallbackLocalErr),
 	}
 
+	var opErr error
 	systemObj, hasSystem, sysLocalIOErr, err := loadLiteralSettingsLayerInRoot(localRoot, absWS, realWS, systemSettingsRaw, systemSettingsPath)
 	if err != nil {
 		if sysLocalIOErr {
 			earlySnap.WorkspaceDiscoveryErr = errors.Join(earlySnap.WorkspaceDiscoveryErr, err)
+			earlySnap.LoadErr = err
+			return earlySnap, err
 		}
-		return earlySnap, err
+		opErr = errors.Join(opErr, err)
 	}
 	systemDefaultsObj, hasSystemDefaults, defLocalIOErr, err := loadLiteralSettingsLayerInRoot(localRoot, absWS, realWS, systemDefaultsRaw, systemDefaultsPath)
 	if err != nil {
 		if defLocalIOErr {
 			earlySnap.WorkspaceDiscoveryErr = errors.Join(earlySnap.WorkspaceDiscoveryErr, err)
+			earlySnap.LoadErr = err
+			return earlySnap, err
 		}
-		return earlySnap, err
+		opErr = errors.Join(opErr, err)
 	}
 	userObj, hasUser, userLocalIOErr, err := loadHomeSettingsLayerInRoot(localRoot, absWS, realWS, globalDir, bootEnv["QWEN_HOME"] != "")
 	if err != nil {
 		if userLocalIOErr {
 			earlySnap.WorkspaceDiscoveryErr = errors.Join(earlySnap.WorkspaceDiscoveryErr, err)
+			earlySnap.LoadErr = err
+			return earlySnap, err
 		}
-		return earlySnap, err
+		opErr = errors.Join(opErr, err)
+	}
+	if opErr != nil {
+		earlySnap.LoadErr = opErr
+		return earlySnap, opErr
 	}
 
 	var wsObj *orderedJSONObj
@@ -4234,6 +4252,7 @@ func LoadEffectiveQwenSettingsInRoot(root *os.Root, workspaceDir string) (QwenSe
 		canonWS, cerr := canonicalQwenTrustPathInRoot(localRoot, absWS, realWS, ws, "")
 		if cerr != nil {
 			earlySnap.WorkspaceDiscoveryErr = errors.Join(earlySnap.WorkspaceDiscoveryErr, cerr)
+			earlySnap.LoadErr = cerr
 			return earlySnap, cerr
 		}
 		canonHome := ""
@@ -4243,6 +4262,7 @@ func LoadEffectiveQwenSettingsInRoot(root *os.Root, workspaceDir string) (QwenSe
 		canonGlobal, gerr := canonicalQwenTrustPathInRoot(localRoot, absWS, realWS, globalDir, absWS)
 		if gerr != nil {
 			earlySnap.WorkspaceDiscoveryErr = errors.Join(earlySnap.WorkspaceDiscoveryErr, gerr)
+			earlySnap.LoadErr = gerr
 			return earlySnap, gerr
 		}
 		sameAsGlobal := canonWS != "" && canonGlobal != "" && filepath.Clean(filepath.Join(canonWS, ".qwen")) == canonGlobal
@@ -4256,6 +4276,7 @@ func LoadEffectiveQwenSettingsInRoot(root *os.Root, workspaceDir string) (QwenSe
 				qRel, qExists, _, qerr := resolveWorkspaceLocalHomeInRoot(localRoot, absWS, realWS, ".qwen")
 				if qerr != nil {
 					earlySnap.WorkspaceDiscoveryErr = errors.Join(earlySnap.WorkspaceDiscoveryErr, qerr)
+					earlySnap.LoadErr = qerr
 					return earlySnap, qerr
 				}
 				if qExists && qRel != "" {
@@ -4279,6 +4300,7 @@ func LoadEffectiveQwenSettingsInRoot(root *os.Root, workspaceDir string) (QwenSe
 				}
 			} else if !isPathNotExistOrNotDir(rerr) {
 				earlySnap.WorkspaceDiscoveryErr = errors.Join(earlySnap.WorkspaceDiscoveryErr, rerr)
+				earlySnap.LoadErr = rerr
 				return earlySnap, rerr
 			}
 		}
@@ -4320,9 +4342,11 @@ func LoadEffectiveQwenSettingsInRoot(root *os.Root, workspaceDir string) (QwenSe
 	var effective QwenSettings
 	mergedBytes, err := marshalOrderedJSON(mergedObj)
 	if err != nil {
+		earlySnap.LoadErr = err
 		return earlySnap, err
 	}
 	if err := json.Unmarshal(mergedBytes, &effective); err != nil {
+		earlySnap.LoadErr = err
 		return earlySnap, err
 	}
 
@@ -4644,6 +4668,9 @@ func ResolveQwenActiveEndpointWithCWD(requestedModel, cwd string) (authType, mod
 //     disambiguating duplicates by saved settings.model.baseUrl when model came from settings.
 //   - baseURL: matched provider baseUrl -> auth-specific env baseUrl -> settings.security.auth.baseUrl.
 func ResolveQwenActiveEndpoint(requestedModel string, settings QwenSettings) (authType, modelID, baseURL string, hasBaseURL bool) {
+	if settings.LoadErr != nil {
+		return "", "", "", false
+	}
 	selectedAuthType := resolveQwenSelectedAuthType(settings)
 	reqModel := strings.TrimSpace(requestedModel)
 	if selectedAuthType == "qwen-subscription" || selectedAuthType == "qwen-oauth" {

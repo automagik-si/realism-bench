@@ -5,6 +5,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -197,6 +199,7 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 
 	var (
 		qwenSettingsSnap harness.QwenSettings
+		qwenSettingsErr  error
 		endpointIsLocal  bool
 		explicitRemote   bool
 		vllmMetricsURL   string
@@ -205,12 +208,14 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 		// Load effective Qwen settings ONCE after staging through the pinned workspace root
 		// so endpoint locality, public model, run ID re-reservation, and QwenRuntimeDir all
 		// derive from a single snapshot, and bootstrap/discovery errors fail closed.
-		qwenSettingsSnap, _ = harness.LoadEffectiveQwenSettingsInRoot(wsRoot, workDir)
+		qwenSettingsSnap, qwenSettingsErr = harness.LoadEffectiveQwenSettingsInRoot(wsRoot, workDir)
 		if qwenSettingsSnap.WorkspaceDiscoveryErr != nil {
 			scrubNeeded = false
 			return runstore.RunBundle{}, unpublishedRunError(runDir, fmt.Errorf("discover workspace runtime config: %w", qwenSettingsSnap.WorkspaceDiscoveryErr))
 		}
-		endpointIsLocal, explicitRemote, vllmMetricsURL = ResolveEndpointLocalityWithSettings(telOpts, qwenSettingsSnap)
+		if qwenSettingsErr == nil || errors.Is(qwenSettingsErr, os.ErrNotExist) {
+			endpointIsLocal, explicitRemote, vllmMetricsURL = ResolveEndpointLocalityWithSettings(telOpts, qwenSettingsSnap)
+		}
 	} else {
 		endpointIsLocal, explicitRemote, vllmMetricsURL = ResolveEndpointLocality(telOpts)
 	}
@@ -315,7 +320,11 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 			return runstore.RunBundle{}, unpublishedRunError(runDir, err)
 		}
 		if isQwenHarness {
-			endpointIsLocal, explicitRemote, vllmMetricsURL = ResolveEndpointLocalityWithSettings(telOpts, qwenSettingsSnap)
+			if qwenSettingsErr == nil || errors.Is(qwenSettingsErr, os.ErrNotExist) {
+				endpointIsLocal, explicitRemote, vllmMetricsURL = ResolveEndpointLocalityWithSettings(telOpts, qwenSettingsSnap)
+			} else {
+				endpointIsLocal, explicitRemote, vllmMetricsURL = false, false, ""
+			}
 			effectiveIsLocal = req.IsLocal || recipeLocal || endpointIsLocal || (!explicitRemote && modelHintLocal)
 			endpointLocality = ""
 			if endpointIsLocal {
@@ -1777,7 +1786,7 @@ func writeWorkspaceGitExclude(dir string, homeRelDirs, extraRelPaths []string) e
 const (
 	workspaceGitResetAttributesRelPath = ".git/info/reset-attributes"
 	workspaceGitResetAttributesContent = "* !text !eol !ident !filter !working-tree-encoding !crlf !diff !merge !binary !whitespace !export-ignore !export-subst !delta !encoding !conflict-marker-size\n"
-	maxWorkspaceGitAttributesFileBytes = 1 << 20 // 1 MiB per .gitattributes file
+	maxWorkspaceGitAttributesFileBytes = 100 << 20 // 100 MiB (Git 2.53.0 ATTR_MAX_FILE_SIZE)
 )
 
 var gitBuiltinNonBinaryAttrNames = []string{
@@ -1835,71 +1844,140 @@ func isValidGitAttrName(name string) bool {
 	return true
 }
 
+// isGitAttrBlank matches Git 2.53.0 attr.c BLANK (" \t\r") — NOT \v or \f.
+func isGitAttrBlank(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\r'
+}
+
+// parseGitAttributesLine extracts valid custom (non-built-in) Git attribute names
+// from a single .gitattributes line, matching Git 2.53.0 attr.c tokenization.
+func parseGitAttributesLine(line string, out map[string]struct{}) {
+	line = strings.TrimSuffix(line, "\n")
+	i := 0
+	for i < len(line) && isGitAttrBlank(line[i]) {
+		i++
+	}
+	if i >= len(line) || line[i] == '#' {
+		return
+	}
+	// Skip the first field ([attr]<macro>, C-quoted pattern, or unquoted pattern).
+	switch {
+	case strings.HasPrefix(line[i:], "[attr]"):
+		for i < len(line) && !isGitAttrBlank(line[i]) {
+			i++
+		}
+	case line[i] == '"':
+		i++
+		for i < len(line) {
+			if line[i] == '\\' {
+				i += 2
+				continue
+			}
+			if line[i] == '"' {
+				i++
+				break
+			}
+			i++
+		}
+		for i < len(line) && !isGitAttrBlank(line[i]) {
+			i++
+		}
+	default:
+		for i < len(line) && !isGitAttrBlank(line[i]) {
+			i++
+		}
+	}
+	// Split remaining attribute tokens strictly on BLANK (' ', '\t', '\r').
+	for i < len(line) {
+		for i < len(line) && isGitAttrBlank(line[i]) {
+			i++
+		}
+		if i >= len(line) {
+			break
+		}
+		start := i
+		for i < len(line) && !isGitAttrBlank(line[i]) {
+			i++
+		}
+		tok := line[start:i]
+		if strings.Contains(tok, "=") {
+			continue
+		}
+		if strings.HasPrefix(tok, "-") || strings.HasPrefix(tok, "!") {
+			tok = tok[1:]
+		}
+		if !isValidGitAttrName(tok) || gitBuiltinAttrNames[tok] {
+			continue
+		}
+		out[tok] = struct{}{}
+	}
+}
+
 // parseGitAttributesCustomNames extracts all valid custom (non-built-in) Git attribute names
 // referenced on rule or macro lines in raw .gitattributes bytes.
 func parseGitAttributesCustomNames(raw []byte, out map[string]struct{}) {
 	raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
 	for _, line := range strings.Split(string(raw), "\n") {
-		line = strings.TrimSuffix(line, "\r")
-		i := 0
-		for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
-			i++
+		parseGitAttributesLine(line, out)
+	}
+}
+
+// scanGitAttributesFileInRoot streams a single .gitattributes or .git/info/attributes file
+// strictly inside dirRoot using nonblocking regular-file opens up to Git's 100 MiB
+// ATTR_MAX_FILE_SIZE limit, propagating all non-regular, unreadable, oversized, and read errors.
+func scanGitAttributesFileInRoot(dirRoot *os.Root, leaf, displayPath string, out map[string]struct{}) error {
+	st, err := dirRoot.Lstat(leaf)
+	if err != nil {
+		if isWorkspaceNotExistOrNotDir(err) {
+			return nil
 		}
-		if i >= len(line) || line[i] == '#' {
-			continue
+		return fmt.Errorf("stat %s: %w", displayPath, err)
+	}
+	if st.IsDir() {
+		// Git ignores directories named .gitattributes or .git/info/attributes.
+		return nil
+	}
+	if st.Mode()&os.ModeSymlink != 0 || !st.Mode().IsRegular() {
+		return fmt.Errorf("refusing non-regular %s", displayPath)
+	}
+	f, info, _, err := tasks.OpenRegularFileNonBlockInRoot(dirRoot, leaf)
+	if err != nil {
+		return fmt.Errorf("open %s: %w", displayPath, err)
+	}
+	defer f.Close()
+	if info.Size() > maxWorkspaceGitAttributesFileBytes {
+		return fmt.Errorf("gitattributes file %q exceeds %d bytes (%d bytes)", displayPath, maxWorkspaceGitAttributesFileBytes, info.Size())
+	}
+
+	r := bufio.NewReaderSize(io.LimitReader(f, maxWorkspaceGitAttributesFileBytes+1), 64*1024)
+	var totalBytes int64
+	firstLine := true
+	for {
+		chunk, rerr := r.ReadBytes('\n')
+		if len(chunk) > 0 {
+			totalBytes += int64(len(chunk))
+			if totalBytes > maxWorkspaceGitAttributesFileBytes {
+				return fmt.Errorf("gitattributes file %q exceeds %d bytes", displayPath, maxWorkspaceGitAttributesFileBytes)
+			}
+			if firstLine {
+				chunk = bytes.TrimPrefix(chunk, []byte{0xEF, 0xBB, 0xBF})
+				firstLine = false
+			}
+			parseGitAttributesLine(string(chunk), out)
 		}
-		// Skip the first field ([attr]<macro>, C-quoted pattern, or unquoted pattern).
-		switch {
-		case strings.HasPrefix(line[i:], "[attr]"):
-			for i < len(line) && line[i] != ' ' && line[i] != '\t' {
-				i++
-			}
-		case line[i] == '"':
-			i++
-			for i < len(line) {
-				if line[i] == '\\' {
-					i += 2
-					continue
-				}
-				if line[i] == '"' {
-					i++
-					break
-				}
-				i++
-			}
-			for i < len(line) && line[i] != ' ' && line[i] != '\t' {
-				i++
-			}
-		default:
-			for i < len(line) && line[i] != ' ' && line[i] != '\t' {
-				if line[i] == '\\' && i+1 < len(line) && (line[i+1] == ' ' || line[i+1] == '\t' || line[i+1] == '\\') {
-					i += 2
-					continue
-				}
-				i++
-			}
+		if rerr == io.EOF {
+			return nil
 		}
-		if i >= len(line) {
-			continue
-		}
-		for _, tok := range strings.Fields(line[i:]) {
-			if strings.Contains(tok, "=") {
-				continue
-			}
-			if strings.HasPrefix(tok, "-") || strings.HasPrefix(tok, "!") {
-				tok = tok[1:]
-			}
-			if !isValidGitAttrName(tok) || gitBuiltinAttrNames[tok] {
-				continue
-			}
-			out[tok] = struct{}{}
+		if rerr != nil {
+			return fmt.Errorf("read %s: %w", displayPath, rerr)
 		}
 	}
 }
 
 // collectWorkspaceGitAttributeNames walks the workspace using pinned *os.Root handles
 // (skipping .git/ and never following symlinks) to gather sorted unique custom Git attribute
-// names referenced in root and nested .gitattributes files (plus .git/info/attributes if present).
+// names referenced in root and nested .gitattributes files (plus .git/info/attributes if present),
+// failing closed on any unreadable, non-regular, oversized, or changed directory/attributes entry.
 func collectWorkspaceGitAttributeNames(wsRoot *os.Root, workDir string) ([]string, error) {
 	root := wsRoot
 	if root == nil {
@@ -1912,58 +1990,78 @@ func collectWorkspaceGitAttributeNames(wsRoot *os.Root, workDir string) ([]strin
 	}
 
 	names := make(map[string]struct{})
-	var walk func(cur *os.Root)
-	walk = func(cur *os.Root) {
+	var walk func(cur *os.Root, relDir string) error
+	walk = func(cur *os.Root, relDir string) error {
 		df, err := cur.Open(".")
 		if err != nil {
-			return
+			return fmt.Errorf("open workspace dir %q for gitattributes scan: %w", relDir, err)
 		}
 		entries, rerr := df.ReadDir(-1)
 		_ = df.Close()
 		if rerr != nil {
-			return
+			return fmt.Errorf("read workspace dir %q for gitattributes scan: %w", relDir, rerr)
 		}
 		for _, e := range entries {
 			name := e.Name()
 			if name == ".git" {
 				continue
 			}
+			displayPath := name
+			if relDir != "" {
+				displayPath = relDir + "/" + name
+			}
 			if name == ".gitattributes" {
-				st, lerr := cur.Lstat(name)
-				if lerr != nil || st.Mode()&os.ModeSymlink != 0 || !st.Mode().IsRegular() {
-					continue
+				if err := scanGitAttributesFileInRoot(cur, name, displayPath, names); err != nil {
+					return err
 				}
-				raw, berr := tasks.ReadBoundedRegularFileInRoot(cur, name, maxWorkspaceGitAttributesFileBytes)
-				if berr != nil {
-					continue
-				}
-				parseGitAttributesCustomNames(raw, names)
 				continue
 			}
 			st, lerr := cur.Lstat(name)
-			if lerr != nil || st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
+			if lerr != nil {
+				if isWorkspaceNotExistOrNotDir(lerr) {
+					continue
+				}
+				return fmt.Errorf("stat workspace entry %q for gitattributes scan: %w", displayPath, lerr)
+			}
+			if st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
 				continue
 			}
 			sub, oerr := cur.OpenRoot(name)
 			if oerr != nil {
-				continue
+				return fmt.Errorf("open workspace subdir %q for gitattributes scan: %w", displayPath, oerr)
 			}
 			subSt, serr := sub.Stat(".")
-			if serr == nil && os.SameFile(st, subSt) {
-				walk(sub)
+			if serr != nil {
+				_ = sub.Close()
+				return fmt.Errorf("stat workspace subdir %q for gitattributes scan: %w", displayPath, serr)
 			}
+			if !os.SameFile(st, subSt) {
+				_ = sub.Close()
+				return fmt.Errorf("workspace subdir %q changed during gitattributes scan", displayPath)
+			}
+			werr := walk(sub, displayPath)
 			_ = sub.Close()
-		}
-	}
-	walk(root)
-
-	if infoRoot, closeInfo, err := openRealSubdirRoot(root, []string{".git", "info"}); err == nil {
-		if st, lerr := infoRoot.Lstat("attributes"); lerr == nil && st.Mode()&os.ModeSymlink == 0 && st.Mode().IsRegular() {
-			if raw, berr := tasks.ReadBoundedRegularFileInRoot(infoRoot, "attributes", maxWorkspaceGitAttributesFileBytes); berr == nil {
-				parseGitAttributesCustomNames(raw, names)
+			if werr != nil {
+				return werr
 			}
 		}
+		return nil
+	}
+	if err := walk(root, ""); err != nil {
+		return nil, err
+	}
+
+	infoRoot, closeInfo, ierr := openRealSubdirRoot(root, []string{".git", "info"})
+	if ierr != nil {
+		if !isWorkspaceNotExistOrNotDir(ierr) {
+			return nil, fmt.Errorf("open .git/info for gitattributes scan: %w", ierr)
+		}
+	} else {
+		serr := scanGitAttributesFileInRoot(infoRoot, "attributes", ".git/info/attributes", names)
 		closeInfo()
+		if serr != nil {
+			return nil, serr
+		}
 	}
 
 	out := make([]string, 0, len(names))
@@ -2031,32 +2129,46 @@ func writeWorkspaceGitResetAttributesInRoot(wsRoot *os.Root, dir string, createI
 	if lerr != nil && !isWorkspaceNotExistOrNotDir(lerr) {
 		return fmt.Errorf("stat git reset-attributes: %w", lerr)
 	}
-	var f *os.File
-	if lerr == nil {
-		if st.Mode()&os.ModeSymlink != 0 || !st.Mode().IsRegular() {
-			return fmt.Errorf("refusing non-regular %s", workspaceGitResetAttributesRelPath)
+	if lerr == nil && (st.Mode()&os.ModeSymlink != 0 || !st.Mode().IsRegular()) {
+		return fmt.Errorf("refusing non-regular %s", workspaceGitResetAttributesRelPath)
+	}
+
+	var (
+		tmpName string
+		f       *os.File
+	)
+	for attempt := 0; attempt < 32; attempt++ {
+		var rnd [6]byte
+		if _, rerr := rand.Read(rnd[:]); rerr != nil {
+			return fmt.Errorf("generate temp name for git reset-attributes: %w", rerr)
 		}
-		f, err = infoRoot.OpenFile("reset-attributes", os.O_WRONLY|os.O_TRUNC, 0o644)
-		if err != nil {
-			return fmt.Errorf("open git reset-attributes: %w", err)
+		candidate := "reset-attributes." + hex.EncodeToString(rnd[:]) + ".tmp"
+		tf, oerr := infoRoot.OpenFile(candidate, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+		if oerr != nil {
+			if errors.Is(oerr, os.ErrExist) {
+				continue
+			}
+			return fmt.Errorf("create temp git reset-attributes: %w", oerr)
 		}
-		fi, serr := f.Stat()
-		if serr != nil || !fi.Mode().IsRegular() || !os.SameFile(st, fi) {
-			_ = f.Close()
-			return fmt.Errorf("git reset-attributes changed during open")
-		}
-	} else {
-		f, err = infoRoot.OpenFile("reset-attributes", os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
-		if err != nil {
-			return fmt.Errorf("create git reset-attributes: %w", err)
-		}
+		tmpName = candidate
+		f = tf
+		break
+	}
+	if f == nil {
+		return fmt.Errorf("create temp git reset-attributes: exhausted temp name attempts")
 	}
 	if _, err := io.WriteString(f, content); err != nil {
 		_ = f.Close()
+		_ = unlinkNonDirInRoot(infoRoot, tmpName)
 		return fmt.Errorf("write git reset-attributes: %w", err)
 	}
 	if err := f.Close(); err != nil {
+		_ = unlinkNonDirInRoot(infoRoot, tmpName)
 		return fmt.Errorf("close git reset-attributes: %w", err)
+	}
+	if err := infoRoot.Rename(tmpName, "reset-attributes"); err != nil {
+		_ = unlinkNonDirInRoot(infoRoot, tmpName)
+		return fmt.Errorf("replace git reset-attributes: %w", err)
 	}
 	return nil
 }

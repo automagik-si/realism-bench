@@ -108,3 +108,78 @@ func TestOpenAndReadRegularFileNonBlockInRootUnix(t *testing.T) {
 		t.Fatal("ReadBoundedRegularFileInRoot blocked on FIFO")
 	}
 }
+
+func TestCopyDiskTreeRejectsFIFOAndSymlinkNonBlocking(t *testing.T) {
+	t.Run("normal disk tree copies regular files and skips node_modules dist and .git", func(t *testing.T) {
+		src := t.TempDir()
+		dst := filepath.Join(t.TempDir(), "ws")
+		for rel, body := range map[string]string{
+			"index.html":          "<h1>ok</h1>\n",
+			"sub/app.js":          "console.log(1)\n",
+			"node_modules/a.js":   "skip\n",
+			"dist/bundle.js":      "skip\n",
+			".git/config":         "skip\n",
+		} {
+			p := filepath.Join(src, rel)
+			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := copyDiskTree(src, dst); err != nil {
+			t.Fatalf("copyDiskTree(valid): %v", err)
+		}
+		got, err := os.ReadFile(filepath.Join(dst, "sub", "app.js"))
+		if err != nil || string(got) != "console.log(1)\n" {
+			t.Fatalf("copied sub/app.js = (%q, %v), want console.log(1)", string(got), err)
+		}
+		for _, skipped := range []string{"node_modules", "dist", ".git"} {
+			if _, err := os.Lstat(filepath.Join(dst, skipped)); !os.IsNotExist(err) {
+				t.Fatalf("expected %s to be skipped, lstat err=%v", skipped, err)
+			}
+		}
+	})
+
+	t.Run("FIFO in disk starter fails promptly without blocking", func(t *testing.T) {
+		src := t.TempDir()
+		dst := filepath.Join(t.TempDir(), "ws")
+		if err := os.MkdirAll(filepath.Join(src, ".qwen"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(src, "index.html"), []byte("ok"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := unix.Mkfifo(filepath.Join(src, ".qwen", "settings.json"), 0o600); err != nil {
+			t.Fatalf("mkfifo: %v", err)
+		}
+		done := make(chan error, 1)
+		go func() {
+			done <- copyDiskTree(src, dst)
+		}()
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Fatal("copyDiskTree(FIFO) = nil error, want non-regular refusal")
+			}
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("copyDiskTree blocked on FIFO in disk starter")
+		}
+	})
+
+	t.Run("symlink in disk starter is refused", func(t *testing.T) {
+		src := t.TempDir()
+		dst := filepath.Join(t.TempDir(), "ws")
+		outside := filepath.Join(t.TempDir(), "secret.txt")
+		if err := os.WriteFile(outside, []byte("secret"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, filepath.Join(src, "leak.txt")); err != nil {
+			t.Fatal(err)
+		}
+		if err := copyDiskTree(src, dst); err == nil {
+			t.Fatal("copyDiskTree(symlink) = nil error, want symlink refusal")
+		}
+	})
+}

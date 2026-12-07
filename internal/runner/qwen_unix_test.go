@@ -3,6 +3,7 @@
 package runner
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -3991,6 +3992,496 @@ func TestFix24SettingsFallbackCorruptedScrubAndCrossFileGitAttrMacros(t *testing
 		}
 		if out, err := runInBwrap(movedWS, freshEnv, "status", "--porcelain"); err != nil || strings.TrimSpace(out) != "" {
 			t.Fatalf("bwrap git status after move = (%q, %v), want empty", out, err)
+		}
+	})
+}
+
+func TestFix25OperatorErrGitAttrStreamingBlankAndAtomicReset(t *testing.T) {
+	clearQwenEnv := func(t *testing.T) {
+		t.Helper()
+		for _, k := range []string{
+			"QWEN_HOME", "QWEN_RUNTIME_DIR", "QWEN_CODE_SYSTEM_SETTINGS_PATH",
+			"QWEN_CODE_SYSTEM_DEFAULTS_PATH", "QWEN_CODE_TRUSTED_FOLDERS_PATH",
+			"OPENAI_BASE_URL", "OPENAI_MODEL", "QWEN_MODEL", "QWEN_AUTH_TYPE",
+		} {
+			t.Setenv(k, "")
+			_ = os.Unsetenv(k)
+		}
+	}
+
+	t.Run("Finding 1: malformed operator layers across all 6 placements never claim local endpoint", func(t *testing.T) {
+		loopbackJSON := `{"security":{"auth":{"selectedType":"openai"}},"model":{"name":"station/weights"},"modelProviders":{"openai":[{"id":"station/weights","baseUrl":"http://127.0.0.1:8241/v1"}]}}`
+
+		type tcSpec struct {
+			name           string
+			scope          string
+			workspaceLocal bool
+		}
+		cases := []tcSpec{
+			{name: "user_external", scope: "user", workspaceLocal: false},
+			{name: "user_workspace_local", scope: "user", workspaceLocal: true},
+			{name: "system_external", scope: "system", workspaceLocal: false},
+			{name: "system_workspace_local", scope: "system", workspaceLocal: true},
+			{name: "system_defaults_external", scope: "systemDefaults", workspaceLocal: false},
+			{name: "system_defaults_workspace_local", scope: "systemDefaults", workspaceLocal: true},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				clearQwenEnv(t)
+				extDir := t.TempDir()
+				t.Setenv("HOME", extDir)
+				extUserDir := filepath.Join(extDir, "user-home")
+				extSysDir := filepath.Join(extDir, "sys")
+				for _, d := range []string{extUserDir, extSysDir} {
+					if err := os.MkdirAll(d, 0o755); err != nil {
+						t.Fatal(err)
+					}
+				}
+				extSysPath := filepath.Join(extSysDir, "settings.json")
+				extDefPath := filepath.Join(extSysDir, "system-defaults.json")
+
+				taskDir := t.TempDir()
+				starterDir := filepath.Join(taskDir, "starter")
+				if err := os.MkdirAll(starterDir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(starterDir, "package.json"), []byte(`{"name":"demo"}`), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(starterDir, "index.html"), []byte("<!doctype html>\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+
+				t.Setenv("QWEN_HOME", extUserDir)
+				t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", extSysPath)
+				t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", extDefPath)
+
+				switch tc.scope {
+				case "user":
+					if tc.workspaceLocal {
+						t.Setenv("QWEN_HOME", "./ws-user")
+						if err := os.MkdirAll(filepath.Join(starterDir, "ws-user"), 0o755); err != nil {
+							t.Fatal(err)
+						}
+						if err := os.WriteFile(filepath.Join(starterDir, "ws-user", "settings.json"), []byte(`{,}`), 0o600); err != nil {
+							t.Fatal(err)
+						}
+					} else {
+						if err := os.WriteFile(filepath.Join(extUserDir, "settings.json"), []byte(`{,}`), 0o600); err != nil {
+							t.Fatal(err)
+						}
+					}
+					if err := os.WriteFile(extSysPath, []byte(loopbackJSON), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				case "system":
+					if tc.workspaceLocal {
+						t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", "./ws-sys/settings.json")
+						if err := os.MkdirAll(filepath.Join(starterDir, "ws-sys"), 0o755); err != nil {
+							t.Fatal(err)
+						}
+						if err := os.WriteFile(filepath.Join(starterDir, "ws-sys", "settings.json"), []byte(`{,}`), 0o600); err != nil {
+							t.Fatal(err)
+						}
+					} else {
+						if err := os.WriteFile(extSysPath, []byte(`{,}`), 0o600); err != nil {
+							t.Fatal(err)
+						}
+					}
+					if err := os.WriteFile(filepath.Join(extUserDir, "settings.json"), []byte(loopbackJSON), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				case "systemDefaults":
+					if tc.workspaceLocal {
+						t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", "./ws-sys/system-defaults.json")
+						if err := os.MkdirAll(filepath.Join(starterDir, "ws-sys"), 0o755); err != nil {
+							t.Fatal(err)
+						}
+						if err := os.WriteFile(filepath.Join(starterDir, "ws-sys", "system-defaults.json"), []byte(`{,}`), 0o600); err != nil {
+							t.Fatal(err)
+						}
+					} else {
+						if err := os.WriteFile(extDefPath, []byte(`{,}`), 0o600); err != nil {
+							t.Fatal(err)
+						}
+					}
+					if err := os.WriteFile(filepath.Join(extUserDir, "settings.json"), []byte(loopbackJSON), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				orig := runAgent
+				runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
+					if tc.scope == "user" && tc.workspaceLocal {
+						_ = os.WriteFile(filepath.Join(opts.WorkDir, "ws-user", "settings.json.corrupted"), []byte(`{,}`), 0o600)
+					}
+					now := time.Now()
+					return hud.Result{ExitCode: 52, StartedAt: now, EndedAt: now, WallS: 0.05}, nil
+				}
+				t.Cleanup(func() { runAgent = orig })
+
+				st, err := runstore.Open(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				bundle, err := Execute(context.Background(), st, RunRequest{
+					Task:        tasks.Task{ID: "r-rain-window", Dir: taskDir, StarterDir: "starter", Prompt: "build"},
+					User:        "tester",
+					Harness:     "qwen",
+					Model:       "station/weights",
+					Headless:    true,
+					DisableHUD:  true,
+					SkipPower:   true,
+					SkipMetrics: true,
+				})
+				if err != nil {
+					t.Fatalf("Execute(%s): %v", tc.name, err)
+				}
+				if bundle.Meta.ExitCode != 52 || bundle.Meta.Model != "station/weights" || bundle.Meta.IsLocal || bundle.Meta.EndpointLocality != "" {
+					t.Fatalf("Execute(%s) meta = (ExitCode=%d, Model=%q, IsLocal=%v, EndpointLocality=%q), want (52, station/weights, false, \"\")",
+						tc.name, bundle.Meta.ExitCode, bundle.Meta.Model, bundle.Meta.IsLocal, bundle.Meta.EndpointLocality)
+				}
+				if tc.workspaceLocal {
+					for _, scrubbed := range []string{"ws-user/settings.json", "ws-user/settings.json.corrupted", "ws-sys/settings.json", "ws-sys/system-defaults.json"} {
+						if _, lerr := os.Lstat(filepath.Join(bundle.Dir, "workspace", scrubbed)); !os.IsNotExist(lerr) {
+							t.Fatalf("%s: expected %s scrubbed from published workspace, lstat err=%v", tc.name, scrubbed, lerr)
+						}
+					}
+				}
+			})
+		}
+
+		// Control: ResolveEndpointLocalityWithSettings refuses snapshot with LoadErr != nil.
+		if isLoc, expRem, mURL := ResolveEndpointLocalityWithSettings(
+			TelemetryOpts{Harness: "qwen", Model: "station/weights", RawModel: "station/weights", RawModelSet: true},
+			harness.QwenSettings{LoadErr: errors.New("bad operator json")},
+		); isLoc || expRem || mURL != "" {
+			t.Fatalf("ResolveEndpointLocalityWithSettings(LoadErr!=nil) = (%v, %v, %q), want (false, false, \"\")", isLoc, expRem, mURL)
+		}
+	})
+
+	t.Run("Finding 2 & 3: gitattributes 100 MiB streaming, BLANK tokenization, and error propagation", func(t *testing.T) {
+		got := map[string]struct{}{}
+		parseGitAttributesCustomNames([]byte(
+			"nested.html nested-id\n"+
+				"nested.html\rnested-cr\n"+
+				"[attr]m1\rm2\n"+
+				"\"index.html\"\rrelease-id\n"+
+				"\rindex.html\rlead-cr\n"+
+				"a.txt\vnot-blank\n"+
+				"b.txt\fnot-blank2\n",
+		), got)
+		for _, want := range []string{"nested-id", "nested-cr", "m2", "release-id", "lead-cr"} {
+			if _, ok := got[want]; !ok {
+				t.Fatalf("parseGitAttributesCustomNames missing %q; got=%v", want, got)
+			}
+		}
+		for _, unwanted := range []string{"not-blank", "not-blank2"} {
+			if _, ok := got[unwanted]; ok {
+				t.Fatalf("parseGitAttributesCustomNames unexpectedly split on \\v/\\f and extracted %q", unwanted)
+			}
+		}
+
+		// 1.05 MiB file (66,000 comment lines + rule) streams cleanly and extracts nested-id.
+		ws := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(ws, "sub"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		var bigBuf strings.Builder
+		bigBuf.WriteString("nested.html nested-id\n")
+		for i := 0; i < 66000; i++ {
+			bigBuf.WriteString("# comment line!\n")
+		}
+		if bigBuf.Len() <= 1<<20 {
+			t.Fatalf("expected fixture > 1 MiB, got %d bytes", bigBuf.Len())
+		}
+		if err := os.WriteFile(filepath.Join(ws, "sub", ".gitattributes"), []byte(bigBuf.String()), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		attrs, err := collectWorkspaceGitAttributeNames(nil, ws)
+		if err != nil {
+			t.Fatalf("collectWorkspaceGitAttributeNames(1.05 MiB): %v", err)
+		}
+		if len(attrs) != 1 || attrs[0] != "nested-id" {
+			t.Fatalf("collectWorkspaceGitAttributeNames(1.05 MiB) = %v, want [nested-id]", attrs)
+		}
+
+		// Directory named .gitattributes is ignored (matching Git).
+		wsDirAttr := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(wsDirAttr, ".gitattributes"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if attrs, err := collectWorkspaceGitAttributeNames(nil, wsDirAttr); err != nil || len(attrs) != 0 {
+			t.Fatalf("collectWorkspaceGitAttributeNames(dir .gitattributes) = (%v, %v), want ([], nil)", attrs, err)
+		}
+
+		// Symlink .gitattributes fails closed!
+		wsSym := t.TempDir()
+		target := filepath.Join(t.TempDir(), "ext")
+		if err := os.WriteFile(target, []byte("*.html leak-attr\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, filepath.Join(wsSym, ".gitattributes")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := collectWorkspaceGitAttributeNames(nil, wsSym); err == nil {
+			t.Fatal("collectWorkspaceGitAttributeNames(symlink .gitattributes) = nil, want error")
+		}
+
+		// FIFO .gitattributes fails closed immediately without blocking!
+		wsFIFO := t.TempDir()
+		if err := unix.Mkfifo(filepath.Join(wsFIFO, ".gitattributes"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() {
+			_, err := collectWorkspaceGitAttributeNames(nil, wsFIFO)
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Fatal("collectWorkspaceGitAttributeNames(FIFO .gitattributes) = nil, want error")
+			}
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("collectWorkspaceGitAttributeNames blocked on FIFO .gitattributes")
+		}
+
+		// Unreadable .git/info/attributes fails closed (non-root)!
+		if os.Geteuid() != 0 {
+			wsInfo := t.TempDir()
+			if err := os.MkdirAll(filepath.Join(wsInfo, ".git", "info"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			infoAttr := filepath.Join(wsInfo, ".git", "info", "attributes")
+			if err := os.WriteFile(infoAttr, []byte("*.html secret-attr\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(infoAttr, 0o000); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(infoAttr, 0o600) })
+			if _, err := collectWorkspaceGitAttributeNames(nil, wsInfo); err == nil {
+				t.Fatal("collectWorkspaceGitAttributeNames(chmod 0000 .git/info/attributes) = nil, want error")
+			}
+		}
+	})
+
+	t.Run("Finding 4: writeWorkspaceGitResetAttributesInRoot replaces atomically without mutating hardlink or symlink canary", func(t *testing.T) {
+		ws := t.TempDir()
+		infoDir := filepath.Join(ws, ".git", "info")
+		if err := os.MkdirAll(infoDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		canaryPath := filepath.Join(t.TempDir(), "canary.txt")
+		canaryBytes := []byte("DO-NOT-TOUCH-CANARY-BYTES\n")
+		if err := os.WriteFile(canaryPath, canaryBytes, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		resetPath := filepath.Join(infoDir, "reset-attributes")
+		if err := os.Link(canaryPath, resetPath); err != nil {
+			t.Fatalf("hardlink reset-attributes -> canary: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(ws, ".gitattributes"), []byte("index.html\rrelease-id\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		root, err := os.OpenRoot(ws)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = root.Close() })
+
+		if err := writeWorkspaceGitResetAttributesInRoot(root, ws, false); err != nil {
+			t.Fatalf("writeWorkspaceGitResetAttributesInRoot(hardlinked): %v", err)
+		}
+
+		// 1. Canary bytes must be 100% unchanged!
+		gotCanary, err := os.ReadFile(canaryPath)
+		if err != nil || !bytes.Equal(gotCanary, canaryBytes) {
+			t.Fatalf("hardlink canary mutated! got=%q err=%v want=%q", string(gotCanary), err, string(canaryBytes))
+		}
+		// 2. reset-attributes must be a brand-new inode with nlink == 1 and expected content!
+		canarySt, err := os.Lstat(canaryPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resetSt, err := os.Lstat(resetPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if os.SameFile(canarySt, resetSt) {
+			t.Fatal("reset-attributes still shares inode with hardlink canary after atomic replacement")
+		}
+		var rawSt unix.Stat_t
+		if err := unix.Lstat(resetPath, &rawSt); err != nil {
+			t.Fatal(err)
+		}
+		if rawSt.Nlink != 1 {
+			t.Fatalf("reset-attributes nlink = %d, want 1", rawSt.Nlink)
+		}
+		gotReset, err := os.ReadFile(resetPath)
+		if err != nil || !strings.Contains(string(gotReset), "[attr]release-id\n") {
+			t.Fatalf("reset-attributes content missing [attr]release-id: %q (err=%v)", string(gotReset), err)
+		}
+		// 3. No leftover temp files in .git/info.
+		infoEntries, err := os.ReadDir(infoDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range infoEntries {
+			if strings.HasSuffix(e.Name(), ".tmp") {
+				t.Fatalf("leftover temp file in .git/info: %s", e.Name())
+			}
+		}
+
+		// 4. Symlink at reset-attributes is refused without mutating target.
+		if err := os.Remove(resetPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(canaryPath, resetPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeWorkspaceGitResetAttributesInRoot(root, ws, false); err == nil {
+			t.Fatal("writeWorkspaceGitResetAttributesInRoot(symlink) = nil, want refusal")
+		}
+		gotCanary, err = os.ReadFile(canaryPath)
+		if err != nil || !bytes.Equal(gotCanary, canaryBytes) {
+			t.Fatalf("symlink canary mutated! got=%q err=%v", string(gotCanary), err)
+		}
+
+		// 5. Directory at reset-attributes is refused.
+		if err := os.Remove(resetPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(resetPath, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeWorkspaceGitResetAttributesInRoot(root, ws, false); err == nil {
+			t.Fatal("writeWorkspaceGitResetAttributesInRoot(dir) = nil, want refusal")
+		}
+	})
+
+	t.Run("Finding 2 & 3 live bwrap: 1.05 MiB and CR-separated nested .gitattributes stay clean under /etc/gitattributes", func(t *testing.T) {
+		bwrapPath, lookErr := exec.LookPath("bwrap")
+		if lookErr != nil {
+			t.Skip("bwrap not installed")
+		}
+		sysAttrFile := filepath.Join(t.TempDir(), "sys-gitattributes")
+		if err := os.WriteFile(sysAttrFile, []byte("[attr]nested-id ident\n[attr]release-id ident\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		freshHome := t.TempDir()
+		freshEnv := []string{"PATH=" + os.Getenv("PATH"), "HOME=" + freshHome}
+		runInBwrap := func(cwd string, gitArgs ...string) (string, error) {
+			args := []string{
+				"--bind", "/", "/",
+				"--dev", "/dev",
+				"--proc", "/proc",
+				"--overlay-src", "/etc",
+				"--tmp-overlay", "/etc",
+				"--ro-bind", sysAttrFile, "/etc/gitattributes",
+				"--chdir", cwd,
+				"git",
+			}
+			args = append(args, gitArgs...)
+			cmd := exec.Command(bwrapPath, args...)
+			cmd.Env = freshEnv
+			out, err := cmd.CombinedOutput()
+			return string(out), err
+		}
+		probeDir := t.TempDir()
+		if out, err := runInBwrap(probeDir, "init", "-q"); err != nil {
+			t.Skipf("bwrap userns unavailable: %v (%s)", err, strings.TrimSpace(out))
+		}
+
+		idBlob := "<!-- $Id: 0123456789abcdef0123456789abcdef01234567$ -->\n"
+		var bigNested strings.Builder
+		bigNested.WriteString("nested.html nested-id\n")
+		for i := 0; i < 66000; i++ {
+			bigNested.WriteString("# comment line!\n")
+		}
+
+		for _, tc := range []struct {
+			name      string
+			nestedRaw string
+		}{
+			{name: "space_control", nestedRaw: "nested.html nested-id\n"},
+			{name: "over_1mib_66k_comments", nestedRaw: bigNested.String()},
+			{name: "cr_separator", nestedRaw: "nested.html\rnested-id\n"},
+			{name: "cr_quoted_and_leading", nestedRaw: "\r\"nested.html\"\rnested-id\n"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				clearQwenEnv(t)
+				homeDir := t.TempDir()
+				t.Setenv("HOME", homeDir)
+				taskDir := t.TempDir()
+				starterDir := filepath.Join(taskDir, "starter")
+				if err := os.MkdirAll(filepath.Join(starterDir, "sub"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(starterDir, "package.json"), []byte(`{"name":"demo"}`), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(starterDir, "index.html"), []byte(idBlob), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(starterDir, "sub", "nested.html"), []byte(idBlob), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(starterDir, "sub", ".gitattributes"), []byte(tc.nestedRaw), 0o644); err != nil {
+					t.Fatal(err)
+				}
+
+				orig := runAgent
+				runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
+					now := time.Now()
+					return hud.Result{ExitCode: 0, StartedAt: now, EndedAt: now, WallS: 0.05}, nil
+				}
+				t.Cleanup(func() { runAgent = orig })
+
+				st, err := runstore.Open(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				bundle, err := Execute(context.Background(), st, RunRequest{
+					Task:        tasks.Task{ID: "r-rain-window", Dir: taskDir, StarterDir: "starter", Prompt: "build"},
+					User:        "tester",
+					Harness:     "custom",
+					Model:       "station/weights",
+					CustomCmd:   "true",
+					Headless:    true,
+					DisableHUD:  true,
+					SkipPower:   true,
+					SkipMetrics: true,
+				})
+				if err != nil {
+					t.Fatalf("Execute(%s): %v", tc.name, err)
+				}
+				pubWS := filepath.Join(bundle.Dir, "workspace")
+				// Verify byte-exact baseline blob.
+				gotBlob, err := runGitCheckedOutput(pubWS, "show", "HEAD:sub/nested.html")
+				if err != nil || gotBlob != idBlob {
+					t.Fatalf("%s baseline blob = (%q, %v), want exact %q", tc.name, gotBlob, err, idBlob)
+				}
+				// Verify ident is unspecified under mounted /etc/gitattributes!
+				attrOut, err := runInBwrap(pubWS, "check-attr", "ident", "nested-id", "--", "sub/nested.html")
+				if err != nil || !strings.Contains(attrOut, "ident: unspecified") || !strings.Contains(attrOut, "nested-id: set") {
+					t.Fatalf("%s bwrap check-attr = (%q, %v), want ident: unspecified and nested-id: set", tc.name, attrOut, err)
+				}
+				// Verify immediate and post-mtime-refresh plain fresh-HOME git status --porcelain is empty!
+				if statusOut, err := runInBwrap(pubWS, "status", "--porcelain"); err != nil || strings.TrimSpace(statusOut) != "" {
+					t.Fatalf("%s immediate bwrap status = (%q, %v), want empty", tc.name, statusOut, err)
+				}
+				future := time.Now().Add(2 * time.Second)
+				if err := os.Chtimes(filepath.Join(pubWS, "sub", "nested.html"), future, future); err != nil {
+					t.Fatal(err)
+				}
+				if statusOut, err := runInBwrap(pubWS, "status", "--porcelain"); err != nil || strings.TrimSpace(statusOut) != "" {
+					t.Fatalf("%s post-chtimes bwrap status = (%q, %v), want empty", tc.name, statusOut, err)
+				}
+			})
 		}
 	})
 }

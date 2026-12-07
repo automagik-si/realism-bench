@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -390,7 +391,11 @@ func ResolveEndpointLocality(opts TelemetryOpts) (isLocal bool, explicitRemote b
 	h := strings.ToLower(strings.TrimSpace(opts.Harness))
 	var settings harness.QwenSettings
 	if h == "qwen" || h == "qwen-code" {
-		settings, _ = harness.LoadEffectiveQwenSettings(opts.WorkDir)
+		var err error
+		settings, err = harness.LoadEffectiveQwenSettings(opts.WorkDir)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return false, false, ""
+		}
 	}
 	return ResolveEndpointLocalityWithSettings(opts, settings)
 }
@@ -415,6 +420,10 @@ func ResolveExplicitMetricsURL(flagVal string) string {
 // ResolveEndpointLocalityWithSettings resolves endpoint locality using a pre-loaded QwenSettings
 // snapshot (for qwen/qwen-code harnesses) so callers such as runner.Execute read settings.json once.
 func ResolveEndpointLocalityWithSettings(opts TelemetryOpts, settings harness.QwenSettings) (isLocal bool, explicitRemote bool, metricsURL string) {
+	h := strings.ToLower(strings.TrimSpace(opts.Harness))
+	if (h == "qwen" || h == "qwen-code") && settings.LoadErr != nil {
+		return false, false, ""
+	}
 	if explicit := ResolveExplicitMetricsURL(opts.VLLMMetricsURL); explicit != "" {
 		metricsURL = CanonicalMetricsURL(explicit)
 	}
@@ -426,7 +435,6 @@ func ResolveEndpointLocalityWithSettings(opts TelemetryOpts, settings harness.Qw
 		return true, false, metricsURL
 	}
 
-	h := strings.ToLower(strings.TrimSpace(opts.Harness))
 	if h == "qwen" || h == "qwen-code" {
 		reqModel := opts.Model
 		if opts.RawModelSet {
