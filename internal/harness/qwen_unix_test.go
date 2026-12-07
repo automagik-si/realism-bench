@@ -11917,3 +11917,275 @@ func TestFix49QwenLauncherGlobsNumericAndBooleanParity(t *testing.T) {
 		}
 	})
 }
+
+func TestFix50QwenDiagnosticPathsWasmSecureHeapAndNoInspect(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux-only launcher tests")
+	}
+
+	clearEnv := func(t *testing.T) {
+		t.Helper()
+		for _, kv := range os.Environ() {
+			k, _, _ := strings.Cut(kv, "=")
+			uk := strings.ToUpper(k)
+			if strings.HasPrefix(uk, "QWEN_") || strings.HasPrefix(uk, "OPENAI_") ||
+				strings.HasPrefix(uk, "ANTHROPIC_") || strings.HasPrefix(uk, "GEMINI_") ||
+				strings.HasPrefix(uk, "DASHSCOPE_") || strings.HasPrefix(uk, "D15_") ||
+				uk == "HOME" || uk == "USERPROFILE" || uk == "XDG_CONFIG_HOME" ||
+				uk == "NODE_OPTIONS" {
+				t.Setenv(k, "")
+			}
+		}
+	}
+
+	hostNode, nodeErr := exec.LookPath("node")
+	hasGlibcNode := nodeErr == nil && classifyLinuxELFEqualsMode(hostNode) == qwenEnvEqualsValuePrefix
+
+	runNode := func(t *testing.T, nodeOpts string, args []string) (int, string) {
+		t.Helper()
+		cmd := exec.Command(hostNode, args...)
+		env := make([]string, 0, len(os.Environ())+1)
+		for _, kv := range os.Environ() {
+			if !strings.HasPrefix(kv, "NODE_OPTIONS=") {
+				env = append(env, kv)
+			}
+		}
+		if nodeOpts != "" {
+			env = append(env, "NODE_OPTIONS="+nodeOpts)
+		}
+		cmd.Env = env
+		out, err := cmd.CombinedOutput()
+		if err == nil {
+			return 0, string(out)
+		}
+		var ee *exec.ExitError
+		if !errors.As(err, &ee) {
+			t.Fatalf("exec node %v failed: %v", args, err)
+		}
+		return ee.ExitCode(), string(out)
+	}
+
+	t.Run("HIGH 1: QwenLauncherDiagnosticFileRelPaths extracts configured diagnostic outputs cleanly", func(t *testing.T) {
+		if !hasGlibcNode {
+			t.Skip("glibc host node not available")
+		}
+		wsDir := t.TempDir()
+		scriptFile := filepath.Join(t.TempDir(), "entry.js")
+		if err := os.WriteFile(scriptFile, []byte("console.log('ok');\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		makeWrapper := func(t *testing.T, script string) string {
+			t.Helper()
+			d := t.TempDir()
+			if err := os.WriteFile(filepath.Join(d, "qwen"), []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			return d
+		}
+
+		// 1. Wrapper with --cpu-prof --cpu-prof-name=qwen-profile.json.
+		d1 := makeWrapper(t, fmt.Sprintf("#!/bin/sh\nexec %q --cpu-prof --cpu-prof-name=qwen-profile.json %q \"$@\"\n", hostNode, scriptFile))
+		got := QwenLauncherDiagnosticFileRelPaths(map[string]string{"PATH": d1 + ":/usr/bin:/bin"}, wsDir)
+		if !slices.Equal(got, []string{"qwen-profile.json"}) {
+			t.Fatalf("cpu-prof custom name = %v, want [qwen-profile.json]", got)
+		}
+
+		// 2. Wrapper with --cpu-prof-dir, --heap-prof, --report-filename, --redirect-warnings, --tls-keylog, --localstorage-file.
+		d2 := makeWrapper(t, fmt.Sprintf(
+			"#!/bin/sh\nexec %q --cpu-prof --cpu-prof-dir=profiles --cpu-prof-name=cpu.json --heap-prof --diagnostic-dir=diag --heap-prof-name=heap.json --report-dir=old --report-directory=rep --report-filename=r.json --redirect-warnings=warn.log --tls-keylog=tls.log --localstorage-file=store.db %q \"$@\"\n",
+			hostNode, scriptFile,
+		))
+		got2 := QwenLauncherDiagnosticFileRelPaths(map[string]string{"PATH": d2 + ":/usr/bin:/bin"}, wsDir)
+		want2 := []string{"diag/heap.json", "profiles/cpu.json", "rep/r.json", "store.db", "tls.log", "warn.log"}
+		if !slices.Equal(got2, want2) {
+			t.Fatalf("multi diagnostic paths = %v, want %v", got2, want2)
+		}
+
+		// 3. Protected core paths, escaping paths, stdout/stderr, and disabled --cpu-prof are never returned.
+		d3 := makeWrapper(t, fmt.Sprintf(
+			"#!/bin/sh\nexec %q --cpu-prof --no-cpu-prof --cpu-prof-name=disabled.json --heap-prof --heap-prof-name=src/main.js --report-filename=stdout --redirect-warnings=../escape.log --tls-keylog=realism.json --localstorage-file=LMARK.JSON %q \"$@\"\n",
+			hostNode, scriptFile,
+		))
+		got3 := QwenLauncherDiagnosticFileRelPaths(map[string]string{"PATH": d3 + ":/usr/bin:/bin"}, wsDir)
+		if len(got3) != 0 {
+			t.Fatalf("protected/escaping/disabled paths = %v, want empty", got3)
+		}
+
+		// 4. Multi-line opaque shell script STILL extracts diagnostic files from inherited NODE_OPTIONS.
+		d4 := makeWrapper(t, fmt.Sprintf("#!/bin/sh\nexport FOO=1\nexec %q %q \"$@\"\n", hostNode, scriptFile))
+		got4 := QwenLauncherDiagnosticFileRelPaths(map[string]string{
+			"PATH":         d4 + ":/usr/bin:/bin",
+			"NODE_OPTIONS": "--cpu-prof --cpu-prof-name=from-env.json",
+		}, wsDir)
+		if !slices.Equal(got4, []string{"from-env.json"}) {
+			t.Fatalf("multi-line wrapper + NODE_OPTIONS = %v, want [from-env.json]", got4)
+		}
+
+		// 5. Symlinked workDir resolves absolute path under realWS cleanly.
+		symParent := t.TempDir()
+		wsLink := filepath.Join(symParent, "ws-link")
+		if err := os.Symlink(wsDir, wsLink); err != nil {
+			t.Fatal(err)
+		}
+		realWS, err := filepath.EvalSymlinks(wsDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d5 := makeWrapper(t, fmt.Sprintf("#!/bin/sh\nexec %q --cpu-prof --cpu-prof-dir=%q --cpu-prof-name=real-prof.json %q \"$@\"\n", hostNode, realWS, scriptFile))
+		got5 := QwenLauncherDiagnosticFileRelPaths(map[string]string{"PATH": d5 + ":/usr/bin:/bin"}, wsLink)
+		if !slices.Equal(got5, []string{"real-prof.json"}) {
+			t.Fatalf("symlinked workDir realWS path = %v, want [real-prof.json]", got5)
+		}
+	})
+
+	t.Run("HIGH 2, HIGH 3, HIGH 4: expose-wasm, secure-heap-min clamping, and no-inspect / non-boolean negations", func(t *testing.T) {
+		if !hasGlibcNode {
+			t.Skip("glibc host node not available")
+		}
+		tmp := t.TempDir()
+		scriptFile := filepath.Join(tmp, "entry.js")
+		if err := os.WriteFile(scriptFile, []byte("console.log('ok');\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		cases := []struct {
+			name         string
+			nodeOpts     string
+			args         []string
+			wantExitCode int
+			wantStatus   qwenNodeArgsStatus
+		}{
+			// HIGH 2: --expose-wasm / --no-expose-wasm
+			{name: "no_expose_wasm_nonexec", args: []string{"--no-expose-wasm", scriptFile}, wantExitCode: 0, wantStatus: nodeArgsNonExec},
+			{name: "no_expose_wasm_underscore_nonexec", args: []string{"--no_expose_wasm", scriptFile}, wantExitCode: 0, wantStatus: nodeArgsNonExec},
+			{name: "expose_wasm_valid", args: []string{"--expose-wasm", scriptFile}, wantExitCode: 0, wantStatus: nodeArgsValid},
+			{name: "expose_wasm_underscore_valid", args: []string{"--expose_wasm", scriptFile}, wantExitCode: 0, wantStatus: nodeArgsValid},
+			{name: "no_expose_wasm_restored_valid", args: []string{"--no-expose-wasm", "--expose-wasm", scriptFile}, wantExitCode: 0, wantStatus: nodeArgsValid},
+			{name: "expose_wasm_then_disabled_nonexec", args: []string{"--expose-wasm", "--no-expose-wasm", scriptFile}, wantExitCode: 0, wantStatus: nodeArgsNonExec},
+			{name: "jitless_with_expose_wasm_still_nonexec", args: []string{"--jitless", "--expose-wasm", scriptFile}, wantExitCode: 0, wantStatus: nodeArgsNonExec},
+			{name: "expose_wasm_eq_true_nonexec", args: []string{"--expose-wasm=true", scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+			{name: "no_expose_wasm_eq_true_nonexec", args: []string{"--no-expose-wasm=true", scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+			{name: "no_no_expose_wasm_nonexec", args: []string{"--no-no-expose-wasm", scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+			{name: "node_options_expose_wasm_disallowed", nodeOpts: "--expose-wasm", args: []string{scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+			{name: "node_options_no_expose_wasm_disallowed", nodeOpts: "--no-expose-wasm", args: []string{scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+
+			// HIGH 3: --secure-heap-min clamping to --secure-heap
+			{name: "secure_heap_4096_min_4097_clamped_valid", args: []string{"--secure-heap=4096", "--secure-heap-min=4097", scriptFile}, wantExitCode: 0, wantStatus: nodeArgsValid},
+			{name: "secure_heap_4096_min_8193_clamped_valid", args: []string{"--secure-heap=4096", "--secure-heap-min=8193", scriptFile}, wantExitCode: 0, wantStatus: nodeArgsValid},
+			{name: "secure_heap_4096_min_4096_valid", args: []string{"--secure-heap=4096", "--secure-heap-min=4096", scriptFile}, wantExitCode: 0, wantStatus: nodeArgsValid},
+			{name: "secure_heap_4096_min_4095_nonexec", args: []string{"--secure-heap=4096", "--secure-heap-min=4095", scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+			{name: "secure_heap_4096_min_3bytes_nonexec", args: []string{"--secure-heap=4096", "--secure-heap-min=3bytes", scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+			{name: "secure_heap_4096_min_0_valid", args: []string{"--secure-heap=4096", "--secure-heap-min=0", scriptFile}, wantExitCode: 0, wantStatus: nodeArgsValid},
+			{name: "secure_heap_4096_min_neg1_valid", args: []string{"--secure-heap=4096", "--secure-heap-min=-1", scriptFile}, wantExitCode: 0, wantStatus: nodeArgsValid},
+
+			// HIGH 4: --no-inspect / --no-inspect-brk / --no-inspect-wait and invalid non-boolean negations
+			{name: "no_inspect_valid", args: []string{"--no-inspect", scriptFile}, wantExitCode: 0, wantStatus: nodeArgsValid},
+			{name: "no_inspect_underscore_valid", args: []string{"--no_inspect", scriptFile}, wantExitCode: 0, wantStatus: nodeArgsValid},
+			{name: "no_inspect_brk_valid", args: []string{"--no-inspect-brk", scriptFile}, wantExitCode: 0, wantStatus: nodeArgsValid},
+			{name: "no_inspect_wait_valid", args: []string{"--no-inspect-wait", scriptFile}, wantExitCode: 0, wantStatus: nodeArgsValid},
+			{name: "inspect_0_then_no_inspect_valid", args: []string{"--inspect=0", "--no-inspect", scriptFile}, wantExitCode: 0, wantStatus: nodeArgsValid},
+			{name: "node_options_no_inspect_valid", nodeOpts: "--no-inspect", args: []string{scriptFile}, wantExitCode: 0, wantStatus: nodeArgsValid},
+			{name: "node_options_no_inspect_brk_valid", nodeOpts: "--no-inspect-brk", args: []string{scriptFile}, wantExitCode: 0, wantStatus: nodeArgsValid},
+			{name: "node_options_no_inspect_wait_valid", nodeOpts: "--no-inspect-wait", args: []string{scriptFile}, wantExitCode: 0, wantStatus: nodeArgsValid},
+			{name: "no_inspect_eq_true_nonexec", args: []string{"--no-inspect=true", scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+			{name: "no_inspect_eq_false_nonexec", args: []string{"--no-inspect=false", scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+			{name: "no_inspect_eq_empty_nonexec", args: []string{"--no-inspect=", scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+			{name: "no_inspect_brk_eq_true_nonexec", args: []string{"--no-inspect-brk=true", scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+			{name: "no_inspect_wait_eq_true_nonexec", args: []string{"--no-inspect-wait=true", scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+			{name: "node_options_no_inspect_eq_true_nonexec", nodeOpts: "--no-inspect=true", args: []string{scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+			{name: "no_no_inspect_nonexec", args: []string{"--no-no-inspect", scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+			{name: "inspect_65536_then_no_inspect_nonexec", args: []string{"--inspect=65536", "--no-inspect", scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+			{name: "no_inspect_port_nonexec", args: []string{"--no-inspect-port", scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+			{name: "no_inspect_port_eq_nonexec", args: []string{"--no-inspect-port=9229", scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+			{name: "no_debug_port_nonexec", args: []string{"--no-debug-port", scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+			{name: "no_title_nonexec", args: []string{"--no-title", scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+			{name: "no_title_eq_nonexec", args: []string{"--no-title=qwen", scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+			{name: "no_conditions_nonexec", args: []string{"--no-conditions", scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+			{name: "no_max_old_space_size_nonexec", args: []string{"--no-max-old-space-size", scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+			{name: "no_max_old_space_size_eq_nonexec", args: []string{"--no-max-old-space-size=1024", scriptFile}, wantExitCode: 9, wantStatus: nodeArgsNonExec},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				gotExit, out := runNode(t, tc.nodeOpts, tc.args)
+				if gotExit != tc.wantExitCode {
+					t.Fatalf("real node (NODE_OPTIONS=%q) %v exit=%d (out=%q), want %d", tc.nodeOpts, tc.args, gotExit, out, tc.wantExitCode)
+				}
+				if got := validateNodeLauncherArgsWithEnv(tc.args, tc.nodeOpts, true, ""); got != tc.wantStatus {
+					t.Fatalf("validateNodeLauncherArgsWithEnv(%v, %q) = %v, want %v", tc.args, tc.nodeOpts, got, tc.wantStatus)
+				}
+			})
+		}
+
+		// End-to-end LoadEffectiveQwenSettingsInRoot verification on glibc-dependent ${D15_PAIR=west} and ${D15_ROUTE}.
+		e2eCases := []struct {
+			name        string
+			flags       string
+			expr        string
+			wantNonExec bool
+			wantEP      string
+		}{
+			{name: "no_expose_wasm_route_nonexec", flags: "--no-expose-wasm", expr: "${D15_ROUTE}", wantNonExec: true, wantEP: ""},
+			{name: "no_expose_wasm_restored_pair_local", flags: "--no-expose-wasm --expose-wasm", expr: "${D15_PAIR=west}", wantNonExec: false, wantEP: "http://127.0.0.1:38501/v1"},
+			{name: "secure_heap_4096_min_4097_pair_local", flags: "--secure-heap=4096 --secure-heap-min=4097", expr: "${D15_PAIR=west}", wantNonExec: false, wantEP: "http://127.0.0.1:38501/v1"},
+			{name: "secure_heap_4096_min_4095_route_nonexec", flags: "--secure-heap=4096 --secure-heap-min=4095", expr: "${D15_ROUTE}", wantNonExec: true, wantEP: ""},
+			{name: "no_inspect_pair_local", flags: "--no-inspect", expr: "${D15_PAIR=west}", wantNonExec: false, wantEP: "http://127.0.0.1:38501/v1"},
+			{name: "inspect_0_no_inspect_pair_local", flags: "--inspect=0 --no-inspect", expr: "${D15_PAIR=west}", wantNonExec: false, wantEP: "http://127.0.0.1:38501/v1"},
+			{name: "no_inspect_eq_true_route_nonexec", flags: "--no-inspect=true", expr: "${D15_ROUTE}", wantNonExec: true, wantEP: ""},
+			{name: "inspect_65536_no_inspect_route_nonexec", flags: "--inspect=65536 --no-inspect", expr: "${D15_ROUTE}", wantNonExec: true, wantEP: ""},
+		}
+		for _, tc := range e2eCases {
+			t.Run("e2e_"+tc.name, func(t *testing.T) {
+				clearEnv(t)
+				binDir := t.TempDir()
+				qwenScript := fmt.Sprintf("#!/bin/sh\nexec %q %s %q \"$@\"\n", hostNode, tc.flags, scriptFile)
+				if err := os.WriteFile(filepath.Join(binDir, "qwen"), []byte(qwenScript), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				homeDir := t.TempDir()
+				qHome := filepath.Join(homeDir, "qwen-home")
+				sysDir := filepath.Join(homeDir, "sys")
+				wsDir := t.TempDir()
+				for _, d := range []string{qHome, sysDir} {
+					if err := os.MkdirAll(d, 0o755); err != nil {
+						t.Fatal(err)
+					}
+				}
+				t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+				t.Setenv("HOME", homeDir)
+				t.Setenv("QWEN_HOME", qHome)
+				t.Setenv("OPENAI_API_KEY", "dummy-key")
+				t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", filepath.Join(sysDir, "absent-sys.json"))
+				t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", filepath.Join(sysDir, "absent-def.json"))
+				t.Setenv("D15_ROUTE", "http://127.0.0.1:38501/v1")
+				t.Setenv("D15_PAIR", "west=http://127.0.0.1:38501/v1")
+				if err := os.WriteFile(filepath.Join(qHome, "settings.json"),
+					[]byte(fmt.Sprintf(`{"$version":4,"advanced":{"excludedEnvVars":false},"env":{"OPENAI_BASE_URL":%q}}`, tc.expr)), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				root, err := os.OpenRoot(wsDir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = root.Close() })
+				snap, lerr := LoadEffectiveQwenSettingsInRoot(root, wsDir)
+				if tc.wantNonExec {
+					if lerr == nil || !snap.NonExecLauncher {
+						t.Fatalf("LoadEffectiveQwenSettingsInRoot(%s) = (lerr=%v, NonExec=%v), want err + NonExec=true", tc.name, lerr, snap.NonExecLauncher)
+					}
+					if _, _, ep, ok := ResolveQwenActiveEndpoint("station/weights", snap); ok || ep != "" {
+						t.Fatalf("ResolveQwenActiveEndpoint(%s) = (%q, %v), want (\"\", false)", tc.name, ep, ok)
+					}
+				} else {
+					if lerr != nil || snap.LoadErr != nil || snap.NonExecLauncher {
+						t.Fatalf("LoadEffectiveQwenSettingsInRoot(%s) = (lerr=%v, LoadErr=%v, NonExec=%v), want valid", tc.name, lerr, snap.LoadErr, snap.NonExecLauncher)
+					}
+					if _, _, ep, ok := ResolveQwenActiveEndpoint("station/weights", snap); !ok || ep != tc.wantEP {
+						t.Fatalf("ResolveQwenActiveEndpoint(%s) = (%q, %v), want (%q, true)", tc.name, ep, ok, tc.wantEP)
+					}
+				}
+			})
+		}
+	})
+}

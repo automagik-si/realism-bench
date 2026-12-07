@@ -3024,6 +3024,7 @@ var qwenNodeNegativeDefaultBoolOpts = map[string]bool{
 // but reject `=<val>` with exit 9 (`illegal value for flag ... of type bool`).
 var qwenSafeNodeV8BoolOpts = map[string]bool{
 	"--expose-gc":                             true,
+	"--expose-wasm":                           true,
 	"--disallow-code-generation-from-strings": true,
 	"--jitless":                               true,
 	"--huge-max-old-generation-size":          true,
@@ -3117,6 +3118,7 @@ var qwenNodeDisallowedInNodeOptions = map[string]bool{
 	"-p":                                        true,
 	"--print":                                   true,
 	"--prof":                                    true,
+	"--expose-wasm":                             true,
 	"--test":                                    true,
 	"--watch":                                   true,
 	"--run":                                     true,
@@ -3640,6 +3642,10 @@ func (s *nodeOptionEvalState) setBool(canonKey string, val bool) {
 	if s.boolState == nil {
 		s.boolState = make(map[string]bool)
 	}
+	if canonKey == "--expose-wasm" {
+		s.boolState["--no-expose-wasm"] = !val
+		return
+	}
 	s.boolState[canonKey] = val
 }
 
@@ -3651,6 +3657,9 @@ func (s *nodeOptionEvalState) hasDefinitiveConflict() bool {
 func (s *nodeOptionEvalState) recordScalar(normOpt, val string, hasEq bool) {
 	if s.scalars == nil {
 		s.scalars = make(map[string]nodeScalarOptVal)
+	}
+	if normOpt == "--report-dir" {
+		normOpt = "--report-directory"
 	}
 	s.scalars[normOpt] = nodeScalarOptVal{val: val, hasEq: hasEq}
 	if normOpt == "--allow-fs-read" || normOpt == "--allow-fs-write" {
@@ -3731,7 +3740,8 @@ func (s *nodeOptionEvalState) checkStageOptions(finalStage bool) qwenNodeArgsSta
 	}
 
 	// Power-of-two checks in C++ CheckOptions() using exact C strtoll base-10 conversion:
-	// --secure-heap (when > 0) and --secure-heap-min (only when effective --secure-heap > 0 and min > 0).
+	// --secure-heap (when > 0) and --secure-heap-min (clamped to std::min(secureHeap, minVal)
+	// before power-of-two check, matching Node v22 PerProcessOptions::CheckOptions).
 	var secureHeap int64
 	if sv, ok := s.scalars["--secure-heap"]; ok && sv.val != "" {
 		secureHeap = parseCStrtollBase10(sv.val)
@@ -3742,7 +3752,7 @@ func (s *nodeOptionEvalState) checkStageOptions(finalStage bool) qwenNodeArgsSta
 	if secureHeap > 0 {
 		if sv, ok := s.scalars["--secure-heap-min"]; ok && sv.val != "" {
 			minVal := parseCStrtollBase10(sv.val)
-			if minVal > 0 && (minVal&(minVal-1)) != 0 {
+			if minVal > 0 && minVal < secureHeap && (minVal&(minVal-1)) != 0 {
 				return nodeArgsNonExec
 			}
 		}
@@ -3777,9 +3787,11 @@ func (s *nodeOptionEvalState) checkFinalOptions(scriptPath string) qwenNodeArgsS
 	//   - --permission: disables fchmod during ExtensionStore startup
 	//   - --no-experimental-fetch: removes global Headers/fetch (`Headers is not defined`)
 	//   - --jitless: disables WASM llhttp used by Node undici fetch (`Connection error`)
+	//   - --no-expose-wasm: disables WebAssembly used by Node undici fetch (`Connection error`)
 	if s.boolState["--permission"] ||
 		s.boolState["--no-experimental-fetch"] ||
-		s.boolState["--jitless"] {
+		s.boolState["--jitless"] ||
+		s.boolState["--no-expose-wasm"] {
 		return nodeArgsNonExec
 	}
 
@@ -3970,6 +3982,18 @@ func (s *nodeOptionEvalState) parseStageWords(args []strictShellWord, inNodeOpti
 				i++
 				continue
 			}
+			if strings.HasPrefix(normOpt, "--no-") {
+				baseOpt := "--" + strings.TrimPrefix(normOpt, "--no-")
+				if qwenSafeNodeOptionalEqOpts[baseOpt] || qwenSafeNodeOneArgOpts[baseOpt] || qwenSafeNodeEqualsOnlyOpts[baseOpt] {
+					return "", false, nodeArgsNonExec
+				}
+				if strings.HasPrefix(baseOpt, "--no-") {
+					innerOpt := "--" + strings.TrimPrefix(baseOpt, "--no-")
+					if qwenSafeNodeOptionalEqOpts[innerOpt] || qwenSafeNodeOneArgOpts[innerOpt] || qwenSafeNodeEqualsOnlyOpts[innerOpt] {
+						return "", false, nodeArgsNonExec
+					}
+				}
+			}
 			if normOpt == "--eval" || normOpt == "--print" {
 				s.sawEvalOrPrint = true
 			}
@@ -4007,6 +4031,22 @@ func (s *nodeOptionEvalState) parseStageWords(args []strictShellWord, inNodeOpti
 		if qwenSafeNodeOptionalEqOpts[normOpt] {
 			i++
 			continue
+		}
+		if strings.HasPrefix(normOpt, "--no-") {
+			baseOpt := "--" + strings.TrimPrefix(normOpt, "--no-")
+			if qwenSafeNodeOptionalEqOpts[baseOpt] {
+				i++
+				continue
+			}
+			if qwenSafeNodeOneArgOpts[baseOpt] || qwenSafeNodeEqualsOnlyOpts[baseOpt] {
+				return "", false, nodeArgsNonExec
+			}
+			if strings.HasPrefix(baseOpt, "--no-") {
+				innerOpt := "--" + strings.TrimPrefix(baseOpt, "--no-")
+				if qwenSafeNodeOptionalEqOpts[innerOpt] || qwenSafeNodeOneArgOpts[innerOpt] || qwenSafeNodeEqualsOnlyOpts[innerOpt] {
+					return "", false, nodeArgsNonExec
+				}
+			}
 		}
 		if qwenSafeNodeOneArgOpts[normOpt] {
 			if i+1 >= len(args) {
@@ -4079,6 +4119,38 @@ func validateNodeLauncherArgsWithEnv(args []string, nodeOpts string, requireScri
 	return validateNodeLauncherWordsWithEnv(stringsToStrictShellWords(args), nodeOpts, requireScript, shebangScriptPath)
 }
 
+// evalNodeLauncherWordsWithEnv evaluates Node v22 options across both Stage 1 (inherited
+// NODE_OPTIONS) and Stage 2 (POSIX shell CLI words before the script operand) on a shared option
+// state, returning both the accumulated option state and the classification status.
+func evalNodeLauncherWordsWithEnv(args []strictShellWord, nodeOpts string, requireScript bool, shebangScriptPath string) (nodeOptionEvalState, qwenNodeArgsStatus) {
+	var state nodeOptionEvalState
+
+	if nodeOpts != "" {
+		envArgs, ok := parseNodeOptionsEnvVar(nodeOpts)
+		if !ok {
+			return state, nodeArgsNonExec
+		}
+		if len(envArgs) > 0 {
+			_, _, st := state.parseStageWords(stringsToStrictShellWords(envArgs), true, false, "")
+			if st == nodeArgsNonExec {
+				return state, nodeArgsNonExec
+			}
+			if state.checkStageOptions(false) == nodeArgsNonExec {
+				return state, nodeArgsNonExec
+			}
+		}
+	}
+
+	scriptPath, _, st := state.parseStageWords(args, false, requireScript, shebangScriptPath)
+	if st == nodeArgsNonExec {
+		return state, nodeArgsNonExec
+	}
+	if state.checkStageOptions(true) == nodeArgsNonExec {
+		return state, nodeArgsNonExec
+	}
+	return state, state.checkFinalOptions(scriptPath)
+}
+
 // validateNodeLauncherWordsWithEnv evaluates Node v22 options across both Stage 1 (inherited
 // NODE_OPTIONS) and Stage 2 (POSIX shell CLI words before the script operand) on a shared option
 // state, preserving glob provenance on unquoted shell wildcard words:
@@ -4086,39 +4158,15 @@ func validateNodeLauncherArgsWithEnv(args []string, nodeOpts string, requireScri
 //     non-glob execution flag whose stage and final effective option state passes Node v22 and Qwen
 //     compatibility validation.
 //   - nodeArgsNonExec: proven terminal diagnostic, Qwen-incompatible mode (--permission,
-//     --no-experimental-fetch, --jitless), disallowed NODE_OPTIONS flag or syntax error, rejected
-//     option spelling or value, mutually exclusive option pair, missing companion flag, invalid
-//     final --secure-heap / --secure-heap-min / --heap-prof-interval, `--input-type` on ESM entry,
-//     space-separated V8 size_t flag, missing value, or missing script operand.
+//     --no-experimental-fetch, --jitless, --no-expose-wasm), disallowed NODE_OPTIONS flag or syntax
+//     error, rejected option spelling or value, mutually exclusive option pair, missing companion
+//     flag, invalid final --secure-heap / --secure-heap-min / --heap-prof-interval, `--input-type`
+//     on ESM entry, space-separated V8 size_t flag, missing value, or missing script operand.
 //   - nodeArgsOpaque: opaque runnable options (e.g. --require, --import, --loader, --env-file,
 //     -e/--eval, unquoted glob words without definitive non-exec state, or unrecognized flags).
 func validateNodeLauncherWordsWithEnv(args []strictShellWord, nodeOpts string, requireScript bool, shebangScriptPath string) qwenNodeArgsStatus {
-	var state nodeOptionEvalState
-
-	if nodeOpts != "" {
-		envArgs, ok := parseNodeOptionsEnvVar(nodeOpts)
-		if !ok {
-			return nodeArgsNonExec
-		}
-		if len(envArgs) > 0 {
-			_, _, st := state.parseStageWords(stringsToStrictShellWords(envArgs), true, false, "")
-			if st == nodeArgsNonExec {
-				return nodeArgsNonExec
-			}
-			if state.checkStageOptions(false) == nodeArgsNonExec {
-				return nodeArgsNonExec
-			}
-		}
-	}
-
-	scriptPath, _, st := state.parseStageWords(args, false, requireScript, shebangScriptPath)
-	if st == nodeArgsNonExec {
-		return nodeArgsNonExec
-	}
-	if state.checkStageOptions(true) == nodeArgsNonExec {
-		return nodeArgsNonExec
-	}
-	return state.checkFinalOptions(scriptPath)
+	_, st := evalNodeLauncherWordsWithEnv(args, nodeOpts, requireScript, shebangScriptPath)
+	return st
 }
 
 func parseDirectLoaderTargetWords(args []strictShellWord, loaderMode qwenProcessEnvEqualsMode) (targetProg string, progArgs []strictShellWord, status qwenLoaderArgsStatus) {
@@ -4790,6 +4838,248 @@ func detectQwenLauncherRuntime(env map[string]string) (qwenProcessEnvEqualsMode,
 func detectQwenProcessEnvEqualsMode(env map[string]string, _, _ string) qwenProcessEnvEqualsMode {
 	mode, _ := detectQwenLauncherRuntime(env)
 	return mode
+}
+
+func firstNonEmptyString(vals ...string) string {
+	for _, v := range vals {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func parseNodeOptionsOnlyState(nodeOpts string) nodeOptionEvalState {
+	var state nodeOptionEvalState
+	if nodeOpts == "" {
+		return state
+	}
+	envArgs, ok := parseNodeOptionsEnvVar(nodeOpts)
+	if !ok || len(envArgs) == 0 {
+		return state
+	}
+	_, _, _ = state.parseStageWords(stringsToStrictShellWords(envArgs), true, false, "")
+	return state
+}
+
+func collectQwenLauncherNodeOptionStateFromPath(binPath, pathEnv, nodeOpts string, depth int) nodeOptionEvalState {
+	if depth > maxLinuxExecClassifyDepth || binPath == "" {
+		return parseNodeOptionsOnlyState(nodeOpts)
+	}
+	f, err := openExternalRegularFileNonBlockFollowingSymlinks(binPath)
+	if err != nil {
+		return parseNodeOptionsOnlyState(nodeOpts)
+	}
+	defer f.Close()
+
+	if ef, err := elf.NewFile(f); err == nil {
+		_ = ef.Close()
+		return parseNodeOptionsOnlyState(nodeOpts)
+	}
+
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return parseNodeOptionsOnlyState(nodeOpts)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxShellLauncherBytes+1))
+	if err != nil || len(data) < 2 || data[0] != '#' || data[1] != '!' {
+		return parseNodeOptionsOnlyState(nodeOpts)
+	}
+
+	interp, rest, ok := parseShebangLine(data)
+	if !ok || !filepath.IsAbs(interp) {
+		return parseNodeOptionsOnlyState(nodeOpts)
+	}
+	base := filepath.Base(interp)
+
+	parseShellBody := func() nodeOptionEvalState {
+		cmd, args, ok := parseSingleCommandShellLauncherWords(data)
+		if !ok {
+			return parseNodeOptionsOnlyState(nodeOpts)
+		}
+		var target string
+		if strings.Contains(cmd, "/") {
+			if !filepath.IsAbs(cmd) {
+				return parseNodeOptionsOnlyState(nodeOpts)
+			}
+			target = cmd
+		} else {
+			target = lookupExecInPATH(pathEnv, cmd)
+		}
+		if target == "" {
+			return parseNodeOptionsOnlyState(nodeOpts)
+		}
+		targetBase := filepath.Base(target)
+		realBase := ""
+		if realPath, rerr := filepath.EvalSymlinks(target); rerr == nil && realPath != "" {
+			realBase = filepath.Base(realPath)
+		}
+		loaderMode := classifyLoaderName(targetBase)
+		if loaderMode == qwenEnvEqualsUnknown {
+			loaderMode = classifyLoaderName(realBase)
+		}
+		switch {
+		case isNodeBinaryName(targetBase) || isNodeBinaryName(realBase):
+			state, _ := evalNodeLauncherWordsWithEnv(args, nodeOpts, true, "")
+			return state
+		case loaderMode != qwenEnvEqualsUnknown:
+			prog, progArgs, loaderStatus := parseDirectLoaderTargetWords(args, loaderMode)
+			if loaderStatus != loaderArgsValid {
+				return parseNodeOptionsOnlyState(nodeOpts)
+			}
+			progBase := filepath.Base(prog)
+			progRealBase := ""
+			if filepath.IsAbs(prog) {
+				if realProg, rerr := filepath.EvalSymlinks(prog); rerr == nil && realProg != "" {
+					progRealBase = filepath.Base(realProg)
+				}
+			}
+			if isNodeBinaryName(progBase) || isNodeBinaryName(progRealBase) {
+				state, _ := evalNodeLauncherWordsWithEnv(progArgs, nodeOpts, true, "")
+				return state
+			}
+			return parseNodeOptionsOnlyState(nodeOpts)
+		case targetBase == "qwen" || realBase == "qwen":
+			return collectQwenLauncherNodeOptionStateFromPath(target, pathEnv, nodeOpts, depth+1)
+		default:
+			return parseNodeOptionsOnlyState(nodeOpts)
+		}
+	}
+
+	switch {
+	case base == "env":
+		prog, trailing, envStatus := parseStrictEnvShebangTarget(rest)
+		if envStatus != envShebangValid {
+			return parseNodeOptionsOnlyState(nodeOpts)
+		}
+		progBase := filepath.Base(prog)
+		if isPOSIXShellName(progBase) {
+			if len(trailing) > 0 && !(len(trailing) == 1 && isAllowedShellShebangRest(trailing[0])) {
+				return parseNodeOptionsOnlyState(nodeOpts)
+			}
+			return parseShellBody()
+		}
+		if !isNodeBinaryName(progBase) {
+			return parseNodeOptionsOnlyState(nodeOpts)
+		}
+		state, _ := evalNodeLauncherWordsWithEnv(stringsToStrictShellWords(trailing), nodeOpts, false, binPath)
+		return state
+	case isNodeBinaryName(base):
+		if rest != "" && strings.IndexByte(rest, 0) < 0 && strings.HasPrefix(rest, "-") {
+			state, _ := evalNodeLauncherWordsWithEnv(stringsToStrictShellWords([]string{rest}), nodeOpts, false, binPath)
+			return state
+		}
+		return parseNodeOptionsOnlyState(nodeOpts)
+	case isPOSIXShellName(base):
+		if !isAllowedShellShebangRest(rest) {
+			return parseNodeOptionsOnlyState(nodeOpts)
+		}
+		return parseShellBody()
+	default:
+		return parseNodeOptionsOnlyState(nodeOpts)
+	}
+}
+
+func extractNodeDiagnosticFileRelPaths(state nodeOptionEvalState, workDir string) []string {
+	if workDir == "" {
+		return nil
+	}
+	absWS, realWS := resolveWorkspaceBounds(workDir)
+	if absWS == "" {
+		return nil
+	}
+	var rawPaths []string
+	if state.boolState["--cpu-prof"] {
+		if name := state.scalars["--cpu-prof-name"].val; name != "" {
+			dir := firstNonEmptyString(state.scalars["--cpu-prof-dir"].val, state.scalars["--diagnostic-dir"].val)
+			if dir != "" {
+				rawPaths = append(rawPaths, filepath.Join(dir, name))
+			} else {
+				rawPaths = append(rawPaths, name)
+			}
+		}
+	}
+	if state.boolState["--heap-prof"] {
+		if name := state.scalars["--heap-prof-name"].val; name != "" {
+			dir := firstNonEmptyString(state.scalars["--heap-prof-dir"].val, state.scalars["--diagnostic-dir"].val)
+			if dir != "" {
+				rawPaths = append(rawPaths, filepath.Join(dir, name))
+			} else {
+				rawPaths = append(rawPaths, name)
+			}
+		}
+	}
+	if name := state.scalars["--report-filename"].val; name != "" && name != "stdout" && name != "stderr" {
+		dir := firstNonEmptyString(state.scalars["--report-directory"].val, state.scalars["--diagnostic-dir"].val)
+		if dir != "" {
+			rawPaths = append(rawPaths, filepath.Join(dir, name))
+		} else {
+			rawPaths = append(rawPaths, name)
+		}
+	}
+	for _, opt := range []string{"--redirect-warnings", "--tls-keylog", "--localstorage-file"} {
+		if p := state.scalars[opt].val; p != "" {
+			rawPaths = append(rawPaths, p)
+		}
+	}
+	if len(rawPaths) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(rawPaths))
+	out := make([]string, 0, len(rawPaths))
+	for _, raw := range rawPaths {
+		if raw == "" || strings.IndexByte(raw, 0) >= 0 {
+			continue
+		}
+		cand := raw
+		if !filepath.IsAbs(cand) {
+			cand = filepath.Join(absWS, cand)
+		}
+		rel, ok := workspaceRelFromLexicalPath(cand, absWS, realWS)
+		if !ok || rel == "" || rel == "." || rel == ".." || strings.HasPrefix(rel, "../") {
+			continue
+		}
+		if runstore.IsProtectedCoreStarterPath(rel) {
+			continue
+		}
+		if !seen[rel] {
+			seen[rel] = true
+			out = append(out, rel)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// QwenLauncherDiagnosticFileRelPaths performs pure-static, zero-exec, nonblocking inspection of
+// NODE_OPTIONS and the active `qwen` launcher in PATH to return sorted, slash-normalized
+// workspace-relative paths of explicitly configured Node diagnostic output files (such as
+// `--cpu-prof --cpu-prof-name=...`, `--heap-prof --heap-prof-name=...`, `--report-filename=...`,
+// `--redirect-warnings=...`, `--tls-keylog=...`, `--localstorage-file=...`) that resolve strictly
+// inside workDir and never name protected core starter paths.
+func QwenLauncherDiagnosticFileRelPaths(env map[string]string, workDir string) []string {
+	if workDir == "" {
+		return nil
+	}
+	var pathEnv, nodeOpts string
+	if env == nil {
+		pathEnv = os.Getenv("PATH")
+		nodeOpts = os.Getenv("NODE_OPTIONS")
+	} else {
+		var hasPath bool
+		pathEnv, hasPath = env["PATH"]
+		if !hasPath {
+			pathEnv = os.Getenv("PATH")
+		}
+		nodeOpts = env["NODE_OPTIONS"]
+	}
+
+	var state nodeOptionEvalState
+	if qwenPath := lookupExecInPATH(pathEnv, "qwen"); qwenPath != "" {
+		state = collectQwenLauncherNodeOptionStateFromPath(qwenPath, pathEnv, nodeOpts, 0)
+	} else {
+		state = parseNodeOptionsOnlyState(nodeOpts)
+	}
+	return extractNodeDiagnosticFileRelPaths(state, workDir)
 }
 
 func memoizedQwenProcessEnvEqualsMode(env map[string]string, absWS, realWS string) func() qwenProcessEnvEqualsMode {

@@ -10434,3 +10434,328 @@ process.stdout.write(JSON.stringify(out));
 		}
 	})
 }
+
+func TestFix50RunnerDiagnosticProvenanceAndLauncherAttribution(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux-only launcher tests")
+	}
+	hostNode, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not found on PATH")
+	}
+
+	clearEnv := func(t *testing.T) {
+		t.Helper()
+		for _, kv := range os.Environ() {
+			k, _, _ := strings.Cut(kv, "=")
+			uk := strings.ToUpper(k)
+			if strings.HasPrefix(uk, "QWEN_") || strings.HasPrefix(uk, "OPENAI_") ||
+				strings.HasPrefix(uk, "ANTHROPIC_") || strings.HasPrefix(uk, "GEMINI_") ||
+				strings.HasPrefix(uk, "DASHSCOPE_") || strings.HasPrefix(uk, "D15_") ||
+				uk == "HOME" || uk == "USERPROFILE" || uk == "XDG_CONFIG_HOME" ||
+				uk == "NODE_OPTIONS" {
+				t.Setenv(k, "")
+				_ = os.Unsetenv(k)
+			}
+		}
+	}
+
+	t.Run("HIGH 1: custom CPU profile recorded in starter_excluded.json without scrubbing, never excludes symlinks or starter files", func(t *testing.T) {
+		for _, agentFailed := range []bool{false, true} {
+			name := "agent_ok"
+			if agentFailed {
+				name = "agent_err"
+			}
+			t.Run(name, func(t *testing.T) {
+				clearEnv(t)
+				t.Chdir(t.TempDir())
+				homeDir := t.TempDir()
+				qHome := filepath.Join(homeDir, "qwen-home")
+				sysDir := filepath.Join(homeDir, "sys")
+				binDir := t.TempDir()
+				for _, d := range []string{qHome, sysDir} {
+					if err := os.MkdirAll(d, 0o755); err != nil {
+						t.Fatal(err)
+					}
+				}
+				wrapper := fmt.Sprintf("#!/bin/sh\nexec %q --cpu-prof --cpu-prof-name=qwen-profile.json --heap-prof --heap-prof-name=index.html --redirect-warnings=link.log --tls-keylog=missing.log /opt/qwen/cli.js \"$@\"\n", hostNode)
+				if err := os.WriteFile(filepath.Join(binDir, "qwen"), []byte(wrapper), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(qHome, "settings.json"), []byte(`{"$version":4}`), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+				t.Setenv("HOME", homeDir)
+				t.Setenv("QWEN_HOME", qHome)
+				t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", filepath.Join(sysDir, "absent-sys.json"))
+				t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", filepath.Join(sysDir, "absent-def.json"))
+
+				taskDir := t.TempDir()
+				starterDir := filepath.Join(taskDir, "starter")
+				if err := os.MkdirAll(filepath.Join(starterDir, "src"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(starterDir, "src", "main.js"), []byte("export const x = 1;\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(starterDir, "index.html"), []byte("<!doctype html>\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(starterDir, "realism.json"), []byte(`{"serve":"node s.js","port":0,"entry":"/"}`), 0o644); err != nil {
+					t.Fatal(err)
+				}
+
+				origRunAgent := runAgent
+				runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
+					// Write real regular diagnostic file qwen-profile.json AND a symlink link.log.
+					if err := os.WriteFile(filepath.Join(opts.WorkDir, "qwen-profile.json"), []byte(`{"nodes":[],"samples":[]}`), 0o644); err != nil {
+						return hud.Result{}, err
+					}
+					if err := os.Symlink("src/main.js", filepath.Join(opts.WorkDir, "link.log")); err != nil {
+						return hud.Result{}, err
+					}
+					// Commit qwen-profile.json in Git to prove verifyNoSensitivePathsInGit NEVER rejects diagnostic outputs.
+					for _, gargs := range [][]string{{"add", "qwen-profile.json"}, {"commit", "-q", "-m", "diag"}} {
+						cmd := exec.Command("git", gargs...)
+						cmd.Dir = opts.WorkDir
+						if out, err := cmd.CombinedOutput(); err != nil {
+							return hud.Result{}, fmt.Errorf("git %v: %v (%s)", gargs, err, string(out))
+						}
+					}
+					now := time.Now()
+					if agentFailed {
+						return hud.Result{ExitCode: 1, StartedAt: now, EndedAt: now, WallS: 0.05}, errors.New("agent failed")
+					}
+					return hud.Result{ExitCode: 0, StartedAt: now, EndedAt: now, WallS: 0.05}, nil
+				}
+				t.Cleanup(func() { runAgent = origRunAgent })
+
+				st, err := runstore.Open(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				bundle, execErr := Execute(context.Background(), st, RunRequest{
+					Task:        tasks.Task{ID: "r-rain-window", Dir: taskDir, StarterDir: "starter", Prompt: "alpha"},
+					User:        "d15",
+					Harness:     "qwen",
+					Model:       "station/weights",
+					Headless:    true,
+					DisableHUD:  true,
+					SkipPower:   true,
+					SkipMetrics: true,
+				})
+				var runDir string
+				if agentFailed {
+					if execErr == nil {
+						t.Fatal("Execute(agentFailed) = nil, want agent error")
+					}
+					runs, lerr := st.List("r-rain-window")
+					if lerr != nil || len(runs) != 1 {
+						t.Fatalf("expected 1 published failed run, got %d (err=%v)", len(runs), lerr)
+					}
+					runDir = runs[0].Dir
+				} else {
+					if execErr != nil {
+						t.Fatalf("Execute(ok) = %v, want nil", execErr)
+					}
+					runDir = bundle.Dir
+				}
+
+				// Diagnostic file qwen-profile.json MUST remain intact on disk (never scrubbed/deleted).
+				if raw, rerr := os.ReadFile(filepath.Join(runDir, "workspace", "qwen-profile.json")); rerr != nil || string(raw) != `{"nodes":[],"samples":[]}` {
+					t.Fatalf("qwen-profile.json missing or modified: err=%v raw=%q", rerr, string(raw))
+				}
+
+				// starter_excluded.json MUST contain qwen-profile.json, and MUST NOT contain index.html (starter), link.log (symlink), or missing.log (non-existent).
+				manifestRaw, merr := os.ReadFile(filepath.Join(runDir, runstore.StarterExcludedFile))
+				if merr != nil {
+					t.Fatalf("read starter_excluded.json: %v", merr)
+				}
+				hashes, perr := runstore.ParseStarterExcludedHashes(manifestRaw)
+				if perr != nil {
+					t.Fatalf("ParseStarterExcludedHashes: %v", perr)
+				}
+				if !hashes[runstore.HashStarterExcludedRelPath("qwen-profile.json")] {
+					t.Fatalf("starter_excluded.json missing qwen-profile.json hash")
+				}
+				for _, forbidden := range []string{"index.html", "link.log", "missing.log", "src/main.js"} {
+					if hashes[runstore.HashStarterExcludedRelPath(forbidden)] {
+						t.Fatalf("starter_excluded.json unexpectedly contains hash for %q", forbidden)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("HIGH 2, HIGH 3, HIGH 4: Execute attribution for expose-wasm, secure-heap-min clamping, and no-inspect", func(t *testing.T) {
+		cases := []struct {
+			name            string
+			flags           string
+			settingsExpr    string
+			wantLocal       bool
+			wantModel       string
+			wantLocality    string
+			wantMetricsHits int32
+		}{
+			{
+				name:            "H2a_no_expose_wasm_unclassified",
+				flags:           "--no-expose-wasm",
+				settingsExpr:    "${D15_ROUTE}",
+				wantLocal:       false,
+				wantModel:       "station/weights",
+				wantLocality:    "",
+				wantMetricsHits: 0,
+			},
+			{
+				name:            "H2b_no_expose_wasm_restored_local",
+				flags:           "--no-expose-wasm --expose-wasm",
+				settingsExpr:    "${D15_PAIR=west}",
+				wantLocal:       true,
+				wantModel:       "local/weights",
+				wantLocality:    "local",
+				wantMetricsHits: 2,
+			},
+			{
+				name:            "H3a_secure_heap_min_4097_clamped_local",
+				flags:           "--secure-heap=4096 --secure-heap-min=4097",
+				settingsExpr:    "${D15_PAIR=west}",
+				wantLocal:       true,
+				wantModel:       "local/weights",
+				wantLocality:    "local",
+				wantMetricsHits: 2,
+			},
+			{
+				name:            "H3b_secure_heap_min_4095_unclassified",
+				flags:           "--secure-heap=4096 --secure-heap-min=4095",
+				settingsExpr:    "${D15_ROUTE}",
+				wantLocal:       false,
+				wantModel:       "station/weights",
+				wantLocality:    "",
+				wantMetricsHits: 0,
+			},
+			{
+				name:            "H4a_no_inspect_local",
+				flags:           "--no-inspect",
+				settingsExpr:    "${D15_PAIR=west}",
+				wantLocal:       true,
+				wantModel:       "local/weights",
+				wantLocality:    "local",
+				wantMetricsHits: 2,
+			},
+			{
+				name:            "H4b_inspect_0_no_inspect_local",
+				flags:           "--inspect=0 --no-inspect",
+				settingsExpr:    "${D15_PAIR=west}",
+				wantLocal:       true,
+				wantModel:       "local/weights",
+				wantLocality:    "local",
+				wantMetricsHits: 2,
+			},
+			{
+				name:            "H4c_no_inspect_eq_true_unclassified",
+				flags:           "--no-inspect=true",
+				settingsExpr:    "${D15_ROUTE}",
+				wantLocal:       false,
+				wantModel:       "station/weights",
+				wantLocality:    "",
+				wantMetricsHits: 0,
+			},
+			{
+				name:            "H4c_inspect_65536_no_inspect_unclassified",
+				flags:           "--inspect=65536 --no-inspect",
+				settingsExpr:    "${D15_ROUTE}",
+				wantLocal:       false,
+				wantModel:       "station/weights",
+				wantLocality:    "",
+				wantMetricsHits: 0,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				clearEnv(t)
+				var metricsHits atomic.Int32
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path == "/metrics" {
+						metricsHits.Add(1)
+						w.WriteHeader(http.StatusOK)
+						_, _ = w.Write([]byte("# EOF\n"))
+						return
+					}
+					w.WriteHeader(http.StatusNotFound)
+				}))
+				t.Cleanup(srv.Close)
+
+				homeDir := t.TempDir()
+				qHome := filepath.Join(homeDir, "qwen-home")
+				sysDir := filepath.Join(homeDir, "sys")
+				binDir := t.TempDir()
+				for _, d := range []string{qHome, sysDir} {
+					if err := os.MkdirAll(d, 0o755); err != nil {
+						t.Fatal(err)
+					}
+				}
+				wrapper := fmt.Sprintf("#!/bin/sh\nexec %q %s /opt/qwen/cli.js \"$@\"\n", hostNode, tc.flags)
+				if err := os.WriteFile(filepath.Join(binDir, "qwen"), []byte(wrapper), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				settingsJSON := fmt.Sprintf(`{"$version":4,"advanced":{"excludedEnvVars":false},"env":{"OPENAI_BASE_URL":%q}}`, tc.settingsExpr)
+				if err := os.WriteFile(filepath.Join(qHome, "settings.json"), []byte(settingsJSON), 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+				t.Setenv("HOME", homeDir)
+				t.Setenv("QWEN_HOME", qHome)
+				t.Setenv("OPENAI_API_KEY", "dummy-key")
+				t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", filepath.Join(sysDir, "absent-sys.json"))
+				t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", filepath.Join(sysDir, "absent-def.json"))
+				t.Setenv("D15_ROUTE", srv.URL+"/v1")
+				t.Setenv("D15_PAIR", "west="+srv.URL+"/v1")
+
+				taskDir := t.TempDir()
+				starterDir := filepath.Join(taskDir, "starter")
+				if err := os.MkdirAll(starterDir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(starterDir, "index.html"), []byte("<!doctype html>\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+
+				origRunAgent := runAgent
+				runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
+					now := time.Now()
+					return hud.Result{ExitCode: 0, StartedAt: now, EndedAt: now, WallS: 0.05}, nil
+				}
+				t.Cleanup(func() { runAgent = origRunAgent })
+
+				st, err := runstore.Open(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				bundle, err := Execute(context.Background(), st, RunRequest{
+					Task:        tasks.Task{ID: "r-rain-window", Dir: taskDir, StarterDir: "starter", Prompt: "alpha"},
+					User:        "d15",
+					Harness:     "qwen",
+					Model:       "station/weights",
+					Headless:    true,
+					DisableHUD:  true,
+					SkipPower:   true,
+					SkipMetrics: false,
+				})
+				if err != nil {
+					t.Fatalf("Execute(%s) = %v, want nil", tc.name, err)
+				}
+				if got := metricsHits.Load(); got != tc.wantMetricsHits {
+					t.Fatalf("%s /metrics hits = %d, want %d", tc.name, got, tc.wantMetricsHits)
+				}
+				if bundle.Meta.Model != tc.wantModel || bundle.Meta.IsLocal != tc.wantLocal || bundle.Meta.EndpointLocality != tc.wantLocality {
+					t.Fatalf("%s manifest = (Model=%q, IsLocal=%v, EndpointLocality=%q), want (%q, %v, %q)",
+						tc.name, bundle.Meta.Model, bundle.Meta.IsLocal, bundle.Meta.EndpointLocality,
+						tc.wantModel, tc.wantLocal, tc.wantLocality)
+				}
+			})
+		}
+	})
+}

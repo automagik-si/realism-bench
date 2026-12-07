@@ -140,9 +140,78 @@ func isNodeV8CoverageFileName(base string) bool {
 	return isASCIIDigits(parts[0]) && isASCIIDigits(parts[1]) && isASCIIDigits(parts[2])
 }
 
+func isLowerASCIIHex(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func isLowerASCIIAlnumUnderscore(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+// isNodeCompileCacheTagDir matches Node v22's compile_cache.cc tag directory name:
+// v<major>.<minor>.<patch>-<arch>-<lower-hex>[-<uid>] (e.g. "v22.23.1-x64-9ac5647c-1000").
+func isNodeCompileCacheTagDir(dir string) bool {
+	parts := strings.Split(dir, "-")
+	if len(parts) != 3 && len(parts) != 4 {
+		return false
+	}
+	ver := parts[0]
+	if len(ver) < 6 || ver[0] != 'v' {
+		return false
+	}
+	verParts := strings.Split(ver[1:], ".")
+	if len(verParts) != 3 || !isASCIIDigits(verParts[0]) || !isASCIIDigits(verParts[1]) || !isASCIIDigits(verParts[2]) {
+		return false
+	}
+	if !isLowerASCIIAlnumUnderscore(parts[1]) {
+		return false
+	}
+	if !isLowerASCIIHex(parts[2]) {
+		return false
+	}
+	if len(parts) == 4 && !isASCIIDigits(parts[3]) {
+		return false
+	}
+	return true
+}
+
+// isNodeCompileCacheRelPath matches Node v22 NODE_COMPILE_CACHE entries:
+// <...>/v<major>.<minor>.<patch>-<arch>-<lower-hex>[-<uid>]/<1..16 lower-hex>
+// without ever matching user source files in the same directory.
+func isNodeCompileCacheRelPath(rel, base string) bool {
+	idx := strings.LastIndexByte(rel, '/')
+	if idx <= 0 {
+		return false
+	}
+	if len(base) < 1 || len(base) > 16 || !isLowerASCIIHex(base) {
+		return false
+	}
+	prevSlash := strings.LastIndexByte(rel[:idx], '/')
+	parent := rel[prevSlash+1 : idx]
+	return isNodeCompileCacheTagDir(parent)
+}
+
 // isStarterGeneratedDiagnosticFile reports whether a workspace file is a Node/V8 profiling,
-// V8 coverage, or runtime/package-manager diagnostic artifact that must not count as a newly
-// added scene file.
+// V8 coverage, compile-cache, or runtime/package-manager diagnostic artifact that must not
+// count as a newly added scene file.
 func isStarterGeneratedDiagnosticFile(rel, base string) bool {
 	lowerBase := strings.ToLower(base)
 	if strings.HasSuffix(lowerBase, ".cpuprofile") ||
@@ -151,6 +220,9 @@ func isStarterGeneratedDiagnosticFile(rel, base string) bool {
 		return true
 	}
 	if isNodeV8CoverageFileName(base) {
+		return true
+	}
+	if isNodeCompileCacheRelPath(rel, base) {
 		return true
 	}
 	if isNodeDefaultDiagnosticReportName(base) {

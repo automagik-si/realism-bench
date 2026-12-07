@@ -426,9 +426,26 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 		}
 	}
 
+	var (
+		qwenDiagFileRelPaths []string
+		starterFileSet       map[string]bool
+		starterFilesLoaded   bool
+	)
 	if isQwenHarness {
 		telOpts.QwenRuntimeDir = harness.QwenRuntimeDirFromSettings(qwenSettingsSnap, workDir)
 		telOpts.QwenRuntimeDirs = harness.QwenCandidateRuntimeDirsFromSettings(qwenSettingsSnap, workDir)
+		qwenDiagFileRelPaths = harness.QwenLauncherDiagnosticFileRelPaths(nil, workDir)
+		if len(qwenDiagFileRelPaths) > 0 {
+			if req.Task.StarterDir == "" {
+				starterFilesLoaded = true
+			} else if files, lerr := req.Task.ListStarterFiles(); lerr == nil {
+				starterFileSet = make(map[string]bool, len(files))
+				for _, rel := range files {
+					starterFileSet[rel] = true
+				}
+				starterFilesLoaded = true
+			}
+		}
 	}
 
 	var hVer string
@@ -605,7 +622,11 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 			if rerr := writeWorkspaceGitResetAttributesInRoot(wsRoot, workDir, false); rerr != nil {
 				return runstore.RunBundle{}, errors.Join(err, unpublishedRunError(runDir, rerr))
 			}
-			if merr := runstore.WriteStarterExcludedManifest(runDir, allSensitivePaths); merr != nil {
+			var diagRelPaths []string
+			if starterFilesLoaded && len(qwenDiagFileRelPaths) > 0 {
+				diagRelPaths = collectExistingRegularDiagnosticPathsInRoot(wsRoot, qwenDiagFileRelPaths, starterFileSet)
+			}
+			if merr := runstore.WriteStarterExcludedManifest(runDir, mergeWorkspaceRelPaths(allSensitivePaths, diagRelPaths)); merr != nil {
 				return runstore.RunBundle{}, errors.Join(err, unpublishedRunError(runDir, fmt.Errorf("write starter excluded manifest: %w", merr)))
 			}
 			if ierr := verifyWorkspaceIdentity(wsInfo, workDir); ierr != nil {
@@ -766,7 +787,11 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 	if rerr := writeWorkspaceGitResetAttributesInRoot(wsRoot, workDir, false); rerr != nil {
 		return runstore.RunBundle{}, unpublishedRunError(runDir, rerr)
 	}
-	if merr := runstore.WriteStarterExcludedManifest(runDir, allSensitivePaths); merr != nil {
+	var diagRelPaths []string
+	if starterFilesLoaded && len(qwenDiagFileRelPaths) > 0 {
+		diagRelPaths = collectExistingRegularDiagnosticPathsInRoot(wsRoot, qwenDiagFileRelPaths, starterFileSet)
+	}
+	if merr := runstore.WriteStarterExcludedManifest(runDir, mergeWorkspaceRelPaths(allSensitivePaths, diagRelPaths)); merr != nil {
 		return runstore.RunBundle{}, unpublishedRunError(runDir, fmt.Errorf("write starter excluded manifest: %w", merr))
 	}
 
@@ -1035,6 +1060,59 @@ func mergeWorkspaceRelPaths(lists ...[]string) []string {
 		out = append(out, rel)
 	}
 	sort.Strings(out)
+	return out
+}
+
+// isRealRegularPathInRoot verifies through wsRoot.Lstat that every parent component of rel is
+// a real non-symlink directory and that the leaf entry itself is a regular file (never a symlink,
+// directory, or FIFO).
+func isRealRegularPathInRoot(wsRoot *os.Root, rel string) bool {
+	if wsRoot == nil || rel == "" {
+		return false
+	}
+	parts := strings.Split(rel, "/")
+	cur := ""
+	for i, part := range parts {
+		if part == "" || part == "." || part == ".." {
+			return false
+		}
+		if cur == "" {
+			cur = part
+		} else {
+			cur += "/" + part
+		}
+		st, err := wsRoot.Lstat(cur)
+		if err != nil {
+			return false
+		}
+		if i < len(parts)-1 {
+			if st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
+				return false
+			}
+		} else if !st.Mode().IsRegular() {
+			return false
+		}
+	}
+	return true
+}
+
+// collectExistingRegularDiagnosticPathsInRoot filters configured Node diagnostic output paths
+// to those that actually exist as real regular files inside wsRoot and never collide with
+// shipped starter files or protected core starter paths.
+func collectExistingRegularDiagnosticPathsInRoot(wsRoot *os.Root, relPaths []string, starterFiles map[string]bool) []string {
+	if wsRoot == nil || len(relPaths) == 0 {
+		return nil
+	}
+	var out []string
+	for _, rel := range relPaths {
+		if rel == "" || starterFiles[rel] || runstore.IsProtectedCoreStarterPath(rel) {
+			continue
+		}
+		if !isRealRegularPathInRoot(wsRoot, rel) {
+			continue
+		}
+		out = append(out, rel)
+	}
 	return out
 }
 

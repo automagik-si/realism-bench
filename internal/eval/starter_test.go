@@ -1564,3 +1564,115 @@ func TestFix47StarterGateNewlyAddedSceneFiles(t *testing.T) {
 		}
 	})
 }
+
+func TestFix50StarterGateCompileCacheAndDiagnosticManifest(t *testing.T) {
+	task, err := tasks.Load("r-rain-window")
+	if err != nil {
+		t.Fatalf("tasks.Load(r-rain-window): %v", err)
+	}
+
+	t.Run("NODE_COMPILE_CACHE entries excluded while source files in same dir still count", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := task.CopyStarter(dir); err != nil {
+			t.Fatalf("CopyStarter: %v", err)
+		}
+		cacheEntries := []string{
+			"node-compile-cache/v22.23.1-x64-9ac5647c-1000/0a56b14b",
+			"node-compile-cache/v22.23.1-x64-9ac5647c-1000/712488c2",
+			"node-compile-cache/v22.23.1-x64-9ac5647c-1000/8e9c99c2",
+			"v22.23.1-arm64-deadbeef/1234abcd",
+			"nested/cache/v22.23.1-ia32-01234567-1000/0123456789abcdef",
+		}
+		for _, rel := range cacheEntries {
+			dst := filepath.Join(dir, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(dst, []byte("binary-cache"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cfg, cfgFile, cfgRaw, err := loadSceneConfigBounded(dir)
+		if err != nil {
+			t.Fatalf("loadSceneConfigBounded: %v", err)
+		}
+		if unmod, err := checkStarterSceneUnmodified(dir, task, cfg.Entry, cfgFile, cfgRaw); err != nil || !unmod {
+			t.Fatalf("untouched r-rain-window with NODE_COMPILE_CACHE entries = (%v, %v), want (true, nil)", unmod, err)
+		}
+
+		// Positive controls: user source files in the SAME compile-cache directories or malformed tags MUST NOT be excluded.
+		nonExcluded := []string{
+			"node-compile-cache/rain.mjs",
+			"node-compile-cache/scene.js",
+			"node-compile-cache/v22.23.1-x64-9ac5647c-1000/rain.mjs",
+			"node-compile-cache/v22.23.1-x64-9ac5647c-1000/0a56b14b.js",
+			"node-compile-cache/v22.23.1-x64-9ac5647c-1000/0A56B14B",
+			"node-compile-cache/v22.23.1-x64-9ac5647c-1000/0123456789abcdef0",
+			"node-compile-cache/v22.23-x64-9ac5647c-1000/0a56b14b",
+			"node-compile-cache/v22.23.1-X64-9ac5647c-1000/0a56b14b",
+			"node-compile-cache/v22.23.1-x64-9ac5647c-uid/0a56b14b",
+			"src/0a56b14b",
+			"0a56b14b",
+			"src/rain.mjs",
+		}
+		for _, rel := range nonExcluded {
+			t.Run("not_excluded_"+strings.ReplaceAll(rel, "/", "_"), func(t *testing.T) {
+				d := t.TempDir()
+				if err := task.CopyStarter(d); err != nil {
+					t.Fatalf("CopyStarter: %v", err)
+				}
+				// Also populate a real compile-cache entry alongside the user file.
+				cacheFile := filepath.Join(d, "node-compile-cache", "v22.23.1-x64-9ac5647c-1000", "0a56b14b")
+				if err := os.MkdirAll(filepath.Dir(cacheFile), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(cacheFile, []byte("cache"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				dst := filepath.Join(d, filepath.FromSlash(rel))
+				if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(dst, []byte("// user file\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				c, cf, cr, err := loadSceneConfigBounded(d)
+				if err != nil {
+					t.Fatalf("loadSceneConfigBounded: %v", err)
+				}
+				if unmod, err := checkStarterSceneUnmodified(d, task, c.Entry, cf, cr); err != nil || unmod {
+					t.Fatalf("workspace with added %q = (%v, %v), want (false, nil)", rel, unmod, err)
+				}
+			})
+		}
+	})
+
+	t.Run("custom-named CPU profile recorded in starter_excluded.json discounted while sibling rain.mjs counts", func(t *testing.T) {
+		runDir := t.TempDir()
+		workDir := filepath.Join(runDir, "workspace")
+		if err := task.CopyStarter(workDir); err != nil {
+			t.Fatalf("CopyStarter: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(workDir, "qwen-profile.json"), []byte(`{"nodes":[],"samples":[]}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := runstore.WriteStarterExcludedManifest(runDir, []string{"qwen-profile.json"}); err != nil {
+			t.Fatalf("WriteStarterExcludedManifest: %v", err)
+		}
+		cfg, cfgFile, cfgRaw, err := loadSceneConfigBounded(workDir)
+		if err != nil {
+			t.Fatalf("loadSceneConfigBounded: %v", err)
+		}
+		if unmod, err := checkStarterSceneUnmodified(workDir, task, cfg.Entry, cfgFile, cfgRaw); err != nil || !unmod {
+			t.Fatalf("workspace with manifest-excluded qwen-profile.json = (%v, %v), want (true, nil)", unmod, err)
+		}
+
+		// Adding rain.mjs in the SAME root directory must mark workspace modified.
+		if err := os.WriteFile(filepath.Join(workDir, "rain.mjs"), []byte("export const rain = 1;\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if unmod, err := checkStarterSceneUnmodified(workDir, task, cfg.Entry, cfgFile, cfgRaw); err != nil || unmod {
+			t.Fatalf("workspace with qwen-profile.json + rain.mjs = (%v, %v), want (false, nil)", unmod, err)
+		}
+	})
+}
