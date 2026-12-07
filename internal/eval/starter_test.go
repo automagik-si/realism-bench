@@ -2214,3 +2214,406 @@ func TestFix54StarterGateLargeV8ICLogAndContentBoundDiagnostics(t *testing.T) {
 		}
 	})
 }
+
+func TestFix55OversizedDiagnosticsWebStorageRevalidationAndLegacyV1(t *testing.T) {
+	task, err := tasks.Load("r-rain-window")
+	if err != nil {
+		t.Fatalf("tasks.Load(r-rain-window): %v", err)
+	}
+	sha256Digest := func(b []byte) string {
+		s := sha256.Sum256(b)
+		return "sha256:" + hex.EncodeToString(s[:])
+	}
+
+	makeInstallMarkerTask := func(t *testing.T, id string) (tasks.Task, string) {
+		t.Helper()
+		tasksDir := t.TempDir()
+		taskDir := filepath.Join(tasksDir, id)
+		starterDir := filepath.Join(taskDir, "starter")
+		if err := os.MkdirAll(filepath.Join(starterDir, "src"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		installMarker := filepath.Join(t.TempDir(), "install-ran")
+		cfgBody := fmt.Sprintf(`{"install":"touch %s && exit 99","build":"true","serve":"true","port":4173,"entry":"/index.html"}`, installMarker)
+		if err := os.WriteFile(filepath.Join(starterDir, "realism.json"), []byte(cfgBody), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(starterDir, "index.html"), []byte("<!doctype html><script type=module src=/src/main.js></script>\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(starterDir, "src", "main.js"), []byte("export const starter = true;\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		taskJSON := fmt.Sprintf(`{"id":%q,"title":"Fix55 Test","kind":"scene","suite_version":"2.0","protocol_version":"1.0","starter_dir":"starter","scene":{"tier":"anchored","duration_s":2,"capture":{"width":640,"height":360,"fps":24},"rail":"rail.json","checkpoints_s":[0.5,1.5],"zero_asset":true}}`, id)
+		railJSON := fmt.Sprintf(`{"scene":%q,"duration_s":2,"fps":24,"keys":[{"t":0,"pos":[0,1,3],"target":[0,1,0],"vfov":50},{"t":2,"pos":[0,1,3],"target":[0,1,0],"vfov":50}]}`, id)
+		if err := os.WriteFile(filepath.Join(taskDir, "task.json"), []byte(taskJSON), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(taskDir, "PROMPT.md"), []byte("Build test scene\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(taskDir, "rail.json"), []byte(railJSON), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("REALISM_BENCH_TASKS_DIR", tasksDir)
+		loaded, err := tasks.Load(id)
+		if err != nil {
+			t.Fatalf("tasks.Load(%s): %v", id, err)
+		}
+		return loaded, installMarker
+	}
+
+	t.Run("HIGH 1: oversized valid-prefix V8 log fails closed when untouched and reaches build when rain.mjs added", func(t *testing.T) {
+		origV8Cap := maxV8ProfileLogBytesCheck
+		maxV8ProfileLogBytesCheck = 1024
+		t.Cleanup(func() { maxV8ProfileLogBytesCheck = origV8Cap })
+
+		customTask, installMarker := makeInstallMarkerTask(t, "r-fix55-oversized-v8")
+		store, err := runstore.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		runID, runDir, err := store.NewRunDir(customTask.ID, "qwen", "test-model")
+		if err != nil {
+			t.Fatal(err)
+		}
+		workDir := filepath.Join(runDir, "workspace")
+		if err := customTask.CopyStarter(workDir); err != nil {
+			t.Fatal(err)
+		}
+		meta := runstore.RunMeta{
+			ID:              runID,
+			Task:            customTask.ID,
+			SuiteVersion:    customTask.SuiteVersion,
+			TaskVersion:     customTask.TaskVersion,
+			ProtocolVersion: customTask.ProtocolVersion,
+			User:            "tester",
+			Harness:         "qwen",
+			Model:           "test-model",
+			StartedAt:       time.Now().UTC(),
+			EndedAt:         time.Now().UTC(),
+		}
+		if err := store.SaveMeta(runDir, meta); err != nil {
+			t.Fatal(err)
+		}
+
+		// Write a valid-prefix V8 map log exceeding lowered maxV8ProfileLogBytesCheck (1 KiB).
+		bigLog := "v8-version,12,4,254,21,-node.56,0\nv8-platform,linux,linux\nshared-library,/usr/bin/node,0x400000,0x500000,0\nshared-library-end\n" +
+			strings.Repeat("map-create,100,0x1000\nmap,Transition,100,0x1000,0x2000,0x3000,0,rain\n", 40)
+		if err := os.WriteFile(filepath.Join(workDir, "isolate-0x1-99-v8.log"), []byte(bigLog), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. Untouched workspace -> eval.Run fails closed with Passed=false, StarterUnmodified=false, 0 npm calls!
+		rep, err := Run(context.Background(), store, runID, Options{})
+		if err != nil {
+			t.Fatalf("eval.Run(oversized V8 log): %v", err)
+		}
+		if rep.Passed || rep.StarterUnmodified || !strings.Contains(rep.FailureReason, "starter verification failed") || !strings.Contains(rep.FailureReason, "exceeds bounded verification limit") {
+			t.Fatalf("eval.Run(oversized V8 log) = {Passed:%v StarterUnmodified:%v Reason:%q}, want fail-closed verification error",
+				rep.Passed, rep.StarterUnmodified, rep.FailureReason)
+		}
+		if _, serr := os.Stat(installMarker); !errors.Is(serr, os.ErrNotExist) {
+			t.Fatalf("eval.Run executed install despite oversized V8 log (marker stat err=%v)", serr)
+		}
+
+		// 2. eval.Check also fails closed with 0 npm calls!
+		chkRep, err := Check(context.Background(), workDir, CheckOptions{TaskID: customTask.ID})
+		if err != nil {
+			t.Fatalf("eval.Check(oversized V8 log): %v", err)
+		}
+		if chkRep.Passed || chkRep.StarterUnmodified || !strings.Contains(chkRep.FailureReason, "starter verification failed") {
+			t.Fatalf("eval.Check(oversized V8 log) = {Passed:%v StarterUnmodified:%v Reason:%q}, want fail-closed",
+				chkRep.Passed, chkRep.StarterUnmodified, chkRep.FailureReason)
+		}
+		if _, serr := os.Stat(installMarker); !errors.Is(serr, os.ErrNotExist) {
+			t.Fatalf("eval.Check executed install despite oversized V8 log (marker stat err=%v)", serr)
+		}
+
+		// 3. Adding an adjacent genuine scene file rain.mjs clears starter_unmodified and reaches build!
+		if err := os.WriteFile(filepath.Join(workDir, "rain.mjs"), []byte("export const drops = 42;\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		repWithScene, err := Run(context.Background(), store, runID, Options{})
+		if err != nil {
+			t.Fatalf("eval.Run(oversized V8 log + rain.mjs): %v", err)
+		}
+		if repWithScene.StarterUnmodified || repWithScene.InstallExit != 99 {
+			t.Fatalf("eval.Run(oversized V8 log + rain.mjs) = {StarterUnmodified:%v InstallExit:%d Reason:%q}, want build reached (InstallExit=99)",
+				repWithScene.StarterUnmodified, repWithScene.InstallExit, repWithScene.FailureReason)
+		}
+		if _, serr := os.Stat(installMarker); serr != nil {
+			t.Fatalf("expected install marker after adding rain.mjs: %v", serr)
+		}
+	})
+
+	t.Run("HIGH 1b: oversized valid-prefix diagnostic JSON fails closed while oversized scene JSON reaches build", func(t *testing.T) {
+		origJSONCap := maxNodeDiagnosticBytesCheck
+		maxNodeDiagnosticBytesCheck = 512
+		t.Cleanup(func() { maxNodeDiagnosticBytesCheck = origJSONCap })
+
+		workDir := t.TempDir()
+		if err := task.CopyStarter(workDir); err != nil {
+			t.Fatal(err)
+		}
+		cfg, cfgFile, cfgRaw, err := loadSceneConfigBounded(workDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Oversized traceEvents JSON -> fails closed.
+		bigTrace := `{"traceEvents":[` + strings.Repeat(`{"pid":1,"tid":1,"ts":100,"ph":"X","cat":"v8","name":"V8.Execute"},`, 20) + `]}`
+		tracePath := filepath.Join(workDir, "huge-trace.json")
+		if err := os.WriteFile(tracePath, []byte(bigTrace), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		unmod, serr := checkStarterSceneUnmodified(workDir, task, cfg.Entry, cfgFile, cfgRaw)
+		if unmod || serr == nil || !strings.Contains(serr.Error(), "exceeds bounded verification limit") {
+			t.Fatalf("oversized trace JSON = (%v, %v), want (false, exceeds bounded verification limit)", unmod, serr)
+		}
+
+		// Replace with oversized genuine scene JSON (not diagnostic prefix) -> clears starter_unmodified!
+		bigScene := `{"nodes":[` + strings.Repeat(`{"id":1,"x":0.5,"y":0.25},`, 40) + `]}`
+		if err := os.WriteFile(tracePath, []byte(bigScene), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		unmod, serr = checkStarterSceneUnmodified(workDir, task, cfg.Entry, cfgFile, cfgRaw)
+		if serr != nil || unmod {
+			t.Fatalf("oversized scene JSON = (%v, %v), want (false, nil)", unmod, serr)
+		}
+	})
+
+	t.Run("HIGH 2: live Node WebStorage ls.sqlite revalidation after update, without manifest, and keyframes control", func(t *testing.T) {
+		nodePath, err := exec.LookPath("node")
+		if err != nil {
+			t.Skip("node not installed")
+		}
+		pyPath, err := exec.LookPath("python3")
+		if err != nil {
+			t.Skip("python3 not installed")
+		}
+		runDir := t.TempDir()
+		workDir := filepath.Join(runDir, "workspace")
+		if err := task.CopyStarter(workDir); err != nil {
+			t.Fatal(err)
+		}
+		lsPath := filepath.Join(workDir, "ls.sqlite")
+		if out, err := exec.Command(nodePath, "--experimental-webstorage", "--localstorage-file="+lsPath, "-e", `localStorage.setItem("rain","0.5")`).CombinedOutput(); err != nil {
+			t.Skipf("node --experimental-webstorage unavailable: %v (%s)", err, string(out))
+		}
+		initialBytes, err := os.ReadFile(lsPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := runstore.WriteStarterExcludedManifestWithDiagnostics(runDir, []string{".qwen/settings.json"}, []runstore.StarterExcludedDiagnostic{
+			{
+				PathHash:    runstore.HashStarterExcludedRelPath("ls.sqlite"),
+				ContentHash: sha256Digest(initialBytes),
+				Kind:        "localstorage",
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		cfg, cfgFile, cfgRaw, err := loadSceneConfigBounded(workDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. Intact ls.sqlite with v2 manifest -> unmodified=true.
+		if unmod, err := checkStarterSceneUnmodified(workDir, task, cfg.Entry, cfgFile, cfgRaw); err != nil || !unmod {
+			t.Fatalf("intact ls.sqlite with v2 manifest = (%v, %v), want (true, nil)", unmod, err)
+		}
+
+		// 2. Second localStorage.setItem mutates ls.sqlite while original v2 manifest stays unchanged -> STILL unmodified=true!
+		if out, err := exec.Command(nodePath, "--experimental-webstorage", "--localstorage-file="+lsPath, "-e", `localStorage.setItem("rain","0.99")`).CombinedOutput(); err != nil {
+			t.Fatalf("second localStorage.setItem failed: %v (%s)", err, string(out))
+		}
+		updatedBytes, err := os.ReadFile(lsPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sha256Digest(updatedBytes) == sha256Digest(initialBytes) {
+			t.Fatal("expected second localStorage.setItem to change ls.sqlite digest")
+		}
+		if unmod, err := checkStarterSceneUnmodified(workDir, task, cfg.Entry, cfgFile, cfgRaw); err != nil || !unmod {
+			t.Fatalf("updated ls.sqlite with original v2 manifest = (%v, %v), want (true, nil)", unmod, err)
+		}
+
+		// 3. Evaluate ls.sqlite with starter_excluded.json ABSENT -> STILL unmodified=true!
+		manPath := filepath.Join(runDir, runstore.StarterExcludedFile)
+		savedMan, err := os.ReadFile(manPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(manPath); err != nil {
+			t.Fatal(err)
+		}
+		if unmod, err := checkStarterSceneUnmodified(workDir, task, cfg.Entry, cfgFile, cfgRaw); err != nil || !unmod {
+			t.Fatalf("genuine ls.sqlite with manifest absent = (%v, %v), want (true, nil)", unmod, err)
+		}
+
+		// 4. Replace ls.sqlite with genuine keyframes SQLite DB (both without and with manifest) -> unmodified=false!
+		if err := os.Remove(lsPath); err != nil {
+			t.Fatal(err)
+		}
+		pyCmd := fmt.Sprintf(`import sqlite3; c=sqlite3.connect(%q); c.execute("CREATE TABLE keyframes(frame INT, rain REAL)"); c.execute("INSERT INTO keyframes VALUES (2, 0.8)"); c.commit(); c.close()`, lsPath)
+		if out, err := exec.Command(pyPath, "-c", pyCmd).CombinedOutput(); err != nil {
+			t.Fatalf("create keyframes sqlite failed: %v (%s)", err, string(out))
+		}
+		if unmod, err := checkStarterSceneUnmodified(workDir, task, cfg.Entry, cfgFile, cfgRaw); err != nil || unmod {
+			t.Fatalf("keyframes DB at ls.sqlite without manifest = (%v, %v), want (false, nil)", unmod, err)
+		}
+		if err := os.WriteFile(manPath, savedMan, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if unmod, err := checkStarterSceneUnmodified(workDir, task, cfg.Entry, cfgFile, cfgRaw); err != nil || unmod {
+			t.Fatalf("keyframes DB at ls.sqlite with v2 manifest = (%v, %v), want (false, nil)", unmod, err)
+		}
+	})
+
+	t.Run("HIGH 2b: persisted warnings/tls_keylog kinds revalidate appended diagnostic lines and reject scene swaps", func(t *testing.T) {
+		runDir := t.TempDir()
+		workDir := filepath.Join(runDir, "workspace")
+		if err := task.CopyStarter(workDir); err != nil {
+			t.Fatal(err)
+		}
+		warnInit := []byte("(node:1234) ExperimentalWarning: Web Storage is an experimental feature.\n")
+		warnPath := filepath.Join(workDir, "node-warn.txt")
+		if err := os.WriteFile(warnPath, warnInit, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := runstore.WriteStarterExcludedManifestWithDiagnostics(runDir, nil, []runstore.StarterExcludedDiagnostic{
+			{PathHash: runstore.HashStarterExcludedRelPath("node-warn.txt"), ContentHash: sha256Digest(warnInit), Kind: "warnings"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		cfg, cfgFile, cfgRaw, err := loadSceneConfigBounded(workDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Appended valid warning line -> revalidates via persisted kind="warnings" -> unmodified=true.
+		warnUpdated := append(append([]byte{}, warnInit...), []byte("(node:1234) DeprecationWarning: test\n")...)
+		if err := os.WriteFile(warnPath, warnUpdated, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if unmod, err := checkStarterSceneUnmodified(workDir, task, cfg.Entry, cfgFile, cfgRaw); err != nil || !unmod {
+			t.Fatalf("appended valid warnings with persisted kind = (%v, %v), want (true, nil)", unmod, err)
+		}
+		// Replaced with scene text -> fails warnings validation -> unmodified=false.
+		if err := os.WriteFile(warnPath, []byte("rain intensity = 0.8\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if unmod, err := checkStarterSceneUnmodified(workDir, task, cfg.Entry, cfgFile, cfgRaw); err != nil || unmod {
+			t.Fatalf("replaced warnings file with scene text = (%v, %v), want (false, nil)", unmod, err)
+		}
+	})
+
+	t.Run("HIGH 3: legacy v1 manifest handles known configs, live traces, and ambiguous replaced paths explicitly", func(t *testing.T) {
+		customTask, installMarker := makeInstallMarkerTask(t, "r-fix55-legacy-v1")
+		store, err := runstore.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		runID, runDir, err := store.NewRunDir(customTask.ID, "qwen", "test-model")
+		if err != nil {
+			t.Fatal(err)
+		}
+		workDir := filepath.Join(runDir, "workspace")
+		if err := customTask.CopyStarter(workDir); err != nil {
+			t.Fatal(err)
+		}
+		meta := runstore.RunMeta{
+			ID:              runID,
+			Task:            customTask.ID,
+			SuiteVersion:    customTask.SuiteVersion,
+			TaskVersion:     customTask.TaskVersion,
+			ProtocolVersion: customTask.ProtocolVersion,
+			User:            "tester",
+			Harness:         "qwen",
+			Model:           "test-model",
+			StartedAt:       time.Now().UTC(),
+			EndedAt:         time.Now().UTC(),
+		}
+		if err := store.SaveMeta(runDir, meta); err != nil {
+			t.Fatal(err)
+		}
+
+		// Write legacy v1 manifest mixing .qwen-ws/settings.json and frame.1.json in path_hashes.
+		legacyV1 := fmt.Sprintf(`{"version":1,"path_hashes":[%q,%q]}`+"\n",
+			runstore.HashStarterExcludedRelPath(".qwen-ws/settings.json"),
+			runstore.HashStarterExcludedRelPath("frame.1.json"),
+		)
+		manPath := filepath.Join(runDir, runstore.StarterExcludedFile)
+		if err := os.WriteFile(manPath, []byte(legacyV1), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(workDir, ".qwen-ws"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(workDir, ".qwen-ws", "settings.json"), []byte(`{"theme":"dark"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		validTrace := []byte(`{"traceEvents":[{"pid":1,"tid":1,"ts":100,"ph":"X","cat":"v8","name":"V8.Execute"}]}` + "\n")
+		framePath := filepath.Join(workDir, "frame.1.json")
+		if err := os.WriteFile(framePath, validTrace, 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. Known config (.qwen-ws/settings.json) + genuine trace (frame.1.json) under v1 -> starter_unmodified=true, 0 npm calls!
+		repIntact, err := Run(context.Background(), store, runID, Options{})
+		if err != nil {
+			t.Fatalf("eval.Run(v1 intact): %v", err)
+		}
+		if !repIntact.StarterUnmodified || repIntact.Passed {
+			t.Fatalf("eval.Run(v1 intact) = {StarterUnmodified:%v Passed:%v Reason:%q}, want {true false}",
+				repIntact.StarterUnmodified, repIntact.Passed, repIntact.FailureReason)
+		}
+
+		// 2. Replace frame.1.json with scene keyframe while keeping v1 manifest -> fails closed with explicit legacy v1 error (NEVER starter_unmodified=true), 0 npm calls!
+		if err := os.WriteFile(framePath, []byte(`{"frame":2,"rain":0.8}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		repAmbig, err := Run(context.Background(), store, runID, Options{})
+		if err != nil {
+			t.Fatalf("eval.Run(v1 ambiguous): %v", err)
+		}
+		if repAmbig.Passed || repAmbig.StarterUnmodified || !strings.Contains(repAmbig.FailureReason, "legacy v1") || !strings.Contains(repAmbig.FailureReason, runstore.StarterExcludedFile) {
+			t.Fatalf("eval.Run(v1 ambiguous) = {Passed:%v StarterUnmodified:%v Reason:%q}, want fail-closed legacy v1 provenance error",
+				repAmbig.Passed, repAmbig.StarterUnmodified, repAmbig.FailureReason)
+		}
+		if _, serr := os.Stat(installMarker); !errors.Is(serr, os.ErrNotExist) {
+			t.Fatalf("eval.Run executed install despite ambiguous legacy v1 hash (marker stat err=%v)", serr)
+		}
+
+		// 3. Moving only the legacy v1 manifest aside -> reaches build!
+		if err := os.Remove(manPath); err != nil {
+			t.Fatal(err)
+		}
+		repNoMan, err := Run(context.Background(), store, runID, Options{})
+		if err != nil {
+			t.Fatalf("eval.Run(v1 manifest removed): %v", err)
+		}
+		if repNoMan.StarterUnmodified || repNoMan.InstallExit != 99 {
+			t.Fatalf("eval.Run(v1 manifest removed) = {StarterUnmodified:%v InstallExit:%d Reason:%q}, want build reached (InstallExit=99)",
+				repNoMan.StarterUnmodified, repNoMan.InstallExit, repNoMan.FailureReason)
+		}
+
+		// 4. New v2 manifest unconditionally excludes recreated custom scrubbed config file runtime-defaults.json -> starter_unmodified=true!
+		if err := os.Remove(framePath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(workDir, "runtime-defaults.json"), []byte(`{"custom":"recreated"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := runstore.WriteStarterExcludedManifest(runDir, []string{".qwen-ws/settings.json", "runtime-defaults.json"}); err != nil {
+			t.Fatal(err)
+		}
+		repV2Config, err := Run(context.Background(), store, runID, Options{})
+		if err != nil {
+			t.Fatalf("eval.Run(v2 recreated custom config): %v", err)
+		}
+		if !repV2Config.StarterUnmodified || repV2Config.Passed {
+			t.Fatalf("eval.Run(v2 recreated custom config) = {StarterUnmodified:%v Passed:%v Reason:%q}, want {true false}",
+				repV2Config.StarterUnmodified, repV2Config.Passed, repV2Config.FailureReason)
+		}
+	})
+}

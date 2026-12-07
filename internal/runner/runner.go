@@ -1069,7 +1069,7 @@ func mergeWorkspaceRelPaths(lists ...[]string) []string {
 // verifyDiagnosticLeafHashInRoot nonblockingly opens leaf inside a verified *os.Root directory
 // (refusing symlinks and FIFOs), confirms regular-file + inode identity against st via
 // os.SameFile, strictly validates its content against the expected Node/V8 diagnostic kind
-// within kind's bounded size limit (256 MiB streaming for V8 profile logs, 32 MiB for others),
+// within kind's bounded size limit (512 MiB streaming for V8 profile logs, 32 MiB for others),
 // and returns the canonical "sha256:<lower-hex>" content digest covering the complete file.
 func verifyDiagnosticLeafHashInRoot(dirRoot *os.Root, leaf string, st os.FileInfo, kind harness.NodeDiagnosticKind) (string, bool) {
 	if dirRoot == nil || leaf == "" || st == nil {
@@ -1157,7 +1157,7 @@ func collectVerifiedDiagnosticsInRoot(wsRoot *os.Root, exact []harness.NodeDiagn
 	}
 	seen := make(map[string]bool, len(exact))
 	var out []runstore.StarterExcludedDiagnostic
-	addIfValid := func(rel, contentHash string) {
+	addIfValid := func(rel, contentHash string, kind harness.NodeDiagnosticKind) {
 		if rel == "" || contentHash == "" || seen[rel] || starterFiles[rel] || runstore.IsProtectedCoreStarterPath(rel) {
 			return
 		}
@@ -1165,6 +1165,7 @@ func collectVerifiedDiagnosticsInRoot(wsRoot *os.Root, exact []harness.NodeDiagn
 		out = append(out, runstore.StarterExcludedDiagnostic{
 			PathHash:    runstore.HashStarterExcludedRelPath(rel),
 			ContentHash: contentHash,
+			Kind:        harness.NodeDiagnosticKindString(kind),
 		})
 	}
 	for _, target := range exact {
@@ -1188,7 +1189,7 @@ func collectVerifiedDiagnosticsInRoot(wsRoot *os.Root, exact []harness.NodeDiagn
 		if !valid {
 			continue
 		}
-		addIfValid(rel, contentHash)
+		addIfValid(rel, contentHash, target.Kind)
 	}
 	for _, pat := range patterns {
 		if pat.RelPath == "" || !pat.IsPattern {
@@ -1230,7 +1231,7 @@ func collectVerifiedDiagnosticsInRoot(wsRoot *os.Root, exact []harness.NodeDiagn
 			if !valid {
 				continue
 			}
-			addIfValid(rel, contentHash)
+			addIfValid(rel, contentHash, pat.Kind)
 		}
 		closeDir()
 	}
@@ -1238,7 +1239,10 @@ func collectVerifiedDiagnosticsInRoot(wsRoot *os.Root, exact []harness.NodeDiagn
 		if out[i].PathHash != out[j].PathHash {
 			return out[i].PathHash < out[j].PathHash
 		}
-		return out[i].ContentHash < out[j].ContentHash
+		if out[i].ContentHash != out[j].ContentHash {
+			return out[i].ContentHash < out[j].ContentHash
+		}
+		return out[i].Kind < out[j].Kind
 	})
 	return out
 }

@@ -13323,3 +13323,115 @@ func TestFix54V8LogFlagsWebStorageSchemaAndLargeProfLogs(t *testing.T) {
 		}
 	})
 }
+
+func TestFix55BoundedV8PrefixJSONPrefixAndDiagnosticKindMapping(t *testing.T) {
+	t.Run("MaxV8ProfileLogBytes raised to 512 MiB and validates ~300 MiB map logs", func(t *testing.T) {
+		if MaxV8ProfileLogBytes != 512<<20 {
+			t.Fatalf("MaxV8ProfileLogBytes = %d, want %d (512 MiB)", MaxV8ProfileLogBytes, 512<<20)
+		}
+		if MaxBytesForNodeDiagnosticKind(NodeDiagV8ProfLog) != 512<<20 {
+			t.Fatalf("MaxBytesForNodeDiagnosticKind(NodeDiagV8ProfLog) = %d, want 512 MiB", MaxBytesForNodeDiagnosticKind(NodeDiagV8ProfLog))
+		}
+		hdr := []byte("v8-version,12,4,254,21,-node.56,0\nv8-platform,linux,linux\nshared-library,/usr/bin/node,0x400000,0x500000,0\nshared-library-end\n")
+		mapLine := []byte("map-create,100,0x1000\nmap-details,100,0x1000,\"type=JS_OBJECT_TYPE,properties=4\"\nmap,Transition,100,0x1000,0x2000,0x3000,0,rain\n")
+		reps300MiB := (300 << 20) / len(mapLine)
+		if !IsValidV8ProfileLogReader(&repeatLineReader{header: hdr, line: mapLine, repeat: reps300MiB}) {
+			t.Fatal("IsValidV8ProfileLogReader rejected valid ~300 MiB V8 --log-maps stream")
+		}
+	})
+
+	t.Run("IsValidV8ProfileLogPrefixReader validates bounded 1 MiB prefix and rejects corrupted prefix", func(t *testing.T) {
+		hdr := []byte("v8-version,12,4,254,21,-node.56,0\nv8-platform,linux,linux\nshared-library,/usr/bin/node,0x400000,0x500000,0\nshared-library-end\n")
+		mapLine := []byte("map-create,100,0x1000\nmap,Transition,100,0x1000,0x2000,0x3000,0,rain\n")
+		// Simulated >512 MiB log validates cleanly via 1 MiB bounded prefix without reading >1 MiB.
+		reps600MiB := (600 << 20) / len(mapLine)
+		if !IsValidV8ProfileLogPrefixReader(&repeatLineReader{header: hdr, line: mapLine, repeat: reps600MiB}, 1<<20) {
+			t.Fatal("IsValidV8ProfileLogPrefixReader rejected valid >512 MiB stream prefix")
+		}
+		// Cutting mid-line right at prefixBytes boundary must still succeed.
+		shortLog := string(hdr) + "tick,0x1,100,0,0x0,0\nmap-create,200,0x2000\n"
+		if !IsValidV8ProfileLogPrefixReader(strings.NewReader(shortLog), int64(len(hdr)+25)) {
+			t.Fatal("IsValidV8ProfileLogPrefixReader rejected valid stream cut mid-line at prefixBytes")
+		}
+		// Invalid line inside prefix must fail.
+		badLog := string(hdr) + "export const rain = 1;\nmap-create,200,0x2000\n"
+		if IsValidV8ProfileLogPrefixReader(strings.NewReader(badLog), 1<<20) {
+			t.Fatal("IsValidV8ProfileLogPrefixReader accepted stream with JS line inside prefix")
+		}
+		// Header-only stream without runtime record must fail.
+		headerOnly := "v8-version,12,4,254,21,-node.56,0\nv8-platform,linux,linux\nmap-create,100,0x1000\n"
+		if IsValidV8ProfileLogPrefixReader(strings.NewReader(headerOnly), 1<<20) {
+			t.Fatal("IsValidV8ProfileLogPrefixReader accepted stream without any runtime record")
+		}
+	})
+
+	t.Run("HasNodeDiagnosticJSONPrefix distinguishes all 5 diagnostic JSON openings from scene JSON", func(t *testing.T) {
+		validPrefixes := []struct {
+			name string
+			body string
+		}{
+			{"cpu_profile_compact", `{"nodes":[{"id":1,"callFrame":{"functionName":"(root)","scriptId":"0","url":""}}],"startTime":0`},
+			{"cpu_profile_pretty", "{\n  \"nodes\": [\n    {\n      \"id\": 1,\n      \"callFrame\": {\n        \"functionName\": \"(root)\""},
+			{"trace_events_compact", `{"traceEvents":[{"pid":1,"tid":1,"ts":100,"ph":"X","cat":"v8","name":"V8.Execute"}`},
+			{"trace_events_pretty", "{\n  \"traceEvents\": [\n    {\"pid\": 1"},
+			{"heap_profile_compact", `{"head":{"callFrame":{"functionName":"(root)","scriptId":"0","url":""},"selfSize":0,"id":1,"children":[]}`},
+			{"report_pretty", "{\n  \"header\": {\n    \"reportVersion\": 5,\n    \"event\": \"JavaScript API\""},
+			{"heap_snapshot_compact", `{"snapshot":{"meta":{"node_fields":["type"]},"node_count":12345,"edge_count":54321},"nodes":[`},
+		}
+		for _, tc := range validPrefixes {
+			if !HasNodeDiagnosticJSONPrefix([]byte(tc.body)) {
+				t.Fatalf("HasNodeDiagnosticJSONPrefix(%s) = false, want true", tc.name)
+			}
+		}
+
+		nonDiagPrefixes := []struct {
+			name string
+			body string
+		}{
+			{"scene_keyframes", `{"frame":2,"rain":0.8}`},
+			{"scene_nodes_without_callFrame", `{"nodes":[{"id":1,"x":0.5,"y":0.25}]}`},
+			{"scene_head_without_callFrame", `{"head":{"title":"Rain Window"}}`},
+			{"scene_header_without_reportVersion", `{"header":{"version":1,"author":"agent"}}`},
+			{"scene_snapshot_without_node_count", `{"snapshot":{"camera":[0,1,2]}}`},
+			{"json_array", `[{"traceEvents":[]}]`},
+			{"nul_byte", "{\"traceEvents\":[\x00"},
+			{"empty", ``},
+		}
+		for _, tc := range nonDiagPrefixes {
+			if HasNodeDiagnosticJSONPrefix([]byte(tc.body)) {
+				t.Fatalf("HasNodeDiagnosticJSONPrefix(%s) = true, want false", tc.name)
+			}
+		}
+	})
+
+	t.Run("NodeDiagnosticKindString and ParseNodeDiagnosticKind round-trip all 8 canonical kinds", func(t *testing.T) {
+		expected := map[NodeDiagnosticKind]string{
+			NodeDiagCPUProfile:   "cpu_profile",
+			NodeDiagHeapProfile:  "heap_profile",
+			NodeDiagTraceEvents:  "trace_events",
+			NodeDiagReport:       "report",
+			NodeDiagV8ProfLog:    "v8_prof_log",
+			NodeDiagTLSKeylog:    "tls_keylog",
+			NodeDiagWarnings:     "warnings",
+			NodeDiagLocalStorage: "localstorage",
+		}
+		for kind, wantStr := range expected {
+			gotStr := NodeDiagnosticKindString(kind)
+			if gotStr != wantStr {
+				t.Fatalf("NodeDiagnosticKindString(%q) = %q, want %q", kind, gotStr, wantStr)
+			}
+			gotKind, ok := ParseNodeDiagnosticKind(gotStr)
+			if !ok || gotKind != kind {
+				t.Fatalf("ParseNodeDiagnosticKind(%q) = (%q, %v), want (%q, true)", gotStr, gotKind, ok, kind)
+			}
+		}
+		if NodeDiagnosticKindString(NodeDiagnosticKind("unknown")) != "" {
+			t.Fatal("NodeDiagnosticKindString(unknown) != empty")
+		}
+		for _, bad := range []string{"", "cpu-profile", "trace-events", "LOCALSTORAGE", "unknown"} {
+			if _, ok := ParseNodeDiagnosticKind(bad); ok {
+				t.Fatalf("ParseNodeDiagnosticKind(%q) = ok, want false", bad)
+			}
+		}
+	})
+}

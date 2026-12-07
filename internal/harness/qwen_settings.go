@@ -5318,9 +5318,9 @@ func collectQwenLauncherNodeOptionStateFromPath(binPath, pathEnv, nodeOpts strin
 const MaxNodeDiagnosticBytes = 32 << 20 // 32 MiB
 
 // MaxV8ProfileLogBytes caps streaming line-by-line validation and hashing of V8 `--prof` /
-// `--log-*` CSV logs (O(1) memory). Real Qwen `--prof --log-ic` logs exceed 32 MiB (~36 MiB+)
-// while staying strictly bounded.
-const MaxV8ProfileLogBytes = 256 << 20 // 256 MiB
+// `--log-*` CSV logs (O(1) memory). Real Qwen `--log-maps` logs reach ~290 MiB while
+// staying strictly bounded in O(1) memory.
+const MaxV8ProfileLogBytes = 512 << 20 // 512 MiB
 
 // MaxBytesForNodeDiagnosticKind returns the maximum validated file size in bytes for kind.
 func MaxBytesForNodeDiagnosticKind(kind NodeDiagnosticKind) int64 {
@@ -5344,6 +5344,56 @@ const (
 	NodeDiagWarnings     NodeDiagnosticKind = "warnings"
 	NodeDiagLocalStorage NodeDiagnosticKind = "localstorage"
 )
+
+// NodeDiagnosticKindString returns the canonical manifest kind identifier for kind,
+// or "" when kind is unrecognized.
+func NodeDiagnosticKindString(kind NodeDiagnosticKind) string {
+	switch kind {
+	case NodeDiagCPUProfile:
+		return "cpu_profile"
+	case NodeDiagHeapProfile:
+		return "heap_profile"
+	case NodeDiagTraceEvents:
+		return "trace_events"
+	case NodeDiagReport:
+		return "report"
+	case NodeDiagV8ProfLog:
+		return "v8_prof_log"
+	case NodeDiagTLSKeylog:
+		return "tls_keylog"
+	case NodeDiagWarnings:
+		return "warnings"
+	case NodeDiagLocalStorage:
+		return "localstorage"
+	default:
+		return ""
+	}
+}
+
+// ParseNodeDiagnosticKind maps a canonical manifest kind string back to its
+// NodeDiagnosticKind.
+func ParseNodeDiagnosticKind(s string) (NodeDiagnosticKind, bool) {
+	switch s {
+	case "cpu_profile":
+		return NodeDiagCPUProfile, true
+	case "heap_profile":
+		return NodeDiagHeapProfile, true
+	case "trace_events":
+		return NodeDiagTraceEvents, true
+	case "report":
+		return NodeDiagReport, true
+	case "v8_prof_log":
+		return NodeDiagV8ProfLog, true
+	case "tls_keylog":
+		return NodeDiagTLSKeylog, true
+	case "warnings":
+		return NodeDiagWarnings, true
+	case "localstorage":
+		return NodeDiagLocalStorage, true
+	default:
+		return "", false
+	}
+}
 
 // NodeDiagnosticOutput describes a workspace-relative Node/V8 diagnostic output target
 // extracted from NODE_OPTIONS and the active `qwen` launcher.
@@ -5667,6 +5717,84 @@ func IsAnyNodeDiagnosticJSON(data []byte) bool {
 		isV8HeapSnapshotTopJSON(top)
 }
 
+const maxNodeDiagnosticJSONPrefixBytes = 4096
+
+func hasJSONKeyInPrefix(prefix []byte, wantKey string) bool {
+	needle := []byte(`"` + wantKey + `"`)
+	for off := 0; off < len(prefix); {
+		idx := bytes.Index(prefix[off:], needle)
+		if idx < 0 {
+			return false
+		}
+		pos := off + idx + len(needle)
+		for pos < len(prefix) && (prefix[pos] == ' ' || prefix[pos] == '\t' || prefix[pos] == '\r' || prefix[pos] == '\n') {
+			pos++
+		}
+		if pos < len(prefix) && prefix[pos] == ':' {
+			return true
+		}
+		off += idx + len(needle)
+	}
+	return false
+}
+
+// HasNodeDiagnosticJSONPrefix checks bounded opening bytes (up to 4 KiB) for an unmistakable
+// Node v22 / V8 diagnostic JSON object opening: CpuProfile (`{"nodes":[` + `"callFrame"`),
+// TraceEvents (`{"traceEvents":[`), SamplingHeapProfile (`{"head":{` + `"callFrame"`),
+// DiagnosticReport (`{"header":{` + `"reportVersion"`), or HeapSnapshot
+// (`{"snapshot":{` + `"node_count"`), handling both compact and pretty-printed JSON.
+func HasNodeDiagnosticJSONPrefix(prefix []byte) bool {
+	if len(prefix) > maxNodeDiagnosticJSONPrefixBytes {
+		prefix = prefix[:maxNodeDiagnosticJSONPrefixBytes]
+	}
+	if len(prefix) == 0 || bytes.IndexByte(prefix, 0) >= 0 {
+		return false
+	}
+	dec := json.NewDecoder(bytes.NewReader(prefix))
+	tok, err := dec.Token()
+	if err != nil {
+		return false
+	}
+	if d, ok := tok.(json.Delim); !ok || d != '{' {
+		return false
+	}
+	keyTok, err := dec.Token()
+	if err != nil {
+		return false
+	}
+	key, ok := keyTok.(string)
+	if !ok {
+		return false
+	}
+	valTok, err := dec.Token()
+	if err != nil {
+		return false
+	}
+	valDelim, ok := valTok.(json.Delim)
+	if !ok {
+		return false
+	}
+	off := int(dec.InputOffset())
+	if off < 0 || off > len(prefix) {
+		off = len(prefix)
+	}
+	rest := prefix[off:]
+	switch key {
+	case "nodes":
+		return valDelim == '[' && hasJSONKeyInPrefix(rest, "callFrame")
+	case "traceEvents":
+		return valDelim == '['
+	case "head":
+		return valDelim == '{' && hasJSONKeyInPrefix(rest, "callFrame")
+	case "header":
+		return valDelim == '{' && hasJSONKeyInPrefix(rest, "reportVersion")
+	case "snapshot":
+		return valDelim == '{' && hasJSONKeyInPrefix(rest, "node_count")
+	default:
+		return false
+	}
+}
+
 func isAllASCIIDigits(s string) bool {
 	if s == "" {
 		return false
@@ -5760,70 +5888,83 @@ func isRecognizedV8ProfileLogPrefix(prefix string, truncated bool) (valid bool, 
 	return true, false
 }
 
-// IsValidV8ProfileLogReader validates a V8 `--prof` / `--log-*` CSV log stream (matching
-// Node v22 / V8 `v8/src/logging/log.cc`) within MaxV8ProfileLogBytes (256 MiB) using O(1)
-// memory without requiring huge buffers for long `script-source,` lines. Line 1 must be
-// `v8-version,...`, line 2 must be `v8-platform,...`, every remaining non-empty line must
-// start with a recognized V8 log event prefix (or exact `shared-library-end` / `code-moving-gc`),
-// and at least one runtime record (`shared-library,`, `code-creation,`, `tick,`, `profiler,`,
-// `new,`, or `delete,`) must appear.
-func IsValidV8ProfileLogReader(r io.Reader) bool {
-	if r == nil {
+func isValidV8ProfileLogStream(r io.Reader, maxBytes int64, allowTruncatedTail bool) bool {
+	if r == nil || maxBytes <= 0 {
 		return false
 	}
 	br := bufio.NewReaderSize(r, 16*1024)
 	var totalBytes int64
-	readNextLinePrefix := func() (prefix string, truncated bool, eof bool, ok bool) {
+	readNextLinePrefix := func() (prefix string, truncated bool, partialTail bool, eof bool, ok bool) {
 		chunk, err := br.ReadSlice('\n')
 		totalBytes += int64(len(chunk))
-		if totalBytes > MaxV8ProfileLogBytes {
-			return "", false, false, false
+		if totalBytes > maxBytes {
+			if !allowTruncatedTail {
+				return "", false, false, false, false
+			}
+			excess := totalBytes - maxBytes
+			if excess >= int64(len(chunk)) {
+				return "", false, true, true, true
+			}
+			chunk = chunk[:int64(len(chunk))-excess]
+			if bytes.IndexByte(chunk, 0) >= 0 {
+				return "", false, true, false, false
+			}
+			return "", false, true, true, true
 		}
 		if err == nil {
 			s := string(chunk)
 			s = strings.TrimSuffix(s, "\n")
 			s = strings.TrimSuffix(s, "\r")
-			return s, false, false, true
+			return s, false, false, false, true
 		}
 		if errors.Is(err, io.EOF) {
 			if len(chunk) == 0 {
-				return "", false, true, true
+				return "", false, false, true, true
+			}
+			if allowTruncatedTail && totalBytes == maxBytes {
+				if bytes.IndexByte(chunk, 0) >= 0 {
+					return "", false, true, false, false
+				}
+				return "", false, true, true, true
 			}
 			s := strings.TrimSuffix(string(chunk), "\r")
-			return s, false, false, true
+			return s, false, false, false, true
 		}
 		if errors.Is(err, bufio.ErrBufferFull) {
 			// Preserve the leading prefix (16 KiB) for validation and drain the rest of the
-			// physical line while enforcing the MaxV8ProfileLogBytes total byte budget.
+			// physical line while enforcing the maxBytes total byte budget.
 			prefix = string(chunk)
 			for errors.Is(err, bufio.ErrBufferFull) {
 				var more []byte
 				more, err = br.ReadSlice('\n')
 				totalBytes += int64(len(more))
-				if totalBytes > MaxV8ProfileLogBytes {
-					return "", true, false, false
+				if totalBytes > maxBytes {
+					if !allowTruncatedTail {
+						return "", true, false, false, false
+					}
+					return prefix, true, true, false, true
 				}
 			}
 			if err != nil && !errors.Is(err, io.EOF) {
-				return "", true, false, false
+				return "", true, false, false, false
 			}
-			return prefix, true, false, true
+			return prefix, true, false, false, true
 		}
-		return "", false, false, false
+		return "", false, false, false, false
 	}
 
-	line1, trunc1, eof1, ok := readNextLinePrefix()
-	if !ok || eof1 || trunc1 || !isValidV8VersionLine(line1) {
+	line1, trunc1, tail1, eof1, ok := readNextLinePrefix()
+	if !ok || eof1 || trunc1 || tail1 || !isValidV8VersionLine(line1) {
 		return false
 	}
-	line2, trunc2, eof2, ok := readNextLinePrefix()
-	if !ok || eof2 || trunc2 || !isValidV8PlatformLine(line2) {
+	line2, trunc2, tail2, eof2, ok := readNextLinePrefix()
+	if !ok || eof2 || trunc2 || tail2 || !isValidV8PlatformLine(line2) {
 		return false
 	}
 
 	hasRuntime := false
 	for {
-		line, trunc, eof, ok := readNextLinePrefix()
+		line, trunc, tail, eof, ok := readNextLinePrefix()
 		if !ok {
 			return false
 		}
@@ -5831,6 +5972,9 @@ func IsValidV8ProfileLogReader(r io.Reader) bool {
 			break
 		}
 		if !trunc && line == "" {
+			if tail {
+				break
+			}
 			continue
 		}
 		valid, rt := isRecognizedV8ProfileLogPrefix(line, trunc)
@@ -5840,8 +5984,34 @@ func IsValidV8ProfileLogReader(r io.Reader) bool {
 		if rt {
 			hasRuntime = true
 		}
+		if tail {
+			break
+		}
 	}
 	return hasRuntime
+}
+
+// IsValidV8ProfileLogReader validates a V8 `--prof` / `--log-*` CSV log stream (matching
+// Node v22 / V8 `v8/src/logging/log.cc`) within MaxV8ProfileLogBytes (512 MiB) using O(1)
+// memory without requiring huge buffers for long `script-source,` lines. Line 1 must be
+// `v8-version,...`, line 2 must be `v8-platform,...`, every remaining non-empty line must
+// start with a recognized V8 log event prefix (or exact `shared-library-end` / `code-moving-gc`),
+// and at least one runtime record (`shared-library,`, `code-creation,`, `tick,`, `profiler,`,
+// `new,`, or `delete,`) must appear.
+func IsValidV8ProfileLogReader(r io.Reader) bool {
+	return isValidV8ProfileLogStream(r, MaxV8ProfileLogBytes, false)
+}
+
+// IsValidV8ProfileLogPrefixReader validates up to prefixBytes of a V8 `--prof` / `--log-*`
+// CSV log stream in O(1) memory so oversized (>MaxV8ProfileLogBytes) V8 logs can be detected
+// and failed closed without misclassifying them as scene edits. Line 1 must be `v8-version,...`,
+// line 2 must be `v8-platform,...`, every complete line inside prefixBytes must be a recognized
+// V8 log record, and at least one runtime record must appear.
+func IsValidV8ProfileLogPrefixReader(r io.Reader, prefixBytes int64) bool {
+	if r == nil || prefixBytes <= 0 {
+		return false
+	}
+	return isValidV8ProfileLogStream(io.LimitReader(r, prefixBytes), prefixBytes, true)
 }
 
 func readBoundedDiagnosticBytes(r io.Reader) ([]byte, bool) {
@@ -5941,6 +6111,10 @@ var (
 		"trigger:nodejs_quota_insert":                     true,
 		"trigger:nodejs_quota_update":                     true,
 		"trigger:nodejs_quota_delete":                     true,
+		// SQLite internal planner statistics tables created by Node's PRAGMA optimize on
+		// subsequent Web Storage opens/writes (names are reserved by SQLite itself).
+		"table:sqlite_stat1": true,
+		"table:sqlite_stat4": true,
 	}
 )
 

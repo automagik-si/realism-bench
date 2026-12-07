@@ -278,40 +278,114 @@ func hashRegularFileInRootBounded(cur *os.Root, name string, st os.FileInfo, max
 	return "sha256:" + hex.EncodeToString(h.Sum(nil)), true
 }
 
-// isNodeDiagnosticArtifactInRoot safely opens a regular non-symlink file inside cur using a
-// nonblocking no-follow open, re-validates regular-file + inode identity to prevent TOCTOU
-// swaps, peeks the first 64 bytes to classify either a V8 `--prof` / `--log-*` log header
-// (`v8-version,`, streaming up to MaxV8ProfileLogBytes = 256 MiB in O(1) memory) or a JSON
-// object prefix (bounded to MaxNodeDiagnosticBytes = 32 MiB), and reports whether its content
-// strictly matches a supported Node v22 / V8 diagnostic format.
-func isNodeDiagnosticArtifactInRoot(cur *os.Root, name string, st os.FileInfo) bool {
-	if cur == nil || st == nil || st.Size() <= 2 || st.Size() > harness.MaxV8ProfileLogBytes {
+type diagnosticArtifactStatus int
+
+const (
+	diagnosticNo diagnosticArtifactStatus = iota
+	diagnosticMatch
+	diagnosticOversized
+)
+
+const (
+	maxV8ProfileLogPrefixBytes     = 1 << 20 // 1 MiB bounded prefix check for oversized V8 logs
+	maxNodeDiagnosticJSONPrefixLen = 4096    // 4 KiB bounded prefix check for oversized diagnostic JSON
+)
+
+// Package-level bounds defaulting to harness constants; overridable in package tests to
+// exercise oversized diagnostic verification without writing >512 MiB fixtures.
+var (
+	maxV8ProfileLogBytesCheck   int64 = harness.MaxV8ProfileLogBytes
+	maxNodeDiagnosticBytesCheck int64 = harness.MaxNodeDiagnosticBytes
+)
+
+func isKnownQwenSensitiveBasename(base string) bool {
+	switch base {
+	case "settings.json",
+		"oauth_creds.json",
+		"mcp-oauth-tokens.json",
+		"subscription_credentials.json",
+		"google_accounts.json",
+		"installation_id",
+		".env":
+		return true
+	default:
 		return false
+	}
+}
+
+// classifyNodeDiagnosticArtifactInRoot safely opens a regular non-symlink file inside cur
+// using a nonblocking no-follow open, re-validates regular-file + inode identity to prevent
+// TOCTOU swaps, peeks the first 64 bytes to classify a V8 `--prof` / `--log-*` log header
+// (`v8-version,`, streaming up to maxV8ProfileLogBytesCheck = 512 MiB in O(1) memory), a
+// Node Web Storage SQLite database (`SQLite format 3\x00`, bounded to 32 MiB), or a JSON
+// object prefix (bounded to 32 MiB), and returns diagnosticMatch, diagnosticOversized (when
+// a V8 log or diagnostic JSON exceeds its full verification cap yet matches a strict bounded
+// diagnostic prefix), or diagnosticNo.
+func classifyNodeDiagnosticArtifactInRoot(cur *os.Root, name string, st os.FileInfo) diagnosticArtifactStatus {
+	if cur == nil || st == nil || st.Size() <= 2 {
+		return diagnosticNo
 	}
 	f, fst, _, err := tasks.OpenRegularFileNonBlockInRoot(cur, name)
 	if err != nil {
-		return false
+		return diagnosticNo
 	}
 	defer f.Close()
-	if !fst.Mode().IsRegular() || !os.SameFile(st, fst) {
-		return false
-	}
-	if fst.Size() <= 2 || fst.Size() > harness.MaxV8ProfileLogBytes {
-		return false
+	if !fst.Mode().IsRegular() || !os.SameFile(st, fst) || fst.Size() <= 2 {
+		return diagnosticNo
 	}
 
 	var peek [64]byte
 	n, rerr := io.ReadFull(f, peek[:])
 	if rerr != nil && !errors.Is(rerr, io.EOF) && !errors.Is(rerr, io.ErrUnexpectedEOF) {
-		return false
+		return diagnosticNo
 	}
 	head := peek[:n]
 	if bytes.HasPrefix(head, []byte("v8-version,")) {
-		if errors.Is(rerr, io.EOF) || errors.Is(rerr, io.ErrUnexpectedEOF) {
-			return harness.IsValidV8ProfileLogReader(bytes.NewReader(head))
+		if fst.Size() > maxV8ProfileLogBytesCheck {
+			var r io.Reader = bytes.NewReader(head)
+			if !errors.Is(rerr, io.EOF) && !errors.Is(rerr, io.ErrUnexpectedEOF) {
+				r = io.MultiReader(bytes.NewReader(head), f)
+			}
+			if harness.IsValidV8ProfileLogPrefixReader(r, maxV8ProfileLogPrefixBytes) {
+				return diagnosticOversized
+			}
+			return diagnosticNo
 		}
-		remainingLimit := int64(harness.MaxV8ProfileLogBytes) - int64(len(head)) + 1
-		return harness.IsValidV8ProfileLogReader(io.MultiReader(bytes.NewReader(head), io.LimitReader(f, remainingLimit)))
+		if errors.Is(rerr, io.EOF) || errors.Is(rerr, io.ErrUnexpectedEOF) {
+			if harness.IsValidV8ProfileLogReader(bytes.NewReader(head)) {
+				return diagnosticMatch
+			}
+			return diagnosticNo
+		}
+		remainingLimit := maxV8ProfileLogBytesCheck - int64(len(head)) + 1
+		if harness.IsValidV8ProfileLogReader(io.MultiReader(bytes.NewReader(head), io.LimitReader(f, remainingLimit))) {
+			return diagnosticMatch
+		}
+		return diagnosticNo
+	}
+
+	if bytes.HasPrefix(head, []byte("SQLite format 3\x00")) {
+		if fst.Size() > maxNodeDiagnosticBytesCheck {
+			return diagnosticNo
+		}
+		if errors.Is(rerr, io.EOF) || errors.Is(rerr, io.ErrUnexpectedEOF) {
+			if harness.IsValidNodeWebStorageSQLite(head) {
+				return diagnosticMatch
+			}
+			return diagnosticNo
+		}
+		remainingLimit := maxNodeDiagnosticBytesCheck - int64(n) + 1
+		rest, rerr := io.ReadAll(io.LimitReader(f, remainingLimit))
+		if rerr != nil || int64(n+len(rest)) > maxNodeDiagnosticBytesCheck {
+			return diagnosticNo
+		}
+		data := make([]byte, 0, n+len(rest))
+		data = append(data, head...)
+		data = append(data, rest...)
+		if harness.IsValidNodeWebStorageSQLite(data) {
+			return diagnosticMatch
+		}
+		return diagnosticNo
 	}
 
 	firstNonWS := byte(0)
@@ -323,37 +397,175 @@ func isNodeDiagnosticArtifactInRoot(cur *os.Root, name string, st os.FileInfo) b
 		break
 	}
 	if firstNonWS != '{' {
-		return false
+		return diagnosticNo
 	}
-	if fst.Size() > harness.MaxNodeDiagnosticBytes {
-		return false
+	if fst.Size() > maxNodeDiagnosticBytesCheck {
+		prefix := make([]byte, 0, maxNodeDiagnosticJSONPrefixLen)
+		prefix = append(prefix, head...)
+		if len(prefix) < maxNodeDiagnosticJSONPrefixLen && !errors.Is(rerr, io.EOF) && !errors.Is(rerr, io.ErrUnexpectedEOF) {
+			more, merr := io.ReadAll(io.LimitReader(f, int64(maxNodeDiagnosticJSONPrefixLen-len(prefix))))
+			if merr != nil {
+				return diagnosticNo
+			}
+			prefix = append(prefix, more...)
+		}
+		if harness.HasNodeDiagnosticJSONPrefix(prefix) {
+			return diagnosticOversized
+		}
+		return diagnosticNo
 	}
 	if errors.Is(rerr, io.EOF) || errors.Is(rerr, io.ErrUnexpectedEOF) {
-		return harness.IsAnyNodeDiagnosticJSON(head)
+		if harness.IsAnyNodeDiagnosticJSON(head) {
+			return diagnosticMatch
+		}
+		return diagnosticNo
 	}
 
-	remainingLimit := int64(harness.MaxNodeDiagnosticBytes) - int64(n) + 1
+	remainingLimit := maxNodeDiagnosticBytesCheck - int64(n) + 1
 	rest, rerr := io.ReadAll(io.LimitReader(f, remainingLimit))
 	if rerr != nil {
-		return false
+		return diagnosticNo
 	}
-	if n+len(rest) > harness.MaxNodeDiagnosticBytes {
-		return false
+	if int64(n+len(rest)) > maxNodeDiagnosticBytesCheck {
+		prefix := make([]byte, 0, maxNodeDiagnosticJSONPrefixLen)
+		prefix = append(prefix, head...)
+		if len(prefix) < maxNodeDiagnosticJSONPrefixLen {
+			take := maxNodeDiagnosticJSONPrefixLen - len(prefix)
+			if take > len(rest) {
+				take = len(rest)
+			}
+			prefix = append(prefix, rest[:take]...)
+		}
+		if harness.HasNodeDiagnosticJSONPrefix(prefix) {
+			return diagnosticOversized
+		}
+		return diagnosticNo
 	}
 	data := make([]byte, 0, n+len(rest))
 	data = append(data, head...)
 	data = append(data, rest...)
-	return harness.IsAnyNodeDiagnosticJSON(data)
+	if harness.IsAnyNodeDiagnosticJSON(data) {
+		return diagnosticMatch
+	}
+	return diagnosticNo
+}
+
+// isNodeDiagnosticArtifactInRoot reports whether name inside cur strictly matches a
+// bounded Node v22 / V8 diagnostic artifact.
+func isNodeDiagnosticArtifactInRoot(cur *os.Root, name string, st os.FileInfo) bool {
+	return classifyNodeDiagnosticArtifactInRoot(cur, name, st) == diagnosticMatch
+}
+
+func validateNodeDiagnosticKindInRoot(cur *os.Root, name string, st os.FileInfo, kind harness.NodeDiagnosticKind) diagnosticArtifactStatus {
+	if cur == nil || st == nil || st.Size() <= 0 {
+		return diagnosticNo
+	}
+	maxBytes := harness.MaxBytesForNodeDiagnosticKind(kind)
+	if kind == harness.NodeDiagV8ProfLog {
+		maxBytes = maxV8ProfileLogBytesCheck
+	} else if maxBytes > maxNodeDiagnosticBytesCheck {
+		maxBytes = maxNodeDiagnosticBytesCheck
+	}
+	f, fst, _, err := tasks.OpenRegularFileNonBlockInRoot(cur, name)
+	if err != nil {
+		return diagnosticNo
+	}
+	defer f.Close()
+	if !fst.Mode().IsRegular() || !os.SameFile(st, fst) || fst.Size() <= 0 {
+		return diagnosticNo
+	}
+	if fst.Size() > maxBytes {
+		switch kind {
+		case harness.NodeDiagV8ProfLog:
+			if harness.IsValidV8ProfileLogPrefixReader(f, maxV8ProfileLogPrefixBytes) {
+				return diagnosticOversized
+			}
+		case harness.NodeDiagCPUProfile, harness.NodeDiagHeapProfile, harness.NodeDiagTraceEvents, harness.NodeDiagReport:
+			prefix, rerr := io.ReadAll(io.LimitReader(f, maxNodeDiagnosticJSONPrefixLen))
+			if rerr == nil && harness.HasNodeDiagnosticJSONPrefix(prefix) {
+				return diagnosticOversized
+			}
+		}
+		return diagnosticNo
+	}
+	lr := &io.LimitedReader{R: f, N: maxBytes + 1}
+	if !harness.ValidateNodeDiagnosticContent(kind, lr) {
+		return diagnosticNo
+	}
+	if lr.N <= 0 {
+		return diagnosticNo
+	}
+	return diagnosticMatch
+}
+
+func matchManifestDiagnosticEntryInRoot(cur *os.Root, name string, st os.FileInfo, entries []runstore.StarterExcludedDiagnostic) diagnosticArtifactStatus {
+	if len(entries) == 0 {
+		return diagnosticNo
+	}
+	hashLimit := maxNodeDiagnosticBytesCheck
+	for _, e := range entries {
+		if e.Kind == "" || e.Kind == "v8_prof_log" {
+			hashLimit = maxV8ProfileLogBytesCheck
+			break
+		}
+	}
+	if liveHash, ok := hashRegularFileInRootBounded(cur, name, st, hashLimit); ok {
+		for _, e := range entries {
+			if e.ContentHash == liveHash {
+				return diagnosticMatch
+			}
+		}
+	}
+	seenKind := make(map[string]bool, len(entries))
+	sawOversized := false
+	for _, e := range entries {
+		if e.Kind == "" || seenKind[e.Kind] {
+			continue
+		}
+		seenKind[e.Kind] = true
+		kind, ok := harness.ParseNodeDiagnosticKind(e.Kind)
+		if !ok {
+			continue
+		}
+		switch validateNodeDiagnosticKindInRoot(cur, name, st, kind) {
+		case diagnosticMatch:
+			return diagnosticMatch
+		case diagnosticOversized:
+			sawOversized = true
+		}
+	}
+	if sawOversized {
+		return diagnosticOversized
+	}
+	return diagnosticNo
+}
+
+type workspaceScanState struct {
+	oversizedDiagRel   string
+	ambiguousLegacyRel string
+}
+
+type workspaceScanConfig struct {
+	isAlwaysExcluded func(rel, base string) bool
+	hasManifest      bool
+	manifestVersion  int
+	manifestHashes   map[string]bool
+	manifestDiags    map[string][]runstore.StarterExcludedDiagnostic
+	legacyExcluded   map[string]bool
 }
 
 // workspaceHasAddedSceneFile walks cur using pure directory listings and Lstat (never following
 // symlinks and never opening non-regular files, so FIFOs cannot block) to report whether any
 // non-excluded file or special entry exists outside hasStarterFile. Regular non-symlink
 // non-protected files are discounted only if either (a) their live streaming SHA-256 matches
-// a content-bound diagnostic entry recorded in starter_excluded.json, or (b) they lack a
-// first-party scene source/asset extension and their live contents strictly match a Node v22 /
-// V8 diagnostic JSON schema or V8 `--prof`/`--log-*` log format.
-func workspaceHasAddedSceneFile(cur *os.Root, relDir string, isExcluded func(rel, base string) bool, manifestDiagHashes map[string]map[string]bool) (bool, error) {
+// or their persisted diagnostic kind revalidates against a diagnostic entry recorded in v2
+// starter_excluded.json, or (b) they lack a first-party scene source/asset extension and their
+// live contents strictly match a Node v22 / V8 diagnostic JSON schema, Node Web Storage SQLite
+// schema, or V8 `--prof`/`--log-*` log format. Oversized diagnostics and ambiguous legacy v1
+// manifest hashes are recorded in state while continuing the walk so any genuine added scene
+// file elsewhere in workDir still clears starter_unmodified, while untouched workspaces fail
+// closed instead of awarding a passing score.
+func workspaceHasAddedSceneFile(cur *os.Root, relDir string, cfg workspaceScanConfig, state *workspaceScanState) (bool, error) {
 	df, err := cur.Open(".")
 	if err != nil {
 		return false, err
@@ -390,7 +602,7 @@ func workspaceHasAddedSceneFile(cur *os.Root, relDir string, isExcluded func(rel
 				_ = subRoot.Close()
 				return false, fmt.Errorf("workspace directory %q changed during scan", rel)
 			}
-			added, werr := workspaceHasAddedSceneFile(subRoot, rel, isExcluded, manifestDiagHashes)
+			added, werr := workspaceHasAddedSceneFile(subRoot, rel, cfg, state)
 			_ = subRoot.Close()
 			if werr != nil {
 				return false, werr
@@ -400,19 +612,63 @@ func workspaceHasAddedSceneFile(cur *os.Root, relDir string, isExcluded func(rel
 			}
 			continue
 		}
-		if isExcluded(rel, name) {
+		if cfg.isAlwaysExcluded(rel, name) {
 			continue
 		}
-		if st.Mode()&os.ModeSymlink == 0 && st.Mode().IsRegular() &&
-			!runstore.IsProtectedCoreStarterPath(rel) {
-			if len(manifestDiagHashes) > 0 {
-				if expectedContents := manifestDiagHashes[runstore.HashStarterExcludedRelPath(rel)]; len(expectedContents) > 0 {
-					if liveHash, ok := hashRegularFileInRootBounded(cur, name, st, harness.MaxV8ProfileLogBytes); ok && expectedContents[liveHash] {
+		isRegular := st.Mode()&os.ModeSymlink == 0 && st.Mode().IsRegular()
+		isProtected := runstore.IsProtectedCoreStarterPath(rel)
+		if cfg.hasManifest && !isProtected {
+			pathHash := runstore.HashStarterExcludedRelPath(rel)
+			if cfg.manifestVersion == runstore.StarterExcludedLegacyManifestVersion {
+				if cfg.manifestHashes[pathHash] {
+					if cfg.legacyExcluded[rel] || isKnownQwenSensitiveBasename(name) {
 						continue
+					}
+					if isRegular && !isSceneSourceOrAssetExt(name) {
+						switch classifyNodeDiagnosticArtifactInRoot(cur, name, st) {
+						case diagnosticMatch:
+							continue
+						case diagnosticOversized:
+							if state.oversizedDiagRel == "" {
+								state.oversizedDiagRel = rel
+							}
+							continue
+						}
+					}
+					if state.ambiguousLegacyRel == "" {
+						state.ambiguousLegacyRel = rel
+					}
+					continue
+				}
+			} else {
+				if cfg.manifestHashes[pathHash] {
+					continue
+				}
+				if isRegular && len(cfg.manifestDiags) > 0 {
+					if diagEntries := cfg.manifestDiags[pathHash]; len(diagEntries) > 0 {
+						switch matchManifestDiagnosticEntryInRoot(cur, name, st, diagEntries) {
+						case diagnosticMatch:
+							continue
+						case diagnosticOversized:
+							if state.oversizedDiagRel == "" {
+								state.oversizedDiagRel = rel
+							}
+							continue
+						}
 					}
 				}
 			}
-			if !isSceneSourceOrAssetExt(name) && isNodeDiagnosticArtifactInRoot(cur, name, st) {
+		} else if !cfg.hasManifest && !isProtected && cfg.legacyExcluded[rel] {
+			continue
+		}
+		if isRegular && !isProtected && !isSceneSourceOrAssetExt(name) {
+			switch classifyNodeDiagnosticArtifactInRoot(cur, name, st) {
+			case diagnosticMatch:
+				continue
+			case diagnosticOversized:
+				if state.oversizedDiagRel == "" {
+					state.oversizedDiagRel = rel
+				}
 				continue
 			}
 		}
@@ -472,10 +728,9 @@ func checkStarterSceneUnmodifiedInRun(runDir, workDir string, task tasks.Task, e
 	}
 
 	var (
-		manifestHashes     map[string]bool
-		manifestDiagHashes map[string]map[string]bool
-		hasManifest        bool
-		legacyExcluded     map[string]bool
+		parsedManifest runstore.ParsedStarterExcludedManifest
+		hasManifest    bool
+		legacyExcluded map[string]bool
 	)
 	if runDir != "" {
 		raw, rerr := tasks.ReadBoundedRegularFileInDir(runDir, runstore.StarterExcludedFile, runstore.MaxStarterExcludedManifestSize)
@@ -484,16 +739,15 @@ func checkStarterSceneUnmodifiedInRun(runDir, workDir string, task tasks.Task, e
 				return false, fmt.Errorf("read %s: %w", runstore.StarterExcludedFile, rerr)
 			}
 		} else {
-			parsed, parsedDiags, perr := runstore.ParseStarterExcludedManifest(raw)
+			parsed, perr := runstore.ParseStarterExcludedManifestWithVersion(raw)
 			if perr != nil {
 				return false, perr
 			}
-			manifestHashes = parsed
-			manifestDiagHashes = parsedDiags
+			parsedManifest = parsed
 			hasManifest = true
 		}
 	}
-	if !hasManifest {
+	if !hasManifest || parsedManifest.Version == runstore.StarterExcludedLegacyManifestVersion {
 		legacyExcluded = make(map[string]bool)
 		workPaths, derr := harness.DiscoverWorkspaceLocalQwenConfigRelPaths(workDir)
 		if derr != nil {
@@ -532,7 +786,7 @@ func checkStarterSceneUnmodifiedInRun(runDir, workDir string, task tasks.Task, e
 				continue
 			}
 			if hasManifest {
-				if manifestHashes[runstore.HashStarterExcludedRelPath(rel)] {
+				if parsedManifest.PathHashes[runstore.HashStarterExcludedRelPath(rel)] {
 					continue
 				}
 			} else if legacyExcluded[rel] {
@@ -572,39 +826,46 @@ func checkStarterSceneUnmodifiedInRun(runDir, workDir string, task tasks.Task, e
 	}
 	defer root.Close()
 
-	hasAdded, err := workspaceHasAddedSceneFile(root, "", func(rel, base string) bool {
-		if hasStarterFile[rel] {
-			return true
-		}
-		if isDefaultStarterExcludedRelPath(rel) {
-			return true
-		}
-		if templateCfgFile != "" && (rel == "realism.json" || rel == "lmark.json") && rel != templateCfgFile {
-			return true
-		}
-		if hasManifest {
-			if manifestHashes[runstore.HashStarterExcludedRelPath(rel)] {
+	var scanState workspaceScanState
+	hasAdded, err := workspaceHasAddedSceneFile(root, "", workspaceScanConfig{
+		isAlwaysExcluded: func(rel, base string) bool {
+			if hasStarterFile[rel] {
 				return true
 			}
-		} else if legacyExcluded[rel] {
-			return true
-		}
-		if !strings.Contains(rel, "/") && starterWorkspaceSkipRootFiles[rel] {
-			return true
-		}
-		if isStarterGeneratedDiagnosticFile(rel, base) {
-			return true
-		}
-		if base == ".DS_Store" || base == "Thumbs.db" {
-			return true
-		}
-		return false
-	}, manifestDiagHashes)
+			if isDefaultStarterExcludedRelPath(rel) {
+				return true
+			}
+			if templateCfgFile != "" && (rel == "realism.json" || rel == "lmark.json") && rel != templateCfgFile {
+				return true
+			}
+			if !strings.Contains(rel, "/") && starterWorkspaceSkipRootFiles[rel] {
+				return true
+			}
+			if isStarterGeneratedDiagnosticFile(rel, base) {
+				return true
+			}
+			if base == ".DS_Store" || base == "Thumbs.db" {
+				return true
+			}
+			return false
+		},
+		hasManifest:     hasManifest,
+		manifestVersion: parsedManifest.Version,
+		manifestHashes:  parsedManifest.PathHashes,
+		manifestDiags:   parsedManifest.DiagnosticEntries,
+		legacyExcluded:  legacyExcluded,
+	}, &scanState)
 	if err != nil {
 		return false, fmt.Errorf("scan workspace for added files: %w", err)
 	}
 	if hasAdded {
 		return false, nil
+	}
+	if scanState.oversizedDiagRel != "" {
+		return false, fmt.Errorf("starter diagnostic %q exceeds bounded verification limit", scanState.oversizedDiagRel)
+	}
+	if scanState.ambiguousLegacyRel != "" {
+		return false, fmt.Errorf("legacy v1 %s contains ambiguous path hash for %q whose provenance cannot be verified", runstore.StarterExcludedFile, scanState.ambiguousLegacyRel)
 	}
 
 	return true, nil

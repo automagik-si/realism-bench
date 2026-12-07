@@ -11860,19 +11860,32 @@ func TestFix54RunnerLogICAttributionWebStorageAndContentBoundDiagnostics(t *test
 				if err != nil {
 					t.Fatal(err)
 				}
-				pathHashes, diagHashes, err := runstore.ParseStarterExcludedManifest(manifestRaw)
+				parsedMan, err := runstore.ParseStarterExcludedManifestWithVersion(manifestRaw)
 				if err != nil {
-					t.Fatalf("ParseStarterExcludedManifest: %v", err)
+					t.Fatalf("ParseStarterExcludedManifestWithVersion: %v", err)
+				}
+				if parsedMan.Version != runstore.StarterExcludedManifestVersion {
+					t.Fatalf("%s: manifest version = %d, want %d", sc.name, parsedMan.Version, runstore.StarterExcludedManifestVersion)
 				}
 				ph := runstore.HashStarterExcludedRelPath(sc.rel)
 				sum := sha256.Sum256(sc.body)
 				ch := "sha256:" + hex.EncodeToString(sum[:])
-				if pathHashes[ph] {
+				if parsedMan.PathHashes[ph] {
 					t.Fatalf("%s: %s leaked into path_hashes", sc.name, sc.rel)
 				}
-				gotRecorded := diagHashes[ph][ch]
+				gotRecorded := false
+				gotKind := ""
+				for _, de := range parsedMan.DiagnosticEntries[ph] {
+					if de.ContentHash == ch {
+						gotRecorded = true
+						gotKind = de.Kind
+					}
+				}
 				if gotRecorded != sc.wantRecorded {
 					t.Fatalf("%s: diagnostic_entries recorded=%v, want %v", sc.name, gotRecorded, sc.wantRecorded)
+				}
+				if sc.wantRecorded && gotKind != "localstorage" {
+					t.Fatalf("%s: diagnostic_entries kind=%q, want %q", sc.name, gotKind, "localstorage")
 				}
 			})
 		}

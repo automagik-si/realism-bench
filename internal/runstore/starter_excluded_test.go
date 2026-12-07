@@ -18,7 +18,8 @@ func TestStarterExcludedManifestSchemaAndSizeLimits(t *testing.T) {
 			{name: "null path_hashes", raw: `{"version":1,"path_hashes":null}`},
 			{name: "non-array path_hashes", raw: `{"version":1,"path_hashes":"sha256:0000000000000000000000000000000000000000000000000000000000000000"}`},
 			{name: "missing version", raw: `{"path_hashes":[]}`},
-			{name: "wrong version", raw: `{"version":2,"path_hashes":[]}`},
+			{name: "wrong version 0", raw: `{"version":0,"path_hashes":[]}`},
+			{name: "wrong version 3", raw: `{"version":3,"path_hashes":[]}`},
 			{name: "float version", raw: `{"version":1.0,"path_hashes":[]}`},
 			{name: "string version", raw: `{"version":"1","path_hashes":[]}`},
 			{name: "case-folded keys", raw: `{"Version":1,"PATH_HASHES":[]}`},
@@ -76,8 +77,8 @@ func TestStarterExcludedManifestSchemaAndSizeLimits(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if string(raw) != "{\"version\":1,\"path_hashes\":[]}\n" {
-			t.Fatalf("raw manifest = %q, want explicit empty array", string(raw))
+		if string(raw) != "{\"version\":2,\"path_hashes\":[]}\n" {
+			t.Fatalf("raw manifest = %q, want explicit v2 empty array", string(raw))
 		}
 		hashes, err := ParseStarterExcludedHashes(raw)
 		if err != nil || len(hashes) != 0 {
@@ -120,14 +121,16 @@ func TestStarterExcludedManifestSchemaAndSizeLimits(t *testing.T) {
 		}
 	})
 
-	t.Run("WriteStarterExcludedManifestWithDiagnostics and ParseStarterExcludedManifest strict validation", func(t *testing.T) {
+	t.Run("WriteStarterExcludedManifestWithDiagnostics and ParseStarterExcludedManifestWithVersion strict validation", func(t *testing.T) {
 		runDir := t.TempDir()
 		pHash1 := HashStarterExcludedRelPath("frame.1.json")
 		cHash1 := "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 		pHash2 := HashStarterExcludedRelPath("isolate-0x1-2-v8.log")
 		cHash2 := "sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+		pHash3 := HashStarterExcludedRelPath("ls.sqlite")
+		cHash3 := "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 
-		// Reject invalid hashes before writing.
+		// Reject invalid hashes and invalid kind before writing.
 		if err := WriteStarterExcludedManifestWithDiagnostics(runDir, []string{".qwen/settings.json"}, []StarterExcludedDiagnostic{
 			{PathHash: "not-a-hash", ContentHash: cHash1},
 		}); err == nil {
@@ -138,12 +141,21 @@ func TestStarterExcludedManifestSchemaAndSizeLimits(t *testing.T) {
 		}); err == nil {
 			t.Fatal("WriteStarterExcludedManifestWithDiagnostics accepted invalid content_hash")
 		}
+		for _, badKind := range []string{"cpu-profile", "unknown", "LOCALSTORAGE", "trace-events"} {
+			if err := WriteStarterExcludedManifestWithDiagnostics(runDir, []string{".qwen/settings.json"}, []StarterExcludedDiagnostic{
+				{PathHash: pHash1, ContentHash: cHash1, Kind: badKind},
+			}); err == nil {
+				t.Fatalf("WriteStarterExcludedManifestWithDiagnostics accepted invalid kind %q", badKind)
+			}
+		}
 
-		// Valid write deduplicates and sorts deterministically; path_hashes stays strictly sensitive paths.
+		// Valid write deduplicates and sorts deterministically, writes version 2, preserves kind,
+		// and keeps path_hashes strictly sensitive paths.
 		err := WriteStarterExcludedManifestWithDiagnostics(runDir, []string{".qwen/settings.json"}, []StarterExcludedDiagnostic{
-			{PathHash: pHash2, ContentHash: cHash2},
-			{PathHash: pHash1, ContentHash: cHash1},
-			{PathHash: pHash1, ContentHash: cHash1},
+			{PathHash: pHash2, ContentHash: cHash2, Kind: "v8_prof_log"},
+			{PathHash: pHash1, ContentHash: cHash1, Kind: "trace_events"},
+			{PathHash: pHash1, ContentHash: cHash1, Kind: "trace_events"},
+			{PathHash: pHash3, ContentHash: cHash3, Kind: "localstorage"},
 		})
 		if err != nil {
 			t.Fatalf("WriteStarterExcludedManifestWithDiagnostics: %v", err)
@@ -152,6 +164,59 @@ func TestStarterExcludedManifestSchemaAndSizeLimits(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		parsedV2, err := ParseStarterExcludedManifestWithVersion(raw)
+		if err != nil {
+			t.Fatalf("ParseStarterExcludedManifestWithVersion: %v", err)
+		}
+		if parsedV2.Version != StarterExcludedManifestVersion {
+			t.Fatalf("parsedV2.Version = %d, want %d", parsedV2.Version, StarterExcludedManifestVersion)
+		}
+		if !parsedV2.PathHashes[HashStarterExcludedRelPath(".qwen/settings.json")] || len(parsedV2.PathHashes) != 1 {
+			t.Fatalf("unexpected v2 pathHashes = %v", parsedV2.PathHashes)
+		}
+		if parsedV2.PathHashes[pHash1] || parsedV2.PathHashes[pHash2] || parsedV2.PathHashes[pHash3] {
+			t.Fatalf("diagnostic path hashes leaked into path_hashes: %v", parsedV2.PathHashes)
+		}
+		if len(parsedV2.DiagnosticEntries[pHash1]) != 1 || parsedV2.DiagnosticEntries[pHash1][0].Kind != "trace_events" || parsedV2.DiagnosticEntries[pHash1][0].ContentHash != cHash1 {
+			t.Fatalf("unexpected v2 diag entry for frame.1.json: %+v", parsedV2.DiagnosticEntries[pHash1])
+		}
+		if len(parsedV2.DiagnosticEntries[pHash2]) != 1 || parsedV2.DiagnosticEntries[pHash2][0].Kind != "v8_prof_log" {
+			t.Fatalf("unexpected v2 diag entry for v8 log: %+v", parsedV2.DiagnosticEntries[pHash2])
+		}
+		if len(parsedV2.DiagnosticEntries[pHash3]) != 1 || parsedV2.DiagnosticEntries[pHash3][0].Kind != "localstorage" {
+			t.Fatalf("unexpected v2 diag entry for ls.sqlite: %+v", parsedV2.DiagnosticEntries[pHash3])
+		}
+
+		// All 8 canonical kinds round-trip cleanly.
+		allKinds := []string{"cpu_profile", "heap_profile", "trace_events", "report", "v8_prof_log", "tls_keylog", "warnings", "localstorage"}
+		allDiags := make([]StarterExcludedDiagnostic, 0, len(allKinds))
+		for i, k := range allKinds {
+			allDiags = append(allDiags, StarterExcludedDiagnostic{
+				PathHash:    HashStarterExcludedRelPath(fmt.Sprintf("diag-%d.dat", i)),
+				ContentHash: cHash1,
+				Kind:        k,
+			})
+		}
+		kindDir := t.TempDir()
+		if err := WriteStarterExcludedManifestWithDiagnostics(kindDir, nil, allDiags); err != nil {
+			t.Fatalf("WriteStarterExcludedManifestWithDiagnostics(all 8 kinds): %v", err)
+		}
+		kindRaw, err := os.ReadFile(filepath.Join(kindDir, StarterExcludedFile))
+		if err != nil {
+			t.Fatal(err)
+		}
+		parsedKinds, err := ParseStarterExcludedManifestWithVersion(kindRaw)
+		if err != nil {
+			t.Fatalf("ParseStarterExcludedManifestWithVersion(all 8 kinds): %v", err)
+		}
+		for i, k := range allKinds {
+			ph := HashStarterExcludedRelPath(fmt.Sprintf("diag-%d.dat", i))
+			if len(parsedKinds.DiagnosticEntries[ph]) != 1 || parsedKinds.DiagnosticEntries[ph][0].Kind != k {
+				t.Fatalf("round-trip kind %q got %+v", k, parsedKinds.DiagnosticEntries[ph])
+			}
+		}
+
+		// Backward-compatible wrappers still work.
 		pathHashes, diagHashes, err := ParseStarterExcludedManifest(raw)
 		if err != nil {
 			t.Fatalf("ParseStarterExcludedManifest: %v", err)
@@ -159,39 +224,54 @@ func TestStarterExcludedManifestSchemaAndSizeLimits(t *testing.T) {
 		if !pathHashes[HashStarterExcludedRelPath(".qwen/settings.json")] || len(pathHashes) != 1 {
 			t.Fatalf("unexpected pathHashes = %v", pathHashes)
 		}
-		if pathHashes[pHash1] || pathHashes[pHash2] {
-			t.Fatalf("diagnostic path hashes leaked into path_hashes: %v", pathHashes)
-		}
-		if !diagHashes[pHash1][cHash1] || !diagHashes[pHash2][cHash2] || len(diagHashes) != 2 {
+		if !diagHashes[pHash1][cHash1] || !diagHashes[pHash2][cHash2] || !diagHashes[pHash3][cHash3] || len(diagHashes) != 3 {
 			t.Fatalf("unexpected diagHashes = %v", diagHashes)
 		}
-		// Backward-compatible ParseStarterExcludedHashes returns only pathHashes.
 		compatHashes, err := ParseStarterExcludedHashes(raw)
 		if err != nil || len(compatHashes) != 1 || !compatHashes[HashStarterExcludedRelPath(".qwen/settings.json")] {
 			t.Fatalf("ParseStarterExcludedHashes compat = (%v, %v)", compatHashes, err)
 		}
 
-		// Reject malformed diagnostic_entries variants.
+		// Legacy v1 manifest compatibility (without diagnostic_entries) succeeds with Version == 1.
+		legacyRaw := []byte(fmt.Sprintf(`{"version":1,"path_hashes":[%q]}`, pHash1))
+		parsedV1, err := ParseStarterExcludedManifestWithVersion(legacyRaw)
+		if err != nil {
+			t.Fatalf("ParseStarterExcludedManifestWithVersion(v1): %v", err)
+		}
+		if parsedV1.Version != StarterExcludedLegacyManifestVersion || !parsedV1.PathHashes[pHash1] || parsedV1.DiagnosticEntries != nil {
+			t.Fatalf("unexpected parsedV1 = %+v", parsedV1)
+		}
+
+		// Reject malformed v1 & v2 diagnostic_entries variants.
 		badManifests := []struct {
 			name string
 			raw  string
 		}{
-			{"null diagnostic_entries", `{"version":1,"path_hashes":[],"diagnostic_entries":null}`},
-			{"duplicate diagnostic_entries", `{"version":1,"path_hashes":[],"diagnostic_entries":[],"diagnostic_entries":[]}`},
-			{"non-object element", `{"version":1,"path_hashes":[],"diagnostic_entries":["` + pHash1 + `"]}`},
-			{"missing content_hash", `{"version":1,"path_hashes":[],"diagnostic_entries":[{"path_hash":"` + pHash1 + `"}]}`},
-			{"missing path_hash", `{"version":1,"path_hashes":[],"diagnostic_entries":[{"content_hash":"` + cHash1 + `"}]}`},
-			{"duplicate path_hash", `{"version":1,"path_hashes":[],"diagnostic_entries":[{"path_hash":"` + pHash1 + `","path_hash":"` + pHash1 + `","content_hash":"` + cHash1 + `"}]}`},
-			{"duplicate content_hash", `{"version":1,"path_hashes":[],"diagnostic_entries":[{"path_hash":"` + pHash1 + `","content_hash":"` + cHash1 + `","content_hash":"` + cHash1 + `"}]}`},
-			{"unknown diagnostic key", `{"version":1,"path_hashes":[],"diagnostic_entries":[{"path_hash":"` + pHash1 + `","content_hash":"` + cHash1 + `","extra":1}]}`},
-			{"case-folded diagnostic key", `{"version":1,"path_hashes":[],"diagnostic_entries":[{"Path_Hash":"` + pHash1 + `","content_hash":"` + cHash1 + `"}]}`},
-			{"invalid content_hash", `{"version":1,"path_hashes":[],"diagnostic_entries":[{"path_hash":"` + pHash1 + `","content_hash":"bad"}]}`},
-			{"null content_hash", `{"version":1,"path_hashes":[],"diagnostic_entries":[{"path_hash":"` + pHash1 + `","content_hash":null}]}`},
+			{"v1 with empty diagnostic_entries", `{"version":1,"path_hashes":[],"diagnostic_entries":[]}`},
+			{"v1 with diagnostic_entries before version", `{"diagnostic_entries":[],"path_hashes":[],"version":1}`},
+			{"v1 with populated diagnostic_entries", `{"version":1,"path_hashes":[],"diagnostic_entries":[{"path_hash":"` + pHash1 + `","content_hash":"` + cHash1 + `"}]}`},
+			{"null diagnostic_entries", `{"version":2,"path_hashes":[],"diagnostic_entries":null}`},
+			{"duplicate diagnostic_entries", `{"version":2,"path_hashes":[],"diagnostic_entries":[],"diagnostic_entries":[]}`},
+			{"non-object element", `{"version":2,"path_hashes":[],"diagnostic_entries":["` + pHash1 + `"]}`},
+			{"missing content_hash", `{"version":2,"path_hashes":[],"diagnostic_entries":[{"path_hash":"` + pHash1 + `"}]}`},
+			{"missing path_hash", `{"version":2,"path_hashes":[],"diagnostic_entries":[{"content_hash":"` + cHash1 + `"}]}`},
+			{"duplicate path_hash", `{"version":2,"path_hashes":[],"diagnostic_entries":[{"path_hash":"` + pHash1 + `","path_hash":"` + pHash1 + `","content_hash":"` + cHash1 + `"}]}`},
+			{"duplicate content_hash", `{"version":2,"path_hashes":[],"diagnostic_entries":[{"path_hash":"` + pHash1 + `","content_hash":"` + cHash1 + `","content_hash":"` + cHash1 + `"}]}`},
+			{"unknown diagnostic key", `{"version":2,"path_hashes":[],"diagnostic_entries":[{"path_hash":"` + pHash1 + `","content_hash":"` + cHash1 + `","extra":1}]}`},
+			{"case-folded diagnostic key", `{"version":2,"path_hashes":[],"diagnostic_entries":[{"Path_Hash":"` + pHash1 + `","content_hash":"` + cHash1 + `"}]}`},
+			{"invalid content_hash", `{"version":2,"path_hashes":[],"diagnostic_entries":[{"path_hash":"` + pHash1 + `","content_hash":"bad"}]}`},
+			{"null content_hash", `{"version":2,"path_hashes":[],"diagnostic_entries":[{"path_hash":"` + pHash1 + `","content_hash":null}]}`},
+			{"null kind", `{"version":2,"path_hashes":[],"diagnostic_entries":[{"path_hash":"` + pHash1 + `","content_hash":"` + cHash1 + `","kind":null}]}`},
+			{"empty kind", `{"version":2,"path_hashes":[],"diagnostic_entries":[{"path_hash":"` + pHash1 + `","content_hash":"` + cHash1 + `","kind":""}]}`},
+			{"non-string kind", `{"version":2,"path_hashes":[],"diagnostic_entries":[{"path_hash":"` + pHash1 + `","content_hash":"` + cHash1 + `","kind":123}]}`},
+			{"unknown kind", `{"version":2,"path_hashes":[],"diagnostic_entries":[{"path_hash":"` + pHash1 + `","content_hash":"` + cHash1 + `","kind":"cpu-profile"}]}`},
+			{"duplicate kind", `{"version":2,"path_hashes":[],"diagnostic_entries":[{"path_hash":"` + pHash1 + `","content_hash":"` + cHash1 + `","kind":"localstorage","kind":"localstorage"}]}`},
+			{"case-folded Kind", `{"version":2,"path_hashes":[],"diagnostic_entries":[{"path_hash":"` + pHash1 + `","content_hash":"` + cHash1 + `","Kind":"localstorage"}]}`},
 		}
 		for _, tc := range badManifests {
 			t.Run(tc.name, func(t *testing.T) {
-				if _, _, err := ParseStarterExcludedManifest([]byte(tc.raw)); err == nil {
-					t.Fatalf("ParseStarterExcludedManifest(%s) = nil error, want rejection", tc.raw)
+				if _, err := ParseStarterExcludedManifestWithVersion([]byte(tc.raw)); err == nil {
+					t.Fatalf("ParseStarterExcludedManifestWithVersion(%s) = nil error, want rejection", tc.raw)
 				}
 			})
 		}
