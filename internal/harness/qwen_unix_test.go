@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -5310,5 +5311,705 @@ func TestFix33QwenDotEnvWhitespaceExcludedEnvVarsAndMigrationTrim(t *testing.T) 
 				t.Fatalf("general.gitCoAuthor = (commit=%v/%v, pr=%v/%v), want (false, false)", commit, okC, pr, okP)
 			}
 		})
+	})
+}
+
+func TestFix34QwenDotEnvGrammarLineTerminatorsAndStringExcludedEnvVars(t *testing.T) {
+	clearEnv := func(t *testing.T) {
+		t.Helper()
+		for _, k := range []string{
+			"QWEN_HOME",
+			"QWEN_RUNTIME_DIR",
+			"QWEN_CODE_SYSTEM_SETTINGS_PATH",
+			"QWEN_CODE_SYSTEM_DEFAULTS_PATH",
+			"QWEN_CODE_TRUSTED_FOLDERS_PATH",
+			"QWEN_CODE_DISABLE_SETTINGS_CACHE",
+			"OPENAI_BASE_URL",
+			"OPENAI",
+			"OPENAI_MODEL",
+			"OPENAI_API_KEY",
+			"D15_MARKER",
+			"DEBUG",
+			"DEBUG_MODE",
+			"VAR_A",
+			"VAR_B",
+		} {
+			t.Setenv(k, "")
+			_ = os.Unsetenv(k)
+		}
+	}
+
+	mustLoadNonBlocking := func(t *testing.T, root *os.Root, wsDir string) (QwenSettings, error) {
+		t.Helper()
+		type res struct {
+			snap QwenSettings
+			err  error
+		}
+		ch := make(chan res, 1)
+		go func() {
+			s, err := LoadEffectiveQwenSettingsInRoot(root, wsDir)
+			ch <- res{snap: s, err: err}
+		}()
+		select {
+		case r := <-ch:
+			return r.snap, r.err
+		case <-time.After(2 * time.Second):
+			t.Fatal("LoadEffectiveQwenSettingsInRoot blocked")
+			return QwenSettings{}, nil
+		}
+	}
+
+	assertMapEqual := func(t *testing.T, label string, got, want map[string]string) {
+		t.Helper()
+		if len(got) != len(want) {
+			t.Fatalf("%s: got %#v, want %#v", label, got, want)
+		}
+		for k, wv := range want {
+			if gv, ok := got[k]; !ok || gv != wv {
+				t.Fatalf("%s[%q] = (%q, %v), want (%q, true)", label, k, gv, ok, wv)
+			}
+		}
+	}
+
+	t.Run("Findings 1 & 2: parseQwenDotEnv exact JS dotenv.parse cases", func(t *testing.T) {
+		cases := []struct {
+			name  string
+			input string
+			want  map[string]string
+		}{
+			{
+				name:  "lf_before_quoted_url",
+				input: "OPENAI_BASE_URL=\n\"http://127.0.0.1:8341/v1/ancestor\"\n",
+				want:  map[string]string{"OPENAI_BASE_URL": "http://127.0.0.1:8341/v1/ancestor"},
+			},
+			{
+				name:  "crlf_before_quoted_url",
+				input: "OPENAI_BASE_URL=\r\n\"http://127.0.0.1:8341/v1/ancestor\"\r\n",
+				want:  map[string]string{"OPENAI_BASE_URL": "http://127.0.0.1:8341/v1/ancestor"},
+			},
+			{
+				name:  "spaces_and_lf_before_quoted",
+				input: "K=   \n\"quoted\"\n",
+				want:  map[string]string{"K": "quoted"},
+			},
+			{
+				name:  "lf_before_equals",
+				input: "K\n=val\n",
+				want:  map[string]string{"K": "val"},
+			},
+			{
+				name:  "lf_after_colon",
+				input: "K:\nval\n",
+				want:  map[string]string{"K": "val"},
+			},
+			{
+				name:  "double_lf_after_colon_before_quoted",
+				input: "K:\n\n\"val\"\n",
+				want:  map[string]string{"K": "val"},
+			},
+			{
+				name:  "export_lf_key",
+				input: "export\nK=val\n",
+				want:  map[string]string{"K": "val"},
+			},
+			{
+				name:  "export_lf_equals_backtracks_to_key_export",
+				input: "export\n=val\n",
+				want:  map[string]string{"export": "val"},
+			},
+			{
+				name:  "empty_value_lf_next_line_control",
+				input: "K=\nNEXT=ok\n",
+				want:  map[string]string{"K": "", "NEXT": "ok"},
+			},
+			{
+				name:  "spaces_lf_next_line_control",
+				input: "K=   \nNEXT=ok\n",
+				want:  map[string]string{"K": "", "NEXT": "ok"},
+			},
+			{
+				name:  "empty_value_lf_comment_next_line",
+				input: "K=\n#comment\nNEXT=ok\n",
+				want:  map[string]string{"K": "", "NEXT": "ok"},
+			},
+			{
+				name:  "quoted_with_trailing_text_falls_back_to_unquoted",
+				input: "K=\"a\" trailing\n",
+				want:  map[string]string{"K": "\"a\" trailing"},
+			},
+			{
+				name:  "lf_quoted_with_trailing_text_falls_back_to_empty",
+				input: "K=\n\"a\" trailing\n",
+				want:  map[string]string{"K": ""},
+			},
+			{
+				name:  "single_quoted_escaped_apostrophe",
+				input: "K='a\\'b'\n",
+				want:  map[string]string{"K": `a\'b`},
+			},
+			{
+				name:  "single_quoted_trailing_double_backslash",
+				input: "K='a\\\\'\n",
+				want:  map[string]string{"K": `a\\`},
+			},
+			{
+				name:  "quadruple_double_quote",
+				input: "K=\"\"\"\"\n",
+				want:  map[string]string{"K": `""`},
+			},
+			{
+				name:  "u2028_terminates_comment_before_next_assignment",
+				input: "D15_MARKER=loaded # note\u2028OPENAI_BASE_URL=http://127.0.0.1:8342/v1/ancestor\n",
+				want: map[string]string{
+					"D15_MARKER":      "loaded",
+					"OPENAI_BASE_URL": "http://127.0.0.1:8342/v1/ancestor",
+				},
+			},
+			{
+				name:  "u2029_terminates_comment_before_next_assignment",
+				input: "D15_MARKER=loaded # note\u2029OPENAI_BASE_URL=http://127.0.0.1:8342/v1/ancestor\n",
+				want: map[string]string{
+					"D15_MARKER":      "loaded",
+					"OPENAI_BASE_URL": "http://127.0.0.1:8342/v1/ancestor",
+				},
+			},
+			{
+				name:  "u2028_preserved_inside_unquoted_value",
+				input: "K=foo\u2028BAR=baz\n",
+				want:  map[string]string{"K": "foo\u2028BAR=baz"},
+			},
+			{
+				name:  "u2028_multiline_quote_strip_inside_value",
+				input: "K=foo\u2028\"bar\"\n",
+				want:  map[string]string{"K": "foo\u2028bar"},
+			},
+			{
+				name:  "u2028_two_different_quotes_global_strip",
+				input: "K=foo\u2028\"a\"\u2028'b'\n",
+				want:  map[string]string{"K": "foo\u2028a\u2028b"},
+			},
+			{
+				name:  "quoted_value_followed_by_u2028_next_assignment",
+				input: "K=\"val\"\u2028NEXT=ok\n",
+				want:  map[string]string{"K": "val", "NEXT": "ok"},
+			},
+			{
+				name:  "u2028_before_quoted_value",
+				input: "K=\u2028\"val\"\n",
+				want:  map[string]string{"K": "val"},
+			},
+			{
+				name:  "u0085_before_quoted_value_is_not_ecmascript_ws",
+				input: "K=\u0085\"val\"\n",
+				want:  map[string]string{"K": "\u0085\"val\""},
+			},
+			{
+				name:  "escaped_quote_backtracks_when_outer_quote_has_trailing",
+				input: "K='a\\' # comment\nb=2' trailing\n",
+				want:  map[string]string{"K": `a\`, "b": "2' trailing"},
+			},
+			{
+				name:  "unclosed_double_quote_still_expands_escapes",
+				input: "K=\"unclosed\\nfoo\\rbar\n",
+				want:  map[string]string{"K": "\"unclosed\nfoo\rbar"},
+			},
+			{
+				name:  "many_blank_lines_before_comment_linear_time",
+				input: strings.Repeat("\n", 20000) + "# only comment\nKEY=ok\n",
+				want:  map[string]string{"KEY": "ok"},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				assertMapEqual(t, tc.name, parseQwenDotEnv([]byte(tc.input)), tc.want)
+			})
+		}
+	})
+
+	t.Run("Differential oracle against installed Qwen 0.29.5 chunk-U5CLHIFL.js dotenv.parse", func(t *testing.T) {
+		nodePath, err := exec.LookPath("node")
+		if err != nil {
+			t.Skip("node not installed")
+		}
+		qwenPath, err := exec.LookPath("qwen")
+		if err != nil {
+			t.Skip("qwen not installed")
+		}
+		realQwen, err := filepath.EvalSymlinks(qwenPath)
+		if err != nil {
+			t.Skipf("eval symlinks for qwen: %v", err)
+		}
+		chunkPath := filepath.Join(filepath.Dir(realQwen), "chunks", "chunk-U5CLHIFL.js")
+		if _, err := os.Stat(chunkPath); err != nil {
+			t.Skipf("Qwen dotenv chunk not found at %s: %v", chunkPath, err)
+		}
+
+		// Build 150+ adversarial cases including EVERY ECMA-262 whitespace code point and U+0085 in multiple positions.
+		var inputs []string
+		inputs = append(inputs,
+			"",
+			"\n",
+			"\r\n",
+			"\r",
+			"\ufeffKEY=val\n",
+			"\ufeff# comment\nKEY=val\n",
+			"OPENAI_BASE_URL=\n\"http://127.0.0.1:8000/v1/ancestor\"\n",
+			"OPENAI_BASE_URL=\r\n\"http://127.0.0.1:8000/v1/ancestor\"\r\n",
+			"OPENAI_BASE_URL=\r\"http://127.0.0.1:8000/v1/ancestor\"\r",
+			"K=   \n\"quoted\"\n",
+			"K\n=val\n",
+			"K\r\n=val\r\n",
+			"K:\nval\n",
+			"K:\n\n\"val\"\n",
+			"K:   \n\"val\"\n",
+			"K:\nNEXT=ok\n",
+			"K: \nNEXT=ok\n",
+			"K:\n\nNEXT=ok\n",
+			"K:a\n",
+			"K:=1\n",
+			"K: =1\n",
+			"K =: 1\n",
+			"K\n: 1\n",
+			"export\nK=val\n",
+			"export\n=val\n",
+			"export = 1\n",
+			"export: 1\n",
+			"export=1\n",
+			"export_foo=1\n",
+			"export export=1\n",
+			"export\nexport K=1\n",
+			"export\nexport=1\n",
+			"export foo\nbar=1\n",
+			"EXPORT K=1\n",
+			"K=\nNEXT=ok\n",
+			"K=   \nNEXT=ok\n",
+			"K=\n\nNEXT=ok\n",
+			"K=\n#comment\nNEXT=ok\n",
+			"K=   \n#comment\nNEXT=ok\n",
+			"K=\n#c1\u2028NEXT=ok\n",
+			"K=\n#c1\u2029NEXT=ok\n",
+			"K=\"a\" trailing\n",
+			"K=\n\"a\" trailing\n",
+			"K=   \n\"a\" trailing\n",
+			"K=\u2028\"a\" trailing\n",
+			"K='a\\'b'\n",
+			"K='a\\\\'\n",
+			"K='a\\''\n",
+			"K='a\\\\'b'\n",
+			"K='a\\' # c\nb'\n",
+			"K='a\\' # c\nb' trailing\n",
+			"K='a\\' # c\nb=2' trailing\n",
+			"K=\"a\\\"\"\n",
+			"K=\"a\\\\\"\n",
+			"K=\"a\\\\\\\"\"\n",
+			"K=\"a\\\"b\n",
+			"K=\"a\\\n",
+			"K=\"a\\\" # c\nNEXT=1\n",
+			"K=\"\"\"\"\n",
+			"K=\"a\"\"b\"\n",
+			"K=\"a\" \"b\"\n",
+			"K=\"a\\nb\" trailing\n",
+			"K=\"unclosed\\nfoo\\rbar\n",
+			"K='unclosed\\nfoo'\n",
+			"K=`back\\ntick\nline2`\nNEXT=1\n",
+			"K=`a\\`b`\n",
+			"K=\"\"\n",
+			"K=\"\n",
+			"K=''\n",
+			"K='\n",
+			"D15_MARKER=loaded # note\u2028OPENAI_BASE_URL=http://127.0.0.1:9000/v1\n",
+			"D15_MARKER=loaded # note\u2029OPENAI_BASE_URL=http://127.0.0.1:9000/v1\n",
+			"K=foo\u2028BAR=baz\n",
+			"K=foo\u2029BAR=baz\n",
+			"K=foo\u2028\"bar\"\n",
+			"K=foo\u2029\"bar\"\n",
+			"K=foo\u2028\"a\"\u2028\"b\"\n",
+			"K=foo\u2028\"a\"\u2029\"b\"\n",
+			"K=foo\u2028\"a\"\u2028'b'\n",
+			"K=foo\u2028\"a\\nb\"\n",
+			"K=\"val\"\u2028NEXT=ok\n",
+			"K=\"val\"\u2029NEXT=ok\n",
+			"K=\"val\"  \u2028  # comment\u2029NEXT=ok\n",
+			"K=\"a\"\n\"b\"\n",
+			"K=\"a\"\u2028\"b\"\n",
+			"K=foo#bar\u2028NEXT=1\n",
+			"K=\"a\"#bar\u2028NEXT=1\n",
+			"K=a\n  #c1\n  #c2\nNEXT=b\n",
+			"K=first\nK=second\n",
+			"a.b-c_1=ok\n",
+		)
+
+		// Every ECMA-262 WhiteSpace & LineTerminator + U+0085 tested in 5 distinct positions
+		// (25 code points * 5 positions = 125 additional cases -> 210+ total cases).
+		wsRunes := []rune{
+			'\t', '\n', '\v', '\f', '\r', ' ',
+			'\u0085', // NEL: NOT ECMAScript whitespace (critical negative control)
+			'\u00A0', '\u1680',
+			'\u2000', '\u2001', '\u2002', '\u2003', '\u2004', '\u2005',
+			'\u2006', '\u2007', '\u2008', '\u2009', '\u200A',
+			'\u2028', '\u2029', '\u202F', '\u205F', '\u3000', '\uFEFF',
+		}
+		for _, r := range wsRunes {
+			rs := string(r)
+			inputs = append(inputs,
+				rs+"K=val\n",
+				"export"+rs+"K=val\n",
+				"K"+rs+"="+rs+"val"+rs+"\n",
+				"K:"+rs+"val\n",
+				"K="+rs+"\"val\""+rs+"# note"+rs+"NEXT=ok\n",
+			)
+		}
+
+		payload, err := json.Marshal(inputs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		nodeScript := `
+const fs = require("fs");
+const src = fs.readFileSync(process.argv[1], "utf8");
+const m = src.match(/var LINE=(\/.*?\/mg);/);
+if (!m) { console.error("LINE regex not found"); process.exit(2); }
+const LINE = eval(m[1]);
+function parse(input) {
+  const obj = {};
+  let lines = input.toString();
+  lines = lines.replace(/\r\n?/mg, "\n");
+  let match;
+  LINE.lastIndex = 0;
+  while ((match = LINE.exec(lines)) != null) {
+    const key = match[1];
+    let value = match[2] || "";
+    value = value.trim();
+    const maybeQuote = value[0];
+    value = value.replace(/^(['"` + "`" + `"])([\s\S]*)\1$/mg, "$2");
+    if (maybeQuote === '"') {
+      value = value.replace(/\\n/g, "\n");
+      value = value.replace(/\\r/g, "\r");
+    }
+    obj[key] = value;
+  }
+  return obj;
+}
+const cases = JSON.parse(fs.readFileSync(0, "utf8"));
+const results = cases.map(parse);
+process.stdout.write(JSON.stringify(results));
+`
+		cmd := exec.Command(nodePath, "-e", nodeScript, chunkPath)
+		cmd.Stdin = strings.NewReader(string(payload))
+		outBytes, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("node differential oracle failed: %v\n%s", err, string(outBytes))
+		}
+		var wantList []map[string]string
+		if err := json.Unmarshal(outBytes, &wantList); err != nil {
+			t.Fatalf("unmarshal node oracle output: %v", err)
+		}
+		if len(wantList) != len(inputs) {
+			t.Fatalf("oracle returned %d results, want %d", len(wantList), len(inputs))
+		}
+		for i, input := range inputs {
+			got := parseQwenDotEnv([]byte(input))
+			assertMapEqual(t, fmt.Sprintf("case[%d]=%q", i, input), got, wantList[i])
+		}
+	})
+
+	t.Run("Finding 3: string-valued advanced.excludedEnvVars parity", func(t *testing.T) {
+		decodeCases := []struct {
+			name        string
+			rawJSON     string
+			wantArrNil  bool
+			wantArr     []string
+			wantStr     string
+			wantExcl    []string
+			wantAdmit   []string
+		}{
+			{
+				name:       "scalar_string_exact_name",
+				rawJSON:    `{"advanced":{"excludedEnvVars":"OPENAI_BASE_URL"}}`,
+				wantArrNil: true,
+				wantStr:    "OPENAI_BASE_URL",
+				wantExcl:   []string{"OPENAI_BASE_URL", "OPENAI", "BASE_URL"},
+				wantAdmit:  []string{"DEBUG", "DEBUG_MODE", "D15_MARKER"},
+			},
+			{
+				name:       "containing_string_substring_match",
+				rawJSON:    `{"advanced":{"excludedEnvVars":"prefix_OPENAI_BASE_URL_suffix"}}`,
+				wantArrNil: true,
+				wantStr:    "prefix_OPENAI_BASE_URL_suffix",
+				wantExcl:   []string{"OPENAI_BASE_URL", "OPENAI"},
+				wantAdmit:  []string{"DEBUG", "DEBUG_MODE", "OTHER"},
+			},
+			{
+				name:       "single_element_array_exact_match_only",
+				rawJSON:    `{"advanced":{"excludedEnvVars":["OPENAI_BASE_URL"]}}`,
+				wantArrNil: false,
+				wantArr:    []string{"OPENAI_BASE_URL"},
+				wantStr:    "",
+				wantExcl:   []string{"OPENAI_BASE_URL"},
+				wantAdmit:  []string{"OPENAI", "DEBUG", "DEBUG_MODE"},
+			},
+			{
+				name:       "empty_string_falsy_falls_back_to_default",
+				rawJSON:    `{"advanced":{"excludedEnvVars":""}}`,
+				wantArrNil: true,
+				wantStr:    "",
+				wantExcl:   []string{"DEBUG", "DEBUG_MODE"},
+				wantAdmit:  []string{"OPENAI_BASE_URL", "D15_MARKER"},
+			},
+			{
+				name:       "null_falsy_falls_back_to_default",
+				rawJSON:    `{"advanced":{"excludedEnvVars":null}}`,
+				wantArrNil: true,
+				wantStr:    "",
+				wantExcl:   []string{"DEBUG", "DEBUG_MODE"},
+				wantAdmit:  []string{"OPENAI_BASE_URL"},
+			},
+			{
+				name:       "false_falsy_falls_back_to_default",
+				rawJSON:    `{"advanced":{"excludedEnvVars":false}}`,
+				wantArrNil: true,
+				wantStr:    "",
+				wantExcl:   []string{"DEBUG", "DEBUG_MODE"},
+				wantAdmit:  []string{"OPENAI_BASE_URL"},
+			},
+			{
+				name:       "zero_falsy_falls_back_to_default",
+				rawJSON:    `{"advanced":{"excludedEnvVars":0}}`,
+				wantArrNil: true,
+				wantStr:    "",
+				wantExcl:   []string{"DEBUG", "DEBUG_MODE"},
+				wantAdmit:  []string{"OPENAI_BASE_URL"},
+			},
+			{
+				name:       "space_string_truthy_admits_debug",
+				rawJSON:    `{"advanced":{"excludedEnvVars":" "}}`,
+				wantArrNil: true,
+				wantStr:    " ",
+				wantExcl:   nil,
+				wantAdmit:  []string{"DEBUG", "DEBUG_MODE", "OPENAI_BASE_URL"},
+			},
+		}
+
+		for _, tc := range decodeCases {
+			t.Run("decode_"+tc.name, func(t *testing.T) {
+				var s QwenSettings
+				if err := json.Unmarshal([]byte(tc.rawJSON), &s); err != nil {
+					t.Fatalf("Unmarshal(%s): %v", tc.rawJSON, err)
+				}
+				if tc.wantArrNil {
+					if s.Advanced.ExcludedEnvVars != nil {
+						t.Fatalf("ExcludedEnvVars = %#v, want nil", s.Advanced.ExcludedEnvVars)
+					}
+				} else {
+					if s.Advanced.ExcludedEnvVars == nil || len(s.Advanced.ExcludedEnvVars) != len(tc.wantArr) {
+						t.Fatalf("ExcludedEnvVars = %#v, want %#v", s.Advanced.ExcludedEnvVars, tc.wantArr)
+					}
+					for i, w := range tc.wantArr {
+						if s.Advanced.ExcludedEnvVars[i] != w {
+							t.Fatalf("ExcludedEnvVars[%d] = %q, want %q", i, s.Advanced.ExcludedEnvVars[i], w)
+						}
+					}
+				}
+				if s.Advanced.excludedEnvVarsString != tc.wantStr {
+					t.Fatalf("excludedEnvVarsString = %q, want %q", s.Advanced.excludedEnvVarsString, tc.wantStr)
+				}
+				for _, k := range tc.wantExcl {
+					if !isQwenEnvVarExcluded(s, k) {
+						t.Fatalf("isQwenEnvVarExcluded(%q) = false, want true", k)
+					}
+				}
+				for _, k := range tc.wantAdmit {
+					if isQwenEnvVarExcluded(s, k) {
+						t.Fatalf("isQwenEnvVarExcluded(%q) = true, want false", k)
+					}
+				}
+			})
+		}
+
+		fallbackURL := "http://127.0.0.1:8343/v1/fallback"
+		remoteURL := "https://unused.invalid/v1"
+		sysBase := `{"security":{"auth":{"selectedType":"openai","baseUrl":"` + fallbackURL + `"}}}`
+
+		e2eCases := []struct {
+			name        string
+			userJSON    string
+			sysJSON     string
+			wantEP      string
+			wantDebugOK bool
+			wantOpenAI  bool
+			wantA       bool
+			wantB       bool
+		}{
+			{
+				name:        "v4_scalar_string_excludes_openai_admits_debug",
+				userJSON:    `{"$version":4,"advanced":{"excludedEnvVars":"OPENAI_BASE_URL"}}`,
+				sysJSON:     sysBase,
+				wantEP:      fallbackURL,
+				wantDebugOK: true,
+				wantOpenAI:  false,
+				wantA:       true,
+				wantB:       true,
+			},
+			{
+				name:        "v4_containing_string_excludes_openai_and_prefix_admits_debug",
+				userJSON:    `{"$version":4,"advanced":{"excludedEnvVars":"prefix_OPENAI_BASE_URL_suffix"}}`,
+				sysJSON:     sysBase,
+				wantEP:      fallbackURL,
+				wantDebugOK: true,
+				wantOpenAI:  false,
+				wantA:       true,
+				wantB:       true,
+			},
+			{
+				name:        "v4_single_element_array_exact_match_admits_openai_and_debug",
+				userJSON:    `{"$version":4,"advanced":{"excludedEnvVars":["OPENAI_BASE_URL"]}}`,
+				sysJSON:     sysBase,
+				wantEP:      fallbackURL,
+				wantDebugOK: true,
+				wantOpenAI:  true,
+				wantA:       true,
+				wantB:       true,
+			},
+			{
+				name:        "v4_empty_string_falsy_uses_defaults",
+				userJSON:    `{"$version":4,"advanced":{"excludedEnvVars":""}}`,
+				sysJSON:     sysBase,
+				wantEP:      remoteURL,
+				wantDebugOK: false,
+				wantOpenAI:  true,
+				wantA:       true,
+				wantB:       true,
+			},
+			{
+				name:        "v4_false_falsy_uses_defaults",
+				userJSON:    `{"$version":4,"advanced":{"excludedEnvVars":false}}`,
+				sysJSON:     sysBase,
+				wantEP:      remoteURL,
+				wantDebugOK: false,
+				wantOpenAI:  true,
+				wantA:       true,
+				wantB:       true,
+			},
+			{
+				name:        "v4_zero_falsy_uses_defaults",
+				userJSON:    `{"$version":4,"advanced":{"excludedEnvVars":0}}`,
+				sysJSON:     sysBase,
+				wantEP:      remoteURL,
+				wantDebugOK: false,
+				wantOpenAI:  true,
+				wantA:       true,
+				wantB:       true,
+			},
+			{
+				name:        "v4_space_string_truthy_admits_debug_and_remote",
+				userJSON:    `{"$version":4,"advanced":{"excludedEnvVars":" "}}`,
+				sysJSON:     sysBase,
+				wantEP:      remoteURL,
+				wantDebugOK: true,
+				wantOpenAI:  true,
+				wantA:       true,
+				wantB:       true,
+			},
+			{
+				name:        "v1_legacy_string_excludedProjectEnvVars_migrates_to_v4_string",
+				userJSON:    `{"$version":1,"excludedProjectEnvVars":"OPENAI_BASE_URL"}`,
+				sysJSON:     sysBase,
+				wantEP:      fallbackURL,
+				wantDebugOK: true,
+				wantOpenAI:  false,
+				wantA:       true,
+				wantB:       true,
+			},
+			{
+				name:        "cross_layer_user_array_plus_system_string_unions_into_array",
+				userJSON:    `{"$version":4,"advanced":{"excludedEnvVars":["VAR_A"]}}`,
+				sysJSON:     `{"$version":4,"security":{"auth":{"selectedType":"openai","baseUrl":"` + fallbackURL + `"}},"advanced":{"excludedEnvVars":"VAR_B"}}`,
+				wantEP:      remoteURL,
+				wantDebugOK: true,
+				wantOpenAI:  true,
+				wantA:       false,
+				wantB:       false,
+			},
+			{
+				name:        "cross_layer_user_string_plus_system_string_replaces",
+				userJSON:    `{"$version":4,"advanced":{"excludedEnvVars":"VAR_A"}}`,
+				sysJSON:     `{"$version":4,"security":{"auth":{"selectedType":"openai","baseUrl":"` + fallbackURL + `"}},"advanced":{"excludedEnvVars":"VAR_B"}}`,
+				wantEP:      remoteURL,
+				wantDebugOK: true,
+				wantOpenAI:  true,
+				wantA:       true,
+				wantB:       false,
+			},
+			{
+				name:        "cross_layer_user_string_plus_system_empty_string_falls_back_to_default",
+				userJSON:    `{"$version":4,"advanced":{"excludedEnvVars":"OPENAI_BASE_URL"}}`,
+				sysJSON:     `{"$version":4,"security":{"auth":{"selectedType":"openai","baseUrl":"` + fallbackURL + `"}},"advanced":{"excludedEnvVars":""}}`,
+				wantEP:      remoteURL,
+				wantDebugOK: false,
+				wantOpenAI:  true,
+				wantA:       true,
+				wantB:       true,
+			},
+		}
+
+		for _, tc := range e2eCases {
+			t.Run("e2e_"+tc.name, func(t *testing.T) {
+				clearEnv(t)
+				homeDir := t.TempDir()
+				qHome := filepath.Join(homeDir, "qwen-home")
+				sysDir := filepath.Join(homeDir, "sys")
+				storeDir := t.TempDir()
+				wsDir := filepath.Join(storeDir, ".staging", "alpha", "run-1", "workspace")
+				for _, d := range []string{qHome, sysDir, wsDir} {
+					if err := os.MkdirAll(d, 0o755); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := os.WriteFile(filepath.Join(qHome, "settings.json"), []byte(tc.userJSON), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				sysPath := filepath.Join(sysDir, "settings.json")
+				if err := os.WriteFile(sysPath, []byte(tc.sysJSON), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				dotEnv := "OPENAI_BASE_URL=" + remoteURL + "\nOPENAI=sub\nDEBUG=from_env\nVAR_A=1\nVAR_B=2\n"
+				if err := os.WriteFile(filepath.Join(storeDir, ".env"), []byte(dotEnv), 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				t.Setenv("HOME", homeDir)
+				t.Setenv("QWEN_HOME", qHome)
+				t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", sysPath)
+				t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", filepath.Join(sysDir, "absent-def.json"))
+
+				root, err := os.OpenRoot(wsDir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = root.Close() })
+
+				snap, lerr := mustLoadNonBlocking(t, root, wsDir)
+				if lerr != nil || snap.LoadErr != nil || snap.BlockingIOErr != nil {
+					t.Fatalf("load = (err=%v, LoadErr=%v, BlockingIOErr=%v), want nil", lerr, snap.LoadErr, snap.BlockingIOErr)
+				}
+				_, _, ep, ok := ResolveQwenActiveEndpoint("station/weights", snap)
+				if !ok || ep != tc.wantEP {
+					t.Fatalf("ResolveQwenActiveEndpoint = (ep=%q, ok=%v), want (%q, true)", ep, ok, tc.wantEP)
+				}
+				if _, got := snap.lookupEnv("DEBUG"); got != tc.wantDebugOK {
+					t.Fatalf("lookupEnv(DEBUG) = %v, want %v", got, tc.wantDebugOK)
+				}
+				if _, got := snap.lookupEnv("OPENAI"); got != tc.wantOpenAI {
+					t.Fatalf("lookupEnv(OPENAI) = %v, want %v", got, tc.wantOpenAI)
+				}
+				if _, got := snap.lookupEnv("VAR_A"); got != tc.wantA {
+					t.Fatalf("lookupEnv(VAR_A) = %v, want %v", got, tc.wantA)
+				}
+				if _, got := snap.lookupEnv("VAR_B"); got != tc.wantB {
+					t.Fatalf("lookupEnv(VAR_B) = %v, want %v", got, tc.wantB)
+				}
+			})
+		}
 	})
 }

@@ -27,24 +27,10 @@ import (
 const (
 	maxQwenSettingsFileBytes = 4 << 20 // 4 MiB cap for Qwen settings.json and trustedFolders.json reads
 	maxQwenEnvFileBytes      = 1 << 20 // 1 MiB cap for Qwen .env reads
-
-	// qwenECMAScriptInlineWS matches exact ECMA-262 WhiteSpace/LineTerminator minus \r and \n
-	// (including U+00A0, U+FEFF, \v, \f, all Unicode Zs, U+2028, U+2029, and excluding U+0085).
-	qwenECMAScriptInlineWS = `[\t\v\f \x{00A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}\x{FEFF}]`
 )
 
 var (
 	qwenEnvVarPattern = regexp.MustCompile(`\$(?:(\w+)|\{([^}]+)\})`)
-
-	// qwenDotEnvLinePattern matches Qwen 0.29.5 bundled dotenv.parse LINE grammar
-	// (single/double/backtick quotes including multiline, export prefix, '=' or ': ', and '#' comments),
-	// using exact ECMA-262 inline whitespace (matching JS \s minus \r/\n).
-	qwenDotEnvLinePattern = regexp.MustCompile(
-		`(?m)^` + qwenECMAScriptInlineWS + `*(?:export` + qwenECMAScriptInlineWS + `+)?([\w.-]+)` +
-			`(?:` + qwenECMAScriptInlineWS + `*=` + qwenECMAScriptInlineWS + `*?|:` + qwenECMAScriptInlineWS + `+?` + `)` +
-			`(` + qwenECMAScriptInlineWS + `*'(?:\\'|[^'])*'|` + qwenECMAScriptInlineWS + `*"(?:\\"|[^"])*"|` + qwenECMAScriptInlineWS + `*` + "`" + `(?:\\` + "`" + `|[^` + "`" + `])*` + "`" + `|[^#\r\n]+)?` +
-			qwenECMAScriptInlineWS + `*(?:#.*)?$`,
-	)
 
 	// Protected environment variables that Qwen 0.29.5 never interpolates from settings.json
 	// and that must never be sourced from .env files.
@@ -509,8 +495,9 @@ type QwenSettings struct {
 		} `json:"folderTrust"`
 	} `json:"security"`
 	Advanced struct {
-		RuntimeOutputDir string   `json:"runtimeOutputDir"`
-		ExcludedEnvVars  []string `json:"excludedEnvVars,omitempty"`
+		RuntimeOutputDir      string   `json:"runtimeOutputDir"`
+		ExcludedEnvVars       []string `json:"excludedEnvVars,omitempty"`
+		excludedEnvVarsString string
 	} `json:"advanced"`
 	Env map[string]string `json:"env,omitempty"`
 
@@ -648,6 +635,13 @@ func (s *QwenSettings) UnmarshalJSON(data []byte) error {
 						}
 					}
 					s.Advanced.ExcludedEnvVars = excl
+					s.Advanced.excludedEnvVarsString = ""
+				} else if str, _, okStr := decodeOptionalJSONString(v); okStr && str != "" {
+					s.Advanced.ExcludedEnvVars = nil
+					s.Advanced.excludedEnvVarsString = str
+				} else {
+					s.Advanced.ExcludedEnvVars = nil
+					s.Advanced.excludedEnvVarsString = ""
 				}
 			}
 		}
@@ -2067,32 +2061,323 @@ func ReadQwenSettings() (QwenSettings, error) {
 	return ReadQwenSettingsWithCWD("")
 }
 
-// parseQwenDotEnv parses a .env file matching Qwen 0.29.5's bundled dotenv.parse:
+// isECMAScriptLineTerminator matches ECMA-262 §12.3 LineTerminator:
+// LF (\n), CR (\r), LS (\u2028), and PS (\u2029).
+func isECMAScriptLineTerminator(r rune) bool {
+	return r == '\n' || r == '\r' || r == '\u2028' || r == '\u2029'
+}
+
+func isQwenDotEnvLineStart(s string, pos int) bool {
+	if pos == 0 {
+		return true
+	}
+	r, _ := utf8.DecodeLastRuneInString(s[:pos])
+	return isECMAScriptLineTerminator(r)
+}
+
+func isQwenDotEnvLineEnd(s string, pos int) bool {
+	if pos >= len(s) {
+		return true
+	}
+	r, _ := utf8.DecodeRuneInString(s[pos:])
+	return isECMAScriptLineTerminator(r)
+}
+
+func nextQwenDotEnvLineStartAfter(s string, pos int) (int, bool) {
+	for i := pos; i < len(s); {
+		r, sz := utf8.DecodeRuneInString(s[i:])
+		i += sz
+		if isECMAScriptLineTerminator(r) {
+			return i, true
+		}
+	}
+	return len(s), false
+}
+
+func isQwenDotEnvKeyByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') ||
+		(b >= 'A' && b <= 'Z') ||
+		(b >= '0' && b <= '9') ||
+		b == '_' || b == '.' || b == '-'
+}
+
+// matchQwenDotEnvLineEnding matches ECMAScript `\s*(?:#.*)?$` under /m where
+// `.` excludes ECMAScript LineTerminators (\n, \r, \u2028, \u2029).
+func matchQwenDotEnvLineEnding(s string, pos int) (int, bool) {
+	q := pos
+	for q < len(s) {
+		r, sz := utf8.DecodeRuneInString(s[q:])
+		if !isECMAScriptWhiteSpace(r) {
+			break
+		}
+		q += sz
+	}
+	if q < len(s) && s[q] == '#' {
+		q++
+		for q < len(s) {
+			r, sz := utf8.DecodeRuneInString(s[q:])
+			if isECMAScriptLineTerminator(r) {
+				break
+			}
+			q += sz
+		}
+		return q, true
+	}
+	for {
+		if isQwenDotEnvLineEnd(s, q) {
+			return q, true
+		}
+		if q <= pos {
+			return 0, false
+		}
+		_, sz := utf8.DecodeLastRuneInString(s[pos:q])
+		q -= sz
+	}
+}
+
+// matchQwenDotEnvKeyAndSep matches `([\w.-]+)(?:\s*=\s*?|:\s+?)` starting at pos.
+// Because the optional value + line-ending tail always succeeds at the minimal lazy
+// separator width (k=0 for `=\s*?`, k=1 for `:\s+?`), sepEnd is uniquely determined.
+func matchQwenDotEnvKeyAndSep(s string, pos int) (key string, sepEnd int, ok bool) {
+	keyStart := pos
+	keyEnd := pos
+	for keyEnd < len(s) && isQwenDotEnvKeyByte(s[keyEnd]) {
+		keyEnd++
+	}
+	if keyEnd == keyStart {
+		return "", 0, false
+	}
+	key = s[keyStart:keyEnd]
+
+	// Alt 1: \s*=\s*? (lazy k=0 -> sepEnd = eqPos + 1)
+	p := keyEnd
+	for p < len(s) {
+		r, sz := utf8.DecodeRuneInString(s[p:])
+		if !isECMAScriptWhiteSpace(r) {
+			break
+		}
+		p += sz
+	}
+	if p < len(s) && s[p] == '=' {
+		return key, p + 1, true
+	}
+
+	// Alt 2: :\s+? directly at keyEnd (lazy k=1 -> sepEnd = keyEnd + 1 + firstWSRuneSize)
+	if keyEnd < len(s) && s[keyEnd] == ':' && keyEnd+1 < len(s) {
+		r, sz := utf8.DecodeRuneInString(s[keyEnd+1:])
+		if isECMAScriptWhiteSpace(r) {
+			return key, keyEnd + 1 + sz, true
+		}
+	}
+	return "", 0, false
+}
+
+// matchQwenDotEnvValueAndTail matches:
+// (\s*'(?:\\'|[^'])*'|\s*"(?:\\"|[^"])*"|\s*`(?:\\`|[^`])*`|[^#\r\n]+)?\s*(?:#.*)?$
+// starting at sepEnd.
+func matchQwenDotEnvValueAndTail(s string, sepEnd int) (rawVal string, endPos int, ok bool) {
+	// Alt 1/2/3: \s* followed by single-, double-, or backtick-quoted value.
+	q := sepEnd
+	for q < len(s) {
+		r, sz := utf8.DecodeRuneInString(s[q:])
+		if !isECMAScriptWhiteSpace(r) {
+			break
+		}
+		q += sz
+	}
+	if q < len(s) && (s[q] == '\'' || s[q] == '"' || s[q] == '`') {
+		quote := s[q]
+		var closePositions []int
+		for i := q + 1; i < len(s); {
+			if s[i] == '\\' && i+1 < len(s) && s[i+1] == quote {
+				// Backtrack option: consume '\' as [^q], closing quote is s[i+1] -> ends at i+2.
+				closePositions = append(closePositions, i+2)
+				// Greedy option: consume '\\q' and keep scanning.
+				i += 2
+				continue
+			}
+			if s[i] == quote {
+				closePositions = append(closePositions, i+1)
+				break
+			}
+			i++
+		}
+		for idx := len(closePositions) - 1; idx >= 0; idx-- {
+			cp := closePositions[idx]
+			if tailEnd, tailOK := matchQwenDotEnvLineEnding(s, cp); tailOK {
+				return s[sepEnd:cp], tailEnd, true
+			}
+		}
+	}
+
+	// Alt 4: [^#\r\n]+
+	end := sepEnd
+	for end < len(s) && s[end] != '#' && s[end] != '\r' && s[end] != '\n' {
+		end++
+	}
+	if end > sepEnd {
+		if tailEnd, tailOK := matchQwenDotEnvLineEnding(s, end); tailOK {
+			return s[sepEnd:end], tailEnd, true
+		}
+	}
+
+	// Alt 5: omitted value
+	if tailEnd, tailOK := matchQwenDotEnvLineEnding(s, sepEnd); tailOK {
+		return "", tailEnd, true
+	}
+	return "", 0, false
+}
+
+// matchQwenDotEnvLineAt attempts to match Qwen 0.29.5 dotenv LINE starting at startPos
+// (caller guarantees isQwenDotEnvLineStart(s, startPos)).
+func matchQwenDotEnvLineAt(s string, startPos int) (key, rawVal string, endPos, firstNonWS int, ok bool) {
+	p := startPos
+	for p < len(s) {
+		r, sz := utf8.DecodeRuneInString(s[p:])
+		if !isECMAScriptWhiteSpace(r) {
+			break
+		}
+		p += sz
+	}
+	firstNonWS = p
+	if p >= len(s) {
+		return "", "", 0, firstNonWS, false
+	}
+
+	// Choice A: (?:export\s+) followed by key + sep.
+	if strings.HasPrefix(s[p:], "export") {
+		afterExport := p + len("export")
+		if afterExport < len(s) {
+			r, sz := utf8.DecodeRuneInString(s[afterExport:])
+			if isECMAScriptWhiteSpace(r) {
+				keyPos := afterExport + sz
+				for keyPos < len(s) {
+					r2, sz2 := utf8.DecodeRuneInString(s[keyPos:])
+					if !isECMAScriptWhiteSpace(r2) {
+						break
+					}
+					keyPos += sz2
+				}
+				if k, sepEnd, kOK := matchQwenDotEnvKeyAndSep(s, keyPos); kOK {
+					if rv, ep, vOK := matchQwenDotEnvValueAndTail(s, sepEnd); vOK {
+						return k, rv, ep, firstNonWS, true
+					}
+				}
+			}
+		}
+	}
+
+	// Choice B: key + sep directly at firstNonWS.
+	if k, sepEnd, kOK := matchQwenDotEnvKeyAndSep(s, p); kOK {
+		if rv, ep, vOK := matchQwenDotEnvValueAndTail(s, sepEnd); vOK {
+			return k, rv, ep, firstNonWS, true
+		}
+	}
+	return "", "", 0, firstNonWS, false
+}
+
+func qwenDotEnvQuoteIndex(b byte) int {
+	switch b {
+	case '\'':
+		return 0
+	case '"':
+		return 1
+	case '`':
+		return 2
+	default:
+		return -1
+	}
+}
+
+// unquoteQwenDotEnvValue mirrors ECMAScript `value.replace(/^(['"`])([\s\S]*)\1$/mg, "$2")`
+// with full ECMA-262 LineTerminator semantics (\n, \r, \u2028, \u2029) in O(len(val)) time.
+func unquoteQwenDotEnvValue(val string) string {
+	if len(val) < 2 {
+		return val
+	}
+	lastClose := [3]int{-1, -1, -1}
+	for i := 0; i < len(val); i++ {
+		if qi := qwenDotEnvQuoteIndex(val[i]); qi >= 0 && isQwenDotEnvLineEnd(val, i+1) {
+			lastClose[qi] = i
+		}
+	}
+	if lastClose[0] <= 0 && lastClose[1] <= 0 && lastClose[2] <= 0 {
+		return val
+	}
+
+	var b strings.Builder
+	copied := 0
+	for i := 0; i < len(val); {
+		if isQwenDotEnvLineStart(val, i) {
+			if qi := qwenDotEnvQuoteIndex(val[i]); qi >= 0 && lastClose[qi] > i {
+				j := lastClose[qi]
+				if copied == 0 {
+					b.Grow(len(val) - 2)
+				}
+				b.WriteString(val[copied:i])
+				b.WriteString(val[i+1 : j])
+				copied = j + 1
+				i = j + 1
+				continue
+			}
+		}
+		next, ok := nextQwenDotEnvLineStartAfter(val, i)
+		if !ok {
+			break
+		}
+		i = next
+	}
+	if copied == 0 {
+		return val
+	}
+	b.WriteString(val[copied:])
+	return b.String()
+}
+
+// parseQwenDotEnv parses a .env file matching Qwen 0.29.5's bundled dotenv.parse
+// (chunks/chunk-U5CLHIFL.js) with exact ECMA-262 whitespace and LineTerminator semantics:
 // ignores blank and '#' comment lines, strips optional leading "export ", supports '=' or ': ',
 // handles single-quoted, double-quoted (expanding \n and \r only), and backtick-quoted values
-// (including multiline), plus inline '#' comments on unquoted values. Later entries win.
+// (including multiline and line-spanning separators), plus inline '#' comments. Later entries win.
 func parseQwenDotEnv(raw []byte) map[string]string {
-	raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
 	text := strings.ReplaceAll(string(raw), "\r\n", "\n")
 	text = strings.ReplaceAll(text, "\r", "\n")
 
 	out := map[string]string{}
-	matches := qwenDotEnvLinePattern.FindAllStringSubmatch(text, -1)
-	for _, m := range matches {
-		if len(m) < 3 {
+	pos := 0
+	for pos < len(text) {
+		if !isQwenDotEnvLineStart(text, pos) {
+			next, ok := nextQwenDotEnvLineStartAfter(text, pos)
+			if !ok {
+				break
+			}
+			pos = next
 			continue
 		}
-		key := m[1]
-		val := trimECMAScriptSpace(m[2])
-		if len(val) >= 2 && (val[0] == '\'' || val[0] == '"' || val[0] == '`') && val[len(val)-1] == val[0] {
-			quote := val[0]
-			val = val[1 : len(val)-1]
-			if quote == '"' {
-				val = strings.ReplaceAll(val, `\n`, "\n")
-				val = strings.ReplaceAll(val, `\r`, "\r")
+		key, rawVal, endPos, firstNonWS, ok := matchQwenDotEnvLineAt(text, pos)
+		if !ok {
+			if firstNonWS >= len(text) {
+				break
 			}
+			next, hasNext := nextQwenDotEnvLineStartAfter(text, firstNonWS)
+			if !hasNext {
+				break
+			}
+			pos = next
+			continue
+		}
+		val := trimECMAScriptSpace(rawVal)
+		maybeQuote := byte(0)
+		if len(val) > 0 {
+			maybeQuote = val[0]
+		}
+		val = unquoteQwenDotEnvValue(val)
+		if maybeQuote == '"' {
+			val = strings.ReplaceAll(val, `\n`, "\n")
+			val = strings.ReplaceAll(val, `\r`, "\r")
 		}
 		out[key] = val
+		pos = endPos
 	}
 	return out
 }
@@ -3049,6 +3334,24 @@ func isQwenWorkspaceTrustedWithEnv(workspaceDir, globalDir string, folderTrustEn
 // non-ErrNotExist/non-ENOTDIR lookup or read error is returned in localErr. Any named pipe
 // (bare FIFO or symlink-to-FIFO) encountered on an effective dotenv or trust read is returned in
 // blockingIOErr.
+// isQwenEnvVarExcluded matches Qwen 0.29.5 canApplyParsedEnvKey:
+//
+//	const excludedVars = settings?.advanced?.excludedEnvVars || DEFAULT_EXCLUDED_ENV_VARS;
+//	excludedVars.includes(key)
+//
+// Non-nil arrays use exact string-element membership, non-empty strings use JS
+// String.prototype.includes (substring match), and falsy/unset values fall back
+// to qwenDefaultExcludedEnvVars.
+func isQwenEnvVarExcluded(cfg QwenSettings, key string) bool {
+	if cfg.Advanced.ExcludedEnvVars != nil {
+		return slices.Contains(cfg.Advanced.ExcludedEnvVars, key)
+	}
+	if cfg.Advanced.excludedEnvVarsString != "" {
+		return strings.Contains(cfg.Advanced.excludedEnvVarsString, key)
+	}
+	return slices.Contains(qwenDefaultExcludedEnvVars, key)
+}
+
 func buildEffectiveQwenEnvOverlay(root *os.Root, absWS, realWS string, cfg QwenSettings, workspaceDir, globalQwenDir string, folderTrustEnabled, workspaceTrusted bool, procEnv, bootEnv map[string]string) (map[string]string, []string, error, error) {
 	overlay := map[string]string{}
 	for _, key := range qwenHomeEnvBootstrapKeys {
@@ -3229,11 +3532,6 @@ func buildEffectiveQwenEnvOverlay(root *os.Root, absWS, realWS string, cfg QwenS
 		}
 	}
 
-	excludedVars := cfg.Advanced.ExcludedEnvVars
-	if excludedVars == nil {
-		excludedVars = qwenDefaultExcludedEnvVars
-	}
-
 	for _, envPath := range found {
 		var (
 			raw []byte
@@ -3313,7 +3611,7 @@ func buildEffectiveQwenEnvOverlay(root *os.Root, absWS, realWS string, cfg QwenS
 			if !isHomeScoped && isQwenHardcodedProjectEnvExclusion(key) {
 				continue
 			}
-			if !isQwenScoped && slices.Contains(excludedVars, key) {
+			if !isQwenScoped && isQwenEnvVarExcluded(cfg, key) {
 				continue
 			}
 			existing, has := overlay[key]
