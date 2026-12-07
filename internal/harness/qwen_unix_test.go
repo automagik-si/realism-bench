@@ -7116,7 +7116,7 @@ func TestFix38QwenInterpolationProcessEnvKeyNormalization(t *testing.T) {
 				strings.HasPrefix(uk, "ANTHROPIC_") || strings.HasPrefix(uk, "GEMINI_") ||
 				strings.HasPrefix(uk, "DASHSCOPE_") || uk == "HOME" || uk == "USERPROFILE" ||
 				uk == "XDG_CONFIG_HOME" || uk == "D15_ROUTE" || uk == "HOME_ONLY" ||
-				uk == "SESSION_ID" {
+				uk == "HOME_PAIR" || uk == "SESSION_ID" {
 				t.Setenv(k, "")
 				_ = os.Unsetenv(k)
 			}
@@ -7304,11 +7304,27 @@ process.stdout.write(JSON.stringify(results));
 				wantOK:       true,
 			},
 			{
+				name:         "home_only_positive_control_resolves_from_qwen_home_dotenv",
+				userSettings: `{"$version":4,"advanced":{"excludedEnvVars":false},"env":{"OPENAI_BASE_URL":"${HOME_ONLY}"}}`,
+				homeDotEnv:   "HOME_ONLY=" + wantURL + "\nHOME_PAIR=west=" + wantURL + "\n",
+				setD15Route:  false,
+				wantEP:       wantURL,
+				wantOK:       true,
+			},
+			{
 				name:         "home_only_nul_suffixed_stays_unresolved",
 				userSettings: `{"$version":4,"advanced":{"excludedEnvVars":false},"env":{"OPENAI_BASE_URL":"${HOME_ONLY\u0000suffix}"}}`,
-				homeDotEnv:   "HOME_ONLY=" + wantURL + "\n",
+				homeDotEnv:   "HOME_ONLY=" + wantURL + "\nHOME_PAIR=west=" + wantURL + "\n",
 				setD15Route:  false,
 				wantEP:       "${HOME_ONLY",
+				wantOK:       true,
+			},
+			{
+				name:         "home_pair_equals_stays_unresolved",
+				userSettings: `{"$version":4,"advanced":{"excludedEnvVars":false},"env":{"OPENAI_BASE_URL":"${HOME_PAIR=west}"}}`,
+				homeDotEnv:   "HOME_ONLY=" + wantURL + "\nHOME_PAIR=west=" + wantURL + "\n",
+				setD15Route:  false,
+				wantEP:       "${HOME_PAIR=west}",
 				wantOK:       true,
 			},
 		}
@@ -7333,7 +7349,7 @@ process.stdout.write(JSON.stringify(results));
 					t.Fatal(err)
 				}
 				if tc.homeDotEnv != "" {
-					if err := os.WriteFile(filepath.Join(homeDir, ".env"), []byte(tc.homeDotEnv), 0o600); err != nil {
+					if err := os.WriteFile(filepath.Join(qHome, ".env"), []byte(tc.homeDotEnv), 0o600); err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -7356,6 +7372,384 @@ process.stdout.write(JSON.stringify(results));
 				snap, lerr := LoadEffectiveQwenSettingsInRoot(root, wsDir)
 				if lerr != nil || snap.LoadErr != nil || snap.BlockingIOErr != nil {
 					t.Fatalf("LoadEffectiveQwenSettingsInRoot = (err=%v, LoadErr=%v, BlockingIOErr=%v), want nil", lerr, snap.LoadErr, snap.BlockingIOErr)
+				}
+				_, _, ep, ok := ResolveQwenActiveEndpoint("station/weights", snap)
+				if ok != tc.wantOK || ep != tc.wantEP {
+					t.Fatalf("ResolveQwenActiveEndpoint = (ep=%q, ok=%v), want (%q, %v)", ep, ok, tc.wantEP, tc.wantOK)
+				}
+			})
+		}
+	})
+}
+
+func TestFix39QwenInterpolationEqualsProcessEnvRead(t *testing.T) {
+	clearEnv := func(t *testing.T) {
+		t.Helper()
+		for _, kv := range os.Environ() {
+			k, _, _ := strings.Cut(kv, "=")
+			uk := strings.ToUpper(k)
+			if strings.HasPrefix(uk, "QWEN_") || strings.HasPrefix(uk, "OPENAI_") ||
+				strings.HasPrefix(uk, "ANTHROPIC_") || strings.HasPrefix(uk, "GEMINI_") ||
+				strings.HasPrefix(uk, "DASHSCOPE_") || strings.HasPrefix(uk, "D15_") ||
+				uk == "HOME" || uk == "USERPROFILE" || uk == "XDG_CONFIG_HOME" ||
+				uk == "HOME_ONLY" || uk == "HOME_PAIR" || uk == "SESSION_ID" {
+				t.Setenv(k, "")
+				_ = os.Unsetenv(k)
+			}
+		}
+	}
+
+	t.Run("direct resolveQwenEnvVarsWithEnv separates getenv read semantics from setenv write validation", func(t *testing.T) {
+		bootEnv := map[string]string{
+			"D15_PAIR":          "west=http://127.0.0.1:36673",
+			"D15_LEAD_EQ":       "=http://127.0.0.1:36674",
+			"D15_DEEP":          "a=b=c",
+			"D15_EMPTY_TAIL":    "west=",
+			"D15_NO_EQ":         "west",
+			"SESSION_ID":        "tok=secret-session",
+			"QWEN_SERVER_TOKEN": "tok=secret-server",
+		}
+		homeEnv := map[string]string{
+			"HOME_PAIR": "west=http://127.0.0.1:1111",
+		}
+
+		linuxOrVerbatim := func(linuxWant, verbatim string) string {
+			if runtime.GOOS == "linux" {
+				return linuxWant
+			}
+			return verbatim
+		}
+
+		cases := []struct {
+			name string
+			in   string
+			want string
+		}{
+			{
+				name: "matching_equals_prefix",
+				in:   "${D15_PAIR=west}",
+				want: linuxOrVerbatim("http://127.0.0.1:36673", "${D15_PAIR=west}"),
+			},
+			{
+				name: "matching_equals_prefix_with_nul_suffix",
+				in:   "${D15_PAIR=west\x00suffix}",
+				want: linuxOrVerbatim("http://127.0.0.1:36673", "${D15_PAIR=west\x00suffix}"),
+			},
+			{
+				name: "nonmatching_equals_prefix",
+				in:   "${D15_PAIR=east}",
+				want: "${D15_PAIR=east}",
+			},
+			{
+				name: "no_equals_in_value",
+				in:   "${D15_NO_EQ=west}",
+				want: "${D15_NO_EQ=west}",
+			},
+			{
+				name: "leading_equals_in_value",
+				in:   "${D15_LEAD_EQ=}",
+				want: linuxOrVerbatim("http://127.0.0.1:36674", "${D15_LEAD_EQ=}"),
+			},
+			{
+				name: "multi_equals_in_value",
+				in:   "${D15_DEEP=a=b}",
+				want: linuxOrVerbatim("c", "${D15_DEEP=a=b}"),
+			},
+			{
+				name: "empty_tail_after_equals",
+				in:   "${D15_EMPTY_TAIL=west}",
+				want: linuxOrVerbatim("", "${D15_EMPTY_TAIL=west}"),
+			},
+			{
+				name: "invalid_leading_equals",
+				in:   "${=west}",
+				want: "${=west}",
+			},
+			{
+				name: "invalid_nul_only",
+				in:   "${\x00}",
+				want: "${\x00}",
+			},
+			{
+				name: "home_only_exact_positive_control",
+				in:   "${HOME_PAIR}",
+				want: "west=http://127.0.0.1:1111",
+			},
+			{
+				name: "home_only_equals_negative_control",
+				in:   "${HOME_PAIR=west}",
+				want: "${HOME_PAIR=west}",
+			},
+			{
+				name: "protected_session_id_equals_prefix_blocked",
+				in:   "${SESSION_ID=tok}",
+				want: "${SESSION_ID=tok}",
+			},
+			{
+				name: "protected_session_id_equals_nul_blocked",
+				in:   "${SESSION_ID=tok\x00suffix}",
+				want: "${SESSION_ID=tok\x00suffix}",
+			},
+			{
+				name: "protected_server_token_equals_prefix_blocked",
+				in:   "${QWEN_SERVER_TOKEN=tok}",
+				want: "${QWEN_SERVER_TOKEN=tok}",
+			},
+			{
+				name: "protected_server_token_equals_nul_blocked",
+				in:   "${QWEN_SERVER_TOKEN=tok\x00suffix}",
+				want: "${QWEN_SERVER_TOKEN=tok\x00suffix}",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if got := resolveQwenEnvVarsWithEnv(tc.in, bootEnv, homeEnv); got != tc.want {
+					t.Fatalf("resolveQwenEnvVarsWithEnv(%q) = %q, want %q", tc.in, got, tc.want)
+				}
+			})
+		}
+
+		// Verify setenv write validation still rejects empty and '='-containing keys.
+		for _, badKey := range []string{"", "\x00", "D15_PAIR=west", "=west", "A=B\x00C"} {
+			if k, ok := normalizeNodeProcessEnvWriteKey(badKey); ok || k != "" {
+				t.Fatalf("normalizeNodeProcessEnvWriteKey(%q) = (%q, %v), want (\"\", false)", badKey, k, ok)
+			}
+		}
+		if k, ok := normalizeNodeProcessEnvWriteKey("OPENAI_BASE_URL\x00=ignored"); !ok || k != "OPENAI_BASE_URL" {
+			t.Fatalf("normalizeNodeProcessEnvWriteKey(NUL-truncated) = (%q, %v), want (\"OPENAI_BASE_URL\", true)", k, ok)
+		}
+	})
+
+	t.Run("differential parity against installed Qwen 0.29.5 chunk-U5CLHIFL.js resolveEnvVarsInString for equals process.env reads", func(t *testing.T) {
+		nodePath, err := exec.LookPath("node")
+		if err != nil {
+			t.Skip("node not installed")
+		}
+		qwenPath, err := exec.LookPath("qwen")
+		if err != nil {
+			t.Skip("qwen not installed")
+		}
+		realQwen, err := filepath.EvalSymlinks(qwenPath)
+		if err != nil {
+			t.Skipf("eval symlinks for qwen: %v", err)
+		}
+		chunkPath := filepath.Join(filepath.Dir(realQwen), "chunks", "chunk-U5CLHIFL.js")
+		if _, err := os.Stat(chunkPath); err != nil {
+			t.Skipf("Qwen interpolation chunk not found at %s: %v", chunkPath, err)
+		}
+
+		bootEnv := map[string]string{
+			"D15_PAIR":       "west=http://127.0.0.1:36673",
+			"D15_LEAD_EQ":    "=http://127.0.0.1:36674",
+			"D15_DEEP":       "a=b=c",
+			"D15_EMPTY_TAIL": "west=",
+			"D15_NO_EQ":      "west",
+		}
+		homeEnv := map[string]string{
+			"HOME_PAIR": "west=http://127.0.0.1:1111",
+		}
+		inputs := []string{
+			"${D15_PAIR=west}",
+			"${D15_PAIR=west\x00suffix}",
+			"${D15_PAIR=east}",
+			"${D15_NO_EQ=west}",
+			"${D15_LEAD_EQ=}",
+			"${D15_DEEP=a=b}",
+			"${D15_EMPTY_TAIL=west}",
+			"${=west}",
+			"${\x00}",
+			"${HOME_PAIR}",
+			"${HOME_PAIR=west}",
+		}
+
+		payload, err := json.Marshal(struct {
+			HomeEnv map[string]string `json:"homeEnv"`
+			Inputs  []string          `json:"inputs"`
+		}{
+			HomeEnv: homeEnv,
+			Inputs:  inputs,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		nodeScript := `
+import { readFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+const mod = await import(pathToFileURL(process.argv[1]).href);
+const req = JSON.parse(readFileSync(0, "utf8"));
+const results = req.inputs.map((s) => mod.resolveEnvVarsInString(s, req.homeEnv));
+process.stdout.write(JSON.stringify(results));
+`
+		cmd := exec.Command(nodePath, "--input-type=module", "-e", nodeScript, chunkPath)
+		cmd.Env = []string{
+			"PATH=" + os.Getenv("PATH"),
+			"D15_PAIR=" + bootEnv["D15_PAIR"],
+			"D15_LEAD_EQ=" + bootEnv["D15_LEAD_EQ"],
+			"D15_DEEP=" + bootEnv["D15_DEEP"],
+			"D15_EMPTY_TAIL=" + bootEnv["D15_EMPTY_TAIL"],
+			"D15_NO_EQ=" + bootEnv["D15_NO_EQ"],
+		}
+		cmd.Stdin = strings.NewReader(string(payload))
+		outBytes, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("node chunk-U5CLHIFL oracle failed: %v\n%s", err, string(outBytes))
+		}
+		var nodeResults []string
+		if err := json.Unmarshal(outBytes, &nodeResults); err != nil {
+			t.Fatalf("unmarshal node results: %v\n%s", err, string(outBytes))
+		}
+		if len(nodeResults) != len(inputs) {
+			t.Fatalf("node results len = %d, want %d", len(nodeResults), len(inputs))
+		}
+		if runtime.GOOS == "linux" && nodeResults[0] != "http://127.0.0.1:36673" {
+			t.Fatalf("sanity check: Node resolved ${D15_PAIR=west} to %q, want %q", nodeResults[0], "http://127.0.0.1:36673")
+		}
+		for i, in := range inputs {
+			got := resolveQwenEnvVarsWithEnv(in, bootEnv, homeEnv)
+			if got != nodeResults[i] {
+				t.Errorf("input %q: Go=%q != Node=%q", in, got, nodeResults[i])
+			}
+		}
+	})
+
+	t.Run("LoadEffectiveQwenSettingsInRoot and ResolveQwenActiveEndpoint match Linux equals-prefix reads and preserve home-only and setenv boundaries", func(t *testing.T) {
+		wantURL := "http://127.0.0.1:36673"
+		linuxOr := func(linuxEP, otherEP string) string {
+			if runtime.GOOS == "linux" {
+				return linuxEP
+			}
+			return otherEP
+		}
+		cases := []struct {
+			name         string
+			userSettings string
+			homeDotEnv   string
+			extraEnv     map[string]string
+			wantEP       string
+			wantOK       bool
+			checkNoWrite string
+		}{
+			{
+				name:         "settings_env_matching_equals_prefix",
+				userSettings: `{"$version":4,"advanced":{"excludedEnvVars":false},"env":{"OPENAI_BASE_URL":"${D15_PAIR=west}"}}`,
+				extraEnv:     map[string]string{"D15_PAIR": "west=" + wantURL},
+				wantEP:       linuxOr(wantURL, "${D15_PAIR=west}"),
+				wantOK:       true,
+			},
+			{
+				name:         "settings_env_matching_equals_prefix_nul_suffix",
+				userSettings: `{"$version":4,"advanced":{"excludedEnvVars":false},"env":{"OPENAI_BASE_URL":"${D15_PAIR=west\u0000suffix}"}}`,
+				extraEnv:     map[string]string{"D15_PAIR": "west=" + wantURL},
+				wantEP:       linuxOr(wantURL, "${D15_PAIR=west"),
+				wantOK:       true,
+			},
+			{
+				name:         "security_auth_baseUrl_matching_equals_prefix",
+				userSettings: `{"$version":4,"advanced":{"excludedEnvVars":false},"security":{"auth":{"selectedType":"openai","baseUrl":"${D15_PAIR=west}"}}}`,
+				extraEnv:     map[string]string{"D15_PAIR": "west=" + wantURL},
+				wantEP:       linuxOr(wantURL, "${D15_PAIR=west}"),
+				wantOK:       true,
+			},
+			{
+				name:         "settings_env_nonmatching_equals_prefix",
+				userSettings: `{"$version":4,"advanced":{"excludedEnvVars":false},"env":{"OPENAI_BASE_URL":"${D15_PAIR=east}"}}`,
+				extraEnv:     map[string]string{"D15_PAIR": "west=" + wantURL},
+				wantEP:       "${D15_PAIR=east}",
+				wantOK:       true,
+			},
+			{
+				name:         "settings_env_plain_process_env_control",
+				userSettings: `{"$version":4,"advanced":{"excludedEnvVars":false},"env":{"OPENAI_BASE_URL":"${D15_ROUTE}"}}`,
+				extraEnv:     map[string]string{"D15_ROUTE": wantURL},
+				wantEP:       wantURL,
+				wantOK:       true,
+			},
+			{
+				name:         "qwen_home_dotenv_positive_control",
+				userSettings: `{"$version":4,"advanced":{"excludedEnvVars":false},"env":{"OPENAI_BASE_URL":"${HOME_ONLY}"}}`,
+				homeDotEnv:   "HOME_ONLY=" + wantURL + "\nHOME_PAIR=west=" + wantURL + "\n",
+				wantEP:       wantURL,
+				wantOK:       true,
+			},
+			{
+				name:         "qwen_home_dotenv_nul_negative_control",
+				userSettings: `{"$version":4,"advanced":{"excludedEnvVars":false},"env":{"OPENAI_BASE_URL":"${HOME_ONLY\u0000suffix}"}}`,
+				homeDotEnv:   "HOME_ONLY=" + wantURL + "\nHOME_PAIR=west=" + wantURL + "\n",
+				wantEP:       "${HOME_ONLY",
+				wantOK:       true,
+			},
+			{
+				name:         "qwen_home_dotenv_equals_negative_control",
+				userSettings: `{"$version":4,"advanced":{"excludedEnvVars":false},"env":{"OPENAI_BASE_URL":"${HOME_PAIR=west}"}}`,
+				homeDotEnv:   "HOME_ONLY=" + wantURL + "\nHOME_PAIR=west=" + wantURL + "\n",
+				wantEP:       "${HOME_PAIR=west}",
+				wantOK:       true,
+			},
+			{
+				name:         "settings_env_equals_write_key_still_rejected",
+				userSettings: `{"$version":4,"advanced":{"excludedEnvVars":false},"env":{"D15_WRITE=west":"http://127.0.0.1:9999","OPENAI_BASE_URL":"${D15_ROUTE}"}}`,
+				extraEnv:     map[string]string{"D15_ROUTE": wantURL},
+				wantEP:       wantURL,
+				wantOK:       true,
+				checkNoWrite: "D15_WRITE=west",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				clearEnv(t)
+				homeDir := t.TempDir()
+				qHome := filepath.Join(homeDir, "qwen-home")
+				sysDir := filepath.Join(homeDir, "sys")
+				storeDir := t.TempDir()
+				wsDir := filepath.Join(storeDir, ".staging", "alpha", "run-1", "workspace")
+				for _, d := range []string{qHome, sysDir, wsDir} {
+					if err := os.MkdirAll(d, 0o755); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := os.WriteFile(filepath.Join(qHome, "settings.json"), []byte(tc.userSettings), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(storeDir, ".env"), []byte("# comment-only dotenv\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if tc.homeDotEnv != "" {
+					if err := os.WriteFile(filepath.Join(qHome, ".env"), []byte(tc.homeDotEnv), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				t.Setenv("HOME", homeDir)
+				t.Setenv("QWEN_HOME", qHome)
+				t.Setenv("OPENAI_API_KEY", "dummy-key")
+				t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", filepath.Join(sysDir, "absent-sys.json"))
+				t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", filepath.Join(sysDir, "absent-def.json"))
+				for k, v := range tc.extraEnv {
+					t.Setenv(k, v)
+				}
+
+				root, err := os.OpenRoot(wsDir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = root.Close() })
+
+				snap, lerr := LoadEffectiveQwenSettingsInRoot(root, wsDir)
+				if lerr != nil || snap.LoadErr != nil || snap.BlockingIOErr != nil {
+					t.Fatalf("LoadEffectiveQwenSettingsInRoot = (err=%v, LoadErr=%v, BlockingIOErr=%v), want nil", lerr, snap.LoadErr, snap.BlockingIOErr)
+				}
+				if tc.checkNoWrite != "" {
+					if _, exists := snap.envOverlay[tc.checkNoWrite]; exists {
+						t.Fatalf("envOverlay unexpectedly contains invalid setenv key %q", tc.checkNoWrite)
+					}
+					if base, _, _ := strings.Cut(tc.checkNoWrite, "="); base != "" {
+						if _, exists := snap.envOverlay[base]; exists {
+							t.Fatalf("envOverlay unexpectedly wrote base key %q from invalid setenv key %q", base, tc.checkNoWrite)
+						}
+					}
 				}
 				_, _, ep, ok := ResolveQwenActiveEndpoint("station/weights", snap)
 				if ok != tc.wantOK || ep != tc.wantEP {

@@ -2448,12 +2448,47 @@ func truncateAtNUL(s string) string {
 	return s
 }
 
-func normalizeNodeProcessEnvKey(key string) (string, bool) {
+// normalizeNodeProcessEnvWriteKey mirrors Node 22 process.env[key] = val (setenv)
+// semantics: keys are truncated at the first NUL byte and empty or '='-containing
+// keys are rejected.
+func normalizeNodeProcessEnvWriteKey(key string) (string, bool) {
 	k := truncateAtNUL(key)
 	if k == "" || strings.IndexByte(k, '=') >= 0 {
 		return "", false
 	}
 	return k, true
+}
+
+// lookupNodeProcessEnvRead mirrors Node 22 process.env[rawName] (getenv) semantics:
+// names are truncated at the first NUL byte, and on Linux (glibc) getenv scans
+// environ entries "KEY=VALUE\0" for strncmp(ep, name, len) == 0 && ep[len] == '='
+// without rejecting '=' inside name (unlike setenv). Non-Linux libc getenv rejects
+// '=' in lookup names. Returns baseKey (the underlying environ key when matched or
+// probed) so callers can enforce protected-variable checks on the underlying key.
+func lookupNodeProcessEnvRead(env map[string]string, rawName string) (baseKey, val string, ok bool) {
+	name := truncateAtNUL(rawName)
+	if name == "" {
+		return "", "", false
+	}
+	eq := strings.IndexByte(name, '=')
+	if eq < 0 {
+		v, exists := env[name]
+		return name, v, exists
+	}
+	if eq == 0 || runtime.GOOS != "linux" {
+		// POSIX/glibc environ cannot have an empty key before '='; non-Linux
+		// libc getenv (Darwin/FreeBSD/Windows) rejects '=' in lookup names.
+		return "", "", false
+	}
+	baseKey = name[:eq]
+	rawVal, exists := env[baseKey]
+	if !exists {
+		return baseKey, "", false
+	}
+	if after, matched := strings.CutPrefix(rawVal, name[eq+1:]+"="); matched {
+		return baseKey, after, true
+	}
+	return baseKey, "", false
 }
 
 // preResolveQwenHomeEnvBootInRoot matches Qwen 0.29.5 preResolveHomeEnvOverrides without mutating
@@ -2704,9 +2739,9 @@ func loadQwenHomeEnvFallback(globalQwenDir string, bootEnv map[string]string) ma
 
 // resolveQwenEnvVarsWithEnv interpolates $VAR and ${VAR} references in a Qwen settings string
 // matching Qwen 0.29.5 resolveEnvVarsInString under Node 22: skipping protected session/broker/
-// daemon tokens (on both raw and Node-normalized process-env keys), checking homeEnv by exact JS
-// property name, checking bootEnv with Node 22 process.env key normalization (NUL truncation and
-// rejection of empty or '='-containing keys), and preserving unset placeholders verbatim.
+// daemon tokens (on both raw and resolved process-env base keys), checking homeEnv by exact JS
+// property name, checking bootEnv with Node 22 process.env read (getenv) semantics (NUL
+// truncation, plus glibc '='-prefix matching on Linux), and preserving unset placeholders verbatim.
 func resolveQwenEnvVarsWithEnv(s string, bootEnv, homeEnv map[string]string) string {
 	if !strings.Contains(s, "$") {
 		return s
@@ -2723,13 +2758,12 @@ func resolveQwenEnvVarsWithEnv(s string, bootEnv, homeEnv map[string]string) str
 		if val, ok := homeEnv[varName]; ok {
 			return val
 		}
-		if envKey, valid := normalizeNodeProcessEnvKey(varName); valid {
-			if qwenProtectedEnvVars[strings.ToUpper(envKey)] {
-				return match
-			}
-			if val, ok := bootEnv[envKey]; ok {
-				return val
-			}
+		baseKey, val, ok := lookupNodeProcessEnvRead(bootEnv, varName)
+		if qwenProtectedEnvVars[strings.ToUpper(baseKey)] {
+			return match
+		}
+		if ok {
+			return val
 		}
 		return match
 	})
@@ -3698,7 +3732,7 @@ func buildEffectiveQwenEnvOverlay(root *os.Root, absWS, realWS string, cfg QwenS
 		if isQwenLoaderEnvKey(key) || isQwenReloadExcludedKey(key) || isQwenHardcodedProjectEnvExclusion(key) {
 			continue
 		}
-		envKey, validKey := normalizeNodeProcessEnvKey(key)
+		envKey, validKey := normalizeNodeProcessEnvWriteKey(key)
 		if !validKey {
 			continue
 		}
