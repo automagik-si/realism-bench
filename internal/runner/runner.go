@@ -428,6 +428,7 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 
 	if isQwenHarness {
 		telOpts.QwenRuntimeDir = harness.QwenRuntimeDirFromSettings(qwenSettingsSnap, workDir)
+		telOpts.QwenRuntimeDirs = harness.QwenCandidateRuntimeDirsFromSettings(qwenSettingsSnap, workDir)
 	}
 
 	var hVer string

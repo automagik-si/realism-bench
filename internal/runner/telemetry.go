@@ -64,6 +64,7 @@ type TelemetryOpts struct {
 	RawModelSet     bool
 	WorkDir         string
 	QwenRuntimeDir  string
+	QwenRuntimeDirs []string
 	IsLocalOverride bool
 	ManualCostUSD   float64
 	PowerCmd        string
@@ -2076,7 +2077,7 @@ func collectUsageWithDirectMeta(opts TelemetryOpts, startedAt, endedAt time.Time
 	case "omp":
 		u = parseOmpSessionUsage(opts.Profile, opts.WorkDir, startedAt, endedAt)
 	case "qwen", "qwen-code":
-		u = parseQwenSessionUsageWithRuntimeDir(opts.WorkDir, opts.QwenRuntimeDir, startedAt, endedAt)
+		u = parseQwenSessionUsageWithRuntimeDirs(opts.WorkDir, collectQwenCandidateRuntimeDirs(opts.QwenRuntimeDir, opts.QwenRuntimeDirs), startedAt, endedAt)
 	case "claude":
 		u = parseClaudeSessionUsage(opts.WorkDir, startedAt, endedAt)
 	case "codex":
@@ -2780,6 +2781,72 @@ func findQwenSessionFiles(workDir, runtimeDir string, startedAt, endedAt time.Ti
 	return topFiles, subagentFiles
 }
 
+func collectQwenCandidateRuntimeDirs(primary string, dirs []string) []string {
+	var out []string
+	seen := map[string]bool{}
+	seenReal := map[string]bool{}
+	add := func(d string) {
+		if d == "" {
+			return
+		}
+		clean := filepath.Clean(d)
+		if seen[clean] {
+			return
+		}
+		if realPath, err := filepath.EvalSymlinks(clean); err == nil && realPath != "" {
+			realClean := filepath.Clean(realPath)
+			if seenReal[realClean] {
+				return
+			}
+			seenReal[realClean] = true
+		}
+		seen[clean] = true
+		out = append(out, d)
+	}
+	for _, d := range dirs {
+		add(d)
+	}
+	add(primary)
+	return out
+}
+
+// findQwenSessionFilesInDirs searches a deduplicated list of candidate Qwen runtime base
+// directories and returns session files only when exactly one candidate directory contains
+// matching sessions for workDir in [startedAt, endedAt]; zero or multiple matching candidate
+// directories fail closed with (nil, nil).
+func findQwenSessionFilesInDirs(workDir string, runtimeDirs []string, startedAt, endedAt time.Time) (topFiles, subagentFiles []string) {
+	if workDir == "" {
+		return nil, nil
+	}
+	candidates := collectQwenCandidateRuntimeDirs("", runtimeDirs)
+	if len(candidates) == 0 {
+		rtDir := harness.QwenRuntimeDirWithCWD(workDir)
+		if rtDir == "" {
+			return nil, nil
+		}
+		candidates = []string{rtDir}
+	}
+	if len(candidates) == 1 {
+		return findQwenSessionFiles(workDir, candidates[0], startedAt, endedAt)
+	}
+	var matchedTop, matchedSub []string
+	matchedDirs := 0
+	for _, rtDir := range candidates {
+		top, sub := findQwenSessionFiles(workDir, rtDir, startedAt, endedAt)
+		if len(top) > 0 || len(sub) > 0 {
+			matchedDirs++
+			if matchedDirs > 1 {
+				return nil, nil
+			}
+			matchedTop, matchedSub = top, sub
+		}
+	}
+	if matchedDirs != 1 {
+		return nil, nil
+	}
+	return matchedTop, matchedSub
+}
+
 // qwenFileMatchesWorkDir requires positive workspace evidence: at least one JSONL record carries a
 // non-empty cwd matching canonWorkDirs, and no record carries a conflicting cwd.
 func qwenFileMatchesWorkDir(fp string, canonWorkDirs []string) (bool, error) {
@@ -2836,7 +2903,11 @@ func parseQwenSessionUsage(workDir string, startedAt, endedAt time.Time) *runsto
 }
 
 func parseQwenSessionUsageWithRuntimeDir(workDir, runtimeDir string, startedAt, endedAt time.Time) *runstore.UsageInfo {
-	topFiles, subFiles := findQwenSessionFiles(workDir, runtimeDir, startedAt, endedAt)
+	return parseQwenSessionUsageWithRuntimeDirs(workDir, collectQwenCandidateRuntimeDirs(runtimeDir, nil), startedAt, endedAt)
+}
+
+func parseQwenSessionUsageWithRuntimeDirs(workDir string, runtimeDirs []string, startedAt, endedAt time.Time) *runstore.UsageInfo {
+	topFiles, subFiles := findQwenSessionFilesInDirs(workDir, runtimeDirs, startedAt, endedAt)
 	allFiles := append(append([]string{}, topFiles...), subFiles...)
 	if len(allFiles) == 0 {
 		return nil
@@ -3022,7 +3093,7 @@ func CollectOrchestration(opts TelemetryOpts, startedAt, endedAt time.Time, wall
 		top, sub := findOmpSessionFiles(opts.Profile, opts.WorkDir, startedAt, endedAt)
 		out = parseOmpOrchestrationFiles(top, sub)
 	case "qwen", "qwen-code":
-		out = parseQwenOrchestrationWithRuntimeDir(opts.WorkDir, opts.QwenRuntimeDir, startedAt, endedAt)
+		out = parseQwenOrchestrationWithRuntimeDirs(opts.WorkDir, collectQwenCandidateRuntimeDirs(opts.QwenRuntimeDir, opts.QwenRuntimeDirs), startedAt, endedAt)
 	case "claude":
 		out = parseClaudeOrchestration(opts.WorkDir, startedAt, endedAt)
 	case "codex":
@@ -3185,7 +3256,11 @@ func parseQwenOrchestration(workDir string, startedAt, endedAt time.Time) *runst
 }
 
 func parseQwenOrchestrationWithRuntimeDir(workDir, runtimeDir string, startedAt, endedAt time.Time) *runstore.OrchestrationInfo {
-	topFiles, subFiles := findQwenSessionFiles(workDir, runtimeDir, startedAt, endedAt)
+	return parseQwenOrchestrationWithRuntimeDirs(workDir, collectQwenCandidateRuntimeDirs(runtimeDir, nil), startedAt, endedAt)
+}
+
+func parseQwenOrchestrationWithRuntimeDirs(workDir string, runtimeDirs []string, startedAt, endedAt time.Time) *runstore.OrchestrationInfo {
+	topFiles, subFiles := findQwenSessionFilesInDirs(workDir, runtimeDirs, startedAt, endedAt)
 	if len(topFiles) == 0 && len(subFiles) == 0 {
 		return nil
 	}

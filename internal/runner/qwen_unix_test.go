@@ -8548,7 +8548,7 @@ func TestFix42RunnerQwenLauncherAmbiguityAndShebangMetricsLocality(t *testing.T)
 			setupBinDir:      makeShebangBinDir("#!/usr/bin/env node --no-warnings"),
 			userSettingsJSON: `{"$version":4,"advanced":{"excludedEnvVars":false},"env":{"OPENAI_BASE_URL":"${D15_PAIR=west}"}}`,
 			childExitCode:    127,
-			wantLoadErr:      false,
+			wantLoadErr:      true,
 			wantLocal:        false,
 			wantModel:        "station/weights",
 			wantLocality:     "",
@@ -9015,4 +9015,441 @@ func TestFix43RunnerQwenPerFieldAmbiguityNodeFlagsAndDiagnostics(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestFix44RunnerQwenCounterfactualDiagnosticsAndSessionUsage(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux launcher classification runner test")
+	}
+
+	hostNode, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not found on PATH")
+	}
+	ldLinux := "/lib64/ld-linux-x86-64.so.2"
+	if _, err := os.Stat(ldLinux); err != nil {
+		t.Skip("/lib64/ld-linux-x86-64.so.2 not available")
+	}
+
+	clearEnv := func(t *testing.T) {
+		t.Helper()
+		for _, kv := range os.Environ() {
+			k, _, _ := strings.Cut(kv, "=")
+			uk := strings.ToUpper(k)
+			if strings.HasPrefix(uk, "QWEN_") || strings.HasPrefix(uk, "OPENAI_") ||
+				strings.HasPrefix(uk, "ANTHROPIC_") || strings.HasPrefix(uk, "GEMINI_") ||
+				strings.HasPrefix(uk, "DASHSCOPE_") || strings.HasPrefix(uk, "D15_") ||
+				uk == "HOME" || uk == "USERPROFILE" || uk == "XDG_CONFIG_HOME" ||
+				uk == "REALISM_BENCH_METRICS_URL" {
+				t.Setenv(k, "")
+				_ = os.Unsetenv(k)
+			}
+		}
+	}
+
+	makeOpaqueShimBinDir := func(t *testing.T) string {
+		t.Helper()
+		binDir := t.TempDir()
+		shim := fmt.Sprintf("#!/bin/sh\nif [ -x \"$HOME/node\" ]; then exec \"$HOME/node\" \"$@\"; fi\nexec %q \"$@\"\n", hostNode)
+		if err := os.WriteFile(filepath.Join(binDir, "node"), []byte(shim), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(binDir, "qwen"), []byte("#!/usr/bin/env node\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return binDir
+	}
+
+	makeScriptBinDir := func(script string) func(t *testing.T) string {
+		return func(t *testing.T) string {
+			t.Helper()
+			binDir := t.TempDir()
+			if err := os.Symlink(hostNode, filepath.Join(binDir, "node")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(binDir, "qwen"), []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			return binDir
+		}
+	}
+
+	type testCase struct {
+		name             string
+		setupBinDir      func(t *testing.T) string
+		userSettingsJSON string
+		storeDotEnv      string
+		extraEnv         map[string]string
+		childExitCode    int
+		wantLocal        bool
+		wantModel        string
+		wantLocality     string
+		wantMetricsHits  int64
+	}
+
+	cases := []testCase{
+		{
+			name:             "HIGH1a_version_with_ordinary_D15_ROUTE_zero_metrics_unclassified",
+			setupBinDir:      makeScriptBinDir("#!/usr/bin/env -Snode --version\nconsole.log('stub');\n"),
+			userSettingsJSON: `{"$version":4,"advanced":{"excludedEnvVars":false},"env":{"OPENAI_BASE_URL":"${D15_ROUTE}"}}`,
+			childExitCode:    0,
+			wantLocal:        false,
+			wantModel:        "station/weights",
+			wantLocality:     "",
+			wantMetricsHits:  0,
+		},
+		{
+			name:             "HIGH1b_loader_verify_with_ordinary_D15_ROUTE_zero_metrics_unclassified",
+			setupBinDir:      makeScriptBinDir(fmt.Sprintf("#!/bin/sh\nexec %q --verify %q /opt/qwen/cli.js \"$@\"\n", ldLinux, hostNode)),
+			userSettingsJSON: `{"$version":4,"advanced":{"excludedEnvVars":false},"env":{"OPENAI_BASE_URL":"${D15_ROUTE}"}}`,
+			childExitCode:    0,
+			wantLocal:        false,
+			wantModel:        "station/weights",
+			wantLocality:     "",
+			wantMetricsHits:  0,
+		},
+		{
+			name:             "HIGH1c_loader_list_with_ordinary_D15_ROUTE_zero_metrics_unclassified",
+			setupBinDir:      makeScriptBinDir(fmt.Sprintf("#!/bin/sh\nexec %q --list %q /opt/qwen/cli.js \"$@\"\n", ldLinux, hostNode)),
+			userSettingsJSON: `{"$version":4,"advanced":{"excludedEnvVars":false},"env":{"OPENAI_BASE_URL":"${D15_ROUTE}"}}`,
+			childExitCode:    127,
+			wantLocal:        false,
+			wantModel:        "station/weights",
+			wantLocality:     "",
+			wantMetricsHits:  0,
+		},
+		{
+			name:             "HIGH2a_max_old_space_space_separated_zero_metrics_unclassified",
+			setupBinDir:      makeScriptBinDir(fmt.Sprintf("#!/bin/sh\nexec %q --max-old-space-size 512 /opt/qwen/cli.js \"$@\"\n", hostNode)),
+			userSettingsJSON: `{"$version":4,"advanced":{"excludedEnvVars":false},"env":{"OPENAI_BASE_URL":"${D15_PAIR=west}"}}`,
+			childExitCode:    9,
+			wantLocal:        false,
+			wantModel:        "station/weights",
+			wantLocality:     "",
+			wantMetricsHits:  0,
+		},
+		{
+			name:             "HIGH2b_max_old_space_equals_fetches_metrics_and_local",
+			setupBinDir:      makeScriptBinDir(fmt.Sprintf("#!/bin/sh\nexec %q --max-old-space-size=512 /opt/qwen/cli.js \"$@\"\n", hostNode)),
+			userSettingsJSON: `{"$version":4,"advanced":{"excludedEnvVars":false},"env":{"OPENAI_BASE_URL":"${D15_PAIR=west}"}}`,
+			childExitCode:    0,
+			wantLocal:        true,
+			wantModel:        "local/weights",
+			wantLocality:     "local",
+			wantMetricsHits:  2,
+		},
+		{
+			name:             "HIGH2c_input_type_module_zero_metrics_unclassified",
+			setupBinDir:      makeScriptBinDir(fmt.Sprintf("#!/bin/sh\nexec %q --input-type=module /opt/qwen/cli.js \"$@\"\n", hostNode)),
+			userSettingsJSON: `{"$version":4,"advanced":{"excludedEnvVars":false},"env":{"OPENAI_BASE_URL":"${D15_PAIR=west}"}}`,
+			childExitCode:    1,
+			wantLocal:        false,
+			wantModel:        "station/weights",
+			wantLocality:     "",
+			wantMetricsHits:  0,
+		},
+		{
+			name:             "HIGH3a_glibc_library_path_eq_zero_metrics_unclassified",
+			setupBinDir:      makeScriptBinDir(fmt.Sprintf("#!/bin/sh\nexec %q --library-path=/lib64 %q /opt/qwen/cli.js \"$@\"\n", ldLinux, hostNode)),
+			userSettingsJSON: `{"$version":4,"advanced":{"excludedEnvVars":false},"env":{"OPENAI_BASE_URL":"${D15_PAIR=west}"}}`,
+			childExitCode:    1,
+			wantLocal:        false,
+			wantModel:        "station/weights",
+			wantLocality:     "",
+			wantMetricsHits:  0,
+		},
+		{
+			name:             "HIGH3b_glibc_library_path_space_fetches_metrics_and_local",
+			setupBinDir:      makeScriptBinDir(fmt.Sprintf("#!/bin/sh\nexec %q --library-path /lib64 %q /opt/qwen/cli.js \"$@\"\n", ldLinux, hostNode)),
+			userSettingsJSON: `{"$version":4,"advanced":{"excludedEnvVars":false},"env":{"OPENAI_BASE_URL":"${D15_PAIR=west}"}}`,
+			childExitCode:    0,
+			wantLocal:        true,
+			wantModel:        "local/weights",
+			wantLocality:     "local",
+			wantMetricsHits:  2,
+		},
+		{
+			name:             "HIGH4a_opaque_shim_unrelated_provider_id_fetches_metrics_and_local",
+			setupBinDir:      makeOpaqueShimBinDir,
+			userSettingsJSON: `{"$version":4,"advanced":{"excludedEnvVars":false},"modelProviders":{"openai":[{"id":"unrelated-${D15_PAIR=west}","baseUrl":"${D15_ROUTE}"}]},"env":{"OPENAI_BASE_URL":"${D15_ROUTE}"}}`,
+			childExitCode:    0,
+			wantLocal:        true,
+			wantModel:        "local/weights",
+			wantLocality:     "local",
+			wantMetricsHits:  2,
+		},
+		{
+			name:             "HIGH4b_opaque_shim_diverging_provider_id_zero_metrics_unclassified",
+			setupBinDir:      makeOpaqueShimBinDir,
+			userSettingsJSON: `{"$version":4,"advanced":{"excludedEnvVars":false},"modelProviders":{"openai":[{"id":"${D15_ID=west}","baseUrl":"https://remote.example/v1"}]},"env":{"OPENAI_BASE_URL":"${D15_ROUTE}"}}`,
+			extraEnv:         map[string]string{"D15_ID": "west=station/weights"},
+			childExitCode:    0,
+			wantLocal:        false,
+			wantModel:        "station/weights",
+			wantLocality:     "",
+			wantMetricsHits:  0,
+		},
+		{
+			name:             "HIGH5a_opaque_shim_unrelated_excludedEnvVars_with_store_dotenv_fetches_metrics_and_local",
+			setupBinDir:      makeOpaqueShimBinDir,
+			userSettingsJSON: `{"$version":4,"advanced":{"excludedEnvVars":["unrelated-${D15_PAIR=west}"]},"env":{"OPENAI_BASE_URL":"${D15_ROUTE}"}}`,
+			storeDotEnv:      "BENCH_NOTE=ok\n",
+			childExitCode:    0,
+			wantLocal:        true,
+			wantModel:        "local/weights",
+			wantLocality:     "local",
+			wantMetricsHits:  2,
+		},
+		{
+			name:             "HIGH5b_opaque_shim_diverging_excludedEnvVars_zero_metrics_unclassified",
+			setupBinDir:      makeOpaqueShimBinDir,
+			userSettingsJSON: `{"$version":4,"advanced":{"excludedEnvVars":["${D15_EXCL=west}"]},"env":{"OPENAI_BASE_URL":"${D15_ROUTE}"}}`,
+			storeDotEnv:      "OPENAI_BASE_URL=https://remote.example/v1\n",
+			extraEnv:         map[string]string{"D15_EXCL": "west=OPENAI_BASE_URL"},
+			childExitCode:    0,
+			wantLocal:        false,
+			wantModel:        "station/weights",
+			wantLocality:     "",
+			wantMetricsHits:  0,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clearEnv(t)
+
+			var metricsHits atomic.Int64
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/metrics" {
+					metricsHits.Add(1)
+					w.Header().Set("Content-Type", "text/plain; version=0.0.4")
+					_, _ = w.Write([]byte("# TYPE vllm_num_requests_running gauge\nvllm_num_requests_running 0\n"))
+					return
+				}
+				http.NotFound(w, r)
+			}))
+			t.Cleanup(srv.Close)
+
+			homeDir := t.TempDir()
+			binDir := tc.setupBinDir(t)
+			t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+			qHome := filepath.Join(homeDir, "qwen-home")
+			sysDir := filepath.Join(homeDir, "sys")
+			storeRoot := t.TempDir()
+			for _, d := range []string{qHome, sysDir} {
+				if err := os.MkdirAll(d, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(filepath.Join(qHome, "settings.json"), []byte(tc.userSettingsJSON), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			dotEnvContent := tc.storeDotEnv
+			if dotEnvContent == "" {
+				dotEnvContent = "# comment-only dotenv\n"
+			}
+			if err := os.WriteFile(filepath.Join(storeRoot, ".env"), []byte(dotEnvContent), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			t.Setenv("HOME", homeDir)
+			t.Setenv("QWEN_HOME", qHome)
+			t.Setenv("OPENAI_API_KEY", "dummy-key")
+			t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", filepath.Join(sysDir, "absent-sys.json"))
+			t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", filepath.Join(sysDir, "absent-def.json"))
+			t.Setenv("D15_PAIR", "west="+srv.URL+"/v1")
+			t.Setenv("D15_ROUTE", srv.URL+"/v1")
+			for k, v := range tc.extraEnv {
+				t.Setenv(k, v)
+			}
+
+			taskDir := t.TempDir()
+			starterDir := filepath.Join(taskDir, "starter")
+			if err := os.MkdirAll(starterDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(starterDir, "index.html"), []byte("<!doctype html>\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			origRunAgent := runAgent
+			runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
+				now := time.Now()
+				return hud.Result{ExitCode: tc.childExitCode, StartedAt: now, EndedAt: now, WallS: 0.01}, nil
+			}
+			t.Cleanup(func() { runAgent = origRunAgent })
+
+			st, err := runstore.Open(storeRoot)
+			if err != nil {
+				t.Fatal(err)
+			}
+			bundle, err := Execute(context.Background(), st, RunRequest{
+				Task: tasks.Task{
+					ID:         "alpha",
+					Dir:        taskDir,
+					StarterDir: "starter",
+					Prompt:     "alpha",
+				},
+				User:        "d15",
+				Harness:     "qwen",
+				Model:       "station/weights",
+				Headless:    true,
+				DisableHUD:  true,
+				SkipPower:   true,
+				SkipMetrics: false,
+			})
+			if err != nil {
+				t.Fatalf("Execute = %v, want nil", err)
+			}
+			if gotHits := metricsHits.Load(); gotHits != tc.wantMetricsHits {
+				t.Fatalf("/metrics requests = %d, want %d", gotHits, tc.wantMetricsHits)
+			}
+			if bundle.Meta.Model != tc.wantModel || bundle.Meta.IsLocal != tc.wantLocal ||
+				bundle.Meta.EndpointLocality != tc.wantLocality || bundle.Meta.ExitCode != tc.childExitCode {
+				t.Fatalf("manifest = (Model=%q, IsLocal=%v, EndpointLocality=%q, ExitCode=%d), want (%q, %v, %q, %d)",
+					bundle.Meta.Model, bundle.Meta.IsLocal, bundle.Meta.EndpointLocality, bundle.Meta.ExitCode,
+					tc.wantModel, tc.wantLocal, tc.wantLocality, tc.childExitCode)
+			}
+		})
+	}
+
+	t.Run("HIGH6_candidate_runtime_dirs_collect_unique_session_and_fail_closed_on_two_live_dirs", func(t *testing.T) {
+		writeQwenSession := func(t *testing.T, rtDir, workDir, uuid string, inTok, outTok, totTok int64) {
+			t.Helper()
+			chatsDir := filepath.Join(rtDir, "projects", encodeQwenDir(workDir), "chats")
+			if err := os.MkdirAll(chatsDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			rec := map[string]any{
+				"type": "assistant",
+				"uuid": uuid,
+				"cwd":  workDir,
+				"usageMetadata": map[string]int64{
+					"promptTokenCount":     inTok,
+					"candidatesTokenCount": outTok,
+					"totalTokenCount":      totTok,
+				},
+			}
+			b, err := json.Marshal(rec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(chatsDir, "session-1.jsonl"), append(b, '\n'), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		for _, bothLive := range []bool{false, true} {
+			name := "unique_glibc_runtime_dir_records_exact_tokens"
+			if bothLive {
+				name = "two_live_candidate_runtime_dirs_fail_closed_zero_tokens"
+			}
+			t.Run(name, func(t *testing.T) {
+				clearEnv(t)
+
+				var metricsHits atomic.Int64
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path == "/metrics" {
+						metricsHits.Add(1)
+						w.Header().Set("Content-Type", "text/plain; version=0.0.4")
+						// Intentionally omit Prometheus token counters so tokens must come from Qwen session JSONL.
+						_, _ = w.Write([]byte("# TYPE vllm_num_requests_running gauge\nvllm_num_requests_running 0\n"))
+						return
+					}
+					http.NotFound(w, r)
+				}))
+				t.Cleanup(srv.Close)
+
+				homeDir := t.TempDir()
+				binDir := makeOpaqueShimBinDir(t)
+				t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+				qHome := filepath.Join(homeDir, "qwen-home")
+				sysDir := filepath.Join(homeDir, "sys")
+				storeRoot := t.TempDir()
+				absRuntimeDir := t.TempDir()
+				for _, d := range []string{qHome, sysDir} {
+					if err := os.MkdirAll(d, 0o755); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := os.WriteFile(filepath.Join(qHome, "settings.json"),
+					[]byte(`{"$version":4,"advanced":{"excludedEnvVars":false,"runtimeOutputDir":"${D15_DIR=west}"},"env":{"OPENAI_BASE_URL":"${D15_ROUTE}"}}`), 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				t.Setenv("HOME", homeDir)
+				t.Setenv("QWEN_HOME", qHome)
+				t.Setenv("OPENAI_API_KEY", "dummy-key")
+				t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", filepath.Join(sysDir, "absent-sys.json"))
+				t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", filepath.Join(sysDir, "absent-def.json"))
+				t.Setenv("D15_DIR", "west="+absRuntimeDir)
+				t.Setenv("D15_ROUTE", srv.URL+"/v1")
+
+				taskDir := t.TempDir()
+				starterDir := filepath.Join(taskDir, "starter")
+				if err := os.MkdirAll(starterDir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(starterDir, "index.html"), []byte("<!doctype html>\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+
+				origRunAgent := runAgent
+				runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
+					started := time.Now()
+					writeQwenSession(t, absRuntimeDir, opts.WorkDir, "u-glibc", 24, 4, 28)
+					if bothLive {
+						writeQwenSession(t, filepath.Join(opts.WorkDir, "${D15_DIR=west}"), opts.WorkDir, "u-musl", 99, 1, 100)
+					}
+					ended := time.Now()
+					return hud.Result{ExitCode: 0, StartedAt: started, EndedAt: ended, WallS: 0.05}, nil
+				}
+				t.Cleanup(func() { runAgent = origRunAgent })
+
+				st, err := runstore.Open(storeRoot)
+				if err != nil {
+					t.Fatal(err)
+				}
+				bundle, err := Execute(context.Background(), st, RunRequest{
+					Task: tasks.Task{
+						ID:         "alpha",
+						Dir:        taskDir,
+						StarterDir: "starter",
+						Prompt:     "alpha",
+					},
+					User:        "d15",
+					Harness:     "qwen",
+					Model:       "station/weights",
+					Headless:    true,
+					DisableHUD:  true,
+					SkipPower:   true,
+					SkipMetrics: false,
+				})
+				if err != nil {
+					t.Fatalf("Execute = %v, want nil", err)
+				}
+				if gotHits := metricsHits.Load(); gotHits != 2 {
+					t.Fatalf("/metrics requests = %d, want 2", gotHits)
+				}
+				if bundle.Meta.Model != "local/weights" || !bundle.Meta.IsLocal || bundle.Meta.EndpointLocality != "local" {
+					t.Fatalf("manifest = (Model=%q, IsLocal=%v, EndpointLocality=%q), want local/weights",
+						bundle.Meta.Model, bundle.Meta.IsLocal, bundle.Meta.EndpointLocality)
+				}
+				if bundle.Meta.Usage == nil {
+					t.Fatalf("bundle.Meta.Usage = nil, want non-nil UsageInfo")
+				}
+				if bothLive {
+					if bundle.Meta.Usage.InputTokens != 0 || bundle.Meta.Usage.OutputTokens != 0 || bundle.Meta.Usage.TotalTokens != 0 {
+						t.Fatalf("two-live-dirs Usage = %+v, want 0 tokens (fail closed)", bundle.Meta.Usage)
+					}
+				} else {
+					if bundle.Meta.Usage.InputTokens != 24 || bundle.Meta.Usage.OutputTokens != 4 || bundle.Meta.Usage.TotalTokens != 28 {
+						t.Fatalf("Usage = %+v, want {Input:24 Output:4 Total:28}", bundle.Meta.Usage)
+					}
+				}
+			})
+		}
+	})
 }

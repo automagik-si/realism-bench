@@ -263,18 +263,15 @@ func (o *OptionalNullableString) UnmarshalJSON(data []byte) error {
 
 // QwenModelProvider describes a single model provider entry in Qwen Code's settings.json.
 type QwenModelProvider struct {
-	ID               string `json:"id"`
-	Name             string `json:"name"`
-	BaseURL          string `json:"baseUrl"`
-	EnvKey           string `json:"envKey"`
-	WireAPI          string `json:"wireApi"`
-	WireAPISet       bool   `json:"-"` // true when wireApi key was explicitly present in JSON
-	WireAPIInvalid   bool   `json:"-"` // true when wireApi was present as null or non-string
-	IsNull           bool   `json:"-"` // true when provider array element was JSON null
-	IsNonObject      bool   `json:"-"` // true when provider array element was a non-null primitive or array
-	ambiguousID      bool   `json:"-"`
-	ambiguousBaseURL bool   `json:"-"`
-	ambiguousWireAPI bool   `json:"-"`
+	ID             string `json:"id"`
+	Name           string `json:"name"`
+	BaseURL        string `json:"baseUrl"`
+	EnvKey         string `json:"envKey"`
+	WireAPI        string `json:"wireApi"`
+	WireAPISet     bool   `json:"-"` // true when wireApi key was explicitly present in JSON
+	WireAPIInvalid bool   `json:"-"` // true when wireApi was present as null or non-string
+	IsNull         bool   `json:"-"` // true when provider array element was JSON null
+	IsNonObject    bool   `json:"-"` // true when provider array element was a non-null primitive or array
 }
 
 func decodeOptionalJSONString(raw json.RawMessage) (val string, present bool, validString bool) {
@@ -488,43 +485,35 @@ func (o *OrderedQwenModelProviders) UnmarshalJSON(data []byte) error {
 // runtime directory resolution, and active endpoint detection, plus the effective
 // environment captured during settings loading.
 type QwenSettings struct {
-	ModelProviders            OrderedQwenModelProviders `json:"modelProviders"`
-	ProviderProtocol          map[string]string         `json:"providerProtocol"`
-	providerProtocolAmbiguous map[string]bool
-	Model                     struct {
-		Name             string                 `json:"name"`
-		BaseURL          OptionalNullableString `json:"baseUrl,omitempty"`
-		nameAmbiguous    bool
-		baseURLAmbiguous bool
+	ModelProviders   OrderedQwenModelProviders `json:"modelProviders"`
+	ProviderProtocol map[string]string         `json:"providerProtocol"`
+	Model            struct {
+		Name    string                 `json:"name"`
+		BaseURL OptionalNullableString `json:"baseUrl,omitempty"`
 	} `json:"model"`
 	Security struct {
 		Auth struct {
-			SelectedType     string `json:"selectedType"`
-			BaseURL          string `json:"baseUrl"`
-			baseURLAmbiguous bool
+			SelectedType string `json:"selectedType"`
+			BaseURL      string `json:"baseUrl"`
 		} `json:"auth"`
 		FolderTrust struct {
 			Enabled bool `json:"enabled"`
 		} `json:"folderTrust"`
 	} `json:"security"`
 	Advanced struct {
-		RuntimeOutputDir          string   `json:"runtimeOutputDir"`
-		ExcludedEnvVars           []string `json:"excludedEnvVars,omitempty"`
-		excludedEnvVarsString     string
-		excludedEnvVarsInvalid    bool
-		excludedEnvVarsAmbiguous  bool
-		runtimeOutputDirAmbiguous bool
+		RuntimeOutputDir       string   `json:"runtimeOutputDir"`
+		ExcludedEnvVars        []string `json:"excludedEnvVars,omitempty"`
+		excludedEnvVarsString  string
+		excludedEnvVarsInvalid bool
 	} `json:"advanced"`
-	Env             map[string]string `json:"env,omitempty"`
-	envOrder        []string
-	envRawAmbiguous map[string]bool
+	Env      map[string]string `json:"env,omitempty"`
+	envOrder []string
 
 	// envOverlay holds Qwen's .env + settings.env fallback values captured by
 	// LoadEffectiveQwenSettings (excluding keys that must not be sourced from files).
 	// lookupEnv checks live process env first (treating "" as effectively unset except
 	// for keepsEmptyHomeEnvValue keys, matching Qwen 0.29.5 loadEnvironment), then envOverlay.
 	envOverlay    map[string]string
-	envAmbiguous  map[string]bool
 	envLoaded     bool
 	globalQwenDir string
 
@@ -552,37 +541,36 @@ type QwenSettings struct {
 	// (including symlinks resolving to a FIFO). When non-nil, runners MUST refuse to launch
 	// native Qwen because Qwen's synchronous reader would block indefinitely waiting for a writer.
 	BlockingIOErr error `json:"-"`
-}
 
-func (s QwenSettings) lookupEnvWithAmbiguity(key string) (val string, ok bool, ambiguous bool) {
-	if v, found := os.LookupEnv(key); found {
-		if v != "" || keepsEmptyHomeEnvValue(key) {
-			return v, true, false
-		}
-		if s.envLoaded {
-			if s.envAmbiguous[key] {
-				return "", false, true
-			}
-			if fv, fok := s.envOverlay[key]; fok {
-				return fv, true, false
-			}
-		}
-		return v, true, false
-	}
-	if s.envLoaded {
-		if s.envAmbiguous[key] {
-			return "", false, true
-		}
-		if fv, fok := s.envOverlay[key]; fok {
-			return fv, true, false
-		}
-	}
-	return "", false, false
+	// NonExecLauncher is true when static launcher inspection proves the active Qwen launcher
+	// terminates before executing Qwen (e.g. Node --version/--input-type, loader --verify/--list,
+	// or rejected option spellings).
+	NonExecLauncher bool `json:"-"`
+
+	// Counterfactual glibc-vs-musl evaluation state (populated only for opaque runnable Linux
+	// launchers when settings contain ${...=...} references).
+	primaryBranchLoadErr error         `json:"-"`
+	altBranch            *QwenSettings `json:"-"`
 }
 
 func (s QwenSettings) lookupEnv(key string) (string, bool) {
-	v, ok, _ := s.lookupEnvWithAmbiguity(key)
-	return v, ok
+	if v, found := os.LookupEnv(key); found {
+		if v != "" || keepsEmptyHomeEnvValue(key) {
+			return v, true
+		}
+		if s.envLoaded {
+			if fv, fok := s.envOverlay[key]; fok {
+				return fv, true
+			}
+		}
+		return v, true
+	}
+	if s.envLoaded {
+		if fv, fok := s.envOverlay[key]; fok {
+			return fv, true
+		}
+	}
+	return "", false
 }
 
 // UnmarshalJSON decodes Qwen settings using exact case-sensitive JSON property names at every
@@ -921,18 +909,10 @@ func cloneOrderedJSONValue(v any) any {
 	}
 }
 
-type ambiguousJSONString struct {
-	val string
-}
-
 func resolveEnvVarsInOrderedJSONValue(v any, bootEnv, homeEnv map[string]string, getMode func() qwenProcessEnvEqualsMode) any {
 	switch x := v.(type) {
 	case string:
-		resolved, amb := resolveQwenEnvVarsWithEnvAndModeTracked(x, bootEnv, homeEnv, getMode)
-		if amb {
-			return ambiguousJSONString{val: resolved}
-		}
-		return resolved
+		return resolveQwenEnvVarsWithEnvAndMode(x, bootEnv, homeEnv, getMode)
 	case *orderedJSONObj:
 		if x == nil {
 			return nil
@@ -953,23 +933,33 @@ func resolveEnvVarsInOrderedJSONValue(v any, bootEnv, homeEnv map[string]string,
 	}
 }
 
-func hasAmbiguousJSONValue(v any) bool {
+func orderedJSONValueHasEqualsEnvRef(v any) bool {
 	switch x := v.(type) {
-	case ambiguousJSONString:
-		return true
+	case string:
+		if !strings.Contains(x, "${") {
+			return false
+		}
+		for _, sub := range qwenEnvVarPattern.FindAllStringSubmatch(x, -1) {
+			if sub[2] != "" {
+				if eq := strings.IndexByte(truncateAtNUL(sub[2]), '='); eq > 0 {
+					return true
+				}
+			}
+		}
+		return false
 	case *orderedJSONObj:
 		if x == nil {
 			return false
 		}
 		for _, f := range x.Fields {
-			if hasAmbiguousJSONValue(f.Val) {
+			if orderedJSONValueHasEqualsEnvRef(f.Val) {
 				return true
 			}
 		}
 		return false
 	case []any:
 		for _, item := range x {
-			if hasAmbiguousJSONValue(item) {
+			if orderedJSONValueHasEqualsEnvRef(item) {
 				return true
 			}
 		}
@@ -979,104 +969,35 @@ func hasAmbiguousJSONValue(v any) bool {
 	}
 }
 
-func isAmbiguousJSONString(v any) bool {
-	_, ok := v.(ambiguousJSONString)
-	return ok
+func orderedJSONLayersHaveEqualsEnvRef(layers ...*orderedJSONObj) bool {
+	for _, layer := range layers {
+		if orderedJSONValueHasEqualsEnvRef(layer) {
+			return true
+		}
+	}
+	return false
 }
 
-func annotateAmbiguousQwenSettingsFromMerged(effective *QwenSettings, mergedObj *orderedJSONObj) {
-	if effective == nil || mergedObj == nil {
-		return
+func mergeSortedUniqueStrings(a, b []string) []string {
+	if len(a) == 0 && len(b) == 0 {
+		return nil
 	}
-	if rawAdv, ok := mergedObj.Get("advanced"); ok {
-		if advObj, isObj := rawAdv.(*orderedJSONObj); isObj && advObj != nil {
-			if v, has := advObj.Get("excludedEnvVars"); has && hasAmbiguousJSONValue(v) {
-				effective.Advanced.excludedEnvVarsAmbiguous = true
-			}
-			if v, has := advObj.Get("runtimeOutputDir"); has && isAmbiguousJSONString(v) {
-				effective.Advanced.runtimeOutputDirAmbiguous = true
-			}
+	seen := make(map[string]bool, len(a)+len(b))
+	out := make([]string, 0, len(a)+len(b))
+	for _, s := range a {
+		if s != "" && !seen[s] {
+			seen[s] = true
+			out = append(out, s)
 		}
 	}
-	if rawSec, ok := mergedObj.Get("security"); ok {
-		if secObj, isObj := rawSec.(*orderedJSONObj); isObj && secObj != nil {
-			if rawAuth, hasAuth := secObj.Get("auth"); hasAuth {
-				if authObj, isAuthObj := rawAuth.(*orderedJSONObj); isAuthObj && authObj != nil {
-					if v, has := authObj.Get("baseUrl"); has && isAmbiguousJSONString(v) {
-						effective.Security.Auth.baseURLAmbiguous = true
-					}
-				}
-			}
+	for _, s := range b {
+		if s != "" && !seen[s] {
+			seen[s] = true
+			out = append(out, s)
 		}
 	}
-	if rawModel, ok := mergedObj.Get("model"); ok {
-		if modelObj, isObj := rawModel.(*orderedJSONObj); isObj && modelObj != nil {
-			if v, has := modelObj.Get("name"); has && isAmbiguousJSONString(v) {
-				effective.Model.nameAmbiguous = true
-			}
-			if v, has := modelObj.Get("baseUrl"); has && isAmbiguousJSONString(v) {
-				effective.Model.baseURLAmbiguous = true
-			}
-		} else if isAmbiguousJSONString(rawModel) {
-			effective.Model.nameAmbiguous = true
-		}
-	}
-	if rawPP, ok := mergedObj.Get("providerProtocol"); ok {
-		if ppObj, isObj := rawPP.(*orderedJSONObj); isObj && ppObj != nil {
-			for _, f := range ppObj.Fields {
-				if isAmbiguousJSONString(f.Val) {
-					if effective.providerProtocolAmbiguous == nil {
-						effective.providerProtocolAmbiguous = map[string]bool{}
-					}
-					effective.providerProtocolAmbiguous[f.Key] = true
-				}
-			}
-		}
-	}
-	if rawMP, ok := mergedObj.Get("modelProviders"); ok {
-		if mpObj, isObj := rawMP.(*orderedJSONObj); isObj && mpObj != nil {
-			for i := range effective.ModelProviders {
-				rawArr, has := mpObj.Get(effective.ModelProviders[i].ProviderID)
-				if !has {
-					continue
-				}
-				arr, isArr := rawArr.([]any)
-				if !isArr {
-					continue
-				}
-				for j := range effective.ModelProviders[i].Models {
-					if j >= len(arr) {
-						break
-					}
-					entryObj, isEntryObj := arr[j].(*orderedJSONObj)
-					if !isEntryObj || entryObj == nil {
-						continue
-					}
-					if v, hasID := entryObj.Get("id"); hasID && isAmbiguousJSONString(v) {
-						effective.ModelProviders[i].Models[j].ambiguousID = true
-					}
-					if v, hasBase := entryObj.Get("baseUrl"); hasBase && isAmbiguousJSONString(v) {
-						effective.ModelProviders[i].Models[j].ambiguousBaseURL = true
-					}
-					if v, hasWire := entryObj.Get("wireApi"); hasWire && isAmbiguousJSONString(v) {
-						effective.ModelProviders[i].Models[j].ambiguousWireAPI = true
-					}
-				}
-			}
-		}
-	}
-	if rawEnv, ok := mergedObj.Get("env"); ok {
-		if envObj, isObj := rawEnv.(*orderedJSONObj); isObj && envObj != nil {
-			for _, f := range envObj.Fields {
-				if isAmbiguousJSONString(f.Val) {
-					if effective.envRawAmbiguous == nil {
-						effective.envRawAmbiguous = map[string]bool{}
-					}
-					effective.envRawAmbiguous[f.Key] = true
-				}
-			}
-		}
-	}
+	sort.Strings(out)
+	return out
 }
 
 func stripWorkspaceRestrictedJSON(ws *orderedJSONObj) *orderedJSONObj {
@@ -1215,13 +1136,6 @@ func writeOrderedJSON(buf *bytes.Buffer, v any) error {
 		}
 		buf.WriteByte(']')
 		return nil
-	case ambiguousJSONString:
-		b, err := json.Marshal(x.val)
-		if err != nil {
-			return err
-		}
-		buf.Write(b)
-		return nil
 	case json.Number:
 		buf.WriteString(x.String())
 		return nil
@@ -1253,8 +1167,6 @@ func jsTruthyValue(v any) bool {
 		return tv
 	case string:
 		return tv != ""
-	case ambiguousJSONString:
-		return tv.val != ""
 	case float64:
 		return tv != 0 && !math.IsNaN(tv)
 	case json.Number:
@@ -2226,6 +2138,32 @@ func QwenRuntimeDirFromSettings(cfg QwenSettings, cwd string) string {
 	return GlobalQwenDirWithCWD(cwd)
 }
 
+// QwenCandidateRuntimeDirsFromSettings returns the deduplicated list of candidate Qwen runtime
+// base directories resolved from cfg (including the counterfactual branch when an opaque Linux
+// launcher may evaluate advanced.runtimeOutputDir differently under glibc vs musl).
+func QwenCandidateRuntimeDirsFromSettings(cfg QwenSettings, cwd string) []string {
+	var out []string
+	seen := map[string]bool{}
+	add := func(dir string) {
+		if dir == "" {
+			return
+		}
+		clean := filepath.Clean(dir)
+		if seen[clean] {
+			return
+		}
+		seen[clean] = true
+		out = append(out, dir)
+	}
+	if cfg.primaryBranchLoadErr == nil {
+		add(QwenRuntimeDirFromSettings(cfg, cwd))
+	}
+	if cfg.altBranch != nil && cfg.altBranch.LoadErr == nil && cfg.altBranch.primaryBranchLoadErr == nil {
+		add(QwenRuntimeDirFromSettings(*cfg.altBranch, cwd))
+	}
+	return out
+}
+
 // QwenRuntimeDirWithCWD returns Qwen Code's runtime base directory (matching Qwen 0.29.5
 // Storage.getRuntimeBaseDir() + Storage.resolvePath(dir, cwd)):
 //  1. QWEN_RUNTIME_DIR from process env or loaded home .env (literal, with ~ expansion and relative resolution against cwd)
@@ -2882,15 +2820,47 @@ func parseShebangLine(data []byte) (interp, rest string, ok bool) {
 	return line, "", true
 }
 
+type qwenLauncherStatus uint8
+
+const (
+	qwenLauncherNormal  qwenLauncherStatus = iota // ordinary or opaque runnable launcher (may reach Qwen)
+	qwenLauncherNonExec                           // proven terminal diagnostic or rejected-flag invocation (exits before running Qwen)
+)
+
+type qwenEnvShebangStatus uint8
+
+const (
+	envShebangValid qwenEnvShebangStatus = iota
+	envShebangOpaque
+	envShebangNonExec
+)
+
+type qwenNodeArgsStatus uint8
+
+const (
+	nodeArgsValid qwenNodeArgsStatus = iota
+	nodeArgsOpaque
+	nodeArgsNonExec
+)
+
+type qwenLoaderArgsStatus uint8
+
+const (
+	loaderArgsValid qwenLoaderArgsStatus = iota
+	loaderArgsOpaque
+	loaderArgsNonExec
+)
+
 // parseStrictEnvShebangTarget parses the single Linux kernel-supplied argument after
 // `#!<path>/env` with exact `-S`/`-S<arg>`/`--split-string=<arg>` parity:
-// without split-string, any ASCII whitespace (including '\r') causes Linux env to fail (exit 127)
-// and returns false; with split-string, strips a single trailing '\r' (CRLF line ending),
-// rejects mid-line '\r' and expansion/quoting/comment syntax, splits on ASCII splitter
-// whitespace (' ', '\t', '\v', '\f'), and returns the target program and trailing args.
-func parseStrictEnvShebangTarget(rest string) (prog string, trailing []string, ok bool) {
+// without split-string, any ASCII whitespace (including '\r') causes Linux env to fail
+// (exit 127) and returns envShebangNonExec; with split-string, strips a single trailing '\r'
+// (CRLF line ending), returns envShebangOpaque for mid-line '\r' or expansion/quoting/comment
+// syntax, splits on ASCII splitter whitespace (' ', '\t', '\v', '\f'), and returns the target
+// program and trailing args.
+func parseStrictEnvShebangTarget(rest string) (prog string, trailing []string, status qwenEnvShebangStatus) {
 	if rest == "" || strings.IndexByte(rest, 0) >= 0 {
-		return "", nil, false
+		return "", nil, envShebangOpaque
 	}
 	var (
 		payload string
@@ -2906,29 +2876,34 @@ func parseStrictEnvShebangTarget(rest string) (prog string, trailing []string, o
 	}
 	if split {
 		// Allow a single trailing '\r' from CRLF (\r\n) line endings (real env -S treats
-		// '\r' as whitespace while Node's JS shebang stripper handles \r\n), but reject
-		// any embedded '\r' earlier in the payload (which breaks Node's JS shebang stripper).
+		// '\r' as whitespace while Node's JS shebang stripper handles \r\n), but treat
+		// any embedded '\r' or shell/env syntax as opaque.
 		payload = strings.TrimSuffix(payload, "\r")
 		if strings.ContainsAny(payload, "$\\'\"#;\r\x00") {
-			return "", nil, false
+			return "", nil, envShebangOpaque
 		}
 		fields := splitEnvSplitStringWhitespace(payload)
 		if len(fields) == 0 {
-			return "", nil, false
+			return "", nil, envShebangOpaque
 		}
 		prog = fields[0]
 		if prog == "" || strings.HasPrefix(prog, "-") || strings.Contains(prog, "=") {
-			return "", nil, false
+			return "", nil, envShebangOpaque
 		}
-		return prog, fields[1:], true
+		return prog, fields[1:], envShebangValid
+	}
+	if strings.HasPrefix(rest, "-") {
+		return "", nil, envShebangOpaque
 	}
 	if strings.ContainsAny(rest, " \t\r\v\f") {
-		return "", nil, false
+		// Linux passes everything after `#!<path>/env ` as a single argv[1] without splitting;
+		// unsplit spaces or CRLF fail with exit 127 (or print env & exit 0 if containing '=').
+		return "", nil, envShebangNonExec
 	}
-	if strings.HasPrefix(rest, "-") || strings.ContainsAny(rest, "=$'\"\\#") {
-		return "", nil, false
+	if strings.ContainsAny(rest, "=$'\"\\#") {
+		return "", nil, envShebangOpaque
 	}
-	return rest, nil, true
+	return rest, nil, envShebangValid
 }
 
 // Known safe Node v22 0-arg execution options (never terminal diagnostic, preload, eval, or REPL).
@@ -3014,98 +2989,151 @@ var qwenSafeNodeOptionalEqOpts = map[string]bool{
 	"--inspect-wait": true,
 }
 
+// Known terminal diagnostic or file-incompatible Node v22 options that always terminate
+// or enter non-script mode before executing Qwen.
+var qwenNodeNonExecOpts = map[string]bool{
+	"-v":                        true,
+	"--version":                 true,
+	"-h":                        true,
+	"--help":                    true,
+	"--v8-options":              true,
+	"--completion-bash":         true,
+	"--prof-process":            true,
+	"--build-snapshot":          true,
+	"--build-snapshot-config":   true,
+	"--experimental-sea-config": true,
+	"-c":                        true,
+	"--check":                   true,
+	"-i":                        true,
+	"--interactive":             true,
+	"--input-type":              true,
+}
+
+// Known safe Node v22 V8 flags that ONLY accept --opt=<non-empty-val>.
+// Space-separated `--opt <val>` causes Node v22 to exit 9 ("Error: illegal value for flag").
+var qwenSafeNodeEqualsOnlyOpts = map[string]bool{
+	"--max-old-space-size":  true,
+	"--max-semi-space-size": true,
+}
+
 // Known safe Node v22 1-arg execution options (accept either --opt=val or --opt val).
 var qwenSafeNodeOneArgOpts = map[string]bool{
-	"-C":                                      true,
-	"--conditions":                            true,
-	"--disable-warning":                       true,
-	"--disable-proto":                         true,
-	"--dns-result-order":                      true,
-	"--input-type":                            true,
-	"--redirect-warnings":                     true,
-	"--title":                                 true,
-	"--unhandled-rejections":                  true,
-	"--icu-data-dir":                          true,
-	"--openssl-config":                        true,
-	"--tls-cipher-list":                       true,
-	"--tls-keylog":                            true,
-	"--max-http-header-size":                  true,
-	"--max-old-space-size":                    true,
-	"--max-old-space-size-percentage":         true,
-	"--max-semi-space-size":                   true,
-	"--v8-pool-size":                          true,
-	"--diagnostic-dir":                        true,
-	"--cpu-prof-dir":                          true,
-	"--cpu-prof-interval":                     true,
-	"--cpu-prof-name":                         true,
-	"--heap-prof-dir":                         true,
-	"--heap-prof-interval":                    true,
-	"--heap-prof-name":                        true,
-	"--heapsnapshot-near-heap-limit":          true,
-	"--heapsnapshot-signal":                   true,
-	"--localstorage-file":                     true,
-	"--report-directory":                      true,
-	"--report-dir":                            true,
-	"--report-filename":                       true,
-	"--report-signal":                         true,
-	"--secure-heap":                           true,
-	"--secure-heap-min":                       true,
-	"--snapshot-blob":                         true,
-	"--trace-event-categories":                true,
-	"--trace-event-file-pattern":              true,
-	"--trace-require-module":                  true,
-	"--use-largepages":                        true,
+	"-C":                                             true,
+	"--conditions":                                   true,
+	"--disable-warning":                              true,
+	"--disable-proto":                                true,
+	"--dns-result-order":                             true,
+	"--redirect-warnings":                            true,
+	"--title":                                        true,
+	"--unhandled-rejections":                         true,
+	"--icu-data-dir":                                 true,
+	"--openssl-config":                               true,
+	"--tls-cipher-list":                              true,
+	"--tls-keylog":                                   true,
+	"--max-http-header-size":                         true,
+	"--max-old-space-size-percentage":                true,
+	"--v8-pool-size":                                 true,
+	"--diagnostic-dir":                               true,
+	"--cpu-prof-dir":                                 true,
+	"--cpu-prof-interval":                            true,
+	"--cpu-prof-name":                                true,
+	"--heap-prof-dir":                                true,
+	"--heap-prof-interval":                           true,
+	"--heap-prof-name":                               true,
+	"--heapsnapshot-near-heap-limit":                 true,
+	"--heapsnapshot-signal":                          true,
+	"--localstorage-file":                            true,
+	"--report-directory":                             true,
+	"--report-dir":                                   true,
+	"--report-filename":                              true,
+	"--report-signal":                                true,
+	"--secure-heap":                                  true,
+	"--secure-heap-min":                              true,
+	"--snapshot-blob":                                true,
+	"--trace-event-categories":                       true,
+	"--trace-event-file-pattern":                     true,
+	"--trace-require-module":                         true,
+	"--use-largepages":                               true,
 	"--network-family-autoselection-attempt-timeout": true,
-	"--allow-fs-read":                         true,
-	"--allow-fs-write":                        true,
-	"--experimental-default-type":             true,
-	"--inspect-port":                          true,
-	"--debug-port":                            true,
-	"--inspect-publish-uid":                   true,
+	"--allow-fs-read":                                true,
+	"--allow-fs-write":                               true,
+	"--experimental-default-type":                    true,
+	"--inspect-port":                                 true,
+	"--debug-port":                                   true,
+	"--inspect-publish-uid":                          true,
 }
 
 // validateNodeLauncherArgs parses Node CLI options strictly BEFORE the script operand,
-// respecting option arity and rejecting all terminal diagnostic, non-script-executing,
-// preload, eval, and unrecognized Node options.
+// respecting exact Node v22 option arity and spelling:
+//   - nodeArgsValid: every option before the script operand is a known safe execution flag.
+//   - nodeArgsNonExec: proven terminal diagnostic, file-incompatible (--input-type),
+//     rejected space-separated V8 flag (--max-old-space-size <val>), missing value, or
+//     missing script operand (exits or enters REPL before executing Qwen).
+//   - nodeArgsOpaque: opaque runnable options (e.g. --require, --import, --loader,
+//     --env-file, -e/--eval, or unrecognized flags).
 //
 // When requireScript is true (shell launcher / direct loader mode), stops immediately at the
 // first non-'-' positional script operand (so subsequent script arguments such as Qwen's
 // `-o=text`, `-p`, or `"$@"` are never inspected as Node options) and requires a script operand
 // to be present. When requireScript is false (shebang mode where the kernel appends the script
-// path after trailing args), every token must be a known safe Node option (or a final `--`) and
-// no positional operand may appear in trailing.
-func validateNodeLauncherArgs(args []string, requireScript bool) bool {
+// path after trailing args), every token must be a known safe Node option (or a final `--`).
+func validateNodeLauncherArgs(args []string, requireScript bool) qwenNodeArgsStatus {
 	i := 0
 	for i < len(args) {
 		arg := args[i]
 		if arg == "" {
-			return false
+			return nodeArgsNonExec
 		}
 		if arg == "--" {
 			if requireScript {
-				return i+1 < len(args) && args[i+1] != ""
+				if i+1 < len(args) && args[i+1] != "" {
+					return nodeArgsValid
+				}
+				return nodeArgsNonExec
 			}
 			// In shebang mode, `--` is only valid as the final token before the kernel-appended script path.
-			return i == len(args)-1
+			if i == len(args)-1 {
+				return nodeArgsValid
+			}
+			return nodeArgsOpaque
 		}
 		if arg == "-" {
 			// Node reads stdin instead of executing a script file.
-			return false
+			return nodeArgsNonExec
 		}
 		if !strings.HasPrefix(arg, "-") {
 			if requireScript {
 				// First positional operand ends Node option parsing; remaining args belong to the script.
-				return true
+				return nodeArgsValid
 			}
 			// Unexpected positional operand in shebang trailing args would replace the script path.
-			return false
+			return nodeArgsOpaque
 		}
-		if opt, _, hasEq := strings.Cut(arg, "="); hasEq {
+		if opt, val, hasEq := strings.Cut(arg, "="); hasEq {
+			if qwenNodeNonExecOpts[opt] {
+				return nodeArgsNonExec
+			}
+			if qwenSafeNodeEqualsOnlyOpts[opt] {
+				if val == "" {
+					return nodeArgsNonExec
+				}
+				i++
+				continue
+			}
 			if qwenSafeNodeOneArgOpts[opt] || qwenSafeNodeOptionalEqOpts[opt] {
 				i++
 				continue
 			}
-			return false
+			return nodeArgsOpaque
+		}
+		if qwenNodeNonExecOpts[arg] {
+			return nodeArgsNonExec
+		}
+		if qwenSafeNodeEqualsOnlyOpts[arg] {
+			return nodeArgsNonExec
+		}
+		if len(arg) > 2 && arg[0] == '-' && arg[1] != '-' && strings.ContainsAny(arg[1:], "vhci") {
+			return nodeArgsNonExec
 		}
 		if qwenSafeNodeZeroArgOpts[arg] || qwenSafeNodeOptionalEqOpts[arg] {
 			i++
@@ -3113,17 +3141,20 @@ func validateNodeLauncherArgs(args []string, requireScript bool) bool {
 		}
 		if qwenSafeNodeOneArgOpts[arg] {
 			if i+1 >= len(args) {
-				return false
+				return nodeArgsNonExec
 			}
 			i += 2
 			continue
 		}
-		return false
+		return nodeArgsOpaque
 	}
-	return !requireScript
+	if requireScript {
+		return nodeArgsNonExec
+	}
+	return nodeArgsValid
 }
 
-func parseDirectLoaderTarget(args []string) (targetProg string, progArgs []string, ok bool) {
+func parseDirectLoaderTarget(args []string, loaderMode qwenProcessEnvEqualsMode) (targetProg string, progArgs []string, status qwenLoaderArgsStatus) {
 	i := 0
 	for i < len(args) {
 		arg := args[i]
@@ -3134,38 +3165,67 @@ func parseDirectLoaderTarget(args []string) (targetProg string, progArgs []strin
 		if !strings.HasPrefix(arg, "-") {
 			break
 		}
+		if opt, _, hasEq := strings.Cut(arg, "="); hasEq {
+			switch opt {
+			case "--verify", "--list", "--list-diagnostics", "--list-tunables", "--help", "--version",
+				"--library-path", "--argv0", "--inhibit-rpath", "--inhibit-cache",
+				"--glibc-hwcaps-prepend", "--glibc-hwcaps-mask", "--preload", "--audit":
+				// Neither glibc rtld nor musl dynlink accepts `=`-form option spellings (exits 1);
+				// diagnostic flags also never execute the target program.
+				return "", nil, loaderArgsNonExec
+			default:
+				return "", nil, loaderArgsOpaque
+			}
+		}
 		switch arg {
-		case "--library-path", "--argv0", "--inhibit-rpath",
-			"--glibc-hwcaps-prepend", "--glibc-hwcaps-mask":
-			if i+1 >= len(args) {
-				return "", nil, false
+		case "--verify", "--list", "--list-diagnostics", "--list-tunables", "--help", "--version":
+			return "", nil, loaderArgsNonExec
+		}
+		switch loaderMode {
+		case qwenEnvEqualsValuePrefix: // glibc ld-linux / ld64.so
+			switch arg {
+			case "--library-path", "--argv0", "--inhibit-rpath",
+				"--glibc-hwcaps-prepend", "--glibc-hwcaps-mask":
+				if i+1 >= len(args) {
+					return "", nil, loaderArgsNonExec
+				}
+				i += 2
+				continue
+			case "--inhibit-cache":
+				i++
+				continue
+			case "--preload", "--audit":
+				if i+1 >= len(args) {
+					return "", nil, loaderArgsNonExec
+				}
+				return "", nil, loaderArgsOpaque
+			default:
+				return "", nil, loaderArgsOpaque
 			}
-			i += 2
-			continue
-		case "--inhibit-cache":
-			i++
-			continue
-		}
-		matchedEq := false
-		for _, prefix := range []string{
-			"--library-path=", "--argv0=", "--inhibit-rpath=",
-			"--glibc-hwcaps-prepend=", "--glibc-hwcaps-mask=",
-		} {
-			if strings.HasPrefix(arg, prefix) {
-				matchedEq = true
-				break
+		case qwenEnvEqualsReject: // musl ld-musl
+			switch arg {
+			case "--library-path", "--argv0":
+				if i+1 >= len(args) {
+					return "", nil, loaderArgsNonExec
+				}
+				i += 2
+				continue
+			case "--preload":
+				if i+1 >= len(args) {
+					return "", nil, loaderArgsNonExec
+				}
+				return "", nil, loaderArgsOpaque
+			default:
+				return "", nil, loaderArgsOpaque
 			}
+		default:
+			return "", nil, loaderArgsOpaque
 		}
-		if matchedEq {
-			i++
-			continue
-		}
-		return "", nil, false
 	}
 	if i >= len(args) || args[i] == "" {
-		return "", nil, false
+		return "", nil, loaderArgsNonExec
 	}
-	return args[i], args[i+1:], true
+	return args[i], args[i+1:], loaderArgsValid
 }
 
 func isDirectDynamicLoaderELF(ef *elf.File) bool {
@@ -3397,16 +3457,18 @@ func isAllowedShellShebangRest(rest string) bool {
 	}
 }
 
-// classifyLinuxExecutable performs pure-static, zero-exec, nonblocking libc classification
-// on a Linux executable or unambiguous launcher script. Never spawns subprocesses and never
-// blocks on FIFOs; returns qwenEnvEqualsUnknown on any opaque, conditional, or ambiguous target.
-func classifyLinuxExecutable(binPath, pathEnv string, depth int) qwenProcessEnvEqualsMode {
+// classifyLinuxExecutableWithStatus performs pure-static, zero-exec, nonblocking libc and
+// launcher-status classification on a Linux executable or unambiguous launcher script. Never
+// spawns subprocesses and never blocks on FIFOs; distinguishes opaque runnable launchers
+// (qwenEnvEqualsUnknown, qwenLauncherNormal) from proven terminal/invalid invocations
+// (qwenEnvEqualsUnknown, qwenLauncherNonExec).
+func classifyLinuxExecutableWithStatus(binPath, pathEnv string, depth int) (qwenProcessEnvEqualsMode, qwenLauncherStatus) {
 	if depth > maxLinuxExecClassifyDepth || binPath == "" {
-		return qwenEnvEqualsUnknown
+		return qwenEnvEqualsUnknown, qwenLauncherNormal
 	}
 	f, err := openExternalRegularFileNonBlockFollowingSymlinks(binPath)
 	if err != nil {
-		return qwenEnvEqualsUnknown
+		return qwenEnvEqualsUnknown, qwenLauncherNormal
 	}
 	defer f.Close()
 
@@ -3424,58 +3486,68 @@ func classifyLinuxExecutable(binPath, pathEnv string, depth int) qwenProcessEnvE
 				classifyLoaderName(realBase) != qwenEnvEqualsUnknown ||
 				isDirectDynamicLoaderELF(ef)
 			if !allowedELF {
-				return qwenEnvEqualsUnknown
+				return qwenEnvEqualsUnknown, qwenLauncherNormal
 			}
 		}
-		return classifyOpenLinuxELF(ef, binPath)
+		return classifyOpenLinuxELF(ef, binPath), qwenLauncherNormal
 	}
 
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return qwenEnvEqualsUnknown
+		return qwenEnvEqualsUnknown, qwenLauncherNormal
 	}
 	data, err := io.ReadAll(io.LimitReader(f, maxShellLauncherBytes+1))
 	if err != nil || len(data) < 2 || data[0] != '#' || data[1] != '!' {
-		return qwenEnvEqualsUnknown
+		return qwenEnvEqualsUnknown, qwenLauncherNormal
 	}
 
 	interp, rest, ok := parseShebangLine(data)
 	if !ok || !filepath.IsAbs(interp) {
-		return qwenEnvEqualsUnknown
+		return qwenEnvEqualsUnknown, qwenLauncherNormal
 	}
 	base := filepath.Base(interp)
 
-	parseShellBody := func() qwenProcessEnvEqualsMode {
+	parseShellBody := func() (qwenProcessEnvEqualsMode, qwenLauncherStatus) {
 		cmd, args, ok := parseSingleCommandShellLauncher(data)
 		if !ok {
-			return qwenEnvEqualsUnknown
+			return qwenEnvEqualsUnknown, qwenLauncherNormal
 		}
 		var target string
 		if strings.Contains(cmd, "/") {
 			if !filepath.IsAbs(cmd) {
-				return qwenEnvEqualsUnknown
+				return qwenEnvEqualsUnknown, qwenLauncherNormal
 			}
 			target = cmd
 		} else {
 			target = lookupExecInPATH(pathEnv, cmd)
 		}
 		if target == "" {
-			return qwenEnvEqualsUnknown
+			return qwenEnvEqualsUnknown, qwenLauncherNormal
 		}
 		targetBase := filepath.Base(target)
 		realBase := ""
 		if realPath, rerr := filepath.EvalSymlinks(target); rerr == nil && realPath != "" {
 			realBase = filepath.Base(realPath)
 		}
+		loaderMode := classifyLoaderName(targetBase)
+		if loaderMode == qwenEnvEqualsUnknown {
+			loaderMode = classifyLoaderName(realBase)
+		}
 		switch {
 		case isNodeBinaryName(targetBase) || isNodeBinaryName(realBase):
-			if !validateNodeLauncherArgs(args, true) {
-				return qwenEnvEqualsUnknown
+			switch validateNodeLauncherArgs(args, true) {
+			case nodeArgsNonExec:
+				return qwenEnvEqualsUnknown, qwenLauncherNonExec
+			case nodeArgsOpaque:
+				return qwenEnvEqualsUnknown, qwenLauncherNormal
 			}
-			return classifyLinuxExecutable(target, pathEnv, depth+1)
-		case classifyLoaderName(targetBase) != qwenEnvEqualsUnknown || classifyLoaderName(realBase) != qwenEnvEqualsUnknown:
-			prog, progArgs, ok := parseDirectLoaderTarget(args)
-			if !ok {
-				return qwenEnvEqualsUnknown
+			return classifyLinuxExecutableWithStatus(target, pathEnv, depth+1)
+		case loaderMode != qwenEnvEqualsUnknown:
+			prog, progArgs, loaderStatus := parseDirectLoaderTarget(args, loaderMode)
+			switch loaderStatus {
+			case loaderArgsNonExec:
+				return qwenEnvEqualsUnknown, qwenLauncherNonExec
+			case loaderArgsOpaque:
+				return qwenEnvEqualsUnknown, qwenLauncherNormal
 			}
 			progBase := filepath.Base(prog)
 			progRealBase := ""
@@ -3487,81 +3559,102 @@ func classifyLinuxExecutable(binPath, pathEnv string, depth int) qwenProcessEnvE
 			progIsNode := isNodeBinaryName(progBase) || isNodeBinaryName(progRealBase)
 			progIsQwen := progBase == "qwen" || progRealBase == "qwen"
 			if !progIsNode && !progIsQwen {
-				return qwenEnvEqualsUnknown
+				return qwenEnvEqualsUnknown, qwenLauncherNormal
 			}
-			if progIsNode && !validateNodeLauncherArgs(progArgs, true) {
-				return qwenEnvEqualsUnknown
+			if progIsNode {
+				switch validateNodeLauncherArgs(progArgs, true) {
+				case nodeArgsNonExec:
+					return qwenEnvEqualsUnknown, qwenLauncherNonExec
+				case nodeArgsOpaque:
+					return qwenEnvEqualsUnknown, qwenLauncherNormal
+				}
 			}
-			return classifyLinuxExecutable(target, pathEnv, depth+1)
+			return classifyLinuxExecutableWithStatus(target, pathEnv, depth+1)
 		case targetBase == "qwen" || realBase == "qwen":
-			return classifyLinuxExecutable(target, pathEnv, depth+1)
+			return classifyLinuxExecutableWithStatus(target, pathEnv, depth+1)
 		default:
-			return qwenEnvEqualsUnknown
+			return qwenEnvEqualsUnknown, qwenLauncherNormal
 		}
 	}
 
 	switch {
 	case base == "env":
-		prog, trailing, ok := parseStrictEnvShebangTarget(rest)
-		if !ok {
-			return qwenEnvEqualsUnknown
+		prog, trailing, envStatus := parseStrictEnvShebangTarget(rest)
+		switch envStatus {
+		case envShebangNonExec:
+			return qwenEnvEqualsUnknown, qwenLauncherNonExec
+		case envShebangOpaque:
+			return qwenEnvEqualsUnknown, qwenLauncherNormal
 		}
 		progBase := filepath.Base(prog)
 		if isPOSIXShellName(progBase) {
 			if len(trailing) > 0 && !(len(trailing) == 1 && isAllowedShellShebangRest(trailing[0])) {
-				return qwenEnvEqualsUnknown
+				return qwenEnvEqualsUnknown, qwenLauncherNormal
 			}
 			return parseShellBody()
 		}
 		if !isNodeBinaryName(progBase) {
-			return qwenEnvEqualsUnknown
+			return qwenEnvEqualsUnknown, qwenLauncherNormal
 		}
-		if !validateNodeLauncherArgs(trailing, false) {
-			return qwenEnvEqualsUnknown
+		switch validateNodeLauncherArgs(trailing, false) {
+		case nodeArgsNonExec:
+			return qwenEnvEqualsUnknown, qwenLauncherNonExec
+		case nodeArgsOpaque:
+			return qwenEnvEqualsUnknown, qwenLauncherNormal
 		}
 		var target string
 		if strings.Contains(prog, "/") {
 			if !filepath.IsAbs(prog) {
-				return qwenEnvEqualsUnknown
+				return qwenEnvEqualsUnknown, qwenLauncherNormal
 			}
 			target = prog
 		} else {
 			target = lookupExecInPATH(pathEnv, prog)
 		}
 		if target == "" {
-			return qwenEnvEqualsUnknown
+			return qwenEnvEqualsUnknown, qwenLauncherNormal
 		}
-		return classifyLinuxExecutable(target, pathEnv, depth+1)
+		return classifyLinuxExecutableWithStatus(target, pathEnv, depth+1)
 	case isNodeBinaryName(base):
 		if rest != "" {
-			if strings.ContainsAny(rest, " \t\r\x00\v\f") || !validateNodeLauncherArgs([]string{rest}, false) {
-				return qwenEnvEqualsUnknown
+			if strings.ContainsAny(rest, " \t\r\x00\v\f") {
+				return qwenEnvEqualsUnknown, qwenLauncherNonExec
+			}
+			switch validateNodeLauncherArgs([]string{rest}, false) {
+			case nodeArgsNonExec:
+				return qwenEnvEqualsUnknown, qwenLauncherNonExec
+			case nodeArgsOpaque:
+				return qwenEnvEqualsUnknown, qwenLauncherNormal
 			}
 		}
-		return classifyLinuxExecutable(interp, pathEnv, depth+1)
+		return classifyLinuxExecutableWithStatus(interp, pathEnv, depth+1)
 	case isPOSIXShellName(base):
 		if !isAllowedShellShebangRest(rest) {
-			return qwenEnvEqualsUnknown
+			return qwenEnvEqualsUnknown, qwenLauncherNormal
 		}
 		return parseShellBody()
 	default:
-		return qwenEnvEqualsUnknown
+		return qwenEnvEqualsUnknown, qwenLauncherNormal
 	}
 }
 
-// detectQwenProcessEnvEqualsMode determines how Qwen's active Node runtime handles '=' in
-// process.env lookup names (uv_os_getenv -> libc getenv) across Darwin, FreeBSD, Windows,
-// and Linux (pure-static ELF + unambiguous single-command launcher classification). Never
-// spawns any subprocess and never blocks on FIFOs.
-func detectQwenProcessEnvEqualsMode(env map[string]string, _, _ string) qwenProcessEnvEqualsMode {
+func classifyLinuxExecutable(binPath, pathEnv string, depth int) qwenProcessEnvEqualsMode {
+	mode, _ := classifyLinuxExecutableWithStatus(binPath, pathEnv, depth)
+	return mode
+}
+
+// detectQwenLauncherRuntime determines both how Qwen's active Node runtime handles '=' in
+// process.env lookup names and whether static inspection proves the launcher terminates
+// before executing Qwen. Never spawns any subprocess and never blocks on FIFOs.
+func detectQwenLauncherRuntime(env map[string]string) (qwenProcessEnvEqualsMode, qwenLauncherStatus) {
 	switch runtime.GOOS {
 	case "darwin":
-		return qwenEnvEqualsBaseKey
+		return qwenEnvEqualsBaseKey, qwenLauncherNormal
 	case "freebsd", "windows":
-		return qwenEnvEqualsReject
+		return qwenEnvEqualsReject, qwenLauncherNormal
 	case "linux":
 	default:
-		return qwenEnvEqualsReject
+		return qwenEnvEqualsReject, qwenLauncherNormal
 	}
 
 	pathEnv, hasPath := env["PATH"]
@@ -3570,12 +3663,21 @@ func detectQwenProcessEnvEqualsMode(env map[string]string, _, _ string) qwenProc
 	}
 
 	if qwenPath := lookupExecInPATH(pathEnv, "qwen"); qwenPath != "" {
-		return classifyLinuxExecutable(qwenPath, pathEnv, 0)
+		return classifyLinuxExecutableWithStatus(qwenPath, pathEnv, 0)
 	}
 	if nodePath := lookupExecInPATH(pathEnv, "node"); nodePath != "" {
-		return classifyLinuxExecutable(nodePath, pathEnv, 0)
+		return classifyLinuxExecutableWithStatus(nodePath, pathEnv, 0)
 	}
-	return qwenEnvEqualsUnknown
+	return qwenEnvEqualsUnknown, qwenLauncherNormal
+}
+
+// detectQwenProcessEnvEqualsMode determines how Qwen's active Node runtime handles '=' in
+// process.env lookup names (uv_os_getenv -> libc getenv) across Darwin, FreeBSD, Windows,
+// and Linux (pure-static ELF + unambiguous single-command launcher classification). Never
+// spawns any subprocess and never blocks on FIFOs.
+func detectQwenProcessEnvEqualsMode(env map[string]string, _, _ string) qwenProcessEnvEqualsMode {
+	mode, _ := detectQwenLauncherRuntime(env)
+	return mode
 }
 
 func memoizedQwenProcessEnvEqualsMode(env map[string]string, absWS, realWS string) func() qwenProcessEnvEqualsMode {
@@ -4562,9 +4664,8 @@ func isQwenEnvVarExcluded(cfg QwenSettings, key string) bool {
 	return slices.Contains(qwenDefaultExcludedEnvVars, key)
 }
 
-func buildEffectiveQwenEnvOverlay(root *os.Root, absWS, realWS string, cfg QwenSettings, workspaceDir, globalQwenDir string, folderTrustEnabled, workspaceTrusted bool, procEnv, bootEnv map[string]string) (map[string]string, map[string]bool, []string, error, error, error) {
+func buildEffectiveQwenEnvOverlay(root *os.Root, absWS, realWS string, cfg QwenSettings, workspaceDir, globalQwenDir string, folderTrustEnabled, workspaceTrusted bool, procEnv, bootEnv map[string]string) (map[string]string, []string, error, error, error) {
 	overlay := map[string]string{}
-	envAmbiguous := map[string]bool{}
 	for _, key := range qwenHomeEnvBootstrapKeys {
 		if val, ok := bootEnv[key]; ok {
 			if _, inProc := procEnv[key]; !inProc {
@@ -4828,10 +4929,6 @@ func buildEffectiveQwenEnvOverlay(root *os.Root, absWS, realWS string, cfg QwenS
 					overlayLoadErr = fmt.Errorf("qwen settings advanced.excludedEnvVars has unsupported truthy type (excludedVars.includes is not a function)")
 					break
 				}
-				if cfg.Advanced.excludedEnvVarsAmbiguous {
-					overlayLoadErr = fmt.Errorf("qwen settings advanced.excludedEnvVars depends on ambiguous runtime libc getenv('=') behavior")
-					break
-				}
 				if isQwenEnvVarExcluded(cfg, key) {
 					continue
 				}
@@ -4848,7 +4945,7 @@ func buildEffectiveQwenEnvOverlay(root *os.Root, absWS, realWS string, cfg QwenS
 	}
 
 	if overlayLoadErr != nil {
-		return nil, nil, found, errors.Join(localErrs...), errors.Join(blockingErrs...), overlayLoadErr
+		return nil, found, errors.Join(localErrs...), errors.Join(blockingErrs...), overlayLoadErr
 	}
 
 	var envKeys []string
@@ -4878,20 +4975,11 @@ func buildEffectiveQwenEnvOverlay(root *os.Root, absWS, realWS string, cfg QwenS
 		}
 		existing, has := overlay[envKey]
 		if !has || existing == "" {
-			if cfg.envRawAmbiguous[key] {
-				pv, hasProc := procEnv[envKey]
-				if !(hasProc && (pv != "" || keepsEmptyHomeEnvValue(envKey))) {
-					envAmbiguous[envKey] = true
-				}
-			}
 			overlay[envKey] = truncateAtNUL(val)
 		}
 	}
 
-	if len(envAmbiguous) == 0 {
-		envAmbiguous = nil
-	}
-	return overlay, envAmbiguous, found, errors.Join(localErrs...), errors.Join(blockingErrs...), nil
+	return overlay, found, errors.Join(localErrs...), errors.Join(blockingErrs...), nil
 }
 
 var errOperatorNotDir = errors.New("not a directory")
@@ -6808,94 +6896,142 @@ func LoadEffectiveQwenSettingsInRoot(root *os.Root, workspaceDir string) (QwenSe
 		}
 	}
 
-	getEqualsMode := memoizedQwenProcessEnvEqualsMode(procEnv, absWS, realWS)
-	if systemObj != nil {
-		systemObj = resolveEnvVarsInOrderedJSONValue(systemObj, bootEnv, homeEnvFallback, getEqualsMode).(*orderedJSONObj)
-	}
-	if systemDefaultsObj != nil {
-		systemDefaultsObj = resolveEnvVarsInOrderedJSONValue(systemDefaultsObj, bootEnv, homeEnvFallback, getEqualsMode).(*orderedJSONObj)
-	}
-	if userObj != nil {
-		userObj = resolveEnvVarsInOrderedJSONValue(userObj, bootEnv, homeEnvFallback, getEqualsMode).(*orderedJSONObj)
-	}
-	if wsObj != nil {
-		wsObj = resolveEnvVarsInOrderedJSONValue(wsObj, bootEnv, homeEnvFallback, getEqualsMode).(*orderedJSONObj)
-	}
+	rawSystemObj := systemObj
+	rawSystemDefaultsObj := systemDefaultsObj
+	rawUserObj := userObj
+	rawWSObj := wsObj
 
-	trustCheckObj := mergeOrderedJSONObjects(systemDefaultsObj, userObj, systemObj)
-	folderTrustEnabled := folderTrustEnabledFromJSON(trustCheckObj)
-	trustEnabledAmbiguous := false
-	if ws != "" {
-		if enVal, ok := getOrderedJSONNestedProperty(trustCheckObj, "security.folderTrust.enabled"); ok && isAmbiguousJSONString(enVal) {
-			trustEnabledAmbiguous = true
+	finalizeLayerSet := func(mode qwenProcessEnvEqualsMode) (QwenSettings, bool, error) {
+		fixedMode := func() qwenProcessEnvEqualsMode { return mode }
+		var sysObj, sysDefObj, uObj, wObj *orderedJSONObj
+		if rawSystemObj != nil {
+			sysObj = resolveEnvVarsInOrderedJSONValue(rawSystemObj, bootEnv, homeEnvFallback, fixedMode).(*orderedJSONObj)
 		}
-	}
+		if rawSystemDefaultsObj != nil {
+			sysDefObj = resolveEnvVarsInOrderedJSONValue(rawSystemDefaultsObj, bootEnv, homeEnvFallback, fixedMode).(*orderedJSONObj)
+		}
+		if rawUserObj != nil {
+			uObj = resolveEnvVarsInOrderedJSONValue(rawUserObj, bootEnv, homeEnvFallback, fixedMode).(*orderedJSONObj)
+		}
+		if rawWSObj != nil {
+			wObj = resolveEnvVarsInOrderedJSONValue(rawWSObj, bootEnv, homeEnvFallback, fixedMode).(*orderedJSONObj)
+		}
 
-	isTrusted := false
-	var trustLocalErr error
-	if ws != "" {
-		dec, terr, trustBlockingIOErr := evalQwenWorkspaceTrustInRoot(localRoot, absWS, realWS, ws, ws, globalDir, folderTrustEnabled, bootEnv)
-		if trustBlockingIOErr != nil {
-			recordBlockingIO(trustBlockingIOErr)
-			if terr != nil {
-				earlySnap.WorkspaceDiscoveryErr = errors.Join(earlySnap.WorkspaceDiscoveryErr, terr)
+		trustCheckObj := mergeOrderedJSONObjects(sysDefObj, uObj, sysObj)
+		folderTrustEnabled := folderTrustEnabledFromJSON(trustCheckObj)
+
+		isTrusted := false
+		var trustLocalErr error
+		if ws != "" {
+			dec, terr, trustBlockingIOErr := evalQwenWorkspaceTrustInRoot(localRoot, absWS, realWS, ws, ws, globalDir, folderTrustEnabled, bootEnv)
+			if trustBlockingIOErr != nil {
+				snap := earlySnap
+				snap.BlockingIOErr = errors.Join(snap.BlockingIOErr, trustBlockingIOErr)
+				if terr != nil {
+					snap.WorkspaceDiscoveryErr = errors.Join(snap.WorkspaceDiscoveryErr, terr)
+				}
+				snap.LoadErr = errors.Join(snap.LoadErr, trustBlockingIOErr)
+				return snap, false, snap.LoadErr
 			}
-			earlySnap.LoadErr = errors.Join(earlySnap.LoadErr, trustBlockingIOErr)
-			return earlySnap, earlySnap.LoadErr
+			trustLocalErr = terr
+			isTrusted = dec == qwenTrustAllowed
 		}
-		trustLocalErr = terr
-		isTrusted = dec == qwenTrustAllowed
+
+		var safeWorkspaceObj *orderedJSONObj
+		branchHasWS := hasWS
+		if workspaceActive && isTrusted && wObj != nil {
+			safeWorkspaceObj = stripWorkspaceRestrictedJSON(wObj)
+		} else {
+			branchHasWS = false
+		}
+
+		mergedObj := mergeOrderedJSONObjects(sysDefObj, uObj, safeWorkspaceObj, sysObj)
+
+		var effective QwenSettings
+		mergedBytes, err := marshalOrderedJSON(mergedObj)
+		if err != nil {
+			snap := earlySnap
+			snap.LoadErr = err
+			return snap, false, err
+		}
+		if err := json.Unmarshal(mergedBytes, &effective); err != nil {
+			snap := earlySnap
+			snap.LoadErr = err
+			return snap, false, err
+		}
+
+		var (
+			foundEnvFiles        []string
+			overlayLocalErr      error
+			overlayBlockingIOErr error
+			overlayLoadErr       error
+		)
+		effective.envOverlay, foundEnvFiles, overlayLocalErr, overlayBlockingIOErr, overlayLoadErr = buildEffectiveQwenEnvOverlay(localRoot, absWS, realWS, effective, workspaceDir, globalDir, folderTrustEnabled, isTrusted, procEnv, bootEnv)
+		effective.envLoaded = true
+		effective.globalQwenDir = globalDir
+		disc, discErr := collectQwenWorkspaceLocalConfigInRoot(localRoot, absWS, realWS, procEnv, bootEnv, foundEnvFiles, false)
+		effective.WorkspaceLocalConfigRelPaths = disc.RelPaths
+		effective.WorkspaceLocalHomeRelDirs = disc.HomeRelDirs
+		effective.WorkspaceDiscoveryErr = errors.Join(bootLocalErr, fallbackLocalErr, trustLocalErr, overlayLocalErr, discErr)
+		effective.BlockingIOErr = errors.Join(earlySnap.BlockingIOErr, overlayBlockingIOErr)
+		if effective.BlockingIOErr != nil {
+			effective.LoadErr = errors.Join(effective.LoadErr, effective.BlockingIOErr)
+			return effective, false, effective.LoadErr
+		}
+		if overlayLoadErr != nil {
+			effective.LoadErr = errors.Join(effective.LoadErr, overlayLoadErr)
+			return effective, false, effective.LoadErr
+		}
+
+		anyLayer := hasSystem || hasSystemDefaults || hasUser || branchHasWS
+		return effective, anyLayer, nil
 	}
 
-	var safeWorkspaceObj *orderedJSONObj
-	if workspaceActive && isTrusted && wsObj != nil {
-		safeWorkspaceObj = stripWorkspaceRestrictedJSON(wsObj)
-	} else {
-		hasWS = false
+	launcherMode, launcherStatus := detectQwenLauncherRuntime(procEnv)
+	if launcherStatus == qwenLauncherNormal &&
+		launcherMode == qwenEnvEqualsUnknown &&
+		orderedJSONLayersHaveEqualsEnvRef(rawSystemDefaultsObj, rawUserObj, rawWSObj, rawSystemObj) {
+		glibcSnap, glibcAny, glibcErr := finalizeLayerSet(qwenEnvEqualsValuePrefix)
+		muslSnap, muslAny, muslErr := finalizeLayerSet(qwenEnvEqualsReject)
+
+		snap := glibcSnap
+		snap.BlockingIOErr = errors.Join(glibcSnap.BlockingIOErr, muslSnap.BlockingIOErr)
+		snap.WorkspaceDiscoveryErr = errors.Join(glibcSnap.WorkspaceDiscoveryErr, muslSnap.WorkspaceDiscoveryErr)
+		snap.WorkspaceLocalConfigRelPaths = mergeSortedUniqueStrings(glibcSnap.WorkspaceLocalConfigRelPaths, muslSnap.WorkspaceLocalConfigRelPaths)
+		snap.WorkspaceLocalHomeRelDirs = mergeSortedUniqueStrings(glibcSnap.WorkspaceLocalHomeRelDirs, muslSnap.WorkspaceLocalHomeRelDirs)
+		if snap.BlockingIOErr != nil {
+			snap.LoadErr = errors.Join(glibcSnap.LoadErr, muslSnap.LoadErr, snap.BlockingIOErr)
+			return snap, snap.LoadErr
+		}
+		if glibcErr != nil && muslErr != nil {
+			snap.LoadErr = errors.Join(glibcErr, muslErr)
+			return snap, snap.LoadErr
+		}
+		if glibcErr != nil {
+			snap.primaryBranchLoadErr = glibcErr
+			snap.LoadErr = nil
+		}
+		alt := muslSnap
+		snap.altBranch = &alt
+		if !glibcAny && !muslAny {
+			return snap, os.ErrNotExist
+		}
+		return snap, nil
 	}
 
-	mergedObj := mergeOrderedJSONObjects(systemDefaultsObj, userObj, safeWorkspaceObj, systemObj)
-
-	var effective QwenSettings
-	mergedBytes, err := marshalOrderedJSON(mergedObj)
-	if err != nil {
-		earlySnap.LoadErr = err
-		return earlySnap, err
-	}
-	if err := json.Unmarshal(mergedBytes, &effective); err != nil {
-		earlySnap.LoadErr = err
-		return earlySnap, err
-	}
-	annotateAmbiguousQwenSettingsFromMerged(&effective, mergedObj)
-
-	var (
-		foundEnvFiles        []string
-		overlayLocalErr      error
-		overlayBlockingIOErr error
-		overlayLoadErr       error
-	)
-	effective.envOverlay, effective.envAmbiguous, foundEnvFiles, overlayLocalErr, overlayBlockingIOErr, overlayLoadErr = buildEffectiveQwenEnvOverlay(localRoot, absWS, realWS, effective, workspaceDir, globalDir, folderTrustEnabled, isTrusted, procEnv, bootEnv)
-	effective.envLoaded = true
-	effective.globalQwenDir = globalDir
-	disc, discErr := collectQwenWorkspaceLocalConfigInRoot(localRoot, absWS, realWS, procEnv, bootEnv, foundEnvFiles, false)
-	effective.WorkspaceLocalConfigRelPaths = disc.RelPaths
-	effective.WorkspaceLocalHomeRelDirs = disc.HomeRelDirs
-	effective.WorkspaceDiscoveryErr = errors.Join(bootLocalErr, fallbackLocalErr, trustLocalErr, overlayLocalErr, discErr)
-	effective.BlockingIOErr = errors.Join(earlySnap.BlockingIOErr, overlayBlockingIOErr)
+	effective, anyLayer, ferr := finalizeLayerSet(launcherMode)
 	if effective.BlockingIOErr != nil {
-		effective.LoadErr = errors.Join(effective.LoadErr, effective.BlockingIOErr)
 		return effective, effective.LoadErr
 	}
-	if overlayLoadErr != nil {
-		effective.LoadErr = errors.Join(effective.LoadErr, overlayLoadErr)
+	if launcherStatus == qwenLauncherNonExec {
+		effective.NonExecLauncher = true
+		effective.LoadErr = errors.Join(effective.LoadErr, errors.New("qwen launcher terminates before executing Qwen"))
 		return effective, effective.LoadErr
 	}
-	if trustEnabledAmbiguous {
-		effective.LoadErr = errors.Join(effective.LoadErr, errors.New("qwen settings security.folderTrust.enabled depends on ambiguous runtime libc getenv('=') behavior"))
-		return effective, effective.LoadErr
+	if ferr != nil {
+		return effective, ferr
 	}
-
-	if !hasSystem && !hasSystemDefaults && !hasUser && !hasWS {
+	if !anyLayer {
 		return effective, os.ErrNotExist
 	}
 	return effective, nil
@@ -7099,37 +7235,6 @@ func stripRuntimeSnapshotPrefix(name string) string {
 	return strings.TrimSpace(s)
 }
 
-func collectQwenProviderModelsWithAmbiguity(settings QwenSettings, protocol string) ([]QwenModelProvider, bool) {
-	if len(settings.ModelProviders) == 0 {
-		return nil, false
-	}
-	var out []QwenModelProvider
-	for _, named := range settings.ModelProviders {
-		if len(named.Models) == 0 {
-			continue
-		}
-		if settings.providerProtocolAmbiguous[named.ProviderID] {
-			return nil, true
-		}
-		providerProto := resolveProviderProtocol(named.ProviderID, settings.ProviderProtocol)
-		for _, m := range named.Models {
-			if m.IsNull || m.IsNonObject {
-				continue
-			}
-			if m.ambiguousWireAPI && providerProto != "" {
-				return nil, true
-			}
-			if tryResolveModelProtocol(named.ProviderID, m, settings.ProviderProtocol) == protocol {
-				if m.ambiguousID {
-					return nil, true
-				}
-				out = append(out, m)
-			}
-		}
-	}
-	return out, false
-}
-
 func resolveModelSelectionAuthType(selectedAuthType, resolvedModel string, resolvedFromSettings bool, settings QwenSettings) (string, error) {
 	if resolvedModel == "" || (selectedAuthType != "openai" && selectedAuthType != "openai-responses") {
 		return selectedAuthType, nil
@@ -7143,14 +7248,8 @@ func resolveModelSelectionAuthType(selectedAuthType, resolvedModel string, resol
 		if len(named.Models) == 0 {
 			continue
 		}
-		if settings.providerProtocolAmbiguous[named.ProviderID] {
-			return "", fmt.Errorf("ambiguous providerProtocol for provider %q", named.ProviderID)
-		}
 		providerProto := resolveProviderProtocolRaw(named.ProviderID, settings.ProviderProtocol)
 		for _, m := range named.Models {
-			if m.ambiguousWireAPI {
-				return "", fmt.Errorf("ambiguous wireApi for provider %q", named.ProviderID)
-			}
 			protocol, err := resolveModelProtocolStrict(named.ProviderID, m, settings.ProviderProtocol)
 			if err != nil {
 				return "", err
@@ -7166,9 +7265,6 @@ func resolveModelSelectionAuthType(selectedAuthType, resolvedModel string, resol
 			eligibleProto := protocol != "" && (protocol == selectedAuthType ||
 				((wireSet || providerProto == "openai-responses") &&
 					(protocol == "openai" || protocol == "openai-responses")))
-			if m.ambiguousID && eligibleProto {
-				return "", fmt.Errorf("ambiguous model id in provider %q", named.ProviderID)
-			}
 			if m.ID != resolvedModel || !eligibleProto {
 				continue
 			}
@@ -7187,15 +7283,9 @@ func resolveModelSelectionAuthType(selectedAuthType, resolvedModel string, resol
 		return entries[0]
 	}
 	if resolvedFromSettings && settings.Model.BaseURL.Set {
-		if settings.Model.baseURLAmbiguous {
-			return "", fmt.Errorf("ambiguous settings.model.baseUrl")
-		}
 		wantEmpty := settings.Model.BaseURL.Null || settings.Model.BaseURL.Value == ""
 		var exact []candidate
 		for _, c := range candidates {
-			if c.model.ambiguousBaseURL {
-				return "", fmt.Errorf("ambiguous candidate baseUrl for model %q", resolvedModel)
-			}
 			if (c.model.BaseURL == "") == wantEmpty && c.model.BaseURL == settings.Model.BaseURL.Value {
 				exact = append(exact, c)
 			}
@@ -7256,17 +7346,28 @@ func ResolveQwenActiveEndpointWithCWD(requestedModel, cwd string) (authType, mod
 //     disambiguating duplicates by saved settings.model.baseUrl when model came from settings.
 //   - baseURL: matched provider baseUrl -> auth-specific env baseUrl -> settings.security.auth.baseUrl.
 func ResolveQwenActiveEndpoint(requestedModel string, settings QwenSettings) (authType, modelID, baseURL string, hasBaseURL bool) {
-	if settings.LoadErr != nil {
+	if settings.LoadErr != nil || settings.NonExecLauncher {
 		return "", "", "", false
 	}
-	rawAuthType, _, authAmb := settings.lookupEnvWithAmbiguity("QWEN_AUTH_TYPE")
-	if authAmb {
+	if settings.altBranch == nil {
+		return resolveQwenActiveEndpointSingle(requestedModel, settings)
+	}
+	if settings.primaryBranchLoadErr != nil || settings.altBranch.LoadErr != nil || settings.altBranch.primaryBranchLoadErr != nil {
 		return "", "", "", false
 	}
-	selectedAuthType := strings.TrimSpace(rawAuthType)
-	if selectedAuthType == "" {
-		selectedAuthType = "openai"
+	a1, m1, b1, ok1 := resolveQwenActiveEndpointSingle(requestedModel, settings)
+	a2, m2, b2, ok2 := resolveQwenActiveEndpointSingle(requestedModel, *settings.altBranch)
+	if a1 == a2 && m1 == m2 && b1 == b2 && ok1 == ok2 {
+		return a1, m1, b1, ok1
 	}
+	return "", "", "", false
+}
+
+func resolveQwenActiveEndpointSingle(requestedModel string, settings QwenSettings) (authType, modelID, baseURL string, hasBaseURL bool) {
+	if settings.LoadErr != nil || settings.NonExecLauncher {
+		return "", "", "", false
+	}
+	selectedAuthType := resolveQwenSelectedAuthType(settings)
 	reqModel := strings.TrimSpace(requestedModel)
 	if selectedAuthType == "qwen-subscription" || selectedAuthType == "qwen-oauth" {
 		return selectedAuthType, reqModel, "https://qwen.aliyun.com", true
@@ -7275,9 +7376,6 @@ func ResolveQwenActiveEndpoint(requestedModel string, settings QwenSettings) (au
 	resolvedFromSettings := false
 	modelID = reqModel
 	if modelID == "" {
-		if settings.Model.nameAmbiguous {
-			return "", "", "", false
-		}
 		if saved := stripRuntimeSnapshotPrefix(settings.Model.Name); saved != "" {
 			modelID = saved
 			resolvedFromSettings = true
@@ -7285,11 +7383,7 @@ func ResolveQwenActiveEndpoint(requestedModel string, settings QwenSettings) (au
 	}
 	if modelID == "" {
 		for _, envKey := range qwenAuthEnvModelVars(selectedAuthType) {
-			rawVal, ok, amb := settings.lookupEnvWithAmbiguity(envKey)
-			if amb {
-				return "", "", "", false
-			}
-			if ok {
+			if rawVal, ok := settings.lookupEnv(envKey); ok {
 				if v := strings.TrimSpace(rawVal); v != "" {
 					modelID = v
 					break
@@ -7304,29 +7398,14 @@ func ResolveQwenActiveEndpoint(requestedModel string, settings QwenSettings) (au
 	}
 
 	if modelID != "" {
-		providers, provAmb := collectQwenProviderModelsWithAmbiguity(settings, authType)
-		if provAmb {
-			return "", "", "", false
-		}
+		providers := CollectQwenProviderModels(settings, authType)
 		var matched *QwenModelProvider
 		if resolvedFromSettings && authType != "qwen-subscription" {
-			if settings.Model.baseURLAmbiguous {
-				for i := range providers {
-					if providers[i].ID == modelID {
-						return "", "", "", false
-					}
-				}
-			}
 			if settings.Model.BaseURL.Set && !settings.Model.BaseURL.Null && settings.Model.BaseURL.Value != "" {
 				for i := range providers {
-					if providers[i].ID == modelID {
-						if providers[i].ambiguousBaseURL {
-							return "", "", "", false
-						}
-						if providers[i].BaseURL == settings.Model.BaseURL.Value {
-							matched = &providers[i]
-							break
-						}
+					if providers[i].ID == modelID && providers[i].BaseURL == settings.Model.BaseURL.Value {
+						matched = &providers[i]
+						break
 					}
 				}
 			}
@@ -7339,29 +7418,17 @@ func ResolveQwenActiveEndpoint(requestedModel string, settings QwenSettings) (au
 				}
 			}
 		}
-		if matched != nil {
-			if matched.ambiguousBaseURL {
-				return "", "", "", false
-			}
-			if isQwenStringPresent(matched.BaseURL) {
-				return authType, modelID, matched.BaseURL, true
-			}
+		if matched != nil && isQwenStringPresent(matched.BaseURL) {
+			return authType, modelID, matched.BaseURL, true
 		}
 	}
 
 	if baseEnv := qwenAuthEnvBaseURLVar(authType); baseEnv != "" {
-		rawVal, ok, amb := settings.lookupEnvWithAmbiguity(baseEnv)
-		if amb {
-			return "", "", "", false
-		}
-		if ok && isQwenStringPresent(rawVal) {
+		if rawVal, ok := settings.lookupEnv(baseEnv); ok && isQwenStringPresent(rawVal) {
 			return authType, modelID, rawVal, true
 		}
 	}
 
-	if settings.Security.Auth.baseURLAmbiguous {
-		return "", "", "", false
-	}
 	if isQwenStringPresent(settings.Security.Auth.BaseURL) {
 		return authType, modelID, settings.Security.Auth.BaseURL, true
 	}
