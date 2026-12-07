@@ -6486,3 +6486,257 @@ func TestFix32RunnerQwenConvergenceSchedulerAndOverflowVersion(t *testing.T) {
 		}
 	})
 }
+
+func TestFix33RunnerQwenDotEnvWhitespaceAndMixedExcludedEnvVars(t *testing.T) {
+	clearEnv := func(t *testing.T) {
+		t.Helper()
+		for _, k := range []string{
+			"QWEN_HOME",
+			"QWEN_RUNTIME_DIR",
+			"QWEN_CODE_SYSTEM_SETTINGS_PATH",
+			"QWEN_CODE_SYSTEM_DEFAULTS_PATH",
+			"QWEN_CODE_TRUSTED_FOLDERS_PATH",
+			"QWEN_CODE_DISABLE_SETTINGS_CACHE",
+			"OPENAI_BASE_URL",
+			"OPENAI_MODEL",
+			"OPENAI_API_KEY",
+			"D15_MARKER",
+		} {
+			t.Setenv(k, "")
+			_ = os.Unsetenv(k)
+		}
+	}
+
+	makeMinimalTask := func(t *testing.T, id string) tasks.Task {
+		t.Helper()
+		taskDir := t.TempDir()
+		starterDir := filepath.Join(taskDir, "starter")
+		if err := os.MkdirAll(starterDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(starterDir, "index.txt"), []byte("hello\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return tasks.Task{
+			ID:         id,
+			Dir:        taskDir,
+			StarterDir: "starter",
+			Prompt:     "Build a small demo without JSON.\n",
+		}
+	}
+
+	makeReq := func(t *testing.T) RunRequest {
+		t.Helper()
+		return RunRequest{
+			Task:        makeMinimalTask(t, "alpha"),
+			User:        "tester",
+			Harness:     "qwen",
+			Model:       "station/weights",
+			Headless:    true,
+			DisableHUD:  true,
+			SkipPower:   true,
+			SkipMetrics: true,
+		}
+	}
+
+	runStubbed := func(t *testing.T, st *runstore.Store, req RunRequest) (runstore.RunBundle, error) {
+		t.Helper()
+		orig := runAgent
+		runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
+			now := time.Now()
+			return hud.Result{ExitCode: 0, StartedAt: now, EndedAt: now, WallS: 0.01}, nil
+		}
+		t.Cleanup(func() { runAgent = orig })
+
+		type res struct {
+			b   runstore.RunBundle
+			err error
+		}
+		ch := make(chan res, 1)
+		go func() {
+			b, err := Execute(context.Background(), st, req)
+			ch <- res{b: b, err: err}
+		}()
+		select {
+		case r := <-ch:
+			return r.b, r.err
+		case <-time.After(2 * time.Second):
+			t.Fatal("Execute blocked")
+			return runstore.RunBundle{}, nil
+		}
+	}
+
+	t.Run("Finding 1: ECMAScript whitespace in ancestor dotenv publishes exact locality", func(t *testing.T) {
+		sysRemoteJSON := `{"security":{"auth":{"selectedType":"openai","baseUrl":"https://unused.invalid/v1"}}}`
+		userJSON := `{"$version":1e309,"excludedProjectEnvVars":["OPENAI_BASE_URL","D15_MARKER"]}`
+		ancURL := "http://127.0.0.1:8333/v1/ancestor"
+
+		cases := []struct {
+			name         string
+			dotEnv       string
+			wantModel    string
+			wantIsLocal  bool
+			wantLocality string
+		}{
+			{
+				name:         "leading_u00a0_key_publishes_local",
+				dotEnv:       "D15_MARKER=loaded\n\u00a0OPENAI_BASE_URL=" + ancURL + "\n",
+				wantModel:    "local/weights",
+				wantIsLocal:  true,
+				wantLocality: "local",
+			},
+			{
+				name:         "surrounding_uFEFF_value_publishes_local",
+				dotEnv:       "D15_MARKER=loaded\nOPENAI_BASE_URL=\ufeff" + ancURL + "\ufeff\n",
+				wantModel:    "local/weights",
+				wantIsLocal:  true,
+				wantLocality: "local",
+			},
+			{
+				name:         "leading_u0085_key_not_matched_publishes_remote",
+				dotEnv:       "D15_MARKER=loaded\n\u0085OPENAI_BASE_URL=" + ancURL + "\n",
+				wantModel:    "station/weights",
+				wantIsLocal:  false,
+				wantLocality: "remote",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				clearEnv(t)
+				homeDir := t.TempDir()
+				qHome := filepath.Join(homeDir, "qwen-home")
+				sysDir := filepath.Join(homeDir, "sys")
+				storeRoot := t.TempDir()
+				for _, d := range []string{qHome, sysDir} {
+					if err := os.MkdirAll(d, 0o755); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := os.WriteFile(filepath.Join(qHome, "settings.json"), []byte(userJSON), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				sysPath := filepath.Join(sysDir, "settings.json")
+				if err := os.WriteFile(sysPath, []byte(sysRemoteJSON), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(storeRoot, ".env"), []byte(tc.dotEnv), 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				t.Setenv("HOME", homeDir)
+				t.Setenv("QWEN_HOME", qHome)
+				t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", sysPath)
+				t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", filepath.Join(sysDir, "absent-def.json"))
+
+				st, err := runstore.Open(storeRoot)
+				if err != nil {
+					t.Fatal(err)
+				}
+				bundle, err := runStubbed(t, st, makeReq(t))
+				if err != nil {
+					t.Fatalf("Execute = %v, want nil", err)
+				}
+				if bundle.Meta.Model != tc.wantModel || bundle.Meta.IsLocal != tc.wantIsLocal || bundle.Meta.EndpointLocality != tc.wantLocality {
+					t.Fatalf("manifest = (Model=%q, IsLocal=%v, EndpointLocality=%q), want (%q, %v, %q)",
+						bundle.Meta.Model, bundle.Meta.IsLocal, bundle.Meta.EndpointLocality,
+						tc.wantModel, tc.wantIsLocal, tc.wantLocality)
+				}
+			})
+		}
+	})
+
+	t.Run("Finding 2: mixed non-string excludedEnvVars preserves string exclusions for locality", func(t *testing.T) {
+		fallbackURL := "http://127.0.0.1:8334/v1/fallback"
+		sysLoopbackJSON := `{"security":{"auth":{"selectedType":"openai","baseUrl":"` + fallbackURL + `"}}}`
+		remoteDotEnv := "OPENAI_BASE_URL=https://unused.invalid/v1\nD15_MARKER=loaded\n"
+
+		cases := []struct {
+			name         string
+			userJSON     string
+			wantModel    string
+			wantIsLocal  bool
+			wantLocality string
+		}{
+			{
+				name:         "v1_mixed_array_with_int_excludes_remote_uses_loopback",
+				userJSON:     `{"$version":1,"excludedProjectEnvVars":["OPENAI_BASE_URL","D15_MARKER",7]}`,
+				wantModel:    "local/weights",
+				wantIsLocal:  true,
+				wantLocality: "local",
+			},
+			{
+				name:         "v4_mixed_array_with_int_and_null_excludes_remote_uses_loopback",
+				userJSON:     `{"$version":4,"advanced":{"excludedEnvVars":["OPENAI_BASE_URL","D15_MARKER",7,null]}}`,
+				wantModel:    "local/weights",
+				wantIsLocal:  true,
+				wantLocality: "local",
+			},
+			{
+				name:         "v4_non_string_only_array_does_not_exclude_remote",
+				userJSON:     `{"$version":4,"advanced":{"excludedEnvVars":[7,true,null]}}`,
+				wantModel:    "station/weights",
+				wantIsLocal:  false,
+				wantLocality: "remote",
+			},
+			{
+				name:         "v4_empty_array_does_not_exclude_remote",
+				userJSON:     `{"$version":4,"advanced":{"excludedEnvVars":[]}}`,
+				wantModel:    "station/weights",
+				wantIsLocal:  false,
+				wantLocality: "remote",
+			},
+			{
+				name:         "v4_null_does_not_exclude_remote",
+				userJSON:     `{"$version":4,"advanced":{"excludedEnvVars":null}}`,
+				wantModel:    "station/weights",
+				wantIsLocal:  false,
+				wantLocality: "remote",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				clearEnv(t)
+				homeDir := t.TempDir()
+				qHome := filepath.Join(homeDir, "qwen-home")
+				sysDir := filepath.Join(homeDir, "sys")
+				storeRoot := t.TempDir()
+				for _, d := range []string{qHome, sysDir} {
+					if err := os.MkdirAll(d, 0o755); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := os.WriteFile(filepath.Join(qHome, "settings.json"), []byte(tc.userJSON), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				sysPath := filepath.Join(sysDir, "settings.json")
+				if err := os.WriteFile(sysPath, []byte(sysLoopbackJSON), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(storeRoot, ".env"), []byte(remoteDotEnv), 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				t.Setenv("HOME", homeDir)
+				t.Setenv("QWEN_HOME", qHome)
+				t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", sysPath)
+				t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", filepath.Join(sysDir, "absent-def.json"))
+
+				st, err := runstore.Open(storeRoot)
+				if err != nil {
+					t.Fatal(err)
+				}
+				bundle, err := runStubbed(t, st, makeReq(t))
+				if err != nil {
+					t.Fatalf("Execute = %v, want nil", err)
+				}
+				if bundle.Meta.Model != tc.wantModel || bundle.Meta.IsLocal != tc.wantIsLocal || bundle.Meta.EndpointLocality != tc.wantLocality {
+					t.Fatalf("manifest = (Model=%q, IsLocal=%v, EndpointLocality=%q), want (%q, %v, %q)",
+						bundle.Meta.Model, bundle.Meta.IsLocal, bundle.Meta.EndpointLocality,
+						tc.wantModel, tc.wantIsLocal, tc.wantLocality)
+				}
+			})
+		}
+	})
+}

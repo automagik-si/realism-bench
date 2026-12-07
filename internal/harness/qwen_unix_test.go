@@ -4915,3 +4915,400 @@ func TestFix32QwenConvergenceSchedulerAndOverflowVersion(t *testing.T) {
 		}
 	})
 }
+
+func TestFix33QwenDotEnvWhitespaceExcludedEnvVarsAndMigrationTrim(t *testing.T) {
+	clearEnv := func(t *testing.T) {
+		t.Helper()
+		for _, k := range []string{
+			"QWEN_HOME",
+			"QWEN_RUNTIME_DIR",
+			"QWEN_CODE_SYSTEM_SETTINGS_PATH",
+			"QWEN_CODE_SYSTEM_DEFAULTS_PATH",
+			"QWEN_CODE_TRUSTED_FOLDERS_PATH",
+			"QWEN_CODE_DISABLE_SETTINGS_CACHE",
+			"OPENAI_BASE_URL",
+			"OPENAI_MODEL",
+			"OPENAI_API_KEY",
+			"D15_MARKER",
+			"DEBUG",
+			"DEBUG_MODE",
+		} {
+			t.Setenv(k, "")
+			_ = os.Unsetenv(k)
+		}
+	}
+
+	mustLoadNonBlocking := func(t *testing.T, root *os.Root, wsDir string) (QwenSettings, error) {
+		t.Helper()
+		type res struct {
+			snap QwenSettings
+			err  error
+		}
+		ch := make(chan res, 1)
+		go func() {
+			s, err := LoadEffectiveQwenSettingsInRoot(root, wsDir)
+			ch <- res{snap: s, err: err}
+		}()
+		select {
+		case r := <-ch:
+			return r.snap, r.err
+		case <-time.After(2 * time.Second):
+			t.Fatal("LoadEffectiveQwenSettingsInRoot blocked")
+			return QwenSettings{}, nil
+		}
+	}
+
+	t.Run("Finding 1: parseQwenDotEnv matches Qwen 0.29.5 ECMAScript whitespace", func(t *testing.T) {
+		cases := []struct {
+			name  string
+			input string
+			want  map[string]string
+		}{
+			{
+				name:  "leading_nbsp_before_key",
+				input: "\u00a0KEY=val\n",
+				want:  map[string]string{"KEY": "val"},
+			},
+			{
+				name:  "bom_around_unquoted_value",
+				input: "KEY=\ufeffhttp://127.0.0.1:8331/v1/ancestor\ufeff\n",
+				want:  map[string]string{"KEY": "http://127.0.0.1:8331/v1/ancestor"},
+			},
+			{
+				name:  "leading_nel_u0085_must_not_match",
+				input: "\u0085KEY=val\n",
+				want:  map[string]string{},
+			},
+			{
+				name:  "nel_u0085_around_value_must_not_trim",
+				input: "KEY=\u0085val\u0085\n",
+				want:  map[string]string{"KEY": "\u0085val\u0085"},
+			},
+			{
+				name:  "export_and_equals_with_nbsp",
+				input: "export\u00a0KEY\u00a0=\u00a0val\n",
+				want:  map[string]string{"KEY": "val"},
+			},
+			{
+				name:  "colon_separator_with_nbsp",
+				input: "KEY:\u00a0val\n",
+				want:  map[string]string{"KEY": "val"},
+			},
+			{
+				name:  "quoted_value_with_nbsp_and_comment",
+				input: "KEY=\u00a0\"quoted\"\u00a0# comment\n",
+				want:  map[string]string{"KEY": "quoted"},
+			},
+			{
+				name:  "empty_value_does_not_swallow_next_line",
+				input: "FOO=\nBAR=1\n",
+				want:  map[string]string{"FOO": "", "BAR": "1"},
+			},
+			{
+				name:  "multiline_single_double_backtick_quotes",
+				input: "SQ='a\nb'\nDQ=\"c\\nd\ne\"\nBT=`f\ng`\nNEXT=ok\n",
+				want:  map[string]string{"SQ": "a\nb", "DQ": "c\nd\ne", "BT": "f\ng", "NEXT": "ok"},
+			},
+			{
+				name:  "other_ecmascript_inline_spaces",
+				input: "\v\f\u3000K1\u2003=\u202fval1\u205f\n\ufeffK2=\u2028val2\u2029\n",
+				want:  map[string]string{"K1": "val1", "K2": "val2"},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				got := parseQwenDotEnv([]byte(tc.input))
+				if len(got) != len(tc.want) {
+					t.Fatalf("parseQwenDotEnv(%q) = %#v, want %#v", tc.input, got, tc.want)
+				}
+				for k, wv := range tc.want {
+					if gv, ok := got[k]; !ok || gv != wv {
+						t.Fatalf("parseQwenDotEnv(%q)[%q] = (%q, %v), want (%q, true)", tc.input, k, gv, ok, wv)
+					}
+				}
+			})
+		}
+
+		sysRemoteJSON := `{"security":{"auth":{"selectedType":"openai","baseUrl":"https://unused.invalid/v1"}}}`
+		userJSON := `{"$version":1e309,"excludedProjectEnvVars":["OPENAI_BASE_URL","D15_MARKER"]}`
+		ancURL := "http://127.0.0.1:8331/v1/ancestor"
+
+		e2eCases := []struct {
+			name   string
+			dotEnv string
+			wantEP string
+		}{
+			{
+				name:   "ancestor_leading_nbsp_selects_loopback",
+				dotEnv: "D15_MARKER=loaded\n\u00a0OPENAI_BASE_URL=" + ancURL + "\n",
+				wantEP: ancURL,
+			},
+			{
+				name:   "ancestor_bom_wrapped_value_selects_loopback",
+				dotEnv: "D15_MARKER=loaded\nOPENAI_BASE_URL=\ufeff" + ancURL + "\ufeff\n",
+				wantEP: ancURL,
+			},
+			{
+				name:   "ancestor_leading_u0085_falls_back_to_remote",
+				dotEnv: "D15_MARKER=loaded\n\u0085OPENAI_BASE_URL=" + ancURL + "\n",
+				wantEP: "https://unused.invalid/v1",
+			},
+		}
+
+		for _, tc := range e2eCases {
+			t.Run(tc.name, func(t *testing.T) {
+				clearEnv(t)
+				homeDir := t.TempDir()
+				qHome := filepath.Join(homeDir, "qwen-home")
+				sysDir := filepath.Join(homeDir, "sys")
+				storeDir := t.TempDir()
+				wsDir := filepath.Join(storeDir, ".staging", "alpha", "run-1", "workspace")
+				for _, d := range []string{qHome, sysDir, wsDir} {
+					if err := os.MkdirAll(d, 0o755); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := os.WriteFile(filepath.Join(qHome, "settings.json"), []byte(userJSON), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				sysPath := filepath.Join(sysDir, "settings.json")
+				if err := os.WriteFile(sysPath, []byte(sysRemoteJSON), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(storeDir, ".env"), []byte(tc.dotEnv), 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				t.Setenv("HOME", homeDir)
+				t.Setenv("QWEN_HOME", qHome)
+				t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", sysPath)
+				t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", filepath.Join(sysDir, "absent-def.json"))
+
+				root, err := os.OpenRoot(wsDir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = root.Close() })
+
+				snap, lerr := mustLoadNonBlocking(t, root, wsDir)
+				if lerr != nil || snap.LoadErr != nil || snap.BlockingIOErr != nil {
+					t.Fatalf("load = (err=%v, LoadErr=%v, BlockingIOErr=%v), want nil", lerr, snap.LoadErr, snap.BlockingIOErr)
+				}
+				_, _, ep, ok := ResolveQwenActiveEndpoint("station/weights", snap)
+				if !ok || ep != tc.wantEP {
+					t.Fatalf("ResolveQwenActiveEndpoint = (ep=%q, ok=%v), want (%q, true)", ep, ok, tc.wantEP)
+				}
+			})
+		}
+	})
+
+	t.Run("Finding 2: advanced.excludedEnvVars preserves string members alongside non-strings", func(t *testing.T) {
+		decodeCases := []struct {
+			name    string
+			rawJSON string
+			wantNil bool
+			want    []string
+		}{
+			{
+				name:    "mixed_strings_and_non_strings",
+				rawJSON: `{"advanced":{"excludedEnvVars":["OPENAI_BASE_URL","D15_MARKER",7,null,true,{},[]]}}`,
+				wantNil: false,
+				want:    []string{"OPENAI_BASE_URL", "D15_MARKER"},
+			},
+			{
+				name:    "non_string_only_array_is_non_nil_empty",
+				rawJSON: `{"advanced":{"excludedEnvVars":[7,true,null]}}`,
+				wantNil: false,
+				want:    []string{},
+			},
+			{
+				name:    "empty_array_is_non_nil_empty",
+				rawJSON: `{"advanced":{"excludedEnvVars":[]}}`,
+				wantNil: false,
+				want:    []string{},
+			},
+			{
+				name:    "null_remains_nil",
+				rawJSON: `{"advanced":{"excludedEnvVars":null}}`,
+				wantNil: true,
+			},
+			{
+				name:    "absent_remains_nil",
+				rawJSON: `{"advanced":{}}`,
+				wantNil: true,
+			},
+			{
+				name:    "non_array_remains_nil",
+				rawJSON: `{"advanced":{"excludedEnvVars":7}}`,
+				wantNil: true,
+			},
+		}
+
+		for _, tc := range decodeCases {
+			t.Run("decode_"+tc.name, func(t *testing.T) {
+				var s QwenSettings
+				if err := json.Unmarshal([]byte(tc.rawJSON), &s); err != nil {
+					t.Fatalf("Unmarshal(%s): %v", tc.rawJSON, err)
+				}
+				if tc.wantNil {
+					if s.Advanced.ExcludedEnvVars != nil {
+						t.Fatalf("ExcludedEnvVars = %#v, want nil", s.Advanced.ExcludedEnvVars)
+					}
+					return
+				}
+				if s.Advanced.ExcludedEnvVars == nil {
+					t.Fatalf("ExcludedEnvVars = nil, want non-nil %#v", tc.want)
+				}
+				if len(s.Advanced.ExcludedEnvVars) != len(tc.want) {
+					t.Fatalf("ExcludedEnvVars = %#v, want %#v", s.Advanced.ExcludedEnvVars, tc.want)
+				}
+				for i, w := range tc.want {
+					if s.Advanced.ExcludedEnvVars[i] != w {
+						t.Fatalf("ExcludedEnvVars[%d] = %q, want %q", i, s.Advanced.ExcludedEnvVars[i], w)
+					}
+				}
+			})
+		}
+
+		fallbackURL := "http://127.0.0.1:8332/v1/fallback"
+		remoteURL := "https://unused.invalid/v1"
+		sysLoopbackJSON := `{"security":{"auth":{"selectedType":"openai","baseUrl":"` + fallbackURL + `"}}}`
+
+		e2eCases := []struct {
+			name        string
+			userJSON    string
+			wantEP      string
+			wantDebugOK bool
+			wantMarker  bool
+		}{
+			{
+				name:        "v1_mixed_excludes_openai_and_marker_allows_debug",
+				userJSON:    `{"$version":1,"excludedProjectEnvVars":["OPENAI_BASE_URL","D15_MARKER",7]}`,
+				wantEP:      fallbackURL,
+				wantDebugOK: true,
+				wantMarker:  false,
+			},
+			{
+				name:        "v4_non_string_only_overrides_defaults_allows_debug_and_remote",
+				userJSON:    `{"$version":4,"advanced":{"excludedEnvVars":[7,true,null]}}`,
+				wantEP:      remoteURL,
+				wantDebugOK: true,
+				wantMarker:  true,
+			},
+			{
+				name:        "v4_empty_array_overrides_defaults_allows_debug_and_remote",
+				userJSON:    `{"$version":4,"advanced":{"excludedEnvVars":[]}}`,
+				wantEP:      remoteURL,
+				wantDebugOK: true,
+				wantMarker:  true,
+			},
+			{
+				name:        "v4_null_uses_defaults_excludes_debug_allows_remote",
+				userJSON:    `{"$version":4,"advanced":{"excludedEnvVars":null}}`,
+				wantEP:      remoteURL,
+				wantDebugOK: false,
+				wantMarker:  true,
+			},
+			{
+				name:        "v4_absent_uses_defaults_excludes_debug_allows_remote",
+				userJSON:    `{"$version":4}`,
+				wantEP:      remoteURL,
+				wantDebugOK: false,
+				wantMarker:  true,
+			},
+		}
+
+		for _, tc := range e2eCases {
+			t.Run("e2e_"+tc.name, func(t *testing.T) {
+				clearEnv(t)
+				homeDir := t.TempDir()
+				qHome := filepath.Join(homeDir, "qwen-home")
+				sysDir := filepath.Join(homeDir, "sys")
+				storeDir := t.TempDir()
+				wsDir := filepath.Join(storeDir, ".staging", "alpha", "run-1", "workspace")
+				for _, d := range []string{qHome, sysDir, wsDir} {
+					if err := os.MkdirAll(d, 0o755); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := os.WriteFile(filepath.Join(qHome, "settings.json"), []byte(tc.userJSON), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				sysPath := filepath.Join(sysDir, "settings.json")
+				if err := os.WriteFile(sysPath, []byte(sysLoopbackJSON), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				dotEnv := "OPENAI_BASE_URL=" + remoteURL + "\nD15_MARKER=loaded\nDEBUG=from_env\n"
+				if err := os.WriteFile(filepath.Join(storeDir, ".env"), []byte(dotEnv), 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				t.Setenv("HOME", homeDir)
+				t.Setenv("QWEN_HOME", qHome)
+				t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", sysPath)
+				t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", filepath.Join(sysDir, "absent-def.json"))
+
+				root, err := os.OpenRoot(wsDir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = root.Close() })
+
+				snap, lerr := mustLoadNonBlocking(t, root, wsDir)
+				if lerr != nil || snap.LoadErr != nil || snap.BlockingIOErr != nil {
+					t.Fatalf("load = (err=%v, LoadErr=%v, BlockingIOErr=%v), want nil", lerr, snap.LoadErr, snap.BlockingIOErr)
+				}
+				_, _, ep, ok := ResolveQwenActiveEndpoint("station/weights", snap)
+				if !ok || ep != tc.wantEP {
+					t.Fatalf("ResolveQwenActiveEndpoint = (ep=%q, ok=%v), want (%q, true)", ep, ok, tc.wantEP)
+				}
+				_, gotDebug := snap.lookupEnv("DEBUG")
+				if gotDebug != tc.wantDebugOK {
+					t.Fatalf("lookupEnv(DEBUG) ok = %v, want %v", gotDebug, tc.wantDebugOK)
+				}
+				_, gotMarker := snap.lookupEnv("D15_MARKER")
+				if gotMarker != tc.wantMarker {
+					t.Fatalf("lookupEnv(D15_MARKER) ok = %v, want %v", gotMarker, tc.wantMarker)
+				}
+			})
+		}
+	})
+
+	t.Run("Finding 3: V2->V3 and V3->V4 string migrations use trimECMAScriptSpace", func(t *testing.T) {
+		t.Run("uFEFF_trimmed_like_JS", func(t *testing.T) {
+			raw := "{\"$version\":2,\"general\":{\"disableAutoUpdate\":\"\ufefftrue\ufeff\",\"gitCoAuthor\":\"\ufeffyes\ufeff\"}}"
+			obj, err := parseOrderedJSONObject([]byte(raw))
+			if err != nil {
+				t.Fatal(err)
+			}
+			migrated := migrateQwenSettingsLayerInMemory(obj)
+			autoUpdate, okAU := getOrderedJSONNestedProperty(migrated, "general.enableAutoUpdate")
+			if !okAU || autoUpdate != false {
+				t.Fatalf("general.enableAutoUpdate = (%v, %v), want (false, true)", autoUpdate, okAU)
+			}
+			commit, okC := getOrderedJSONNestedProperty(migrated, "general.gitCoAuthor.commit")
+			pr, okP := getOrderedJSONNestedProperty(migrated, "general.gitCoAuthor.pr")
+			if !okC || commit != true || !okP || pr != true {
+				t.Fatalf("general.gitCoAuthor = (commit=%v/%v, pr=%v/%v), want (true, true)", commit, okC, pr, okP)
+			}
+		})
+
+		t.Run("u0085_not_trimmed_like_JS", func(t *testing.T) {
+			raw := "{\"$version\":2,\"general\":{\"disableAutoUpdate\":\"\u0085true\u0085\",\"gitCoAuthor\":\"\u0085yes\u0085\"}}"
+			obj, err := parseOrderedJSONObject([]byte(raw))
+			if err != nil {
+				t.Fatal(err)
+			}
+			migrated := migrateQwenSettingsLayerInMemory(obj)
+			if v, okAU := getOrderedJSONNestedProperty(migrated, "general.enableAutoUpdate"); okAU {
+				t.Fatalf("general.enableAutoUpdate = (%v, true), want absent", v)
+			}
+			commit, okC := getOrderedJSONNestedProperty(migrated, "general.gitCoAuthor.commit")
+			pr, okP := getOrderedJSONNestedProperty(migrated, "general.gitCoAuthor.pr")
+			if !okC || commit != false || !okP || pr != false {
+				t.Fatalf("general.gitCoAuthor = (commit=%v/%v, pr=%v/%v), want (false, false)", commit, okC, pr, okP)
+			}
+		})
+	})
+}

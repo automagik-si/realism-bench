@@ -27,14 +27,24 @@ import (
 const (
 	maxQwenSettingsFileBytes = 4 << 20 // 4 MiB cap for Qwen settings.json and trustedFolders.json reads
 	maxQwenEnvFileBytes      = 1 << 20 // 1 MiB cap for Qwen .env reads
+
+	// qwenECMAScriptInlineWS matches exact ECMA-262 WhiteSpace/LineTerminator minus \r and \n
+	// (including U+00A0, U+FEFF, \v, \f, all Unicode Zs, U+2028, U+2029, and excluding U+0085).
+	qwenECMAScriptInlineWS = `[\t\v\f \x{00A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}\x{FEFF}]`
 )
 
 var (
 	qwenEnvVarPattern = regexp.MustCompile(`\$(?:(\w+)|\{([^}]+)\})`)
 
 	// qwenDotEnvLinePattern matches Qwen 0.29.5 bundled dotenv.parse LINE grammar
-	// (single/double/backtick quotes including multiline, export prefix, '=' or ': ', and '#' comments).
-	qwenDotEnvLinePattern = regexp.MustCompile(`(?m)^[ \t]*(?:export[ \t]+)?([\w.-]+)(?:[ \t]*=[ \t]*?|:[ \t]+)([ \t]*'(?:\\'|[^'])*'|[ \t]*"(?:\\"|[^"])*"|[ \t]*` + "`" + `(?:\\` + "`" + `|[^` + "`" + `])*` + "`" + `|[^#\r\n]+)?[ \t]*(?:#.*)?$`)
+	// (single/double/backtick quotes including multiline, export prefix, '=' or ': ', and '#' comments),
+	// using exact ECMA-262 inline whitespace (matching JS \s minus \r/\n).
+	qwenDotEnvLinePattern = regexp.MustCompile(
+		`(?m)^` + qwenECMAScriptInlineWS + `*(?:export` + qwenECMAScriptInlineWS + `+)?([\w.-]+)` +
+			`(?:` + qwenECMAScriptInlineWS + `*=` + qwenECMAScriptInlineWS + `*?|:` + qwenECMAScriptInlineWS + `+?` + `)` +
+			`(` + qwenECMAScriptInlineWS + `*'(?:\\'|[^'])*'|` + qwenECMAScriptInlineWS + `*"(?:\\"|[^"])*"|` + qwenECMAScriptInlineWS + `*` + "`" + `(?:\\` + "`" + `|[^` + "`" + `])*` + "`" + `|[^#\r\n]+)?` +
+			qwenECMAScriptInlineWS + `*(?:#.*)?$`,
+	)
 
 	// Protected environment variables that Qwen 0.29.5 never interpolates from settings.json
 	// and that must never be sourced from .env files.
@@ -629,8 +639,14 @@ func (s *QwenSettings) UnmarshalJSON(data []byte) error {
 				s.Advanced.RuntimeOutputDir, _, _ = decodeOptionalJSONString(v)
 			}
 			if v, exists := advObj["excludedEnvVars"]; exists && len(v) > 0 {
-				var excl []string
-				if json.Unmarshal(v, &excl) == nil {
+				var rawItems []json.RawMessage
+				if json.Unmarshal(v, &rawItems) == nil && rawItems != nil {
+					excl := make([]string, 0, len(rawItems))
+					for _, item := range rawItems {
+						if str, _, okStr := decodeOptionalJSONString(item); okStr {
+							excl = append(excl, str)
+						}
+					}
 					s.Advanced.ExcludedEnvVars = excl
 				}
 			}
@@ -1540,7 +1556,7 @@ func normalizeQwenDisableValue(val any, present bool) (isPresent bool, isValid b
 	case bool:
 		return true, true, x
 	case string:
-		switch strings.ToLower(strings.TrimSpace(x)) {
+		switch strings.ToLower(trimECMAScriptSpace(x)) {
 		case "true":
 			return true, true, true
 		case "false":
@@ -1644,7 +1660,7 @@ func migrateQwenV3ToV4(source *orderedJSONObj) *orderedJSONObj {
 		case bool:
 			setOrderedJSONNestedPropertySafe(result, qwenGitCoAuthorPath, newQwenGitCoAuthorObj(x, x))
 		case string:
-			switch strings.ToLower(strings.TrimSpace(x)) {
+			switch strings.ToLower(trimECMAScriptSpace(x)) {
 			case "true", "yes", "on", "1", "enabled":
 				setOrderedJSONNestedPropertySafe(result, qwenGitCoAuthorPath, newQwenGitCoAuthorObj(true, true))
 			case "false", "no", "off", "0", "disabled", "":
@@ -2067,7 +2083,7 @@ func parseQwenDotEnv(raw []byte) map[string]string {
 			continue
 		}
 		key := m[1]
-		val := strings.TrimSpace(m[2])
+		val := trimECMAScriptSpace(m[2])
 		if len(val) >= 2 && (val[0] == '\'' || val[0] == '"' || val[0] == '`') && val[len(val)-1] == val[0] {
 			quote := val[0]
 			val = val[1 : len(val)-1]
@@ -5582,6 +5598,13 @@ func isECMAScriptWhiteSpace(r rune) bool {
 		return true
 	}
 	return unicode.Is(unicode.Zs, r)
+}
+
+// trimECMAScriptSpace strips leading and trailing ECMA-262 WhiteSpace/LineTerminator
+// characters (matching JavaScript String.prototype.trim(): includes U+FEFF and all
+// Unicode Zs, excludes U+0085).
+func trimECMAScriptSpace(s string) string {
+	return strings.TrimFunc(s, isECMAScriptWhiteSpace)
 }
 
 // isQwenStringPresent matches Qwen Code 0.29.5's isValuePresent(value) helper
