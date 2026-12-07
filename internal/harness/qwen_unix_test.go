@@ -1039,15 +1039,31 @@ func TestFix18HarnessPIDUUIDv4PinnedAbsenceTrustAndBounceBackUnix(t *testing.T) 
 			t.Fatalf("decoy defaults leaked: RuntimeOutputDir=%q, want empty", snap.Advanced.RuntimeOutputDir)
 		}
 
-		// Non-directory parent inside pinned root must also never fall back to decoy dir.
+		// Non-directory parent inside pinned root must also never fall back to decoy dir,
+		// and for operator settings paths it propagates ENOTDIR via LoadErr (matching Qwen 0.29.5 exit 52).
 		t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", "./notadir/sys.json")
 		snap2, err := LoadEffectiveQwenSettingsInRoot(wsRoot, wsPath)
-		if err != nil {
-			t.Fatalf("LoadEffectiveQwenSettingsInRoot(notadir local override): %v", err)
+		if err == nil || !isOperatorNotDirErr(err) || snap2.LoadErr == nil {
+			t.Fatalf("LoadEffectiveQwenSettingsInRoot(notadir local override) = (err=%v, LoadErr=%v), want ENOTDIR LoadErr", err, snap2.LoadErr)
+		}
+		if snap2.WorkspaceDiscoveryErr != nil {
+			t.Fatalf("notadir operator override set WorkspaceDiscoveryErr=%v, want nil", snap2.WorkspaceDiscoveryErr)
 		}
 		_, mid2, baseURL2, ok2 := ResolveQwenActiveEndpoint("", snap2)
-		if !ok2 || mid2 != "m-user" || baseURL2 != "http://127.0.0.1:8123/v1" {
-			t.Fatalf("notadir parent leaked decoy: got (%q, %q, %v), want (m-user, http://127.0.0.1:8123/v1, true)", mid2, baseURL2, ok2)
+		if ok2 || mid2 != "" || baseURL2 != "" {
+			t.Fatalf("notadir parent leaked endpoint: got (%q, %q, %v), want empty/false", mid2, baseURL2, ok2)
+		}
+
+		// Non-operator trustedFolders override with non-directory parent still treats as absent and never leaks decoy trust.
+		t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", "./missing/sys.json")
+		t.Setenv("QWEN_CODE_TRUSTED_FOLDERS_PATH", "./notadir/trust.json")
+		snap3, err := LoadEffectiveQwenSettingsInRoot(wsRoot, wsPath)
+		if err != nil {
+			t.Fatalf("LoadEffectiveQwenSettingsInRoot(notadir trustedFolders override): %v", err)
+		}
+		_, mid3, baseURL3, ok3 := ResolveQwenActiveEndpoint("", snap3)
+		if !ok3 || mid3 != "m-user" || baseURL3 != "http://127.0.0.1:8123/v1" {
+			t.Fatalf("notadir trustedFolders override got (%q, %q, %v), want (m-user, http://127.0.0.1:8123/v1, true)", mid3, baseURL3, ok3)
 		}
 	})
 
@@ -2743,5 +2759,307 @@ func TestFix25OperatorSettingsLoadErrAndWorkspaceRecovery(t *testing.T) {
 		if _, model, ep, ok := ResolveQwenActiveEndpoint("station/weights", snap); !ok || model != "station/weights" || ep != "http://127.0.0.1:8241/v1" {
 			t.Fatalf("workspace malformed recovery resolved = (%q, %q, %v), want loopback", model, ep, ok)
 		}
+	})
+}
+
+func TestFix26OperatorExecutionSandboxAndENOTDIR(t *testing.T) {
+	clearEnv := func(t *testing.T) {
+		t.Helper()
+		for _, k := range []string{
+			"QWEN_HOME", "QWEN_RUNTIME_DIR", "QWEN_CODE_SYSTEM_SETTINGS_PATH",
+			"QWEN_CODE_SYSTEM_DEFAULTS_PATH", "QWEN_CODE_TRUSTED_FOLDERS_PATH",
+			"OPENAI_BASE_URL", "OPENAI_MODEL", "QWEN_MODEL", "QWEN_AUTH_TYPE",
+			"FS_MODE", "NET_MODE",
+		} {
+			t.Setenv(k, "")
+			_ = os.Unsetenv(k)
+		}
+	}
+
+	loopbackJSON := `{"security":{"auth":{"selectedType":"openai"}},"model":{"name":"station/weights"},"modelProviders":{"openai":[{"id":"station/weights","baseUrl":"http://127.0.0.1:8242/v1"}]}}`
+
+	t.Run("Finding 1: invalid operator tools.executionSandbox fails via LoadErr across all 3 scopes before merge or env interpolation", func(t *testing.T) {
+		invalidPolicies := []struct {
+			name string
+			body string
+		}{
+			{name: "missing_network", body: `{"tools":{"executionSandbox":{"filesystem":"read-only"}}}`},
+			{name: "missing_filesystem", body: `{"tools":{"executionSandbox":{"network":"closed"}}}`},
+			{name: "unknown_field", body: `{"tools":{"executionSandbox":{"filesystem":"read-only","network":"closed","extra":true}}}`},
+			{name: "invalid_backend", body: `{"tools":{"executionSandbox":{"filesystem":"read-only","network":"closed","backend":"docker"}}}`},
+			{name: "null_backend", body: `{"tools":{"executionSandbox":{"filesystem":"read-only","network":"closed","backend":null}}}`},
+			{name: "null_policy", body: `{"tools":{"executionSandbox":null}}`},
+			{name: "array_policy", body: `{"tools":{"executionSandbox":[]}}`},
+			{name: "env_var_literal_not_interpolated", body: `{"tools":{"executionSandbox":{"filesystem":"$FS_MODE","network":"$NET_MODE"}}}`},
+		}
+		scopes := []struct {
+			scope          string
+			workspaceLocal bool
+		}{
+			{scope: "systemDefaults", workspaceLocal: false},
+			{scope: "systemDefaults", workspaceLocal: true},
+			{scope: "user", workspaceLocal: false},
+			{scope: "user", workspaceLocal: true},
+			{scope: "system", workspaceLocal: false},
+			{scope: "system", workspaceLocal: true},
+		}
+
+		for _, sc := range scopes {
+			for _, pol := range invalidPolicies {
+				name := sc.scope
+				if sc.workspaceLocal {
+					name += "_local_" + pol.name
+				} else {
+					name += "_ext_" + pol.name
+				}
+				t.Run(name, func(t *testing.T) {
+					clearEnv(t)
+					t.Setenv("FS_MODE", "read-only")
+					t.Setenv("NET_MODE", "closed")
+					extDir := t.TempDir()
+					wsDir := t.TempDir()
+					t.Setenv("HOME", extDir)
+
+					extUserDir := filepath.Join(extDir, "user-home")
+					extSysDir := filepath.Join(extDir, "sys")
+					for _, d := range []string{extUserDir, extSysDir, filepath.Join(wsDir, "ws-user"), filepath.Join(wsDir, "ws-sys")} {
+						if err := os.MkdirAll(d, 0o755); err != nil {
+							t.Fatal(err)
+						}
+					}
+					extSysPath := filepath.Join(extSysDir, "settings.json")
+					extDefPath := filepath.Join(extSysDir, "system-defaults.json")
+					t.Setenv("QWEN_HOME", extUserDir)
+					t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", extSysPath)
+					t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", extDefPath)
+
+					switch sc.scope {
+					case "systemDefaults":
+						target := extDefPath
+						if sc.workspaceLocal {
+							t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", "./ws-sys/system-defaults.json")
+							target = filepath.Join(wsDir, "ws-sys", "system-defaults.json")
+						}
+						if err := os.WriteFile(target, []byte(pol.body), 0o600); err != nil {
+							t.Fatal(err)
+						}
+						if err := os.WriteFile(filepath.Join(extUserDir, "settings.json"), []byte(loopbackJSON), 0o600); err != nil {
+							t.Fatal(err)
+						}
+					case "user":
+						target := filepath.Join(extUserDir, "settings.json")
+						if sc.workspaceLocal {
+							t.Setenv("QWEN_HOME", "./ws-user")
+							target = filepath.Join(wsDir, "ws-user", "settings.json")
+						}
+						if err := os.WriteFile(target, []byte(pol.body), 0o600); err != nil {
+							t.Fatal(err)
+						}
+						if err := os.WriteFile(extSysPath, []byte(loopbackJSON), 0o600); err != nil {
+							t.Fatal(err)
+						}
+					case "system":
+						target := extSysPath
+						if sc.workspaceLocal {
+							t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", "./ws-sys/settings.json")
+							target = filepath.Join(wsDir, "ws-sys", "settings.json")
+						}
+						if err := os.WriteFile(target, []byte(pol.body), 0o600); err != nil {
+							t.Fatal(err)
+						}
+						if err := os.WriteFile(filepath.Join(extUserDir, "settings.json"), []byte(loopbackJSON), 0o600); err != nil {
+							t.Fatal(err)
+						}
+					}
+
+					root, err := os.OpenRoot(wsDir)
+					if err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(func() { _ = root.Close() })
+
+					snap, err := LoadEffectiveQwenSettingsInRoot(root, wsDir)
+					if err == nil || snap.LoadErr == nil {
+						t.Fatalf("%s: LoadEffectiveQwenSettingsInRoot = (err=%v, LoadErr=%v), want both non-nil", name, err, snap.LoadErr)
+					}
+					if snap.WorkspaceDiscoveryErr != nil {
+						t.Fatalf("%s: WorkspaceDiscoveryErr = %v, want nil", name, snap.WorkspaceDiscoveryErr)
+					}
+					if auth, model, ep, ok := ResolveQwenActiveEndpoint("station/weights", snap); ok || auth != "" || model != "" || ep != "" {
+						t.Fatalf("%s: ResolveQwenActiveEndpoint = (%q, %q, %q, %v), want empty/false", name, auth, model, ep, ok)
+					}
+				})
+			}
+		}
+
+		t.Run("valid_operator_policy_and_invalid_workspace_policy_both_succeed", func(t *testing.T) {
+			clearEnv(t)
+			extDir := t.TempDir()
+			wsDir := t.TempDir()
+			t.Setenv("HOME", extDir)
+			userDir := filepath.Join(extDir, "user-home")
+			sysDir := filepath.Join(extDir, "sys")
+			for _, d := range []string{userDir, sysDir, filepath.Join(wsDir, ".qwen")} {
+				if err := os.MkdirAll(d, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			t.Setenv("QWEN_HOME", userDir)
+			t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", filepath.Join(sysDir, "settings.json"))
+			t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", filepath.Join(sysDir, "system-defaults.json"))
+
+			if err := os.WriteFile(filepath.Join(sysDir, "system-defaults.json"), []byte(`{"tools":{"executionSandbox":{"filesystem":"read-only","network":"closed","backend":"auto"}}}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(userDir, "settings.json"), []byte(loopbackJSON), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			// Workspace scope is NOT validated by selectOperatorExecutionSandbox.
+			if err := os.WriteFile(filepath.Join(wsDir, ".qwen", "settings.json"), []byte(`{"tools":{"executionSandbox":{"filesystem":"read-only"}}}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			root, err := os.OpenRoot(wsDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = root.Close() })
+
+			snap, err := LoadEffectiveQwenSettingsInRoot(root, wsDir)
+			if err != nil || snap.LoadErr != nil || snap.WorkspaceDiscoveryErr != nil {
+				t.Fatalf("valid policy load = (err=%v, LoadErr=%v, discErr=%v), want all nil", err, snap.LoadErr, snap.WorkspaceDiscoveryErr)
+			}
+			if _, model, ep, ok := ResolveQwenActiveEndpoint("station/weights", snap); !ok || model != "station/weights" || ep != "http://127.0.0.1:8242/v1" {
+				t.Fatalf("ResolveQwenActiveEndpoint = (%q, %q, %v), want loopback", model, ep, ok)
+			}
+		})
+	})
+
+	t.Run("Finding 2: preserve ENOTDIR vs ENOENT on workspace-local, home, and external operator settings paths", func(t *testing.T) {
+		enotdirCases := []struct {
+			name   string
+			setup  func(t *testing.T, extDir, wsDir string)
+		}{
+			{
+				name: "workspace_local_system_settings_enotdir",
+				setup: func(t *testing.T, extDir, wsDir string) {
+					t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", "./operator/settings.json")
+					t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", filepath.Join(extDir, "missing-def.json"))
+					t.Setenv("QWEN_HOME", filepath.Join(extDir, "valid-user"))
+				},
+			},
+			{
+				name: "workspace_local_system_defaults_enotdir",
+				setup: func(t *testing.T, extDir, wsDir string) {
+					t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", filepath.Join(extDir, "missing-sys.json"))
+					t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", "./operator/settings.json")
+					t.Setenv("QWEN_HOME", filepath.Join(extDir, "valid-user"))
+				},
+			},
+			{
+				name: "workspace_local_qwen_home_enotdir",
+				setup: func(t *testing.T, extDir, wsDir string) {
+					t.Setenv("QWEN_HOME", "./operator")
+					t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", filepath.Join(extDir, "valid-sys", "settings.json"))
+					t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", filepath.Join(extDir, "missing-def.json"))
+				},
+			},
+			{
+				name: "workspace_local_qwen_home_nested_enotdir",
+				setup: func(t *testing.T, extDir, wsDir string) {
+					t.Setenv("QWEN_HOME", "./operator/sub")
+					t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", filepath.Join(extDir, "valid-sys", "settings.json"))
+					t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", filepath.Join(extDir, "missing-def.json"))
+				},
+			},
+			{
+				name: "external_system_settings_enotdir",
+				setup: func(t *testing.T, extDir, wsDir string) {
+					t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", filepath.Join(extDir, "ext-operator", "settings.json"))
+					t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", filepath.Join(extDir, "missing-def.json"))
+					t.Setenv("QWEN_HOME", filepath.Join(extDir, "valid-user"))
+				},
+			},
+		}
+
+		for _, tc := range enotdirCases {
+			t.Run(tc.name, func(t *testing.T) {
+				clearEnv(t)
+				extDir := t.TempDir()
+				wsDir := t.TempDir()
+				t.Setenv("HOME", extDir)
+				for _, d := range []string{filepath.Join(extDir, "valid-user"), filepath.Join(extDir, "valid-sys")} {
+					if err := os.MkdirAll(d, 0o755); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := os.WriteFile(filepath.Join(extDir, "valid-user", "settings.json"), []byte(loopbackJSON), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(extDir, "valid-sys", "settings.json"), []byte(loopbackJSON), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(wsDir, "operator"), []byte("not-a-dir\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(extDir, "ext-operator"), []byte("not-a-dir\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+
+				tc.setup(t, extDir, wsDir)
+
+				root, err := os.OpenRoot(wsDir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = root.Close() })
+
+				// Discovery must NOT treat ENOTDIR on operator paths as a fatal pre-run discovery error.
+				if _, derr := DiscoverWorkspaceLocalQwenConfigInRoot(root, wsDir); derr != nil {
+					t.Fatalf("%s: DiscoverWorkspaceLocalQwenConfigInRoot = %v, want nil", tc.name, derr)
+				}
+
+				snap, err := LoadEffectiveQwenSettingsInRoot(root, wsDir)
+				if err == nil || snap.LoadErr == nil {
+					t.Fatalf("%s: LoadEffectiveQwenSettingsInRoot = (err=%v, LoadErr=%v), want both non-nil", tc.name, err, snap.LoadErr)
+				}
+				if snap.WorkspaceDiscoveryErr != nil {
+					t.Fatalf("%s: WorkspaceDiscoveryErr = %v, want nil (so lmark run still executes child and records exit 52)", tc.name, snap.WorkspaceDiscoveryErr)
+				}
+				if auth, model, ep, ok := ResolveQwenActiveEndpoint("station/weights", snap); ok || auth != "" || model != "" || ep != "" {
+					t.Fatalf("%s: ResolveQwenActiveEndpoint = (%q, %q, %q, %v), want empty/false", tc.name, auth, model, ep, ok)
+				}
+			})
+		}
+
+		t.Run("genuine_enoent_missing_operator_paths_remain_optional", func(t *testing.T) {
+			clearEnv(t)
+			extDir := t.TempDir()
+			wsDir := t.TempDir()
+			t.Setenv("HOME", extDir)
+			if err := os.MkdirAll(filepath.Join(extDir, "valid-sys"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(extDir, "valid-sys", "settings.json"), []byte(loopbackJSON), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("QWEN_HOME", "./missing")
+			t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", filepath.Join(extDir, "valid-sys", "settings.json"))
+			t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", "./missing/defaults.json")
+
+			root, err := os.OpenRoot(wsDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = root.Close() })
+
+			snap, err := LoadEffectiveQwenSettingsInRoot(root, wsDir)
+			if err != nil || snap.LoadErr != nil || snap.WorkspaceDiscoveryErr != nil {
+				t.Fatalf("genuine ENOENT load = (err=%v, LoadErr=%v, discErr=%v), want all nil", err, snap.LoadErr, snap.WorkspaceDiscoveryErr)
+			}
+			if _, model, ep, ok := ResolveQwenActiveEndpoint("station/weights", snap); !ok || model != "station/weights" || ep != "http://127.0.0.1:8242/v1" {
+				t.Fatalf("genuine ENOENT resolved = (%q, %q, %v), want loopback", model, ep, ok)
+			}
+		})
 	})
 }

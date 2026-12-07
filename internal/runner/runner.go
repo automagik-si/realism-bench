@@ -1849,6 +1849,43 @@ func isGitAttrBlank(b byte) bool {
 	return b == ' ' || b == '\t' || b == '\r'
 }
 
+// skipGitCQuotedPattern attempts to advance past a Git C-quoted pattern starting at s[0] == '"',
+// matching Git 2.53.0 quote.c unquote_c_style. On a valid C-quoted literal it returns the byte
+// offset immediately after the closing '"' (preserving any adjacent non-blank attribute tokens
+// such as `"a b"extra nested-id`) and true. On an unclosed quote or invalid escape sequence it
+// returns (0, false) so parseGitAttributesLine falls back to unquoted BLANK-delimited scanning.
+func skipGitCQuotedPattern(s string) (int, bool) {
+	if len(s) == 0 || s[0] != '"' {
+		return 0, false
+	}
+	i := 1
+	for i < len(s) {
+		switch s[i] {
+		case '"':
+			return i + 1, true
+		case '\\':
+			i++
+			if i >= len(s) {
+				return 0, false
+			}
+			switch s[i] {
+			case 'a', 'b', 'f', 'n', 'r', 't', 'v', '\\', '"':
+				i++
+			case '0', '1', '2', '3':
+				if i+2 >= len(s) || s[i+1] < '0' || s[i+1] > '7' || s[i+2] < '0' || s[i+2] > '7' {
+					return 0, false
+				}
+				i += 3
+			default:
+				return 0, false
+			}
+		default:
+			i++
+		}
+	}
+	return 0, false
+}
+
 // parseGitAttributesLine extracts valid custom (non-built-in) Git attribute names
 // from a single .gitattributes line, matching Git 2.53.0 attr.c tokenization.
 func parseGitAttributesLine(line string, out map[string]struct{}) {
@@ -1860,27 +1897,19 @@ func parseGitAttributesLine(line string, out map[string]struct{}) {
 	if i >= len(line) || line[i] == '#' {
 		return
 	}
-	// Skip the first field ([attr]<macro>, C-quoted pattern, or unquoted pattern).
+	// Skip the first field ([attr]<macro>, C-quoted pattern with unquoted fallback, or unquoted pattern).
 	switch {
 	case strings.HasPrefix(line[i:], "[attr]"):
 		for i < len(line) && !isGitAttrBlank(line[i]) {
 			i++
 		}
 	case line[i] == '"':
-		i++
-		for i < len(line) {
-			if line[i] == '\\' {
-				i += 2
-				continue
-			}
-			if line[i] == '"' {
+		if adv, ok := skipGitCQuotedPattern(line[i:]); ok {
+			i += adv
+		} else {
+			for i < len(line) && !isGitAttrBlank(line[i]) {
 				i++
-				break
 			}
-			i++
-		}
-		for i < len(line) && !isGitAttrBlank(line[i]) {
-			i++
 		}
 	default:
 		for i < len(line) && !isGitAttrBlank(line[i]) {
@@ -2010,18 +2039,18 @@ func collectWorkspaceGitAttributeNames(wsRoot *os.Root, workDir string) ([]strin
 			if relDir != "" {
 				displayPath = relDir + "/" + name
 			}
-			if name == ".gitattributes" {
-				if err := scanGitAttributesFileInRoot(cur, name, displayPath, names); err != nil {
-					return err
-				}
-				continue
-			}
 			st, lerr := cur.Lstat(name)
 			if lerr != nil {
 				if isWorkspaceNotExistOrNotDir(lerr) {
 					continue
 				}
 				return fmt.Errorf("stat workspace entry %q for gitattributes scan: %w", displayPath, lerr)
+			}
+			if name == ".gitattributes" && !st.IsDir() {
+				if err := scanGitAttributesFileInRoot(cur, name, displayPath, names); err != nil {
+					return err
+				}
+				continue
 			}
 			if st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
 				continue

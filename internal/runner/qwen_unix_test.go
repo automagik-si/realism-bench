@@ -4485,3 +4485,205 @@ func TestFix25OperatorErrGitAttrStreamingBlankAndAtomicReset(t *testing.T) {
 		}
 	})
 }
+
+func TestFix26GitAttributesCUnquoteFallbackAndDirDescent(t *testing.T) {
+	t.Run("Finding 3 unit: skipGitCQuotedPattern and parseGitAttributesLine match Git 2.53.0", func(t *testing.T) {
+		lines := []struct {
+			line string
+			want []string
+		}{
+			{line: `"chapter.html nested-id`, want: []string{"nested-id"}},
+			{line: `"a b"extra nested-id`, want: []string{"extra", "nested-id"}},
+			{line: `"a\qb" nested-id`, want: []string{"nested-id"}},
+			{line: `"\042chapter.html" nested-id`, want: []string{"nested-id"}},
+			{line: `"a\777b" nested-id`, want: []string{"nested-id"}},
+			{line: `"a b\nc" nested-id`, want: []string{"nested-id"}},
+		}
+		for _, tc := range lines {
+			got := map[string]struct{}{}
+			parseGitAttributesLine(tc.line, got)
+			for _, w := range tc.want {
+				if _, ok := got[w]; !ok {
+					t.Fatalf("parseGitAttributesLine(%q) missing %q; got=%v", tc.line, w, got)
+				}
+			}
+		}
+	})
+
+	t.Run("Finding 4 unit: collectWorkspaceGitAttributeNames descends into directories named .gitattributes", func(t *testing.T) {
+		ws := t.TempDir()
+		innerDir := filepath.Join(ws, "sub", ".gitattributes", "inner")
+		if err := os.MkdirAll(innerDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(innerDir, ".gitattributes"), []byte("nested.html nested-id\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		got, err := collectWorkspaceGitAttributeNames(nil, ws)
+		if err != nil {
+			t.Fatalf("collectWorkspaceGitAttributeNames: %v", err)
+		}
+		found := false
+		for _, n := range got {
+			if n == "nested-id" {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("collectWorkspaceGitAttributeNames = %v, want nested-id from sub/.gitattributes/inner/.gitattributes", got)
+		}
+	})
+
+	t.Run("Findings 3 & 4 live bwrap /etc/gitattributes end-to-end", func(t *testing.T) {
+		bwrapPath, lookErr := exec.LookPath("bwrap")
+		if lookErr != nil {
+			t.Skip("bwrap not installed")
+		}
+		sysAttrFile := filepath.Join(t.TempDir(), "sys-gitattributes")
+		if err := os.WriteFile(sysAttrFile, []byte("[attr]nested-id ident\n[attr]extra ident\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		freshHome := t.TempDir()
+		freshEnv := []string{"PATH=" + os.Getenv("PATH"), "HOME=" + freshHome}
+		runInBwrap := func(cwd string, gitArgs ...string) (string, error) {
+			args := []string{
+				"--bind", "/", "/",
+				"--dev", "/dev",
+				"--proc", "/proc",
+				"--overlay-src", "/etc",
+				"--tmp-overlay", "/etc",
+				"--ro-bind", sysAttrFile, "/etc/gitattributes",
+				"--chdir", cwd,
+				"git",
+			}
+			args = append(args, gitArgs...)
+			cmd := exec.Command(bwrapPath, args...)
+			cmd.Env = freshEnv
+			out, err := cmd.CombinedOutput()
+			return string(out), err
+		}
+		ctrlRepo := t.TempDir()
+		if out, err := runInBwrap(ctrlRepo, "init", "-q"); err != nil {
+			t.Skipf("bwrap userns unavailable (%v: %s)", err, strings.TrimSpace(out))
+		}
+
+		idBlob := "$Id: 1234567890abcdef1234567890abcdef12345678 $\n"
+		taskDir := t.TempDir()
+		starterDir := filepath.Join(taskDir, "starter")
+		innerDir := filepath.Join(starterDir, "sub", ".gitattributes", "inner")
+		if err := os.MkdirAll(innerDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		files := map[string]string{
+			"package.json":                          `{"name":"demo"}`,
+			"index.html":                            idBlob,
+			`"chapter.html`:                         idBlob,
+			"a b":                                   idBlob,
+			".gitattributes":                        "\"chapter.html nested-id\n\"a b\"extra nested-id\n\"a\\qb\" nested-id\n\"\\042chapter.html\" nested-id\n",
+			"sub/.gitattributes/inner/.gitattributes": "nested.html nested-id\n",
+			"sub/.gitattributes/inner/nested.html":    idBlob,
+		}
+		for rel, body := range files {
+			if err := os.WriteFile(filepath.Join(starterDir, filepath.FromSlash(rel)), []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		orig := runAgent
+		runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
+			now := time.Now()
+			return hud.Result{ExitCode: 0, StartedAt: now, EndedAt: now, WallS: 0.05}, nil
+		}
+		t.Cleanup(func() { runAgent = orig })
+
+		st, err := runstore.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		bundle, err := Execute(context.Background(), st, RunRequest{
+			Task:        tasks.Task{ID: "r-rain-window", Dir: taskDir, StarterDir: "starter", Prompt: "build"},
+			User:        "tester",
+			Harness:     "custom",
+			Model:       "station/weights",
+			CustomCmd:   "true",
+			Headless:    true,
+			DisableHUD:  true,
+			SkipPower:   true,
+			SkipMetrics: true,
+		})
+		if err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		pubWS := filepath.Join(bundle.Dir, "workspace")
+
+		resetBytes, err := os.ReadFile(filepath.Join(pubWS, ".git", "info", "reset-attributes"))
+		if err != nil {
+			t.Fatalf("read reset-attributes: %v", err)
+		}
+		for _, want := range []string{"[attr]nested-id\n", "[attr]extra\n"} {
+			if !strings.Contains(string(resetBytes), want) {
+				t.Fatalf("reset-attributes missing %q:\n%s", want, string(resetBytes))
+			}
+		}
+
+		checkFiles := []struct {
+			rel   string
+			attrs []string
+			wants []string
+		}{
+			{rel: `"chapter.html`, attrs: []string{"ident", "nested-id"}, wants: []string{"ident: unspecified", "nested-id: set"}},
+			{rel: "a b", attrs: []string{"ident", "extra", "nested-id"}, wants: []string{"ident: unspecified", "extra: set", "nested-id: set"}},
+			{rel: "sub/.gitattributes/inner/nested.html", attrs: []string{"ident", "nested-id"}, wants: []string{"ident: unspecified", "nested-id: set"}},
+		}
+		for _, cf := range checkFiles {
+			gotBlob, err := runGitCheckedOutput(pubWS, "show", "HEAD:"+cf.rel)
+			if err != nil || gotBlob != idBlob {
+				t.Fatalf("HEAD:%s = (%q, %v), want exact %q", cf.rel, gotBlob, err, idBlob)
+			}
+			args := append([]string{"check-attr"}, cf.attrs...)
+			args = append(args, "--", cf.rel)
+			attrOut, err := runInBwrap(pubWS, args...)
+			if err != nil {
+				t.Fatalf("bwrap check-attr %s: %v\n%s", cf.rel, err, attrOut)
+			}
+			for _, w := range cf.wants {
+				if !strings.Contains(attrOut, w) {
+					t.Fatalf("bwrap check-attr %s missing %q:\n%s", cf.rel, w, attrOut)
+				}
+			}
+		}
+
+		// Immediate status MUST be empty.
+		if out, err := runInBwrap(pubWS, "status", "--porcelain"); err != nil || strings.TrimSpace(out) != "" {
+			t.Fatalf("immediate bwrap status = (%q, %v), want empty", out, err)
+		}
+		// Touch timestamps and verify across subdir, --git-dir/--work-tree, and relocated workspace.
+		future := time.Now().Add(2 * time.Second)
+		for _, cf := range checkFiles {
+			if err := os.Chtimes(filepath.Join(pubWS, filepath.FromSlash(cf.rel)), future, future); err != nil {
+				t.Fatal(err)
+			}
+		}
+		outsideDir := t.TempDir()
+		for _, view := range []struct {
+			name string
+			cwd  string
+			args []string
+		}{
+			{name: "root", cwd: pubWS, args: []string{"status", "--porcelain"}},
+			{name: "subdir", cwd: filepath.Join(pubWS, "sub", ".gitattributes", "inner"), args: []string{"status", "--porcelain"}},
+			{name: "git_dir_work_tree", cwd: outsideDir, args: []string{"--git-dir=" + filepath.Join(pubWS, ".git"), "--work-tree=" + pubWS, "status", "--porcelain"}},
+		} {
+			if out, err := runInBwrap(view.cwd, view.args...); err != nil || strings.TrimSpace(out) != "" {
+				t.Fatalf("post-chtimes bwrap status (%s) = (%q, %v), want empty", view.name, out, err)
+			}
+		}
+		movedWS := filepath.Join(t.TempDir(), "moved-fix26-ws")
+		if err := os.Rename(pubWS, movedWS); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := runInBwrap(movedWS, "status", "--porcelain"); err != nil || strings.TrimSpace(out) != "" {
+			t.Fatalf("moved bwrap status = (%q, %v), want empty", out, err)
+		}
+	})
+}

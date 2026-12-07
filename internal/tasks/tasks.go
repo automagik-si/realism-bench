@@ -271,14 +271,15 @@ func LoadForSuite(idOrPromptPath, suiteVersion string) (Task, error) {
 func (t Task) CopyStarter(workDir string) error {
 	if t.StarterDir != "" {
 		copied := false
-		if t.Dir != "" {
-			src := filepath.Clean(filepath.Join(t.Dir, t.StarterDir))
-			if st, err := os.Stat(src); err == nil && st.IsDir() {
-				if err := copyDiskTree(src, workDir); err != nil {
-					return fmt.Errorf("copy starter from disk: %w", err)
-				}
-				copied = true
+		src, hasDisk, err := t.DiskStarterDir()
+		if err != nil {
+			return fmt.Errorf("copy starter from disk: %w", err)
+		}
+		if hasDisk {
+			if err := copyDiskTree(src, workDir); err != nil {
+				return fmt.Errorf("copy starter from disk: %w", err)
 			}
+			copied = true
 		}
 		if !copied {
 			embSub := strings.TrimPrefix(path.Clean(path.Join(t.ID, t.StarterDir)), "/")
@@ -305,25 +306,114 @@ func (t Task) CopyStarter(workDir string) error {
 }
 
 // DiskStarterDir returns the literal on-disk starter directory path when t.Dir and t.StarterDir
-// are non-empty and the resolved directory exists on disk. It never trims whitespace from
-// t.StarterDir, matching CopyStarter, ListStarterFiles, and ReadStarterFile. Returns ("", false, nil)
-// when unset or os.ErrNotExist, and returns an error on non-directory targets or unexpected stat errors.
+// are non-empty and the resolved directory exists on disk as a non-symlink directory. It never
+// trims whitespace from t.StarterDir, matching CopyStarter, ListStarterFiles, and ReadStarterFile.
+// Returns ("", false, nil) when unset or os.ErrNotExist, and returns an error on symlinks,
+// non-directory targets, or unexpected stat errors.
 func (t Task) DiskStarterDir() (string, bool, error) {
 	if t.Dir == "" || t.StarterDir == "" {
 		return "", false, nil
 	}
 	starterRoot := filepath.Clean(filepath.Join(t.Dir, t.StarterDir))
-	st, err := os.Stat(starterRoot)
+	st, err := os.Lstat(starterRoot)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return "", false, nil
 		}
 		return "", false, err
 	}
+	if st.Mode()&os.ModeSymlink != 0 {
+		return "", false, fmt.Errorf("starter directory %q is a symlink; symlinks are not permitted as disk starter roots", starterRoot)
+	}
 	if !st.IsDir() {
 		return "", false, fmt.Errorf("starter directory %q is not a directory", starterRoot)
 	}
 	return starterRoot, true, nil
+}
+
+func openPinnedDiskStarterRoot(starterRoot string) (*os.Root, error) {
+	st, err := os.Lstat(starterRoot)
+	if err != nil {
+		return nil, err
+	}
+	if st.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("starter directory %q is a symlink; symlinks are not permitted as disk starter roots", starterRoot)
+	}
+	if !st.IsDir() {
+		return nil, fmt.Errorf("starter directory %q is not a directory", starterRoot)
+	}
+	root, err := os.OpenRoot(starterRoot)
+	if err != nil {
+		return nil, err
+	}
+	rootSt, err := root.Stat(".")
+	if err != nil {
+		_ = root.Close()
+		return nil, err
+	}
+	if !os.SameFile(st, rootSt) {
+		_ = root.Close()
+		return nil, fmt.Errorf("starter directory %q changed during open", starterRoot)
+	}
+	return root, nil
+}
+
+func listDiskStarterFilesInRoot(cur *os.Root, relDir string, isExcluded func(string) bool, files *[]string) error {
+	df, err := cur.Open(".")
+	if err != nil {
+		return err
+	}
+	entries, rerr := df.ReadDir(-1)
+	_ = df.Close()
+	if rerr != nil {
+		return rerr
+	}
+	for _, e := range entries {
+		name := e.Name()
+		slashRel := name
+		if relDir != "" {
+			slashRel = relDir + "/" + name
+		}
+		st, err := cur.Lstat(name)
+		if err != nil {
+			return err
+		}
+		if st.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		if st.IsDir() {
+			if name == "node_modules" || name == "dist" || name == ".git" || name == ".qwen" {
+				continue
+			}
+			subRoot, err := cur.OpenRoot(name)
+			if err != nil {
+				return err
+			}
+			subSt, serr := subRoot.Stat(".")
+			if serr != nil {
+				_ = subRoot.Close()
+				return serr
+			}
+			if !os.SameFile(st, subSt) {
+				_ = subRoot.Close()
+				return fmt.Errorf("starter directory %q changed during listing", slashRel)
+			}
+			lerr := listDiskStarterFilesInRoot(subRoot, slashRel, isExcluded, files)
+			_ = subRoot.Close()
+			if lerr != nil {
+				return lerr
+			}
+			continue
+		}
+		if !st.Mode().IsRegular() {
+			continue
+		}
+		if isExcluded(slashRel) {
+			continue
+		}
+		*files = append(*files, slashRel)
+	}
+	return nil
 }
 
 // ListStarterFiles returns the sorted relative slash paths of all regular files in the task's
@@ -343,33 +433,13 @@ func (t Task) ListStarterFiles() ([]string, error) {
 		return nil, err
 	}
 	if hasDisk {
-		var files []string
-		err := filepath.WalkDir(starterRoot, func(p string, d os.DirEntry, walkErr error) error {
-			if walkErr != nil {
-				return walkErr
-			}
-			rel, err := filepath.Rel(starterRoot, p)
-			if err != nil || rel == "." {
-				return err
-			}
-			if d.IsDir() {
-				n := d.Name()
-				if n == "node_modules" || n == "dist" || n == ".git" || n == ".qwen" {
-					return filepath.SkipDir
-				}
-				return nil
-			}
-			if !d.Type().IsRegular() {
-				return nil
-			}
-			slashRel := filepath.ToSlash(rel)
-			if isExcluded(slashRel) {
-				return nil
-			}
-			files = append(files, slashRel)
-			return nil
-		})
+		srcRoot, err := openPinnedDiskStarterRoot(starterRoot)
 		if err != nil {
+			return nil, err
+		}
+		defer srcRoot.Close()
+		var files []string
+		if err := listDiskStarterFilesInRoot(srcRoot, "", isExcluded, &files); err != nil {
 			return nil, err
 		}
 		sort.Strings(files)
@@ -430,7 +500,12 @@ func (t Task) ReadStarterFile(relPath string) ([]byte, error) {
 	if starterRoot, hasDisk, err := t.DiskStarterDir(); err != nil {
 		return nil, err
 	} else if hasDisk {
-		return ReadBoundedRegularFileInDir(starterRoot, clean, maxStarterFileBytes)
+		srcRoot, err := openPinnedDiskStarterRoot(starterRoot)
+		if err != nil {
+			return nil, err
+		}
+		defer srcRoot.Close()
+		return ReadBoundedRegularFileInRoot(srcRoot, clean, maxStarterFileBytes)
 	}
 	if bFS := builtintasks.BuiltinFS(); bFS != nil {
 		embRoot := strings.TrimPrefix(path.Clean(path.Join(t.ID, t.StarterDir)), "/")
@@ -641,7 +716,7 @@ func applyDefaults(t *Task) {
 }
 
 func copyDiskTree(src, dst string) error {
-	srcRoot, err := os.OpenRoot(src)
+	srcRoot, err := openPinnedDiskStarterRoot(src)
 	if err != nil {
 		return err
 	}

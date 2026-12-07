@@ -378,3 +378,76 @@ func TestReadBoundedRegularFileLeafInDir(t *testing.T) {
 		t.Fatal("expected symlink rejection on ReadBoundedRegularFileLeafInDir")
 	}
 }
+
+func TestFix26RejectSymlinkDiskStarterRoot(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX symlink starter root test")
+	}
+
+	realStarter := filepath.Join(t.TempDir(), "real-starter")
+	if err := os.MkdirAll(filepath.Join(realStarter, "src"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(realStarter, "index.html"), []byte("<h1>starter</h1>\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(realStarter, "src", "main.js"), []byte("console.log('starter')\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	taskDir := t.TempDir()
+	starterLink := filepath.Join(taskDir, "starter")
+	if err := os.Symlink(realStarter, starterLink); err != nil {
+		t.Fatal(err)
+	}
+
+	// Use an ID that also exists in BuiltinFS (r-rain-window) so any accidental fallback
+	// to BuiltinFS instead of rejecting the symlinked disk starter root is caught immediately.
+	task := Task{ID: "r-rain-window", Dir: taskDir, StarterDir: "starter"}
+
+	if dir, hasDisk, err := task.DiskStarterDir(); err == nil || hasDisk || dir != "" || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("DiskStarterDir(symlink root) = (%q, %v, %v), want explicit symlink error", dir, hasDisk, err)
+	}
+
+	workDir := filepath.Join(t.TempDir(), "ws")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := task.CopyStarter(workDir); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("CopyStarter(symlink root) = %v, want explicit symlink error (no BuiltinFS fallback)", err)
+	}
+	entries, err := os.ReadDir(workDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("CopyStarter(symlink root) staged unexpected entries: %v", entries)
+	}
+
+	if files, err := task.ListStarterFiles(); err == nil || len(files) != 0 || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("ListStarterFiles(symlink root) = (%v, %v), want explicit symlink error", files, err)
+	}
+
+	if data, err := task.ReadStarterFile("src/main.js"); err == nil || len(data) != 0 || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("ReadStarterFile(symlink root) = (%q, %v), want explicit symlink error", string(data), err)
+	}
+
+	// Also verify a regular file at StarterDir is rejected consistently across all 4 methods.
+	fileTaskDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(fileTaskDir, "starter"), []byte("not-a-dir\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fileTask := Task{ID: "r-rain-window", Dir: fileTaskDir, StarterDir: "starter"}
+	if _, hasDisk, err := fileTask.DiskStarterDir(); err == nil || hasDisk {
+		t.Fatalf("DiskStarterDir(regular file) = (hasDisk=%v, err=%v), want error", hasDisk, err)
+	}
+	if err := fileTask.CopyStarter(workDir); err == nil {
+		t.Fatal("CopyStarter(regular file) = nil, want error")
+	}
+	if _, err := fileTask.ListStarterFiles(); err == nil {
+		t.Fatal("ListStarterFiles(regular file) = nil, want error")
+	}
+	if _, err := fileTask.ReadStarterFile("src/main.js"); err == nil {
+		t.Fatal("ReadStarterFile(regular file) = nil, want error")
+	}
+}

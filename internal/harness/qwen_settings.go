@@ -2146,7 +2146,7 @@ func evalQwenWorkspaceTrustInRoot(root *os.Root, absWS, realWS, targetDir, trust
 			)
 			raw, class, readErr = readWorkspaceLiteralFileInRoot(root, absWS, realWS, envPath, maxQwenSettingsFileBytes)
 			switch class {
-			case wsPathLocalAbsent:
+			case wsPathLocalAbsent, wsPathLocalNotDir:
 				if readErr != nil && !isPathNotExistOrNotDir(readErr) {
 					return qwenTrustUndecided, fmt.Errorf("read workspace trustedFolders override %q: %w", envPath, readErr)
 				}
@@ -2561,8 +2561,17 @@ func buildEffectiveQwenEnvOverlay(root *os.Root, absWS, realWS string, cfg QwenS
 	return overlay, found, errors.Join(localErrs...)
 }
 
+var errOperatorNotDir = errors.New("not a directory")
+
 func isPathNotExistOrNotDir(err error) bool {
-	return errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)
+	return errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) || errors.Is(err, errOperatorNotDir)
+}
+
+func isOperatorNotDirErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, errOperatorNotDir) || (!errors.Is(err, os.ErrNotExist) && isPathNotExistOrNotDir(err))
 }
 
 func isDotEnvFileName(name string) bool {
@@ -3302,6 +3311,12 @@ func resolvePathInPinnedRoot(root *os.Root, absWS, realWS string, rawSegs []stri
 		cr := curRoot()
 		st, lerr := cr.Lstat(comp)
 		if lerr != nil {
+			if isOperatorNotDirErr(lerr) {
+				return rootPathResolveResult{
+					notDir:      true,
+					linkEntries: links,
+				}, nil
+			}
 			if isPathNotExistOrNotDir(lerr) {
 				var tail []string
 				for _, r := range queue {
@@ -3396,6 +3411,9 @@ func resolvePathInPinnedRoot(root *os.Root, absWS, realWS string, rawSegs []stri
 			}
 			next, oerr := cr.OpenRoot(comp)
 			if oerr != nil {
+				if isOperatorNotDirErr(oerr) {
+					return rootPathResolveResult{notDir: true, linkEntries: links}, nil
+				}
 				if isPathNotExistOrNotDir(oerr) {
 					return rootPathResolveResult{brokenMissing: true, linkEntries: links}, nil
 				}
@@ -3476,24 +3494,29 @@ func resolveHomeCandidateInWorkspace(root *os.Root, absWS, realWS, lexDir string
 //     intended workspace-local resolvedRel is returned so persistent Git exclusion rules can be
 //     installed ahead of runtime creation.
 func resolveWorkspaceLocalHomeInRoot(root *os.Root, absWS, realWS, rel string) (resolvedRel string, exists bool, linkEntries []string, err error) {
+	resolvedRel, exists, _, linkEntries, err = resolveWorkspaceLocalHomeDetailInRoot(root, absWS, realWS, rel)
+	return resolvedRel, exists, linkEntries, err
+}
+
+func resolveWorkspaceLocalHomeDetailInRoot(root *os.Root, absWS, realWS, rel string) (resolvedRel string, exists bool, notDir bool, linkEntries []string, err error) {
 	if root == nil {
-		return "", false, nil, nil
+		return "", false, false, nil, nil
 	}
 	rawSegs := splitSlashRelSegments(rel)
 	res, rerr := resolvePathInPinnedRoot(root, absWS, realWS, rawSegs, true)
 	if rerr != nil {
-		return "", false, nil, rerr
+		return "", false, false, nil, rerr
 	}
 	if res.escaped {
 		if res.escapedPath != "" {
 			reentryRel, inside, reErr := resolveExternalPathIntoWorkspace(root, absWS, realWS, res.escapedPath, true)
 			if reErr != nil {
-				return "", false, nil, reErr
+				return "", false, false, nil, reErr
 			}
 			if inside {
 				res2, rerr2 := resolvePathInPinnedRoot(root, absWS, realWS, splitSlashRelSegments(reentryRel), true)
 				if rerr2 != nil {
-					return "", false, nil, rerr2
+					return "", false, false, nil, rerr2
 				}
 				mergedLinks := append(append([]string(nil), res.linkEntries...), res2.linkEntries...)
 				if res2.escaped {
@@ -3501,36 +3524,36 @@ func resolveWorkspaceLocalHomeInRoot(root *os.Root, absWS, realWS, rel string) (
 					if len(mergedLinks) > 0 {
 						linkName = mergedLinks[0]
 					}
-					return "", false, nil, fmt.Errorf("refusing workspace-local Qwen home symlink %q escaping workspace", linkName)
+					return "", false, false, nil, fmt.Errorf("refusing workspace-local Qwen home symlink %q escaping workspace", linkName)
 				}
 				if res2.brokenMissing {
-					return "", false, mergedLinks, nil
+					return "", false, false, mergedLinks, nil
 				}
 				if res2.notDir || (res2.exists && !res2.isDir) {
 					if len(mergedLinks) > 0 {
-						return "", false, nil, fmt.Errorf("refusing workspace-local Qwen home symlink %q targeting non-directory", mergedLinks[0])
+						return "", false, false, nil, fmt.Errorf("refusing workspace-local Qwen home symlink %q targeting non-directory", mergedLinks[0])
 					}
-					return "", false, nil, nil
+					return "", false, true, nil, nil
 				}
-				return res2.rel, res2.exists, mergedLinks, nil
+				return res2.rel, res2.exists, false, mergedLinks, nil
 			}
 		}
 		linkName := rel
 		if len(res.linkEntries) > 0 {
 			linkName = res.linkEntries[0]
 		}
-		return "", false, nil, fmt.Errorf("refusing workspace-local Qwen home symlink %q escaping workspace", linkName)
+		return "", false, false, nil, fmt.Errorf("refusing workspace-local Qwen home symlink %q escaping workspace", linkName)
 	}
 	if res.brokenMissing {
-		return "", false, res.linkEntries, nil
+		return "", false, false, res.linkEntries, nil
 	}
 	if res.notDir || (res.exists && !res.isDir) {
 		if len(res.linkEntries) > 0 {
-			return "", false, nil, fmt.Errorf("refusing workspace-local Qwen home symlink %q targeting non-directory", res.linkEntries[0])
+			return "", false, false, nil, fmt.Errorf("refusing workspace-local Qwen home symlink %q targeting non-directory", res.linkEntries[0])
 		}
-		return "", false, nil, nil
+		return "", false, true, nil, nil
 	}
-	return res.rel, res.exists, res.linkEntries, nil
+	return res.rel, res.exists, false, res.linkEntries, nil
 }
 
 type wsPathClass int
@@ -3539,6 +3562,7 @@ const (
 	wsPathExternal wsPathClass = iota
 	wsPathLocalFound
 	wsPathLocalAbsent
+	wsPathLocalNotDir
 )
 
 func resolveExternalParentIntoWorkspace(root *os.Root, absWS, realWS, externalParent, leaf string, propagateErr bool) (string, wsPathClass, error) {
@@ -3566,7 +3590,7 @@ func resolveExternalParentIntoWorkspace(root *os.Root, absWS, realWS, externalPa
 				if errors.Is(oerr, os.ErrNotExist) {
 					return rel, wsPathLocalAbsent, nil
 				}
-				return "", wsPathLocalAbsent, nil
+				return "", wsPathLocalNotDir, nil
 			}
 			return "", wsPathLocalFound, oerr
 		}
@@ -3574,6 +3598,9 @@ func resolveExternalParentIntoWorkspace(root *os.Root, absWS, realWS, externalPa
 		closeDir()
 		if lerr != nil && !isPathNotExistOrNotDir(lerr) {
 			return "", wsPathLocalFound, lerr
+		}
+		if lerr != nil && isOperatorNotDirErr(lerr) {
+			return "", wsPathLocalNotDir, nil
 		}
 		if lerr == nil && st.IsDir() && runstore.CoversProtectedCoreStarterPath(rel) {
 			return "", wsPathLocalFound, fmt.Errorf("refusing workspace literal config override resolving to directory %q covering protected core starter file", rel)
@@ -3655,8 +3682,11 @@ func workspaceLocalLiteralRelFileInRoot(root *os.Root, absWS, realWS, rawCandida
 		if res.escaped {
 			return resolveExternalParentIntoWorkspace(root, absWS, realWS, res.escapedPath, leaf, propagateExternalErr)
 		}
-		if res.brokenMissing || res.notDir || !res.exists || !res.isDir {
-			if !res.brokenMissing && !res.notDir && !res.exists && res.rel != "" {
+		if res.notDir || (res.exists && !res.isDir) {
+			return "", wsPathLocalNotDir, nil
+		}
+		if res.brokenMissing || !res.exists || !res.isDir {
+			if !res.brokenMissing && !res.exists && res.rel != "" {
 				intendedRel := joinWorkspaceRel(res.rel, leaf)
 				if runstore.CoversProtectedCoreStarterPath(intendedRel) {
 					return "", wsPathLocalAbsent, fmt.Errorf("refusing workspace literal config override %q covering protected core starter path %q", rawCandidate, intendedRel)
@@ -3684,7 +3714,7 @@ func workspaceLocalLiteralRelFileInRoot(root *os.Root, absWS, realWS, rawCandida
 			if errors.Is(oerr, os.ErrNotExist) {
 				return rel, wsPathLocalAbsent, nil
 			}
-			return "", wsPathLocalAbsent, nil
+			return "", wsPathLocalNotDir, nil
 		}
 		return "", wsPathLocalFound, oerr
 	}
@@ -3692,6 +3722,9 @@ func workspaceLocalLiteralRelFileInRoot(root *os.Root, absWS, realWS, rawCandida
 	closeDir()
 	if lerr != nil && !isPathNotExistOrNotDir(lerr) {
 		return "", wsPathLocalFound, lerr
+	}
+	if lerr != nil && isOperatorNotDirErr(lerr) {
+		return "", wsPathLocalNotDir, nil
 	}
 	if lerr == nil && st.IsDir() && runstore.CoversProtectedCoreStarterPath(rel) {
 		return "", wsPathLocalFound, fmt.Errorf("refusing workspace literal config override %q resolving to directory %q covering protected core starter file", rawCandidate, rel)
@@ -3713,9 +3746,12 @@ func readWorkspaceHomeFileInRoot(root *os.Root, absWS, realWS, homeDir, leaf str
 	if !inside {
 		return nil, false, nil
 	}
-	resolvedRel, exists, _, hErr := resolveWorkspaceLocalHomeInRoot(root, absWS, realWS, rel)
+	resolvedRel, exists, notDir, _, hErr := resolveWorkspaceLocalHomeDetailInRoot(root, absWS, realWS, rel)
 	if hErr != nil {
 		return nil, true, hErr
+	}
+	if notDir {
+		return nil, true, errOperatorNotDir
 	}
 	if !exists || resolvedRel == "" {
 		return nil, true, os.ErrNotExist
@@ -3733,8 +3769,10 @@ func readWorkspaceHomeFileInRoot(root *os.Root, absWS, realWS, homeDir, leaf str
 // resolves inside the pinned workspace (lexically, via internal symlinks, or via an external
 // alias pointing back inside the workspace). Returns (raw, class, err) where:
 //   - wsPathLocalFound: resolved inside root (read strictly through root)
-//   - wsPathLocalAbsent: workspace-owned path whose file or parent is absent/non-dir under root
+//   - wsPathLocalAbsent: workspace-owned path whose file or parent is absent under root
 //     (callers MUST treat as absent and NEVER fall back to process-pathname reads)
+//   - wsPathLocalNotDir: workspace-owned path with a non-directory parent component under root
+//     (operator settings loaders propagate ENOTDIR; non-operator readers treat as absent)
 //   - wsPathExternal: genuinely outside the workspace (callers may use external bounded reader)
 func readWorkspaceLiteralFileInRoot(root *os.Root, absWS, realWS, rawCandidate string, maxBytes int64) ([]byte, wsPathClass, error) {
 	if root == nil || rawCandidate == "" {
@@ -3744,10 +3782,12 @@ func readWorkspaceLiteralFileInRoot(root *os.Root, absWS, realWS, rawCandidate s
 	if err != nil {
 		return nil, class, err
 	}
-	if class != wsPathLocalFound {
-		if class == wsPathLocalAbsent {
-			return nil, wsPathLocalAbsent, os.ErrNotExist
-		}
+	switch class {
+	case wsPathLocalAbsent:
+		return nil, wsPathLocalAbsent, os.ErrNotExist
+	case wsPathLocalNotDir:
+		return nil, wsPathLocalNotDir, errOperatorNotDir
+	case wsPathExternal:
 		return nil, wsPathExternal, nil
 	}
 	parentRel := "."
@@ -3758,15 +3798,23 @@ func readWorkspaceLiteralFileInRoot(root *os.Root, absWS, realWS, rawCandidate s
 	}
 	dirRoot, closeDir, oerr := openRealDirInRoot(root, parentRel)
 	if oerr != nil {
-		if isPathNotExistOrNotDir(oerr) {
+		if isOperatorNotDirErr(oerr) {
+			return nil, wsPathLocalNotDir, errOperatorNotDir
+		}
+		if errors.Is(oerr, os.ErrNotExist) {
 			return nil, wsPathLocalAbsent, os.ErrNotExist
 		}
 		return nil, wsPathLocalFound, oerr
 	}
 	raw, rerr := readBoundedRegularFileInOpenRoot(dirRoot, leaf, maxBytes)
 	closeDir()
-	if rerr != nil && isPathNotExistOrNotDir(rerr) {
-		return nil, wsPathLocalAbsent, os.ErrNotExist
+	if rerr != nil {
+		if isOperatorNotDirErr(rerr) {
+			return nil, wsPathLocalNotDir, errOperatorNotDir
+		}
+		if errors.Is(rerr, os.ErrNotExist) {
+			return nil, wsPathLocalAbsent, os.ErrNotExist
+		}
 	}
 	return raw, wsPathLocalFound, rerr
 }
@@ -4095,6 +4143,56 @@ func QwenWorkspaceLocalConfigRelPaths(workspaceDir string) []string {
 	return paths
 }
 
+// validateOperatorExecutionSandbox mirrors Qwen 0.29.5 parseExecutionSandboxSettings +
+// selectOperatorExecutionSandbox (chunk-EKRCICRK.js), validating scope.tools?.executionSandbox
+// on operator scopes (systemDefaults, user, system) strictly before scope merging or env
+// interpolation.
+func validateOperatorExecutionSandbox(obj *orderedJSONObj) error {
+	if obj == nil {
+		return nil
+	}
+	toolsVal, ok := obj.Get("tools")
+	if !ok {
+		return nil
+	}
+	toolsObj, ok := toolsVal.(*orderedJSONObj)
+	if !ok || toolsObj == nil {
+		return nil
+	}
+	sbVal, ok := toolsObj.Get("executionSandbox")
+	if !ok {
+		return nil
+	}
+	sbObj, ok := sbVal.(*orderedJSONObj)
+	if !ok || sbObj == nil {
+		return fmt.Errorf("invalid operator tools.executionSandbox policy")
+	}
+	for _, f := range sbObj.Fields {
+		switch f.Key {
+		case "backend", "filesystem", "network":
+		default:
+			return fmt.Errorf("invalid operator tools.executionSandbox policy")
+		}
+	}
+	fsVal, hasFS := sbObj.Get("filesystem")
+	fsStr, okFS := fsVal.(string)
+	if !hasFS || !okFS || (fsStr != "read-only" && fsStr != "workspace-write") {
+		return fmt.Errorf("invalid operator tools.executionSandbox policy")
+	}
+	netVal, hasNet := sbObj.Get("network")
+	netStr, okNet := netVal.(string)
+	if !hasNet || !okNet || (netStr != "open" && netStr != "closed") {
+		return fmt.Errorf("invalid operator tools.executionSandbox policy")
+	}
+	if beVal, hasBe := sbObj.Get("backend"); hasBe {
+		beStr, okBe := beVal.(string)
+		if !okBe || (beStr != "auto" && beStr != "bwrap" && beStr != "landlock") {
+			return fmt.Errorf("invalid operator tools.executionSandbox policy")
+		}
+	}
+	return nil
+}
+
 func loadSettingsLayerJSON(filePath string) (*orderedJSONObj, bool, error) {
 	raw, err := readBoundedRegularFileAtPath(filePath, maxQwenSettingsFileBytes)
 	if err != nil {
@@ -4110,6 +4208,9 @@ func loadSettingsLayerJSON(filePath string) (*orderedJSONObj, bool, error) {
 		// (exit 52) on invalid JSON or non-object roots; only workspace settings recover to {}.
 		return nil, false, fmt.Errorf("parse operator settings %q: %w", filePath, err)
 	}
+	if verr := validateOperatorExecutionSandbox(obj); verr != nil {
+		return nil, false, fmt.Errorf("operator settings %q: %w", filePath, verr)
+	}
 	return obj, true, nil
 }
 
@@ -4118,20 +4219,34 @@ func loadLiteralSettingsLayerInRoot(root *os.Root, absWS, realWS, rawPath, fullP
 		raw, class, err := readWorkspaceLiteralFileInRoot(root, absWS, realWS, rawPath, maxQwenSettingsFileBytes)
 		switch class {
 		case wsPathLocalAbsent:
-			if err != nil && !isPathNotExistOrNotDir(err) {
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				if isOperatorNotDirErr(err) {
+					return nil, false, false, fmt.Errorf("operator settings path %q: %w", rawPath, err)
+				}
 				return nil, false, true, err
 			}
 			return nil, false, true, nil
+		case wsPathLocalNotDir:
+			if err == nil {
+				err = errOperatorNotDir
+			}
+			return nil, false, false, fmt.Errorf("operator settings path %q: %w", rawPath, err)
 		case wsPathLocalFound:
 			if err != nil {
-				if isPathNotExistOrNotDir(err) {
+				if errors.Is(err, os.ErrNotExist) {
 					return nil, false, true, nil
+				}
+				if isOperatorNotDirErr(err) {
+					return nil, false, false, fmt.Errorf("operator settings path %q: %w", rawPath, err)
 				}
 				return nil, false, true, err
 			}
 			obj, perr := parseOrderedJSONObject(stripSettingsJSONComments(raw))
 			if perr != nil {
 				return nil, false, false, fmt.Errorf("parse operator settings %q: %w", rawPath, perr)
+			}
+			if verr := validateOperatorExecutionSandbox(obj); verr != nil {
+				return nil, false, false, fmt.Errorf("operator settings %q: %w", rawPath, verr)
 			}
 			return obj, true, false, nil
 		default:
@@ -4152,14 +4267,20 @@ func loadHomeSettingsLayerInRoot(root *os.Root, absWS, realWS, globalDir string,
 		raw, local, err := readWorkspaceHomeFileInRoot(root, absWS, realWS, globalDir, "settings.json", maxQwenSettingsFileBytes, propagateExternalErr)
 		if local {
 			if err != nil {
-				if isPathNotExistOrNotDir(err) {
+				if errors.Is(err, os.ErrNotExist) {
 					return nil, false, true, nil
+				}
+				if isOperatorNotDirErr(err) {
+					return nil, false, false, fmt.Errorf("operator settings path %q: %w", filepath.Join(globalDir, "settings.json"), err)
 				}
 				return nil, false, true, err
 			}
 			obj, perr := parseOrderedJSONObject(stripSettingsJSONComments(raw))
 			if perr != nil {
 				return nil, false, false, fmt.Errorf("parse operator settings %q: %w", filepath.Join(globalDir, "settings.json"), perr)
+			}
+			if verr := validateOperatorExecutionSandbox(obj); verr != nil {
+				return nil, false, false, fmt.Errorf("operator settings %q: %w", filepath.Join(globalDir, "settings.json"), verr)
 			}
 			return obj, true, false, nil
 		}
