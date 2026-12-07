@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -4613,6 +4614,302 @@ func TestFix31QwenMigrationDanglingDotEnvAndTrustSymlinks(t *testing.T) {
 				_, model, ep, ok := ResolveQwenActiveEndpoint("station/weights", snap)
 				if !ok || model != "station/weights" || ep != "http://127.0.0.1:8246/v1" {
 					t.Fatalf("ResolveQwenActiveEndpoint = (model=%q, ep=%q, ok=%v), want (station/weights, http://127.0.0.1:8246/v1, true)", model, ep, ok)
+				}
+			})
+		}
+	})
+}
+
+func TestFix32QwenConvergenceSchedulerAndOverflowVersion(t *testing.T) {
+	clearEnv := func(t *testing.T) {
+		t.Helper()
+		for _, k := range []string{
+			"QWEN_HOME",
+			"QWEN_RUNTIME_DIR",
+			"QWEN_CODE_SYSTEM_SETTINGS_PATH",
+			"QWEN_CODE_SYSTEM_DEFAULTS_PATH",
+			"QWEN_CODE_TRUSTED_FOLDERS_PATH",
+			"QWEN_CODE_DISABLE_SETTINGS_CACHE",
+			"OPENAI_BASE_URL",
+			"OPENAI_MODEL",
+			"OPENAI_API_KEY",
+			"QWEN_MODEL",
+			"QWEN_AUTH_TYPE",
+		} {
+			t.Setenv(k, "")
+			_ = os.Unsetenv(k)
+		}
+	}
+
+	mustLoadNonBlocking := func(t *testing.T, root *os.Root, wsDir string) (QwenSettings, error) {
+		t.Helper()
+		type res struct {
+			snap QwenSettings
+			err  error
+		}
+		ch := make(chan res, 1)
+		go func() {
+			s, err := LoadEffectiveQwenSettingsInRoot(root, wsDir)
+			ch <- res{snap: s, err: err}
+		}()
+		select {
+		case r := <-ch:
+			return r.snap, r.err
+		case <-time.After(2 * time.Second):
+			t.Fatal("LoadEffectiveQwenSettingsInRoot blocked")
+			return QwenSettings{}, nil
+		}
+	}
+
+	t.Run("Finding 1: CONVERGENCE_MIGRATIONS scheduler runs V1->V2->V3->V4 before V5->V4", func(t *testing.T) {
+		sysOpenAIJSON := `{"security":{"auth":{"selectedType":"openai"}}}`
+		fallbackURL := "http://127.0.0.1:8261/v1/fallback"
+		remoteURL := "https://unused.invalid/v1"
+
+		cases := []struct {
+			name     string
+			userJSON string
+			wantEP   string
+		}{
+			{
+				name:     "versionless_gitCoAuthor_bool_false_runs_v3_to_v4_blocks_v5_unwrap",
+				userJSON: `{"general":{"gitCoAuthor":false},"modelProviders":{"openai":{"models":[{"id":"station/weights","baseUrl":"https://unused.invalid/v1"}]}}}`,
+				wantEP:   fallbackURL,
+			},
+			{
+				name:     "versionless_gitCoAuthor_string_yes_runs_v3_to_v4_blocks_v5_unwrap",
+				userJSON: `{"general":{"gitCoAuthor":"yes"},"modelProviders":{"openai":{"models":[{"id":"station/weights","baseUrl":"https://unused.invalid/v1"}]}}}`,
+				wantEP:   fallbackURL,
+			},
+			{
+				name:     "versionless_gitCoAuthor_null_runs_v3_to_v4_blocks_v5_unwrap",
+				userJSON: `{"general":{"gitCoAuthor":null},"modelProviders":{"openai":{"models":[{"id":"station/weights","baseUrl":"https://unused.invalid/v1"}]}}}`,
+				wantEP:   fallbackURL,
+			},
+			{
+				name:     "versionless_gitCoAuthor_array_runs_v3_to_v4_blocks_v5_unwrap",
+				userJSON: `{"general":{"gitCoAuthor":[true]},"modelProviders":{"openai":{"models":[{"id":"station/weights","baseUrl":"https://unused.invalid/v1"}]}}}`,
+				wantEP:   fallbackURL,
+			},
+			{
+				name:     "explicit_v5_with_gitCoAuthor_false_unwraps_remote_provider",
+				userJSON: `{"$version":5,"general":{"gitCoAuthor":false},"modelProviders":{"openai":{"models":[{"id":"station/weights","baseUrl":"https://unused.invalid/v1"}]}}}`,
+				wantEP:   remoteURL,
+			},
+			{
+				name:     "explicit_v5_without_gitCoAuthor_unwraps_remote_provider",
+				userJSON: `{"$version":5,"modelProviders":{"openai":{"models":[{"id":"station/weights","baseUrl":"https://unused.invalid/v1"}]}}}`,
+				wantEP:   remoteURL,
+			},
+			{
+				name:     "versionless_wrapped_without_gitCoAuthor_unwraps_remote_provider",
+				userJSON: `{"modelProviders":{"openai":{"models":[{"id":"station/weights","baseUrl":"https://unused.invalid/v1"}]}}}`,
+				wantEP:   remoteURL,
+			},
+			{
+				name:     "versionless_wrapped_with_object_gitCoAuthor_unwraps_remote_provider",
+				userJSON: `{"general":{"gitCoAuthor":{"commit":true,"pr":false}},"modelProviders":{"openai":{"models":[{"id":"station/weights","baseUrl":"https://unused.invalid/v1"}]}}}`,
+				wantEP:   remoteURL,
+			},
+			{
+				name:     "versionless_v1_folderTrust_chains_v1_v2_v3_v4_blocks_v5_unwrap",
+				userJSON: `{"folderTrust":true,"modelProviders":{"openai":{"models":[{"id":"station/weights","baseUrl":"https://unused.invalid/v1"}]}}}`,
+				wantEP:   fallbackURL,
+			},
+			{
+				name:     "explicit_v4_skips_all_migrations_keeps_wrapped_provider",
+				userJSON: `{"$version":4,"general":{"gitCoAuthor":false},"modelProviders":{"openai":{"models":[{"id":"station/weights","baseUrl":"https://unused.invalid/v1"}]}}}`,
+				wantEP:   fallbackURL,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				clearEnv(t)
+				homeDir := t.TempDir()
+				qHome := filepath.Join(homeDir, "qwen-home")
+				sysDir := filepath.Join(homeDir, "sys")
+				wsDir := t.TempDir()
+				for _, d := range []string{qHome, sysDir} {
+					if err := os.MkdirAll(d, 0o755); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := os.WriteFile(filepath.Join(qHome, "settings.json"), []byte(tc.userJSON), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				sysPath := filepath.Join(sysDir, "settings.json")
+				if err := os.WriteFile(sysPath, []byte(sysOpenAIJSON), 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				t.Setenv("HOME", homeDir)
+				t.Setenv("QWEN_HOME", qHome)
+				t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", sysPath)
+				t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", filepath.Join(sysDir, "absent-def.json"))
+				t.Setenv("OPENAI_BASE_URL", fallbackURL)
+
+				root, err := os.OpenRoot(wsDir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = root.Close() })
+
+				snap, lerr := mustLoadNonBlocking(t, root, wsDir)
+				if lerr != nil || snap.LoadErr != nil || snap.BlockingIOErr != nil {
+					t.Fatalf("load = (err=%v, LoadErr=%v, BlockingIOErr=%v), want nil", lerr, snap.LoadErr, snap.BlockingIOErr)
+				}
+				_, model, ep, ok := ResolveQwenActiveEndpoint("station/weights", snap)
+				if !ok || model != "station/weights" || ep != tc.wantEP {
+					t.Fatalf("ResolveQwenActiveEndpoint = (model=%q, ep=%q, ok=%v), want (station/weights, %q, true)", model, ep, ok, tc.wantEP)
+				}
+			})
+		}
+
+		t.Run("v2_to_v3_and_v3_to_v4_field_conversions", func(t *testing.T) {
+			rawV2 := `{
+				"$version": 2,
+				"general": {"disableAutoUpdate": false, "disableUpdateNag": "TRUE", "gitCoAuthor": " enabled "},
+				"ui": {"accessibility": {"disableLoadingPhrases": "false"}},
+				"context": {"fileFiltering": {"disableFuzzySearch": true}},
+				"model": {"generationConfig": {"disableCacheControl": 123}}
+			}`
+			obj, err := parseOrderedJSONObject([]byte(rawV2))
+			if err != nil {
+				t.Fatal(err)
+			}
+			migrated := migrateQwenSettingsLayerInMemory(obj)
+
+			ver, ok := migrated.Get("$version")
+			if !ok {
+				t.Fatal("missing $version after migration")
+			}
+			if n, isNum := jsonNumericValue(ver); !isNum || n != 4 {
+				t.Fatalf("$version = %v, want 4", ver)
+			}
+			if _, exists := getOrderedJSONNestedProperty(migrated, "general.disableAutoUpdate"); exists {
+				t.Fatal("general.disableAutoUpdate should be removed by V2->V3")
+			}
+			if _, exists := getOrderedJSONNestedProperty(migrated, "general.disableUpdateNag"); exists {
+				t.Fatal("general.disableUpdateNag should be removed by V2->V3")
+			}
+			if v, exists := getOrderedJSONNestedProperty(migrated, "general.enableAutoUpdate"); !exists || v != false {
+				t.Fatalf("general.enableAutoUpdate = (%v, %v), want (false, true)", v, exists)
+			}
+			if v, exists := getOrderedJSONNestedProperty(migrated, "ui.accessibility.enableLoadingPhrases"); !exists || v != true {
+				t.Fatalf("ui.accessibility.enableLoadingPhrases = (%v, %v), want (true, true)", v, exists)
+			}
+			if v, exists := getOrderedJSONNestedProperty(migrated, "context.fileFiltering.enableFuzzySearch"); !exists || v != false {
+				t.Fatalf("context.fileFiltering.enableFuzzySearch = (%v, %v), want (false, true)", v, exists)
+			}
+			if _, exists := getOrderedJSONNestedProperty(migrated, "model.generationConfig.disableCacheControl"); exists {
+				t.Fatal("invalid model.generationConfig.disableCacheControl should be removed by V2->V3")
+			}
+			if _, exists := getOrderedJSONNestedProperty(migrated, "model.generationConfig.enableCacheControl"); exists {
+				t.Fatal("invalid disableCacheControl must not write enableCacheControl")
+			}
+			commit, okC := getOrderedJSONNestedProperty(migrated, "general.gitCoAuthor.commit")
+			pr, okP := getOrderedJSONNestedProperty(migrated, "general.gitCoAuthor.pr")
+			if !okC || commit != true || !okP || pr != true {
+				t.Fatalf("general.gitCoAuthor = (commit=%v/%v, pr=%v/%v), want (true, true)", commit, okC, pr, okP)
+			}
+		})
+	})
+
+	t.Run("Finding 2: jsonNumericValue preserves IEEE-754 +/-Inf and underflow 0 on strconv.ErrRange", func(t *testing.T) {
+		if f, ok := jsonNumericValue(json.Number("1e309")); !ok || !math.IsInf(f, 1) {
+			t.Fatalf("jsonNumericValue(1e309) = (%v, %v), want (+Inf, true)", f, ok)
+		}
+		if f, ok := jsonNumericValue(json.Number("-1e309")); !ok || !math.IsInf(f, -1) {
+			t.Fatalf("jsonNumericValue(-1e309) = (%v, %v), want (-Inf, true)", f, ok)
+		}
+		if f, ok := jsonNumericValue(json.Number("1e-400")); !ok || f != 0 {
+			t.Fatalf("jsonNumericValue(1e-400) = (%v, %v), want (0, true)", f, ok)
+		}
+		if f, ok := jsonNumericValue(json.Number("4")); !ok || f != 4 {
+			t.Fatalf("jsonNumericValue(4) = (%v, %v), want (4, true)", f, ok)
+		}
+		if f, ok := jsonNumericValue(json.Number("not-a-number")); ok || f != 0 {
+			t.Fatalf("jsonNumericValue(not-a-number) = (%v, %v), want (0, false)", f, ok)
+		}
+
+		sysOpenAIJSON := `{"security":{"auth":{"selectedType":"openai"}}}`
+		ancURL := "http://127.0.0.1:8262/v1"
+
+		cases := []struct {
+			name     string
+			userJSON string
+			wantEP   string
+			wantOK   bool
+		}{
+			{
+				name:     "positive_overflow_1e309_suppresses_v1_migration_loads_ancestor_url",
+				userJSON: `{"$version":1e309,"excludedProjectEnvVars":["OPENAI_BASE_URL","D15_MARKER"]}`,
+				wantEP:   ancURL,
+				wantOK:   true,
+			},
+			{
+				name:     "finite_v4_control_suppresses_v1_migration_loads_ancestor_url",
+				userJSON: `{"$version":4,"excludedProjectEnvVars":["OPENAI_BASE_URL","D15_MARKER"]}`,
+				wantEP:   ancURL,
+				wantOK:   true,
+			},
+			{
+				name:     "negative_overflow_neg1e309_runs_v1_migration_excludes_ancestor_url",
+				userJSON: `{"$version":-1e309,"excludedProjectEnvVars":["OPENAI_BASE_URL","D15_MARKER"]}`,
+				wantEP:   "",
+				wantOK:   false,
+			},
+			{
+				name:     "underflow_1e_minus_400_runs_v1_migration_excludes_ancestor_url",
+				userJSON: `{"$version":1e-400,"excludedProjectEnvVars":["OPENAI_BASE_URL","D15_MARKER"]}`,
+				wantEP:   "",
+				wantOK:   false,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				clearEnv(t)
+				homeDir := t.TempDir()
+				qHome := filepath.Join(homeDir, "qwen-home")
+				sysDir := filepath.Join(homeDir, "sys")
+				storeDir := t.TempDir()
+				wsDir := filepath.Join(storeDir, ".staging", "alpha", "run-1", "workspace")
+				for _, d := range []string{qHome, sysDir, wsDir} {
+					if err := os.MkdirAll(d, 0o755); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := os.WriteFile(filepath.Join(qHome, "settings.json"), []byte(tc.userJSON), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				sysPath := filepath.Join(sysDir, "settings.json")
+				if err := os.WriteFile(sysPath, []byte(sysOpenAIJSON), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(storeDir, ".env"), []byte("OPENAI_BASE_URL="+ancURL+"\nD15_MARKER=loaded\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				t.Setenv("HOME", homeDir)
+				t.Setenv("QWEN_HOME", qHome)
+				t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", sysPath)
+				t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", filepath.Join(sysDir, "absent-def.json"))
+
+				root, err := os.OpenRoot(wsDir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = root.Close() })
+
+				snap, lerr := mustLoadNonBlocking(t, root, wsDir)
+				if lerr != nil || snap.LoadErr != nil || snap.BlockingIOErr != nil {
+					t.Fatalf("load = (err=%v, LoadErr=%v, BlockingIOErr=%v), want nil", lerr, snap.LoadErr, snap.BlockingIOErr)
+				}
+				_, _, ep, ok := ResolveQwenActiveEndpoint("station/weights", snap)
+				if ok != tc.wantOK || ep != tc.wantEP {
+					t.Fatalf("ResolveQwenActiveEndpoint = (ep=%q, ok=%v), want (%q, %v)", ep, ok, tc.wantEP, tc.wantOK)
 				}
 			})
 		}

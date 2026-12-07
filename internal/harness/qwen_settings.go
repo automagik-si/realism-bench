@@ -1065,8 +1065,8 @@ func jsTruthyValue(v any) bool {
 	case float64:
 		return tv != 0 && !math.IsNaN(tv)
 	case json.Number:
-		f, err := tv.Float64()
-		return err == nil && f != 0 && !math.IsNaN(f)
+		f, ok := jsonNumericValue(tv)
+		return ok && f != 0
 	case *orderedJSONObj:
 		return tv != nil
 	case map[string]any, []any:
@@ -1291,7 +1291,10 @@ func jsonNumericValue(v any) (float64, bool) {
 	switch x := v.(type) {
 	case json.Number:
 		f, err := x.Float64()
-		if err != nil || math.IsNaN(f) {
+		if err != nil && !errors.Is(err, strconv.ErrRange) {
+			return 0, false
+		}
+		if math.IsNaN(f) {
 			return 0, false
 		}
 		return f, true
@@ -1311,6 +1314,61 @@ func jsonNumericValue(v any) (float64, bool) {
 
 func isUnsafeJSONPathSegment(seg string) bool {
 	return seg == "__proto__" || seg == "constructor" || seg == "prototype"
+}
+
+func getOrderedJSONNestedProperty(obj *orderedJSONObj, dottedPath string) (any, bool) {
+	if obj == nil || dottedPath == "" {
+		return nil, false
+	}
+	keys := strings.Split(dottedPath, ".")
+	current := obj
+	for i, key := range keys {
+		if key == "" {
+			return nil, false
+		}
+		val, exists := current.Get(key)
+		if !exists {
+			return nil, false
+		}
+		if i == len(keys)-1 {
+			return val, true
+		}
+		nextObj, ok := val.(*orderedJSONObj)
+		if !ok || nextObj == nil {
+			return nil, false
+		}
+		current = nextObj
+	}
+	return nil, false
+}
+
+func deleteOrderedJSONNestedPropertySafe(obj *orderedJSONObj, dottedPath string) {
+	if obj == nil || dottedPath == "" {
+		return
+	}
+	keys := strings.Split(dottedPath, ".")
+	for _, k := range keys {
+		if isUnsafeJSONPathSegment(k) {
+			return
+		}
+	}
+	lastKey := keys[len(keys)-1]
+	if lastKey == "" {
+		return
+	}
+	current := obj
+	for _, key := range keys[:len(keys)-1] {
+		nextVal, exists := current.Get(key)
+		if !exists {
+			return
+		}
+		nextObj, ok := nextVal.(*orderedJSONObj)
+		if !ok || nextObj == nil {
+			return
+		}
+		current = nextObj
+	}
+	current.Delete(lastKey)
 }
 
 func setOrderedJSONNestedPropertySafe(obj *orderedJSONObj, dottedPath string, value any) {
@@ -1452,6 +1510,159 @@ func migrateQwenV1ToV2(source *orderedJSONObj) *orderedJSONObj {
 	return result
 }
 
+// Qwen 0.29.5 V2_TO_V3_BOOLEAN_MAP and CONSOLIDATED_V2_PATHS (chunk-IH52ZLCU.js).
+var qwenV2ToV3ConsolidatedPaths = []struct {
+	newPath  string
+	oldPaths []string
+}{
+	{
+		newPath:  "general.enableAutoUpdate",
+		oldPaths: []string{"general.disableAutoUpdate", "general.disableUpdateNag"},
+	},
+}
+
+var qwenV2ToV3BooleanEntries = []struct {
+	oldPath string
+	newPath string
+}{
+	{"general.disableAutoUpdate", "general.enableAutoUpdate"},
+	{"general.disableUpdateNag", "general.enableAutoUpdate"},
+	{"ui.accessibility.disableLoadingPhrases", "ui.accessibility.enableLoadingPhrases"},
+	{"context.fileFiltering.disableFuzzySearch", "context.fileFiltering.enableFuzzySearch"},
+	{"model.generationConfig.disableCacheControl", "model.generationConfig.enableCacheControl"},
+}
+
+func normalizeQwenDisableValue(val any, present bool) (isPresent bool, isValid bool, boolVal bool) {
+	if !present {
+		return false, false, false
+	}
+	switch x := val.(type) {
+	case bool:
+		return true, true, x
+	case string:
+		switch strings.ToLower(strings.TrimSpace(x)) {
+		case "true":
+			return true, true, true
+		case "false":
+			return true, true, false
+		}
+	}
+	return true, false, false
+}
+
+// shouldMigrateQwenV2ToV3 mirrors Qwen 0.29.5 V2ToV3Migration.shouldMigrate (chunk-IH52ZLCU.js).
+func shouldMigrateQwenV2ToV3(obj *orderedJSONObj) bool {
+	if obj == nil {
+		return false
+	}
+	verVal, hasVer := obj.Get("$version")
+	if !hasVer {
+		return false
+	}
+	verNum, isNum := jsonNumericValue(verVal)
+	return isNum && verNum == 2
+}
+
+// migrateQwenV2ToV3 mirrors Qwen 0.29.5 V2ToV3Migration.migrate (chunk-IH52ZLCU.js).
+func migrateQwenV2ToV3(source *orderedJSONObj) *orderedJSONObj {
+	result := cloneOrderedJSONValue(source).(*orderedJSONObj)
+	processedPaths := map[string]bool{}
+
+	for _, entry := range qwenV2ToV3ConsolidatedPaths {
+		hasAnyDisable := false
+		hasAnyBooleanValue := false
+		for _, oldPath := range entry.oldPaths {
+			oldVal, exists := getOrderedJSONNestedProperty(result, oldPath)
+			isPresent, isValid, boolVal := normalizeQwenDisableValue(oldVal, exists)
+			if !isPresent {
+				continue
+			}
+			deleteOrderedJSONNestedPropertySafe(result, oldPath)
+			processedPaths[oldPath] = true
+			if isValid {
+				hasAnyBooleanValue = true
+				if boolVal {
+					hasAnyDisable = true
+				}
+			}
+		}
+		if hasAnyBooleanValue {
+			setOrderedJSONNestedPropertySafe(result, entry.newPath, !hasAnyDisable)
+		}
+	}
+
+	for _, entry := range qwenV2ToV3BooleanEntries {
+		if processedPaths[entry.oldPath] {
+			continue
+		}
+		oldVal, exists := getOrderedJSONNestedProperty(result, entry.oldPath)
+		isPresent, isValid, boolVal := normalizeQwenDisableValue(oldVal, exists)
+		if !isPresent {
+			continue
+		}
+		deleteOrderedJSONNestedPropertySafe(result, entry.oldPath)
+		if isValid {
+			setOrderedJSONNestedPropertySafe(result, entry.newPath, !boolVal)
+		}
+	}
+
+	result.Set("$version", json.Number("3"))
+	result.canonicalOrder()
+	return result
+}
+
+const qwenGitCoAuthorPath = "general.gitCoAuthor"
+
+func newQwenGitCoAuthorObj(commit, pr bool) *orderedJSONObj {
+	o := newOrderedJSONObj()
+	o.Set("commit", commit)
+	o.Set("pr", pr)
+	return o
+}
+
+// shouldMigrateQwenV3ToV4 mirrors Qwen 0.29.5 V3ToV4Migration.shouldMigrate (chunk-IH52ZLCU.js).
+func shouldMigrateQwenV3ToV4(obj *orderedJSONObj) bool {
+	if obj == nil {
+		return false
+	}
+	if verVal, hasVer := obj.Get("$version"); hasVer {
+		verNum, isNum := jsonNumericValue(verVal)
+		return isNum && verNum == 3
+	}
+	val, exists := getOrderedJSONNestedProperty(obj, qwenGitCoAuthorPath)
+	if !exists {
+		return false
+	}
+	return !isOrderedJSONPlainObject(val)
+}
+
+// migrateQwenV3ToV4 mirrors Qwen 0.29.5 V3ToV4Migration.migrate (chunk-IH52ZLCU.js).
+func migrateQwenV3ToV4(source *orderedJSONObj) *orderedJSONObj {
+	result := cloneOrderedJSONValue(source).(*orderedJSONObj)
+	if val, exists := getOrderedJSONNestedProperty(result, qwenGitCoAuthorPath); exists {
+		switch x := val.(type) {
+		case bool:
+			setOrderedJSONNestedPropertySafe(result, qwenGitCoAuthorPath, newQwenGitCoAuthorObj(x, x))
+		case string:
+			switch strings.ToLower(strings.TrimSpace(x)) {
+			case "true", "yes", "on", "1", "enabled":
+				setOrderedJSONNestedPropertySafe(result, qwenGitCoAuthorPath, newQwenGitCoAuthorObj(true, true))
+			case "false", "no", "off", "0", "disabled", "":
+				setOrderedJSONNestedPropertySafe(result, qwenGitCoAuthorPath, newQwenGitCoAuthorObj(false, false))
+			default:
+				setOrderedJSONNestedPropertySafe(result, qwenGitCoAuthorPath, newQwenGitCoAuthorObj(false, false))
+			}
+		default:
+			if !isOrderedJSONPlainObject(val) {
+				setOrderedJSONNestedPropertySafe(result, qwenGitCoAuthorPath, newQwenGitCoAuthorObj(false, false))
+			}
+		}
+	}
+	result.Set("$version", json.Number("4"))
+	result.canonicalOrder()
+	return result
+}
+
 // shouldMigrateQwenV5ToV4 mirrors Qwen 0.29.5 V5ToV4Migration.shouldMigrate (chunk-IH52ZLCU.js).
 func shouldMigrateQwenV5ToV4(obj *orderedJSONObj) bool {
 	if obj == nil {
@@ -1506,14 +1717,26 @@ func migrateQwenV5ToV4(source *orderedJSONObj) *orderedJSONObj {
 }
 
 // migrateQwenSettingsLayerInMemory applies Qwen 0.29.5's in-memory convergence migrations
-// (V1ToV2Migration followed by V5ToV4Migration) without mutating disk files.
+// (needsMigration + MigrationScheduler over CONVERGENCE_MIGRATIONS: V1→V2, V2→V3, V3→V4, V5→V4)
+// without mutating disk files.
 func migrateQwenSettingsLayerInMemory(obj *orderedJSONObj) *orderedJSONObj {
 	if obj == nil {
 		return nil
 	}
+	if verVal, hasVer := obj.Get("$version"); hasVer {
+		if verNum, isNum := jsonNumericValue(verVal); isNum && verNum == 4 {
+			return obj
+		}
+	}
 	current := obj
 	if shouldMigrateQwenV1ToV2(current) {
 		current = migrateQwenV1ToV2(current)
+	}
+	if shouldMigrateQwenV2ToV3(current) {
+		current = migrateQwenV2ToV3(current)
+	}
+	if shouldMigrateQwenV3ToV4(current) {
+		current = migrateQwenV3ToV4(current)
 	}
 	if shouldMigrateQwenV5ToV4(current) {
 		current = migrateQwenV5ToV4(current)
