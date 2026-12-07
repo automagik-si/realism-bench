@@ -1693,8 +1693,8 @@ func canonicalQwenTrustPath(p, cwd string) string {
 		return ""
 	}
 	cleanResolved := filepath.Clean(resolved)
-	if eval, err := filepath.EvalSymlinks(cleanResolved); err == nil && eval != "" {
-		return filepath.Clean(eval)
+	if canon, ok, err := resolveTrustRealpathInRoot(nil, "", "", cleanResolved); err == nil && ok && canon != "" {
+		return canon
 	}
 	return cleanResolved
 }
@@ -1711,80 +1711,308 @@ func canonicalQwenTrustPathInRoot(root *os.Root, absWS, realWS, p, cwd string) (
 		return "", nil
 	}
 	// Match Node.js fs.realpathSync (called by Qwen 0.29.5 getPathComparisonVariants in
-	// chunk-IDXJIDME.js): lexically normalize via path.resolve BEFORE resolving symlinks.
+	// chunk-IDXJIDME.js): lexically normalize via path.resolve BEFORE resolving symlinks,
+	// and apply lexical path.resolve(previous, linkTarget) on symlink targets while keeping
+	// workspace traversal anchored to root and propagating workspace root identity errors.
 	cleanResolved := filepath.Clean(resolved)
+	canon, ok, err := resolveTrustRealpathInRoot(root, absWS, realWS, cleanResolved)
+	if err != nil {
+		return "", err
+	}
+	if ok && canon != "" {
+		return canon, nil
+	}
+	return cleanResolved, nil
+}
 
+// resolveTrustRealpathInRoot mirrors Node.js fs.realpathSync for Qwen trust-path comparison:
+// it walks components left-to-right (up to maxWorkspaceSymlinkHops), verifies symlink targets
+// exist in kernel order (matching Node's binding.stat(base)), and then applies Node's lexical
+// path.resolve(previous, linkTarget) + path.resolve(resolvedLink, suffix) before restarting.
+// Workspace-local components stay strictly anchored to root (*os.Root) with directory identity
+// checks, and re-entry from external aliases into absWS/realWS verifies os.SameFile against root.
+func resolveTrustRealpathInRoot(root *os.Root, absWS, realWS, startPath string) (string, bool, error) {
+	if startPath == "" {
+		return "", false, nil
+	}
+	curPath := filepath.Clean(startPath)
+	if !filepath.IsAbs(curPath) {
+		if abs, err := filepath.Abs(curPath); err == nil && abs != "" {
+			curPath = filepath.Clean(abs)
+		}
+	}
 	canonBase := realWS
 	if canonBase == "" {
 		canonBase = absWS
 	}
-
-	if matchExactWorkspaceBase(cleanResolved, absWS) || (realWS != "" && matchExactWorkspaceBase(cleanResolved, realWS)) {
-		return canonBase, nil
-	}
-
-	var (
-		relRaw     string
-		isLocalRel bool
-	)
-	if stripped, ok := stripUncleanedWorkspacePrefix(cleanResolved, absWS); ok {
-		relRaw = stripped
-		isLocalRel = true
-	} else if realWS != "" && realWS != absWS {
-		if stripped, ok := stripUncleanedWorkspacePrefix(cleanResolved, realWS); ok {
-			relRaw = stripped
-			isLocalRel = true
+	verifyRootIdentity := func(base, alias string) error {
+		if root == nil || base == "" {
+			return nil
 		}
-	}
-
-	if isLocalRel {
-		segs := splitOSPathSegments(relRaw)
-		res, rerr := resolvePathInPinnedRoot(root, absWS, realWS, segs, false)
+		rootSt, rerr := root.Stat(".")
 		if rerr != nil {
-			return cleanResolved, nil
+			return rerr
 		}
-		if res.escaped {
-			if res.escapedPath != "" {
-				reentryRel, inside, reErr := resolveExternalPathIntoWorkspace(root, absWS, realWS, res.escapedPath, false)
-				if reErr != nil {
-					return "", reErr
-				}
-				if inside {
-					if reentryRel == "" || reentryRel == "." {
-						return canonBase, nil
-					}
-					return filepath.Clean(filepath.Join(canonBase, filepath.FromSlash(reentryRel))), nil
-				}
-				if eval, err := filepath.EvalSymlinks(res.escapedPath); err == nil && eval != "" {
-					return filepath.Clean(eval), nil
-				}
-				return cleanResolved, nil
+		wsSt, werr := os.Stat(base)
+		if werr != nil {
+			return werr
+		}
+		if !os.SameFile(rootSt, wsSt) {
+			return fmt.Errorf("workspace root identity mismatch for external alias %q", alias)
+		}
+		return nil
+	}
+	hops := 0
+	for {
+		curPath = filepath.Clean(curPath)
+		if root != nil && (absWS != "" || realWS != "") {
+			if matchExactWorkspaceBase(curPath, absWS) || (realWS != "" && matchExactWorkspaceBase(curPath, realWS)) {
+				return canonBase, true, nil
 			}
-			return cleanResolved, nil
+			var (
+				relRaw     string
+				isLocalRel bool
+			)
+			if stripped, ok := stripUncleanedWorkspacePrefix(curPath, absWS); ok {
+				relRaw = stripped
+				isLocalRel = true
+			} else if realWS != "" && realWS != absWS {
+				if stripped, ok := stripUncleanedWorkspacePrefix(curPath, realWS); ok {
+					relRaw = stripped
+					isLocalRel = true
+				}
+			}
+			if isLocalRel {
+				nextPath, resolvedCanon, done, ok, err := stepTrustRealpathInPinnedRoot(root, absWS, realWS, canonBase, splitOSPathSegments(relRaw), &hops)
+				if err != nil {
+					return "", false, err
+				}
+				if done {
+					return resolvedCanon, ok, nil
+				}
+				curPath = nextPath
+				continue
+			}
 		}
-		if res.brokenMissing || res.notDir {
-			return cleanResolved, nil
+		nextPath, resolvedCanon, done, ok, err := stepTrustRealpathExternal(root, absWS, realWS, curPath, &hops, verifyRootIdentity)
+		if err != nil {
+			return "", false, err
 		}
-		if res.rel == "" || res.rel == "." {
-			return canonBase, nil
+		if done {
+			return resolvedCanon, ok, nil
 		}
-		return filepath.Clean(filepath.Join(canonBase, filepath.FromSlash(res.rel))), nil
+		curPath = nextPath
+	}
+}
+
+func stepTrustRealpathInPinnedRoot(root *os.Root, absWS, realWS, canonBase string, segs []string, hops *int) (nextPath, resolvedCanon string, done, ok bool, err error) {
+	var (
+		stack     []string
+		openRoots []*os.Root
+	)
+	closeAll := func() {
+		for i := len(openRoots) - 1; i >= 0; i-- {
+			_ = openRoots[i].Close()
+		}
+		openRoots = nil
+	}
+	defer closeAll()
+
+	curRoot := func() *os.Root {
+		if len(openRoots) == 0 {
+			return root
+		}
+		return openRoots[len(openRoots)-1]
 	}
 
-	reentryRel, inside, reErr := resolveExternalPathIntoWorkspace(root, absWS, realWS, cleanResolved, false)
-	if reErr != nil {
-		return "", reErr
-	}
-	if inside {
-		if reentryRel == "" || reentryRel == "." {
-			return canonBase, nil
+	for i := 0; i < len(segs); i++ {
+		comp := segs[i]
+		if comp == "" || comp == "." {
+			continue
 		}
-		return filepath.Clean(filepath.Join(canonBase, filepath.FromSlash(reentryRel))), nil
+		cr := curRoot()
+		st, lerr := cr.Lstat(comp)
+		if lerr != nil {
+			return "", "", true, false, nil
+		}
+		if st.Mode()&os.ModeSymlink != 0 {
+			*hops++
+			if *hops > maxWorkspaceSymlinkHops {
+				return "", "", true, false, nil
+			}
+			// Match Node fs.realpathSync's binding.stat(base) before readlink: verify the symlink
+			// resolves to an existing entry in kernel order while keeping traversal anchored to root.
+			linkSegs := make([]string, 0, len(stack)+1)
+			linkSegs = append(linkSegs, stack...)
+			linkSegs = append(linkSegs, comp)
+			checkRes, cerr := resolvePathInPinnedRoot(root, absWS, realWS, linkSegs, false)
+			if cerr != nil {
+				if strings.Contains(cerr.Error(), "changed during resolution") {
+					return "", "", true, false, cerr
+				}
+				return "", "", true, false, nil
+			}
+			if checkRes.escaped {
+				if checkRes.escapedPath == "" {
+					return "", "", true, false, nil
+				}
+				_, inside, reErr := resolveExternalPathIntoWorkspace(root, absWS, realWS, checkRes.escapedPath, false)
+				if reErr != nil {
+					return "", "", true, false, reErr
+				}
+				if !inside {
+					if _, serr := os.Stat(checkRes.escapedPath); serr != nil {
+						return "", "", true, false, nil
+					}
+				}
+			} else if checkRes.brokenMissing || checkRes.notDir || !checkRes.exists {
+				return "", "", true, false, nil
+			}
+
+			linkTarget, rerr := cr.Readlink(comp)
+			if rerr != nil || linkTarget == "" {
+				return "", "", true, false, nil
+			}
+			previous := canonBase
+			if len(stack) > 0 {
+				previous = filepath.Join(canonBase, filepath.Join(stack...))
+			}
+			var resolvedLink string
+			if filepath.IsAbs(linkTarget) {
+				resolvedLink = filepath.Clean(linkTarget)
+			} else {
+				resolvedLink = filepath.Clean(filepath.Join(previous, linkTarget))
+			}
+			next := resolvedLink
+			if i+1 < len(segs) {
+				next = filepath.Clean(filepath.Join(resolvedLink, filepath.Join(segs[i+1:]...)))
+			}
+			return next, "", false, false, nil
+		}
+		if st.IsDir() {
+			if i+1 < len(segs) {
+				nextRoot, oerr := cr.OpenRoot(comp)
+				if oerr != nil {
+					return "", "", true, false, nil
+				}
+				nextSt, serr := nextRoot.Stat(".")
+				if serr != nil {
+					_ = nextRoot.Close()
+					return "", "", true, false, nil
+				}
+				if !os.SameFile(st, nextSt) {
+					_ = nextRoot.Close()
+					return "", "", true, false, fmt.Errorf("workspace directory component %q changed during resolution", comp)
+				}
+				stack = append(stack, comp)
+				openRoots = append(openRoots, nextRoot)
+			} else {
+				stack = append(stack, comp)
+			}
+			continue
+		}
+		if i+1 < len(segs) {
+			return "", "", true, false, nil
+		}
+		stack = append(stack, comp)
 	}
-	if eval, err := filepath.EvalSymlinks(cleanResolved); err == nil && eval != "" {
-		return filepath.Clean(eval), nil
+	if len(stack) == 0 {
+		return "", canonBase, true, true, nil
 	}
-	return cleanResolved, nil
+	return "", filepath.Clean(filepath.Join(canonBase, filepath.Join(stack...))), true, true, nil
+}
+
+func stepTrustRealpathExternal(root *os.Root, absWS, realWS, curPath string, hops *int, verifyRootIdentity func(base, alias string) error) (nextPath, resolvedCanon string, done, ok bool, err error) {
+	vol := filepath.VolumeName(curPath)
+	rootPrefix := vol
+	if len(curPath) > len(vol) && os.IsPathSeparator(curPath[len(vol)]) {
+		rootPrefix = curPath[:len(vol)+1]
+	}
+	if rootPrefix == "" {
+		return "", "", true, false, nil
+	}
+	if runtime.GOOS == "windows" {
+		if _, lerr := os.Lstat(rootPrefix); lerr != nil {
+			return "", "", true, false, nil
+		}
+	}
+	rest := curPath[len(rootPrefix):]
+	segs := splitOSPathSegments(rest)
+	current := rootPrefix
+	for i := 0; i < len(segs); i++ {
+		comp := segs[i]
+		if comp == "" || comp == "." {
+			continue
+		}
+		previous := current
+		base := filepath.Join(previous, comp)
+		st, lerr := os.Lstat(base)
+		if lerr != nil {
+			return "", "", true, false, nil
+		}
+		if st.Mode()&os.ModeSymlink != 0 {
+			*hops++
+			if *hops > maxWorkspaceSymlinkHops {
+				return "", "", true, false, nil
+			}
+			if _, serr := os.Stat(base); serr != nil {
+				return "", "", true, false, nil
+			}
+			linkTarget, rerr := os.Readlink(base)
+			if rerr != nil || linkTarget == "" {
+				return "", "", true, false, nil
+			}
+			var resolvedLink string
+			if filepath.IsAbs(linkTarget) {
+				resolvedLink = filepath.Clean(linkTarget)
+			} else {
+				resolvedLink = filepath.Clean(filepath.Join(previous, linkTarget))
+			}
+			next := resolvedLink
+			if i+1 < len(segs) {
+				next = filepath.Clean(filepath.Join(resolvedLink, filepath.Join(segs[i+1:]...)))
+			}
+			if root != nil {
+				matchedBase := ""
+				if matchExactWorkspaceBase(next, absWS) {
+					matchedBase = absWS
+				} else if realWS != "" && matchExactWorkspaceBase(next, realWS) {
+					matchedBase = realWS
+				} else if _, inside := stripUncleanedWorkspacePrefix(next, absWS); inside {
+					matchedBase = absWS
+				} else if realWS != "" {
+					if _, inside := stripUncleanedWorkspacePrefix(next, realWS); inside {
+						matchedBase = realWS
+					}
+				}
+				if matchedBase != "" {
+					if verr := verifyRootIdentity(matchedBase, curPath); verr != nil {
+						return "", "", true, false, verr
+					}
+				}
+			}
+			return next, "", false, false, nil
+		}
+		if !st.IsDir() && i+1 < len(segs) {
+			return "", "", true, false, nil
+		}
+		current = base
+		if root != nil && i+1 < len(segs) {
+			if matchExactWorkspaceBase(current, absWS) || (realWS != "" && matchExactWorkspaceBase(current, realWS)) {
+				if verr := verifyRootIdentity(current, curPath); verr != nil {
+					return "", "", true, false, verr
+				}
+				return filepath.Clean(filepath.Join(current, filepath.Join(segs[i+1:]...))), "", false, false, nil
+			}
+		}
+	}
+	finalPath := filepath.Clean(current)
+	if root != nil && (matchExactWorkspaceBase(finalPath, absWS) || (realWS != "" && matchExactWorkspaceBase(finalPath, realWS))) {
+		if verr := verifyRootIdentity(finalPath, curPath); verr != nil {
+			return "", "", true, false, verr
+		}
+	}
+	return "", finalPath, true, true, nil
 }
 
 // qwenTrustPathDepth matches Qwen 0.29.5 pathDepth (chunk-EIPLDYEY.js): counts non-empty
@@ -1812,9 +2040,6 @@ func qwenTrustPathDepth(p string) int {
 // symlinks, we normalize lexically first and then resolve symlinks strictly on that normalized
 // path (with workspace-local resolution anchored to root and propagating root identity errors).
 func qwenTrustPathVariantsInRoot(root *os.Root, absWS, realWS, rawPath, cwd string) ([]string, error) {
-	if rawPath == "" {
-		return nil, nil
-	}
 	var variants []string
 	addVariant := func(v string) {
 		if v == "" {
@@ -1828,7 +2053,18 @@ func qwenTrustPathVariantsInRoot(root *os.Root, absWS, realWS, rawPath, cwd stri
 		}
 		variants = append(variants, clean)
 	}
-	lex := joinUncleanedPath(cwd, rawPath)
+	var lex string
+	if rawPath == "" {
+		// Match Node.js path.resolve(cwd, "") == cwd (Qwen 0.29.5 getPathComparisonVariants).
+		lex = cwd
+		if lex == "" {
+			if wd, err := os.Getwd(); err == nil && wd != "" {
+				lex = wd
+			}
+		}
+	} else {
+		lex = joinUncleanedPath(cwd, rawPath)
+	}
 	if lex == "" {
 		return nil, nil
 	}
@@ -1937,7 +2173,7 @@ func evalQwenWorkspaceTrustInRoot(root *os.Root, absWS, realWS, targetDir, trust
 	if err != nil {
 		return qwenTrustUndecided, localErr
 	}
-	var rules map[string]string
+	var rules map[string]any
 	if err := json.Unmarshal(sanitizeJSONC(raw), &rules); err != nil {
 		return qwenTrustUndecided, nil
 	}
@@ -1951,8 +2187,9 @@ func evalQwenWorkspaceTrustInRoot(root *os.Root, absWS, realWS, targetDir, trust
 	bestDepth := -1
 	bestMatched := false
 	bestTrusted := false
-	for rulePath, level := range rules {
-		if rulePath == "" {
+	for rulePath, rawLevel := range rules {
+		level, ok := rawLevel.(string)
+		if !ok {
 			continue
 		}
 		var (

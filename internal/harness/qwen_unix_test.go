@@ -1702,3 +1702,263 @@ func TestFix20AstraFindings(t *testing.T) {
 		}
 	})
 }
+
+func TestFix21AstraFindings(t *testing.T) {
+	clearEnv := func(t *testing.T) {
+		t.Helper()
+		for _, k := range []string{
+			"QWEN_HOME",
+			"QWEN_CODE_SYSTEM_SETTINGS_PATH",
+			"QWEN_CODE_SYSTEM_DEFAULTS_PATH",
+			"QWEN_CODE_TRUSTED_FOLDERS_PATH",
+			"OPENAI_BASE_URL",
+			"OPENAI_MODEL",
+			"OPENAI_API_KEY",
+		} {
+			t.Setenv(k, "")
+			_ = os.Unsetenv(k)
+		}
+	}
+
+	setupTrustFixture := func(t *testing.T) (userQwen, wsPath string, root *os.Root, writeTrust func(string)) {
+		t.Helper()
+		clearEnv(t)
+		fakeHome := t.TempDir()
+		t.Setenv("HOME", fakeHome)
+		userQwen = filepath.Join(fakeHome, ".qwen")
+		if err := os.MkdirAll(userQwen, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(userQwen, "settings.json"), []byte(`{
+			"security": {"folderTrust": {"enabled": true}, "auth": {"selectedType": "openai"}},
+			"model": {"name": "user-model"},
+			"modelProviders": {"openai": [{"id": "user-model", "baseUrl": "https://user.example.com/v1"}]}
+		}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		wsPath = t.TempDir()
+		if err := os.MkdirAll(filepath.Join(wsPath, ".qwen"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(wsPath, ".qwen", "settings.json"), []byte(`{
+			"model": {"name": "ws-model"},
+			"modelProviders": {"openai": [{"id": "ws-model", "baseUrl": "http://127.0.0.1:8241/v1"}]}
+		}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		var err error
+		root, err = os.OpenRoot(wsPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = root.Close() })
+
+		writeTrust = func(content string) {
+			t.Helper()
+			if err := os.WriteFile(filepath.Join(userQwen, "trustedFolders.json"), []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return userQwen, wsPath, root, writeTrust
+	}
+
+	t.Run("Finding 3: alias-target Node fs.realpathSync-compatible trust link-target handling while preserving literal file reads", func(t *testing.T) {
+		_, wsPath, root, writeTrust := setupTrustFixture(t)
+		realWS, err := filepath.EvalSymlinks(wsPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(wsPath, "nested", "dir"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(wsPath, "other"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("nested/dir", filepath.Join(wsPath, "sublink")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("sublink/..", filepath.Join(wsPath, "alias")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("nonexistent/..", filepath.Join(wsPath, "badalias")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("sublink/../other", filepath.Join(wsPath, "aliasOther")); err != nil {
+			t.Fatal(err)
+		}
+
+		aliasPath := filepath.Join(wsPath, "alias")
+		vars, err := qwenTrustPathVariantsInRoot(root, wsPath, realWS, aliasPath, wsPath)
+		if err != nil {
+			t.Fatalf("qwenTrustPathVariantsInRoot(alias): %v", err)
+		}
+		hasWS := false
+		for _, v := range vars {
+			if v == realWS || v == wsPath {
+				hasWS = true
+			}
+		}
+		if !hasWS {
+			t.Fatalf("qwenTrustPathVariantsInRoot(alias) = %v, want to include workspace %q", vars, realWS)
+		}
+
+		// Dangling symlink (nonexistent/..) must fail binding.stat parity check -> no workspace variant.
+		badVars, err := qwenTrustPathVariantsInRoot(root, wsPath, realWS, filepath.Join(wsPath, "badalias"), wsPath)
+		if err != nil {
+			t.Fatalf("qwenTrustPathVariantsInRoot(badalias): %v", err)
+		}
+		for _, v := range badVars {
+			if v == realWS || v == wsPath {
+				t.Fatalf("qwenTrustPathVariantsInRoot(badalias) = %v, must NOT include workspace %q", badVars, realWS)
+			}
+		}
+
+		// aliasOther (sublink/../other) fails kernel stat until nested/other exists, then resolves to ws/other.
+		otherVarsBefore, err := qwenTrustPathVariantsInRoot(root, wsPath, realWS, filepath.Join(wsPath, "aliasOther"), wsPath)
+		if err != nil {
+			t.Fatalf("qwenTrustPathVariantsInRoot(aliasOther before): %v", err)
+		}
+		wantOther := filepath.Join(realWS, "other")
+		for _, v := range otherVarsBefore {
+			if v == wantOther {
+				t.Fatalf("aliasOther resolved to %q before nested/other existed: %v", wantOther, otherVarsBefore)
+			}
+		}
+		if err := os.MkdirAll(filepath.Join(wsPath, "nested", "other"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		otherVarsAfter, err := qwenTrustPathVariantsInRoot(root, wsPath, realWS, filepath.Join(wsPath, "aliasOther"), wsPath)
+		if err != nil {
+			t.Fatalf("qwenTrustPathVariantsInRoot(aliasOther after): %v", err)
+		}
+		foundOther := false
+		for _, v := range otherVarsAfter {
+			if v == wantOther {
+				foundOther = true
+			}
+		}
+		if !foundOther {
+			t.Fatalf("aliasOther after nested/other created = %v, want to include %q", otherVarsAfter, wantOther)
+		}
+
+		// End-to-end: TRUST_FOLDER on alias selects workspace provider!
+		writeTrust(fmt.Sprintf(`{%q: "TRUST_FOLDER"}`, aliasPath))
+		cfg, err := LoadEffectiveQwenSettingsInRoot(root, wsPath)
+		if err != nil {
+			t.Fatalf("LoadEffectiveQwenSettingsInRoot(alias TRUST_FOLDER): %v", err)
+		}
+		if _, _, ep, ok := ResolveQwenActiveEndpoint("", cfg); !ok || ep != "http://127.0.0.1:8241/v1" {
+			t.Fatalf("alias TRUST_FOLDER endpoint = (%q, %v), want workspace provider http://127.0.0.1:8241/v1", ep, ok)
+		}
+		// Unpinned LoadEffectiveQwenSettings must agree identically!
+		cfgNoRoot, err := LoadEffectiveQwenSettings(wsPath)
+		if err != nil {
+			t.Fatalf("LoadEffectiveQwenSettings(alias TRUST_FOLDER): %v", err)
+		}
+		if _, _, ep, ok := ResolveQwenActiveEndpoint("", cfgNoRoot); !ok || ep != "http://127.0.0.1:8241/v1" {
+			t.Fatalf("unpinned alias TRUST_FOLDER endpoint = (%q, %v), want workspace provider http://127.0.0.1:8241/v1", ep, ok)
+		}
+
+		// TRUST_PARENT on alias/child -> dirname is alias -> trusts workspace!
+		writeTrust(fmt.Sprintf(`{%q: "TRUST_PARENT"}`, filepath.Join(aliasPath, "child")))
+		cfg, err = LoadEffectiveQwenSettingsInRoot(root, wsPath)
+		if err != nil {
+			t.Fatalf("LoadEffectiveQwenSettingsInRoot(alias/child TRUST_PARENT): %v", err)
+		}
+		if _, _, ep, ok := ResolveQwenActiveEndpoint("", cfg); !ok || ep != "http://127.0.0.1:8241/v1" {
+			t.Fatalf("alias/child TRUST_PARENT endpoint = (%q, %v), want workspace provider http://127.0.0.1:8241/v1", ep, ok)
+		}
+
+		// Literal settings-file reads MUST still follow POSIX kernel namei (alias/sys.json -> nested/sys.json, NOT ws/sys.json).
+		if err := os.WriteFile(filepath.Join(wsPath, "nested", "sys.json"), []byte(`{
+			"security": {"auth": {"selectedType": "openai"}},
+			"model": {"name": "nested-sys-model"},
+			"modelProviders": {"openai": [{"id": "nested-sys-model", "baseUrl": "http://127.0.0.1:8249/v1"}]}
+		}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(wsPath, "sys.json"), []byte(`{
+			"security": {"auth": {"selectedType": "openai"}},
+			"model": {"name": "wrong-root-sys-model"},
+			"modelProviders": {"openai": [{"id": "wrong-root-sys-model", "baseUrl": "http://127.0.0.1:8299/v1"}]}
+		}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", filepath.Join(wsPath, "alias", "sys.json"))
+		cfgSys, err := LoadEffectiveQwenSettingsInRoot(root, wsPath)
+		if err != nil {
+			t.Fatalf("LoadEffectiveQwenSettingsInRoot(literal alias/sys.json): %v", err)
+		}
+		if _, _, ep, ok := ResolveQwenActiveEndpoint("", cfgSys); !ok || ep != "http://127.0.0.1:8249/v1" {
+			t.Fatalf("literal alias/sys.json endpoint = (%q, %v), want kernel-namei nested/sys.json http://127.0.0.1:8249/v1", ep, ok)
+		}
+	})
+
+	t.Run("Finding 4: mixed-types trustedFolders.json skips non-string values individually without discarding valid siblings", func(t *testing.T) {
+		_, wsPath, root, writeTrust := setupTrustFixture(t)
+
+		writeTrust(fmt.Sprintf(`{%q: "TRUST_FOLDER", "/unrelated-bool": true, "/unrelated-num": 42, "/unrelated-null": null, "/unrelated-obj": {}, "/unrelated-arr": ["TRUST_FOLDER"]}`, wsPath))
+		cfg, err := LoadEffectiveQwenSettingsInRoot(root, wsPath)
+		if err != nil {
+			t.Fatalf("LoadEffectiveQwenSettingsInRoot(mixed-types allow): %v", err)
+		}
+		if _, _, ep, ok := ResolveQwenActiveEndpoint("", cfg); !ok || ep != "http://127.0.0.1:8241/v1" {
+			t.Fatalf("mixed-types allow endpoint = (%q, %v), want workspace provider http://127.0.0.1:8241/v1", ep, ok)
+		}
+
+		// Non-string value on workspace itself is ignored -> undecided (user provider).
+		writeTrust(fmt.Sprintf(`{%q: true}`, wsPath))
+		cfg, err = LoadEffectiveQwenSettingsInRoot(root, wsPath)
+		if err != nil {
+			t.Fatalf("LoadEffectiveQwenSettingsInRoot(bool on workspace): %v", err)
+		}
+		if _, _, ep, ok := ResolveQwenActiveEndpoint("", cfg); !ok || ep != "https://user.example.com/v1" {
+			t.Fatalf("bool on workspace endpoint = (%q, %v), want user provider https://user.example.com/v1", ep, ok)
+		}
+	})
+
+	t.Run("Finding 5: cwd-empty rule key resolves to launch directory workDir for TRUST_FOLDER, TRUST_PARENT, and DO_NOT_TRUST", func(t *testing.T) {
+		_, wsPath, root, writeTrust := setupTrustFixture(t)
+
+		// Empty key TRUST_FOLDER -> trusts workDir (workspace provider).
+		writeTrust(`{"": "TRUST_FOLDER"}`)
+		cfg, err := LoadEffectiveQwenSettingsInRoot(root, wsPath)
+		if err != nil {
+			t.Fatalf("LoadEffectiveQwenSettingsInRoot(empty TRUST_FOLDER): %v", err)
+		}
+		if _, _, ep, ok := ResolveQwenActiveEndpoint("", cfg); !ok || ep != "http://127.0.0.1:8241/v1" {
+			t.Fatalf("empty TRUST_FOLDER endpoint = (%q, %v), want workspace provider http://127.0.0.1:8241/v1", ep, ok)
+		}
+
+		// Empty key TRUST_PARENT -> path.dirname("") == "." -> resolves to workDir (workspace provider).
+		writeTrust(`{"": "TRUST_PARENT"}`)
+		cfg, err = LoadEffectiveQwenSettingsInRoot(root, wsPath)
+		if err != nil {
+			t.Fatalf("LoadEffectiveQwenSettingsInRoot(empty TRUST_PARENT): %v", err)
+		}
+		if _, _, ep, ok := ResolveQwenActiveEndpoint("", cfg); !ok || ep != "http://127.0.0.1:8241/v1" {
+			t.Fatalf("empty TRUST_PARENT endpoint = (%q, %v), want workspace provider http://127.0.0.1:8241/v1", ep, ok)
+		}
+
+		// Empty key DO_NOT_TRUST beats parent TRUST_FOLDER and ties with exact workspace TRUST_FOLDER -> user provider.
+		writeTrust(fmt.Sprintf(`{"": "DO_NOT_TRUST", %q: "TRUST_FOLDER"}`, filepath.Dir(wsPath)))
+		cfg, err = LoadEffectiveQwenSettingsInRoot(root, wsPath)
+		if err != nil {
+			t.Fatalf("LoadEffectiveQwenSettingsInRoot(empty DO_NOT_TRUST vs parent): %v", err)
+		}
+		if _, _, ep, ok := ResolveQwenActiveEndpoint("", cfg); !ok || ep != "https://user.example.com/v1" {
+			t.Fatalf("empty DO_NOT_TRUST vs parent endpoint = (%q, %v), want user provider https://user.example.com/v1", ep, ok)
+		}
+
+		writeTrust(fmt.Sprintf(`{"": "DO_NOT_TRUST", %q: "TRUST_FOLDER"}`, wsPath))
+		cfg, err = LoadEffectiveQwenSettingsInRoot(root, wsPath)
+		if err != nil {
+			t.Fatalf("LoadEffectiveQwenSettingsInRoot(empty DO_NOT_TRUST tie): %v", err)
+		}
+		if _, _, ep, ok := ResolveQwenActiveEndpoint("", cfg); !ok || ep != "https://user.example.com/v1" {
+			t.Fatalf("empty DO_NOT_TRUST tie endpoint = (%q, %v), want user provider https://user.example.com/v1", ep, ok)
+		}
+	})
+}

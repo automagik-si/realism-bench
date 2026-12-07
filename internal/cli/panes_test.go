@@ -4527,13 +4527,17 @@ func TestFix13AstraParallelAndStorageIntegration(t *testing.T) {
 		for _, removed := range []string{
 			filepath.Join(workDir, ".qwen", "settings.json"),
 			filepath.Join(workDir, ".qwen", ".env"),
-			filepath.Join(workDir, ".qwen"),
 			filepath.Join(workDir, ".env"),
 			filepath.Join(workDir, ".env.local"),
 		} {
 			if _, err := os.Lstat(removed); !os.IsNotExist(err) {
 				t.Fatalf("expected %s to be scrubbed before publish, stat err=%v", removed, err)
 			}
+		}
+		if entries, err := os.ReadDir(filepath.Join(workDir, ".qwen")); err != nil && !os.IsNotExist(err) {
+			t.Fatalf("readdir %s: %v", filepath.Join(workDir, ".qwen"), err)
+		} else if len(entries) != 0 {
+			t.Fatalf("expected %s to contain 0 remaining files after scrub, got %d", filepath.Join(workDir, ".qwen"), len(entries))
 		}
 
 		// Verify git HEAD does NOT contain .qwen/settings.json and git object database has zero secrets.

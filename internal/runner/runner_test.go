@@ -1472,12 +1472,22 @@ func TestFix14RelativeQwenHomeAndSystemSettingsExcludedAndScrubbed(t *testing.T)
 	for _, gone := range []string{
 		filepath.Join(workDir, ".qwen-ws", "settings.json"),
 		filepath.Join(workDir, ".qwen-ws", ".env"),
-		filepath.Join(workDir, ".qwen-ws"),
 		filepath.Join(workDir, "cfg", "sys.json"),
-		filepath.Join(workDir, "cfg"),
 	} {
 		if _, err := os.Lstat(gone); !os.IsNotExist(err) {
 			t.Fatalf("expected %s to be scrubbed before publish, lstat err=%v", gone, err)
+		}
+	}
+	for _, emptyDir := range []string{
+		filepath.Join(workDir, ".qwen-ws"),
+		filepath.Join(workDir, "cfg"),
+	} {
+		entries, err := os.ReadDir(emptyDir)
+		if err != nil && !os.IsNotExist(err) {
+			t.Fatalf("readdir %s: %v", emptyDir, err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("expected %s to contain 0 remaining files after scrub, got %d", emptyDir, len(entries))
 		}
 	}
 

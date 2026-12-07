@@ -520,13 +520,14 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 			allHomeRelDirs := mergeWorkspaceHomeRelDirs(extraHomeRelDirs, postDiscover.HomeRelDirs)
 			scrubbedPaths, scrubErr := scrubWorkspaceRuntimeConfigInRoot(wsRoot, scrubPaths, allHomeRelDirs, preHomeRoots)
 			scrubNeeded = false
-			closePinnedHomeRoots(preHomeRoots)
-			preHomeRoots = nil
 			if scrubErr != nil {
 				return runstore.RunBundle{}, errors.Join(err, unpublishedRunError(runDir, fmt.Errorf("scrub workspace runtime config: %w", scrubErr)))
 			}
 			allSensitivePaths := mergeWorkspaceRelPaths(scrubPaths, scrubbedPaths)
 			if ierr := verifyWorkspaceIdentity(wsInfo, workDir); ierr != nil {
+				return runstore.RunBundle{}, errors.Join(err, unpublishedRunError(runDir, ierr))
+			}
+			if ierr := verifyPreLaunchHomeIdentitiesInRoot(wsRoot, preHomeRoots); ierr != nil {
 				return runstore.RunBundle{}, errors.Join(err, unpublishedRunError(runDir, ierr))
 			}
 			if gerr := verifyNoSensitivePathsInGit(workDir, allSensitivePaths, allHomeRelDirs); gerr != nil {
@@ -536,6 +537,9 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 				return runstore.RunBundle{}, errors.Join(err, unpublishedRunError(runDir, fmt.Errorf("write starter excluded manifest: %w", merr)))
 			}
 			if ierr := verifyWorkspaceIdentity(wsInfo, workDir); ierr != nil {
+				return runstore.RunBundle{}, errors.Join(err, unpublishedRunError(runDir, ierr))
+			}
+			if ierr := verifyPreLaunchHomeIdentitiesInRoot(wsRoot, preHomeRoots); ierr != nil {
 				return runstore.RunBundle{}, errors.Join(err, unpublishedRunError(runDir, ierr))
 			}
 			if perr := store.PublishStagedRunDir(runDir, finalDir); perr != nil {
@@ -674,13 +678,14 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 	allHomeRelDirs := mergeWorkspaceHomeRelDirs(extraHomeRelDirs, postDiscover.HomeRelDirs)
 	scrubbedPaths, scrubErr := scrubWorkspaceRuntimeConfigInRoot(wsRoot, scrubPaths, allHomeRelDirs, preHomeRoots)
 	scrubNeeded = false
-	closePinnedHomeRoots(preHomeRoots)
-	preHomeRoots = nil
 	if scrubErr != nil {
 		return runstore.RunBundle{}, unpublishedRunError(runDir, fmt.Errorf("scrub workspace runtime config: %w", scrubErr))
 	}
 	allSensitivePaths := mergeWorkspaceRelPaths(scrubPaths, scrubbedPaths)
 	if ierr := verifyWorkspaceIdentity(wsInfo, workDir); ierr != nil {
+		return runstore.RunBundle{}, unpublishedRunError(runDir, ierr)
+	}
+	if ierr := verifyPreLaunchHomeIdentitiesInRoot(wsRoot, preHomeRoots); ierr != nil {
 		return runstore.RunBundle{}, unpublishedRunError(runDir, ierr)
 	}
 	if gerr := verifyNoSensitivePathsInGit(workDir, allSensitivePaths, allHomeRelDirs); gerr != nil {
@@ -704,6 +709,9 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 		return runstore.RunBundle{}, unpublishedRunError(runDir, err)
 	}
 	if err := verifyWorkspaceIdentity(wsInfo, workDir); err != nil {
+		return runstore.RunBundle{}, unpublishedRunError(runDir, err)
+	}
+	if err := verifyPreLaunchHomeIdentitiesInRoot(wsRoot, preHomeRoots); err != nil {
 		return runstore.RunBundle{}, unpublishedRunError(runDir, err)
 	}
 	if err := store.PublishStagedRunDir(runDir, finalDir); err != nil {
@@ -1461,7 +1469,6 @@ func scrubWorkspaceRuntimeConfigInRoot(root *os.Root, extraRelPaths, homeRelDirs
 
 	var errs []error
 	scrubbedSet := map[string]bool{}
-	pruneDirs := map[string]bool{}
 	recordScrubbed := func(rel string) {
 		if norm, ok := normalizeWorkspaceRelPath(rel); ok {
 			scrubbedSet[norm] = true
@@ -1547,22 +1554,6 @@ func scrubWorkspaceRuntimeConfigInRoot(root *os.Root, extraRelPaths, homeRelDirs
 								}
 							}
 						}
-						qf2, ferr2 := qRoot.Open(".")
-						if ferr2 != nil {
-							if !isWorkspaceNotExistOrNotDir(ferr2) {
-								errs = append(errs, ferr2)
-							}
-						} else {
-							remaining, rerr2 := qf2.ReadDir(-1)
-							_ = qf2.Close()
-							if rerr2 != nil {
-								if !isWorkspaceNotExistOrNotDir(rerr2) {
-									errs = append(errs, rerr2)
-								}
-							} else if len(remaining) == 0 && !matchesProtectedCoreInfo(qOpened, protectedCoreInfos) {
-								pruneDirs[".qwen"] = true
-							}
-						}
 					}
 				}
 			}
@@ -1646,7 +1637,6 @@ func scrubWorkspaceRuntimeConfigInRoot(root *os.Root, extraRelPaths, homeRelDirs
 			}
 			continue
 		}
-		removedAny := false
 		for _, e := range hEntries {
 			if !harness.IsQwenSensitiveConfigFileName(e.Name()) && !harness.IsQwenLockDirName(e.Name()) {
 				continue
@@ -1669,17 +1659,10 @@ func scrubWorkspaceRuntimeConfigInRoot(root *os.Root, extraRelPaths, homeRelDirs
 				continue
 			}
 			if removed {
-				removedAny = true
 				recordScrubbed(rel)
 			}
 		}
 		closeDir()
-		if removedAny && homeRel != "." {
-			parts := strings.Split(homeRel, "/")
-			for d := len(parts); d >= 1; d-- {
-				pruneDirs[strings.Join(parts[:d], "/")] = true
-			}
-		}
 	}
 
 	for _, rawRel := range extraRelPaths {
@@ -1718,118 +1701,12 @@ func scrubWorkspaceRuntimeConfigInRoot(root *os.Root, extraRelPaths, homeRelDirs
 		}
 		if removed {
 			recordScrubbed(rel)
-			for d := len(parts) - 1; d >= 1; d-- {
-				pruneDirs[strings.Join(parts[:d], "/")] = true
-			}
 		}
 	}
 
-	if len(pruneDirs) > 0 {
-		dirs := make([]string, 0, len(pruneDirs))
-		for d := range pruneDirs {
-			dirs = append(dirs, d)
-		}
-		sort.Slice(dirs, func(i, j int) bool {
-			di := strings.Count(dirs[i], "/")
-			dj := strings.Count(dirs[j], "/")
-			if di != dj {
-				return di > dj
-			}
-			if len(dirs[i]) != len(dirs[j]) {
-				return len(dirs[i]) > len(dirs[j])
-			}
-			return dirs[i] < dirs[j]
-		})
-		for _, dirRel := range dirs {
-			if runstore.CoversProtectedCoreStarterPath(dirRel) {
-				continue
-			}
-			parts := strings.Split(dirRel, "/")
-			parentRoot, closeParent, perr := openRealSubdirRoot(root, parts[:len(parts)-1])
-			if perr != nil {
-				if !isWorkspaceNotExistOrNotDir(perr) {
-					errs = append(errs, perr)
-				}
-				continue
-			}
-			leaf := parts[len(parts)-1]
-			dst, lerr := parentRoot.Lstat(leaf)
-			if lerr != nil {
-				closeParent()
-				if !isWorkspaceNotExistOrNotDir(lerr) {
-					errs = append(errs, lerr)
-				}
-				continue
-			}
-			if dst.Mode()&os.ModeSymlink != 0 || !dst.IsDir() || matchesProtectedCoreInfo(dst, protectedCoreInfos) {
-				closeParent()
-				continue
-			}
-			dRoot, oerr := parentRoot.OpenRoot(leaf)
-			if oerr != nil {
-				closeParent()
-				if !isWorkspaceNotExistOrNotDir(oerr) {
-					errs = append(errs, oerr)
-				}
-				continue
-			}
-			dOpened, serr := dRoot.Stat(".")
-			if serr != nil {
-				_ = dRoot.Close()
-				closeParent()
-				if !isWorkspaceNotExistOrNotDir(serr) {
-					errs = append(errs, serr)
-				}
-				continue
-			}
-			if !os.SameFile(dst, dOpened) {
-				_ = dRoot.Close()
-				closeParent()
-				errs = append(errs, fmt.Errorf("workspace directory component %q changed during prune", dirRel))
-				continue
-			}
-			if verr := verifyOpenedHomeAgainstPinned(dirRel, dOpened, preHomeRoots); verr != nil {
-				_ = dRoot.Close()
-				closeParent()
-				errs = append(errs, verr)
-				continue
-			}
-			if matchesProtectedCoreInfo(dOpened, protectedCoreInfos) {
-				_ = dRoot.Close()
-				closeParent()
-				continue
-			}
-			df, ferr := dRoot.Open(".")
-			if ferr != nil {
-				_ = dRoot.Close()
-				closeParent()
-				if !isWorkspaceNotExistOrNotDir(ferr) {
-					errs = append(errs, ferr)
-				}
-				continue
-			}
-			remaining, rerr := df.ReadDir(-1)
-			_ = df.Close()
-			_ = dRoot.Close()
-			if rerr != nil {
-				closeParent()
-				if !isWorkspaceNotExistOrNotDir(rerr) {
-					errs = append(errs, rerr)
-				}
-				continue
-			}
-			if len(remaining) == 0 {
-				if preRoot, pinned := preHomeRoots[dirRel]; pinned && preRoot != nil {
-					_ = preRoot.Close()
-					delete(preHomeRoots, dirRel)
-				}
-				if derr := parentRoot.Remove(leaf); derr != nil && !isWorkspaceNotExistOrNotDir(derr) {
-					errs = append(errs, derr)
-				}
-			}
-			closeParent()
-		}
-	}
+	// Empty workspace-local home/config parent directories are intentionally preserved so
+	// preHomeRoots stay pinned open across the entire scrub, Git check, and workspace-identity
+	// verification without releasing pins early or removing directories by pathname.
 
 	var scrubbed []string
 	if len(scrubbedSet) > 0 {
@@ -1956,8 +1833,14 @@ func initGitRepoWithHomesInRoot(wsRoot *os.Root, dir string, homeRelDirs, extraR
 			return ierr
 		}
 	}
-	if err := runGitChecked(dir, "init", "-q"); err != nil {
+	if err := runGitChecked(dir, "init", "-q", "--template="); err != nil {
 		return fmt.Errorf("git init: %w", err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, ".git", "hooks"), 0o755); err != nil {
+		return fmt.Errorf("create empty git hooks dir: %w", err)
+	}
+	if err := runGitChecked(dir, "config", "core.hooksPath", ".git/hooks"); err != nil {
+		return fmt.Errorf("git config core.hooksPath: %w", err)
 	}
 	if err := runGitChecked(dir, "config", "core.ignoreCase", "false"); err != nil {
 		return fmt.Errorf("git config core.ignoreCase: %w", err)
@@ -1992,8 +1875,15 @@ func initGitRepoWithHomesInRoot(wsRoot *os.Root, dir string, homeRelDirs, extraR
 			return fmt.Errorf("git add initial workspace: %w", err)
 		}
 	}
-	if err := runGitChecked(dir, "-c", "core.ignoreCase=false", "--no-replace-objects", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "lmark: initial workspace", "--allow-empty", "--no-verify"); err != nil {
+	if err := runGitChecked(dir, "-c", "core.hooksPath=.git/hooks", "-c", "core.ignoreCase=false", "--no-replace-objects", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "lmark: initial workspace", "--allow-empty", "--no-verify"); err != nil {
 		return fmt.Errorf("git commit initial workspace: %w", err)
+	}
+	objInfo, objErr := os.Stat(filepath.Join(dir, ".git", "objects"))
+	if objErr != nil {
+		return fmt.Errorf("verify initial git objects dir: %w", objErr)
+	}
+	if !objInfo.IsDir() {
+		return fmt.Errorf("verify initial git objects dir: %q is not a directory", filepath.Join(dir, ".git", "objects"))
 	}
 	headOut, err := runGitCheckedOutput(dir, "-c", "core.ignoreCase=false", "--no-replace-objects", "rev-parse", "--verify", "-q", "HEAD")
 	if err != nil {
@@ -2002,6 +1892,9 @@ func initGitRepoWithHomesInRoot(wsRoot *os.Root, dir string, homeRelDirs, extraR
 	headSHA := strings.TrimSpace(headOut)
 	if !isValidGitCommitSHA(headSHA) {
 		return fmt.Errorf("verify initial git HEAD: unexpected commit SHA %q", headSHA)
+	}
+	if err := runGitChecked(dir, "-c", "core.ignoreCase=false", "--no-replace-objects", "cat-file", "-e", "HEAD^{tree}"); err != nil {
+		return fmt.Errorf("verify initial git HEAD tree: %w", err)
 	}
 	return nil
 }
@@ -2025,12 +1918,14 @@ func verifyNoSensitivePathsInGit(workDir string, sensitiveRelPaths, homeRelDirs 
 		return fmt.Errorf("stat workspace .git: %w", err)
 	}
 
+	gitEnv := isolatedGitEnv()
 	gitCmd := func(args ...string) *exec.Cmd {
 		fullArgs := make([]string, 0, len(args)+3)
 		fullArgs = append(fullArgs, "-c", "core.ignoreCase=false", "--no-replace-objects")
 		fullArgs = append(fullArgs, args...)
 		cmd := exec.Command("git", fullArgs...)
 		cmd.Dir = workDir
+		cmd.Env = gitEnv
 		return cmd
 	}
 
@@ -2236,9 +2131,60 @@ func initGitRepo(dir string, extraRelPaths ...string) error {
 	return initGitRepoWithHomes(dir, nil, extraRelPaths)
 }
 
+// isolatedGitEnv returns a copy of the process environment stripped of all repository-redirection,
+// object-storage, template, hook, and host-config Git overrides, with system and global gitconfigs
+// disabled so runner-owned Git commands operate strictly on the workspace's own repository.
+func isolatedGitEnv() []string {
+	stripped := map[string]bool{
+		"GIT_DIR":                          true,
+		"GIT_WORK_TREE":                    true,
+		"GIT_COMMON_DIR":                   true,
+		"GIT_INDEX_FILE":                   true,
+		"GIT_OBJECT_DIRECTORY":             true,
+		"GIT_ALTERNATE_OBJECT_DIRECTORIES": true,
+		"GIT_NAMESPACE":                    true,
+		"GIT_GRAFT_FILE":                   true,
+		"GIT_SHALLOW_FILE":                 true,
+		"GIT_REPLACE_REF_BASE":             true,
+		"GIT_NO_REPLACE_OBJECTS":           true,
+		"GIT_TEMPLATE_DIR":                 true,
+		"GIT_CONFIG":                       true,
+		"GIT_CONFIG_GLOBAL":                true,
+		"GIT_CONFIG_SYSTEM":                true,
+		"GIT_CONFIG_NOSYSTEM":              true,
+		"GIT_CONFIG_PARAMETERS":            true,
+		"GIT_CONFIG_COUNT":                 true,
+		"GIT_HOOKS_PATH":                   true,
+		"GIT_QUARANTINE_PATH":              true,
+		"GIT_CEILING_DIRECTORIES":          true,
+		"GIT_EXTERNAL_DIFF":                true,
+		"GIT_DIFF_OPTS":                    true,
+		"GIT_INDEX_VERSION":                true,
+	}
+	base := os.Environ()
+	out := make([]string, 0, len(base)+2)
+	for _, kv := range base {
+		k, _, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		checkKey := k
+		if runtime.GOOS == "windows" {
+			checkKey = strings.ToUpper(k)
+		}
+		if stripped[checkKey] || strings.HasPrefix(checkKey, "GIT_CONFIG_KEY_") || strings.HasPrefix(checkKey, "GIT_CONFIG_VALUE_") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	out = append(out, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull)
+	return out
+}
+
 func runGitCheckedOutput(dir string, args ...string) (string, error) {
 	c := exec.Command("git", args...)
 	c.Dir = dir
+	c.Env = isolatedGitEnv()
 	var stdout, stderr strings.Builder
 	c.Stdout = &stdout
 	c.Stderr = &stderr
@@ -2255,6 +2201,7 @@ func runGitCheckedOutput(dir string, args ...string) (string, error) {
 func runGitCheckedWithInput(dir, stdin string, args ...string) error {
 	c := exec.Command("git", args...)
 	c.Dir = dir
+	c.Env = isolatedGitEnv()
 	c.Stdin = strings.NewReader(stdin)
 	var stderr strings.Builder
 	c.Stderr = &stderr
@@ -2340,14 +2287,17 @@ func HasWorkspaceChanges(workDir string) bool {
 		return false
 	}
 
+	gitEnv := isolatedGitEnv()
 	// 1. Check committed changes since the initial workspace commit (NUL-delimited to preserve exact whitespace/special chars).
 	revCmd := exec.Command("git", "-c", "core.ignoreCase=false", "--no-replace-objects", "rev-list", "--max-parents=0", "HEAD")
 	revCmd.Dir = workDir
+	revCmd.Env = gitEnv
 	if rootOut, err := revCmd.Output(); err == nil {
 		roots := strings.Fields(string(rootOut))
 		if len(roots) > 0 {
 			diffCmd := exec.Command("git", "-c", "core.ignoreCase=false", "--no-replace-objects", "diff", "--name-only", "-z", roots[0], "HEAD")
 			diffCmd.Dir = workDir
+			diffCmd.Env = gitEnv
 			if diffOut, err := diffCmd.Output(); err == nil {
 				for _, entry := range strings.Split(string(diffOut), "\x00") {
 					if entry == "" {
@@ -2364,6 +2314,7 @@ func HasWorkspaceChanges(workDir string) bool {
 	// 2. Check uncommitted tracked & untracked working-tree changes (NUL-delimited to preserve exact filenames).
 	stCmd := exec.Command("git", "-c", "core.ignoreCase=false", "--no-replace-objects", "status", "--porcelain", "-z", "-uall")
 	stCmd.Dir = workDir
+	stCmd.Env = gitEnv
 	stOut, err := stCmd.Output()
 	if err != nil {
 		return true
@@ -2390,6 +2341,7 @@ func HasWorkspaceChanges(workDir string) bool {
 func collectWorkspaceStats(root string) (files, loc, commits int) {
 	revCountCmd := exec.Command("git", "-c", "core.ignoreCase=false", "--no-replace-objects", "rev-list", "--count", "HEAD")
 	revCountCmd.Dir = root
+	revCountCmd.Env = isolatedGitEnv()
 	if out, err := revCountCmd.Output(); err == nil {
 		if n, err := strconv.Atoi(strings.TrimSpace(string(out))); err == nil && n > 0 {
 			commits = n - 1
