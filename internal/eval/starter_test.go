@@ -1472,4 +1472,82 @@ func TestFix47StarterGateNewlyAddedSceneFiles(t *testing.T) {
 			t.Fatal("checkStarterSceneUnmodified blocked on newly added FIFO src/added-fifo.js")
 		}
 	})
+
+	t.Run("Fix 48 HIGH 1: generated Node profiling and diagnostic outputs excluded while real scene files still trigger", func(t *testing.T) {
+		task, err := tasks.Load("r-rain-window")
+		if err != nil {
+			t.Fatalf("tasks.Load(r-rain-window): %v", err)
+		}
+
+		// Excluded generated Node/V8 profiling & diagnostic outputs must keep untouched starter unmodified.
+		excludedFiles := []string{
+			"CPU.20261207.153012.12345.0.001.cpuprofile",
+			"Heap.20261207.153012.12345.0.001.heapprofile",
+			"Heap.20261207.153012.12345.0.001.heapsnapshot",
+			"profiles/CPU.20261207.153012.12345.0.002.CPUPROFILE",
+			"profiles/Heap.20261207.153012.12345.0.002.HeapSnapshot",
+			"isolate-0x555-1234-v8.log",
+			"node_trace.1.log",
+			"report.20261207.153012.12345.0.001.json",
+			"npm-debug.log",
+			"npm-debug.log.1",
+			"yarn-debug.log",
+			"yarn-error.log",
+			"pnpm-debug.log",
+		}
+		dir := t.TempDir()
+		if err := task.CopyStarter(dir); err != nil {
+			t.Fatalf("CopyStarter: %v", err)
+		}
+		for _, rel := range excludedFiles {
+			dst := filepath.Join(dir, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(dst, []byte("{}\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cfg, cfgFile, cfgRaw, err := loadSceneConfigBounded(dir)
+		if err != nil {
+			t.Fatalf("loadSceneConfigBounded: %v", err)
+		}
+		if unmod, err := checkStarterSceneUnmodified(dir, task, cfg.Entry, cfgFile, cfgRaw); err != nil || !unmod {
+			t.Fatalf("untouched r-rain-window with generated Node diagnostic files = (%v, %v), want (true, nil)", unmod, err)
+		}
+
+		// Positive controls: ordinary source/data files (including report.json and nested logs) MUST NOT be excluded.
+		nonExcludedFiles := []string{
+			"report.json",
+			"report.2026.01.1.0.1.json",
+			"src/rain.mjs",
+			"src/isolate-0x555-1234-v8.log",
+			"src/node_trace.1.log",
+			"src/report.20261207.153012.12345.0.001.json",
+			"node_trace.log",
+			"isolate-v8.log",
+		}
+		for _, rel := range nonExcludedFiles {
+			t.Run("not_excluded_"+strings.ReplaceAll(rel, "/", "_"), func(t *testing.T) {
+				d := t.TempDir()
+				if err := task.CopyStarter(d); err != nil {
+					t.Fatalf("CopyStarter: %v", err)
+				}
+				dst := filepath.Join(d, filepath.FromSlash(rel))
+				if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(dst, []byte("// added\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				c, cf, cr, err := loadSceneConfigBounded(d)
+				if err != nil {
+					t.Fatalf("loadSceneConfigBounded: %v", err)
+				}
+				if unmod, err := checkStarterSceneUnmodified(d, task, c.Entry, cf, cr); err != nil || unmod {
+					t.Fatalf("workspace with added %q = (%v, %v), want (false, nil)", rel, unmod, err)
+				}
+			})
+		}
+	})
 }

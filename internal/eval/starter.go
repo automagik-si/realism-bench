@@ -96,6 +96,63 @@ var starterWorkspaceSkipRootFiles = map[string]bool{
 	"QWEN.md":             true,
 }
 
+func isASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// isNodeDefaultDiagnosticReportName matches Node's default diagnostic report filename:
+// report.<YYYYMMDD>.<HHMMSS>.<pid>.<tid>.<seq>.json (never matching ordinary report.json).
+func isNodeDefaultDiagnosticReportName(base string) bool {
+	if len(base) <= len("report.")+len(".json") || !strings.HasPrefix(base, "report.") || !strings.HasSuffix(base, ".json") {
+		return false
+	}
+	mid := base[len("report.") : len(base)-len(".json")]
+	parts := strings.Split(mid, ".")
+	if len(parts) != 5 {
+		return false
+	}
+	return len(parts[0]) == 8 && isASCIIDigits(parts[0]) &&
+		len(parts[1]) == 6 && isASCIIDigits(parts[1]) &&
+		isASCIIDigits(parts[2]) &&
+		isASCIIDigits(parts[3]) &&
+		isASCIIDigits(parts[4])
+}
+
+// isStarterGeneratedDiagnosticFile reports whether a workspace file is a Node/V8 profiling
+// or runtime/package-manager diagnostic artifact that must not count as a newly added scene file.
+func isStarterGeneratedDiagnosticFile(rel, base string) bool {
+	lowerBase := strings.ToLower(base)
+	if strings.HasSuffix(lowerBase, ".cpuprofile") ||
+		strings.HasSuffix(lowerBase, ".heapprofile") ||
+		strings.HasSuffix(lowerBase, ".heapsnapshot") {
+		return true
+	}
+	if strings.Contains(rel, "/") {
+		return false
+	}
+	if strings.HasPrefix(base, "isolate-") && strings.HasSuffix(base, "-v8.log") && len(base) >= len("isolate-")+len("-v8.log") {
+		return true
+	}
+	if strings.HasPrefix(base, "node_trace.") && strings.HasSuffix(base, ".log") && len(base) > len("node_trace.")+len(".log") {
+		return true
+	}
+	if isNodeDefaultDiagnosticReportName(base) {
+		return true
+	}
+	return strings.HasPrefix(base, "npm-debug.log") ||
+		strings.HasPrefix(base, "yarn-debug.log") ||
+		strings.HasPrefix(base, "yarn-error.log") ||
+		strings.HasPrefix(base, "pnpm-debug.log")
+}
+
 // workspaceHasAddedSceneFile walks cur using pure directory listings and Lstat (never following
 // symlinks and never opening non-directory files, so FIFOs cannot block) to report whether any
 // non-excluded file or special entry exists outside hasStarterFile.
@@ -321,6 +378,9 @@ func checkStarterSceneUnmodifiedInRun(runDir, workDir string, task tasks.Task, e
 			return true
 		}
 		if !strings.Contains(rel, "/") && starterWorkspaceSkipRootFiles[rel] {
+			return true
+		}
+		if isStarterGeneratedDiagnosticFile(rel, base) {
 			return true
 		}
 		if base == ".DS_Store" || base == "Thumbs.db" {
