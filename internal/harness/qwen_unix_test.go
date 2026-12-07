@@ -1962,3 +1962,169 @@ func TestFix21AstraFindings(t *testing.T) {
 		}
 	})
 }
+
+func TestFix22HarnessReentryExistsAndHugeNumberTrustRules(t *testing.T) {
+	setupTrustFixture := func(t *testing.T) (baseDir, wsPath string, root *os.Root, writeTrust func(body string)) {
+		t.Helper()
+		baseDir = t.TempDir()
+		homeDir := filepath.Join(baseDir, "home")
+		wsPath = filepath.Join(baseDir, "ws")
+		if err := os.MkdirAll(filepath.Join(homeDir, ".qwen"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(wsPath, ".qwen"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("HOME", homeDir)
+		for _, k := range []string{"QWEN_HOME", "QWEN_CODE_SYSTEM_SETTINGS_PATH", "QWEN_CODE_SYSTEM_DEFAULTS_PATH", "QWEN_CODE_TRUSTED_FOLDERS_PATH"} {
+			t.Setenv(k, "")
+			_ = os.Unsetenv(k)
+		}
+		if err := os.WriteFile(filepath.Join(homeDir, ".qwen", "settings.json"), []byte(`{
+			"security": {"folderTrust": {"enabled": true}, "auth": {"selectedType": "openai"}},
+			"model": {"name": "user-model"},
+			"modelProviders": {"openai": [{"id": "user-model", "baseUrl": "https://user.example.com/v1"}]}
+		}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(wsPath, ".qwen", "settings.json"), []byte(`{
+			"security": {"auth": {"selectedType": "openai"}},
+			"model": {"name": "ws-model"},
+			"modelProviders": {"openai": [{"id": "ws-model", "baseUrl": "http://127.0.0.1:8241/v1"}]}
+		}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var err error
+		root, err = os.OpenRoot(wsPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = root.Close() })
+		writeTrust = func(body string) {
+			t.Helper()
+			if err := os.WriteFile(filepath.Join(homeDir, ".qwen", "trustedFolders.json"), []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return baseDir, wsPath, root, writeTrust
+	}
+
+	t.Run("Finding 3: workspace re-entry symlink with absent kernel target omits realpath variant matching Node fs.realpathSync", func(t *testing.T) {
+		baseDir, wsPath, root, writeTrust := setupTrustFixture(t)
+		realWS, err := filepath.EvalSymlinks(wsPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Construct ws/s -> ../ext/mid/../to_ws where:
+		// - ext/mid -> ws/sub/a (exists)
+		// - ext/to_ws -> ws (exists, so lexical ../ext/mid/../to_ws -> ../ext/to_ws -> ws!)
+		// - ws/sub/to_ws is ABSENT, so kernel stat(ws/s) -> ws/sub/a/../to_ws -> ws/sub/to_ws fails ENOENT!
+		extDir := filepath.Join(baseDir, "ext")
+		if err := os.MkdirAll(extDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(wsPath, "sub", "a"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(wsPath, "sub", "a"), filepath.Join(extDir, "mid")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(wsPath, filepath.Join(extDir, "to_ws")); err != nil {
+			t.Fatal(err)
+		}
+		linkPath := filepath.Join(wsPath, "s")
+		if err := os.Symlink("../ext/mid/../to_ws", linkPath); err != nil {
+			t.Fatal(err)
+		}
+
+		// Inventory helper MUST still report inside=true for absent re-entered path, while WithExists reports exists=false.
+		escapedTarget := extDir + "/mid/../to_ws"
+		relInv, insideInv, invErr := resolveExternalPathIntoWorkspace(root, wsPath, realWS, escapedTarget, false)
+		if invErr != nil || !insideInv || relInv != "sub/to_ws" {
+			t.Fatalf("resolveExternalPathIntoWorkspace(absent re-entry) = (%q, %v, %v), want (\"sub/to_ws\", true, nil)", relInv, insideInv, invErr)
+		}
+		relEx, insideEx, existsEx, exErr := resolveExternalPathIntoWorkspaceWithExists(root, wsPath, realWS, escapedTarget, false)
+		if exErr != nil || !insideEx || existsEx || relEx != "sub/to_ws" {
+			t.Fatalf("resolveExternalPathIntoWorkspaceWithExists(absent re-entry) = (%q, %v, %v, %v), want (\"sub/to_ws\", true, false, nil)", relEx, insideEx, existsEx, exErr)
+		}
+
+		// Trust variants must omit the nonexistent realpath variant (matching Node fs.realpathSync ENOENT).
+		variants, err := qwenTrustPathVariantsInRoot(root, wsPath, realWS, linkPath, wsPath)
+		if err != nil {
+			t.Fatalf("qwenTrustPathVariantsInRoot(absent re-entry): %v", err)
+		}
+		if len(variants) != 1 || variants[0] != filepath.Clean(linkPath) {
+			t.Fatalf("qwenTrustPathVariantsInRoot(absent re-entry) = %v, want only [%q]", variants, filepath.Clean(linkPath))
+		}
+
+		writeTrust(fmt.Sprintf(`{%q: "TRUST_FOLDER"}`, linkPath))
+		cfg, err := LoadEffectiveQwenSettingsInRoot(root, wsPath)
+		if err != nil {
+			t.Fatalf("LoadEffectiveQwenSettingsInRoot(absent re-entry): %v", err)
+		}
+		if _, _, ep, ok := ResolveQwenActiveEndpoint("", cfg); !ok || ep != "https://user.example.com/v1" {
+			t.Fatalf("absent re-entry endpoint = (%q, %v), want untrusted user provider https://user.example.com/v1", ep, ok)
+		}
+
+		// Positive control: once kernel-order target ws/sub/to_ws EXISTS, Node binding.stat succeeds
+		// and lexical normalization resolves ws/s -> ext/to_ws -> ws, trusting the workspace.
+		if err := os.MkdirAll(filepath.Join(wsPath, "sub", "to_ws"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		variantsPos, err := qwenTrustPathVariantsInRoot(root, wsPath, realWS, linkPath, wsPath)
+		if err != nil {
+			t.Fatalf("qwenTrustPathVariantsInRoot(existing re-entry): %v", err)
+		}
+		foundRealWS := false
+		for _, v := range variantsPos {
+			if v == filepath.Clean(realWS) {
+				foundRealWS = true
+				break
+			}
+		}
+		if !foundRealWS {
+			t.Fatalf("qwenTrustPathVariantsInRoot(existing re-entry) = %v, want variant %q", variantsPos, filepath.Clean(realWS))
+		}
+		cfgPos, err := LoadEffectiveQwenSettingsInRoot(root, wsPath)
+		if err != nil {
+			t.Fatalf("LoadEffectiveQwenSettingsInRoot(existing re-entry): %v", err)
+		}
+		if _, _, ep, ok := ResolveQwenActiveEndpoint("", cfgPos); !ok || ep != "http://127.0.0.1:8241/v1" {
+			t.Fatalf("existing re-entry endpoint = (%q, %v), want trusted workspace provider http://127.0.0.1:8241/v1", ep, ok)
+		}
+	})
+
+	t.Run("Finding 4: out-of-range JSON numbers like 1e309 in trustedFolders.json skip cleanly without dropping valid sibling rules", func(t *testing.T) {
+		_, wsPath, root, writeTrust := setupTrustFixture(t)
+
+		writeTrust(fmt.Sprintf(`{"/huge": 1e309, "/neg-huge": -1e309, "/null-val": null, %q: "TRUST_FOLDER"}`, wsPath))
+		cfg, err := LoadEffectiveQwenSettingsInRoot(root, wsPath)
+		if err != nil {
+			t.Fatalf("LoadEffectiveQwenSettingsInRoot(1e309 sibling allow): %v", err)
+		}
+		if _, _, ep, ok := ResolveQwenActiveEndpoint("", cfg); !ok || ep != "http://127.0.0.1:8241/v1" {
+			t.Fatalf("1e309 sibling allow endpoint = (%q, %v), want workspace provider http://127.0.0.1:8241/v1", ep, ok)
+		}
+
+		// Explicit DO_NOT_TRUST sibling alongside 1e309 still overrides parent TRUST_FOLDER.
+		writeTrust(fmt.Sprintf(`{"/huge": 1e309, %q: "TRUST_FOLDER", %q: "DO_NOT_TRUST"}`, filepath.Dir(wsPath), wsPath))
+		cfg, err = LoadEffectiveQwenSettingsInRoot(root, wsPath)
+		if err != nil {
+			t.Fatalf("LoadEffectiveQwenSettingsInRoot(1e309 sibling deny): %v", err)
+		}
+		if _, _, ep, ok := ResolveQwenActiveEndpoint("", cfg); !ok || ep != "https://user.example.com/v1" {
+			t.Fatalf("1e309 sibling deny endpoint = (%q, %v), want user provider https://user.example.com/v1", ep, ok)
+		}
+
+		// Malformed JSON control must still return undecided (user provider).
+		writeTrust(fmt.Sprintf(`{"/bad": , %q: "TRUST_FOLDER"}`, wsPath))
+		cfg, err = LoadEffectiveQwenSettingsInRoot(root, wsPath)
+		if err != nil {
+			t.Fatalf("LoadEffectiveQwenSettingsInRoot(malformed JSON): %v", err)
+		}
+		if _, _, ep, ok := ResolveQwenActiveEndpoint("", cfg); !ok || ep != "https://user.example.com/v1" {
+			t.Fatalf("malformed JSON endpoint = (%q, %v), want undecided user provider https://user.example.com/v1", ep, ok)
+		}
+	})
+}

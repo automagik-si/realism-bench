@@ -632,7 +632,7 @@ func TestFix16RunnerWorkspaceConfigExclusionsScrubAndGuards(t *testing.T) {
 		}
 	})
 
-	t.Run("Finding 3: QWEN_HOME=. preserves oauth_creds.md while scrubbing cache, temp file, and empty subscription lock dir", func(t *testing.T) {
+	t.Run("Finding 3: QWEN_HOME=. preserves oauth_creds.md while scrubbing cache and temp files, and refuses publication on leftover lock dirs", func(t *testing.T) {
 		clearEnv(t)
 		t.Setenv("HOME", t.TempDir())
 		t.Setenv("QWEN_HOME", ".")
@@ -648,9 +648,6 @@ func TestFix16RunnerWorkspaceConfigExclusionsScrubAndGuards(t *testing.T) {
 		orig := runAgent
 		runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
 			if err := os.WriteFile(filepath.Join(opts.WorkDir, "oauth_creds.json.a1b2c3d4e5f6.tmp"), []byte("ROOT_TMP_SECRET"), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.Mkdir(filepath.Join(opts.WorkDir, "subscription_credentials.json.lock"), 0o700); err != nil {
 				t.Fatal(err)
 			}
 			now := time.Now()
@@ -679,26 +676,35 @@ func TestFix16RunnerWorkspaceConfigExclusionsScrubAndGuards(t *testing.T) {
 		if raw, err := os.ReadFile(filepath.Join(workDir, "oauth_creds.md")); err != nil || string(raw) != "# keep oauth docs\n" {
 			t.Fatalf("oauth_creds.md was NOT preserved: err=%v raw=%q", err, string(raw))
 		}
-		for _, gone := range []string{"oauth_creds.json", "oauth_creds.json.a1b2c3d4e5f6.tmp", "subscription_credentials.json.lock"} {
+		for _, gone := range []string{"oauth_creds.json", "oauth_creds.json.a1b2c3d4e5f6.tmp"} {
 			if _, err := os.Lstat(filepath.Join(workDir, gone)); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("expected %q scrubbed under QWEN_HOME=., lstat err=%v", gone, err)
 			}
 		}
 
-		// Non-empty lock directory must fail closed rather than silently leaving or blindly RemoveAlling.
-		nonEmptyWS := t.TempDir()
-		lockDir := filepath.Join(nonEmptyWS, "subscription_credentials.json.lock")
-		if err := os.MkdirAll(lockDir, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(lockDir, "unexpected.txt"), []byte("keep"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := scrubWorkspaceRuntimeConfig(nonEmptyWS, []string{"subscription_credentials.json.lock"}); err == nil {
-			t.Fatal("scrubWorkspaceRuntimeConfig on non-empty lock dir = nil error, want refusal error")
-		}
-		if _, err := os.Stat(filepath.Join(lockDir, "unexpected.txt")); err != nil {
-			t.Fatalf("unexpected file inside non-empty lock dir was deleted: %v", err)
+		// Both empty and non-empty leftover Qwen lock directories must fail closed without racy removal.
+		for _, nonEmpty := range []bool{false, true} {
+			lockWS := t.TempDir()
+			lockDir := filepath.Join(lockWS, "subscription_credentials.json.lock")
+			if err := os.MkdirAll(lockDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if nonEmpty {
+				if err := os.WriteFile(filepath.Join(lockDir, "unexpected.txt"), []byte("keep"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := scrubWorkspaceRuntimeConfig(lockWS, []string{"subscription_credentials.json.lock"}); err == nil {
+				t.Fatalf("scrubWorkspaceRuntimeConfig(nonEmpty=%v) = nil error, want fail-closed refusal", nonEmpty)
+			}
+			if st, serr := os.Lstat(lockDir); serr != nil || !st.IsDir() {
+				t.Fatalf("leftover lock dir (nonEmpty=%v) was removed or altered: err=%v", nonEmpty, serr)
+			}
+			if nonEmpty {
+				if _, err := os.Stat(filepath.Join(lockDir, "unexpected.txt")); err != nil {
+					t.Fatalf("unexpected file inside non-empty lock dir was deleted: %v", err)
+				}
+			}
 		}
 	})
 
@@ -2795,5 +2801,354 @@ func TestFix21AstraFindings(t *testing.T) {
 			t.Fatal("HasWorkspaceChanges(pubWS) = true on unmodified starter with empty preserved home dirs, want false")
 		}
 		assertNoLeakedFDsUnder(t, storeRoot)
+	})
+}
+
+func TestFix22RunnerGitExcludesAttributesPathspecsAndLockRefusal(t *testing.T) {
+	clearEnv := func(t *testing.T) {
+		t.Helper()
+		for _, k := range []string{
+			"QWEN_HOME",
+			"QWEN_CODE_SYSTEM_SETTINGS_PATH",
+			"QWEN_CODE_SYSTEM_DEFAULTS_PATH",
+			"QWEN_CODE_TRUSTED_FOLDERS_PATH",
+			"XDG_CONFIG_HOME",
+			"GIT_DIR",
+			"GIT_WORK_TREE",
+			"GIT_OBJECT_DIRECTORY",
+			"GIT_ALTERNATE_OBJECT_DIRECTORIES",
+			"GIT_INDEX_FILE",
+			"GIT_HOOKS_PATH",
+			"GIT_TEMPLATE_DIR",
+			"GIT_CONFIG",
+			"GIT_CONFIG_GLOBAL",
+			"GIT_CONFIG_SYSTEM",
+			"GIT_CONFIG_NOSYSTEM",
+			"GIT_CONFIG_PARAMETERS",
+			"GIT_CONFIG_COUNT",
+			"GIT_ATTR_NOSYSTEM",
+			"GIT_GLOB_PATHSPECS",
+			"GIT_LITERAL_PATHSPECS",
+			"GIT_NOGLOB_PATHSPECS",
+			"GIT_ICASE_PATHSPECS",
+		} {
+			t.Setenv(k, "")
+			_ = os.Unsetenv(k)
+		}
+	}
+
+	makeStarter := func(t *testing.T) (taskDir, starterDir string) {
+		t.Helper()
+		taskDir = t.TempDir()
+		starterDir = filepath.Join(taskDir, "starter")
+		if err := os.MkdirAll(filepath.Join(starterDir, "src"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(starterDir, "package.json"), []byte(`{"name":"demo"}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(starterDir, "index.html"), []byte("<!doctype html>\n<!-- $Id$ -->\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(starterDir, "src", "main.js"), []byte("console.log('starter');\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return taskDir, starterDir
+	}
+
+	t.Run("Finding 1: per-user Git ignore and attributes are disabled while workspace-local rules remain active", func(t *testing.T) {
+		clearEnv(t)
+		fakeHome := t.TempDir()
+		xdgDir := filepath.Join(t.TempDir(), "xdg")
+		for _, dir := range []string{filepath.Join(xdgDir, "git"), filepath.Join(fakeHome, ".config", "git")} {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "ignore"), []byte("index.html\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "attributes"), []byte("index.html ident\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		t.Setenv("HOME", fakeHome)
+		t.Setenv("XDG_CONFIG_HOME", xdgDir)
+
+		taskDir, starterDir := makeStarter(t)
+		// Workspace-local .gitignore and .gitattributes must remain active.
+		if err := os.WriteFile(filepath.Join(starterDir, ".gitignore"), []byte("local-ignored.tmp\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(starterDir, "local-ignored.tmp"), []byte("do not commit\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(starterDir, ".gitattributes"), []byte("attr-check.txt binary\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(starterDir, "attr-check.txt"), []byte("hello\r\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		orig := runAgent
+		runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
+			now := time.Now()
+			return hud.Result{ExitCode: 0, StartedAt: now, EndedAt: now, WallS: 0.1}, nil
+		}
+		t.Cleanup(func() { runAgent = orig })
+
+		storeRoot := t.TempDir()
+		st, err := runstore.Open(storeRoot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bundle, err := Execute(context.Background(), st, RunRequest{
+			Task:        tasks.Task{ID: "r-rain-window", Dir: taskDir, StarterDir: "starter", Prompt: "build"},
+			User:        "tester",
+			Harness:     "qwen",
+			Model:       "test-model",
+			Headless:    true,
+			DisableHUD:  true,
+			SkipPower:   true,
+			SkipMetrics: true,
+		})
+		if err != nil {
+			t.Fatalf("Execute(user git ignore+attributes): %v", err)
+		}
+		pubWS := filepath.Join(bundle.Dir, "workspace")
+
+		// Verify HEAD:index.html exists with exact unmodified $Id$ bytes.
+		freshEnv := []string{"PATH=" + os.Getenv("PATH"), "HOME=" + t.TempDir()}
+		showCmd := exec.Command("git", "show", "HEAD:index.html")
+		showCmd.Dir = pubWS
+		showCmd.Env = freshEnv
+		showOut, err := showCmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git show HEAD:index.html: %v\n%s", err, string(showOut))
+		}
+		wantHTML := "<!doctype html>\n<!-- $Id$ -->\n"
+		if string(showOut) != wantHTML {
+			t.Fatalf("HEAD:index.html = %q, want unmodified %q", string(showOut), wantHTML)
+		}
+
+		// Verify workspace-local .gitignore excluded local-ignored.tmp from HEAD.
+		lsCmd := exec.Command("git", "ls-tree", "-r", "--name-only", "HEAD")
+		lsCmd.Dir = pubWS
+		lsCmd.Env = freshEnv
+		lsOut, err := lsCmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git ls-tree HEAD: %v\n%s", err, string(lsOut))
+		}
+		if strings.Contains(string(lsOut), "local-ignored.tmp") {
+			t.Fatalf("workspace-local .gitignore failed to exclude local-ignored.tmp:\n%s", string(lsOut))
+		}
+
+		// Verify workspace-local .gitattributes remains active while user ident attr is disabled.
+		attrLocalCmd := exec.Command("git", "check-attr", "binary", "--", "attr-check.txt")
+		attrLocalCmd.Dir = pubWS
+		attrLocalCmd.Env = freshEnv
+		attrLocalOut, err := attrLocalCmd.CombinedOutput()
+		if err != nil || !strings.Contains(string(attrLocalOut), "binary: set") {
+			t.Fatalf("workspace-local .gitattributes not active: err=%v out=%q", err, string(attrLocalOut))
+		}
+		attrUserCmd := exec.Command("git", "check-attr", "ident", "--", "index.html")
+		attrUserCmd.Dir = pubWS
+		attrUserCmd.Env = os.Environ()
+		attrUserOut, err := attrUserCmd.CombinedOutput()
+		if err != nil || !strings.Contains(string(attrUserOut), "ident: unspecified") {
+			t.Fatalf("user git attributes leaked into workspace: err=%v out=%q", err, string(attrUserOut))
+		}
+
+		// Verify git status is clean in BOTH producer env (with XDG ignore/attr) and fresh-HOME reader env.
+		for label, env := range map[string][]string{
+			"producer": os.Environ(),
+			"fresh":    freshEnv,
+		} {
+			stCmd := exec.Command("git", "status", "--porcelain")
+			stCmd.Dir = pubWS
+			stCmd.Env = env
+			stOut, err := stCmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("git status (%s): %v\n%s", label, err, string(stOut))
+			}
+			if strings.TrimSpace(string(stOut)) != "" {
+				t.Fatalf("git status (%s) not clean:\n%s", label, string(stOut))
+			}
+		}
+		if HasWorkspaceChanges(pubWS) {
+			t.Fatal("HasWorkspaceChanges(pubWS) = true on unmodified starter, want false")
+		}
+		assertNoLeakedFDsUnder(t, storeRoot)
+	})
+
+	t.Run("Finding 2: universal GIT_* strip neutralizes host pathspec env vars on glob-metacharacter starters", func(t *testing.T) {
+		clearEnv(t)
+		t.Setenv("HOME", t.TempDir())
+		t.Setenv("GIT_CUSTOM_SENTINEL", "must-be-stripped")
+		t.Setenv("git_lower_sentinel", "must-be-stripped-ci")
+		t.Setenv("GIT_GLOB_PATHSPECS", "1")
+		envList := isolatedGitEnv()
+		wantExact := map[string]string{
+			"GIT_CONFIG_NOSYSTEM": "1",
+			"GIT_CONFIG_GLOBAL":   os.DevNull,
+			"GIT_ATTR_NOSYSTEM":   "1",
+		}
+		seenGit := map[string]string{}
+		for _, kv := range envList {
+			k, v, ok := strings.Cut(kv, "=")
+			if !ok {
+				continue
+			}
+			if strings.HasPrefix(strings.ToUpper(k), "GIT_") {
+				seenGit[k] = v
+			}
+		}
+		if len(seenGit) != len(wantExact) {
+			t.Fatalf("isolatedGitEnv() GIT_* vars = %v, want exact %v", seenGit, wantExact)
+		}
+		for k, wantV := range wantExact {
+			if seenGit[k] != wantV {
+				t.Fatalf("isolatedGitEnv()[%q] = %q, want %q", k, seenGit[k], wantV)
+			}
+		}
+
+		for _, envKey := range []string{"GIT_GLOB_PATHSPECS", "GIT_ICASE_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_LITERAL_PATHSPECS"} {
+			t.Run(envKey, func(t *testing.T) {
+				clearEnv(t)
+				t.Setenv("HOME", t.TempDir())
+				t.Setenv(envKey, "1")
+
+				taskDir, starterDir := makeStarter(t)
+				globName := "app[1]*?.txt"
+				if err := os.WriteFile(filepath.Join(starterDir, globName), []byte("glob-literal-body\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+
+				orig := runAgent
+				runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
+					now := time.Now()
+					return hud.Result{ExitCode: 0, StartedAt: now, EndedAt: now, WallS: 0.1}, nil
+				}
+				t.Cleanup(func() { runAgent = orig })
+
+				storeRoot := t.TempDir()
+				st, err := runstore.Open(storeRoot)
+				if err != nil {
+					t.Fatal(err)
+				}
+				bundle, err := Execute(context.Background(), st, RunRequest{
+					Task:        tasks.Task{ID: "r-rain-window", Dir: taskDir, StarterDir: "starter", Prompt: "build"},
+					User:        "tester",
+					Harness:     "qwen",
+					Model:       "test-model",
+					Headless:    true,
+					DisableHUD:  true,
+					SkipPower:   true,
+					SkipMetrics: true,
+				})
+				if err != nil {
+					t.Fatalf("Execute(%s=1): %v", envKey, err)
+				}
+				runs, err := st.List("r-rain-window")
+				if err != nil || len(runs) != 1 {
+					t.Fatalf("List(%s=1) = (%d, %v), want 1 published run", envKey, len(runs), err)
+				}
+				pubWS := filepath.Join(bundle.Dir, "workspace")
+				lsCmd := exec.Command("git", "ls-tree", "-r", "--name-only", "-z", "HEAD")
+				lsCmd.Dir = pubWS
+				lsCmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + t.TempDir()}
+				lsOut, err := lsCmd.CombinedOutput()
+				if err != nil {
+					t.Fatalf("git ls-tree HEAD: %v\n%s", err, string(lsOut))
+				}
+				found := false
+				for _, entry := range strings.Split(string(lsOut), "\x00") {
+					if entry == globName {
+						found = true
+						break
+					}
+				}
+				if !found {
+					t.Fatalf("glob-metacharacter file %q missing verbatim from HEAD under %s=1: %q", globName, envKey, string(lsOut))
+				}
+			})
+		}
+	})
+
+	t.Run("Finding 5: leftover empty and non-empty Qwen lock directories refuse publication on both exit-0 and exit-1", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			nonEmpty bool
+			exitErr  bool
+		}{
+			{name: "empty_exit0", nonEmpty: false, exitErr: false},
+			{name: "empty_exit1", nonEmpty: false, exitErr: true},
+			{name: "nonempty_exit0", nonEmpty: true, exitErr: false},
+			{name: "nonempty_exit1", nonEmpty: true, exitErr: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				clearEnv(t)
+				t.Setenv("HOME", t.TempDir())
+				t.Setenv("QWEN_HOME", "./.qwen")
+
+				taskDir, starterDir := makeStarter(t)
+				if err := os.MkdirAll(filepath.Join(starterDir, ".qwen"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+
+				var stagedLockPath string
+				orig := runAgent
+				runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
+					stagedLockPath = filepath.Join(opts.WorkDir, ".qwen", "subscription_credentials.json.lock")
+					if err := os.MkdirAll(stagedLockPath, 0o700); err != nil {
+						t.Fatal(err)
+					}
+					if tc.nonEmpty {
+						if err := os.WriteFile(filepath.Join(stagedLockPath, "marker.txt"), []byte("keep"), 0o600); err != nil {
+							t.Fatal(err)
+						}
+					}
+					now := time.Now()
+					if tc.exitErr {
+						return hud.Result{ExitCode: 1, StartedAt: now, EndedAt: now, WallS: 0.1}, errors.New("simulated exit 1")
+					}
+					return hud.Result{ExitCode: 0, StartedAt: now, EndedAt: now, WallS: 0.1}, nil
+				}
+				t.Cleanup(func() { runAgent = orig })
+
+				storeRoot := t.TempDir()
+				st, err := runstore.Open(storeRoot)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = Execute(context.Background(), st, RunRequest{
+					Task:        tasks.Task{ID: "r-rain-window", Dir: taskDir, StarterDir: "starter", Prompt: "build"},
+					User:        "tester",
+					Harness:     "qwen",
+					Model:       "test-model",
+					Headless:    true,
+					DisableHUD:  true,
+					SkipPower:   true,
+					SkipMetrics: true,
+				})
+				if err == nil {
+					t.Fatalf("Execute(%s) = nil, want fail-closed refusal error", tc.name)
+				}
+				if !strings.Contains(err.Error(), "leftover Qwen lock directory") {
+					t.Fatalf("Execute(%s) err = %q, want leftover Qwen lock directory refusal", tc.name, err.Error())
+				}
+				runs, lerr := st.List("r-rain-window")
+				if lerr != nil {
+					t.Fatalf("List(%s): %v", tc.name, lerr)
+				}
+				if len(runs) != 0 {
+					t.Fatalf("List(%s) = %d published runs, want 0", tc.name, len(runs))
+				}
+				// Verify leftover lock directory was NOT removed via racy pathname removal.
+				if lst, serr := os.Lstat(stagedLockPath); serr != nil || !lst.IsDir() {
+					t.Fatalf("staged lock dir %q was removed or altered: err=%v", stagedLockPath, serr)
+				}
+				assertNoLeakedFDsUnder(t, storeRoot)
+			})
+		}
 	})
 }

@@ -1309,63 +1309,16 @@ func removeEntryInRoot(root *os.Root, leaf, displayRel string, protectedCoreInfo
 		return false, fmt.Errorf("refusing removal of %q aliasing protected core starter entry", displayRel)
 	}
 	if st.IsDir() {
-		// Qwen Code 0.29.5's proper-lockfile wrapper creates empty lock directories
-		// (<sensitive.json>.lock, e.g. subscription_credentials.json.lock). Verify the lock
-		// directory identity and emptiness strictly through *os.Root before removing it;
-		// refuse publication if unexpected files exist inside it or its identity changes.
+		// Qwen Code 0.29.5's proper-lockfile wrapper creates lock directories
+		// (<sensitive.json>.lock, e.g. subscription_credentials.json.lock). Because
+		// pathname-based root.Remove(leaf) cannot atomically bind to an inspected
+		// directory inode (os.Root.Remove removes both regular files and empty
+		// directories), fail closed and refuse publication whenever a leftover Qwen
+		// lock directory is present in the workspace after the agent exits.
 		if !harness.IsQwenLockDirName(leaf) {
 			return false, nil
 		}
-		dRoot, oerr := root.OpenRoot(leaf)
-		if oerr != nil {
-			if isWorkspaceNotExistOrNotDir(oerr) {
-				return false, nil
-			}
-			return false, oerr
-		}
-		openedInfo, serr := dRoot.Stat(".")
-		if serr != nil {
-			_ = dRoot.Close()
-			if isWorkspaceNotExistOrNotDir(serr) {
-				return false, nil
-			}
-			return false, serr
-		}
-		if !os.SameFile(st, openedInfo) {
-			_ = dRoot.Close()
-			return false, fmt.Errorf("Qwen lock directory %q changed during scrub", displayRel)
-		}
-		if matchesProtectedCoreInfo(openedInfo, protectedCoreInfos) {
-			_ = dRoot.Close()
-			return false, fmt.Errorf("refusing removal of %q aliasing protected core starter entry", displayRel)
-		}
-		df, ferr := dRoot.Open(".")
-		if ferr != nil {
-			_ = dRoot.Close()
-			if isWorkspaceNotExistOrNotDir(ferr) {
-				return false, nil
-			}
-			return false, ferr
-		}
-		entries, rerr := df.ReadDir(-1)
-		_ = df.Close()
-		_ = dRoot.Close()
-		if rerr != nil {
-			if isWorkspaceNotExistOrNotDir(rerr) {
-				return false, nil
-			}
-			return false, rerr
-		}
-		if len(entries) > 0 {
-			return false, fmt.Errorf("refusing to remove non-empty Qwen lock directory %q (%d entries)", displayRel, len(entries))
-		}
-		if err := root.Remove(leaf); err != nil {
-			if isWorkspaceNotExistOrNotDir(err) {
-				return false, nil
-			}
-			return false, err
-		}
-		return true, nil
+		return false, fmt.Errorf("leftover Qwen lock directory %q present in workspace; refusing publication because verified atomic directory removal cannot be guaranteed", displayRel)
 	}
 	if err := root.Remove(leaf); err != nil {
 		if isWorkspaceNotExistOrNotDir(err) {
@@ -1845,6 +1798,12 @@ func initGitRepoWithHomesInRoot(wsRoot *os.Root, dir string, homeRelDirs, extraR
 	if err := runGitChecked(dir, "config", "core.ignoreCase", "false"); err != nil {
 		return fmt.Errorf("git config core.ignoreCase: %w", err)
 	}
+	if err := runGitChecked(dir, "config", "core.excludesFile", os.DevNull); err != nil {
+		return fmt.Errorf("git config core.excludesFile: %w", err)
+	}
+	if err := runGitChecked(dir, "config", "core.attributesFile", os.DevNull); err != nil {
+		return fmt.Errorf("git config core.attributesFile: %w", err)
+	}
 	cleanHomes := mergeWorkspaceHomeRelDirs([]string{".qwen"}, homeRelDirs)
 	cleanExtras := mergeWorkspaceRelPaths(extraRelPaths)
 	if err := writeWorkspaceGitExclude(dir, cleanHomes, cleanExtras); err != nil {
@@ -1920,8 +1879,13 @@ func verifyNoSensitivePathsInGit(workDir string, sensitiveRelPaths, homeRelDirs 
 
 	gitEnv := isolatedGitEnv()
 	gitCmd := func(args ...string) *exec.Cmd {
-		fullArgs := make([]string, 0, len(args)+3)
-		fullArgs = append(fullArgs, "-c", "core.ignoreCase=false", "--no-replace-objects")
+		fullArgs := make([]string, 0, len(args)+7)
+		fullArgs = append(fullArgs,
+			"-c", "core.ignoreCase=false",
+			"-c", "core.excludesFile="+os.DevNull,
+			"-c", "core.attributesFile="+os.DevNull,
+			"--no-replace-objects",
+		)
 		fullArgs = append(fullArgs, args...)
 		cmd := exec.Command("git", fullArgs...)
 		cmd.Dir = workDir
@@ -2131,58 +2095,46 @@ func initGitRepo(dir string, extraRelPaths ...string) error {
 	return initGitRepoWithHomes(dir, nil, extraRelPaths)
 }
 
-// isolatedGitEnv returns a copy of the process environment stripped of all repository-redirection,
-// object-storage, template, hook, and host-config Git overrides, with system and global gitconfigs
-// disabled so runner-owned Git commands operate strictly on the workspace's own repository.
+// isolatedGitEnv returns a copy of the process environment stripped of all GIT_*
+// environment variables (repository redirection, object storage, hooks, config,
+// pathspec modes, attributes, etc.), with system/global gitconfigs and system
+// gitattributes explicitly disabled so runner-owned Git commands operate strictly
+// on the workspace's own repository.
 func isolatedGitEnv() []string {
-	stripped := map[string]bool{
-		"GIT_DIR":                          true,
-		"GIT_WORK_TREE":                    true,
-		"GIT_COMMON_DIR":                   true,
-		"GIT_INDEX_FILE":                   true,
-		"GIT_OBJECT_DIRECTORY":             true,
-		"GIT_ALTERNATE_OBJECT_DIRECTORIES": true,
-		"GIT_NAMESPACE":                    true,
-		"GIT_GRAFT_FILE":                   true,
-		"GIT_SHALLOW_FILE":                 true,
-		"GIT_REPLACE_REF_BASE":             true,
-		"GIT_NO_REPLACE_OBJECTS":           true,
-		"GIT_TEMPLATE_DIR":                 true,
-		"GIT_CONFIG":                       true,
-		"GIT_CONFIG_GLOBAL":                true,
-		"GIT_CONFIG_SYSTEM":                true,
-		"GIT_CONFIG_NOSYSTEM":              true,
-		"GIT_CONFIG_PARAMETERS":            true,
-		"GIT_CONFIG_COUNT":                 true,
-		"GIT_HOOKS_PATH":                   true,
-		"GIT_QUARANTINE_PATH":              true,
-		"GIT_CEILING_DIRECTORIES":          true,
-		"GIT_EXTERNAL_DIFF":                true,
-		"GIT_DIFF_OPTS":                    true,
-		"GIT_INDEX_VERSION":                true,
-	}
 	base := os.Environ()
-	out := make([]string, 0, len(base)+2)
+	out := make([]string, 0, len(base)+3)
 	for _, kv := range base {
 		k, _, ok := strings.Cut(kv, "=")
 		if !ok {
 			continue
 		}
-		checkKey := k
-		if runtime.GOOS == "windows" {
-			checkKey = strings.ToUpper(k)
-		}
-		if stripped[checkKey] || strings.HasPrefix(checkKey, "GIT_CONFIG_KEY_") || strings.HasPrefix(checkKey, "GIT_CONFIG_VALUE_") {
+		if strings.HasPrefix(strings.ToUpper(k), "GIT_") {
 			continue
 		}
 		out = append(out, kv)
 	}
-	out = append(out, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull)
+	out = append(out,
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL="+os.DevNull,
+		"GIT_ATTR_NOSYSTEM=1",
+	)
 	return out
 }
 
+// isolatedGitConfigArgs returns per-command Git config overrides that disable
+// per-user excludes and attributes files ($XDG_CONFIG_HOME/git/{ignore,attributes},
+// ~/.config/git/{ignore,attributes}) while keeping workspace-local .gitignore,
+// .git/info/exclude, and .gitattributes active.
+func isolatedGitConfigArgs() []string {
+	return []string{
+		"-c", "core.excludesFile=" + os.DevNull,
+		"-c", "core.attributesFile=" + os.DevNull,
+	}
+}
+
 func runGitCheckedOutput(dir string, args ...string) (string, error) {
-	c := exec.Command("git", args...)
+	fullArgs := append(isolatedGitConfigArgs(), args...)
+	c := exec.Command("git", fullArgs...)
 	c.Dir = dir
 	c.Env = isolatedGitEnv()
 	var stdout, stderr strings.Builder
@@ -2199,7 +2151,8 @@ func runGitCheckedOutput(dir string, args ...string) (string, error) {
 }
 
 func runGitCheckedWithInput(dir, stdin string, args ...string) error {
-	c := exec.Command("git", args...)
+	fullArgs := append(isolatedGitConfigArgs(), args...)
+	c := exec.Command("git", fullArgs...)
 	c.Dir = dir
 	c.Env = isolatedGitEnv()
 	c.Stdin = strings.NewReader(stdin)
@@ -2289,13 +2242,13 @@ func HasWorkspaceChanges(workDir string) bool {
 
 	gitEnv := isolatedGitEnv()
 	// 1. Check committed changes since the initial workspace commit (NUL-delimited to preserve exact whitespace/special chars).
-	revCmd := exec.Command("git", "-c", "core.ignoreCase=false", "--no-replace-objects", "rev-list", "--max-parents=0", "HEAD")
+	revCmd := exec.Command("git", "-c", "core.ignoreCase=false", "-c", "core.excludesFile="+os.DevNull, "-c", "core.attributesFile="+os.DevNull, "--no-replace-objects", "rev-list", "--max-parents=0", "HEAD")
 	revCmd.Dir = workDir
 	revCmd.Env = gitEnv
 	if rootOut, err := revCmd.Output(); err == nil {
 		roots := strings.Fields(string(rootOut))
 		if len(roots) > 0 {
-			diffCmd := exec.Command("git", "-c", "core.ignoreCase=false", "--no-replace-objects", "diff", "--name-only", "-z", roots[0], "HEAD")
+			diffCmd := exec.Command("git", "-c", "core.ignoreCase=false", "-c", "core.excludesFile="+os.DevNull, "-c", "core.attributesFile="+os.DevNull, "--no-replace-objects", "diff", "--name-only", "-z", roots[0], "HEAD")
 			diffCmd.Dir = workDir
 			diffCmd.Env = gitEnv
 			if diffOut, err := diffCmd.Output(); err == nil {
@@ -2312,7 +2265,7 @@ func HasWorkspaceChanges(workDir string) bool {
 	}
 
 	// 2. Check uncommitted tracked & untracked working-tree changes (NUL-delimited to preserve exact filenames).
-	stCmd := exec.Command("git", "-c", "core.ignoreCase=false", "--no-replace-objects", "status", "--porcelain", "-z", "-uall")
+	stCmd := exec.Command("git", "-c", "core.ignoreCase=false", "-c", "core.excludesFile="+os.DevNull, "-c", "core.attributesFile="+os.DevNull, "--no-replace-objects", "status", "--porcelain", "-z", "-uall")
 	stCmd.Dir = workDir
 	stCmd.Env = gitEnv
 	stOut, err := stCmd.Output()
@@ -2339,7 +2292,7 @@ func HasWorkspaceChanges(workDir string) bool {
 }
 
 func collectWorkspaceStats(root string) (files, loc, commits int) {
-	revCountCmd := exec.Command("git", "-c", "core.ignoreCase=false", "--no-replace-objects", "rev-list", "--count", "HEAD")
+	revCountCmd := exec.Command("git", "-c", "core.ignoreCase=false", "-c", "core.excludesFile="+os.DevNull, "-c", "core.attributesFile="+os.DevNull, "--no-replace-objects", "rev-list", "--count", "HEAD")
 	revCountCmd.Dir = root
 	revCountCmd.Env = isolatedGitEnv()
 	if out, err := revCountCmd.Output(); err == nil {

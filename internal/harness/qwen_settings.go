@@ -1856,11 +1856,29 @@ func stepTrustRealpathInPinnedRoot(root *os.Root, absWS, realWS, canonBase strin
 				if checkRes.escapedPath == "" {
 					return "", "", true, false, nil
 				}
-				_, inside, reErr := resolveExternalPathIntoWorkspace(root, absWS, realWS, checkRes.escapedPath, false)
+				reentryRel, inside, exists, reErr := resolveExternalPathIntoWorkspaceWithExists(root, absWS, realWS, checkRes.escapedPath, false)
 				if reErr != nil {
 					return "", "", true, false, reErr
 				}
-				if !inside {
+				if inside {
+					if !exists {
+						return "", "", true, false, nil
+					}
+					if reentryRel != "" && reentryRel != "." {
+						reCheck, rcErr := resolvePathInPinnedRoot(root, absWS, realWS, splitSlashRelSegments(reentryRel), false)
+						if rcErr != nil {
+							if strings.Contains(rcErr.Error(), "changed during resolution") {
+								return "", "", true, false, rcErr
+							}
+							return "", "", true, false, nil
+						}
+						if reCheck.escaped || reCheck.brokenMissing || reCheck.notDir || !reCheck.exists {
+							return "", "", true, false, nil
+						}
+					} else if _, serr := root.Stat("."); serr != nil {
+						return "", "", true, false, nil
+					}
+				} else {
 					if _, serr := os.Stat(checkRes.escapedPath); serr != nil {
 						return "", "", true, false, nil
 					}
@@ -2173,7 +2191,7 @@ func evalQwenWorkspaceTrustInRoot(root *os.Root, absWS, realWS, targetDir, trust
 	if err != nil {
 		return qwenTrustUndecided, localErr
 	}
-	var rules map[string]any
+	var rules map[string]json.RawMessage
 	if err := json.Unmarshal(sanitizeJSONC(raw), &rules); err != nil {
 		return qwenTrustUndecided, nil
 	}
@@ -2187,9 +2205,9 @@ func evalQwenWorkspaceTrustInRoot(root *os.Root, absWS, realWS, targetDir, trust
 	bestDepth := -1
 	bestMatched := false
 	bestTrusted := false
-	for rulePath, rawLevel := range rules {
-		level, ok := rawLevel.(string)
-		if !ok {
+	for rulePath, rawVal := range rules {
+		var level string
+		if err := json.Unmarshal(rawVal, &level); err != nil {
 			continue
 		}
 		var (
@@ -3142,25 +3160,26 @@ func evalExternalPathKernelOrder(rawPath string) (string, bool, bool, error) {
 	return joinAbsRootAndStack(curRootPrefix, stack), true, false, nil
 }
 
-// resolveExternalPathIntoWorkspace checks whether a lexically external path physically resolves
-// inside the workspace pinned by root (verified via realWS and os.SameFile against root).
-func resolveExternalPathIntoWorkspace(root *os.Root, absWS, realWS, extPath string, propagateErr bool) (string, bool, error) {
+// resolveExternalPathIntoWorkspaceWithExists checks whether a lexically external path physically
+// resolves inside the workspace pinned by root (verified via realWS and os.SameFile against root),
+// preserving whether the kernel-resolved target actually existed.
+func resolveExternalPathIntoWorkspaceWithExists(root *os.Root, absWS, realWS, extPath string, propagateErr bool) (string, bool, bool, error) {
 	if extPath == "" || (realWS == "" && absWS == "") {
-		return "", false, nil
+		return "", false, false, nil
 	}
 	fullExt := extPath
 	if !filepath.IsAbs(fullExt) {
 		fullExt = joinUncleanedPath(absWS, extPath)
 	}
-	resolved, _, brokenMissing, err := evalExternalPathKernelOrder(fullExt)
+	resolved, exists, brokenMissing, err := evalExternalPathKernelOrder(fullExt)
 	if err != nil {
 		if propagateErr {
-			return "", false, err
+			return "", false, false, err
 		}
-		return "", false, nil
+		return "", false, false, nil
 	}
 	if brokenMissing || resolved == "" {
-		return "", false, nil
+		return "", false, false, nil
 	}
 	rel, inside := relWithinCleanBase(resolved, realWS)
 	matchedBase := realWS
@@ -3169,22 +3188,29 @@ func resolveExternalPathIntoWorkspace(root *os.Root, absWS, realWS, extPath stri
 		matchedBase = absWS
 	}
 	if !inside {
-		return "", false, nil
+		return "", false, false, nil
 	}
 	if root != nil && matchedBase != "" {
 		rootSt, rerr := root.Stat(".")
 		wsSt, werr := os.Stat(matchedBase)
 		if rerr != nil {
-			return "", false, rerr
+			return "", false, false, rerr
 		}
 		if werr != nil {
-			return "", false, werr
+			return "", false, false, werr
 		}
 		if !os.SameFile(rootSt, wsSt) {
-			return "", false, fmt.Errorf("workspace root identity mismatch for external alias %q", extPath)
+			return "", false, false, fmt.Errorf("workspace root identity mismatch for external alias %q", extPath)
 		}
 	}
-	return rel, true, nil
+	return rel, true, exists, nil
+}
+
+// resolveExternalPathIntoWorkspace checks whether a lexically external path physically resolves
+// inside the workspace pinned by root (verified via realWS and os.SameFile against root).
+func resolveExternalPathIntoWorkspace(root *os.Root, absWS, realWS, extPath string, propagateErr bool) (string, bool, error) {
+	rel, inside, _, err := resolveExternalPathIntoWorkspaceWithExists(root, absWS, realWS, extPath, propagateErr)
+	return rel, inside, err
 }
 
 func matchExactWorkspaceBase(raw, wsBase string) bool {
