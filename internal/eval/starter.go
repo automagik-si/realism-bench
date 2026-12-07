@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"automagik.si/lmark/internal/harness"
 	"automagik.si/lmark/internal/runstore"
 	"automagik.si/lmark/internal/tasks"
 )
@@ -99,6 +100,7 @@ func checkStarterSceneUnmodifiedInRun(runDir, workDir string, task tasks.Task, e
 	var (
 		manifestHashes map[string]bool
 		hasManifest    bool
+		legacyExcluded map[string]bool
 	)
 	if runDir != "" {
 		raw, rerr := tasks.ReadBoundedRegularFileInDir(runDir, runstore.StarterExcludedFile, runstore.MaxStarterExcludedManifestSize)
@@ -115,20 +117,48 @@ func checkStarterSceneUnmodifiedInRun(runDir, workDir string, task tasks.Task, e
 			hasManifest = true
 		}
 	}
+	if !hasManifest {
+		legacyExcluded = make(map[string]bool)
+		workPaths, derr := harness.DiscoverWorkspaceLocalQwenConfigRelPaths(workDir)
+		if derr != nil {
+			return false, fmt.Errorf("discover legacy workspace excluded paths: %w", derr)
+		}
+		for _, p := range workPaths {
+			legacyExcluded[p] = true
+		}
+		if strings.TrimSpace(task.Dir) != "" && strings.TrimSpace(task.StarterDir) != "" {
+			starterRoot := filepath.Join(task.Dir, filepath.FromSlash(strings.TrimSpace(task.StarterDir)))
+			if st, serr := os.Stat(starterRoot); serr == nil && st.IsDir() {
+				starterPaths, derr := harness.DiscoverWorkspaceLocalQwenConfigRelPaths(starterRoot)
+				if derr != nil {
+					return false, fmt.Errorf("discover legacy starter excluded paths: %w", derr)
+				}
+				for _, p := range starterPaths {
+					legacyExcluded[p] = true
+				}
+			}
+		}
+	}
 
 	for _, rel := range starterFiles {
 		// Ignore any inactive config file that the starter shipped alongside the active one,
-		// default .qwen/ and root .env* config files, and (when present) opaque path hashes
-		// recorded by the runner in starter_excluded.json. Core scene files (src/main.js,
-		// active realism.json/lmark.json) are NEVER skipped.
+		// default .qwen/ and root .env* config files, and either the runner-owned
+		// starter_excluded.json hashes (for all new runs — zero shell env dependence) or,
+		// when absent on a legacy saved run / standalone check, the current environment's
+		// workspace-local Qwen config paths resolved against both workDir and starterRoot.
+		// Core scene files (src/main.js, active realism.json/lmark.json) are NEVER skipped.
 		if (rel == "realism.json" || rel == "lmark.json") && rel != templateCfgFile {
 			continue
 		}
-		if !runstore.IsProtectedStarterCoreRelPath(rel) {
+		if !runstore.IsProtectedCoreStarterPath(rel) {
 			if isDefaultStarterExcludedRelPath(rel) {
 				continue
 			}
-			if hasManifest && manifestHashes[runstore.HashStarterExcludedRelPath(rel)] {
+			if hasManifest {
+				if manifestHashes[runstore.HashStarterExcludedRelPath(rel)] {
+					continue
+				}
+			} else if legacyExcluded[rel] {
 				continue
 			}
 		}

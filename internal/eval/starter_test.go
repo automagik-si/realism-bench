@@ -976,20 +976,91 @@ func TestStarterUnmodifiedWithScrubbedRelativeQwenHome(t *testing.T) {
 		}
 	})
 
-	t.Run("ambient shell env cannot alter verdict without manifest", func(t *testing.T) {
+	t.Run("new run with empty manifest ignores ambient shell env", func(t *testing.T) {
 		t.Setenv("QWEN_HOME", "./.qwen-ws")
 		t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", "./cfg/sys.json")
 
-		standaloneWorkDir := t.TempDir()
-		if err := task.CopyStarter(standaloneWorkDir); err != nil {
+		runDir := t.TempDir()
+		workDir := filepath.Join(runDir, "workspace")
+		if err := task.CopyStarter(workDir); err != nil {
 			t.Fatalf("CopyStarter: %v", err)
 		}
-		_ = os.RemoveAll(filepath.Join(standaloneWorkDir, ".qwen-ws"))
-		_ = os.RemoveAll(filepath.Join(standaloneWorkDir, "cfg"))
+		_ = os.RemoveAll(filepath.Join(workDir, ".qwen-ws"))
+		_ = os.RemoveAll(filepath.Join(workDir, "cfg"))
+		if err := runstore.WriteStarterExcludedManifest(runDir, nil); err != nil {
+			t.Fatalf("WriteStarterExcludedManifest(empty): %v", err)
+		}
 
-		unmod, err := checkStarterSceneUnmodified(standaloneWorkDir, task, "", "", nil)
+		unmod, err := checkStarterSceneUnmodified(workDir, task, "", "", nil)
 		if err != nil || unmod {
-			t.Fatalf("standalone without manifest should NOT trust shell env: got (%v, %v), want (false, nil)", unmod, err)
+			t.Fatalf("new run with empty manifest should NOT trust shell env: got (%v, %v), want (false, nil)", unmod, err)
+		}
+	})
+
+	t.Run("legacy saved run without starter_excluded.json falls back deterministically in launch env", func(t *testing.T) {
+		t.Setenv("QWEN_HOME", "./.qwen-ws")
+		t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", "./cfg/sys.json")
+
+		installMarker := filepath.Join(t.TempDir(), "legacy-install-ran")
+		cfgBody := fmt.Sprintf(`{"install":"touch %s && exit 99","build":"true","serve":"true","port":4173,"entry":"/index.html"}`, installMarker)
+		if err := os.WriteFile(filepath.Join(starterDir, "realism.json"), []byte(cfgBody), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Remove(filepath.Join(starterDir, "realism.json")) })
+		taskWithCfg, err := tasks.Load(taskID)
+		if err != nil {
+			t.Fatalf("tasks.Load(legacy with realism.json): %v", err)
+		}
+
+		store, err := runstore.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		runID, runDir, err := store.NewRunDir(taskID, "qwen", "test-model")
+		if err != nil {
+			t.Fatal(err)
+		}
+		workDir := filepath.Join(runDir, "workspace")
+		if err := taskWithCfg.CopyStarter(workDir); err != nil {
+			t.Fatal(err)
+		}
+		// Simulate prior binary: scrubbed .qwen-ws and cfg/sys.json, pruned empty dirs, NO starter_excluded.json!
+		_ = os.RemoveAll(filepath.Join(workDir, ".qwen-ws"))
+		_ = os.RemoveAll(filepath.Join(workDir, "cfg"))
+		meta := runstore.RunMeta{
+			ID:              runID,
+			Task:            taskID,
+			SuiteVersion:    taskWithCfg.SuiteVersion,
+			TaskVersion:     taskWithCfg.TaskVersion,
+			ProtocolVersion: taskWithCfg.ProtocolVersion,
+			User:            "tester",
+			Harness:         "qwen",
+			Model:           "test-model",
+			StartedAt:       time.Now().UTC(),
+			EndedAt:         time.Now().UTC(),
+		}
+		if err := store.SaveMeta(runDir, meta); err != nil {
+			t.Fatal(err)
+		}
+		rep, err := Run(context.Background(), store, runID, Options{})
+		if err != nil {
+			t.Fatalf("EvalScene(legacy): %v", err)
+		}
+		if !rep.StarterUnmodified || rep.Passed {
+			t.Fatalf("EvalScene legacy report = {StarterUnmodified:%v Passed:%v Reason:%q}, want {true false}",
+				rep.StarterUnmodified, rep.Passed, rep.FailureReason)
+		}
+		if _, serr := os.Stat(installMarker); !errors.Is(serr, os.ErrNotExist) {
+			t.Fatalf("EvalScene executed cfg.Install on legacy unmodified run (marker stat err=%v)", serr)
+		}
+
+		// Modifying src/main.js on a legacy run must still evaluate as starter_unmodified=false.
+		if err := os.WriteFile(filepath.Join(workDir, "src", "main.js"), []byte("export const untouched = false;\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		unmod, err := checkStarterSceneUnmodified(workDir, taskWithCfg, "", "realism.json", []byte(cfgBody))
+		if err != nil || unmod {
+			t.Fatalf("legacy modified src/main.js = (%v, %v), want (false, nil)", unmod, err)
 		}
 	})
 

@@ -30,15 +30,25 @@ type StarterExcludedManifest struct {
 	PathHashes []string `json:"path_hashes"`
 }
 
-// IsProtectedStarterCoreRelPath reports whether rel is a core scene file that must never be
-// excluded from starter-modification verification.
-func IsProtectedStarterCoreRelPath(rel string) bool {
-	switch rel {
+// IsProtectedCoreStarterPath reports whether rel names a core scene file
+// (src/main.js, realism.json, or lmark.json) that must never be excluded from Git,
+// scrubbed as runtime config, or omitted from starter-modification verification.
+func IsProtectedCoreStarterPath(rel string) bool {
+	if rel == "" {
+		return false
+	}
+	clean := filepath.ToSlash(filepath.Clean(rel))
+	switch clean {
 	case "src/main.js", "realism.json", "lmark.json":
 		return true
 	default:
 		return false
 	}
+}
+
+// IsProtectedStarterCoreRelPath is an alias for IsProtectedCoreStarterPath.
+func IsProtectedStarterCoreRelPath(rel string) bool {
+	return IsProtectedCoreStarterPath(rel)
 }
 
 // HashStarterExcludedRelPath returns the canonical opaque digest ("sha256:<hex>") for a
@@ -90,6 +100,9 @@ func WriteStarterExcludedManifest(runDir string, relPaths []string) error {
 		return err
 	}
 	raw = append(raw, '\n')
+	if len(raw) > MaxStarterExcludedManifestSize {
+		return fmt.Errorf("%s exceeds %d byte limit (%d bytes)", StarterExcludedFile, MaxStarterExcludedManifestSize, len(raw))
+	}
 
 	tmp, err := os.CreateTemp(runDir, ".starter_excluded-*.tmp")
 	if err != nil {
@@ -121,10 +134,18 @@ func WriteStarterExcludedManifest(runDir string, relPaths []string) error {
 }
 
 // ParseStarterExcludedHashes strictly decodes and validates starter_excluded.json bytes.
+// Version 1 requires an explicit, non-null JSON array for "path_hashes" and enforces
+// MaxStarterExcludedManifestSize.
 func ParseStarterExcludedHashes(raw []byte) (map[string]bool, error) {
+	if len(raw) > MaxStarterExcludedManifestSize {
+		return nil, fmt.Errorf("%s exceeds %d byte limit (%d bytes)", StarterExcludedFile, MaxStarterExcludedManifestSize, len(raw))
+	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
-	var m StarterExcludedManifest
+	var m struct {
+		Version    *int      `json:"version"`
+		PathHashes *[]string `json:"path_hashes"`
+	}
 	if err := dec.Decode(&m); err != nil {
 		return nil, fmt.Errorf("decode %s: %w", StarterExcludedFile, err)
 	}
@@ -132,11 +153,17 @@ func ParseStarterExcludedHashes(raw []byte) (map[string]bool, error) {
 	if err := dec.Decode(&extra); err != io.EOF {
 		return nil, fmt.Errorf("trailing data in %s", StarterExcludedFile)
 	}
-	if m.Version != StarterExcludedManifestVersion {
-		return nil, fmt.Errorf("unsupported %s version %d", StarterExcludedFile, m.Version)
+	if m.Version == nil {
+		return nil, fmt.Errorf("missing version in %s", StarterExcludedFile)
 	}
-	out := make(map[string]bool, len(m.PathHashes))
-	for _, h := range m.PathHashes {
+	if *m.Version != StarterExcludedManifestVersion {
+		return nil, fmt.Errorf("unsupported %s version %d", StarterExcludedFile, *m.Version)
+	}
+	if m.PathHashes == nil {
+		return nil, fmt.Errorf("missing or null path_hashes in %s", StarterExcludedFile)
+	}
+	out := make(map[string]bool, len(*m.PathHashes))
+	for _, h := range *m.PathHashes {
 		if !isValidStarterExcludedHash(h) {
 			return nil, fmt.Errorf("invalid hash entry in %s", StarterExcludedFile)
 		}

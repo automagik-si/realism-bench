@@ -134,11 +134,21 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 		return runstore.RunBundle{}, err
 	}
 	workDir := filepath.Join(runDir, "workspace")
-	var extraConfigRelPaths []string
+	var (
+		wsRoot              *os.Root
+		wsInfo              os.FileInfo
+		extraConfigRelPaths []string
+		extraHomeRelDirs    []string
+	)
+	defer func() {
+		if wsRoot != nil {
+			_ = wsRoot.Close()
+		}
+	}()
 	scrubNeeded := true
 	defer func() {
-		if scrubNeeded && workDir != "" {
-			_ = scrubWorkspaceRuntimeConfig(workDir, extraConfigRelPaths)
+		if scrubNeeded && wsRoot != nil {
+			_ = scrubWorkspaceRuntimeConfigInRoot(wsRoot, extraConfigRelPaths)
 		}
 	}()
 
@@ -147,6 +157,14 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 		if err := req.Task.CopyStarter(workDir); err != nil {
 			return runstore.RunBundle{}, err
 		}
+	}
+
+	// Open ONE pinned *os.Root workspace handle and record its directory identity so
+	// discovery, post-run cleanup, and pre-publication identity verification all operate
+	// on the exact same directory inode.
+	wsRoot, wsInfo, err = openPinnedWorkspaceRoot(workDir)
+	if err != nil {
+		return runstore.RunBundle{}, unpublishedRunError(runDir, fmt.Errorf("pin workspace root: %w", err))
 	}
 
 	telOpts := TelemetryOpts{
@@ -174,18 +192,32 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 		vllmMetricsURL   string
 	)
 	if isQwenHarness {
-		// Load effective Qwen settings ONCE after staging so endpoint locality, public model,
-		// run ID re-reservation, and QwenRuntimeDir all derive from a single snapshot.
-		qwenSettingsSnap, _ = harness.LoadEffectiveQwenSettings(workDir)
+		// Load effective Qwen settings ONCE after staging through the pinned workspace root
+		// so endpoint locality, public model, run ID re-reservation, and QwenRuntimeDir all
+		// derive from a single snapshot, and bootstrap/discovery errors fail closed.
+		qwenSettingsSnap, _ = harness.LoadEffectiveQwenSettingsInRoot(wsRoot, workDir)
+		if qwenSettingsSnap.WorkspaceDiscoveryErr != nil {
+			scrubNeeded = false
+			return runstore.RunBundle{}, unpublishedRunError(runDir, fmt.Errorf("discover workspace runtime config: %w", qwenSettingsSnap.WorkspaceDiscoveryErr))
+		}
 		endpointIsLocal, explicitRemote, vllmMetricsURL = ResolveEndpointLocalityWithSettings(telOpts, qwenSettingsSnap)
 	} else {
 		endpointIsLocal, explicitRemote, vllmMetricsURL = ResolveEndpointLocality(telOpts)
 	}
-	discoveredRelPaths, derr := harness.DiscoverWorkspaceLocalQwenConfigRelPaths(workDir)
+	discovered, derr := harness.DiscoverWorkspaceLocalQwenConfigInRoot(wsRoot, workDir)
 	if derr != nil {
+		scrubNeeded = false
 		return runstore.RunBundle{}, unpublishedRunError(runDir, fmt.Errorf("discover workspace runtime config: %w", derr))
 	}
-	extraConfigRelPaths = mergeWorkspaceRelPaths(qwenSettingsSnap.WorkspaceLocalConfigRelPaths, discoveredRelPaths)
+	if err := validateWorkspaceConfigPaths(
+		[][]string{qwenSettingsSnap.WorkspaceLocalConfigRelPaths, discovered.RelPaths},
+		[][]string{qwenSettingsSnap.WorkspaceLocalHomeRelDirs, discovered.HomeRelDirs},
+	); err != nil {
+		scrubNeeded = false
+		return runstore.RunBundle{}, unpublishedRunError(runDir, err)
+	}
+	extraConfigRelPaths = mergeWorkspaceRelPaths(qwenSettingsSnap.WorkspaceLocalConfigRelPaths, discovered.RelPaths)
+	extraHomeRelDirs = mergeWorkspaceHomeRelDirs(qwenSettingsSnap.WorkspaceLocalHomeRelDirs, discovered.HomeRelDirs)
 	effectiveIsLocal := req.IsLocal || recipeLocal || endpointIsLocal || (!explicitRemote && modelHintLocal)
 	endpointLocality := ""
 	if endpointIsLocal {
@@ -203,25 +235,45 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 		oldRunDir := runDir
 		newRunID, newRunDir, newFinalDir, rerr := store.ReserveStagingRunDir(req.Task.ID, req.Harness, reservedPublicModel)
 		if rerr != nil {
+			_ = wsRoot.Close()
+			wsRoot = nil
 			_ = os.RemoveAll(oldRunDir)
 			return runstore.RunBundle{}, rerr
 		}
 		newWorkDir := filepath.Join(newRunDir, "workspace")
 		if req.Task.StarterDir != "" || len(req.Task.RailBytes) > 0 {
 			if cerr := req.Task.CopyStarter(newWorkDir); cerr != nil {
+				_ = wsRoot.Close()
+				wsRoot = nil
 				_ = os.RemoveAll(oldRunDir)
 				_ = os.RemoveAll(newRunDir)
 				return runstore.RunBundle{}, cerr
 			}
 		}
+		_ = wsRoot.Close()
+		wsRoot = nil
 		_ = os.RemoveAll(oldRunDir)
 		runID, runDir, finalDir, workDir = newRunID, newRunDir, newFinalDir, newWorkDir
 		telOpts.WorkDir = workDir
-		discoveredRelPaths, derr := harness.DiscoverWorkspaceLocalQwenConfigRelPaths(workDir)
+		wsRoot, wsInfo, err = openPinnedWorkspaceRoot(workDir)
+		if err != nil {
+			scrubNeeded = false
+			return runstore.RunBundle{}, unpublishedRunError(runDir, fmt.Errorf("pin workspace root: %w", err))
+		}
+		discovered, derr := harness.DiscoverWorkspaceLocalQwenConfigInRoot(wsRoot, workDir)
 		if derr != nil {
+			scrubNeeded = false
 			return runstore.RunBundle{}, unpublishedRunError(runDir, fmt.Errorf("discover workspace runtime config: %w", derr))
 		}
-		extraConfigRelPaths = mergeWorkspaceRelPaths(extraConfigRelPaths, discoveredRelPaths)
+		if err := validateWorkspaceConfigPaths(
+			[][]string{extraConfigRelPaths, discovered.RelPaths},
+			[][]string{extraHomeRelDirs, discovered.HomeRelDirs},
+		); err != nil {
+			scrubNeeded = false
+			return runstore.RunBundle{}, unpublishedRunError(runDir, err)
+		}
+		extraConfigRelPaths = mergeWorkspaceRelPaths(extraConfigRelPaths, discovered.RelPaths)
+		extraHomeRelDirs = mergeWorkspaceHomeRelDirs(extraHomeRelDirs, discovered.HomeRelDirs)
 		if isQwenHarness {
 			endpointIsLocal, explicitRemote, vllmMetricsURL = ResolveEndpointLocalityWithSettings(telOpts, qwenSettingsSnap)
 			effectiveIsLocal = req.IsLocal || recipeLocal || endpointIsLocal || (!explicitRemote && modelHintLocal)
@@ -234,6 +286,9 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 			finalPublicModel = runstore.CanonicalModel(modelLabel, req.Recipe, effectiveIsLocal)
 		}
 		if finalPublicModel != reservedPublicModel {
+			scrubNeeded = false
+			_ = wsRoot.Close()
+			wsRoot = nil
 			_ = os.RemoveAll(runDir)
 			return runstore.RunBundle{}, fmt.Errorf("reserved public model %q drifted to %q", reservedPublicModel, finalPublicModel)
 		}
@@ -257,7 +312,10 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 	if err := os.WriteFile(promptFile, []byte(req.Task.Prompt), 0o644); err != nil {
 		return runstore.RunBundle{}, err
 	}
-	initGitRepo(workDir, extraConfigRelPaths...)
+	if err := initGitRepoWithHomes(workDir, extraHomeRelDirs, extraConfigRelPaths); err != nil {
+		scrubNeeded = false
+		return runstore.RunBundle{}, unpublishedRunError(runDir, fmt.Errorf("initialize workspace git repo: %w", err))
+	}
 	if isQwenHarness {
 		telOpts.QwenRuntimeDir = harness.QwenRuntimeDirFromSettings(qwenSettingsSnap, workDir)
 	}
@@ -409,18 +467,25 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 			if serr := secureRunDirAfterAgent(store, runDir, meta, seal); serr != nil {
 				return runstore.RunBundle{}, errors.Join(err, unpublishedRunError(runDir, serr))
 			}
-			postDiscover, derr := harness.DiscoverWorkspaceLocalQwenConfigRelPaths(workDir)
+			postDiscover, derr := harness.DiscoverWorkspaceLocalQwenConfigInRoot(wsRoot, workDir)
 			if derr != nil {
 				return runstore.RunBundle{}, errors.Join(err, unpublishedRunError(runDir, fmt.Errorf("discover workspace runtime config: %w", derr)))
 			}
-			scrubPaths := mergeWorkspaceRelPaths(extraConfigRelPaths, postDiscover)
-			scrubErr := scrubWorkspaceRuntimeConfig(workDir, scrubPaths)
+			if verr := validateNoProtectedCoreCollision(postDiscover.RelPaths); verr != nil {
+				scrubNeeded = false
+				return runstore.RunBundle{}, errors.Join(err, unpublishedRunError(runDir, verr))
+			}
+			scrubPaths := mergeWorkspaceRelPaths(extraConfigRelPaths, postDiscover.RelPaths)
+			scrubErr := scrubWorkspaceRuntimeConfigInRoot(wsRoot, scrubPaths)
 			scrubNeeded = false
 			if scrubErr != nil {
 				return runstore.RunBundle{}, errors.Join(err, unpublishedRunError(runDir, fmt.Errorf("scrub workspace runtime config: %w", scrubErr)))
 			}
 			if merr := runstore.WriteStarterExcludedManifest(runDir, scrubPaths); merr != nil {
 				return runstore.RunBundle{}, errors.Join(err, unpublishedRunError(runDir, fmt.Errorf("write starter excluded manifest: %w", merr)))
+			}
+			if ierr := verifyWorkspaceIdentity(wsInfo, workDir); ierr != nil {
+				return runstore.RunBundle{}, errors.Join(err, unpublishedRunError(runDir, ierr))
 			}
 			if perr := store.PublishStagedRunDir(runDir, finalDir); perr != nil {
 				return runstore.RunBundle{}, errors.Join(err, unpublishedRunError(runDir, perr))
@@ -546,12 +611,16 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 		}
 	}
 
-	postDiscover, derr := harness.DiscoverWorkspaceLocalQwenConfigRelPaths(workDir)
+	postDiscover, derr := harness.DiscoverWorkspaceLocalQwenConfigInRoot(wsRoot, workDir)
 	if derr != nil {
 		return runstore.RunBundle{}, unpublishedRunError(runDir, fmt.Errorf("discover workspace runtime config: %w", derr))
 	}
-	scrubPaths := mergeWorkspaceRelPaths(extraConfigRelPaths, postDiscover)
-	scrubErr := scrubWorkspaceRuntimeConfig(workDir, scrubPaths)
+	if verr := validateNoProtectedCoreCollision(postDiscover.RelPaths); verr != nil {
+		scrubNeeded = false
+		return runstore.RunBundle{}, unpublishedRunError(runDir, verr)
+	}
+	scrubPaths := mergeWorkspaceRelPaths(extraConfigRelPaths, postDiscover.RelPaths)
+	scrubErr := scrubWorkspaceRuntimeConfigInRoot(wsRoot, scrubPaths)
 	scrubNeeded = false
 	if scrubErr != nil {
 		return runstore.RunBundle{}, unpublishedRunError(runDir, fmt.Errorf("scrub workspace runtime config: %w", scrubErr))
@@ -571,6 +640,9 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 	meta.Energy = energyInfo
 	meta.Orchestration = orchInfo
 	if err := store.SaveMeta(runDir, meta); err != nil {
+		return runstore.RunBundle{}, unpublishedRunError(runDir, err)
+	}
+	if err := verifyWorkspaceIdentity(wsInfo, workDir); err != nil {
 		return runstore.RunBundle{}, unpublishedRunError(runDir, err)
 	}
 	if err := store.PublishStagedRunDir(runDir, finalDir); err != nil {
@@ -725,6 +797,52 @@ func DetectHardware() runstore.HardwareInfo {
 	return hw
 }
 
+func openPinnedWorkspaceRoot(workDir string) (*os.Root, os.FileInfo, error) {
+	if workDir == "" {
+		return nil, nil, fmt.Errorf("workspace directory is empty")
+	}
+	linfo, err := os.Lstat(workDir)
+	if err != nil {
+		return nil, nil, err
+	}
+	if linfo.Mode()&os.ModeSymlink != 0 || !linfo.IsDir() {
+		return nil, nil, fmt.Errorf("workspace %q is not a real directory", workDir)
+	}
+	root, err := os.OpenRoot(workDir)
+	if err != nil {
+		return nil, nil, err
+	}
+	info, err := root.Stat(".")
+	if err != nil {
+		_ = root.Close()
+		return nil, nil, err
+	}
+	if !info.IsDir() || !os.SameFile(linfo, info) {
+		_ = root.Close()
+		return nil, nil, fmt.Errorf("workspace %q identity changed while opening pinned root", workDir)
+	}
+	return root, info, nil
+}
+
+// verifyWorkspaceIdentity proves right before publication that workDir still resolves to the
+// exact same real directory inode pinned by wsRoot during discovery and cleanup.
+func verifyWorkspaceIdentity(pinnedInfo os.FileInfo, workDir string) error {
+	if pinnedInfo == nil {
+		return fmt.Errorf("missing pinned workspace identity")
+	}
+	curInfo, err := os.Lstat(workDir)
+	if err != nil {
+		return fmt.Errorf("verify workspace identity: %w", err)
+	}
+	if curInfo.Mode()&os.ModeSymlink != 0 || !curInfo.IsDir() {
+		return fmt.Errorf("workspace %q is no longer a real directory", workDir)
+	}
+	if !os.SameFile(pinnedInfo, curInfo) {
+		return fmt.Errorf("workspace %q identity changed before publication", workDir)
+	}
+	return nil
+}
+
 func isWorkspaceDotEnvName(name string) bool {
 	return name == ".env" || strings.HasPrefix(name, ".env.")
 }
@@ -745,6 +863,13 @@ func normalizeWorkspaceRelPath(raw string) (string, bool) {
 		return "", false
 	}
 	return rel, true
+}
+
+func normalizeWorkspaceHomeRelDir(raw string) (string, bool) {
+	if raw == "" || raw == "." {
+		return ".", true
+	}
+	return normalizeWorkspaceRelPath(raw)
 }
 
 func mergeWorkspaceRelPaths(lists ...[]string) []string {
@@ -769,8 +894,71 @@ func mergeWorkspaceRelPaths(lists ...[]string) []string {
 	return out
 }
 
-func removeNonDirEntryInRoot(root *os.Root, rel string) (bool, error) {
-	st, err := root.Lstat(rel)
+func mergeWorkspaceHomeRelDirs(lists ...[]string) []string {
+	seen := map[string]bool{}
+	for _, list := range lists {
+		for _, raw := range list {
+			rel, ok := normalizeWorkspaceHomeRelDir(raw)
+			if !ok {
+				continue
+			}
+			seen[rel] = true
+		}
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(seen))
+	for rel := range seen {
+		out = append(out, rel)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func validateNoProtectedCoreCollision(paths []string) error {
+	for _, raw := range paths {
+		rel, ok := normalizeWorkspaceRelPath(raw)
+		if !ok {
+			continue
+		}
+		if runstore.IsProtectedCoreStarterPath(rel) {
+			return fmt.Errorf("refusing workspace runtime config collision with protected core file %q", rel)
+		}
+	}
+	return nil
+}
+
+func validateGitExcludableRelPaths(lists ...[]string) error {
+	for _, list := range lists {
+		for _, p := range list {
+			if strings.ContainsAny(p, "\n\r\x00") {
+				return fmt.Errorf("cannot express newline or NUL in .git/info/exclude for workspace path %q", p)
+			}
+		}
+	}
+	return nil
+}
+
+func validateWorkspaceConfigPaths(relLists [][]string, homeLists [][]string) error {
+	for _, list := range relLists {
+		if err := validateNoProtectedCoreCollision(list); err != nil {
+			return err
+		}
+		if err := validateGitExcludableRelPaths(list); err != nil {
+			return err
+		}
+	}
+	for _, list := range homeLists {
+		if err := validateGitExcludableRelPaths(list); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func removeEntryInRoot(root *os.Root, leaf, displayRel string) (bool, error) {
+	st, err := root.Lstat(leaf)
 	if err != nil {
 		if isWorkspaceNotExistOrNotDir(err) {
 			return false, nil
@@ -778,9 +966,49 @@ func removeNonDirEntryInRoot(root *os.Root, rel string) (bool, error) {
 		return false, err
 	}
 	if st.IsDir() {
-		return false, nil
+		// Qwen Code 0.29.5's proper-lockfile wrapper creates empty lock directories
+		// (<sensitive.json>.lock, e.g. subscription_credentials.json.lock). Verify the lock
+		// directory is empty strictly through *os.Root before removing it; refuse publication
+		// if unexpected files exist inside it.
+		if !harness.IsQwenLockDirName(leaf) {
+			return false, nil
+		}
+		dRoot, oerr := root.OpenRoot(leaf)
+		if oerr != nil {
+			if isWorkspaceNotExistOrNotDir(oerr) {
+				return false, nil
+			}
+			return false, oerr
+		}
+		df, ferr := dRoot.Open(".")
+		if ferr != nil {
+			_ = dRoot.Close()
+			if isWorkspaceNotExistOrNotDir(ferr) {
+				return false, nil
+			}
+			return false, ferr
+		}
+		entries, rerr := df.ReadDir(-1)
+		_ = df.Close()
+		_ = dRoot.Close()
+		if rerr != nil {
+			if isWorkspaceNotExistOrNotDir(rerr) {
+				return false, nil
+			}
+			return false, rerr
+		}
+		if len(entries) > 0 {
+			return false, fmt.Errorf("refusing to remove non-empty Qwen lock directory %q (%d entries)", displayRel, len(entries))
+		}
+		if err := root.Remove(leaf); err != nil {
+			if isWorkspaceNotExistOrNotDir(err) {
+				return false, nil
+			}
+			return false, err
+		}
+		return true, nil
 	}
-	if err := root.Remove(rel); err != nil {
+	if err := root.Remove(leaf); err != nil {
 		if isWorkspaceNotExistOrNotDir(err) {
 			return false, nil
 		}
@@ -838,22 +1066,19 @@ func openRealSubdirRoot(root *os.Root, segs []string) (*os.Root, func(), error) 
 	return cur, closeAll, nil
 }
 
-// scrubWorkspaceRuntimeConfig removes staged Qwen runtime config, dotenv, and credential cache
-// files (.qwen/* sensitive files, .env, .env.*, plus any workspace-local Qwen config paths in
-// extraRelPaths strictly inside workDir) after the agent and telemetry complete so starter and
-// runtime credentials are never retained in published run workspaces. Every discovery, stat,
-// removal, and empty-directory prune executes exclusively through a pinned os.OpenRoot(workDir)
-// handle. Any failure other than os.ErrNotExist/ENOTDIR is returned so callers refuse to publish
-// an unscrubbed run.
-func scrubWorkspaceRuntimeConfig(workDir string, extraRelPaths []string) error {
-	root, err := os.OpenRoot(workDir)
-	if err != nil {
-		if isWorkspaceNotExistOrNotDir(err) {
-			return nil
-		}
+// scrubWorkspaceRuntimeConfigInRoot removes staged Qwen runtime config, dotenv, credential cache
+// files, and verified empty Qwen lock directories (.qwen/* sensitive entries, .env, .env.*, plus
+// any workspace-local Qwen config paths in extraRelPaths) strictly through the caller's single
+// pinned *os.Root workspace handle. Protected core scene file collisions are refused before any
+// file is removed. Any failure other than os.ErrNotExist/ENOTDIR is returned so callers refuse to
+// publish an unscrubbed run.
+func scrubWorkspaceRuntimeConfigInRoot(root *os.Root, extraRelPaths []string) error {
+	if root == nil {
+		return nil
+	}
+	if err := validateNoProtectedCoreCollision(extraRelPaths); err != nil {
 		return err
 	}
-	defer root.Close()
 
 	var errs []error
 	rootDirFile, err := root.Open(".")
@@ -867,7 +1092,7 @@ func scrubWorkspaceRuntimeConfig(workDir string, extraRelPaths []string) error {
 	}
 	for _, e := range entries {
 		if isWorkspaceDotEnvName(e.Name()) {
-			if _, rerr := removeNonDirEntryInRoot(root, e.Name()); rerr != nil {
+			if _, rerr := removeEntryInRoot(root, e.Name(), e.Name()); rerr != nil {
 				errs = append(errs, rerr)
 			}
 		}
@@ -903,7 +1128,7 @@ func scrubWorkspaceRuntimeConfig(workDir string, extraRelPaths []string) error {
 				} else {
 					for _, e := range qEntries {
 						if harness.IsQwenSensitiveConfigFileName(e.Name()) {
-							if _, derr := removeNonDirEntryInRoot(qRoot, e.Name()); derr != nil {
+							if _, derr := removeEntryInRoot(qRoot, e.Name(), ".qwen/"+e.Name()); derr != nil {
 								errs = append(errs, derr)
 							}
 						}
@@ -946,7 +1171,7 @@ func scrubWorkspaceRuntimeConfig(workDir string, extraRelPaths []string) error {
 			}
 			continue
 		}
-		removed, rerr := removeNonDirEntryInRoot(parentRoot, parts[len(parts)-1])
+		removed, rerr := removeEntryInRoot(parentRoot, parts[len(parts)-1], rel)
 		closeParent()
 		if rerr != nil {
 			errs = append(errs, rerr)
@@ -1036,6 +1261,18 @@ func scrubWorkspaceRuntimeConfig(workDir string, extraRelPaths []string) error {
 	return errors.Join(errs...)
 }
 
+func scrubWorkspaceRuntimeConfig(workDir string, extraRelPaths []string) error {
+	root, err := os.OpenRoot(workDir)
+	if err != nil {
+		if isWorkspaceNotExistOrNotDir(err) {
+			return nil
+		}
+		return err
+	}
+	defer root.Close()
+	return scrubWorkspaceRuntimeConfigInRoot(root, extraRelPaths)
+}
+
 func escapeGitExcludePattern(rel string) string {
 	// Find start of any trailing space run so Git's gitignore parser never strips trailing spaces.
 	trailSpaceStart := len(rel)
@@ -1063,10 +1300,27 @@ func escapeGitExcludePattern(rel string) string {
 	return b.String()
 }
 
-func writeWorkspaceGitExclude(dir string, extraRelPaths []string) {
+func escapeGitExcludeDirPrefix(relDir string) string {
+	var b strings.Builder
+	b.WriteByte('/')
+	for i := 0; i < len(relDir); i++ {
+		c := relDir[i]
+		switch c {
+		case '\\', '*', '?', '[', ']':
+			b.WriteByte('\\')
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
+func writeWorkspaceGitExclude(dir string, homeRelDirs, extraRelPaths []string) error {
+	if err := validateGitExcludableRelPaths(homeRelDirs, extraRelPaths); err != nil {
+		return err
+	}
 	infoDir := filepath.Join(dir, ".git", "info")
 	if err := os.MkdirAll(infoDir, 0o755); err != nil {
-		return
+		return err
 	}
 	excludePath := filepath.Join(infoDir, "exclude")
 	existing, _ := os.ReadFile(excludePath)
@@ -1076,17 +1330,44 @@ func writeWorkspaceGitExclude(dir string, extraRelPaths []string) {
 		b.WriteByte('\n')
 	}
 	b.WriteString(".qwen/\n.qwen\n.env\n.env.*\n")
+
+	homePatterns := harness.QwenHomeGitExcludePatterns()
+	for _, homeRel := range mergeWorkspaceHomeRelDirs(homeRelDirs) {
+		if homeRel == ".qwen" {
+			continue
+		}
+		prefix := ""
+		if homeRel == "." {
+			prefix = "/"
+		} else {
+			prefix = escapeGitExcludeDirPrefix(homeRel) + "/"
+		}
+		for _, pat := range homePatterns {
+			b.WriteString(prefix)
+			b.WriteString(pat)
+			b.WriteByte('\n')
+		}
+	}
 	for _, rel := range mergeWorkspaceRelPaths(extraRelPaths) {
 		b.WriteString(escapeGitExcludePattern(rel))
 		b.WriteByte('\n')
 	}
-	_ = os.WriteFile(excludePath, []byte(b.String()), 0o644)
+	return os.WriteFile(excludePath, []byte(b.String()), 0o644)
 }
 
-func initGitRepo(dir string, extraRelPaths ...string) {
+func initGitRepoWithHomes(dir string, homeRelDirs, extraRelPaths []string) error {
+	if err := validateNoProtectedCoreCollision(extraRelPaths); err != nil {
+		return err
+	}
+	if err := validateGitExcludableRelPaths(homeRelDirs, extraRelPaths); err != nil {
+		return err
+	}
 	runQuiet(dir, "git", "init", "-q")
+	cleanHomes := mergeWorkspaceHomeRelDirs(homeRelDirs)
 	cleanExtras := mergeWorkspaceRelPaths(extraRelPaths)
-	writeWorkspaceGitExclude(dir, cleanExtras)
+	if err := writeWorkspaceGitExclude(dir, cleanHomes, cleanExtras); err != nil {
+		return err
+	}
 	runQuiet(dir, "git", "config", "user.name", "lmark")
 	runQuiet(dir, "git", "config", "user.email", "lmark@local")
 	addArgs := []string{"add", "--", ".", ":(exclude).qwen", ":(exclude).qwen/**", ":(exclude).env", ":(exclude).env.*"}
@@ -1095,6 +1376,11 @@ func initGitRepo(dir string, extraRelPaths ...string) {
 	}
 	runQuiet(dir, "git", addArgs...)
 	runQuiet(dir, "git", "commit", "-q", "-m", "lmark: initial workspace", "--allow-empty")
+	return nil
+}
+
+func initGitRepo(dir string, extraRelPaths ...string) error {
+	return initGitRepoWithHomes(dir, nil, extraRelPaths)
 }
 
 func runQuiet(dir, name string, args ...string) {

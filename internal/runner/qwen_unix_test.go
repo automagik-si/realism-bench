@@ -6,7 +6,9 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -298,6 +300,481 @@ func TestFix15RootAnchoredScrubSymlinkEscapeAndSpecialFilenames(t *testing.T) {
 		}
 		if raw, err := os.ReadFile(keepFile); err != nil || string(raw) != `{"keep":true}` {
 			t.Fatalf("unrelated opts.json was harmed: err=%v raw=%q", err, string(raw))
+		}
+	})
+}
+
+func TestFix16RunnerWorkspaceConfigExclusionsScrubAndGuards(t *testing.T) {
+	clearEnv := func(t *testing.T) {
+		t.Helper()
+		for _, k := range []string{
+			"QWEN_HOME",
+			"QWEN_RUNTIME_DIR",
+			"QWEN_AUTH_TYPE",
+			"QWEN_CODE_SYSTEM_SETTINGS_PATH",
+			"QWEN_CODE_SYSTEM_DEFAULTS_PATH",
+			"QWEN_CODE_TRUSTED_FOLDERS_PATH",
+			"OPENAI_BASE_URL",
+			"REALISM_BENCH_METRICS_URL",
+			"REALISM_BENCH_VLLM_METRICS",
+		} {
+			t.Setenv(k, "")
+		}
+	}
+
+	makeStarter := func(t *testing.T) (taskDir, starterDir string) {
+		t.Helper()
+		taskDir = t.TempDir()
+		starterDir = filepath.Join(taskDir, "starter")
+		if err := os.MkdirAll(filepath.Join(starterDir, "src"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(starterDir, "index.html"), []byte("<!doctype html>\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(starterDir, "src", "main.js"), []byte("export const starter = 1;\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(starterDir, "realism.json"), []byte(`{"entry":"/index.html"}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(starterDir, "lmark.json"), []byte(`{"entry":"/index.html"}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return taskDir, starterDir
+	}
+
+	t.Run("Finding 1: persistent wildcard Git exclusions in alternate workspace-local home ignore runtime temp & lock variants but not oauth_creds.md", func(t *testing.T) {
+		clearEnv(t)
+		t.Setenv("HOME", t.TempDir())
+		t.Setenv("QWEN_HOME", "./.qwen-ws")
+
+		taskDir, starterDir := makeStarter(t)
+		if err := os.MkdirAll(filepath.Join(starterDir, ".qwen-ws"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(starterDir, ".qwen-ws", "oauth_creds.md"), []byte("# docs\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		orig := runAgent
+		runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
+			// Verify git check-ignore during the run on fixed caches AND later runtime temp/lock variants.
+			for _, mustIgnore := range []string{
+				".qwen-ws/oauth_creds.json",
+				".qwen-ws/mcp-oauth-tokens.json",
+				".qwen-ws/subscription_credentials.json",
+				".qwen-ws/oauth_creds.json.a1b2c3d4e5f6.tmp",
+				".qwen-ws/oauth_creds.json.tmp.4242.550e8400-e29b-41d4-a716-446655440000",
+				".qwen-ws/oauth_creds.lock",
+				".qwen-ws/oauth_creds.lock.stale.550e8400-e29b-41d4-a716-446655440000",
+				".qwen-ws/subscription_credentials.json.lock",
+			} {
+				cmd := exec.Command("git", "check-ignore", "-q", "--no-index", mustIgnore)
+				cmd.Dir = opts.WorkDir
+				if err := cmd.Run(); err != nil {
+					t.Errorf("git check-ignore %q failed (want exit 0): %v", mustIgnore, err)
+				}
+			}
+			for _, mustNotIgnore := range []string{"oauth_creds.md", ".qwen-ws/oauth_creds.md"} {
+				cmd := exec.Command("git", "check-ignore", "-q", "--no-index", mustNotIgnore)
+				cmd.Dir = opts.WorkDir
+				if err := cmd.Run(); err == nil {
+					t.Errorf("git check-ignore %q exited 0, want exit 1 (must NOT be ignored)", mustNotIgnore)
+				}
+			}
+			// Simulate runtime temp write + git add -A: secret must NOT enter Git objects!
+			if err := os.WriteFile(filepath.Join(opts.WorkDir, ".qwen-ws", "oauth_creds.json.a1b2c3d4e5f6.tmp"), []byte("RUNTIME_TMP_SECRET_F1"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			addCmd := exec.Command("git", "add", "-A")
+			addCmd.Dir = opts.WorkDir
+			_ = addCmd.Run()
+			now := time.Now()
+			return hud.Result{StartedAt: now, EndedAt: now, WallS: 0.1}, nil
+		}
+		t.Cleanup(func() { runAgent = orig })
+
+		st, err := runstore.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		bundle, err := Execute(context.Background(), st, RunRequest{
+			Task:        tasks.Task{ID: "r-rain-window", Dir: taskDir, StarterDir: "starter", Prompt: "build"},
+			User:        "tester",
+			Harness:     "qwen",
+			Model:       "test-model",
+			Headless:    true,
+			DisableHUD:  true,
+			SkipPower:   true,
+			SkipMetrics: true,
+		})
+		if err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		workDir := filepath.Join(bundle.Dir, "workspace")
+		if _, err := os.Stat(filepath.Join(workDir, ".qwen-ws", "oauth_creds.json.a1b2c3d4e5f6.tmp")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("runtime temp variant survived scrub: err=%v", err)
+		}
+		if raw, err := os.ReadFile(filepath.Join(workDir, ".qwen-ws", "oauth_creds.md")); err != nil || string(raw) != "# docs\n" {
+			t.Fatalf("oauth_creds.md harmed: err=%v raw=%q", err, string(raw))
+		}
+		catCmd := exec.Command("git", "cat-file", "--batch-all-objects", "--batch")
+		catCmd.Dir = workDir
+		catOut, cerr := catCmd.Output()
+		if cerr != nil {
+			t.Fatalf("git cat-file: %v", cerr)
+		}
+		if strings.Contains(string(catOut), "RUNTIME_TMP_SECRET_F1") {
+			t.Fatal("git object store leaked runtime temp variant secret")
+		}
+	})
+
+	t.Run("Finding 2: lexical QWEN_HOME and workspace-internal symlink scrub both link and target while escaping symlink refuses", func(t *testing.T) {
+		clearEnv(t)
+		t.Setenv("HOME", t.TempDir())
+
+		// 2a: ./missing/../.qwen-profile
+		taskDir, starterDir := makeStarter(t)
+		if err := os.MkdirAll(filepath.Join(starterDir, ".qwen-profile"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(starterDir, ".qwen-profile", "settings.json"), []byte(`{"env":{"SECRET":"LEX_PROFILE_SECRET"}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("QWEN_HOME", "./missing/../.qwen-profile")
+
+		orig := runAgent
+		runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
+			now := time.Now()
+			return hud.Result{StartedAt: now, EndedAt: now, WallS: 0.1}, nil
+		}
+		t.Cleanup(func() { runAgent = orig })
+
+		st, err := runstore.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		bundle, err := Execute(context.Background(), st, RunRequest{
+			Task:        tasks.Task{ID: "r-rain-window", Dir: taskDir, StarterDir: "starter", Prompt: "build"},
+			User:        "tester",
+			Harness:     "qwen",
+			Model:       "test-model",
+			Headless:    true,
+			DisableHUD:  true,
+			SkipPower:   true,
+			SkipMetrics: true,
+		})
+		if err != nil {
+			t.Fatalf("Execute(lexical QWEN_HOME): %v", err)
+		}
+		if _, err := os.Lstat(filepath.Join(bundle.Dir, "workspace", ".qwen-profile", "settings.json")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf(".qwen-profile/settings.json survived scrub: err=%v", err)
+		}
+
+		// 2b: workspace-internal symlink .qwen-link -> real-profile
+		taskDir2, starterDir2 := makeStarter(t)
+		if err := os.MkdirAll(filepath.Join(starterDir2, "real-profile"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(starterDir2, "real-profile", "oauth_creds.json"), []byte(`{"tok":"LINK_TARGET_SECRET"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("QWEN_HOME", "./.qwen-link")
+		runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
+			// Agent creates internal symlink .qwen-link -> real-profile during run (CopyStarter skips symlinks).
+			if err := os.Symlink("real-profile", filepath.Join(opts.WorkDir, ".qwen-link")); err != nil {
+				t.Fatal(err)
+			}
+			now := time.Now()
+			return hud.Result{StartedAt: now, EndedAt: now, WallS: 0.1}, nil
+		}
+		bundle2, err := Execute(context.Background(), st, RunRequest{
+			Task:        tasks.Task{ID: "r-rain-window", Dir: taskDir2, StarterDir: "starter", Prompt: "build"},
+			User:        "tester",
+			Harness:     "qwen",
+			Model:       "test-model",
+			Headless:    true,
+			DisableHUD:  true,
+			SkipPower:   true,
+			SkipMetrics: true,
+		})
+		if err != nil {
+			t.Fatalf("Execute(internal symlink): %v", err)
+		}
+		for _, gone := range []string{".qwen-link", "real-profile/oauth_creds.json"} {
+			if _, err := os.Lstat(filepath.Join(bundle2.Dir, "workspace", gone)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("expected %q removed after internal symlink scrub, lstat err=%v", gone, err)
+			}
+		}
+
+		// 2c: escaping symlink .qwen-escape -> externalDir must refuse publication and leave external untouched.
+		extDir := t.TempDir()
+		extSecret := filepath.Join(extDir, "oauth_creds.json")
+		if err := os.WriteFile(extSecret, []byte(`{"keep":"EXTERNAL_KEEP"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		st3, err := runstore.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("QWEN_HOME", "./.qwen-escape")
+		runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
+			if err := os.Symlink(extDir, filepath.Join(opts.WorkDir, ".qwen-escape")); err != nil {
+				t.Fatal(err)
+			}
+			now := time.Now()
+			return hud.Result{StartedAt: now, EndedAt: now, WallS: 0.1}, nil
+		}
+		if _, err := Execute(context.Background(), st3, RunRequest{
+			Task:        tasks.Task{ID: "r-rain-window", Dir: taskDir2, StarterDir: "starter", Prompt: "build"},
+			User:        "tester",
+			Harness:     "qwen",
+			Model:       "test-model",
+			Headless:    true,
+			DisableHUD:  true,
+			SkipPower:   true,
+			SkipMetrics: true,
+		}); err == nil {
+			t.Fatal("Execute(escaping .qwen-escape symlink) = nil error, want refusal error")
+		}
+		runs3, err := st3.List("r-rain-window")
+		if err != nil || len(runs3) != 0 {
+			t.Fatalf("expected 0 published runs on escaping symlink, got %d (err=%v)", len(runs3), err)
+		}
+		if raw, err := os.ReadFile(extSecret); err != nil || string(raw) != `{"keep":"EXTERNAL_KEEP"}` {
+			t.Fatalf("external dir was modified: err=%v raw=%q", err, string(raw))
+		}
+	})
+
+	t.Run("Finding 3: QWEN_HOME=. preserves oauth_creds.md while scrubbing cache, temp file, and empty subscription lock dir", func(t *testing.T) {
+		clearEnv(t)
+		t.Setenv("HOME", t.TempDir())
+		t.Setenv("QWEN_HOME", ".")
+
+		taskDir, starterDir := makeStarter(t)
+		if err := os.WriteFile(filepath.Join(starterDir, "oauth_creds.md"), []byte("# keep oauth docs\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(starterDir, "oauth_creds.json"), []byte(`{"tok":"ROOT_OAUTH_SECRET"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		orig := runAgent
+		runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
+			if err := os.WriteFile(filepath.Join(opts.WorkDir, "oauth_creds.json.a1b2c3d4e5f6.tmp"), []byte("ROOT_TMP_SECRET"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(filepath.Join(opts.WorkDir, "subscription_credentials.json.lock"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			now := time.Now()
+			return hud.Result{StartedAt: now, EndedAt: now, WallS: 0.1}, nil
+		}
+		t.Cleanup(func() { runAgent = orig })
+
+		st, err := runstore.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		bundle, err := Execute(context.Background(), st, RunRequest{
+			Task:        tasks.Task{ID: "r-rain-window", Dir: taskDir, StarterDir: "starter", Prompt: "build"},
+			User:        "tester",
+			Harness:     "qwen",
+			Model:       "test-model",
+			Headless:    true,
+			DisableHUD:  true,
+			SkipPower:   true,
+			SkipMetrics: true,
+		})
+		if err != nil {
+			t.Fatalf("Execute(QWEN_HOME=.): %v", err)
+		}
+		workDir := filepath.Join(bundle.Dir, "workspace")
+		if raw, err := os.ReadFile(filepath.Join(workDir, "oauth_creds.md")); err != nil || string(raw) != "# keep oauth docs\n" {
+			t.Fatalf("oauth_creds.md was NOT preserved: err=%v raw=%q", err, string(raw))
+		}
+		for _, gone := range []string{"oauth_creds.json", "oauth_creds.json.a1b2c3d4e5f6.tmp", "subscription_credentials.json.lock"} {
+			if _, err := os.Lstat(filepath.Join(workDir, gone)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("expected %q scrubbed under QWEN_HOME=., lstat err=%v", gone, err)
+			}
+		}
+
+		// Non-empty lock directory must fail closed rather than silently leaving or blindly RemoveAlling.
+		nonEmptyWS := t.TempDir()
+		lockDir := filepath.Join(nonEmptyWS, "subscription_credentials.json.lock")
+		if err := os.MkdirAll(lockDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(lockDir, "unexpected.txt"), []byte("keep"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := scrubWorkspaceRuntimeConfig(nonEmptyWS, []string{"subscription_credentials.json.lock"}); err == nil {
+			t.Fatal("scrubWorkspaceRuntimeConfig on non-empty lock dir = nil error, want refusal error")
+		}
+		if _, err := os.Stat(filepath.Join(lockDir, "unexpected.txt")); err != nil {
+			t.Fatalf("unexpected file inside non-empty lock dir was deleted: %v", err)
+		}
+	})
+
+	t.Run("Finding 4: literal newline in workspace config path fails before Git init", func(t *testing.T) {
+		clearEnv(t)
+		t.Setenv("HOME", t.TempDir())
+		t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", "line1\nline2.json")
+
+		taskDir, _ := makeStarter(t)
+		st, err := runstore.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Execute(context.Background(), st, RunRequest{
+			Task:        tasks.Task{ID: "r-rain-window", Dir: taskDir, StarterDir: "starter", Prompt: "build"},
+			User:        "tester",
+			Harness:     "qwen",
+			Model:       "test-model",
+			Headless:    true,
+			DisableHUD:  true,
+			SkipPower:   true,
+			SkipMetrics: true,
+		}); err == nil {
+			t.Fatal("Execute(newline config path) = nil error, want refusal before Git init")
+		}
+		runs, err := st.List("r-rain-window")
+		if err != nil || len(runs) != 0 {
+			t.Fatalf("expected 0 published runs for newline path, got %d (err=%v)", len(runs), err)
+		}
+
+		directDir := t.TempDir()
+		if err := initGitRepoWithHomes(directDir, nil, []string{"bad\nname.json"}); err == nil {
+			t.Fatal("initGitRepoWithHomes(newline) = nil error, want refusal error")
+		}
+		if _, err := os.Stat(filepath.Join(directDir, ".git")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("initGitRepoWithHomes created .git despite newline refusal (stat err=%v)", err)
+		}
+	})
+
+	t.Run("Finding 7: core scene file collisions rejected before Git init and before direct scrub", func(t *testing.T) {
+		clearEnv(t)
+		t.Setenv("HOME", t.TempDir())
+		taskDir, _ := makeStarter(t)
+
+		for _, coreRel := range []string{"./src/main.js", "./realism.json", "./lmark.json"} {
+			t.Run(coreRel, func(t *testing.T) {
+				t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", coreRel)
+				st, err := runstore.Open(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := Execute(context.Background(), st, RunRequest{
+					Task:        tasks.Task{ID: "r-rain-window", Dir: taskDir, StarterDir: "starter", Prompt: "build"},
+					User:        "tester",
+					Harness:     "qwen",
+					Model:       "test-model",
+					Headless:    true,
+					DisableHUD:  true,
+					SkipPower:   true,
+					SkipMetrics: true,
+				}); err == nil {
+					t.Fatalf("Execute(%s) = nil error, want core collision refusal", coreRel)
+				}
+				runs, err := st.List("r-rain-window")
+				if err != nil || len(runs) != 0 {
+					t.Fatalf("expected 0 published runs on core collision %s, got %d (err=%v)", coreRel, len(runs), err)
+				}
+
+				// Direct scrub must also refuse and leave the core file untouched.
+				ws := t.TempDir()
+				cleanCore := strings.TrimPrefix(coreRel, "./")
+				target := filepath.Join(ws, filepath.FromSlash(cleanCore))
+				if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(target, []byte("CORE_CONTENT"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if err := scrubWorkspaceRuntimeConfig(ws, []string{cleanCore}); err == nil {
+					t.Fatalf("scrubWorkspaceRuntimeConfig(%s) = nil error, want core collision refusal", cleanCore)
+				}
+				if raw, err := os.ReadFile(target); err != nil || string(raw) != "CORE_CONTENT" {
+					t.Fatalf("core file %s was harmed during refused scrub: err=%v raw=%q", cleanCore, err, string(raw))
+				}
+			})
+		}
+	})
+
+	t.Run("Finding 8: verifyWorkspaceIdentity detects workspace directory inode swap", func(t *testing.T) {
+		parent := t.TempDir()
+		ws := filepath.Join(parent, "workspace")
+		if err := os.MkdirAll(ws, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		root, info, err := openPinnedWorkspaceRoot(ws)
+		if err != nil {
+			t.Fatalf("openPinnedWorkspaceRoot: %v", err)
+		}
+		defer root.Close()
+		if err := verifyWorkspaceIdentity(info, ws); err != nil {
+			t.Fatalf("verifyWorkspaceIdentity(same dir): %v", err)
+		}
+		moved := filepath.Join(parent, "workspace-old")
+		if err := os.Rename(ws, moved); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(ws, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := verifyWorkspaceIdentity(info, ws); err == nil {
+			t.Fatal("verifyWorkspaceIdentity(swapped inode) = nil error, want identity-mismatch error")
+		}
+	})
+
+	t.Run("Finding 9: unreadable .qwen-ws/.env inside listable .qwen-ws refuses publication", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root bypasses POSIX file permission checks")
+		}
+		clearEnv(t)
+		t.Setenv("HOME", t.TempDir())
+		t.Setenv("QWEN_HOME", "./.qwen-ws")
+
+		taskDir, _ := makeStarter(t)
+		orig := runAgent
+		runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
+			alt := filepath.Join(opts.WorkDir, ".qwen-ws")
+			if err := os.MkdirAll(alt, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			envFile := filepath.Join(alt, ".env")
+			if err := os.WriteFile(envFile, []byte("SECRET=1\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(envFile, 0o000); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(envFile, 0o600) })
+			now := time.Now()
+			return hud.Result{StartedAt: now, EndedAt: now, WallS: 0.1}, nil
+		}
+		t.Cleanup(func() { runAgent = orig })
+
+		st, err := runstore.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Execute(context.Background(), st, RunRequest{
+			Task:        tasks.Task{ID: "r-rain-window", Dir: taskDir, StarterDir: "starter", Prompt: "build"},
+			User:        "tester",
+			Harness:     "qwen",
+			Model:       "test-model",
+			Headless:    true,
+			DisableHUD:  true,
+			SkipPower:   true,
+			SkipMetrics: true,
+		}); err == nil {
+			t.Fatal("Execute(unreadable .qwen-ws/.env) = nil error, want refusal error")
+		}
+		runs, err := st.List("r-rain-window")
+		if err != nil || len(runs) != 0 {
+			t.Fatalf("expected 0 published runs on unreadable .qwen-ws/.env, got %d (err=%v)", len(runs), err)
 		}
 	})
 }

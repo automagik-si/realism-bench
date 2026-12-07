@@ -6,12 +6,14 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -61,13 +63,28 @@ func Submit(cloudURL, token string, bundle runstore.RunBundle) (SubmitResult, er
 	if err := ValidatePublishable(bundle); err != nil {
 		return SubmitResult{}, err
 	}
+	if err := validateBundleMediaPaths(bundle.Eval); err != nil {
+		return SubmitResult{}, err
+	}
+	var bundleRoot *os.Root
+	if bundle.Dir != "" && hasBundleMediaRefs(bundle.Eval) {
+		r, err := os.OpenRoot(bundle.Dir)
+		if err != nil {
+			return SubmitResult{}, fmt.Errorf("open bundle directory: %w", err)
+		}
+		defer r.Close()
+		if err := preflightBundleMediaFiles(r, bundle.Eval); err != nil {
+			return SubmitResult{}, err
+		}
+		bundleRoot = r
+	}
 	bundle.Meta = wireMeta(bundle.Meta)
 	httpClient := &http.Client{Timeout: 5 * time.Minute}
 
 	if supportsChunkedUpload(httpClient, cloudURL) {
-		return submitChunked(httpClient, cloudURL, token, bundle)
+		return submitChunked(httpClient, cloudURL, token, bundle, bundleRoot)
 	}
-	return submitMonolithic(httpClient, cloudURL, token, bundle)
+	return submitMonolithic(httpClient, cloudURL, token, bundle, bundleRoot)
 }
 
 // wireMeta returns the metadata both upload paths send: a sanitized copy of meta. The
@@ -180,7 +197,188 @@ func supportsChunkedUpload(httpClient *http.Client, cloudURL string) bool {
 	return h.ChunkedUpload
 }
 
-func submitChunked(httpClient *http.Client, cloudURL, token string, bundle runstore.RunBundle) (SubmitResult, error) {
+func hasBundleMediaRefs(ev *runstore.EvalReport) bool {
+	if ev == nil {
+		return false
+	}
+	return ev.VideoFile != "" || len(ev.Screenshots) > 0 || len(ev.OffRailShots) > 0 || len(ev.SegmentVideos) > 0
+}
+
+func hasAllowedMediaExt(name string, exts ...string) bool {
+	lower := strings.ToLower(name)
+	for _, ext := range exts {
+		if strings.HasSuffix(lower, ext) && len(lower) > len(ext) {
+			return true
+		}
+	}
+	return false
+}
+
+// validateBundleMediaRelPath enforces the strict media-path allowlist for client uploads so
+// mislabeled or traversal paths (e.g. starter_excluded.json, meta.json, eval.json, judge.json,
+// workspace/..., .quarantine-*, or ../...) are rejected before any file is opened or uploaded.
+func validateBundleMediaRelPath(kind, rel string) error {
+	if rel == "" {
+		return fmt.Errorf("invalid %s media path: empty path", kind)
+	}
+	if strings.ContainsAny(rel, "\\\x00") || strings.HasPrefix(rel, "/") || filepath.IsAbs(rel) || strings.Contains(rel, "..") {
+		return fmt.Errorf("invalid %s media path %q: forbidden path characters or traversal", kind, rel)
+	}
+	segs := strings.Split(rel, "/")
+	for _, seg := range segs {
+		if seg == "" || strings.HasPrefix(seg, ".") {
+			return fmt.Errorf("invalid %s media path %q: empty or hidden path segment", kind, rel)
+		}
+	}
+	switch segs[0] {
+	case runstore.StarterExcludedFile, "meta.json", "eval.json", "judge.json", "workspace":
+		return fmt.Errorf("invalid %s media path %q: private run file is not uploadable media", kind, rel)
+	}
+	switch kind {
+	case "video":
+		if len(segs) != 1 || !hasAllowedMediaExt(segs[0], ".mp4", ".webm") {
+			return fmt.Errorf("invalid video media path %q: must be top-level .mp4 or .webm", rel)
+		}
+	case "screenshots":
+		if len(segs) != 2 || segs[0] != "screenshots" || !hasAllowedMediaExt(segs[1], ".png", ".jpg", ".jpeg", ".webp") {
+			return fmt.Errorf("invalid screenshots media path %q: must be screenshots/<file>.(png|jpg|jpeg|webp)", rel)
+		}
+	case "offrail":
+		if len(segs) != 2 || segs[0] != "offrail" || !hasAllowedMediaExt(segs[1], ".png", ".jpg", ".jpeg", ".webp") {
+			return fmt.Errorf("invalid offrail media path %q: must be offrail/<file>.(png|jpg|jpeg|webp)", rel)
+		}
+	case "segments":
+		if len(segs) != 2 || segs[0] != "segments" || !hasAllowedMediaExt(segs[1], ".mp4", ".webm") {
+			return fmt.Errorf("invalid segments media path %q: must be segments/<file>.(mp4|webm)", rel)
+		}
+	default:
+		return fmt.Errorf("unknown media kind %q", kind)
+	}
+	return nil
+}
+
+func validateBundleMediaPaths(ev *runstore.EvalReport) error {
+	if ev == nil {
+		return nil
+	}
+	if ev.VideoFile != "" {
+		if err := validateBundleMediaRelPath("video", ev.VideoFile); err != nil {
+			return err
+		}
+	}
+	for _, rel := range ev.Screenshots {
+		if err := validateBundleMediaRelPath("screenshots", rel); err != nil {
+			return err
+		}
+	}
+	for _, rel := range ev.OffRailShots {
+		if err := validateBundleMediaRelPath("offrail", rel); err != nil {
+			return err
+		}
+	}
+	for _, rel := range ev.SegmentVideos {
+		if err := validateBundleMediaRelPath("segments", rel); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// openBundleMediaFile opens a validated media file strictly inside root (*os.Root), refusing
+// symlinks on both the media subdirectory and the file itself, and verifying regular-file
+// identity via Lstat + Open + f.Stat + os.SameFile.
+func openBundleMediaFile(root *os.Root, kind, rel string) (*os.File, os.FileInfo, error) {
+	if err := validateBundleMediaRelPath(kind, rel); err != nil {
+		return nil, nil, err
+	}
+	if root == nil {
+		return nil, nil, os.ErrNotExist
+	}
+	segs := strings.Split(rel, "/")
+	parentRoot := root
+	var closeParent func()
+	leaf := segs[0]
+	if len(segs) == 2 {
+		dirSt, err := root.Lstat(segs[0])
+		if err != nil {
+			return nil, nil, err
+		}
+		if dirSt.Mode()&os.ModeSymlink != 0 || !dirSt.IsDir() {
+			return nil, nil, fmt.Errorf("refusing non-directory or symlink media folder %q", segs[0])
+		}
+		sub, err := root.OpenRoot(segs[0])
+		if err != nil {
+			return nil, nil, err
+		}
+		parentRoot = sub
+		closeParent = func() { _ = sub.Close() }
+		leaf = segs[1]
+	}
+	if closeParent != nil {
+		defer closeParent()
+	}
+
+	lstatInfo, err := parentRoot.Lstat(leaf)
+	if err != nil {
+		return nil, nil, err
+	}
+	if lstatInfo.Mode()&os.ModeSymlink != 0 || !lstatInfo.Mode().IsRegular() {
+		return nil, nil, fmt.Errorf("refusing symlink or non-regular media file %q", rel)
+	}
+	f, err := parentRoot.Open(leaf)
+	if err != nil {
+		return nil, nil, err
+	}
+	statInfo, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, err
+	}
+	if !statInfo.Mode().IsRegular() || !os.SameFile(lstatInfo, statInfo) {
+		_ = f.Close()
+		return nil, nil, fmt.Errorf("media file %q changed or is not a regular file", rel)
+	}
+	return f, statInfo, nil
+}
+
+func preflightBundleMediaFiles(root *os.Root, ev *runstore.EvalReport) error {
+	if ev == nil {
+		return nil
+	}
+	check := func(kind, rel string) error {
+		f, _, err := openBundleMediaFile(root, kind, rel)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		return f.Close()
+	}
+	if ev.VideoFile != "" {
+		if err := check("video", ev.VideoFile); err != nil {
+			return err
+		}
+	}
+	for _, rel := range ev.Screenshots {
+		if err := check("screenshots", rel); err != nil {
+			return err
+		}
+	}
+	for _, rel := range ev.OffRailShots {
+		if err := check("offrail", rel); err != nil {
+			return err
+		}
+	}
+	for _, rel := range ev.SegmentVideos {
+		if err := check("segments", rel); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func submitChunked(httpClient *http.Client, cloudURL, token string, bundle runstore.RunBundle, bundleRoot *os.Root) (SubmitResult, error) {
 	// 1. Create the run with metadata + eval + judge JSON only (a few KB).
 	var body bytes.Buffer
 	mw := multipart.NewWriter(&body)
@@ -228,46 +426,88 @@ func submitChunked(httpClient *http.Client, cloudURL, token string, bundle runst
 	}
 
 	// 2. Upload media artifacts individually in <= ChunkSize pieces, deduplicating identical seg_0.mp4.
-	if bundle.Eval != nil {
+	if bundle.Eval != nil && bundleRoot != nil {
 		var videoSHA string
 		if bundle.Eval.VideoFile != "" {
-			vp := filepath.Join(bundle.Dir, filepath.FromSlash(bundle.Eval.VideoFile))
-			if st, err := os.Stat(vp); err == nil && !st.IsDir() {
-				videoSHA, _ = fileSHA256(vp)
-				if err := uploadFileChunked(httpClient, cloudURL, token, out.RunID, "video", "showcase.mp4", vp); err != nil {
-					return SubmitResult{}, fmt.Errorf("upload showcase.mp4: %w", err)
+			vf, vst, err := openBundleMediaFile(bundleRoot, "video", bundle.Eval.VideoFile)
+			if err != nil {
+				if !errors.Is(err, os.ErrNotExist) {
+					return SubmitResult{}, fmt.Errorf("open showcase.mp4: %w", err)
+				}
+			} else {
+				videoSHA, _ = openFileSHA256(vf)
+				if _, serr := vf.Seek(0, io.SeekStart); serr != nil {
+					_ = vf.Close()
+					return SubmitResult{}, fmt.Errorf("rewind showcase.mp4: %w", serr)
+				}
+				uerr := uploadOpenFileChunked(httpClient, cloudURL, token, out.RunID, "video", "showcase.mp4", vf, vst.Size())
+				_ = vf.Close()
+				if uerr != nil {
+					return SubmitResult{}, fmt.Errorf("upload showcase.mp4: %w", uerr)
 				}
 			}
 		}
 		for _, rel := range bundle.Eval.Screenshots {
-			sp := filepath.Join(bundle.Dir, filepath.FromSlash(rel))
-			if st, err := os.Stat(sp); err == nil && !st.IsDir() {
-				if err := uploadFileChunked(httpClient, cloudURL, token, out.RunID, "screenshots", filepath.Base(sp), sp); err != nil {
-					return SubmitResult{}, fmt.Errorf("upload screenshot %s: %w", filepath.Base(sp), err)
+			sf, sst, err := openBundleMediaFile(bundleRoot, "screenshots", rel)
+			if err != nil {
+				if !errors.Is(err, os.ErrNotExist) {
+					return SubmitResult{}, fmt.Errorf("open screenshot %s: %w", rel, err)
 				}
+				continue
+			}
+			base := path.Base(rel)
+			uerr := uploadOpenFileChunked(httpClient, cloudURL, token, out.RunID, "screenshots", base, sf, sst.Size())
+			_ = sf.Close()
+			if uerr != nil {
+				return SubmitResult{}, fmt.Errorf("upload screenshot %s: %w", base, uerr)
 			}
 		}
 		for _, rel := range bundle.Eval.OffRailShots {
-			sp := filepath.Join(bundle.Dir, filepath.FromSlash(rel))
-			if st, err := os.Stat(sp); err == nil && !st.IsDir() {
-				if err := uploadFileChunked(httpClient, cloudURL, token, out.RunID, "offrail", filepath.Base(sp), sp); err != nil {
-					return SubmitResult{}, fmt.Errorf("upload offrail %s: %w", filepath.Base(sp), err)
+			sf, sst, err := openBundleMediaFile(bundleRoot, "offrail", rel)
+			if err != nil {
+				if !errors.Is(err, os.ErrNotExist) {
+					return SubmitResult{}, fmt.Errorf("open offrail %s: %w", rel, err)
 				}
+				continue
+			}
+			base := path.Base(rel)
+			uerr := uploadOpenFileChunked(httpClient, cloudURL, token, out.RunID, "offrail", base, sf, sst.Size())
+			_ = sf.Close()
+			if uerr != nil {
+				return SubmitResult{}, fmt.Errorf("upload offrail %s: %w", base, uerr)
 			}
 		}
 		for _, rel := range bundle.Eval.SegmentVideos {
-			sp := filepath.Join(bundle.Dir, filepath.FromSlash(rel))
-			if st, err := os.Stat(sp); err == nil && !st.IsDir() {
-				if videoSHA != "" {
-					if segSHA, err := fileSHA256(sp); err == nil && segSHA == videoSHA {
-						if err := copySegmentFromVideo(httpClient, cloudURL, token, out.RunID, filepath.Base(sp)); err == nil {
-							continue
-						}
+			sf, sst, err := openBundleMediaFile(bundleRoot, "segments", rel)
+			if err != nil {
+				if !errors.Is(err, os.ErrNotExist) {
+					return SubmitResult{}, fmt.Errorf("open segment %s: %w", rel, err)
+				}
+				continue
+			}
+			base := path.Base(rel)
+			copied := false
+			if videoSHA != "" {
+				if segSHA, herr := openFileSHA256(sf); herr == nil && segSHA == videoSHA {
+					if cerr := copySegmentFromVideo(httpClient, cloudURL, token, out.RunID, base); cerr == nil {
+						copied = true
 					}
 				}
-				if err := uploadFileChunked(httpClient, cloudURL, token, out.RunID, "segments", filepath.Base(sp), sp); err != nil {
-					return SubmitResult{}, fmt.Errorf("upload segment %s: %w", filepath.Base(sp), err)
+				if !copied {
+					if _, serr := sf.Seek(0, io.SeekStart); serr != nil {
+						_ = sf.Close()
+						return SubmitResult{}, fmt.Errorf("rewind segment %s: %w", base, serr)
+					}
 				}
+			}
+			if copied {
+				_ = sf.Close()
+				continue
+			}
+			uerr := uploadOpenFileChunked(httpClient, cloudURL, token, out.RunID, "segments", base, sf, sst.Size())
+			_ = sf.Close()
+			if uerr != nil {
+				return SubmitResult{}, fmt.Errorf("upload segment %s: %w", base, uerr)
 			}
 		}
 	}
@@ -278,17 +518,7 @@ func submitChunked(httpClient *http.Client, cloudURL, token string, bundle runst
 	return out, nil
 }
 
-func uploadFileChunked(httpClient *http.Client, cloudURL, token, runID, kind, name, path string) error {
-	f, err := os.Open(path)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	st, err := f.Stat()
-	if err != nil {
-		return err
-	}
-	total := st.Size()
+func uploadOpenFileChunked(httpClient *http.Client, cloudURL, token, runID, kind, name string, f *os.File, total int64) error {
 	cs := ChunkSize
 	if cs <= 0 {
 		cs = 20 << 20
@@ -359,7 +589,7 @@ func copySegmentFromVideo(httpClient *http.Client, cloudURL, token, runID, segNa
 	return nil
 }
 
-func submitMonolithic(httpClient *http.Client, cloudURL, token string, bundle runstore.RunBundle) (SubmitResult, error) {
+func submitMonolithic(httpClient *http.Client, cloudURL, token string, bundle runstore.RunBundle, bundleRoot *os.Root) (SubmitResult, error) {
 	var body bytes.Buffer
 	mw := multipart.NewWriter(&body)
 
@@ -377,37 +607,41 @@ func submitMonolithic(httpClient *http.Client, cloudURL, token string, bundle ru
 		b, _ := json.Marshal(bundle.Judge)
 		_ = mw.WriteField("judge", string(b))
 	}
-	if bundle.Eval != nil && bundle.Eval.VideoFile != "" {
-		vp := filepath.Join(bundle.Dir, bundle.Eval.VideoFile)
-		if f, err := os.Open(vp); err == nil {
-			part, _ := mw.CreateFormFile("video", "showcase.mp4")
-			_, _ = io.Copy(part, f)
-			_ = f.Close()
+	appendMediaPart := func(kind, rel, fieldName, partFileName string) error {
+		f, _, err := openBundleMediaFile(bundleRoot, kind, rel)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return err
 		}
+		defer f.Close()
+		part, err := mw.CreateFormFile(fieldName, partFileName)
+		if err != nil {
+			return err
+		}
+		_, err = io.Copy(part, f)
+		return err
 	}
-	if bundle.Eval != nil {
+	if bundle.Eval != nil && bundleRoot != nil {
+		if bundle.Eval.VideoFile != "" {
+			if err := appendMediaPart("video", bundle.Eval.VideoFile, "video", "showcase.mp4"); err != nil {
+				return SubmitResult{}, fmt.Errorf("attach showcase.mp4: %w", err)
+			}
+		}
 		for _, rel := range bundle.Eval.Screenshots {
-			sp := filepath.Join(bundle.Dir, filepath.FromSlash(rel))
-			if f, err := os.Open(sp); err == nil {
-				part, _ := mw.CreateFormFile("screenshots", filepath.Base(sp))
-				_, _ = io.Copy(part, f)
-				_ = f.Close()
+			if err := appendMediaPart("screenshots", rel, "screenshots", path.Base(rel)); err != nil {
+				return SubmitResult{}, fmt.Errorf("attach screenshot %s: %w", rel, err)
 			}
 		}
 		for _, rel := range bundle.Eval.OffRailShots {
-			sp := filepath.Join(bundle.Dir, filepath.FromSlash(rel))
-			if f, err := os.Open(sp); err == nil {
-				part, _ := mw.CreateFormFile("offrail", filepath.Base(sp))
-				_, _ = io.Copy(part, f)
-				_ = f.Close()
+			if err := appendMediaPart("offrail", rel, "offrail", path.Base(rel)); err != nil {
+				return SubmitResult{}, fmt.Errorf("attach offrail %s: %w", rel, err)
 			}
 		}
 		for _, rel := range bundle.Eval.SegmentVideos {
-			sp := filepath.Join(bundle.Dir, filepath.FromSlash(rel))
-			if f, err := os.Open(sp); err == nil {
-				part, _ := mw.CreateFormFile("segments", filepath.Base(sp))
-				_, _ = io.Copy(part, f)
-				_ = f.Close()
+			if err := appendMediaPart("segments", rel, "segments", path.Base(rel)); err != nil {
+				return SubmitResult{}, fmt.Errorf("attach segment %s: %w", rel, err)
 			}
 		}
 	}
@@ -443,12 +677,7 @@ func submitMonolithic(httpClient *http.Client, cloudURL, token string, bundle ru
 	return out, nil
 }
 
-func fileSHA256(path string) (string, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
+func openFileSHA256(f *os.File) (string, error) {
 	h := sha256.New()
 	if _, err := io.Copy(h, f); err != nil {
 		return "", err

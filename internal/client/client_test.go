@@ -1,8 +1,13 @@
 package client
 
 import (
+	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -150,5 +155,135 @@ func TestValidatePublishableAcceptsRealAndRecipeResolvedModels(t *testing.T) {
 		if err := ValidatePublishable(b); err != nil {
 			t.Fatalf("case %d: unexpected error: %v", i, err)
 		}
+	}
+}
+
+func TestSubmitEnforcesMediaAllowlistAndNoFollowInBothUploadModes(t *testing.T) {
+	for _, chunked := range []bool{false, true} {
+		modeName := "monolithic"
+		if chunked {
+			modeName = "chunked"
+		}
+		t.Run(modeName, func(t *testing.T) {
+			var uploadHits atomic.Int32
+			var uploadedBodies []string
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/api/v1/health":
+					_ = json.NewEncoder(w).Encode(map[string]any{"chunked_upload": chunked})
+				case r.Method == http.MethodPost && r.URL.Path == "/api/v1/submissions":
+					uploadHits.Add(1)
+					raw, _ := io.ReadAll(r.Body)
+					uploadedBodies = append(uploadedBodies, string(raw))
+					_ = json.NewEncoder(w).Encode(SubmitResult{OK: true, RunID: "run-123", URL: "/runs/run-123", ChunkedUpload: chunked})
+				case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/api/v1/submissions/run-123/file"):
+					uploadHits.Add(1)
+					raw, _ := io.ReadAll(r.Body)
+					uploadedBodies = append(uploadedBodies, string(raw))
+					w.WriteHeader(http.StatusOK)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer ts.Close()
+
+			parentDir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(parentDir, "outside.png"), []byte("OUTSIDE_SECRET"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			bundleDir := filepath.Join(parentDir, "run-bundle")
+			if err := os.MkdirAll(filepath.Join(bundleDir, "screenshots"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(bundleDir, runstore.StarterExcludedFile), []byte(`{"version":1,"path_hashes":[]}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(bundleDir, "video.mp4"), []byte("VALID_VIDEO_BYTES"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(bundleDir, "screenshots", "frame_01.png"), []byte("VALID_PNG_BYTES"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if runtime.GOOS != "windows" {
+				if err := os.Symlink("../"+runstore.StarterExcludedFile, filepath.Join(bundleDir, "screenshots", "evil.png")); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			baseMeta := runstore.RunMeta{
+				ID:      "r-rain-window/20261206-100000_qwen_model",
+				Task:    "r-rain-window",
+				User:    "demo",
+				Harness: "qwen",
+				Model:   "Qwen/Qwen4-35B-A3B",
+			}
+
+			badCases := []struct {
+				name string
+				eval *runstore.EvalReport
+			}{
+				{
+					name: "starter_excluded.json in Screenshots",
+					eval: &runstore.EvalReport{Passed: true, Screenshots: []string{runstore.StarterExcludedFile}},
+				},
+				{
+					name: "starter_excluded.json in VideoFile",
+					eval: &runstore.EvalReport{Passed: true, VideoFile: runstore.StarterExcludedFile},
+				},
+				{
+					name: "parent traversal ../outside.png",
+					eval: &runstore.EvalReport{Passed: true, Screenshots: []string{"../outside.png"}},
+				},
+			}
+			if runtime.GOOS != "windows" {
+				badCases = append(badCases, struct {
+					name string
+					eval *runstore.EvalReport
+				}{
+					name: "symlink screenshots/evil.png -> ../starter_excluded.json",
+					eval: &runstore.EvalReport{Passed: true, Screenshots: []string{"screenshots/evil.png"}},
+				})
+			}
+
+			for _, tc := range badCases {
+				t.Run("rejects "+tc.name, func(t *testing.T) {
+					beforeHits := uploadHits.Load()
+					_, err := Submit(ts.URL, "tok", runstore.RunBundle{
+						Dir:  bundleDir,
+						Meta: baseMeta,
+						Eval: tc.eval,
+					})
+					if err == nil {
+						t.Fatalf("Submit(%s) = nil error, want rejection", tc.name)
+					}
+					if uploadHits.Load() != beforeHits {
+						t.Fatalf("Submit(%s) sent HTTP upload despite invalid media path", tc.name)
+					}
+				})
+			}
+
+			t.Run("accepts valid screenshots/frame_01.png and video.mp4", func(t *testing.T) {
+				uploadedBodies = nil
+				res, err := Submit(ts.URL, "tok", runstore.RunBundle{
+					Dir:  bundleDir,
+					Meta: baseMeta,
+					Eval: &runstore.EvalReport{
+						Passed:      true,
+						VideoFile:   "video.mp4",
+						Screenshots: []string{"screenshots/frame_01.png"},
+					},
+				})
+				if err != nil {
+					t.Fatalf("Submit(valid): %v", err)
+				}
+				if !res.OK || res.RunID != "run-123" {
+					t.Fatalf("unexpected SubmitResult: %+v", res)
+				}
+				joined := strings.Join(uploadedBodies, "\n")
+				if !strings.Contains(joined, "VALID_VIDEO_BYTES") || !strings.Contains(joined, "VALID_PNG_BYTES") {
+					t.Fatalf("expected valid video and screenshot bytes in upload")
+				}
+			})
+		})
 	}
 }
