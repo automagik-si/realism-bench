@@ -2,6 +2,7 @@
 package tasks
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,6 +23,7 @@ const (
 	SuiteVersionV2      = "2.0"
 
 	maxStarterFileBytes = 4 << 20 // 4 MiB cap for starter template reads
+	MaxGitFileBytes     = 8192    // 8 KiB cap for root .git gitfile metadata
 )
 
 // ErrFIFO is wrapped by bounded regular-file readers when a target path resolves to a named pipe
@@ -362,6 +364,48 @@ func openPinnedDiskStarterRoot(starterRoot string) (*os.Root, error) {
 	return root, nil
 }
 
+// IsValidGitFileContent reports whether data strictly matches Git's single-line root `.git`
+// gitfile form (`gitdir: <path>`) within MaxGitFileBytes. It rejects empty, whitespace-only,
+// multiline, and NUL-containing targets and never inspects the filesystem.
+func IsValidGitFileContent(data []byte) bool {
+	const prefix = "gitdir: "
+	if len(data) < len(prefix) || len(data) > MaxGitFileBytes || !bytes.HasPrefix(data, []byte(prefix)) {
+		return false
+	}
+	rest := bytes.TrimRight(data[len(prefix):], "\r\n")
+	if len(rest) == 0 || bytes.IndexByte(rest, 0) >= 0 || bytes.IndexAny(rest, "\r\n") >= 0 {
+		return false
+	}
+	return strings.TrimSpace(string(rest)) != ""
+}
+
+// IsRootGitMetadataFileInRoot nonblockingly validates Git's regular-file root `.git`
+// gitfile form (`gitdir: <path>`) used by `git init --separate-git-dir` and `git worktree`
+// layouts without ever opening, stating, or following the target path named inside `.git`.
+func IsRootGitMetadataFileInRoot(cur *os.Root, name string, st os.FileInfo) bool {
+	const prefixLen = int64(len("gitdir: "))
+	if cur == nil || name != ".git" || st == nil || st.Mode()&os.ModeSymlink != 0 || !st.Mode().IsRegular() {
+		return false
+	}
+	if st.Size() < prefixLen || st.Size() > MaxGitFileBytes {
+		return false
+	}
+	f, fst, _, err := OpenRegularFileNonBlockInRoot(cur, name)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	if !fst.Mode().IsRegular() || !os.SameFile(st, fst) || fst.Size() < prefixLen || fst.Size() > MaxGitFileBytes {
+		return false
+	}
+	lr := &io.LimitedReader{R: f, N: MaxGitFileBytes + 1}
+	data, err := io.ReadAll(lr)
+	if err != nil || lr.N <= 0 || int64(len(data)) > MaxGitFileBytes {
+		return false
+	}
+	return IsValidGitFileContent(data)
+}
+
 func listDiskStarterFilesInRoot(cur *os.Root, relDir string, isExcluded func(string) bool, files *[]string) error {
 	df, err := cur.Open(".")
 	if err != nil {
@@ -410,6 +454,9 @@ func listDiskStarterFilesInRoot(cur *os.Root, relDir string, isExcluded func(str
 			continue
 		}
 		if !st.Mode().IsRegular() {
+			continue
+		}
+		if relDir == "" && name == ".git" && IsRootGitMetadataFileInRoot(cur, name, st) {
 			continue
 		}
 		if isExcluded(slashRel) {
@@ -471,6 +518,11 @@ func (t Task) ListStarterFiles() ([]string, error) {
 					}
 					if !d.Type().IsRegular() {
 						return nil
+					}
+					if p == ".git" {
+						if data, rerr := readBoundedFSFile(sub, p, MaxGitFileBytes); rerr == nil && IsValidGitFileContent(data) {
+							return nil
+						}
 					}
 					if isExcluded(p) {
 						return nil
@@ -785,6 +837,9 @@ func copyDiskTreeInRoot(cur *os.Root, relDir, dstDir string) error {
 		if !st.Mode().IsRegular() {
 			return fmt.Errorf("starter entry %q is not a regular file", displayRel)
 		}
+		if relDir == "" && name == ".git" && IsRootGitMetadataFileInRoot(cur, name, st) {
+			continue
+		}
 		in, _, _, err := OpenRegularFileNonBlockInRoot(cur, name)
 		if err != nil {
 			return fmt.Errorf("open starter file %q: %w", displayRel, err)
@@ -819,6 +874,11 @@ func copyEmbeddedTree(fsys fs.FS, dst string) error {
 		target := filepath.Join(dst, filepath.FromSlash(p))
 		if d.IsDir() {
 			return os.MkdirAll(target, 0o755)
+		}
+		if p == ".git" && d.Type().IsRegular() {
+			if data, rerr := readBoundedFSFile(fsys, p, MaxGitFileBytes); rerr == nil && IsValidGitFileContent(data) {
+				return nil
+			}
 		}
 		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 			return err

@@ -20,7 +20,6 @@ import (
 const (
 	starterUnmodifiedFailureReason = "starter scene unmodified (src/main.js matches starter template)"
 	maxStarterFileBytes            = 4 << 20 // 4 MiB cap for starter/workspace reads
-	maxGitFileBytes                = 8192    // 8 KiB cap for root .git gitfile metadata
 )
 
 func isStarterHarness(harness string) bool {
@@ -383,25 +382,6 @@ func readRegularFileBoundedInRoot(cur *os.Root, name string, st os.FileInfo, max
 		return nil, false
 	}
 	return data, true
-}
-
-// isRootGitMetadataFileInRoot nonblockingly validates Git's regular-file root `.git`
-// gitfile form (`gitdir: <path>`) used by `git init --separate-git-dir` and `git worktree`
-// layouts without ever opening, stating, or following the target path named inside `.git`.
-func isRootGitMetadataFileInRoot(cur *os.Root, name string, st os.FileInfo) bool {
-	data, ok := readRegularFileBoundedInRoot(cur, name, st, maxGitFileBytes)
-	if !ok {
-		return false
-	}
-	const prefix = "gitdir: "
-	if !bytes.HasPrefix(data, []byte(prefix)) {
-		return false
-	}
-	rest := bytes.TrimRight(data[len(prefix):], "\r\n")
-	if len(rest) == 0 || bytes.IndexByte(rest, 0) >= 0 || bytes.IndexAny(rest, "\r\n") >= 0 {
-		return false
-	}
-	return strings.TrimSpace(string(rest)) != ""
 }
 
 // validateNodeWebStorageDBInRoot reads dbName (and sibling dbName+"-wal" when present)
@@ -924,7 +904,7 @@ func workspaceHasAddedSceneFile(cur *os.Root, relDir string, cfg workspaceScanCo
 			continue
 		}
 		isRegular := st.Mode()&os.ModeSymlink == 0 && st.Mode().IsRegular()
-		if isRegular && rel == ".git" && isRootGitMetadataFileInRoot(cur, name, st) {
+		if isRegular && rel == ".git" && tasks.IsRootGitMetadataFileInRoot(cur, name, st) {
 			continue
 		}
 		isProtected := runstore.IsProtectedCoreStarterPath(rel)

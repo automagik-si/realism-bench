@@ -3733,7 +3733,7 @@ func TestFix58RootGitfileAndWebStorageDDLValidation(t *testing.T) {
 			{name: "empty gitdir path", relPath: ".git", content: []byte("gitdir: \n")},
 			{name: "whitespace-only gitdir path", relPath: ".git", content: []byte("gitdir:   \t \n")},
 			{name: "NUL byte in gitdir path", relPath: ".git", content: []byte("gitdir: /tmp/meta\x00.git\n")},
-			{name: "oversized >8KiB gitfile", relPath: ".git", content: append([]byte("gitdir: /"), bytes.Repeat([]byte("a"), maxGitFileBytes)...)},
+			{name: "oversized >8KiB gitfile", relPath: ".git", content: append([]byte("gitdir: /"), bytes.Repeat([]byte("a"), tasks.MaxGitFileBytes)...)},
 			{name: "nested sub/.git regular file", relPath: "sub/.git", content: []byte("gitdir: /tmp/meta.git\n")},
 		}
 		for _, tc := range invalidGitFiles {
@@ -3928,4 +3928,185 @@ func TestFix58RootGitfileAndWebStorageDDLValidation(t *testing.T) {
 				rep.StarterUnmodified, rep.InstallExit, rep.FailureReason, err)
 		}
 	})
+}
+
+func TestFix59DiskStarterTemplateRootGitFile(t *testing.T) {
+	runMatrix := func(t *testing.T, label string, setupTemplateGitFile func(t *testing.T, starterDir string)) {
+		t.Helper()
+		customTask, installMarker := makeInstallMarkerTask(t, "r-fix59-disk-gitfile")
+		starterDir := filepath.Join(customTask.Dir, customTask.StarterDir)
+		setupTemplateGitFile(t, starterDir)
+
+		// Verify ListStarterFiles omits .git and CopyStarter does not copy .git into staged workspaces.
+		listed, err := customTask.ListStarterFiles()
+		if err != nil {
+			t.Fatalf("%s ListStarterFiles: %v", label, err)
+		}
+		for _, rel := range listed {
+			if rel == ".git" {
+				t.Fatalf("%s ListStarterFiles unexpectedly included .git: %v", label, listed)
+			}
+		}
+
+		resetMarker := func(t *testing.T) {
+			t.Helper()
+			_ = os.Remove(installMarker)
+		}
+		assertUntouchedBoth := func(t *testing.T, subLabel, workDir string, store *runstore.Store, runID string) {
+			t.Helper()
+			resetMarker(t)
+			repCheck, err := Check(context.Background(), workDir, CheckOptions{TaskID: customTask.ID})
+			if err != nil {
+				t.Fatalf("%s Check(%s): %v", label, subLabel, err)
+			}
+			if !repCheck.StarterUnmodified || repCheck.Passed {
+				t.Fatalf("%s Check(%s) = {StarterUnmodified:%v Passed:%v Reason:%q}, want {true false}",
+					label, subLabel, repCheck.StarterUnmodified, repCheck.Passed, repCheck.FailureReason)
+			}
+			if _, serr := os.Stat(installMarker); !errors.Is(serr, os.ErrNotExist) {
+				t.Fatalf("%s Check(%s): expected 0 npm calls, marker stat err=%v", label, subLabel, serr)
+			}
+			resetMarker(t)
+			repRun, err := Run(context.Background(), store, runID, Options{})
+			if err != nil {
+				t.Fatalf("%s Run(%s): %v", label, subLabel, err)
+			}
+			if !repRun.StarterUnmodified || repRun.Passed {
+				t.Fatalf("%s Run(%s) = {StarterUnmodified:%v Passed:%v Reason:%q}, want {true false}",
+					label, subLabel, repRun.StarterUnmodified, repRun.Passed, repRun.FailureReason)
+			}
+			if _, serr := os.Stat(installMarker); !errors.Is(serr, os.ErrNotExist) {
+				t.Fatalf("%s Run(%s): expected 0 npm calls, marker stat err=%v", label, subLabel, serr)
+			}
+		}
+		assertReachesBuildBoth := func(t *testing.T, subLabel, workDir string, store *runstore.Store, runID string) {
+			t.Helper()
+			resetMarker(t)
+			repCheck, err := Check(context.Background(), workDir, CheckOptions{TaskID: customTask.ID})
+			if err != nil {
+				t.Fatalf("%s Check(%s): %v", label, subLabel, err)
+			}
+			if repCheck.StarterUnmodified || repCheck.InstallExit != 99 {
+				t.Fatalf("%s Check(%s) = {StarterUnmodified:%v InstallExit:%d Reason:%q}, want build reached",
+					label, subLabel, repCheck.StarterUnmodified, repCheck.InstallExit, repCheck.FailureReason)
+			}
+			resetMarker(t)
+			repRun, err := Run(context.Background(), store, runID, Options{})
+			if err != nil {
+				t.Fatalf("%s Run(%s): %v", label, subLabel, err)
+			}
+			if repRun.StarterUnmodified || repRun.InstallExit != 99 {
+				t.Fatalf("%s Run(%s) = {StarterUnmodified:%v InstallExit:%d Reason:%q}, want build reached",
+					label, subLabel, repRun.StarterUnmodified, repRun.InstallExit, repRun.FailureReason)
+			}
+		}
+		newSavedRun := func(t *testing.T) (*runstore.Store, string, string) {
+			t.Helper()
+			store, err := runstore.Open(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			runID, runDir, err := store.NewRunDir(customTask.ID, "qwen", "test-model")
+			if err != nil {
+				t.Fatal(err)
+			}
+			workDir := filepath.Join(runDir, "workspace")
+			if err := customTask.CopyStarter(workDir); err != nil {
+				t.Fatal(err)
+			}
+			if _, serr := os.Lstat(filepath.Join(workDir, ".git")); !errors.Is(serr, os.ErrNotExist) {
+				t.Fatalf("%s CopyStarter leaked template .git into workspace (lstat err=%v)", label, serr)
+			}
+			meta := runstore.RunMeta{
+				ID:              runID,
+				Task:            customTask.ID,
+				SuiteVersion:    customTask.SuiteVersion,
+				TaskVersion:     customTask.TaskVersion,
+				ProtocolVersion: customTask.ProtocolVersion,
+				User:            "tester",
+				Harness:         "qwen",
+				Model:           "test-model",
+				StartedAt:       time.Now().UTC(),
+				EndedAt:         time.Now().UTC(),
+			}
+			if err := store.SaveMeta(runDir, meta); err != nil {
+				t.Fatal(err)
+			}
+			return store, runID, workDir
+		}
+
+		// 1. Untouched submission with ordinary .git/ directory -> untouched, zero npm calls.
+		storeDir, runIDDir, workDirDir := newSavedRun(t)
+		if err := os.MkdirAll(filepath.Join(workDirDir, ".git"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(workDirDir, ".git", "HEAD"), []byte("ref: refs/heads/main\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		assertUntouchedBoth(t, "untouched with ordinary .git dir", workDirDir, storeDir, runIDDir)
+
+		// 2. Same submission with genuine src/main.js edit -> starter_unmodified=false, reaches build.
+		if err := os.WriteFile(filepath.Join(workDirDir, "src", "main.js"), []byte("export const edited = true;\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		assertReachesBuildBoth(t, "ordinary .git dir + genuine src/main.js edit", workDirDir, storeDir, runIDDir)
+
+		// 3. Untouched submission with its own distinct valid root .git gitfile -> untouched, zero npm calls.
+		storeGitFile, runIDGitFile, workDirGitFile := newSavedRun(t)
+		if err := os.WriteFile(filepath.Join(workDirGitFile, ".git"), []byte("gitdir: /nonexistent/submission/distinct.git\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		assertUntouchedBoth(t, "untouched with distinct valid root .git gitfile", workDirGitFile, storeGitFile, runIDGitFile)
+
+		// 4. Negative controls: malformed root .git, multiline .git, nested sub/.git, symlink .git -> reach build.
+		for _, tc := range []struct {
+			name    string
+			relPath string
+			content []byte
+		}{
+			{name: "forged JSON root .git", relPath: ".git", content: []byte("{\"frame\":2}\n")},
+			{name: "multiline root .git", relPath: ".git", content: []byte("gitdir: /tmp/sub.git\nextra\n")},
+			{name: "nested sub/.git", relPath: "sub/.git", content: []byte("gitdir: /tmp/sub.git\n")},
+		} {
+			st, rid, wd := newSavedRun(t)
+			target := filepath.Join(wd, filepath.FromSlash(tc.relPath))
+			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(target, tc.content, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			assertReachesBuildBoth(t, tc.name, wd, st, rid)
+		}
+		if runtime.GOOS != "windows" {
+			st, rid, wd := newSavedRun(t)
+			outside := filepath.Join(t.TempDir(), "real-gitfile")
+			if err := os.WriteFile(outside, []byte("gitdir: /tmp/sub.git\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(outside, filepath.Join(wd, ".git")); err != nil {
+				t.Fatal(err)
+			}
+			assertReachesBuildBoth(t, "symlink root .git", wd, st, rid)
+		}
+	}
+
+	t.Run("nonexistent-target disk starter gitfile", func(t *testing.T) {
+		runMatrix(t, "nonexistent-target", func(t *testing.T, starterDir string) {
+			if err := os.WriteFile(filepath.Join(starterDir, ".git"), []byte("gitdir: /nonexistent/d15/tpl.git\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		})
+	})
+
+	if gitPath, gerr := exec.LookPath("git"); gerr == nil {
+		t.Run("real separate-git-dir disk starter template", func(t *testing.T) {
+			runMatrix(t, "real separate-git-dir", func(t *testing.T, starterDir string) {
+				sepMeta := filepath.Join(t.TempDir(), "template-meta.git")
+				if out, err := exec.Command(gitPath, "init", "--separate-git-dir", sepMeta, starterDir).CombinedOutput(); err != nil {
+					t.Fatalf("git init --separate-git-dir: %v (%s)", err, string(out))
+				}
+			})
+		})
+	}
 }

@@ -2,11 +2,14 @@ package tasks
 
 import (
 	"bytes"
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestBuiltinTasksFallback(t *testing.T) {
@@ -450,4 +453,261 @@ func TestFix26RejectSymlinkDiskStarterRoot(t *testing.T) {
 	if _, err := fileTask.ReadStarterFile("src/main.js"); err == nil {
 		t.Fatal("ReadStarterFile(regular file) = nil, want error")
 	}
+}
+
+func TestFix59RootGitFileValidationAndStarterExclusion(t *testing.T) {
+	t.Run("IsValidGitFileContent", func(t *testing.T) {
+		exactMax := append([]byte("gitdir: /"), bytes.Repeat([]byte("a"), MaxGitFileBytes-len("gitdir: /"))...)
+		overMax := append([]byte("gitdir: /"), bytes.Repeat([]byte("a"), MaxGitFileBytes-len("gitdir: /")+1)...)
+		cases := []struct {
+			name string
+			data []byte
+			want bool
+		}{
+			{name: "LF absolute", data: []byte("gitdir: /tmp/meta.git\n"), want: true},
+			{name: "CRLF absolute", data: []byte("gitdir: /tmp/meta.git\r\n"), want: true},
+			{name: "no newline relative", data: []byte("gitdir: ../meta.git"), want: true},
+			{name: "nonexistent target", data: []byte("gitdir: /nonexistent/d15/tpl.git\n"), want: true},
+			{name: "exact max bytes", data: exactMax, want: true},
+			{name: "over max bytes", data: overMax, want: false},
+			{name: "missing space", data: []byte("gitdir:/tmp/meta.git\n"), want: false},
+			{name: "empty", data: []byte(""), want: false},
+			{name: "empty target", data: []byte("gitdir: \n"), want: false},
+			{name: "whitespace-only target", data: []byte("gitdir:   \t \r\n"), want: false},
+			{name: "multiline LF", data: []byte("gitdir: /tmp/meta.git\nextra\n"), want: false},
+			{name: "multiline CRLF", data: []byte("gitdir: /tmp/meta.git\r\nextra"), want: false},
+			{name: "embedded NUL", data: []byte("gitdir: /tmp/meta\x00.git\n"), want: false},
+			{name: "JSON payload", data: []byte("{\"frame\":2}\n"), want: false},
+		}
+		for _, tc := range cases {
+			if got := IsValidGitFileContent(tc.data); got != tc.want {
+				t.Fatalf("IsValidGitFileContent(%s) = %v, want %v", tc.name, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("IsRootGitMetadataFileInRoot", func(t *testing.T) {
+		checkFile := func(t *testing.T, name string, content []byte, want bool) {
+			t.Helper()
+			dir := t.TempDir()
+			full := filepath.Join(dir, name)
+			if err := os.WriteFile(full, content, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			root, err := os.OpenRoot(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer root.Close()
+			st, err := root.Lstat(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := IsRootGitMetadataFileInRoot(root, name, st); got != want {
+				t.Fatalf("IsRootGitMetadataFileInRoot(%q) = %v, want %v", name, got, want)
+			}
+		}
+
+		checkFile(t, ".git", []byte("gitdir: /nonexistent/d15/tpl.git\n"), true)
+		checkFile(t, ".git", []byte("gitdir: /nonexistent/d15/tpl.git\r\n"), true)
+		checkFile(t, ".git", []byte("gitdir: ../tpl.git"), true)
+		checkFile(t, ".git", []byte("gitdir:/tmp/meta.git\n"), false)
+		checkFile(t, ".git", []byte("gitdir: \n"), false)
+		checkFile(t, ".git", []byte("gitdir: /tmp/meta.git\nextra\n"), false)
+		checkFile(t, ".git", []byte("gitdir: /tmp/meta\x00.git\n"), false)
+		checkFile(t, ".git", append([]byte("gitdir: /"), bytes.Repeat([]byte("a"), MaxGitFileBytes)...), false)
+		checkFile(t, ".git", []byte("{\"frame\":2}\n"), false)
+		checkFile(t, "not-git", []byte("gitdir: /tmp/meta.git\n"), false)
+
+		if IsRootGitMetadataFileInRoot(nil, ".git", nil) {
+			t.Fatal("nil root/stat must return false")
+		}
+
+		// Directory named .git -> false.
+		dir := t.TempDir()
+		if err := os.Mkdir(filepath.Join(dir, ".git"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		root, err := os.OpenRoot(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer root.Close()
+		st, err := root.Lstat(".git")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if IsRootGitMetadataFileInRoot(root, ".git", st) {
+			t.Fatal("directory .git must return false from IsRootGitMetadataFileInRoot")
+		}
+
+		if runtime.GOOS != "windows" {
+			// Symlink .git -> false without following target.
+			symDir := t.TempDir()
+			outside := filepath.Join(t.TempDir(), "real-gitfile")
+			if err := os.WriteFile(outside, []byte("gitdir: /tmp/meta.git\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(outside, filepath.Join(symDir, ".git")); err != nil {
+				t.Fatal(err)
+			}
+			symRoot, err := os.OpenRoot(symDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer symRoot.Close()
+			symSt, err := symRoot.Lstat(".git")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if IsRootGitMetadataFileInRoot(symRoot, ".git", symSt) {
+				t.Fatal("symlink .git must return false")
+			}
+
+			// FIFO .git -> false without blocking.
+			fifoDir := t.TempDir()
+			fifoPath := filepath.Join(fifoDir, ".git")
+			if out, err := exec.Command("mkfifo", fifoPath).CombinedOutput(); err != nil {
+				t.Fatalf("mkfifo %s: %v (%s)", fifoPath, err, string(out))
+			}
+			fifoRoot, err := os.OpenRoot(fifoDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer fifoRoot.Close()
+			fifoSt, err := fifoRoot.Lstat(".git")
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan bool, 1)
+			go func() {
+				done <- IsRootGitMetadataFileInRoot(fifoRoot, ".git", fifoSt)
+			}()
+			select {
+			case got := <-done:
+				if got {
+					t.Fatal("FIFO .git must return false")
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("IsRootGitMetadataFileInRoot blocked on FIFO .git")
+			}
+		}
+	})
+
+	makeStarter := func(t *testing.T) (string, Task) {
+		t.Helper()
+		taskDir := t.TempDir()
+		starterDir := filepath.Join(taskDir, "starter")
+		if err := os.MkdirAll(filepath.Join(starterDir, "src"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(starterDir, "index.html"), []byte("<!doctype html>\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(starterDir, "src", "main.js"), []byte("export const starter = true;\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return starterDir, Task{ID: "r-fix59-disk-tpl", Dir: taskDir, StarterDir: "starter"}
+	}
+
+	assertExcludedInListAndCopy := func(t *testing.T, label string, task Task) {
+		t.Helper()
+		got, err := task.ListStarterFiles()
+		if err != nil {
+			t.Fatalf("%s ListStarterFiles: %v", label, err)
+		}
+		want := []string{"index.html", "src/main.js"}
+		if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+			t.Fatalf("%s ListStarterFiles = %v, want %v", label, got, want)
+		}
+		dst := filepath.Join(t.TempDir(), "staged")
+		if err := task.CopyStarter(dst); err != nil {
+			t.Fatalf("%s CopyStarter: %v", label, err)
+		}
+		if _, err := os.Lstat(filepath.Join(dst, ".git")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s CopyStarter unexpectedly staged .git (lstat err=%v)", label, err)
+		}
+		if _, err := os.Stat(filepath.Join(dst, "src", "main.js")); err != nil {
+			t.Fatalf("%s CopyStarter missing src/main.js: %v", label, err)
+		}
+	}
+
+	t.Run("disk starter with nonexistent-target gitfile excludes .git in ListStarterFiles and CopyStarter", func(t *testing.T) {
+		starterDir, task := makeStarter(t)
+		if err := os.WriteFile(filepath.Join(starterDir, ".git"), []byte("gitdir: /nonexistent/d15/tpl.git\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		assertExcludedInListAndCopy(t, "nonexistent-target gitfile", task)
+	})
+
+	if gitPath, gerr := exec.LookPath("git"); gerr == nil {
+		t.Run("disk starter with real git init --separate-git-dir excludes .git in ListStarterFiles and CopyStarter", func(t *testing.T) {
+			starterDir, task := makeStarter(t)
+			sepMeta := filepath.Join(t.TempDir(), "tpl.git")
+			if out, err := exec.Command(gitPath, "init", "--separate-git-dir", sepMeta, starterDir).CombinedOutput(); err != nil {
+				t.Fatalf("git init --separate-git-dir: %v (%s)", err, string(out))
+			}
+			assertExcludedInListAndCopy(t, "separate-git-dir", task)
+		})
+
+		t.Run("disk starter with real linked git worktree excludes .git in ListStarterFiles and CopyStarter", func(t *testing.T) {
+			mainRepo, _ := makeStarter(t)
+			runGit := func(dir string, args ...string) {
+				t.Helper()
+				cmd := exec.Command(gitPath, args...)
+				cmd.Dir = dir
+				cmd.Env = append(os.Environ(),
+					"GIT_AUTHOR_NAME=tester", "GIT_AUTHOR_EMAIL=tester@example.com",
+					"GIT_COMMITTER_NAME=tester", "GIT_COMMITTER_EMAIL=tester@example.com",
+				)
+				if out, err := cmd.CombinedOutput(); err != nil {
+					t.Fatalf("git %v: %v (%s)", args, err, string(out))
+				}
+			}
+			runGit(mainRepo, "init")
+			runGit(mainRepo, "add", "-A")
+			runGit(mainRepo, "commit", "-m", "starter")
+
+			taskDir := t.TempDir()
+			starterWT := filepath.Join(taskDir, "starter")
+			runGit(mainRepo, "worktree", "add", "-b", "tpl-wt", starterWT)
+			task := Task{ID: "r-fix59-wt-tpl", Dir: taskDir, StarterDir: "starter"}
+			assertExcludedInListAndCopy(t, "linked worktree", task)
+		})
+	}
+
+	t.Run("disk starter with malformed root .git or nested sub/.git is NOT skipped", func(t *testing.T) {
+		starterDir, task := makeStarter(t)
+		if err := os.WriteFile(filepath.Join(starterDir, ".git"), []byte("{\"frame\":2}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(starterDir, "sub"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(starterDir, "sub", ".git"), []byte("gitdir: /nonexistent/d15/sub.git\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		got, err := task.ListStarterFiles()
+		if err != nil {
+			t.Fatalf("ListStarterFiles: %v", err)
+		}
+		want := []string{".git", "index.html", "src/main.js", "sub/.git"}
+		if len(got) != len(want) {
+			t.Fatalf("ListStarterFiles = %v, want %v", got, want)
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("ListStarterFiles[%d] = %q, want %q (all=%v)", i, got[i], want[i], got)
+			}
+		}
+		dst := filepath.Join(t.TempDir(), "staged")
+		if err := task.CopyStarter(dst); err != nil {
+			t.Fatalf("CopyStarter: %v", err)
+		}
+		for _, rel := range []string{".git", "sub/.git"} {
+			if _, err := os.Stat(filepath.Join(dst, filepath.FromSlash(rel))); err != nil {
+				t.Fatalf("CopyStarter unexpectedly skipped %s: %v", rel, err)
+			}
+		}
+	})
 }
