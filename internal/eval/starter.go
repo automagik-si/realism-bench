@@ -126,8 +126,23 @@ func isNodeDefaultDiagnosticReportName(base string) bool {
 		isASCIIDigits(parts[4])
 }
 
-// isStarterGeneratedDiagnosticFile reports whether a workspace file is a Node/V8 profiling
-// or runtime/package-manager diagnostic artifact that must not count as a newly added scene file.
+// isNodeV8CoverageFileName matches Node's V8 coverage output filename:
+// coverage-<pid>-<timestamp>-<seq>.json (never matching coverage.json or coverage-scene.json).
+func isNodeV8CoverageFileName(base string) bool {
+	if len(base) <= len("coverage-")+len(".json") || !strings.HasPrefix(base, "coverage-") || !strings.HasSuffix(base, ".json") {
+		return false
+	}
+	mid := base[len("coverage-") : len(base)-len(".json")]
+	parts := strings.Split(mid, "-")
+	if len(parts) != 3 {
+		return false
+	}
+	return isASCIIDigits(parts[0]) && isASCIIDigits(parts[1]) && isASCIIDigits(parts[2])
+}
+
+// isStarterGeneratedDiagnosticFile reports whether a workspace file is a Node/V8 profiling,
+// V8 coverage, or runtime/package-manager diagnostic artifact that must not count as a newly
+// added scene file.
 func isStarterGeneratedDiagnosticFile(rel, base string) bool {
 	lowerBase := strings.ToLower(base)
 	if strings.HasSuffix(lowerBase, ".cpuprofile") ||
@@ -135,17 +150,22 @@ func isStarterGeneratedDiagnosticFile(rel, base string) bool {
 		strings.HasSuffix(lowerBase, ".heapsnapshot") {
 		return true
 	}
-	if strings.Contains(rel, "/") {
-		return false
-	}
-	if strings.HasPrefix(base, "isolate-") && strings.HasSuffix(base, "-v8.log") && len(base) >= len("isolate-")+len("-v8.log") {
-		return true
-	}
-	if strings.HasPrefix(base, "node_trace.") && strings.HasSuffix(base, ".log") && len(base) > len("node_trace.")+len(".log") {
+	if isNodeV8CoverageFileName(base) {
 		return true
 	}
 	if isNodeDefaultDiagnosticReportName(base) {
 		return true
+	}
+	if strings.HasPrefix(base, "isolate-") && strings.HasSuffix(base, "-v8.log") && len(base) > len("isolate-")+len("-v8.log") {
+		return true
+	}
+	if strings.HasPrefix(base, "node_trace.") && strings.HasSuffix(base, ".log") &&
+		len(base) > len("node_trace.")+len(".log") &&
+		isASCIIDigits(base[len("node_trace."):len(base)-len(".log")]) {
+		return true
+	}
+	if strings.Contains(rel, "/") {
+		return false
 	}
 	return strings.HasPrefix(base, "npm-debug.log") ||
 		strings.HasPrefix(base, "yarn-debug.log") ||

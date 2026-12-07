@@ -1479,16 +1479,21 @@ func TestFix47StarterGateNewlyAddedSceneFiles(t *testing.T) {
 			t.Fatalf("tasks.Load(r-rain-window): %v", err)
 		}
 
-		// Excluded generated Node/V8 profiling & diagnostic outputs must keep untouched starter unmodified.
+		// Excluded generated Node/V8 profiling, coverage & diagnostic outputs must keep untouched starter unmodified.
 		excludedFiles := []string{
 			"CPU.20261207.153012.12345.0.001.cpuprofile",
 			"Heap.20261207.153012.12345.0.001.heapprofile",
 			"Heap.20261207.153012.12345.0.001.heapsnapshot",
 			"profiles/CPU.20261207.153012.12345.0.002.CPUPROFILE",
 			"profiles/Heap.20261207.153012.12345.0.002.HeapSnapshot",
+			"coverage/coverage-12345-1765123456789-0.json",
+			"coverage-99-1765123456789-1.json",
 			"isolate-0x555-1234-v8.log",
+			"diag/isolate-0x555-1234-v8.log",
 			"node_trace.1.log",
+			"diag/node_trace.42.log",
 			"report.20261207.153012.12345.0.001.json",
+			"reports/report.20261207.153012.12345.0.001.json",
 			"npm-debug.log",
 			"npm-debug.log.1",
 			"yarn-debug.log",
@@ -1516,16 +1521,24 @@ func TestFix47StarterGateNewlyAddedSceneFiles(t *testing.T) {
 			t.Fatalf("untouched r-rain-window with generated Node diagnostic files = (%v, %v), want (true, nil)", unmod, err)
 		}
 
-		// Positive controls: ordinary source/data files (including report.json and nested logs) MUST NOT be excluded.
+		// Positive controls: ordinary source/data files (including report.json, coverage.json,
+		// coverage/rain.mjs, malformed patterns, and nested package-manager logs) MUST NOT be excluded.
 		nonExcludedFiles := []string{
 			"report.json",
 			"report.2026.01.1.0.1.json",
+			"coverage.json",
+			"coverage/coverage.json",
+			"coverage/rain.mjs",
+			"coverage-scene.json",
+			"coverage/coverage-123-456.json",
+			"coverage/coverage-123-456-789-0.json",
+			"coverage/coverage-abc-123-0.json",
 			"src/rain.mjs",
-			"src/isolate-0x555-1234-v8.log",
-			"src/node_trace.1.log",
-			"src/report.20261207.153012.12345.0.001.json",
+			"src/npm-debug.log",
 			"node_trace.log",
+			"node_trace.foo.log",
 			"isolate-v8.log",
+			"isolate--v8.log",
 		}
 		for _, rel := range nonExcludedFiles {
 			t.Run("not_excluded_"+strings.ReplaceAll(rel, "/", "_"), func(t *testing.T) {

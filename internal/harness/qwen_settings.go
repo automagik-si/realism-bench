@@ -2916,96 +2916,111 @@ func normalizeLongNodeOpt(opt string) string {
 	return opt
 }
 
-// Known safe Node v22 native long boolean options that accept both bare `--flag`
-// and `--flag=<anything>` (and underscore aliases).
-var qwenSafeNodeLongBoolOpts = map[string]bool{
+// Known Node v22 native positive kBoolean flags (`--foo` sets true, `--no-foo` sets false;
+// both bare and `=<anything>` forms are accepted, along with underscore aliases). Includes
+// terminal diagnostic flags and Permission Model flags so last-value-wins negation
+// (`--version --no-version`, `--permission --no-permission`, `--cpu-prof --no-cpu-prof`)
+// matches Node v22 exactly.
+var qwenNodePositiveBoolOpts = map[string]bool{
+	"--enable-source-maps":                      true,
+	"--throw-deprecation":                       true,
+	"--pending-deprecation":                     true,
+	"--trace-deprecation":                       true,
+	"--trace-warnings":                          true,
+	"--preserve-symlinks":                       true,
+	"--preserve-symlinks-main":                  true,
+	"--experimental-transform-types":            true,
+	"--experimental-vm-modules":                 true,
+	"--experimental-addon-modules":              true,
+	"--experimental-async-context-frame":        true,
+	"--use-bundled-ca":                          true,
+	"--use-openssl-ca":                          true,
+	"--use-system-ca":                           true,
+	"--use-env-proxy":                           true,
+	"--openssl-legacy-provider":                 true,
+	"--openssl-shared-config":                   true,
+	"--tls-min-v1.0":                            true,
+	"--tls-min-v1.1":                            true,
+	"--tls-min-v1.2":                            true,
+	"--tls-min-v1.3":                            true,
+	"--tls-max-v1.2":                            true,
+	"--tls-max-v1.3":                            true,
+	"--insecure-http-parser":                    true,
+	"--zero-fill-buffers":                       true,
+	"--disable-sigusr1":                         true,
+	"--disable-wasm-trap-handler":               true,
+	"--enable-network-family-autoselection":     true,
+	"--frozen-intrinsics":                       true,
+	"--cpu-prof":                                true,
+	"--heap-prof":                               true,
+	"--report-compact":                          true,
+	"--report-exclude-env":                      true,
+	"--report-exclude-network":                  true,
+	"--report-on-fatalerror":                    true,
+	"--report-on-signal":                        true,
+	"--report-uncaught-exception":               true,
+	"--allow-addons":                            true,
+	"--allow-child-process":                     true,
+	"--allow-wasi":                              true,
+	"--allow-worker":                            true,
+	"--entry-url":                               true,
+	"--trace-sync-io":                           true,
+	"--trace-tls":                               true,
+	"--trace-uncaught":                          true,
+	"--track-heap-objects":                      true,
+	"--interactive":                             true,
+	"--trace-exit":                              true,
+	"--trace-sigint":                            true,
+	"--trace-promises":                          true,
+	"--trace-atomics-wait":                      true,
+	"--trace-env":                               true,
+	"--trace-env-js-stack":                      true,
+	"--trace-env-native-stack":                  true,
+	"--node-memory-debug":                       true,
+	"--experimental-eventsource":                true,
+	"--experimental-import-meta-resolve":        true,
+	"--experimental-inspector-network-resource": true,
+	"--experimental-network-inspection":         true,
+	"--experimental-print-required-tla":         true,
+	"--experimental-shadow-realm":               true,
+	"--experimental-test-module-mocks":          true,
+	"--experimental-wasm-modules":               true,
+	"--experimental-webstorage":                 true,
+	"--experimental-worker-inspection":          true,
+	"--version":                                 true,
+	"--help":                                    true,
+	"--v8-options":                              true,
+	"--completion-bash":                         true,
+	"--prof-process":                            true,
+	"--build-snapshot":                          true,
+	"--check":                                   true,
+	"--permission":                              true,
+	"--experimental-permission":                 true,
+}
+
+// Known Node v22 native negative-default kBoolean flags (`--no-foo` sets true, `--foo` sets
+// false; `--no-no-foo` exits 9 as bad option; bare and `=<anything>` forms accepted).
+var qwenNodeNegativeDefaultBoolOpts = map[string]bool{
 	"--no-warnings":                        true,
-	"--enable-source-maps":                 true,
 	"--no-deprecation":                     true,
-	"--throw-deprecation":                  true,
-	"--pending-deprecation":                true,
-	"--trace-deprecation":                  true,
-	"--trace-warnings":                     true,
-	"--preserve-symlinks":                  true,
-	"--preserve-symlinks-main":             true,
 	"--no-addons":                          true,
 	"--no-global-search-paths":             true,
-	"--experimental-strip-types":           true,
 	"--no-experimental-strip-types":        true,
-	"--experimental-transform-types":       true,
-	"--experimental-vm-modules":            true,
 	"--no-experimental-detect-module":      true,
 	"--no-experimental-require-module":     true,
 	"--no-experimental-fetch":              true,
 	"--no-experimental-sqlite":             true,
 	"--no-experimental-websocket":          true,
-	"--experimental-addon-modules":         true,
-	"--experimental-async-context-frame":   true,
-	"--use-bundled-ca":                     true,
-	"--use-openssl-ca":                     true,
-	"--use-system-ca":                      true,
-	"--use-env-proxy":                      true,
-	"--openssl-legacy-provider":            true,
-	"--openssl-shared-config":              true,
-	"--tls-min-v1.0":                       true,
-	"--tls-min-v1.1":                       true,
-	"--tls-min-v1.2":                       true,
-	"--tls-min-v1.3":                       true,
-	"--tls-max-v1.2":                       true,
-	"--tls-max-v1.3":                       true,
-	"--insecure-http-parser":               true,
-	"--zero-fill-buffers":                  true,
-	"--disable-sigusr1":                    true,
-	"--disable-wasm-trap-handler":          true,
-	"--enable-network-family-autoselection": true,
 	"--no-network-family-autoselection":    true,
-	"--frozen-intrinsics":                  true,
-	"--cpu-prof":                           true,
-	"--heap-prof":                          true,
-	"--report-compact":                     true,
-	"--report-exclude-env":                 true,
-	"--report-exclude-network":             true,
-	"--report-on-fatalerror":               true,
-	"--report-on-signal":                   true,
-	"--report-uncaught-exception":          true,
-	"--allow-addons":                       true,
-	"--allow-child-process":                true,
-	"--allow-wasi":                         true,
-	"--allow-worker":                       true,
-	"--entry-url":                          true,
-	"--trace-sync-io":                      true,
-	"--trace-tls":                          true,
-	"--trace-uncaught":                     true,
-	"--track-heap-objects":                 true,
 	"--no-force-async-hooks-checks":        true,
 	"--no-extra-info-on-fatal-exception":   true,
-	"--no-experimental-global-navigator":       true,
-	"--no-experimental-repl-await":             true,
-	"--interactive":                            true,
-	"--trace-exit":                             true,
-	"--trace-sigint":                           true,
-	"--trace-promises":                         true,
-	"--trace-atomics-wait":                     true,
-	"--trace-env":                              true,
-	"--trace-env-js-stack":                     true,
-	"--trace-env-native-stack":                 true,
-	"--node-memory-debug":                      true,
-	"--no-experimental-global-customevent":     true,
-	"--no-experimental-global-webcrypto":       true,
-	"--experimental-eventsource":               true,
-	"--experimental-import-meta-resolve":       true,
-	"--experimental-inspector-network-resource": true,
-	"--experimental-network-inspection":        true,
-	"--experimental-print-required-tla":        true,
-	"--experimental-shadow-realm":              true,
-	"--experimental-sqlite":                    true,
-	"--experimental-test-module-mocks":         true,
-	"--experimental-wasm-modules":              true,
-	"--experimental-webstorage":                true,
-	"--experimental-worker-inspection":         true,
+	"--no-experimental-global-navigator":   true,
+	"--no-experimental-repl-await":         true,
+	"--no-experimental-global-customevent": true,
+	"--no-experimental-global-webcrypto":   true,
 }
 
-// Known safe Node v22 V8 boolean flags that accept bare form (hyphen or underscore)
+// Known Node v22 V8 boolean flags that accept bare `--foo` / `--no-foo` (hyphen or underscore)
 // but reject `=<val>` with exit 9 (`illegal value for flag ... of type bool`).
 var qwenSafeNodeV8BoolOpts = map[string]bool{
 	"--expose-gc":                             true,
@@ -3017,6 +3032,54 @@ var qwenSafeNodeV8BoolOpts = map[string]bool{
 	"--interpreted-frames-native-stack":       true,
 }
 
+// resolveNodeBoolOpt resolves a normalized long boolean option (`--foo` or `--no-foo`)
+// against Node v22's positive, negative-default, and V8 boolean flag tables. Double-negated
+// spellings such as `--no-no-warnings` return invalid=true (Node v22 exits 9: bad option).
+func resolveNodeBoolOpt(normOpt string) (canonKey string, setVal bool, isV8 bool, invalid bool, ok bool) {
+	if !strings.HasPrefix(normOpt, "--") {
+		return "", false, false, false, false
+	}
+	if normOpt == "--experimental-permission" {
+		return "--permission", true, false, false, true
+	}
+	if normOpt == "--no-experimental-permission" {
+		return "--permission", false, false, false, true
+	}
+	if qwenNodeNegativeDefaultBoolOpts[normOpt] {
+		return normOpt, true, false, false, true
+	}
+	if strings.HasPrefix(normOpt, "--no-") {
+		base := "--" + strings.TrimPrefix(normOpt, "--no-")
+		if qwenNodeNegativeDefaultBoolOpts[base] {
+			return "", false, false, true, true
+		}
+		if strings.HasPrefix(base, "--no-") {
+			inner := "--" + strings.TrimPrefix(base, "--no-")
+			if qwenNodePositiveBoolOpts[inner] || qwenSafeNodeV8BoolOpts[inner] {
+				return "", false, false, true, true
+			}
+		}
+		if qwenNodePositiveBoolOpts[base] {
+			return base, false, false, false, true
+		}
+		if qwenSafeNodeV8BoolOpts[base] {
+			return base, false, true, false, true
+		}
+		return "", false, false, false, false
+	}
+	negForm := "--no-" + strings.TrimPrefix(normOpt, "--")
+	if qwenNodeNegativeDefaultBoolOpts[negForm] {
+		return negForm, false, false, false, true
+	}
+	if qwenNodePositiveBoolOpts[normOpt] {
+		return normOpt, true, false, false, true
+	}
+	if qwenSafeNodeV8BoolOpts[normOpt] {
+		return normOpt, true, true, false, true
+	}
+	return "", false, false, false, false
+}
+
 // Known safe Node v22 options that accept either bare form or =non-empty-value without consuming next arg.
 var qwenSafeNodeOptionalEqOpts = map[string]bool{
 	"--inspect":      true,
@@ -3024,30 +3087,29 @@ var qwenSafeNodeOptionalEqOpts = map[string]bool{
 	"--inspect-wait": true,
 }
 
-// Known terminal diagnostic or Qwen-incompatible Node v22 options that always terminate
-// before Qwen can complete startup/inference. In particular, Node's Permission Model
-// (`--permission` / `--experimental-permission`) unconditionally disables `fchmod`, which
-// Qwen Code 0.29.5 calls during ExtensionStore startup even with wildcard FS grants.
-var qwenNodeNonExecOpts = map[string]bool{
-	"-v":                        true,
-	"--version":                 true,
-	"-h":                        true,
-	"--help":                    true,
-	"--v8-options":              true,
-	"--completion-bash":         true,
-	"--prof-process":            true,
-	"--build-snapshot":          true,
+// Non-boolean terminal Node v22 options that unconditionally exit before running Qwen.
+var qwenNodeNonExecNonBoolOpts = map[string]bool{
 	"--build-snapshot-config":   true,
 	"--experimental-sea-config": true,
-	"-c":                        true,
-	"--check":                   true,
-	"--permission":              true,
-	"--experimental-permission": true,
 }
 
 // Options disallowed specifically inside NODE_OPTIONS by Node v22 (exit 9:
-// "<opt> is not allowed in NODE_OPTIONS"), in addition to qwenNodeNonExecOpts and "--".
+// "<opt> is not allowed in NODE_OPTIONS"), checked on canonical option keys so both
+// positive and negated boolean spellings (e.g. --version and --no-version, --prof and --no-prof)
+// are rejected identically to Node v22.
 var qwenNodeDisallowedInNodeOptions = map[string]bool{
+	"-v":                                        true,
+	"--version":                                 true,
+	"-h":                                        true,
+	"--help":                                    true,
+	"--v8-options":                              true,
+	"--completion-bash":                         true,
+	"--prof-process":                            true,
+	"--build-snapshot":                          true,
+	"--build-snapshot-config":                   true,
+	"--experimental-sea-config":                 true,
+	"-c":                                        true,
+	"--check":                                   true,
 	"-i":                                        true,
 	"--interactive":                             true,
 	"-e":                                        true,
@@ -3377,25 +3439,21 @@ func validateNodeOneArgOptValue(normOpt, val string, hasEq bool) qwenNodeArgsSta
 		if !hasEq && val == "" {
 			return nodeArgsOpaque
 		}
-		n, err := strconv.ParseInt(val, 10, 64)
-		if err == nil {
-			if n < 0 {
-				return nodeArgsNonExec
-			}
-			if n > 0 {
-				return nodeArgsValid
-			}
+		n := parseCStrtoullBase10(val)
+		if n >= uint64(1)<<63 {
+			return nodeArgsNonExec
 		}
-		return nodeArgsOpaque
+		if n == 0 {
+			return nodeArgsOpaque
+		}
+		return nodeArgsValid
 	case "--secure-heap":
 		if !hasEq && val == "" {
 			return nodeArgsValid
 		}
-		n, err := strconv.ParseInt(val, 10, 64)
-		if err == nil {
-			if n < 0 || (n > 0 && (n&(n-1)) != 0) {
-				return nodeArgsNonExec
-			}
+		n := parseCStrtollBase10(val)
+		if n < 0 || (n > 0 && (n&(n-1)) != 0) {
+			return nodeArgsNonExec
 		}
 		return nodeArgsValid
 	case "--heapsnapshot-signal":
@@ -3451,47 +3509,143 @@ func parseNodeOptionsEnvVar(raw string) ([]string, bool) {
 	return args, true
 }
 
+// parseCStrtoullBase10 mirrors C strtoull(s, nullptr, 10) used by Node v22 kUInteger options
+// (--cpu-prof-interval, --heap-prof-interval): skips leading C ASCII whitespace, parses optional
+// single '+' or '-', consumes consecutive ASCII decimal digits stopping at the first non-digit,
+// clamps magnitude overflow to math.MaxUint64, and wraps leading '-' via unary two's-complement.
+func parseCStrtoullBase10(s string) uint64 {
+	i := 0
+	for i < len(s) {
+		switch s[i] {
+		case ' ', '\t', '\n', '\v', '\f', '\r':
+			i++
+		default:
+			goto sign
+		}
+	}
+sign:
+	neg := false
+	if i < len(s) {
+		if s[i] == '-' {
+			neg = true
+			i++
+		} else if s[i] == '+' {
+			i++
+		}
+	}
+	var mag uint64
+	hasDigit := false
+	overflow := false
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		hasDigit = true
+		d := uint64(s[i] - '0')
+		if !overflow {
+			if mag > (math.MaxUint64-d)/10 {
+				overflow = true
+				mag = math.MaxUint64
+			} else {
+				mag = mag*10 + d
+			}
+		}
+		i++
+	}
+	if !hasDigit {
+		return 0
+	}
+	if overflow {
+		return math.MaxUint64
+	}
+	if neg {
+		return -mag
+	}
+	return mag
+}
+
+// parseCStrtollBase10 mirrors C strtoll(s, nullptr, 10) used by Node v22 kInteger options
+// (--secure-heap, --secure-heap-min): skips leading C ASCII whitespace, parses optional
+// single '+' or '-', consumes consecutive ASCII decimal digits stopping at the first non-digit,
+// and clamps overflow to math.MaxInt64 / math.MinInt64.
+func parseCStrtollBase10(s string) int64 {
+	i := 0
+	for i < len(s) {
+		switch s[i] {
+		case ' ', '\t', '\n', '\v', '\f', '\r':
+			i++
+		default:
+			goto sign
+		}
+	}
+sign:
+	neg := false
+	if i < len(s) {
+		if s[i] == '-' {
+			neg = true
+			i++
+		} else if s[i] == '+' {
+			i++
+		}
+	}
+	limit := uint64(math.MaxInt64)
+	if neg {
+		limit = uint64(1) << 63
+	}
+	var mag uint64
+	hasDigit := false
+	overflow := false
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		hasDigit = true
+		d := uint64(s[i] - '0')
+		if !overflow {
+			if mag > (limit-d)/10 {
+				overflow = true
+			} else {
+				mag = mag*10 + d
+			}
+		}
+		i++
+	}
+	if !hasDigit {
+		return 0
+	}
+	if overflow {
+		if neg {
+			return math.MinInt64
+		}
+		return math.MaxInt64
+	}
+	if neg {
+		if mag == uint64(1)<<63 {
+			return math.MinInt64
+		}
+		return -int64(mag)
+	}
+	return int64(mag)
+}
+
 type nodeScalarOptVal struct {
 	val   string
 	hasEq bool
 }
 
 type nodeOptionEvalState struct {
-	sawOpaque               bool
-	anyStageTruncated       bool
-	sawEvalOrPrint          bool
-	sawPreserveSymlinksMain bool
-	sawBundledCA            bool
-	sawOpenSSLCA            bool
-	sawTLSMin13             bool
-	sawTLSMax12             bool
-	sawCPUProf              bool
-	sawHeapProf             bool
-	sawAllowFS              bool
-	scalars                 map[string]nodeScalarOptVal
+	sawOpaque         bool
+	anyStageTruncated bool
+	sawEvalOrPrint    bool
+	sawAllowFS        bool
+	boolState         map[string]bool
+	scalars           map[string]nodeScalarOptVal
+}
+
+func (s *nodeOptionEvalState) setBool(canonKey string, val bool) {
+	if s.boolState == nil {
+		s.boolState = make(map[string]bool)
+	}
+	s.boolState[canonKey] = val
 }
 
 func (s *nodeOptionEvalState) hasDefinitiveConflict() bool {
-	return (s.sawBundledCA && s.sawOpenSSLCA) || (s.sawTLSMin13 && s.sawTLSMax12)
-}
-
-func (s *nodeOptionEvalState) recordLongBool(normOpt string) {
-	switch normOpt {
-	case "--preserve-symlinks-main":
-		s.sawPreserveSymlinksMain = true
-	case "--use-bundled-ca":
-		s.sawBundledCA = true
-	case "--use-openssl-ca":
-		s.sawOpenSSLCA = true
-	case "--tls-min-v1.3":
-		s.sawTLSMin13 = true
-	case "--tls-max-v1.2":
-		s.sawTLSMax12 = true
-	case "--cpu-prof":
-		s.sawCPUProf = true
-	case "--heap-prof":
-		s.sawHeapProf = true
-	}
+	return (s.boolState["--use-bundled-ca"] && s.boolState["--use-openssl-ca"]) ||
+		(s.boolState["--tls-min-v1.3"] && s.boolState["--tls-max-v1.2"])
 }
 
 func (s *nodeOptionEvalState) recordScalar(normOpt, val string, hasEq bool) {
@@ -3505,8 +3659,8 @@ func (s *nodeOptionEvalState) recordScalar(normOpt, val string, hasEq bool) {
 }
 
 // checkStageOptions mirrors Node v22 C++ CheckOptions(), which runs at the end of Stage 1
-// (NODE_OPTIONS) and again at the end of Stage 2 (CLI args) over the cumulative final scalar
-// option state. Scalar values are validated last-value-wins within each stage.
+// (NODE_OPTIONS) and again at the end of Stage 2 (CLI args) over the cumulative effective
+// boolean and scalar option state (last-value-wins).
 func (s *nodeOptionEvalState) checkStageOptions(finalStage bool) qwenNodeArgsStatus {
 	if s.hasDefinitiveConflict() {
 		return nodeArgsNonExec
@@ -3515,7 +3669,7 @@ func (s *nodeOptionEvalState) checkStageOptions(finalStage bool) qwenNodeArgsSta
 		return nodeArgsValid
 	}
 
-	// Profiling companion checks against effective final scalar values.
+	// Profiling companion checks against effective final boolean & scalar values.
 	cpuProfOptActive := false
 	if sv, ok := s.scalars["--cpu-prof-dir"]; ok && sv.val != "" {
 		cpuProfOptActive = true
@@ -3524,12 +3678,11 @@ func (s *nodeOptionEvalState) checkStageOptions(finalStage bool) qwenNodeArgsSta
 		cpuProfOptActive = true
 	}
 	if sv, ok := s.scalars["--cpu-prof-interval"]; ok {
-		n, err := strconv.ParseUint(strings.TrimLeft(sv.val, " \t\n\v\f\r"), 10, 64)
-		if err != nil || n != 1000 {
+		if parseCStrtoullBase10(sv.val) != 1000 {
 			cpuProfOptActive = true
 		}
 	}
-	if cpuProfOptActive && !s.sawCPUProf {
+	if cpuProfOptActive && !s.boolState["--cpu-prof"] {
 		return nodeArgsNonExec
 	}
 
@@ -3541,12 +3694,15 @@ func (s *nodeOptionEvalState) checkStageOptions(finalStage bool) qwenNodeArgsSta
 		heapProfOptActive = true
 	}
 	if sv, ok := s.scalars["--heap-prof-interval"]; ok {
-		n, err := strconv.ParseUint(strings.TrimLeft(sv.val, " \t\n\v\f\r"), 10, 64)
-		if err != nil || n != 524288 {
+		if parseCStrtoullBase10(sv.val) != 524288 {
 			heapProfOptActive = true
 		}
 	}
-	if heapProfOptActive && !s.sawHeapProf {
+	if heapProfOptActive && !s.boolState["--heap-prof"] {
+		return nodeArgsNonExec
+	}
+
+	if s.sawAllowFS && !s.boolState["--permission"] {
 		return nodeArgsNonExec
 	}
 
@@ -3574,32 +3730,30 @@ func (s *nodeOptionEvalState) checkStageOptions(finalStage bool) qwenNodeArgsSta
 		}
 	}
 
-	// Power-of-two checks in C++ CheckOptions(): --secure-heap (when > 0) and
-	// --secure-heap-min (only when effective --secure-heap > 0 and min > 0).
+	// Power-of-two checks in C++ CheckOptions() using exact C strtoll base-10 conversion:
+	// --secure-heap (when > 0) and --secure-heap-min (only when effective --secure-heap > 0 and min > 0).
 	var secureHeap int64
 	if sv, ok := s.scalars["--secure-heap"]; ok && sv.val != "" {
-		if n, err := strconv.ParseInt(sv.val, 10, 64); err == nil {
-			secureHeap = n
-			if n > 0 && (n&(n-1)) != 0 {
-				return nodeArgsNonExec
-			}
+		secureHeap = parseCStrtollBase10(sv.val)
+		if secureHeap > 0 && (secureHeap&(secureHeap-1)) != 0 {
+			return nodeArgsNonExec
 		}
 	}
 	if secureHeap > 0 {
 		if sv, ok := s.scalars["--secure-heap-min"]; ok && sv.val != "" {
-			if n, err := strconv.ParseInt(sv.val, 10, 64); err == nil {
-				if n > 0 && (n&(n-1)) != 0 {
-					return nodeArgsNonExec
-				}
+			minVal := parseCStrtollBase10(sv.val)
+			if minVal > 0 && (minVal&(minVal-1)) != 0 {
+				return nodeArgsNonExec
 			}
 		}
 	}
 	return nodeArgsValid
 }
 
-// checkFinalOptions runs post-Stage-2 startup checks that Node v22 performs once after both
-// NODE_OPTIONS and CLI arguments have been merged (pre_execution.js, OpenSSL init, heap
-// profiler startup, and ESM module loader `--input-type` compatibility).
+// checkFinalOptions runs post-Stage-2 startup checks that Node v22 and Qwen Code perform once
+// after both NODE_OPTIONS and CLI arguments have been merged (terminal diagnostic flags,
+// live-verified Qwen runtime incompatibilities, pre_execution.js, OpenSSL init, heap profiler
+// startup, and ESM module loader `--input-type` compatibility).
 func (s *nodeOptionEvalState) checkFinalOptions(scriptPath string) qwenNodeArgsStatus {
 	if s.hasDefinitiveConflict() {
 		return nodeArgsNonExec
@@ -3608,10 +3762,34 @@ func (s *nodeOptionEvalState) checkFinalOptions(scriptPath string) qwenNodeArgsS
 		return nodeArgsOpaque
 	}
 
+	// Terminal Node diagnostic booleans (effective final value after any `--no-*` negation).
+	if s.boolState["--version"] ||
+		s.boolState["--help"] ||
+		s.boolState["--v8-options"] ||
+		s.boolState["--completion-bash"] ||
+		s.boolState["--prof-process"] ||
+		s.boolState["--build-snapshot"] ||
+		s.boolState["--check"] {
+		return nodeArgsNonExec
+	}
+
+	// Live-verified Qwen 0.29.5 startup/runtime incompatibilities (0 chats, exit 1):
+	//   - --permission: disables fchmod during ExtensionStore startup
+	//   - --no-experimental-fetch: removes global Headers/fetch (`Headers is not defined`)
+	//   - --jitless: disables WASM llhttp used by Node undici fetch (`Connection error`)
+	if s.boolState["--permission"] ||
+		s.boolState["--no-experimental-fetch"] ||
+		s.boolState["--jitless"] {
+		return nodeArgsNonExec
+	}
+
+	if s.sawAllowFS {
+		return nodeArgsNonExec
+	}
+
 	for _, optName := range []string{
 		"--dns-result-order",
 		"--heapsnapshot-signal",
-		"--heap-prof-interval",
 	} {
 		sv, ok := s.scalars[optName]
 		if !ok {
@@ -3626,22 +3804,26 @@ func (s *nodeOptionEvalState) checkFinalOptions(scriptPath string) qwenNodeArgsS
 		}
 	}
 
-	if sv, ok := s.scalars["--secure-heap"]; ok && sv.val != "" {
-		if n, err := strconv.ParseInt(sv.val, 10, 64); err == nil && n < 0 {
+	if sv, ok := s.scalars["--heap-prof-interval"]; ok && s.boolState["--heap-prof"] {
+		n := parseCStrtoullBase10(sv.val)
+		if n >= uint64(1)<<63 {
 			return nodeArgsNonExec
+		}
+		if n == 0 {
+			s.sawOpaque = true
 		}
 	}
 
-	// --permission / --experimental-permission already returned nodeArgsNonExec above, so
-	// any --allow-fs-read / --allow-fs-write reaching here lacks --permission (exit 1).
-	if s.sawAllowFS {
-		return nodeArgsNonExec
+	if sv, ok := s.scalars["--secure-heap"]; ok && sv.val != "" {
+		if parseCStrtollBase10(sv.val) < 0 {
+			return nodeArgsNonExec
+		}
 	}
 
 	if sv, ok := s.scalars["--input-type"]; ok && sv.val != "" && !s.sawEvalOrPrint {
 		if scriptPath == "" || !filepath.IsAbs(scriptPath) {
 			s.sawOpaque = true
-		} else if isESM, known := isNodeESMEntryScript(scriptPath, s.sawPreserveSymlinksMain); known && isESM {
+		} else if isESM, known := isNodeESMEntryScript(scriptPath, s.boolState["--preserve-symlinks-main"]); known && isESM {
 			return nodeArgsNonExec
 		} else if !known {
 			s.sawOpaque = true
@@ -3654,13 +3836,32 @@ func (s *nodeOptionEvalState) checkFinalOptions(scriptPath string) qwenNodeArgsS
 	return nodeArgsValid
 }
 
-// parseStage scans one option stage (either Stage 1 NODE_OPTIONS when inNodeOptions=true, or
-// Stage 2 CLI args when inNodeOptions=false) into s. Immediate parse-time failures return
-// nodeArgsNonExec directly; scalar options are stored last-value-wins for stage/final checks.
-func (s *nodeOptionEvalState) parseStage(args []string, inNodeOptions, requireScript bool, shebangScriptPath string) (scriptPath string, foundScript bool, status qwenNodeArgsStatus) {
+// parseStageWords scans one option stage (either Stage 1 NODE_OPTIONS when inNodeOptions=true, or
+// Stage 2 CLI words when inNodeOptions=false) into s. Immediate parse-time failures return
+// nodeArgsNonExec directly; boolean and scalar options are stored last-value-wins for stage/final
+// checks. Unquoted shell glob words (`w.glob == true`) always mark `sawOpaque = true`, continue
+// scanning when the glob is strictly in an `--opt=<glob>` value, and otherwise stop scanning
+// further CLI words while allowing already-seen options to be checked in checkStageOptions and
+// checkFinalOptions.
+func (s *nodeOptionEvalState) parseStageWords(args []strictShellWord, inNodeOptions, requireScript bool, shebangScriptPath string) (scriptPath string, foundScript bool, status qwenNodeArgsStatus) {
 	i := 0
 	for i < len(args) {
-		arg := args[i]
+		w := args[i]
+		if w.glob {
+			s.sawOpaque = true
+			if opt, _, hasEq := strings.Cut(w.text, "="); hasEq && strings.HasPrefix(opt, "-") && !strings.ContainsAny(opt, "*?[") {
+				normOpt := normalizeLongNodeOpt(opt)
+				if normOpt == "--allow-fs-read" || normOpt == "--allow-fs-write" {
+					s.sawAllowFS = true
+				}
+				i++
+				continue
+			}
+			// Bare glob or glob in option name: cannot determine word count/positions, so stop
+			// scanning further CLI words and evaluate already-seen non-glob options.
+			return "", false, nodeArgsOpaque
+		}
+		arg := w.text
 		if arg == "" {
 			return "", false, nodeArgsNonExec
 		}
@@ -3669,8 +3870,13 @@ func (s *nodeOptionEvalState) parseStage(args []string, inNodeOptions, requireSc
 				return "", false, nodeArgsNonExec
 			}
 			if requireScript {
-				if i+1 < len(args) && args[i+1] != "" {
-					scriptPath = args[i+1]
+				if i+1 < len(args) && args[i+1].text != "" {
+					if args[i+1].glob {
+						s.sawOpaque = true
+						foundScript = true
+						break
+					}
+					scriptPath = args[i+1].text
 					foundScript = true
 					break
 				}
@@ -3713,26 +3919,32 @@ func (s *nodeOptionEvalState) parseStage(args []string, inNodeOptions, requireSc
 			return "", false, nodeArgsNonExec
 		}
 		normOpt := normalizeLongNodeOpt(opt)
-		if qwenNodeNonExecOpts[normOpt] {
+		if qwenNodeNonExecNonBoolOpts[normOpt] {
 			return "", false, nodeArgsNonExec
 		}
 		if inNodeOptions && qwenNodeDisallowedInNodeOptions[normOpt] {
 			return "", false, nodeArgsNonExec
 		}
-		if hasEq {
-			if !strings.HasPrefix(opt, "--") {
-				// Node v22 rejects `=` on all short single-dash options with exit 9.
+		if hasEq && !strings.HasPrefix(opt, "--") {
+			// Node v22 rejects `=` on all short single-dash options with exit 9.
+			return "", false, nodeArgsNonExec
+		}
+		if canonKey, setVal, isV8, invalid, ok := resolveNodeBoolOpt(normOpt); ok {
+			if invalid {
 				return "", false, nodeArgsNonExec
 			}
-			if qwenSafeNodeV8BoolOpts[normOpt] {
+			if inNodeOptions && qwenNodeDisallowedInNodeOptions[canonKey] {
+				return "", false, nodeArgsNonExec
+			}
+			if isV8 && hasEq {
 				// V8 boolean flags reject `=<val>` with exit 9 (illegal value of type bool).
 				return "", false, nodeArgsNonExec
 			}
-			if qwenSafeNodeLongBoolOpts[normOpt] {
-				s.recordLongBool(normOpt)
-				i++
-				continue
-			}
+			s.setBool(canonKey, setVal)
+			i++
+			continue
+		}
+		if hasEq {
 			if qwenSafeNodeEqualsOnlyOpts[normOpt] {
 				if !isValidV8SizeTFlagValue(val) {
 					return "", false, nodeArgsNonExec
@@ -3771,19 +3983,46 @@ func (s *nodeOptionEvalState) parseStage(args []string, inNodeOptions, requireSc
 		if qwenSafeNodeEqualsOnlyOpts[normOpt] {
 			return "", false, nodeArgsNonExec
 		}
+		switch arg {
+		case "-v":
+			s.setBool("--version", true)
+			i++
+			continue
+		case "-h":
+			s.setBool("--help", true)
+			i++
+			continue
+		case "-c":
+			s.setBool("--check", true)
+			i++
+			continue
+		case "-i":
+			s.setBool("--interactive", true)
+			i++
+			continue
+		}
 		if len(arg) > 2 && arg[0] == '-' && arg[1] != '-' && strings.ContainsAny(arg[1:], "vhc") {
 			return "", false, nodeArgsNonExec
 		}
-		if arg == "-i" || qwenSafeNodeLongBoolOpts[normOpt] || qwenSafeNodeV8BoolOpts[normOpt] || qwenSafeNodeOptionalEqOpts[normOpt] {
-			s.recordLongBool(normOpt)
+		if qwenSafeNodeOptionalEqOpts[normOpt] {
 			i++
 			continue
 		}
 		if qwenSafeNodeOneArgOpts[normOpt] {
-			if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") {
+			if i+1 >= len(args) {
 				return "", false, nodeArgsNonExec
 			}
-			nextVal := args[i+1]
+			if args[i+1].glob {
+				s.sawOpaque = true
+				if normOpt == "--allow-fs-read" || normOpt == "--allow-fs-write" {
+					s.sawAllowFS = true
+				}
+				return "", false, nodeArgsOpaque
+			}
+			nextVal := args[i+1].text
+			if strings.HasPrefix(nextVal, "-") {
+				return "", false, nodeArgsNonExec
+			}
 			if (normOpt == "--inspect-port" || normOpt == "--debug-port") && nextVal != "" && !isValidNodeInspectorHostPort(nextVal) {
 				return "", false, nodeArgsNonExec
 			}
@@ -3809,6 +4048,17 @@ func (s *nodeOptionEvalState) parseStage(args []string, inNodeOptions, requireSc
 	return scriptPath, foundScript, nodeArgsValid
 }
 
+func stringsToStrictShellWords(args []string) []strictShellWord {
+	if len(args) == 0 {
+		return nil
+	}
+	out := make([]strictShellWord, len(args))
+	for i, a := range args {
+		out[i] = strictShellWord{text: a}
+	}
+	return out
+}
+
 // validateNodeLauncherArgs parses Node CLI options strictly BEFORE the script operand,
 // respecting exact Node v22 option arity, underscore normalization, value rules,
 // mutually exclusive option combinations, companion dependencies, and `--input-type`
@@ -3824,19 +4074,25 @@ func validateNodeLauncherArgsWithScript(args []string, requireScript bool, sheba
 }
 
 // validateNodeLauncherArgsWithEnv evaluates Node v22 options across both Stage 1 (inherited
-// NODE_OPTIONS) and Stage 2 (CLI args before the script operand) on a shared option state:
-//   - nodeArgsValid: every option in NODE_OPTIONS and before the script operand is a known safe
-//     execution flag whose stage and final effective option state passes Node v22 validation.
-//   - nodeArgsNonExec: proven terminal diagnostic, Qwen-incompatible mode (--permission),
-//     disallowed NODE_OPTIONS flag or syntax error, rejected option spelling or value
-//     (e.g. short flag with `=`, V8 bool with `=`, empty `=`, out-of-range/invalid enum,
-//     invalid inspector port, option-looking token after space-separated 1-arg option,
-//     mutually exclusive option pair, missing companion flag, invalid final --secure-heap /
-//     --secure-heap-min, `--input-type` on ESM entry, space-separated V8 size_t flag),
-//     missing value, or missing script operand.
-//   - nodeArgsOpaque: opaque runnable options (e.g. --require, --import, --loader,
-//     --env-file, -e/--eval, or unrecognized flags).
+// NODE_OPTIONS) and Stage 2 (literal CLI args before the script operand) on a shared option state.
 func validateNodeLauncherArgsWithEnv(args []string, nodeOpts string, requireScript bool, shebangScriptPath string) qwenNodeArgsStatus {
+	return validateNodeLauncherWordsWithEnv(stringsToStrictShellWords(args), nodeOpts, requireScript, shebangScriptPath)
+}
+
+// validateNodeLauncherWordsWithEnv evaluates Node v22 options across both Stage 1 (inherited
+// NODE_OPTIONS) and Stage 2 (POSIX shell CLI words before the script operand) on a shared option
+// state, preserving glob provenance on unquoted shell wildcard words:
+//   - nodeArgsValid: every option in NODE_OPTIONS and before the script operand is a known safe
+//     non-glob execution flag whose stage and final effective option state passes Node v22 and Qwen
+//     compatibility validation.
+//   - nodeArgsNonExec: proven terminal diagnostic, Qwen-incompatible mode (--permission,
+//     --no-experimental-fetch, --jitless), disallowed NODE_OPTIONS flag or syntax error, rejected
+//     option spelling or value, mutually exclusive option pair, missing companion flag, invalid
+//     final --secure-heap / --secure-heap-min / --heap-prof-interval, `--input-type` on ESM entry,
+//     space-separated V8 size_t flag, missing value, or missing script operand.
+//   - nodeArgsOpaque: opaque runnable options (e.g. --require, --import, --loader, --env-file,
+//     -e/--eval, unquoted glob words without definitive non-exec state, or unrecognized flags).
+func validateNodeLauncherWordsWithEnv(args []strictShellWord, nodeOpts string, requireScript bool, shebangScriptPath string) qwenNodeArgsStatus {
 	var state nodeOptionEvalState
 
 	if nodeOpts != "" {
@@ -3845,7 +4101,7 @@ func validateNodeLauncherArgsWithEnv(args []string, nodeOpts string, requireScri
 			return nodeArgsNonExec
 		}
 		if len(envArgs) > 0 {
-			_, _, st := state.parseStage(envArgs, true, false, "")
+			_, _, st := state.parseStageWords(stringsToStrictShellWords(envArgs), true, false, "")
 			if st == nodeArgsNonExec {
 				return nodeArgsNonExec
 			}
@@ -3855,7 +4111,7 @@ func validateNodeLauncherArgsWithEnv(args []string, nodeOpts string, requireScri
 		}
 	}
 
-	scriptPath, _, st := state.parseStage(args, false, requireScript, shebangScriptPath)
+	scriptPath, _, st := state.parseStageWords(args, false, requireScript, shebangScriptPath)
 	if st == nodeArgsNonExec {
 		return nodeArgsNonExec
 	}
@@ -3865,13 +4121,16 @@ func validateNodeLauncherArgsWithEnv(args []string, nodeOpts string, requireScri
 	return state.checkFinalOptions(scriptPath)
 }
 
-func parseDirectLoaderTarget(args []string, loaderMode qwenProcessEnvEqualsMode) (targetProg string, progArgs []string, status qwenLoaderArgsStatus) {
+func parseDirectLoaderTargetWords(args []strictShellWord, loaderMode qwenProcessEnvEqualsMode) (targetProg string, progArgs []strictShellWord, status qwenLoaderArgsStatus) {
 	switch loaderMode {
 	case qwenEnvEqualsReject: // musl ld-musl (ldso/dynlink.c)
 		i := 0
 		sawOpaquePreload := false
 		for i < len(args) {
-			arg := args[i]
+			if args[i].glob {
+				return "", nil, loaderArgsOpaque
+			}
+			arg := args[i].text
 			if arg == "--" {
 				i++
 				break
@@ -3899,13 +4158,19 @@ func parseDirectLoaderTarget(args []string, loaderMode qwenProcessEnvEqualsMode)
 				if i+1 >= len(args) {
 					return "", nil, loaderArgsNonExec
 				}
+				if args[i+1].glob {
+					return "", nil, loaderArgsOpaque
+				}
 				i += 2
 				continue
 			case "--preload":
 				if i+1 >= len(args) {
 					return "", nil, loaderArgsNonExec
 				}
-				if strings.Trim(args[i+1], " \t:") != "" {
+				if args[i+1].glob {
+					return "", nil, loaderArgsOpaque
+				}
+				if strings.Trim(args[i+1].text, " \t:") != "" {
 					sawOpaquePreload = true
 				}
 				i += 2
@@ -3916,19 +4181,25 @@ func parseDirectLoaderTarget(args []string, loaderMode qwenProcessEnvEqualsMode)
 				return "", nil, loaderArgsNonExec
 			}
 		}
-		if i >= len(args) || args[i] == "" {
+		if i >= len(args) || args[i].text == "" {
 			return "", nil, loaderArgsNonExec
+		}
+		if args[i].glob {
+			return "", nil, loaderArgsOpaque
 		}
 		if sawOpaquePreload {
 			return "", nil, loaderArgsOpaque
 		}
-		return args[i], args[i+1:], loaderArgsValid
+		return args[i].text, args[i+1:], loaderArgsValid
 
 	case qwenEnvEqualsValuePrefix: // glibc ld-linux / ld64.so (elf/rtld.c)
 		i := 0
 		sawOpaquePreload := false
 		for i < len(args) {
-			arg := args[i]
+			if args[i].glob {
+				return "", nil, loaderArgsOpaque
+			}
+			arg := args[i].text
 			if arg == "--" {
 				i++
 				break
@@ -3946,6 +4217,9 @@ func parseDirectLoaderTarget(args []string, loaderMode qwenProcessEnvEqualsMode)
 				if i+1 >= len(args) {
 					return "", nil, loaderArgsNonExec
 				}
+				if args[i+1].glob {
+					return "", nil, loaderArgsOpaque
+				}
 				i += 2
 				continue
 			case "--inhibit-cache":
@@ -3955,7 +4229,10 @@ func parseDirectLoaderTarget(args []string, loaderMode qwenProcessEnvEqualsMode)
 				if i+1 >= len(args) {
 					return "", nil, loaderArgsNonExec
 				}
-				if strings.Trim(args[i+1], " \t:") != "" {
+				if args[i+1].glob {
+					return "", nil, loaderArgsOpaque
+				}
+				if strings.Trim(args[i+1].text, " \t:") != "" {
 					sawOpaquePreload = true
 				}
 				i += 2
@@ -3966,17 +4243,34 @@ func parseDirectLoaderTarget(args []string, loaderMode qwenProcessEnvEqualsMode)
 				return "", nil, loaderArgsNonExec
 			}
 		}
-		if i >= len(args) || args[i] == "" {
+		if i >= len(args) || args[i].text == "" {
 			return "", nil, loaderArgsNonExec
+		}
+		if args[i].glob {
+			return "", nil, loaderArgsOpaque
 		}
 		if sawOpaquePreload {
 			return "", nil, loaderArgsOpaque
 		}
-		return args[i], args[i+1:], loaderArgsValid
+		return args[i].text, args[i+1:], loaderArgsValid
 
 	default:
 		return "", nil, loaderArgsOpaque
 	}
+}
+
+func parseDirectLoaderTarget(args []string, loaderMode qwenProcessEnvEqualsMode) (targetProg string, progArgs []string, status qwenLoaderArgsStatus) {
+	prog, wordArgs, st := parseDirectLoaderTargetWords(stringsToStrictShellWords(args), loaderMode)
+	if st != loaderArgsValid {
+		return "", nil, st
+	}
+	if len(wordArgs) > 0 {
+		progArgs = make([]string, len(wordArgs))
+		for i, w := range wordArgs {
+			progArgs[i] = w.text
+		}
+	}
+	return prog, progArgs, st
 }
 
 func isDirectDynamicLoaderELF(ef *elf.File) bool {
@@ -4014,13 +4308,15 @@ func matchExactArgForwardToken(line string, i int) (tok string, adv int, ok bool
 type strictShellWord struct {
 	text   string
 	quoted bool
+	glob   bool
 }
 
 // tokenizeStrictShellLine tokenizes a single POSIX shell launcher line with single/double-quote
 // and backslash handling, stripping inline `#` comments ONLY when `#` is unquoted at the start
-// of a new word. Rejects unterminated quotes, trailing bare `\`, unquoted shell metacharacters,
-// unquoted glob/tilde expansions, and any `$` or backtick expansion outside single quotes except
-// exact standalone argument-forwarding tokens (`"$@"`, `$@`, `"$*"`, `$*`).
+// of a new word. Rejects unterminated quotes, trailing bare `\`, unquoted shell control/redirection/
+// tilde operators, and any `$` or backtick expansion outside single quotes except exact standalone
+// argument-forwarding tokens (`"$@"`, `$@`, `"$*"`, `$*`). Unquoted pathname glob characters
+// (`*`, `?`, `[`) mark the word with `glob = true` instead of discarding the entire command line.
 func tokenizeStrictShellLine(line string) ([]strictShellWord, bool) {
 	var words []strictShellWord
 	i := 0
@@ -4043,6 +4339,7 @@ func tokenizeStrictShellLine(line string) ([]strictShellWord, bool) {
 
 		var buf strings.Builder
 		quoted := false
+		hasGlob := false
 		for i < n && line[i] != ' ' && line[i] != '\t' {
 			ch := line[i]
 			switch ch {
@@ -4101,14 +4398,18 @@ func tokenizeStrictShellLine(line string) ([]strictShellWord, bool) {
 				}
 				buf.WriteByte(line[i+1])
 				i += 2
-			case ';', '&', '|', '<', '>', '(', ')', '`', '{', '}', '$', '*', '?', '[', '~':
+			case '*', '?', '[':
+				hasGlob = true
+				buf.WriteByte(ch)
+				i++
+			case ';', '&', '|', '<', '>', '(', ')', '`', '{', '}', '$', '~':
 				return nil, false
 			default:
 				buf.WriteByte(ch)
 				i++
 			}
 		}
-		words = append(words, strictShellWord{text: buf.String(), quoted: quoted})
+		words = append(words, strictShellWord{text: buf.String(), quoted: quoted, glob: hasGlob})
 	}
 	if len(words) == 0 {
 		return nil, false
@@ -4116,12 +4417,12 @@ func tokenizeStrictShellLine(line string) ([]strictShellWord, bool) {
 	return words, true
 }
 
-// parseSingleCommandShellLauncher parses a bounded (<= 4 KiB) POSIX shell launcher script
+// parseSingleCommandShellLauncherWords parses a bounded (<= 4 KiB) POSIX shell launcher script
 // containing strictly one non-empty, non-comment command line and returns its unambiguous
-// target executable command and trailing arguments. Any multi-line script, conditional,
-// variable expansion, pipeline, redirection, env assignment, builtin, or shell sub-invocation
-// returns ("", nil, false).
-func parseSingleCommandShellLauncher(data []byte) (string, []string, bool) {
+// target executable command and trailing argument words (preserving per-word glob flags). Any
+// multi-line script, conditional, variable expansion, pipeline, redirection, env assignment,
+// builtin, shell sub-invocation, or glob in the command word returns ("", nil, false).
+func parseSingleCommandShellLauncherWords(data []byte) (string, []strictShellWord, bool) {
 	if len(data) > maxShellLauncherBytes || bytes.IndexByte(data, 0) >= 0 {
 		return "", nil, false
 	}
@@ -4152,18 +4453,18 @@ func parseSingleCommandShellLauncher(data []byte) (string, []string, bool) {
 	if !ok || len(words) == 0 {
 		return "", nil, false
 	}
-	// Reject any leading VAR=VAL assignment word before the command.
-	if strings.Contains(words[0].text, "=") {
+	// Reject any leading VAR=VAL assignment word or glob in the command word.
+	if words[0].glob || strings.Contains(words[0].text, "=") {
 		return "", nil, false
 	}
 	if words[0].text == "exec" && !words[0].quoted {
 		words = words[1:]
-		if len(words) == 0 {
+		if len(words) == 0 || words[0].glob {
 			return "", nil, false
 		}
 		if words[0].text == "--" && !words[0].quoted {
 			words = words[1:]
-			if len(words) == 0 {
+			if len(words) == 0 || words[0].glob {
 				return "", nil, false
 			}
 		} else if strings.HasPrefix(words[0].text, "-") {
@@ -4171,6 +4472,9 @@ func parseSingleCommandShellLauncher(data []byte) (string, []string, bool) {
 		}
 	}
 
+	if words[0].glob {
+		return "", nil, false
+	}
 	cmd := words[0].text
 	if cmd == "" || strings.HasPrefix(cmd, "-") || strings.Contains(cmd, "=") || strings.Contains(cmd, "$") || isDisallowedShellLauncherCommand(cmd) {
 		return "", nil, false
@@ -4180,7 +4484,7 @@ func parseSingleCommandShellLauncher(data []byte) (string, []string, bool) {
 		if cmd != "env" && !filepath.IsAbs(cmd) {
 			return "", nil, false
 		}
-		if len(words) < 2 || words[1].text == "" || strings.HasPrefix(words[1].text, "-") || strings.Contains(words[1].text, "=") || strings.Contains(words[1].text, "$") {
+		if len(words) < 2 || words[1].glob || words[1].text == "" || strings.HasPrefix(words[1].text, "-") || strings.Contains(words[1].text, "=") || strings.Contains(words[1].text, "$") {
 			return "", nil, false
 		}
 		cmd = words[1].text
@@ -4189,10 +4493,27 @@ func parseSingleCommandShellLauncher(data []byte) (string, []string, bool) {
 		}
 		startIdx = 2
 	}
-	var args []string
+	var args []strictShellWord
 	if startIdx < len(words) {
-		args = make([]string, 0, len(words)-startIdx)
-		for _, w := range words[startIdx:] {
+		args = words[startIdx:]
+	}
+	return cmd, args, true
+}
+
+// parseSingleCommandShellLauncher parses a bounded (<= 4 KiB) POSIX shell launcher script
+// containing strictly one non-empty, non-comment command line with no unquoted glob words.
+func parseSingleCommandShellLauncher(data []byte) (string, []string, bool) {
+	cmd, wordArgs, ok := parseSingleCommandShellLauncherWords(data)
+	if !ok {
+		return "", nil, false
+	}
+	var args []string
+	if len(wordArgs) > 0 {
+		args = make([]string, 0, len(wordArgs))
+		for _, w := range wordArgs {
+			if w.glob {
+				return "", nil, false
+			}
 			args = append(args, w.text)
 		}
 	}
@@ -4269,7 +4590,7 @@ func classifyLinuxExecutableWithStatusAndNodeOpts(binPath, pathEnv, nodeOpts str
 	base := filepath.Base(interp)
 
 	parseShellBody := func() (qwenProcessEnvEqualsMode, qwenLauncherStatus) {
-		cmd, args, ok := parseSingleCommandShellLauncher(data)
+		cmd, args, ok := parseSingleCommandShellLauncherWords(data)
 		if !ok {
 			return qwenEnvEqualsUnknown, qwenLauncherNormal
 		}
@@ -4296,7 +4617,7 @@ func classifyLinuxExecutableWithStatusAndNodeOpts(binPath, pathEnv, nodeOpts str
 		}
 		switch {
 		case isNodeBinaryName(targetBase) || isNodeBinaryName(realBase):
-			switch validateNodeLauncherArgsWithEnv(args, nodeOpts, true, "") {
+			switch validateNodeLauncherWordsWithEnv(args, nodeOpts, true, "") {
 			case nodeArgsNonExec:
 				return qwenEnvEqualsUnknown, qwenLauncherNonExec
 			case nodeArgsOpaque:
@@ -4304,7 +4625,7 @@ func classifyLinuxExecutableWithStatusAndNodeOpts(binPath, pathEnv, nodeOpts str
 			}
 			return classifyLinuxExecutableWithStatusAndNodeOpts(target, pathEnv, "", depth+1)
 		case loaderMode != qwenEnvEqualsUnknown:
-			prog, progArgs, loaderStatus := parseDirectLoaderTarget(args, loaderMode)
+			prog, progArgs, loaderStatus := parseDirectLoaderTargetWords(args, loaderMode)
 			switch loaderStatus {
 			case loaderArgsNonExec:
 				return qwenEnvEqualsUnknown, qwenLauncherNonExec
@@ -4324,7 +4645,7 @@ func classifyLinuxExecutableWithStatusAndNodeOpts(binPath, pathEnv, nodeOpts str
 				return qwenEnvEqualsUnknown, qwenLauncherNormal
 			}
 			if progIsNode {
-				switch validateNodeLauncherArgsWithEnv(progArgs, nodeOpts, true, "") {
+				switch validateNodeLauncherWordsWithEnv(progArgs, nodeOpts, true, "") {
 				case nodeArgsNonExec:
 					return qwenEnvEqualsUnknown, qwenLauncherNonExec
 				case nodeArgsOpaque:
