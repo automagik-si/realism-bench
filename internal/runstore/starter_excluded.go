@@ -240,13 +240,13 @@ func WriteStarterExcludedManifestWithDiagnostics(runDir string, relPaths []strin
 
 // ParseStarterExcludedManifestWithVersion strictly decodes and validates starter_excluded.json
 // bytes using a case-sensitive, duplicate-rejecting streaming JSON token parser.
-// Version 1 (legacy) requires exact keys "version" (integer 1) and "path_hashes" (non-null
-// array of sha256:<64 lower hex>) once each and rejects "diagnostic_entries".
-// Version 2 (current) requires exact keys "version" (integer 2) and "path_hashes" once each,
-// and optionally accepts "diagnostic_entries" (non-null array of strict objects containing
-// exact keys "path_hash", "content_hash", and optional canonical "kind" once each).
-// Unknown keys, duplicate keys, nulls, unsupported versions, invalid hashes/kinds, and
-// trailing tokens are rejected, and MaxStarterExcludedManifestSize is enforced.
+// Both version 1 (legacy, including path-only and content-bound diagnostic_entries manifests)
+// and version 2 (current) require exact keys "version" (integer 1 or 2) and "path_hashes"
+// (non-null array of sha256:<64 lower hex>) once each, and optionally accept "diagnostic_entries"
+// (non-null array of strict objects containing exact keys "path_hash", "content_hash", and
+// optional canonical "kind" once each). Unknown keys, duplicate keys, nulls, unsupported
+// versions, invalid hashes/kinds, and trailing tokens are rejected, and
+// MaxStarterExcludedManifestSize is enforced.
 func ParseStarterExcludedManifestWithVersion(raw []byte) (ParsedStarterExcludedManifest, error) {
 	if len(raw) > MaxStarterExcludedManifestSize {
 		return ParsedStarterExcludedManifest{}, fmt.Errorf("%s exceeds %d byte limit (%d bytes)", StarterExcludedFile, MaxStarterExcludedManifestSize, len(raw))
@@ -462,9 +462,6 @@ func ParseStarterExcludedManifestWithVersion(raw []byte) (ParsedStarterExcludedM
 	}
 	if !seenPathHashes {
 		return ParsedStarterExcludedManifest{}, fmt.Errorf("missing or null path_hashes in %s", StarterExcludedFile)
-	}
-	if manifestVersion == StarterExcludedLegacyManifestVersion && seenDiagnosticEntries {
-		return ParsedStarterExcludedManifest{}, fmt.Errorf("diagnostic_entries is not allowed in version %d %s", StarterExcludedLegacyManifestVersion, StarterExcludedFile)
 	}
 	return ParsedStarterExcludedManifest{
 		Version:           manifestVersion,

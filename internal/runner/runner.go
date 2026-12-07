@@ -1087,6 +1087,44 @@ func verifyDiagnosticLeafHashInRoot(dirRoot *os.Root, leaf string, st os.FileInf
 	if !fst.Mode().IsRegular() || !os.SameFile(st, fst) || fst.Size() <= 0 || fst.Size() > maxBytes {
 		return "", false
 	}
+	if kind == harness.NodeDiagLocalStorage {
+		lr := &io.LimitedReader{R: f, N: maxBytes + 1}
+		dbData, rerr := io.ReadAll(lr)
+		if rerr != nil || lr.N <= 0 || int64(len(dbData)) > maxBytes {
+			return "", false
+		}
+		var walData []byte
+		walSt, werr := dirRoot.Lstat(leaf + "-wal")
+		if werr != nil {
+			if !errors.Is(werr, os.ErrNotExist) {
+				return "", false
+			}
+		} else {
+			if walSt.Mode()&os.ModeSymlink != 0 || !walSt.Mode().IsRegular() || walSt.Size() < 0 || walSt.Size() > maxBytes {
+				return "", false
+			}
+			wf, wfst, _, oerr := tasks.OpenRegularFileNonBlockInRoot(dirRoot, leaf+"-wal")
+			if oerr != nil {
+				return "", false
+			}
+			if !wfst.Mode().IsRegular() || !os.SameFile(walSt, wfst) || wfst.Size() < 0 || wfst.Size() > maxBytes {
+				_ = wf.Close()
+				return "", false
+			}
+			wlr := &io.LimitedReader{R: wf, N: maxBytes + 1}
+			wBytes, wrerr := io.ReadAll(wlr)
+			_ = wf.Close()
+			if wrerr != nil || wlr.N <= 0 || int64(len(wBytes)) > maxBytes {
+				return "", false
+			}
+			walData = wBytes
+		}
+		if valid, _ := harness.IsValidNodeWebStorageSQLiteWithWAL(dbData, walData); !valid {
+			return "", false
+		}
+		sum := sha256.Sum256(dbData)
+		return "sha256:" + hex.EncodeToString(sum[:]), true
+	}
 	h := sha256.New()
 	lr := &io.LimitedReader{R: f, N: maxBytes + 1}
 	if !harness.ValidateNodeDiagnosticContent(kind, io.TeeReader(lr, h)) {

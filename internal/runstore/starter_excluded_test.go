@@ -232,7 +232,8 @@ func TestStarterExcludedManifestSchemaAndSizeLimits(t *testing.T) {
 			t.Fatalf("ParseStarterExcludedHashes compat = (%v, %v)", compatHashes, err)
 		}
 
-		// Legacy v1 manifest compatibility (without diagnostic_entries) succeeds with Version == 1.
+		// Legacy v1 manifest compatibility (path-only AND historical d55aecdb diagnostic_entries)
+		// succeeds with Version == 1.
 		legacyRaw := []byte(fmt.Sprintf(`{"version":1,"path_hashes":[%q]}`, pHash1))
 		parsedV1, err := ParseStarterExcludedManifestWithVersion(legacyRaw)
 		if err != nil {
@@ -242,14 +243,66 @@ func TestStarterExcludedManifestSchemaAndSizeLimits(t *testing.T) {
 			t.Fatalf("unexpected parsedV1 = %+v", parsedV1)
 		}
 
+		// Historical d55aecdb v1 manifests with diagnostic_entries (with/without kind, empty, any key order).
+		validV1DiagManifests := []struct {
+			name     string
+			raw      string
+			wantDiag int
+			wantKind string
+		}{
+			{
+				name:     "v1 with empty diagnostic_entries",
+				raw:      `{"version":1,"path_hashes":[],"diagnostic_entries":[]}`,
+				wantDiag: 0,
+			},
+			{
+				name:     "v1 with diagnostic_entries before version",
+				raw:      `{"diagnostic_entries":[],"path_hashes":[],"version":1}`,
+				wantDiag: 0,
+			},
+			{
+				name:     "v1 d55aecdb populated diagnostic_entries without kind",
+				raw:      `{"version":1,"path_hashes":[],"diagnostic_entries":[{"path_hash":"` + pHash1 + `","content_hash":"` + cHash1 + `"}]}`,
+				wantDiag: 1,
+				wantKind: "",
+			},
+			{
+				name:     "v1 populated diagnostic_entries with kind",
+				raw:      `{"version":1,"path_hashes":[],"diagnostic_entries":[{"path_hash":"` + pHash1 + `","content_hash":"` + cHash1 + `","kind":"trace_events"}]}`,
+				wantDiag: 1,
+				wantKind: "trace_events",
+			},
+		}
+		for _, tc := range validV1DiagManifests {
+			t.Run(tc.name, func(t *testing.T) {
+				parsed, err := ParseStarterExcludedManifestWithVersion([]byte(tc.raw))
+				if err != nil {
+					t.Fatalf("ParseStarterExcludedManifestWithVersion(%s): %v", tc.raw, err)
+				}
+				if parsed.Version != StarterExcludedLegacyManifestVersion {
+					t.Fatalf("parsed.Version = %d, want 1", parsed.Version)
+				}
+				if len(parsed.DiagnosticEntries) != tc.wantDiag {
+					t.Fatalf("len(parsed.DiagnosticEntries) = %d, want %d", len(parsed.DiagnosticEntries), tc.wantDiag)
+				}
+				if tc.wantDiag == 1 {
+					entries := parsed.DiagnosticEntries[pHash1]
+					if len(entries) != 1 || entries[0].ContentHash != cHash1 || entries[0].Kind != tc.wantKind {
+						t.Fatalf("parsed.DiagnosticEntries[%s] = %+v, want content=%s kind=%q", pHash1, entries, cHash1, tc.wantKind)
+					}
+				}
+			})
+		}
+
 		// Reject malformed v1 & v2 diagnostic_entries variants.
 		badManifests := []struct {
 			name string
 			raw  string
 		}{
-			{"v1 with empty diagnostic_entries", `{"version":1,"path_hashes":[],"diagnostic_entries":[]}`},
-			{"v1 with diagnostic_entries before version", `{"diagnostic_entries":[],"path_hashes":[],"version":1}`},
-			{"v1 with populated diagnostic_entries", `{"version":1,"path_hashes":[],"diagnostic_entries":[{"path_hash":"` + pHash1 + `","content_hash":"` + cHash1 + `"}]}`},
+			{"v1 null diagnostic_entries", `{"version":1,"path_hashes":[],"diagnostic_entries":null}`},
+			{"v1 duplicate diagnostic_entries", `{"version":1,"path_hashes":[],"diagnostic_entries":[],"diagnostic_entries":[]}`},
+			{"v1 unknown diagnostic key", `{"version":1,"path_hashes":[],"diagnostic_entries":[{"path_hash":"` + pHash1 + `","content_hash":"` + cHash1 + `","extra":1}]}`},
+			{"v1 invalid kind", `{"version":1,"path_hashes":[],"diagnostic_entries":[{"path_hash":"` + pHash1 + `","content_hash":"` + cHash1 + `","kind":"bogus"}]}`},
 			{"null diagnostic_entries", `{"version":2,"path_hashes":[],"diagnostic_entries":null}`},
 			{"duplicate diagnostic_entries", `{"version":2,"path_hashes":[],"diagnostic_entries":[],"diagnostic_entries":[]}`},
 			{"non-object element", `{"version":2,"path_hashes":[],"diagnostic_entries":["` + pHash1 + `"]}`},

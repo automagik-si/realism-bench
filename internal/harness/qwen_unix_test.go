@@ -13435,3 +13435,216 @@ func TestFix55BoundedV8PrefixJSONPrefixAndDiagnosticKindMapping(t *testing.T) {
 		}
 	})
 }
+
+func TestFix56SQLiteWALSHMAndJournalValidators(t *testing.T) {
+	hostNode, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed")
+	}
+
+	t.Run("brand-new process.exit(0) WebStorage DB+WAL+SHM validates only with WAL overlay", func(t *testing.T) {
+		dir := t.TempDir()
+		dbPath := filepath.Join(dir, "ls.sqlite")
+		if out, err := exec.Command(hostNode, "--experimental-webstorage", "--localstorage-file="+dbPath, "-e", `localStorage.getItem("x"); process.exit(0)`).CombinedOutput(); err != nil {
+			t.Skipf("node --experimental-webstorage unavailable: %v (%s)", err, string(out))
+		}
+		dbBytes, err := os.ReadFile(dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		walBytes, err := os.ReadFile(dbPath + "-wal")
+		if err != nil {
+			t.Fatalf("expected -wal companion after process.exit(0): %v", err)
+		}
+		shmBytes, err := os.ReadFile(dbPath + "-shm")
+		if err != nil {
+			t.Fatalf("expected -shm companion after process.exit(0): %v", err)
+		}
+		if IsValidNodeWebStorageSQLite(dbBytes) {
+			t.Fatal("expected bare 4 KiB DB without WAL overlay to fail schema check")
+		}
+		ok, ps := IsValidNodeWebStorageSQLiteWithWAL(dbBytes, walBytes)
+		if !ok || ps != 4096 {
+			t.Fatalf("IsValidNodeWebStorageSQLiteWithWAL(brand-new DB+WAL) = (%v, %d), want (true, 4096)", ok, ps)
+		}
+		if !IsValidNodeWebStorageSQLiteSHM(shmBytes, ps, walBytes) {
+			t.Fatal("IsValidNodeWebStorageSQLiteSHM rejected genuine brand-new -shm")
+		}
+	})
+
+	t.Run("second process.exit(0) update, wal_checkpoint(TRUNCATE), and smuggled keyframes WAL", func(t *testing.T) {
+		dir := t.TempDir()
+		dbPath := filepath.Join(dir, "ls.sqlite")
+		if out, err := exec.Command(hostNode, "--experimental-webstorage", "--localstorage-file="+dbPath, "-e", `localStorage.setItem("k","v1")`).CombinedOutput(); err != nil {
+			t.Skipf("node --experimental-webstorage unavailable: %v (%s)", err, string(out))
+		}
+		origDB, err := os.ReadFile(dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// 2nd process updates value and exits via process.exit(0), leaving -wal and -shm.
+		if out, err := exec.Command(hostNode, "--experimental-webstorage", "--localstorage-file="+dbPath, "-e", `localStorage.setItem("k","v2"); process.exit(0)`).CombinedOutput(); err != nil {
+			t.Fatalf("second localStorage update failed: %v (%s)", err, string(out))
+		}
+		dbBytes, err := os.ReadFile(dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		walBytes, err := os.ReadFile(dbPath + "-wal")
+		if err != nil {
+			t.Fatal(err)
+		}
+		shmBytes, err := os.ReadFile(dbPath + "-shm")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ok, ps := IsValidNodeWebStorageSQLiteWithWAL(dbBytes, walBytes)
+		if !ok || ps != 4096 {
+			t.Fatalf("IsValidNodeWebStorageSQLiteWithWAL(2nd update) = (%v, %d), want (true, 4096)", ok, ps)
+		}
+		if !IsValidNodeWebStorageSQLiteSHM(shmBytes, ps, walBytes) {
+			t.Fatal("IsValidNodeWebStorageSQLiteSHM rejected genuine 2nd-update -shm")
+		}
+
+		// Negative WAL mutations must fail.
+		badMagic := append([]byte(nil), walBytes...)
+		badMagic[0] ^= 0xff
+		if ok, _ := IsValidNodeWebStorageSQLiteWithWAL(dbBytes, badMagic); ok {
+			t.Fatal("accepted WAL with corrupt magic")
+		}
+		badTrail := append(append([]byte(nil), walBytes...), 0x00)
+		if ok, _ := IsValidNodeWebStorageSQLiteWithWAL(dbBytes, badTrail); ok {
+			t.Fatal("accepted WAL with unaligned trailing byte")
+		}
+		badFrame0 := append([]byte(nil), walBytes...)
+		badFrame0[32+24] ^= 0x01
+		if ok, _ := IsValidNodeWebStorageSQLiteWithWAL(dbBytes, badFrame0); ok {
+			t.Fatal("accepted WAL with corrupt frame 0 checksum")
+		}
+
+		// Negative SHM mutations must fail.
+		badShmHdr := append([]byte(nil), shmBytes...)
+		badShmHdr[10] ^= 0x01
+		if IsValidNodeWebStorageSQLiteSHM(badShmHdr, ps, walBytes) {
+			t.Fatal("accepted SHM with mismatched header copies")
+		}
+		badShmSalt := append([]byte(nil), shmBytes...)
+		badShmSalt[32] ^= 0x01
+		c0, c1 := sqliteWALChecksum(badShmSalt[0:40], false, 0, 0)
+		binary.LittleEndian.PutUint32(badShmSalt[40:44], c0)
+		binary.LittleEndian.PutUint32(badShmSalt[44:48], c1)
+		copy(badShmSalt[48:96], badShmSalt[0:48])
+		if IsValidNodeWebStorageSQLiteSHM(badShmSalt, ps, walBytes) {
+			t.Fatal("accepted SHM whose salt differs from WAL salt")
+		}
+		if IsValidNodeWebStorageSQLiteSHM(shmBytes[:32767], ps, walBytes) {
+			t.Fatal("accepted non-32KiB-multiple SHM")
+		}
+
+		// Synthetic mxFrame=0, szPage=0 SHM (post-checkpoint empty WAL state) -> valid!
+		emptyShm := make([]byte, 32768)
+		binary.LittleEndian.PutUint32(emptyShm[0:4], 3007000)
+		emptyShm[12] = 1
+		ec0, ec1 := sqliteWALChecksum(emptyShm[0:40], false, 0, 0)
+		binary.LittleEndian.PutUint32(emptyShm[40:44], ec0)
+		binary.LittleEndian.PutUint32(emptyShm[44:48], ec1)
+		copy(emptyShm[48:96], emptyShm[0:48])
+		if !IsValidNodeWebStorageSQLiteSHM(emptyShm, ps, nil) {
+			t.Fatal("rejected valid mxFrame=0, szPage=0 SHM")
+		}
+
+		// Smuggle CREATE TABLE keyframes(id INTEGER) into WAL while keeping main DB unchanged!
+		taintedDir := t.TempDir()
+		taintedPath := filepath.Join(taintedDir, "ls.sqlite")
+		if err := os.WriteFile(taintedPath, origDB, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		smuggleJS := fmt.Sprintf(`const {DatabaseSync} = require('node:sqlite'); const db = new DatabaseSync(%q); db.exec('PRAGMA journal_mode=WAL; CREATE TABLE keyframes(id INTEGER); INSERT INTO keyframes VALUES (1);'); process.exit(0);`, taintedPath)
+		if out, err := exec.Command(hostNode, "-e", smuggleJS).CombinedOutput(); err != nil {
+			t.Fatalf("node:sqlite WAL smuggle failed: %v (%s)", err, string(out))
+		}
+		taintedDB, err := os.ReadFile(taintedPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		taintedWAL, err := os.ReadFile(taintedPath + "-wal")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ok, _ := IsValidNodeWebStorageSQLiteWithWAL(taintedDB, taintedWAL); ok {
+			t.Fatal("IsValidNodeWebStorageSQLiteWithWAL accepted DB+WAL containing smuggled keyframes table")
+		}
+
+		// Real PRAGMA wal_checkpoint(TRUNCATE) leaving 0-byte -wal and mxFrame=0 -shm -> valid!
+		truncDir := t.TempDir()
+		truncPath := filepath.Join(truncDir, "ls.sqlite")
+		if out, err := exec.Command(hostNode, "--experimental-webstorage", "--localstorage-file="+truncPath, "-e", `localStorage.setItem("a","1"); process.exit(0)`).CombinedOutput(); err != nil {
+			t.Fatalf("trunc localStorage setup failed: %v (%s)", err, string(out))
+		}
+		truncJS := fmt.Sprintf(`const {DatabaseSync} = require('node:sqlite'); const db = new DatabaseSync(%q); db.exec('PRAGMA wal_checkpoint(TRUNCATE);'); process.exit(0);`, truncPath)
+		if out, err := exec.Command(hostNode, "-e", truncJS).CombinedOutput(); err != nil {
+			t.Fatalf("wal_checkpoint(TRUNCATE) failed: %v (%s)", err, string(out))
+		}
+		truncDB, err := os.ReadFile(truncPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		truncWAL, err := os.ReadFile(truncPath + "-wal")
+		if err != nil {
+			t.Fatal(err)
+		}
+		truncSHM, err := os.ReadFile(truncPath + "-shm")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ok, ps = IsValidNodeWebStorageSQLiteWithWAL(truncDB, truncWAL)
+		if !ok || ps != 4096 {
+			t.Fatalf("IsValidNodeWebStorageSQLiteWithWAL(truncated WAL) = (%v, %d), want (true, 4096)", ok, ps)
+		}
+		if !IsValidNodeWebStorageSQLiteSHM(truncSHM, ps, truncWAL) {
+			t.Fatal("IsValidNodeWebStorageSQLiteSHM rejected real wal_checkpoint(TRUNCATE) -shm")
+		}
+	})
+
+	t.Run("IsValidNodeWebStorageSQLiteJournal validates TRUNCATE, hot, PERSIST, pre-sync DELETE, and rejects forged", func(t *testing.T) {
+		// Empty TRUNCATE journal.
+		if !IsValidNodeWebStorageSQLiteJournal(nil, 4096) || !IsValidNodeWebStorageSQLiteJournal([]byte{}, 4096) {
+			t.Fatal("rejected 0-byte TRUNCATE rollback journal")
+		}
+		// Valid hot journal header.
+		hot := make([]byte, 512)
+		copy(hot[:8], []byte{0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7})
+		binary.BigEndian.PutUint32(hot[20:24], 512)
+		binary.BigEndian.PutUint32(hot[24:28], 4096)
+		if !IsValidNodeWebStorageSQLiteJournal(hot, 4096) {
+			t.Fatal("rejected valid hot rollback journal")
+		}
+		if IsValidNodeWebStorageSQLiteJournal(hot, 8192) {
+			t.Fatal("accepted hot rollback journal with mismatched pageSize")
+		}
+		// PERSIST all-zero header (>= 512 bytes).
+		persist := make([]byte, 512)
+		if !IsValidNodeWebStorageSQLiteJournal(persist, 4096) {
+			t.Fatal("rejected valid PERSIST zeroed rollback journal")
+		}
+		// Pre-sync DELETE zero-magic header with valid sectorSize and pageSize.
+		presync := make([]byte, 512)
+		binary.BigEndian.PutUint32(presync[20:24], 4096)
+		binary.BigEndian.PutUint32(presync[24:28], 4096)
+		if !IsValidNodeWebStorageSQLiteJournal(presync, 4096) {
+			t.Fatal("rejected valid pre-sync DELETE rollback journal")
+		}
+		// Invalid journals.
+		if IsValidNodeWebStorageSQLiteJournal([]byte(`{"frame":2,"rain":0.8}`), 4096) {
+			t.Fatal("accepted scene JSON as rollback journal")
+		}
+		if IsValidNodeWebStorageSQLiteJournal(make([]byte, 28), 4096) {
+			t.Fatal("accepted 28-byte all-zero journal (< 512 bytes)")
+		}
+		badSector := append([]byte(nil), hot...)
+		binary.BigEndian.PutUint32(badSector[20:24], 777)
+		if IsValidNodeWebStorageSQLiteJournal(badSector, 4096) {
+			t.Fatal("accepted hot journal with non-power-of-2 sectorSize")
+		}
+	})
+}

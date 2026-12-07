@@ -298,8 +298,16 @@ var (
 	maxNodeDiagnosticBytesCheck int64 = harness.MaxNodeDiagnosticBytes
 )
 
-func isKnownQwenSensitiveBasename(base string) bool {
-	switch base {
+// isKnownQwenConfigRelPath reports whether rel names a known Qwen config filename inside a
+// Qwen-specific hidden config directory (`.qwen`, `.qwen-*`, or `.qwen_*`). Root-level files
+// such as `settings.json` and ordinary scene directories such as `assets/settings.json` or
+// `config/settings.json` never match.
+func isKnownQwenConfigRelPath(rel string) bool {
+	idx := strings.LastIndexByte(rel, '/')
+	if idx <= 0 {
+		return false
+	}
+	switch rel[idx+1:] {
 	case "settings.json",
 		"oauth_creds.json",
 		"mcp-oauth-tokens.json",
@@ -307,22 +315,160 @@ func isKnownQwenSensitiveBasename(base string) bool {
 		"google_accounts.json",
 		"installation_id",
 		".env":
-		return true
 	default:
 		return false
+	}
+	for _, seg := range strings.Split(rel[:idx], "/") {
+		if seg == ".qwen" || strings.HasPrefix(seg, ".qwen-") || strings.HasPrefix(seg, ".qwen_") {
+			return true
+		}
+	}
+	return false
+}
+
+// readRegularFileBoundedInRoot nonblockingly opens name inside cur (refusing symlinks and
+// FIFOs), verifies regular-file + inode identity against st, and returns its contents when
+// size is within [0, maxBytes].
+func readRegularFileBoundedInRoot(cur *os.Root, name string, st os.FileInfo, maxBytes int64) ([]byte, bool) {
+	if cur == nil || name == "" || st == nil || st.Mode()&os.ModeSymlink != 0 || !st.Mode().IsRegular() || st.Size() < 0 || st.Size() > maxBytes {
+		return nil, false
+	}
+	f, fst, _, err := tasks.OpenRegularFileNonBlockInRoot(cur, name)
+	if err != nil {
+		return nil, false
+	}
+	defer f.Close()
+	if !fst.Mode().IsRegular() || !os.SameFile(st, fst) || fst.Size() < 0 || fst.Size() > maxBytes {
+		return nil, false
+	}
+	lr := &io.LimitedReader{R: f, N: maxBytes + 1}
+	data, err := io.ReadAll(lr)
+	if err != nil || lr.N <= 0 || int64(len(data)) > maxBytes {
+		return nil, false
+	}
+	return data, true
+}
+
+// validateNodeWebStorageDBInRoot reads dbName (and sibling dbName+"-wal" when present)
+// nonblockingly inside cur and validates the effective DB+WAL schema against Node v22 Web Storage.
+func validateNodeWebStorageDBInRoot(cur *os.Root, dbName string, dbSt os.FileInfo) (bool, uint32, []byte) {
+	dbData, ok := readRegularFileBoundedInRoot(cur, dbName, dbSt, maxNodeDiagnosticBytesCheck)
+	if !ok {
+		return false, 0, nil
+	}
+	var walData []byte
+	walSt, err := cur.Lstat(dbName + "-wal")
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return false, 0, nil
+		}
+	} else {
+		walData, ok = readRegularFileBoundedInRoot(cur, dbName+"-wal", walSt, maxNodeDiagnosticBytesCheck)
+		if !ok {
+			return false, 0, nil
+		}
+	}
+	valid, pageSize := harness.IsValidNodeWebStorageSQLiteWithWAL(dbData, walData)
+	if !valid {
+		return false, 0, nil
+	}
+	return true, pageSize, walData
+}
+
+// classifySQLiteCompanionInRoot validates SQLite `-wal`, `-shm`, and `-journal` companion
+// files strictly in the context of their sibling verified Node Web Storage database inside cur.
+func classifySQLiteCompanionInRoot(cur *os.Root, relDir, name string, st os.FileInfo) diagnosticArtifactStatus {
+	if cur == nil || st == nil || st.Mode()&os.ModeSymlink != 0 || !st.Mode().IsRegular() {
+		return diagnosticNo
+	}
+	var suffix string
+	switch {
+	case strings.HasSuffix(name, "-wal"):
+		suffix = "-wal"
+	case strings.HasSuffix(name, "-shm"):
+		suffix = "-shm"
+	case strings.HasSuffix(name, "-journal"):
+		suffix = "-journal"
+	default:
+		return diagnosticNo
+	}
+	base := strings.TrimSuffix(name, suffix)
+	if base == "" || isSceneSourceOrAssetExt(base) {
+		return diagnosticNo
+	}
+	baseRel := base
+	if relDir != "" {
+		baseRel = relDir + "/" + base
+	}
+	if runstore.IsProtectedCoreStarterPath(baseRel) {
+		return diagnosticNo
+	}
+	baseSt, err := cur.Lstat(base)
+	if err != nil || baseSt.Mode()&os.ModeSymlink != 0 || !baseSt.Mode().IsRegular() {
+		return diagnosticNo
+	}
+	switch suffix {
+	case "-wal":
+		dbData, ok := readRegularFileBoundedInRoot(cur, base, baseSt, maxNodeDiagnosticBytesCheck)
+		if !ok {
+			return diagnosticNo
+		}
+		walData, ok := readRegularFileBoundedInRoot(cur, name, st, maxNodeDiagnosticBytesCheck)
+		if !ok {
+			return diagnosticNo
+		}
+		if valid, _ := harness.IsValidNodeWebStorageSQLiteWithWAL(dbData, walData); valid {
+			return diagnosticMatch
+		}
+		return diagnosticNo
+	case "-shm":
+		valid, pageSize, walData := validateNodeWebStorageDBInRoot(cur, base, baseSt)
+		if !valid {
+			return diagnosticNo
+		}
+		shmData, ok := readRegularFileBoundedInRoot(cur, name, st, maxNodeDiagnosticBytesCheck)
+		if !ok {
+			return diagnosticNo
+		}
+		if harness.IsValidNodeWebStorageSQLiteSHM(shmData, pageSize, walData) {
+			return diagnosticMatch
+		}
+		return diagnosticNo
+	case "-journal":
+		valid, pageSize, _ := validateNodeWebStorageDBInRoot(cur, base, baseSt)
+		if !valid {
+			return diagnosticNo
+		}
+		journalData, ok := readRegularFileBoundedInRoot(cur, name, st, maxNodeDiagnosticBytesCheck)
+		if !ok {
+			return diagnosticNo
+		}
+		if harness.IsValidNodeWebStorageSQLiteJournal(journalData, pageSize) {
+			return diagnosticMatch
+		}
+		return diagnosticNo
+	default:
+		return diagnosticNo
 	}
 }
 
 // classifyNodeDiagnosticArtifactInRoot safely opens a regular non-symlink file inside cur
 // using a nonblocking no-follow open, re-validates regular-file + inode identity to prevent
-// TOCTOU swaps, peeks the first 64 bytes to classify a V8 `--prof` / `--log-*` log header
+// TOCTOU swaps, first checks verified Node Web Storage SQLite `-wal`/`-shm`/`-journal`
+// companions, then peeks the first 64 bytes to classify a V8 `--prof` / `--log-*` log header
 // (`v8-version,`, streaming up to maxV8ProfileLogBytesCheck = 512 MiB in O(1) memory), a
-// Node Web Storage SQLite database (`SQLite format 3\x00`, bounded to 32 MiB), or a JSON
-// object prefix (bounded to 32 MiB), and returns diagnosticMatch, diagnosticOversized (when
-// a V8 log or diagnostic JSON exceeds its full verification cap yet matches a strict bounded
-// diagnostic prefix), or diagnosticNo.
-func classifyNodeDiagnosticArtifactInRoot(cur *os.Root, name string, st os.FileInfo) diagnosticArtifactStatus {
-	if cur == nil || st == nil || st.Size() <= 2 {
+// Node Web Storage SQLite database (`SQLite format 3\x00`, bounded to 32 MiB, overlaid with
+// sibling `-wal` when present), or a JSON object prefix (bounded to 32 MiB), and returns
+// diagnosticMatch, diagnosticOversized (when a V8 log or diagnostic JSON exceeds its full
+// verification cap yet matches a strict bounded diagnostic prefix), or diagnosticNo.
+func classifyNodeDiagnosticArtifactInRoot(cur *os.Root, relDir, name string, st os.FileInfo) diagnosticArtifactStatus {
+	if cur == nil || st == nil {
+		return diagnosticNo
+	}
+	if classifySQLiteCompanionInRoot(cur, relDir, name, st) == diagnosticMatch {
+		return diagnosticMatch
+	}
+	if st.Size() <= 2 {
 		return diagnosticNo
 	}
 	f, fst, _, err := tasks.OpenRegularFileNonBlockInRoot(cur, name)
@@ -365,24 +511,7 @@ func classifyNodeDiagnosticArtifactInRoot(cur *os.Root, name string, st os.FileI
 	}
 
 	if bytes.HasPrefix(head, []byte("SQLite format 3\x00")) {
-		if fst.Size() > maxNodeDiagnosticBytesCheck {
-			return diagnosticNo
-		}
-		if errors.Is(rerr, io.EOF) || errors.Is(rerr, io.ErrUnexpectedEOF) {
-			if harness.IsValidNodeWebStorageSQLite(head) {
-				return diagnosticMatch
-			}
-			return diagnosticNo
-		}
-		remainingLimit := maxNodeDiagnosticBytesCheck - int64(n) + 1
-		rest, rerr := io.ReadAll(io.LimitReader(f, remainingLimit))
-		if rerr != nil || int64(n+len(rest)) > maxNodeDiagnosticBytesCheck {
-			return diagnosticNo
-		}
-		data := make([]byte, 0, n+len(rest))
-		data = append(data, head...)
-		data = append(data, rest...)
-		if harness.IsValidNodeWebStorageSQLite(data) {
+		if valid, _, _ := validateNodeWebStorageDBInRoot(cur, name, st); valid {
 			return diagnosticMatch
 		}
 		return diagnosticNo
@@ -453,11 +582,17 @@ func classifyNodeDiagnosticArtifactInRoot(cur *os.Root, name string, st os.FileI
 // isNodeDiagnosticArtifactInRoot reports whether name inside cur strictly matches a
 // bounded Node v22 / V8 diagnostic artifact.
 func isNodeDiagnosticArtifactInRoot(cur *os.Root, name string, st os.FileInfo) bool {
-	return classifyNodeDiagnosticArtifactInRoot(cur, name, st) == diagnosticMatch
+	return classifyNodeDiagnosticArtifactInRoot(cur, "", name, st) == diagnosticMatch
 }
 
 func validateNodeDiagnosticKindInRoot(cur *os.Root, name string, st os.FileInfo, kind harness.NodeDiagnosticKind) diagnosticArtifactStatus {
 	if cur == nil || st == nil || st.Size() <= 0 {
+		return diagnosticNo
+	}
+	if kind == harness.NodeDiagLocalStorage {
+		if valid, _, _ := validateNodeWebStorageDBInRoot(cur, name, st); valid {
+			return diagnosticMatch
+		}
 		return diagnosticNo
 	}
 	maxBytes := harness.MaxBytesForNodeDiagnosticKind(kind)
@@ -512,6 +647,14 @@ func matchManifestDiagnosticEntryInRoot(cur *os.Root, name string, st os.FileInf
 	if liveHash, ok := hashRegularFileInRootBounded(cur, name, st, hashLimit); ok {
 		for _, e := range entries {
 			if e.ContentHash == liveHash {
+				if e.Kind == "localstorage" || e.Kind == "" {
+					if _, werr := cur.Lstat(name + "-wal"); !errors.Is(werr, os.ErrNotExist) {
+						if valid, _, _ := validateNodeWebStorageDBInRoot(cur, name, st); valid {
+							return diagnosticMatch
+						}
+						continue
+					}
+				}
 				return diagnosticMatch
 			}
 		}
@@ -620,12 +763,25 @@ func workspaceHasAddedSceneFile(cur *os.Root, relDir string, cfg workspaceScanCo
 		if cfg.hasManifest && !isProtected {
 			pathHash := runstore.HashStarterExcludedRelPath(rel)
 			if cfg.manifestVersion == runstore.StarterExcludedLegacyManifestVersion {
+				if isRegular && len(cfg.manifestDiags) > 0 {
+					if diagEntries := cfg.manifestDiags[pathHash]; len(diagEntries) > 0 {
+						switch matchManifestDiagnosticEntryInRoot(cur, name, st, diagEntries) {
+						case diagnosticMatch:
+							continue
+						case diagnosticOversized:
+							if state.oversizedDiagRel == "" {
+								state.oversizedDiagRel = rel
+							}
+							continue
+						}
+					}
+				}
 				if cfg.manifestHashes[pathHash] {
-					if cfg.legacyExcluded[rel] || isKnownQwenSensitiveBasename(name) {
+					if cfg.legacyExcluded[rel] || isKnownQwenConfigRelPath(rel) {
 						continue
 					}
 					if isRegular && !isSceneSourceOrAssetExt(name) {
-						switch classifyNodeDiagnosticArtifactInRoot(cur, name, st) {
+						switch classifyNodeDiagnosticArtifactInRoot(cur, relDir, name, st) {
 						case diagnosticMatch:
 							continue
 						case diagnosticOversized:
@@ -662,7 +818,7 @@ func workspaceHasAddedSceneFile(cur *os.Root, relDir string, cfg workspaceScanCo
 			continue
 		}
 		if isRegular && !isProtected && !isSceneSourceOrAssetExt(name) {
-			switch classifyNodeDiagnosticArtifactInRoot(cur, name, st) {
+			switch classifyNodeDiagnosticArtifactInRoot(cur, relDir, name, st) {
 			case diagnosticMatch:
 				continue
 			case diagnosticOversized:

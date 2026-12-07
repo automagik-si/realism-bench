@@ -11891,3 +11891,93 @@ func TestFix54RunnerLogICAttributionWebStorageAndContentBoundDiagnostics(t *test
 		}
 	})
 }
+
+func TestFix56RunnerWebStorageWALVerification(t *testing.T) {
+	hostNode, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed")
+	}
+
+	t.Run("brand-new process.exit(0) WebStorage DB+WAL is verified and recorded while keyframes-tainted WAL is rejected", func(t *testing.T) {
+		// 1. Brand-new 4 KiB DB + WAL from process.exit(0) -> verified & recorded!
+		brandDir := t.TempDir()
+		brandDB := filepath.Join(brandDir, "ls.sqlite")
+		if out, err := exec.Command(hostNode, "--experimental-webstorage", "--localstorage-file="+brandDB, "-e", `localStorage.getItem("x"); process.exit(0)`).CombinedOutput(); err != nil {
+			t.Skipf("node --experimental-webstorage unavailable: %v (%s)", err, string(out))
+		}
+		brandDBBytes, err := os.ReadFile(brandDB)
+		if err != nil {
+			t.Fatal(err)
+		}
+		brandRoot, err := os.OpenRoot(brandDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer brandRoot.Close()
+		brandSt, err := brandRoot.Lstat("ls.sqlite")
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotHash, valid := verifyDiagnosticLeafHashInRoot(brandRoot, "ls.sqlite", brandSt, harness.NodeDiagLocalStorage)
+		wantSum := sha256.Sum256(brandDBBytes)
+		wantHash := "sha256:" + hex.EncodeToString(wantSum[:])
+		if !valid || gotHash != wantHash {
+			t.Fatalf("verifyDiagnosticLeafHashInRoot(brand-new DB+WAL) = (%q, %v), want (%q, true)", gotHash, valid, wantHash)
+		}
+
+		// 2. Smuggled keyframes table in -wal while main DB has clean WebStorage schema -> rejected!
+		taintedDir := t.TempDir()
+		taintedDB := filepath.Join(taintedDir, "ls.sqlite")
+		if out, err := exec.Command(hostNode, "--experimental-webstorage", "--localstorage-file="+taintedDB, "-e", `localStorage.setItem("k","v1")`).CombinedOutput(); err != nil {
+			t.Fatalf("taintedDB setup failed: %v (%s)", err, string(out))
+		}
+		smuggleJS := fmt.Sprintf(`const {DatabaseSync} = require('node:sqlite'); const db = new DatabaseSync(%q); db.exec('PRAGMA journal_mode=WAL; CREATE TABLE keyframes(id INTEGER);'); process.exit(0);`, taintedDB)
+		if out, err := exec.Command(hostNode, "-e", smuggleJS).CombinedOutput(); err != nil {
+			t.Fatalf("node:sqlite WAL smuggle failed: %v (%s)", err, string(out))
+		}
+		taintedRoot, err := os.OpenRoot(taintedDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer taintedRoot.Close()
+		taintedSt, err := taintedRoot.Lstat("ls.sqlite")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if h, ok := verifyDiagnosticLeafHashInRoot(taintedRoot, "ls.sqlite", taintedSt, harness.NodeDiagLocalStorage); ok {
+			t.Fatalf("verifyDiagnosticLeafHashInRoot(keyframes-tainted DB+WAL) = (%q, true), want rejection", h)
+		}
+
+		// 3. FIFO at ls.sqlite-wal -> nonblocking rejection!
+		fifoDir := t.TempDir()
+		fifoDB := filepath.Join(fifoDir, "ls.sqlite")
+		if out, err := exec.Command(hostNode, "--experimental-webstorage", "--localstorage-file="+fifoDB, "-e", `localStorage.setItem("k","v1")`).CombinedOutput(); err != nil {
+			t.Fatalf("fifoDB setup failed: %v (%s)", err, string(out))
+		}
+		if err := unix.Mkfifo(fifoDB+"-wal", 0o600); err != nil {
+			t.Fatal(err)
+		}
+		fifoRoot, err := os.OpenRoot(fifoDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer fifoRoot.Close()
+		fifoSt, err := fifoRoot.Lstat("ls.sqlite")
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan bool, 1)
+		go func() {
+			_, ok := verifyDiagnosticLeafHashInRoot(fifoRoot, "ls.sqlite", fifoSt, harness.NodeDiagLocalStorage)
+			done <- ok
+		}()
+		select {
+		case ok := <-done:
+			if ok {
+				t.Fatal("verifyDiagnosticLeafHashInRoot(FIFO -wal) = true, want false")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("verifyDiagnosticLeafHashInRoot blocked on FIFO -wal")
+		}
+	})
+}
