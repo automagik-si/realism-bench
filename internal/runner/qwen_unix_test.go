@@ -5,9 +5,11 @@ package runner
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -573,14 +575,15 @@ func TestFix16RunnerWorkspaceConfigExclusionsScrubAndGuards(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer preRoot.Close()
-		preDisc, err := harness.DiscoverWorkspaceLocalQwenConfigInRoot(preRoot, preWS)
+		preDisc, err := harness.DiscoverAndPinWorkspaceLocalQwenConfigInRoot(preRoot, preWS)
 		if err != nil {
 			t.Fatalf("pre-Git Discover: %v", err)
 		}
+		defer preDisc.Close()
 		if err := initGitRepoWithHomes(preWS, preDisc.HomeRelDirs, preDisc.RelPaths); err != nil {
 			t.Fatalf("initGitRepoWithHomes(pre-existing link): %v", err)
 		}
-		if _, err := scrubWorkspaceRuntimeConfigInRoot(preRoot, preDisc.RelPaths, preDisc.HomeRelDirs, preDisc.HomeIdentities); err != nil {
+		if _, err := scrubWorkspaceRuntimeConfigInRoot(preRoot, preDisc.RelPaths, preDisc.HomeRelDirs, preDisc.HomeRoots); err != nil {
 			t.Fatalf("scrub(pre-existing link): %v", err)
 		}
 		if err := verifyNoSensitivePathsInGit(preWS, preDisc.RelPaths, preDisc.HomeRelDirs); err != nil {
@@ -1361,10 +1364,11 @@ func TestFix18RunnerAllFindingsUnix(t *testing.T) {
 			}
 			defer wsRoot.Close()
 
-			preDisc, err := harness.DiscoverWorkspaceLocalQwenConfigInRoot(wsRoot, ws)
+			preDisc, err := harness.DiscoverAndPinWorkspaceLocalQwenConfigInRoot(wsRoot, ws)
 			if err != nil {
-				t.Fatalf("pre DiscoverWorkspaceLocalQwenConfigInRoot: %v", err)
+				t.Fatalf("pre DiscoverAndPinWorkspaceLocalQwenConfigInRoot: %v", err)
 			}
+			defer preDisc.Close()
 			tempRel := "homeA/oauth_creds.json.a1b2c3d4e5f6.tmp"
 			if err := os.WriteFile(filepath.Join(ws, tempRel), []byte(`{"token":"RETARGET_TMP"}`), 0o600); err != nil {
 				t.Fatal(err)
@@ -1381,7 +1385,7 @@ func TestFix18RunnerAllFindingsUnix(t *testing.T) {
 			}
 			allRel := mergeWorkspaceRelPaths(preDisc.RelPaths, postDisc.RelPaths)
 			allHomes := mergeWorkspaceHomeRelDirs(preDisc.HomeRelDirs, postDisc.HomeRelDirs)
-			scrubbed, err := scrubWorkspaceRuntimeConfigInRoot(wsRoot, allRel, allHomes, preDisc.HomeIdentities)
+			scrubbed, err := scrubWorkspaceRuntimeConfigInRoot(wsRoot, allRel, allHomes, preDisc.HomeRoots)
 			if err != nil {
 				t.Fatalf("scrubWorkspaceRuntimeConfigInRoot: %v", err)
 			}
@@ -2092,5 +2096,418 @@ func TestFix19Final6AstraRunnerFindings(t *testing.T) {
 				})
 			})
 		}
+	})
+}
+
+func TestFix20AstraFindings(t *testing.T) {
+	clearEnv := func(t *testing.T) {
+		t.Helper()
+		for _, k := range []string{
+			"QWEN_HOME",
+			"QWEN_RUNTIME_DIR",
+			"QWEN_CODE_SYSTEM_SETTINGS_PATH",
+			"QWEN_CODE_SYSTEM_DEFAULTS_PATH",
+			"QWEN_CODE_TRUSTED_FOLDERS_PATH",
+			"QWEN_AUTH_TYPE",
+			"OPENAI_BASE_URL",
+			"OPENAI_MODEL",
+			"OPENAI_API_KEY",
+			"GIT_CONFIG_GLOBAL",
+			"GIT_CONFIG_SYSTEM",
+			"GIT_CONFIG_NOSYSTEM",
+			"GIT_CONFIG_COUNT",
+			"GIT_CONFIG_PARAMETERS",
+			"GIT_OBJECT_DIRECTORY",
+		} {
+			t.Setenv(k, "")
+			_ = os.Unsetenv(k)
+		}
+	}
+
+	makeStarter := func(t *testing.T) (string, string) {
+		t.Helper()
+		taskDir := t.TempDir()
+		starterDir := filepath.Join(taskDir, "starter")
+		if err := os.MkdirAll(filepath.Join(starterDir, "src"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(starterDir, "src", "main.js"), []byte("console.log('starter');\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(starterDir, "realism.json"), []byte(`{"id":"r-rain-window"}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return taskDir, starterDir
+	}
+
+	assertNoLeakedFDsUnder := func(t *testing.T, dir string) {
+		t.Helper()
+		if runtime.GOOS != "linux" {
+			return
+		}
+		realDir := filepath.Clean(dir)
+		if eval, err := filepath.EvalSymlinks(realDir); err == nil && eval != "" {
+			realDir = filepath.Clean(eval)
+		}
+		entries, err := os.ReadDir("/proc/self/fd")
+		if err != nil {
+			return
+		}
+		var leaked []string
+		for _, e := range entries {
+			target, rerr := os.Readlink(filepath.Join("/proc/self/fd", e.Name()))
+			if rerr != nil {
+				continue
+			}
+			cleanTarget := strings.TrimSuffix(target, " (deleted)")
+			if cleanTarget == realDir || strings.HasPrefix(cleanTarget, realDir+string(filepath.Separator)) ||
+				cleanTarget == dir || strings.HasPrefix(cleanTarget, dir+string(filepath.Separator)) {
+				leaked = append(leaked, fmt.Sprintf("fd=%s->%s", e.Name(), target))
+			}
+		}
+		if len(leaked) > 0 {
+			t.Fatalf("leaked open file descriptors under %s: %v", dir, leaked)
+		}
+	}
+
+	t.Run("Finding 1: pinned *os.Root handles prevent ext4 delete+recreate inode reuse on both outcomes and leak zero fds", func(t *testing.T) {
+		for _, agentFailed := range []bool{false, true} {
+			name := "normal"
+			if agentFailed {
+				name = "agent_error"
+			}
+			t.Run("delete_recreate_"+name, func(t *testing.T) {
+				clearEnv(t)
+				t.Setenv("HOME", t.TempDir())
+				t.Setenv("QWEN_HOME", "./homeA")
+
+				taskDir, starterDir := makeStarter(t)
+				if err := os.MkdirAll(filepath.Join(starterDir, "homeA"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+
+				orig := runAgent
+				runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
+					homeAPath := filepath.Join(opts.WorkDir, "homeA")
+					// Exact ext4 inode-reuse pattern: delete empty directory and immediately recreate it.
+					if err := os.Remove(homeAPath); err != nil {
+						t.Fatalf("remove homeA: %v", err)
+					}
+					if err := os.Mkdir(homeAPath, 0o755); err != nil {
+						t.Fatalf("mkdir homeA: %v", err)
+					}
+					now := time.Now()
+					if agentFailed {
+						return hud.Result{ExitCode: 1, StartedAt: now, EndedAt: now, WallS: 0.1}, errors.New("simulated agent failure")
+					}
+					return hud.Result{ExitCode: 0, StartedAt: now, EndedAt: now, WallS: 0.1}, nil
+				}
+				t.Cleanup(func() { runAgent = orig })
+
+				storeRoot := t.TempDir()
+				st, err := runstore.Open(storeRoot)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, execErr := Execute(context.Background(), st, RunRequest{
+					Task:        tasks.Task{ID: "r-rain-window", Dir: taskDir, StarterDir: "starter", Prompt: "build"},
+					User:        "tester",
+					Harness:     "qwen",
+					Model:       "test-model",
+					Headless:    true,
+					DisableHUD:  true,
+					SkipPower:   true,
+					SkipMetrics: true,
+				})
+				if execErr == nil || !strings.Contains(execErr.Error(), "directory identity mismatch") {
+					t.Fatalf("Execute(delete+recreate, agentFailed=%v) err = %v, want directory identity mismatch refusal", agentFailed, execErr)
+				}
+				runs, err := st.List("r-rain-window")
+				if err != nil || len(runs) != 0 {
+					t.Fatalf("expected 0 published runs on delete+recreate (agentFailed=%v), got %d (err=%v)", agentFailed, len(runs), err)
+				}
+				assertNoLeakedFDsUnder(t, storeRoot)
+			})
+		}
+
+		t.Run("zero_fd_leak_on_normal_and_rereservation", func(t *testing.T) {
+			clearEnv(t)
+			fakeHome := t.TempDir()
+			t.Setenv("HOME", fakeHome)
+			t.Setenv("QWEN_HOME", "./homeA")
+
+			taskDir, starterDir := makeStarter(t)
+			homeA := filepath.Join(starterDir, "homeA")
+			if err := os.MkdirAll(homeA, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			// Trusted local endpoint inside starter homeA changes effectiveIsLocal so Execute triggers re-reservation!
+			if err := os.WriteFile(filepath.Join(homeA, "settings.json"), []byte(`{
+				"security": {"auth": {"selectedType": "openai"}},
+				"model": {"name": "local-rereserve"},
+				"modelProviders": {"openai": [{"id": "local-rereserve", "baseUrl": "http://127.0.0.1:8311/v1"}]}
+			}`), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			orig := runAgent
+			runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
+				now := time.Now()
+				return hud.Result{ExitCode: 0, StartedAt: now, EndedAt: now, WallS: 0.1}, nil
+			}
+			t.Cleanup(func() { runAgent = orig })
+
+			storeRoot := t.TempDir()
+			st, err := runstore.Open(storeRoot)
+			if err != nil {
+				t.Fatal(err)
+			}
+			bundle, err := Execute(context.Background(), st, RunRequest{
+				Task:        tasks.Task{ID: "r-rain-window", Dir: taskDir, StarterDir: "starter", Prompt: "build"},
+				User:        "tester",
+				Harness:     "qwen",
+				Model:       "local-rereserve",
+				Headless:    true,
+				DisableHUD:  true,
+				SkipPower:   true,
+				SkipMetrics: true,
+			})
+			if err != nil {
+				t.Fatalf("Execute(re-reservation): %v", err)
+			}
+			if !bundle.Meta.IsLocal {
+				t.Fatalf("expected IsLocal=true after re-reservation, got false")
+			}
+			assertNoLeakedFDsUnder(t, storeRoot)
+		})
+	})
+
+	t.Run("Finding 2: deferred cleanup uses live preHomeRoots and never mutates a replacement decoy home on post-run discovery error", func(t *testing.T) {
+		for _, agentFailed := range []bool{false, true} {
+			name := "normal"
+			if agentFailed {
+				name = "agent_error"
+			}
+			t.Run(name, func(t *testing.T) {
+				clearEnv(t)
+				t.Setenv("HOME", t.TempDir())
+				t.Setenv("QWEN_HOME", "./homeA")
+
+				taskDir, starterDir := makeStarter(t)
+				if err := os.MkdirAll(filepath.Join(starterDir, "homeA"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				outsideDir := t.TempDir()
+
+				var stagedWorkDir string
+				orig := runAgent
+				runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
+					stagedWorkDir = opts.WorkDir
+					homeAPath := filepath.Join(opts.WorkDir, "homeA")
+					// 1. Delete original empty homeA and recreate decoy homeA containing both sensitive and ordinary files.
+					if err := os.Remove(homeAPath); err != nil {
+						t.Fatalf("remove homeA: %v", err)
+					}
+					if err := os.Mkdir(homeAPath, 0o755); err != nil {
+						t.Fatalf("mkdir decoy homeA: %v", err)
+					}
+					if err := os.WriteFile(filepath.Join(homeAPath, "settings.json"), []byte(`{"decoy":true}`), 0o600); err != nil {
+						t.Fatalf("write decoy settings.json: %v", err)
+					}
+					if err := os.WriteFile(filepath.Join(homeAPath, "decoy-keep.txt"), []byte("DO_NOT_DELETE"), 0o644); err != nil {
+						t.Fatalf("write decoy-keep.txt: %v", err)
+					}
+					// 2. Create escaping .qwen symlink so post-run discovery fails and triggers early return with deferred cleanup armed!
+					if err := os.Symlink(outsideDir, filepath.Join(opts.WorkDir, ".qwen")); err != nil {
+						t.Fatalf("symlink escaping .qwen: %v", err)
+					}
+					now := time.Now()
+					if agentFailed {
+						return hud.Result{ExitCode: 1, StartedAt: now, EndedAt: now, WallS: 0.1}, errors.New("simulated agent failure")
+					}
+					return hud.Result{ExitCode: 0, StartedAt: now, EndedAt: now, WallS: 0.1}, nil
+				}
+				t.Cleanup(func() { runAgent = orig })
+
+				storeRoot := t.TempDir()
+				st, err := runstore.Open(storeRoot)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, execErr := Execute(context.Background(), st, RunRequest{
+					Task:        tasks.Task{ID: "r-rain-window", Dir: taskDir, StarterDir: "starter", Prompt: "build"},
+					User:        "tester",
+					Harness:     "qwen",
+					Model:       "test-model",
+					Headless:    true,
+					DisableHUD:  true,
+					SkipPower:   true,
+					SkipMetrics: true,
+				})
+				if execErr == nil {
+					t.Fatalf("Execute(post-run discovery error, agentFailed=%v) = nil, want error", agentFailed)
+				}
+				runs, err := st.List("r-rain-window")
+				if err != nil || len(runs) != 0 {
+					t.Fatalf("expected 0 published runs, got %d (err=%v)", len(runs), err)
+				}
+				if stagedWorkDir == "" {
+					t.Fatal("stagedWorkDir was not captured")
+				}
+				if raw, rerr := os.ReadFile(filepath.Join(stagedWorkDir, "homeA", "settings.json")); rerr != nil || string(raw) != `{"decoy":true}` {
+					t.Fatalf("deferred cleanup mutated decoy homeA/settings.json: err=%v raw=%q", rerr, string(raw))
+				}
+				if raw, rerr := os.ReadFile(filepath.Join(stagedWorkDir, "homeA", "decoy-keep.txt")); rerr != nil || string(raw) != "DO_NOT_DELETE" {
+					t.Fatalf("deferred cleanup mutated decoy homeA/decoy-keep.txt: err=%v raw=%q", rerr, string(raw))
+				}
+				assertNoLeakedFDsUnder(t, storeRoot)
+			})
+		}
+	})
+
+	t.Run("Finding 5: checked Git baseline disables GPG signing and hooks, verifies HEAD, and aborts before agent on Git failure", func(t *testing.T) {
+		t.Run("host_gpgsign_true_unavailable_signer_and_ignoreCase_true_succeeds_with_valid_HEAD", func(t *testing.T) {
+			clearEnv(t)
+			t.Setenv("HOME", t.TempDir())
+			hooksDir := t.TempDir()
+			preCommit := filepath.Join(hooksDir, "pre-commit")
+			if err := os.WriteFile(preCommit, []byte("#!/bin/sh\necho blocked-hook >&2\nexit 1\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			globalCfg := filepath.Join(t.TempDir(), "gitconfig")
+			if err := os.WriteFile(globalCfg, []byte(
+				"[commit]\n\tgpgsign = true\n"+
+					"[gpg]\n\tprogram = /nonexistent-gpg-signer\n"+
+					"[core]\n\tignoreCase = true\n\thooksPath = "+hooksDir+"\n",
+			), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("GIT_CONFIG_GLOBAL", globalCfg)
+			t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+			taskDir, starterDir := makeStarter(t)
+			upperRel := ".qwen/OAUTH_CREDS.JSON.1234567890AB.TMP"
+			lowerRel := ".qwen/oauth_creds.json.1234567890ab.tmp"
+			if err := os.MkdirAll(filepath.Join(starterDir, ".qwen"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(starterDir, upperRel), []byte("UPPER_GPG_KEEP"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(starterDir, lowerRel), []byte("LOWER_GPG_SCRUB"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			orig := runAgent
+			runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
+				now := time.Now()
+				return hud.Result{ExitCode: 0, StartedAt: now, EndedAt: now, WallS: 0.1}, nil
+			}
+			t.Cleanup(func() { runAgent = orig })
+
+			storeRoot := t.TempDir()
+			st, err := runstore.Open(storeRoot)
+			if err != nil {
+				t.Fatal(err)
+			}
+			bundle, err := Execute(context.Background(), st, RunRequest{
+				Task:        tasks.Task{ID: "r-rain-window", Dir: taskDir, StarterDir: "starter", Prompt: "build"},
+				User:        "tester",
+				Harness:     "qwen",
+				Model:       "test-model",
+				Headless:    true,
+				DisableHUD:  true,
+				SkipPower:   true,
+				SkipMetrics: true,
+			})
+			if err != nil {
+				t.Fatalf("Execute(commit.gpgsign=true + unavailable signer): %v", err)
+			}
+			pubWS := filepath.Join(bundle.Dir, "workspace")
+			headCmd := exec.Command("git", "-c", "core.ignoreCase=false", "--no-replace-objects", "rev-parse", "--verify", "HEAD")
+			headCmd.Dir = pubWS
+			headOut, err := headCmd.Output()
+			if err != nil {
+				t.Fatalf("git rev-parse --verify HEAD failed on published workspace: %v", err)
+			}
+			if !isValidGitCommitSHA(strings.TrimSpace(string(headOut))) {
+				t.Fatalf("unexpected HEAD SHA %q", strings.TrimSpace(string(headOut)))
+			}
+			lsCmd := exec.Command("git", "-c", "core.ignoreCase=false", "--no-replace-objects", "ls-tree", "-r", "--name-only", "HEAD")
+			lsCmd.Dir = pubWS
+			lsOut, err := lsCmd.Output()
+			if err != nil {
+				t.Fatalf("git ls-tree HEAD: %v", err)
+			}
+			if !strings.Contains(string(lsOut), upperRel) {
+				t.Fatalf("uppercase scratch %q missing from HEAD:\n%s", upperRel, string(lsOut))
+			}
+			if raw, rerr := os.ReadFile(filepath.Join(pubWS, upperRel)); rerr != nil || string(raw) != "UPPER_GPG_KEEP" {
+				t.Fatalf("uppercase scratch %q missing on disk: err=%v raw=%q", upperRel, rerr, string(raw))
+			}
+			if _, serr := os.Lstat(filepath.Join(pubWS, lowerRel)); !errors.Is(serr, os.ErrNotExist) {
+				t.Fatalf("lowercase sensitive temp %q survived scrub (err=%v)", lowerRel, serr)
+			}
+			if HasWorkspaceChanges(pubWS) {
+				t.Fatal("HasWorkspaceChanges(pubWS) = true on unmodified starter, want false")
+			}
+			assertNoLeakedFDsUnder(t, storeRoot)
+		})
+
+		t.Run("forced_git_failure_aborts_before_agent_and_publishes_zero_runs", func(t *testing.T) {
+			clearEnv(t)
+			t.Setenv("HOME", t.TempDir())
+			// Point GIT_OBJECT_DIRECTORY at a regular file so git add/commit fails deterministically.
+			badObjFile := filepath.Join(t.TempDir(), "not-a-dir")
+			if err := os.WriteFile(badObjFile, []byte("x"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("GIT_OBJECT_DIRECTORY", badObjFile)
+
+			directWS := t.TempDir()
+			if err := os.WriteFile(filepath.Join(directWS, "a.txt"), []byte("hi\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := initGitRepoWithHomes(directWS, nil, nil); err == nil {
+				t.Fatal("initGitRepoWithHomes(broken GIT_OBJECT_DIRECTORY) = nil, want explicit error")
+			}
+
+			taskDir, _ := makeStarter(t)
+			agentRan := false
+			orig := runAgent
+			runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
+				agentRan = true
+				now := time.Now()
+				return hud.Result{ExitCode: 0, StartedAt: now, EndedAt: now, WallS: 0.1}, nil
+			}
+			t.Cleanup(func() { runAgent = orig })
+
+			storeRoot := t.TempDir()
+			st, err := runstore.Open(storeRoot)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, execErr := Execute(context.Background(), st, RunRequest{
+				Task:        tasks.Task{ID: "r-rain-window", Dir: taskDir, StarterDir: "starter", Prompt: "build"},
+				User:        "tester",
+				Harness:     "qwen",
+				Model:       "test-model",
+				Headless:    true,
+				DisableHUD:  true,
+				SkipPower:   true,
+				SkipMetrics: true,
+			})
+			if execErr == nil {
+				t.Fatal("Execute(broken GIT_OBJECT_DIRECTORY) = nil, want pre-agent git init error")
+			}
+			if agentRan {
+				t.Fatal("agent executed despite failed git baseline initialization")
+			}
+			runs, err := st.List("r-rain-window")
+			if err != nil || len(runs) != 0 {
+				t.Fatalf("expected 0 published runs on git baseline failure, got %d (err=%v)", len(runs), err)
+			}
+			assertNoLeakedFDsUnder(t, storeRoot)
+		})
 	})
 }
