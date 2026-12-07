@@ -3720,7 +3720,8 @@ func TestFix29ExternalRelativePathLimitAndFIFODetection(t *testing.T) {
 				t.Run(tc.name, func(t *testing.T) {
 					clearEnv(t)
 					qHome := t.TempDir()
-					if err := os.WriteFile(filepath.Join(qHome, "settings.json"), []byte(loopbackJSON), 0o600); err != nil {
+					const trustEnabledLoopbackJSON = `{"security":{"auth":{"selectedType":"openai"},"folderTrust":{"enabled":true}},"model":{"name":"station/weights"},"modelProviders":{"openai":[{"id":"station/weights","baseUrl":"http://127.0.0.1:8242/v1"}]}}`
+					if err := os.WriteFile(filepath.Join(qHome, "settings.json"), []byte(trustEnabledLoopbackJSON), 0o600); err != nil {
 						t.Fatal(err)
 					}
 					t.Setenv("HOME", parentDir)
@@ -3736,5 +3737,496 @@ func TestFix29ExternalRelativePathLimitAndFIFODetection(t *testing.T) {
 				})
 			}
 		})
+	})
+}
+
+func TestFix30FIFOPreflightParity(t *testing.T) {
+	const (
+		trustDisabledJSON = `{"security":{"auth":{"selectedType":"openai"},"folderTrust":{"enabled":false}},"model":{"name":"station/weights"},"modelProviders":{"openai":[{"id":"station/weights","baseUrl":"http://127.0.0.1:8242/v1"}]}}`
+		trustEnabledJSON  = `{"security":{"auth":{"selectedType":"openai"},"folderTrust":{"enabled":true}},"model":{"name":"station/weights"},"modelProviders":{"openai":[{"id":"station/weights","baseUrl":"http://127.0.0.1:8242/v1"}]}}`
+		wsProviderJSON    = `{"model":{"name":"ws/weights"},"modelProviders":{"openai":[{"id":"ws/weights","baseUrl":"http://127.0.0.1:8299/v1"}]}}`
+	)
+
+	clearEnv := func(t *testing.T) {
+		t.Helper()
+		for _, k := range []string{
+			"QWEN_HOME",
+			"QWEN_CODE_SYSTEM_SETTINGS_PATH",
+			"QWEN_CODE_SYSTEM_DEFAULTS_PATH",
+			"QWEN_CODE_TRUSTED_FOLDERS_PATH",
+			"QWEN_CODE_DISABLE_SETTINGS_CACHE",
+			"OPENAI_BASE_URL",
+			"OPENAI_MODEL",
+			"OPENAI_API_KEY",
+		} {
+			t.Setenv(k, "")
+			_ = os.Unsetenv(k)
+		}
+	}
+
+	mustLoadNonBlocking := func(t *testing.T, root *os.Root, wsDir string) (QwenSettings, error) {
+		t.Helper()
+		done := make(chan struct{})
+		var (
+			snap QwenSettings
+			err  error
+		)
+		go func() {
+			snap, err = LoadEffectiveQwenSettingsInRoot(root, wsDir)
+			close(done)
+		}()
+		select {
+		case <-done:
+			return snap, err
+		case <-time.After(2 * time.Second):
+			t.Fatal("LoadEffectiveQwenSettingsInRoot blocked on FIFO")
+			return QwenSettings{}, nil
+		}
+	}
+
+	t.Run("finding1_trust_file_effective_path_parity", func(t *testing.T) {
+		t.Run("regular_override_shadows_unused_default_fifo", func(t *testing.T) {
+			for _, kind := range []string{"bare", "symlink"} {
+				t.Run(kind, func(t *testing.T) {
+					clearEnv(t)
+					homeDir := t.TempDir()
+					qHome := filepath.Join(homeDir, "qwen-home")
+					wsDir := filepath.Join(t.TempDir(), "ws")
+					if err := os.MkdirAll(qHome, 0o755); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.MkdirAll(filepath.Join(wsDir, ".qwen"), 0o755); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(filepath.Join(qHome, "settings.json"), []byte(trustEnabledJSON), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(filepath.Join(wsDir, ".qwen", "settings.json"), []byte(wsProviderJSON), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					defaultTF := filepath.Join(qHome, "trustedFolders.json")
+					if kind == "bare" {
+						if err := unix.Mkfifo(defaultTF, 0o600); err != nil {
+							t.Fatal(err)
+						}
+					} else {
+						targetFIFO := filepath.Join(t.TempDir(), "target.fifo")
+						if err := unix.Mkfifo(targetFIFO, 0o600); err != nil {
+							t.Fatal(err)
+						}
+						if err := os.Symlink(targetFIFO, defaultTF); err != nil {
+							t.Fatal(err)
+						}
+					}
+					overrideTF := filepath.Join(t.TempDir(), "override-trusted.json")
+					if err := os.WriteFile(overrideTF, []byte(fmt.Sprintf(`{%q: "TRUST_FOLDER"}`, wsDir)), 0o600); err != nil {
+						t.Fatal(err)
+					}
+
+					t.Setenv("HOME", homeDir)
+					t.Setenv("QWEN_HOME", qHome)
+					t.Setenv("QWEN_CODE_TRUSTED_FOLDERS_PATH", overrideTF)
+					t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", filepath.Join(homeDir, "absent-sys.json"))
+					t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", filepath.Join(homeDir, "absent-def.json"))
+
+					root, err := os.OpenRoot(wsDir)
+					if err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(func() { _ = root.Close() })
+
+					snap, lerr := mustLoadNonBlocking(t, root, wsDir)
+					if lerr != nil || snap.LoadErr != nil || snap.BlockingIOErr != nil || snap.WorkspaceDiscoveryErr != nil {
+						t.Fatalf("got (err=%v, LoadErr=%v, BlockingIOErr=%v, WorkspaceDiscoveryErr=%v), want all nil",
+							lerr, snap.LoadErr, snap.BlockingIOErr, snap.WorkspaceDiscoveryErr)
+					}
+					if _, model, ep, ok := ResolveQwenActiveEndpoint("ws/weights", snap); !ok || model != "ws/weights" || ep != "http://127.0.0.1:8299/v1" {
+						t.Fatalf("ResolveQwenActiveEndpoint = (%q, %q, %v), want trusted workspace provider", model, ep, ok)
+					}
+				})
+			}
+		})
+
+		t.Run("folder_trust_disabled_allows_both_default_and_override_fifos", func(t *testing.T) {
+			clearEnv(t)
+			homeDir := t.TempDir()
+			qHome := filepath.Join(homeDir, "qwen-home")
+			wsDir := filepath.Join(t.TempDir(), "ws")
+			if err := os.MkdirAll(qHome, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(wsDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(qHome, "settings.json"), []byte(trustDisabledJSON), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := unix.Mkfifo(filepath.Join(qHome, "trustedFolders.json"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			overrideFIFO := filepath.Join(t.TempDir(), "override.fifo")
+			if err := unix.Mkfifo(overrideFIFO, 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			t.Setenv("HOME", homeDir)
+			t.Setenv("QWEN_HOME", qHome)
+			t.Setenv("QWEN_CODE_TRUSTED_FOLDERS_PATH", overrideFIFO)
+			t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", filepath.Join(homeDir, "absent-sys.json"))
+			t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", filepath.Join(homeDir, "absent-def.json"))
+
+			root, err := os.OpenRoot(wsDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = root.Close() })
+
+			snap, lerr := mustLoadNonBlocking(t, root, wsDir)
+			if lerr != nil || snap.LoadErr != nil || snap.BlockingIOErr != nil || snap.WorkspaceDiscoveryErr != nil {
+				t.Fatalf("got (err=%v, LoadErr=%v, BlockingIOErr=%v, WorkspaceDiscoveryErr=%v), want all nil",
+					lerr, snap.LoadErr, snap.BlockingIOErr, snap.WorkspaceDiscoveryErr)
+			}
+		})
+
+		t.Run("folder_trust_enabled_refuses_active_trust_fifo", func(t *testing.T) {
+			for _, tc := range []struct {
+				name          string
+				wantLocalErr  bool
+				setup         func(t *testing.T, homeDir, qHome, parentDir, wsDir string)
+			}{
+				{
+					name:         "active_override_abs_bare_fifo",
+					wantLocalErr: false,
+					setup: func(t *testing.T, _, _, parentDir, _ string) {
+						f := filepath.Join(parentDir, "tf-abs.fifo")
+						if err := unix.Mkfifo(f, 0o600); err != nil {
+							t.Fatal(err)
+						}
+						t.Setenv("QWEN_CODE_TRUSTED_FOLDERS_PATH", f)
+					},
+				},
+				{
+					name:         "active_override_rel_ext_symlink_to_fifo",
+					wantLocalErr: false,
+					setup: func(t *testing.T, _, _, parentDir, _ string) {
+						f := filepath.Join(parentDir, "tf-target.fifo")
+						if err := unix.Mkfifo(f, 0o600); err != nil {
+							t.Fatal(err)
+						}
+						sym := filepath.Join(parentDir, "tf-sym.json")
+						if err := os.Symlink(f, sym); err != nil {
+							t.Fatal(err)
+						}
+						t.Setenv("QWEN_CODE_TRUSTED_FOLDERS_PATH", "../tf-sym.json")
+					},
+				},
+				{
+					name:         "active_override_ws_local_bare_fifo",
+					wantLocalErr: true,
+					setup: func(t *testing.T, _, _, _, wsDir string) {
+						f := filepath.Join(wsDir, "tf-local.fifo")
+						if err := unix.Mkfifo(f, 0o600); err != nil {
+							t.Fatal(err)
+						}
+						t.Setenv("QWEN_CODE_TRUSTED_FOLDERS_PATH", "./tf-local.fifo")
+					},
+				},
+				{
+					name:         "active_default_bare_fifo",
+					wantLocalErr: false,
+					setup: func(t *testing.T, _, qHome, _, _ string) {
+						if err := unix.Mkfifo(filepath.Join(qHome, "trustedFolders.json"), 0o600); err != nil {
+							t.Fatal(err)
+						}
+					},
+				},
+				{
+					name:         "active_default_symlink_to_fifo",
+					wantLocalErr: false,
+					setup: func(t *testing.T, _, qHome, parentDir, _ string) {
+						f := filepath.Join(parentDir, "tf-def-target.fifo")
+						if err := unix.Mkfifo(f, 0o600); err != nil {
+							t.Fatal(err)
+						}
+						if err := os.Symlink(f, filepath.Join(qHome, "trustedFolders.json")); err != nil {
+							t.Fatal(err)
+						}
+					},
+				},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					clearEnv(t)
+					homeDir := t.TempDir()
+					qHome := filepath.Join(homeDir, "qwen-home")
+					parentDir := t.TempDir()
+					wsDir := filepath.Join(parentDir, "ws")
+					if err := os.MkdirAll(qHome, 0o755); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.MkdirAll(wsDir, 0o755); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(filepath.Join(qHome, "settings.json"), []byte(trustEnabledJSON), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					t.Setenv("HOME", homeDir)
+					t.Setenv("QWEN_HOME", qHome)
+					t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", filepath.Join(homeDir, "absent-sys.json"))
+					t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", filepath.Join(homeDir, "absent-def.json"))
+					tc.setup(t, homeDir, qHome, parentDir, wsDir)
+
+					root, err := os.OpenRoot(wsDir)
+					if err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(func() { _ = root.Close() })
+
+					snap, lerr := mustLoadNonBlocking(t, root, wsDir)
+					if lerr == nil || !errors.Is(snap.BlockingIOErr, tasks.ErrFIFO) || !errors.Is(snap.LoadErr, tasks.ErrFIFO) {
+						t.Fatalf("got (err=%v, BlockingIOErr=%v, LoadErr=%v), want tasks.ErrFIFO", lerr, snap.BlockingIOErr, snap.LoadErr)
+					}
+					if tc.wantLocalErr && snap.WorkspaceDiscoveryErr == nil {
+						t.Fatalf("WorkspaceDiscoveryErr = nil, want non-nil for workspace-local trust FIFO")
+					}
+					if !tc.wantLocalErr && snap.WorkspaceDiscoveryErr != nil {
+						t.Fatalf("WorkspaceDiscoveryErr = %v, want nil for external trust FIFO", snap.WorkspaceDiscoveryErr)
+					}
+				})
+			}
+		})
+	})
+
+	t.Run("finding2_effective_external_dotenv_fifo_parity", func(t *testing.T) {
+		type dotenvCase struct {
+			name            string
+			wantBlockingErr bool
+			wantLocalErr    bool
+			setup           func(t *testing.T, homeDir, qParent, qHome, ancDir, wsDir string)
+		}
+		cases := []dotenvCase{
+			{
+				name:            "qwen_home_dotenv_bare_fifo",
+				wantBlockingErr: true,
+				setup: func(t *testing.T, _, _, qHome, _, _ string) {
+					t.Setenv("QWEN_HOME", qHome)
+					if err := unix.Mkfifo(filepath.Join(qHome, ".env"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				},
+			},
+			{
+				name:            "qwen_home_dotenv_symlink_to_fifo",
+				wantBlockingErr: true,
+				setup: func(t *testing.T, _, _, qHome, _, _ string) {
+					t.Setenv("QWEN_HOME", qHome)
+					target := filepath.Join(t.TempDir(), "dotenv-target.fifo")
+					if err := unix.Mkfifo(target, 0o600); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Symlink(target, filepath.Join(qHome, ".env")); err != nil {
+						t.Fatal(err)
+					}
+				},
+			},
+			{
+				name:            "qwen_home_dotenv_fifo_when_all_bootstrap_keys_set",
+				wantBlockingErr: true,
+				setup: func(t *testing.T, _, _, qHome, _, _ string) {
+					t.Setenv("QWEN_HOME", qHome)
+					for _, k := range qwenHomeEnvBootstrapKeys {
+						if k != "QWEN_HOME" {
+							t.Setenv(k, "preset")
+						}
+					}
+					if err := unix.Mkfifo(filepath.Join(qHome, ".env"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				},
+			},
+			{
+				name:            "home_dotenv_bare_fifo_when_qwen_home_unset",
+				wantBlockingErr: true,
+				setup: func(t *testing.T, homeDir, _, _, _, _ string) {
+					if err := os.MkdirAll(filepath.Join(homeDir, ".qwen"), 0o755); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(filepath.Join(homeDir, ".qwen", "settings.json"), []byte(trustDisabledJSON), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					if err := unix.Mkfifo(filepath.Join(homeDir, ".env"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				},
+			},
+			{
+				name:            "home_dotenv_bare_fifo_when_qwen_home_set_still_effective_via_findEnvFiles",
+				wantBlockingErr: true,
+				setup: func(t *testing.T, homeDir, _, qHome, _, _ string) {
+					t.Setenv("QWEN_HOME", qHome)
+					if err := unix.Mkfifo(filepath.Join(homeDir, ".env"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				},
+			},
+			{
+				name:            "home_legacy_qwen_dotenv_fifo_when_qwen_home_set_still_effective_via_findEnvFiles",
+				wantBlockingErr: true,
+				setup: func(t *testing.T, homeDir, _, qHome, _, _ string) {
+					t.Setenv("QWEN_HOME", qHome)
+					if err := os.MkdirAll(filepath.Join(homeDir, ".qwen"), 0o755); err != nil {
+						t.Fatal(err)
+					}
+					if err := unix.Mkfifo(filepath.Join(homeDir, ".qwen", ".env"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				},
+			},
+			{
+				name:            "unused_dirname_qwen_home_dotenv_fifo_when_qwen_home_custom",
+				wantBlockingErr: false,
+				setup: func(t *testing.T, _, qParent, qHome, _, _ string) {
+					t.Setenv("QWEN_HOME", qHome)
+					if err := unix.Mkfifo(filepath.Join(qParent, ".env"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				},
+			},
+			{
+				name:            "trusted_ancestor_dotenv_bare_fifo",
+				wantBlockingErr: true,
+				setup: func(t *testing.T, _, _, qHome, ancDir, wsDir string) {
+					t.Setenv("QWEN_HOME", qHome)
+					if err := os.WriteFile(filepath.Join(qHome, "settings.json"), []byte(trustEnabledJSON), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(filepath.Join(qHome, "trustedFolders.json"), []byte(fmt.Sprintf(`{%q: "TRUST_FOLDER"}`, wsDir)), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					if err := unix.Mkfifo(filepath.Join(ancDir, ".env"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				},
+			},
+			{
+				name:            "trusted_ancestor_dotenv_symlink_to_fifo",
+				wantBlockingErr: true,
+				setup: func(t *testing.T, _, _, qHome, ancDir, wsDir string) {
+					t.Setenv("QWEN_HOME", qHome)
+					if err := os.WriteFile(filepath.Join(qHome, "settings.json"), []byte(trustEnabledJSON), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(filepath.Join(qHome, "trustedFolders.json"), []byte(fmt.Sprintf(`{%q: "TRUST_FOLDER"}`, wsDir)), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					target := filepath.Join(t.TempDir(), "anc-target.fifo")
+					if err := unix.Mkfifo(target, 0o600); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Symlink(target, filepath.Join(ancDir, ".env")); err != nil {
+						t.Fatal(err)
+					}
+				},
+			},
+			{
+				name:            "untrusted_ancestor_dotenv_fifo_allowed",
+				wantBlockingErr: false,
+				setup: func(t *testing.T, _, _, qHome, ancDir, _ string) {
+					t.Setenv("QWEN_HOME", qHome)
+					if err := os.WriteFile(filepath.Join(qHome, "settings.json"), []byte(trustEnabledJSON), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					if err := unix.Mkfifo(filepath.Join(ancDir, ".env"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				},
+			},
+			{
+				name:            "do_not_trust_ancestor_dotenv_fifo_allowed",
+				wantBlockingErr: false,
+				setup: func(t *testing.T, _, _, qHome, ancDir, wsDir string) {
+					t.Setenv("QWEN_HOME", qHome)
+					if err := os.WriteFile(filepath.Join(qHome, "settings.json"), []byte(trustEnabledJSON), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(filepath.Join(qHome, "trustedFolders.json"), []byte(fmt.Sprintf(`{%q: "TRUST_FOLDER", %q: "DO_NOT_TRUST"}`, wsDir, ancDir)), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					if err := unix.Mkfifo(filepath.Join(ancDir, ".env"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				},
+			},
+			{
+				name:            "shadowed_ancestor_dotenv_fifo_allowed",
+				wantBlockingErr: false,
+				setup: func(t *testing.T, _, _, qHome, ancDir, wsDir string) {
+					t.Setenv("QWEN_HOME", qHome)
+					if err := os.WriteFile(filepath.Join(wsDir, ".env"), []byte("LOCAL_KEY=ok\n"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					if err := unix.Mkfifo(filepath.Join(ancDir, ".env"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				},
+			},
+			{
+				name:            "workspace_local_trusted_dotenv_bare_fifo",
+				wantBlockingErr: true,
+				wantLocalErr:    true,
+				setup: func(t *testing.T, _, _, qHome, _, wsDir string) {
+					t.Setenv("QWEN_HOME", qHome)
+					if err := unix.Mkfifo(filepath.Join(wsDir, ".env"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				clearEnv(t)
+				homeDir := t.TempDir()
+				qParent := t.TempDir()
+				qHome := filepath.Join(qParent, "custom-qwen")
+				ancDir := t.TempDir()
+				wsDir := filepath.Join(ancDir, "ws")
+				for _, d := range []string{qHome, wsDir} {
+					if err := os.MkdirAll(d, 0o755); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := os.WriteFile(filepath.Join(qHome, "settings.json"), []byte(trustDisabledJSON), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("HOME", homeDir)
+				t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", filepath.Join(homeDir, "absent-sys.json"))
+				t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", filepath.Join(homeDir, "absent-def.json"))
+				tc.setup(t, homeDir, qParent, qHome, ancDir, wsDir)
+
+				root, err := os.OpenRoot(wsDir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = root.Close() })
+
+				snap, lerr := mustLoadNonBlocking(t, root, wsDir)
+				if tc.wantBlockingErr {
+					if lerr == nil || !errors.Is(snap.BlockingIOErr, tasks.ErrFIFO) || !errors.Is(snap.LoadErr, tasks.ErrFIFO) {
+						t.Fatalf("got (err=%v, BlockingIOErr=%v, LoadErr=%v), want tasks.ErrFIFO", lerr, snap.BlockingIOErr, snap.LoadErr)
+					}
+					if tc.wantLocalErr && snap.WorkspaceDiscoveryErr == nil {
+						t.Fatalf("WorkspaceDiscoveryErr = nil, want non-nil for workspace-local dotenv FIFO")
+					}
+					if !tc.wantLocalErr && snap.WorkspaceDiscoveryErr != nil {
+						t.Fatalf("WorkspaceDiscoveryErr = %v, want nil for external dotenv FIFO", snap.WorkspaceDiscoveryErr)
+					}
+				} else {
+					if lerr != nil || snap.LoadErr != nil || snap.BlockingIOErr != nil || snap.WorkspaceDiscoveryErr != nil {
+						t.Fatalf("got (err=%v, LoadErr=%v, BlockingIOErr=%v, WorkspaceDiscoveryErr=%v), want all nil",
+							lerr, snap.LoadErr, snap.BlockingIOErr, snap.WorkspaceDiscoveryErr)
+					}
+				}
+			})
+		}
 	})
 }

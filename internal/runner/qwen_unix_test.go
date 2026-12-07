@@ -5536,3 +5536,418 @@ func TestFix29RunnerOwnedFilesExternalRelativePathsAndFIFORefusal(t *testing.T) 
 		})
 	})
 }
+
+func TestFix30RunnerFIFOPreflightParity(t *testing.T) {
+	const (
+		trustDisabledJSON = `{"$version":4,"security":{"auth":{"selectedType":"openai"},"folderTrust":{"enabled":false}},"model":{"name":"station/weights"},"modelProviders":{"openai":[{"id":"station/weights","baseUrl":"http://127.0.0.1:8242/v1"}]}}`
+		trustEnabledJSON  = `{"$version":4,"security":{"auth":{"selectedType":"openai"},"folderTrust":{"enabled":true}},"model":{"name":"station/weights"},"modelProviders":{"openai":[{"id":"station/weights","baseUrl":"http://127.0.0.1:8242/v1"}]}}`
+	)
+
+	clearEnv := func(t *testing.T) {
+		t.Helper()
+		for _, k := range []string{
+			"QWEN_HOME",
+			"QWEN_CODE_SYSTEM_SETTINGS_PATH",
+			"QWEN_CODE_SYSTEM_DEFAULTS_PATH",
+			"QWEN_CODE_TRUSTED_FOLDERS_PATH",
+			"QWEN_CODE_DISABLE_SETTINGS_CACHE",
+			"OPENAI_BASE_URL",
+			"OPENAI_MODEL",
+			"OPENAI_API_KEY",
+		} {
+			t.Setenv(k, "")
+			_ = os.Unsetenv(k)
+		}
+	}
+
+	assertRefused := func(t *testing.T, st *runstore.Store, storeRoot string, req RunRequest) {
+		t.Helper()
+		agentCalled := false
+		orig := runAgent
+		runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
+			agentCalled = true
+			now := time.Now()
+			return hud.Result{ExitCode: 0, StartedAt: now, EndedAt: now, WallS: 0.01}, nil
+		}
+		t.Cleanup(func() { runAgent = orig })
+
+		done := make(chan error, 1)
+		go func() {
+			_, err := Execute(context.Background(), st, req)
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			if err == nil || !errors.Is(err, tasks.ErrFIFO) {
+				t.Fatalf("Execute = %v, want errors.Is(_, tasks.ErrFIFO)", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Execute blocked on FIFO")
+		}
+		if agentCalled {
+			t.Fatal("runAgent was invoked despite blocking FIFO")
+		}
+		runs, lerr := st.List("")
+		if lerr != nil {
+			t.Fatal(lerr)
+		}
+		if len(runs) != 0 {
+			t.Fatalf("published runs = %d, want 0", len(runs))
+		}
+		entries, rerr := os.ReadDir(filepath.Join(storeRoot, ".staging", "alpha"))
+		if rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+			t.Fatalf("ReadDir staging: %v", rerr)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("leftover staging directories: %v", entries)
+		}
+	}
+
+	assertAllowed := func(t *testing.T, st *runstore.Store, req RunRequest) {
+		t.Helper()
+		agentCalled := false
+		orig := runAgent
+		runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
+			agentCalled = true
+			now := time.Now()
+			return hud.Result{ExitCode: 0, StartedAt: now, EndedAt: now, WallS: 0.01}, nil
+		}
+		t.Cleanup(func() { runAgent = orig })
+
+		done := make(chan error, 1)
+		go func() {
+			_, err := Execute(context.Background(), st, req)
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("Execute = %v, want nil", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Execute blocked on unused FIFO")
+		}
+		if !agentCalled {
+			t.Fatal("expected runAgent to be invoked")
+		}
+		runs, lerr := st.List("")
+		if lerr != nil {
+			t.Fatal(lerr)
+		}
+		if len(runs) != 1 {
+			t.Fatalf("published runs = %d, want 1", len(runs))
+		}
+	}
+
+	makeMinimalTask := func(t *testing.T, id string) tasks.Task {
+		t.Helper()
+		taskDir := t.TempDir()
+		starterDir := filepath.Join(taskDir, "starter")
+		if err := os.MkdirAll(starterDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(starterDir, "index.txt"), []byte("hello\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return tasks.Task{
+			ID:         id,
+			Dir:        taskDir,
+			StarterDir: "starter",
+			Prompt:     "Build a small demo without JSON.\n",
+		}
+	}
+
+	makeReq := func(t *testing.T, customCmd string) RunRequest {
+		t.Helper()
+		return RunRequest{
+			Task:        makeMinimalTask(t, "alpha"),
+			User:        "tester",
+			Harness:     "qwen",
+			Model:       "station/weights",
+			CustomCmd:   customCmd,
+			Headless:    true,
+			DisableHUD:  true,
+			SkipPower:   true,
+			SkipMetrics: true,
+		}
+	}
+
+	t.Run("finding1_regular_override_shadows_unused_default_fifo", func(t *testing.T) {
+		clearEnv(t)
+		homeDir := t.TempDir()
+		qHome := filepath.Join(homeDir, "qwen-home")
+		storeRoot := t.TempDir()
+		if err := os.MkdirAll(qHome, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(qHome, "settings.json"), []byte(trustEnabledJSON), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := unix.Mkfifo(filepath.Join(qHome, "trustedFolders.json"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		overrideTF := filepath.Join(t.TempDir(), "override-tf.json")
+		if err := os.WriteFile(overrideTF, []byte(fmt.Sprintf(`{%q: "TRUST_FOLDER"}`, storeRoot)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		st, err := runstore.Open(storeRoot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("HOME", homeDir)
+		t.Setenv("QWEN_HOME", qHome)
+		t.Setenv("QWEN_CODE_TRUSTED_FOLDERS_PATH", overrideTF)
+		t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", filepath.Join(homeDir, "absent-sys.json"))
+		t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", filepath.Join(homeDir, "absent-def.json"))
+
+		assertAllowed(t, st, makeReq(t, ""))
+	})
+
+	t.Run("finding1_folder_trust_disabled_allows_both_trust_fifos", func(t *testing.T) {
+		clearEnv(t)
+		homeDir := t.TempDir()
+		qHome := filepath.Join(homeDir, "qwen-home")
+		storeRoot := t.TempDir()
+		if err := os.MkdirAll(qHome, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(qHome, "settings.json"), []byte(trustDisabledJSON), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := unix.Mkfifo(filepath.Join(qHome, "trustedFolders.json"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		overrideFIFO := filepath.Join(t.TempDir(), "override.fifo")
+		if err := unix.Mkfifo(overrideFIFO, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		st, err := runstore.Open(storeRoot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("HOME", homeDir)
+		t.Setenv("QWEN_HOME", qHome)
+		t.Setenv("QWEN_CODE_TRUSTED_FOLDERS_PATH", overrideFIFO)
+		t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", filepath.Join(homeDir, "absent-sys.json"))
+		t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", filepath.Join(homeDir, "absent-def.json"))
+
+		assertAllowed(t, st, makeReq(t, ""))
+	})
+
+	t.Run("finding1_active_trust_fifos_refused", func(t *testing.T) {
+		for _, kind := range []string{"active_override_fifo", "active_default_fifo"} {
+			t.Run(kind, func(t *testing.T) {
+				clearEnv(t)
+				homeDir := t.TempDir()
+				qHome := filepath.Join(homeDir, "qwen-home")
+				storeRoot := t.TempDir()
+				if err := os.MkdirAll(qHome, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(qHome, "settings.json"), []byte(trustEnabledJSON), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if kind == "active_override_fifo" {
+					f := filepath.Join(t.TempDir(), "override.fifo")
+					if err := unix.Mkfifo(f, 0o600); err != nil {
+						t.Fatal(err)
+					}
+					t.Setenv("QWEN_CODE_TRUSTED_FOLDERS_PATH", f)
+				} else {
+					if err := unix.Mkfifo(filepath.Join(qHome, "trustedFolders.json"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				st, err := runstore.Open(storeRoot)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("HOME", homeDir)
+				t.Setenv("QWEN_HOME", qHome)
+				t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", filepath.Join(homeDir, "absent-sys.json"))
+				t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", filepath.Join(homeDir, "absent-def.json"))
+
+				assertRefused(t, st, storeRoot, makeReq(t, ""))
+			})
+		}
+	})
+
+	t.Run("finding2_external_qwen_home_dotenv_fifo_and_symlink_refused_before_child", func(t *testing.T) {
+		for _, kind := range []string{"bare", "symlink"} {
+			t.Run(kind, func(t *testing.T) {
+				clearEnv(t)
+				homeDir := t.TempDir()
+				qHome := filepath.Join(homeDir, "qwen-home")
+				storeRoot := t.TempDir()
+				if err := os.MkdirAll(qHome, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(qHome, "settings.json"), []byte(trustDisabledJSON), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				dst := filepath.Join(qHome, ".env")
+				if kind == "bare" {
+					if err := unix.Mkfifo(dst, 0o600); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					target := filepath.Join(t.TempDir(), "dotenv.fifo")
+					if err := unix.Mkfifo(target, 0o600); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Symlink(target, dst); err != nil {
+						t.Fatal(err)
+					}
+				}
+				st, err := runstore.Open(storeRoot)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("HOME", homeDir)
+				t.Setenv("QWEN_HOME", qHome)
+				t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", filepath.Join(homeDir, "absent-sys.json"))
+				t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", filepath.Join(homeDir, "absent-def.json"))
+
+				sentinel := filepath.Join(t.TempDir(), "sentinel.txt")
+				assertRefused(t, st, storeRoot, makeReq(t, fmt.Sprintf("touch %s", sentinel)))
+				if _, serr := os.Stat(sentinel); !errors.Is(serr, os.ErrNotExist) {
+					t.Fatalf("sentinel file exists or unexpected stat error: %v", serr)
+				}
+			})
+		}
+	})
+
+	t.Run("finding2_home_and_ancestor_dotenv_fifo_parity", func(t *testing.T) {
+		t.Run("home_dotenv_fifo_refused_when_qwen_home_unset", func(t *testing.T) {
+			clearEnv(t)
+			homeDir := t.TempDir()
+			storeRoot := t.TempDir()
+			if err := os.MkdirAll(filepath.Join(homeDir, ".qwen"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(homeDir, ".qwen", "settings.json"), []byte(trustDisabledJSON), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := unix.Mkfifo(filepath.Join(homeDir, ".env"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			st, err := runstore.Open(storeRoot)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("HOME", homeDir)
+			t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", filepath.Join(homeDir, "absent-sys.json"))
+			t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", filepath.Join(homeDir, "absent-def.json"))
+
+			assertRefused(t, st, storeRoot, makeReq(t, ""))
+		})
+
+		t.Run("home_dotenv_fifo_refused_when_qwen_home_set_matching_findEnvFiles", func(t *testing.T) {
+			clearEnv(t)
+			homeDir := t.TempDir()
+			qHome := filepath.Join(t.TempDir(), "custom-qwen")
+			storeRoot := t.TempDir()
+			if err := os.MkdirAll(qHome, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(qHome, "settings.json"), []byte(trustDisabledJSON), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := unix.Mkfifo(filepath.Join(homeDir, ".env"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			st, err := runstore.Open(storeRoot)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("HOME", homeDir)
+			t.Setenv("QWEN_HOME", qHome)
+			t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", filepath.Join(homeDir, "absent-sys.json"))
+			t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", filepath.Join(homeDir, "absent-def.json"))
+
+			assertRefused(t, st, storeRoot, makeReq(t, ""))
+		})
+
+		t.Run("unused_dirname_qwen_home_dotenv_fifo_allowed", func(t *testing.T) {
+			clearEnv(t)
+			homeDir := t.TempDir()
+			qParent := t.TempDir()
+			qHome := filepath.Join(qParent, "custom-qwen")
+			storeRoot := t.TempDir()
+			if err := os.MkdirAll(qHome, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(qHome, "settings.json"), []byte(trustDisabledJSON), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := unix.Mkfifo(filepath.Join(qParent, ".env"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			st, err := runstore.Open(storeRoot)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("HOME", homeDir)
+			t.Setenv("QWEN_HOME", qHome)
+			t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", filepath.Join(homeDir, "absent-sys.json"))
+			t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", filepath.Join(homeDir, "absent-def.json"))
+
+			assertAllowed(t, st, makeReq(t, ""))
+		})
+
+		t.Run("trusted_ancestor_dotenv_fifo_refused", func(t *testing.T) {
+			clearEnv(t)
+			homeDir := t.TempDir()
+			qHome := filepath.Join(homeDir, "qwen-home")
+			storeRoot := t.TempDir()
+			if err := os.MkdirAll(qHome, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(qHome, "settings.json"), []byte(trustEnabledJSON), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(qHome, "trustedFolders.json"), []byte(fmt.Sprintf(`{%q: "TRUST_FOLDER"}`, storeRoot)), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := unix.Mkfifo(filepath.Join(storeRoot, ".env"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			st, err := runstore.Open(storeRoot)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("HOME", homeDir)
+			t.Setenv("QWEN_HOME", qHome)
+			t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", filepath.Join(homeDir, "absent-sys.json"))
+			t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", filepath.Join(homeDir, "absent-def.json"))
+
+			assertRefused(t, st, storeRoot, makeReq(t, ""))
+		})
+
+		t.Run("untrusted_ancestor_dotenv_fifo_allowed", func(t *testing.T) {
+			clearEnv(t)
+			homeDir := t.TempDir()
+			qHome := filepath.Join(homeDir, "qwen-home")
+			storeRoot := t.TempDir()
+			if err := os.MkdirAll(qHome, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(qHome, "settings.json"), []byte(trustEnabledJSON), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := unix.Mkfifo(filepath.Join(storeRoot, ".env"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			st, err := runstore.Open(storeRoot)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("HOME", homeDir)
+			t.Setenv("QWEN_HOME", qHome)
+			t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", filepath.Join(homeDir, "absent-sys.json"))
+			t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", filepath.Join(homeDir, "absent-def.json"))
+
+			assertAllowed(t, st, makeReq(t, ""))
+		})
+	})
+}

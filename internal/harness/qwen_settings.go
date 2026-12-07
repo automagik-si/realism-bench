@@ -1463,13 +1463,29 @@ func isQwenReloadExcludedKey(key string) bool {
 	return qwenReloadExcludedKeys[lower] || isQwenHardcodedProjectEnvExclusion(key)
 }
 
+func detectExternalDotEnvFIFO(dir, leaf string, readErr error) error {
+	if readErr == nil || isPathNotExistOrNotDir(readErr) {
+		return nil
+	}
+	fullPath := filepath.Join(dir, leaf)
+	if errors.Is(readErr, tasks.ErrFIFO) {
+		return fmt.Errorf("dotenv %q: %w", fullPath, readErr)
+	}
+	if lerr := checkLiteralPathLimitInRoot(nil, fullPath); lerr != nil && errors.Is(lerr, tasks.ErrFIFO) {
+		return fmt.Errorf("dotenv %q: %w", fullPath, lerr)
+	}
+	return nil
+}
+
 // preResolveQwenHomeEnvBootInRoot matches Qwen 0.29.5 preResolveHomeEnvOverrides without mutating
 // process env: returns a cloned bootEnv overlaid with bootstrap keys from <globalQwenDir>/.env
 // (and ~/.env when QWEN_HOME is unset), following QWEN_HOME redirection once if discovered.
 // For any candidate directory inside the pinned workspace root (including external aliases that
 // physically resolve inside the workspace), reads are anchored to root and any non-ErrNotExist/
-// non-ENOTDIR error (such as EACCES, FIFO, or escaping workspace symlink) is returned explicitly.
-func preResolveQwenHomeEnvBootInRoot(root *os.Root, absWS, realWS string, procEnv map[string]string) (map[string]string, error) {
+// non-ENOTDIR error (such as EACCES, FIFO, or escaping workspace symlink) is returned in localErr.
+// Any named pipe (bare FIFO or symlink-to-FIFO) encountered on an effective bootstrap .env read
+// (workspace-local or external) is additionally returned in blockingIOErr.
+func preResolveQwenHomeEnvBootInRoot(root *os.Root, absWS, realWS string, procEnv map[string]string) (map[string]string, error, error) {
 	bootEnv := cloneEnvMap(procEnv)
 	allSet := true
 	for _, key := range qwenHomeEnvBootstrapKeys {
@@ -1479,6 +1495,7 @@ func preResolveQwenHomeEnvBootInRoot(root *os.Root, absWS, realWS string, procEn
 		}
 	}
 
+	var blockingErrs []error
 	readInto := func(dir string, propagateExternalErr bool) error {
 		if dir == "" {
 			return nil
@@ -1508,19 +1525,30 @@ func preResolveQwenHomeEnvBootInRoot(root *os.Root, absWS, realWS string, procEn
 					return oerr
 				}
 				raw, err = readBoundedRegularFileInOpenRoot(dirRoot, ".env", maxQwenEnvFileBytes)
-				closeDir()
 				if err != nil {
+					if !isPathNotExistOrNotDir(err) {
+						if errors.Is(err, tasks.ErrFIFO) {
+							blockingErrs = append(blockingErrs, fmt.Errorf("read workspace bootstrap .env in %q: %w", resolvedRel, err))
+						} else if lerr := checkLiteralPathLimitInRoot(dirRoot, ".env"); lerr != nil && errors.Is(lerr, tasks.ErrFIFO) {
+							blockingErrs = append(blockingErrs, fmt.Errorf("read workspace bootstrap .env in %q: %w", resolvedRel, lerr))
+						}
+					}
+					closeDir()
 					if isPathNotExistOrNotDir(err) {
 						return nil
 					}
 					return fmt.Errorf("read workspace bootstrap .env in %q: %w", resolvedRel, err)
 				}
+				closeDir()
 			} else {
 				if allSet {
 					return nil
 				}
 				raw, err = tasks.ReadBoundedRegularFileInDir(dir, ".env", maxQwenEnvFileBytes)
 				if err != nil {
+					if bErr := detectExternalDotEnvFIFO(dir, ".env", err); bErr != nil {
+						blockingErrs = append(blockingErrs, bErr)
+					}
 					return nil
 				}
 			}
@@ -1530,6 +1558,9 @@ func preResolveQwenHomeEnvBootInRoot(root *os.Root, absWS, realWS string, procEn
 			}
 			raw, err = tasks.ReadBoundedRegularFileInDir(dir, ".env", maxQwenEnvFileBytes)
 			if err != nil {
+				if bErr := detectExternalDotEnvFIFO(dir, ".env", err); bErr != nil {
+					blockingErrs = append(blockingErrs, bErr)
+				}
 				return nil
 			}
 		}
@@ -1559,12 +1590,12 @@ func preResolveQwenHomeEnvBootInRoot(root *os.Root, absWS, realWS string, procEn
 	initialQwenDir := resolveGlobalQwenDirFromEnv(bootEnv, absWS)
 	if initialQwenDir != "" {
 		if err := readInto(initialQwenDir, initialQwenHome != ""); err != nil {
-			return bootEnv, err
+			return bootEnv, err, errors.Join(blockingErrs...)
 		}
 		if initialQwenHome == "" {
 			if parent := filepath.Dir(initialQwenDir); parent != "" && parent != initialQwenDir {
 				if err := readInto(parent, false); err != nil {
-					return bootEnv, err
+					return bootEnv, err, errors.Join(blockingErrs...)
 				}
 			}
 		}
@@ -1574,15 +1605,15 @@ func preResolveQwenHomeEnvBootInRoot(root *os.Root, absWS, realWS string, procEn
 		discoveredDir := resolveGlobalQwenDirFromEnv(bootEnv, absWS)
 		if discoveredDir != "" && discoveredDir != initialQwenDir {
 			if err := readInto(discoveredDir, true); err != nil {
-				return bootEnv, err
+				return bootEnv, err, errors.Join(blockingErrs...)
 			}
 		}
 	}
-	return bootEnv, nil
+	return bootEnv, nil, errors.Join(blockingErrs...)
 }
 
 func preResolveQwenHomeEnvBoot(procEnv map[string]string, cwd string) map[string]string {
-	bootEnv, _ := preResolveQwenHomeEnvBootInRoot(nil, cwd, "", procEnv)
+	bootEnv, _, _ := preResolveQwenHomeEnvBootInRoot(nil, cwd, "", procEnv)
 	return bootEnv
 }
 
@@ -1592,10 +1623,12 @@ func preResolveQwenHomeEnvBoot(procEnv map[string]string, cwd string) map[string
 //  2. Only when QWEN_HOME is unset/empty: <dirname(globalQwenDir)>/.env (~/.env)
 //
 // First candidate wins for duplicate keys, and keys already set in bootEnv are never overridden.
-// Workspace-local .env read errors (other than ErrNotExist/ENOTDIR) are returned explicitly.
-func loadQwenHomeEnvFallbackInRoot(root *os.Root, absWS, realWS, globalQwenDir string, bootEnv map[string]string) (map[string]string, error) {
+// Workspace-local .env read errors (other than ErrNotExist/ENOTDIR) are returned in localErr, and
+// any named pipe (bare FIFO or symlink-to-FIFO) on an effective candidate is returned in
+// blockingIOErr.
+func loadQwenHomeEnvFallbackInRoot(root *os.Root, absWS, realWS, globalQwenDir string, bootEnv map[string]string) (map[string]string, error, error) {
 	if globalQwenDir == "" {
-		return nil, nil
+		return nil, nil, nil
 	}
 	type homeCandidate struct {
 		dir            string
@@ -1608,6 +1641,7 @@ func loadQwenHomeEnvFallbackInRoot(root *os.Root, absWS, realWS, globalQwenDir s
 		}
 	}
 	out := map[string]string{}
+	var blockingErrs []error
 	for _, cand := range dirs {
 		dir := cand.dir
 		var (
@@ -1617,12 +1651,12 @@ func loadQwenHomeEnvFallbackInRoot(root *os.Root, absWS, realWS, globalQwenDir s
 		if root != nil {
 			rel, inside, rerr := resolveHomeCandidateInWorkspace(root, absWS, realWS, dir, cand.propagateError)
 			if rerr != nil {
-				return out, rerr
+				return out, rerr, errors.Join(blockingErrs...)
 			}
 			if inside {
 				resolvedRel, exists, _, hErr := resolveWorkspaceLocalHomeInRoot(root, absWS, realWS, rel)
 				if hErr != nil {
-					return out, hErr
+					return out, hErr, errors.Join(blockingErrs...)
 				}
 				if !exists || resolvedRel == "" {
 					continue
@@ -1632,25 +1666,39 @@ func loadQwenHomeEnvFallbackInRoot(root *os.Root, absWS, realWS, globalQwenDir s
 					if isPathNotExistOrNotDir(oerr) {
 						continue
 					}
-					return out, oerr
+					return out, oerr, errors.Join(blockingErrs...)
 				}
 				raw, err = readBoundedRegularFileInOpenRoot(dirRoot, ".env", maxQwenEnvFileBytes)
-				closeDir()
 				if err != nil {
+					if !isPathNotExistOrNotDir(err) {
+						if errors.Is(err, tasks.ErrFIFO) {
+							blockingErrs = append(blockingErrs, fmt.Errorf("read workspace fallback .env in %q: %w", resolvedRel, err))
+						} else if lerr := checkLiteralPathLimitInRoot(dirRoot, ".env"); lerr != nil && errors.Is(lerr, tasks.ErrFIFO) {
+							blockingErrs = append(blockingErrs, fmt.Errorf("read workspace fallback .env in %q: %w", resolvedRel, lerr))
+						}
+					}
+					closeDir()
 					if isPathNotExistOrNotDir(err) {
 						continue
 					}
-					return out, fmt.Errorf("read workspace fallback .env in %q: %w", resolvedRel, err)
+					return out, fmt.Errorf("read workspace fallback .env in %q: %w", resolvedRel, err), errors.Join(blockingErrs...)
 				}
+				closeDir()
 			} else {
 				raw, err = tasks.ReadBoundedRegularFileInDir(dir, ".env", maxQwenEnvFileBytes)
 				if err != nil {
+					if bErr := detectExternalDotEnvFIFO(dir, ".env", err); bErr != nil {
+						blockingErrs = append(blockingErrs, bErr)
+					}
 					continue
 				}
 			}
 		} else {
 			raw, err = tasks.ReadBoundedRegularFileInDir(dir, ".env", maxQwenEnvFileBytes)
 			if err != nil {
+				if bErr := detectExternalDotEnvFIFO(dir, ".env", err); bErr != nil {
+					blockingErrs = append(blockingErrs, bErr)
+				}
 				continue
 			}
 		}
@@ -1667,11 +1715,11 @@ func loadQwenHomeEnvFallbackInRoot(root *os.Root, absWS, realWS, globalQwenDir s
 			out[k] = v
 		}
 	}
-	return out, nil
+	return out, nil, errors.Join(blockingErrs...)
 }
 
 func loadQwenHomeEnvFallback(globalQwenDir string, bootEnv map[string]string) map[string]string {
-	out, _ := loadQwenHomeEnvFallbackInRoot(nil, "", "", globalQwenDir, bootEnv)
+	out, _, _ := loadQwenHomeEnvFallbackInRoot(nil, "", "", globalQwenDir, bootEnv)
 	return out
 }
 
@@ -2133,27 +2181,24 @@ const (
 	qwenTrustDenied
 )
 
-func evalQwenWorkspaceTrustInRoot(root *os.Root, absWS, realWS, targetDir, trustBaseCWD, globalDir string, folderTrustEnabled bool, env map[string]string) (qwenTrustDecision, error) {
+func evalQwenWorkspaceTrustInRoot(root *os.Root, absWS, realWS, targetDir, trustBaseCWD, globalDir string, folderTrustEnabled bool, env map[string]string) (qwenTrustDecision, error, error) {
 	if targetDir == "" {
-		return qwenTrustUndecided, nil
+		return qwenTrustUndecided, nil, nil
 	}
 	if !folderTrustEnabled {
-		return qwenTrustAllowed, nil
+		return qwenTrustAllowed, nil, nil
 	}
 	baseCWD := trustBaseCWD
 	if baseCWD == "" {
 		baseCWD = targetDir
 	}
 	var (
-		raw        []byte
-		err        error
-		localRead  bool
-		localErr   error
+		raw       []byte
+		err       error
+		localRead bool
+		localErr  error
 	)
 	if envPath := env["QWEN_CODE_TRUSTED_FOLDERS_PATH"]; envPath != "" {
-		if lerr := checkLiteralPathLimitInRoot(root, envPath); lerr != nil && errors.Is(lerr, tasks.ErrFIFO) {
-			return qwenTrustUndecided, fmt.Errorf("read trustedFolders override %q: %w", envPath, lerr)
-		}
 		if root != nil {
 			var (
 				class   wsPathClass
@@ -2163,27 +2208,48 @@ func evalQwenWorkspaceTrustInRoot(root *os.Root, absWS, realWS, targetDir, trust
 			switch class {
 			case wsPathLocalAbsent, wsPathLocalNotDir:
 				if readErr != nil && !isPathNotExistOrNotDir(readErr) {
-					return qwenTrustUndecided, fmt.Errorf("read workspace trustedFolders override %q: %w", envPath, readErr)
+					wrapped := fmt.Errorf("read workspace trustedFolders override %q: %w", envPath, readErr)
+					if errors.Is(readErr, tasks.ErrFIFO) {
+						return qwenTrustUndecided, wrapped, wrapped
+					}
+					return qwenTrustUndecided, wrapped, nil
 				}
-				return qwenTrustUndecided, nil
+				return qwenTrustUndecided, nil, nil
 			case wsPathLocalFound:
 				if readErr != nil {
 					if isPathNotExistOrNotDir(readErr) {
-						return qwenTrustUndecided, nil
+						return qwenTrustUndecided, nil, nil
 					}
-					return qwenTrustUndecided, fmt.Errorf("read workspace trustedFolders override %q: %w", envPath, readErr)
+					wrapped := fmt.Errorf("read workspace trustedFolders override %q: %w", envPath, readErr)
+					if errors.Is(readErr, tasks.ErrFIFO) {
+						return qwenTrustUndecided, wrapped, wrapped
+					}
+					if lerr := checkLiteralPathLimitInRoot(root, envPath); lerr != nil && errors.Is(lerr, tasks.ErrFIFO) {
+						return qwenTrustUndecided, wrapped, fmt.Errorf("read trustedFolders override %q: %w", envPath, lerr)
+					}
+					return qwenTrustUndecided, wrapped, nil
 				}
 				localRead = true
 			default:
 				if readErr != nil {
-					return qwenTrustUndecided, readErr
+					if lerr := checkLiteralPathLimitInRoot(root, envPath); lerr != nil && errors.Is(lerr, tasks.ErrFIFO) {
+						return qwenTrustUndecided, readErr, fmt.Errorf("read trustedFolders override %q: %w", envPath, lerr)
+					}
+					return qwenTrustUndecided, readErr, nil
 				}
 			}
 		}
 		if !localRead {
+			checkPath := envPath
+			if root == nil && !filepath.IsAbs(envPath) {
+				checkPath = joinUncleanedPath(baseCWD, envPath)
+			}
+			if lerr := checkLiteralPathLimitInRoot(root, checkPath); lerr != nil && errors.Is(lerr, tasks.ErrFIFO) {
+				return qwenTrustUndecided, nil, fmt.Errorf("read trustedFolders override %q: %w", envPath, lerr)
+			}
 			tfPath := joinUncleanedPath(baseCWD, envPath)
 			if tfPath == "" {
-				return qwenTrustUndecided, nil
+				return qwenTrustUndecided, nil, nil
 			}
 			if root != nil && !filepath.IsAbs(envPath) && baseCWD == absWS {
 				raw, err = readBoundedRegularFileRelativeToRoot(root, envPath, tfPath, maxQwenSettingsFileBytes)
@@ -2193,50 +2259,57 @@ func evalQwenWorkspaceTrustInRoot(root *os.Root, absWS, realWS, targetDir, trust
 		}
 	} else {
 		if globalDir == "" {
-			return qwenTrustUndecided, nil
+			return qwenTrustUndecided, nil, nil
 		}
 		tfDefault := filepath.Join(globalDir, "trustedFolders.json")
-		if lerr := checkLiteralPathLimitInRoot(nil, tfDefault); lerr != nil && errors.Is(lerr, tasks.ErrFIFO) {
-			return qwenTrustUndecided, fmt.Errorf("read trustedFolders %q: %w", tfDefault, lerr)
-		}
 		if root != nil {
 			var readErr error
 			raw, localRead, readErr = readWorkspaceHomeFileInRoot(root, absWS, realWS, globalDir, "trustedFolders.json", maxQwenSettingsFileBytes, env["QWEN_HOME"] != "")
 			if localRead {
 				if readErr != nil {
 					if isPathNotExistOrNotDir(readErr) {
-						return qwenTrustUndecided, nil
+						return qwenTrustUndecided, nil, nil
 					}
-					return qwenTrustUndecided, fmt.Errorf("read workspace trustedFolders.json: %w", readErr)
+					wrapped := fmt.Errorf("read workspace trustedFolders.json: %w", readErr)
+					if errors.Is(readErr, tasks.ErrFIFO) {
+						return qwenTrustUndecided, wrapped, wrapped
+					}
+					if lerr := checkLiteralPathLimitInRoot(nil, tfDefault); lerr != nil && errors.Is(lerr, tasks.ErrFIFO) {
+						return qwenTrustUndecided, wrapped, fmt.Errorf("read trustedFolders %q: %w", tfDefault, lerr)
+					}
+					return qwenTrustUndecided, wrapped, nil
 				}
 			} else if readErr != nil {
-				return qwenTrustUndecided, readErr
+				return qwenTrustUndecided, readErr, nil
 			}
 		}
 		if !localRead {
+			if lerr := checkLiteralPathLimitInRoot(nil, tfDefault); lerr != nil && errors.Is(lerr, tasks.ErrFIFO) {
+				return qwenTrustUndecided, nil, fmt.Errorf("read trustedFolders %q: %w", tfDefault, lerr)
+			}
 			raw, err = tasks.ReadBoundedRegularFileInDir(globalDir, "trustedFolders.json", maxQwenSettingsFileBytes)
 		}
 	}
 	if err != nil {
 		if errors.Is(err, tasks.ErrFIFO) {
-			return qwenTrustUndecided, err
+			return qwenTrustUndecided, localErr, err
 		}
-		return qwenTrustUndecided, localErr
+		return qwenTrustUndecided, localErr, nil
 	}
 	clean, serr := sanitizeJSONC(raw)
 	if serr != nil {
-		return qwenTrustUndecided, nil
+		return qwenTrustUndecided, nil, nil
 	}
 	var rules map[string]json.RawMessage
 	if err := json.Unmarshal(clean, &rules); err != nil {
-		return qwenTrustUndecided, nil
+		return qwenTrustUndecided, nil, nil
 	}
 	locationVariants, locErr := qwenTrustPathVariantsInRoot(root, absWS, realWS, targetDir, "")
 	if locErr != nil {
-		return qwenTrustUndecided, locErr
+		return qwenTrustUndecided, locErr, nil
 	}
 	if len(locationVariants) == 0 {
-		return qwenTrustUndecided, nil
+		return qwenTrustUndecided, nil, nil
 	}
 	bestDepth := -1
 	bestMatched := false
@@ -2269,7 +2342,7 @@ func evalQwenWorkspaceTrustInRoot(root *os.Root, absWS, realWS, targetDir, trust
 		}
 		ruleVariants, rerr := qwenTrustPathVariantsInRoot(root, absWS, realWS, effectiveRulePath, baseCWD)
 		if rerr != nil {
-			return qwenTrustUndecided, rerr
+			return qwenTrustUndecided, rerr, nil
 		}
 		if len(ruleVariants) == 0 {
 			continue
@@ -2294,16 +2367,16 @@ func evalQwenWorkspaceTrustInRoot(root *os.Root, absWS, realWS, targetDir, trust
 		}
 	}
 	if !bestMatched {
-		return qwenTrustUndecided, nil
+		return qwenTrustUndecided, nil, nil
 	}
 	if bestTrusted {
-		return qwenTrustAllowed, nil
+		return qwenTrustAllowed, nil, nil
 	}
-	return qwenTrustDenied, nil
+	return qwenTrustDenied, nil, nil
 }
 
 func evalQwenWorkspaceTrustWithEnv(targetDir, trustBaseCWD, globalDir string, folderTrustEnabled bool, env map[string]string) qwenTrustDecision {
-	dec, _ := evalQwenWorkspaceTrustInRoot(nil, "", "", targetDir, trustBaseCWD, globalDir, folderTrustEnabled, env)
+	dec, _, _ := evalQwenWorkspaceTrustInRoot(nil, "", "", targetDir, trustBaseCWD, globalDir, folderTrustEnabled, env)
 	return dec
 }
 
@@ -2316,8 +2389,10 @@ func isQwenWorkspaceTrustedWithEnv(workspaceDir, globalDir string, folderTrustEn
 // files, applies bounded regular-file reads and Qwen's security/exclusion rules, then overlays
 // settings.env, returning only the file/settings-sourced overlay keys (first source wins).
 // All workspace-local existence checks and reads route strictly through root, and any
-// non-ErrNotExist/non-ENOTDIR lookup or read error is returned explicitly.
-func buildEffectiveQwenEnvOverlay(root *os.Root, absWS, realWS string, cfg QwenSettings, workspaceDir, globalQwenDir string, folderTrustEnabled, workspaceTrusted bool, procEnv, bootEnv map[string]string) (map[string]string, []string, error) {
+// non-ErrNotExist/non-ENOTDIR lookup or read error is returned in localErr. Any named pipe
+// (bare FIFO or symlink-to-FIFO) encountered on an effective dotenv or trust read is returned in
+// blockingIOErr.
+func buildEffectiveQwenEnvOverlay(root *os.Root, absWS, realWS string, cfg QwenSettings, workspaceDir, globalQwenDir string, folderTrustEnabled, workspaceTrusted bool, procEnv, bootEnv map[string]string) (map[string]string, []string, error, error) {
 	overlay := map[string]string{}
 	for _, key := range qwenHomeEnvBootstrapKeys {
 		if val, ok := bootEnv[key]; ok {
@@ -2352,6 +2427,7 @@ func buildEffectiveQwenEnvOverlay(root *os.Root, absWS, realWS string, cfg QwenS
 
 	var found []string
 	var localErrs []error
+	var blockingErrs []error
 	seen := map[string]bool{}
 	realStartDir := ""
 	if workspaceDir != "" {
@@ -2380,9 +2456,12 @@ func buildEffectiveQwenEnvOverlay(root *os.Root, absWS, realWS string, cfg QwenS
 		}
 		// Match Qwen 0.29.5 findEnvFiles: once the starting workspace is trusted,
 		// ancestor directories are allowed unless explicitly denied (DO_NOT_TRUST).
-		dec, terr := evalQwenWorkspaceTrustInRoot(root, absWS, realWS, wsCandidate, workspaceDir, globalQwenDir, folderTrustEnabled, bootEnv)
+		dec, terr, tblock := evalQwenWorkspaceTrustInRoot(root, absWS, realWS, wsCandidate, workspaceDir, globalQwenDir, folderTrustEnabled, bootEnv)
 		if terr != nil {
 			localErrs = append(localErrs, terr)
+		}
+		if tblock != nil {
+			blockingErrs = append(blockingErrs, tblock)
 		}
 		return dec != qwenTrustDenied
 	}
@@ -2527,23 +2606,40 @@ func buildEffectiveQwenEnvOverlay(root *os.Root, absWS, realWS string, cfg QwenS
 					}
 					continue
 				}
-				raw, err = readBoundedRegularFileInOpenRoot(dirRoot, filepath.Base(envPath), maxQwenEnvFileBytes)
-				closeDir()
+				leaf := filepath.Base(envPath)
+				raw, err = readBoundedRegularFileInOpenRoot(dirRoot, leaf, maxQwenEnvFileBytes)
 				if err != nil {
 					if !isPathNotExistOrNotDir(err) {
-						localErrs = append(localErrs, fmt.Errorf("read workspace env file %q: %w", joinWorkspaceRel(resolvedRel, filepath.Base(envPath)), err))
+						wrapped := fmt.Errorf("read workspace env file %q: %w", joinWorkspaceRel(resolvedRel, leaf), err)
+						localErrs = append(localErrs, wrapped)
+						if errors.Is(err, tasks.ErrFIFO) {
+							blockingErrs = append(blockingErrs, wrapped)
+						} else if lerr := checkLiteralPathLimitInRoot(dirRoot, leaf); lerr != nil && errors.Is(lerr, tasks.ErrFIFO) {
+							blockingErrs = append(blockingErrs, fmt.Errorf("read workspace env file %q: %w", joinWorkspaceRel(resolvedRel, leaf), lerr))
+						}
 					}
+					closeDir()
 					continue
 				}
+				closeDir()
 			} else {
-				raw, err = tasks.ReadBoundedRegularFileInDir(dirPath, filepath.Base(envPath), maxQwenEnvFileBytes)
+				leaf := filepath.Base(envPath)
+				raw, err = tasks.ReadBoundedRegularFileInDir(dirPath, leaf, maxQwenEnvFileBytes)
 				if err != nil {
+					if bErr := detectExternalDotEnvFIFO(dirPath, leaf, err); bErr != nil {
+						blockingErrs = append(blockingErrs, bErr)
+					}
 					continue
 				}
 			}
 		} else {
-			raw, err = tasks.ReadBoundedRegularFileInDir(filepath.Dir(envPath), filepath.Base(envPath), maxQwenEnvFileBytes)
+			dirPath := filepath.Dir(envPath)
+			leaf := filepath.Base(envPath)
+			raw, err = tasks.ReadBoundedRegularFileInDir(dirPath, leaf, maxQwenEnvFileBytes)
 			if err != nil {
+				if bErr := detectExternalDotEnvFIFO(dirPath, leaf, err); bErr != nil {
+					blockingErrs = append(blockingErrs, bErr)
+				}
 				continue
 			}
 		}
@@ -2584,7 +2680,7 @@ func buildEffectiveQwenEnvOverlay(root *os.Root, absWS, realWS string, cfg QwenS
 		}
 	}
 
-	return overlay, found, errors.Join(localErrs...)
+	return overlay, found, errors.Join(localErrs...), errors.Join(blockingErrs...)
 }
 
 var errOperatorNotDir = errors.New("not a directory")
@@ -4125,7 +4221,7 @@ func DiscoverWorkspaceLocalQwenConfigInRoot(root *os.Root, workspaceDir string) 
 	}
 	absWS, realWS := resolveWorkspaceBoundsInRoot(root, workspaceDir)
 	procEnv := snapshotProcessEnv()
-	bootEnv, bootErr := preResolveQwenHomeEnvBootInRoot(root, absWS, realWS, procEnv)
+	bootEnv, bootErr, _ := preResolveQwenHomeEnvBootInRoot(root, absWS, realWS, procEnv)
 	if bootErr != nil {
 		return WorkspaceQwenConfigDiscovery{}, bootErr
 	}
@@ -4143,7 +4239,7 @@ func DiscoverAndPinWorkspaceLocalQwenConfigInRoot(root *os.Root, workspaceDir st
 	}
 	absWS, realWS := resolveWorkspaceBoundsInRoot(root, workspaceDir)
 	procEnv := snapshotProcessEnv()
-	bootEnv, bootErr := preResolveQwenHomeEnvBootInRoot(root, absWS, realWS, procEnv)
+	bootEnv, bootErr, _ := preResolveQwenHomeEnvBootInRoot(root, absWS, realWS, procEnv)
 	if bootErr != nil {
 		return WorkspaceQwenConfigDiscovery{}, bootErr
 	}
@@ -4373,9 +4469,9 @@ func LoadEffectiveQwenSettingsInRoot(root *os.Root, workspaceDir string) (QwenSe
 	}
 
 	procEnv := snapshotProcessEnv()
-	bootEnv, bootLocalErr := preResolveQwenHomeEnvBootInRoot(localRoot, absWS, realWS, procEnv)
+	bootEnv, bootLocalErr, bootBlockingIOErr := preResolveQwenHomeEnvBootInRoot(localRoot, absWS, realWS, procEnv)
 	globalDir := resolveGlobalQwenDirFromEnv(bootEnv, absWS)
-	homeEnvFallback, fallbackLocalErr := loadQwenHomeEnvFallbackInRoot(localRoot, absWS, realWS, globalDir, bootEnv)
+	homeEnvFallback, fallbackLocalErr, fallbackBlockingIOErr := loadQwenHomeEnvFallbackInRoot(localRoot, absWS, realWS, globalDir, bootEnv)
 
 	systemSettingsRaw := getQwenSystemSettingsRawPath(procEnv)
 	systemSettingsPath := getQwenSystemSettingsPathWithCWD(procEnv, absWS)
@@ -4388,6 +4484,7 @@ func LoadEffectiveQwenSettingsInRoot(root *os.Root, workspaceDir string) (QwenSe
 	earlySnap := QwenSettings{
 		globalQwenDir:         globalDir,
 		WorkspaceDiscoveryErr: errors.Join(bootLocalErr, fallbackLocalErr),
+		BlockingIOErr:         errors.Join(bootBlockingIOErr, fallbackBlockingIOErr),
 	}
 
 	var opErr error
@@ -4426,29 +4523,8 @@ func LoadEffectiveQwenSettingsInRoot(root *os.Root, workspaceDir string) (QwenSe
 		}
 		opErr = errors.Join(opErr, err)
 	}
-	procTF := procEnv["QWEN_CODE_TRUSTED_FOLDERS_PATH"]
-	bootTF := bootEnv["QWEN_CODE_TRUSTED_FOLDERS_PATH"]
-	if procTF != "" {
-		if lerr := checkLiteralPathLimitInRoot(localRoot, procTF); lerr != nil && errors.Is(lerr, tasks.ErrFIFO) {
-			fifoErr := fmt.Errorf("trustedFolders override %q: %w", procTF, lerr)
-			recordBlockingIO(fifoErr)
-			opErr = errors.Join(opErr, fifoErr)
-		}
-	}
-	if bootTF != "" && bootTF != procTF {
-		if lerr := checkLiteralPathLimitInRoot(localRoot, bootTF); lerr != nil && errors.Is(lerr, tasks.ErrFIFO) {
-			fifoErr := fmt.Errorf("trustedFolders override %q: %w", bootTF, lerr)
-			recordBlockingIO(fifoErr)
-			opErr = errors.Join(opErr, fifoErr)
-		}
-	}
-	if globalDir != "" {
-		tfDefault := filepath.Join(globalDir, "trustedFolders.json")
-		if lerr := checkLiteralPathLimitInRoot(nil, tfDefault); lerr != nil && errors.Is(lerr, tasks.ErrFIFO) {
-			fifoErr := fmt.Errorf("trustedFolders %q: %w", tfDefault, lerr)
-			recordBlockingIO(fifoErr)
-			opErr = errors.Join(opErr, fifoErr)
-		}
+	if earlySnap.BlockingIOErr != nil {
+		opErr = errors.Join(opErr, earlySnap.BlockingIOErr)
 	}
 	if opErr != nil {
 		earlySnap.LoadErr = opErr
@@ -4540,11 +4616,14 @@ func LoadEffectiveQwenSettingsInRoot(root *os.Root, workspaceDir string) (QwenSe
 	isTrusted := false
 	var trustLocalErr error
 	if ws != "" {
-		dec, terr := evalQwenWorkspaceTrustInRoot(localRoot, absWS, realWS, ws, ws, globalDir, folderTrustEnabled, bootEnv)
-		if terr != nil && errors.Is(terr, tasks.ErrFIFO) {
-			recordBlockingIO(terr)
-			earlySnap.LoadErr = errors.Join(earlySnap.LoadErr, terr)
-			return earlySnap, terr
+		dec, terr, trustBlockingIOErr := evalQwenWorkspaceTrustInRoot(localRoot, absWS, realWS, ws, ws, globalDir, folderTrustEnabled, bootEnv)
+		if trustBlockingIOErr != nil {
+			recordBlockingIO(trustBlockingIOErr)
+			if terr != nil {
+				earlySnap.WorkspaceDiscoveryErr = errors.Join(earlySnap.WorkspaceDiscoveryErr, terr)
+			}
+			earlySnap.LoadErr = errors.Join(earlySnap.LoadErr, trustBlockingIOErr)
+			return earlySnap, earlySnap.LoadErr
 		}
 		trustLocalErr = terr
 		isTrusted = dec == qwenTrustAllowed
@@ -4571,16 +4650,22 @@ func LoadEffectiveQwenSettingsInRoot(root *os.Root, workspaceDir string) (QwenSe
 	}
 
 	var (
-		foundEnvFiles   []string
-		overlayLocalErr error
+		foundEnvFiles        []string
+		overlayLocalErr      error
+		overlayBlockingIOErr error
 	)
-	effective.envOverlay, foundEnvFiles, overlayLocalErr = buildEffectiveQwenEnvOverlay(localRoot, absWS, realWS, effective, workspaceDir, globalDir, folderTrustEnabled, isTrusted, procEnv, bootEnv)
+	effective.envOverlay, foundEnvFiles, overlayLocalErr, overlayBlockingIOErr = buildEffectiveQwenEnvOverlay(localRoot, absWS, realWS, effective, workspaceDir, globalDir, folderTrustEnabled, isTrusted, procEnv, bootEnv)
 	effective.envLoaded = true
 	effective.globalQwenDir = globalDir
 	disc, discErr := collectQwenWorkspaceLocalConfigInRoot(localRoot, absWS, realWS, procEnv, bootEnv, foundEnvFiles, false)
 	effective.WorkspaceLocalConfigRelPaths = disc.RelPaths
 	effective.WorkspaceLocalHomeRelDirs = disc.HomeRelDirs
 	effective.WorkspaceDiscoveryErr = errors.Join(bootLocalErr, fallbackLocalErr, trustLocalErr, overlayLocalErr, discErr)
+	effective.BlockingIOErr = errors.Join(earlySnap.BlockingIOErr, overlayBlockingIOErr)
+	if effective.BlockingIOErr != nil {
+		effective.LoadErr = errors.Join(effective.LoadErr, effective.BlockingIOErr)
+		return effective, effective.LoadErr
+	}
 
 	if !hasSystem && !hasSystemDefaults && !hasUser && !hasWS {
 		return effective, os.ErrNotExist
