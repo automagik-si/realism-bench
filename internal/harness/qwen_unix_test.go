@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -3253,6 +3254,170 @@ func TestFix27TrailingSlashOperatorSettingsPaths(t *testing.T) {
 					t.Fatalf("LoadEffectiveQwenSettingsInRoot = (err=%v, LoadErr=%v), want both nil", res.err, res.snap.LoadErr)
 				}
 				if _, model, ep, ok := ResolveQwenActiveEndpoint("station/weights", res.snap); !ok || model != "station/weights" || ep != "http://127.0.0.1:8242/v1" {
+					t.Fatalf("ResolveQwenActiveEndpoint = (%q, %q, %v), want loopback", model, ep, ok)
+				}
+			})
+		}
+	}
+}
+
+func TestFix28LiteralOperatorPathLimits(t *testing.T) {
+	const loopbackJSON = `{"security":{"auth":{"selectedType":"openai"}},"model":{"name":"station/weights"},"modelProviders":{"openai":[{"id":"station/weights","baseUrl":"http://127.0.0.1:8242/v1"}]}}`
+
+	clearEnv := func(t *testing.T) {
+		t.Helper()
+		for _, k := range []string{
+			"QWEN_HOME", "QWEN_RUNTIME_DIR", "QWEN_AUTH_TYPE", "QWEN_MODEL",
+			"OPENAI_MODEL", "OPENAI_BASE_URL", "OPENAI_API_KEY",
+			"ANTHROPIC_MODEL", "ANTHROPIC_BASE_URL", "GEMINI_MODEL", "GOOGLE_MODEL",
+			"QWEN_CODE_SYSTEM_SETTINGS_PATH", "QWEN_CODE_SYSTEM_DEFAULTS_PATH",
+			"QWEN_CODE_TRUSTED_FOLDERS_PATH",
+		} {
+			t.Setenv(k, "")
+		}
+	}
+
+	extDir := t.TempDir()
+	wsDir := t.TempDir()
+	userDir := filepath.Join(extDir, "valid-user")
+	if err := os.MkdirAll(userDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(userDir, "settings.json"), []byte(loopbackJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Mkfifo(filepath.Join(wsDir, "pipe.fifo"), 0o600); err != nil {
+		t.Fatalf("mkfifo ws pipe.fifo: %v", err)
+	}
+	if err := unix.Mkfifo(filepath.Join(extDir, "pipe.fifo"), 0o600); err != nil {
+		t.Fatalf("mkfifo ext pipe.fifo: %v", err)
+	}
+
+	root, err := os.OpenRoot(wsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = root.Close() })
+
+	// Direct checkLiteralPathLimitInRoot nonblocking + NUL + overlong checks.
+	t.Run("direct_check_nul_and_fifo", func(t *testing.T) {
+		if err := checkLiteralPathLimitInRoot(root, "./bad\x00path"); !errors.Is(err, unix.EINVAL) {
+			t.Fatalf("NUL relative path err = %v, want EINVAL", err)
+		}
+		if err := checkLiteralPathLimitInRoot(nil, "/bad\x00path"); !errors.Is(err, unix.EINVAL) {
+			t.Fatalf("NUL absolute path err = %v, want EINVAL", err)
+		}
+		done := make(chan error, 1)
+		go func() {
+			if err := checkLiteralPathLimitInRoot(root, "./pipe.fifo"); err != nil {
+				done <- err
+				return
+			}
+			done <- checkLiteralPathLimitInRoot(root, filepath.Join(extDir, "pipe.fifo"))
+		}()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("FIFO checkLiteralPathLimitInRoot = %v, want nil", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("checkLiteralPathLimitInRoot blocked on FIFO")
+		}
+	})
+
+	type pathCase struct {
+		name      string
+		rawPath   string
+		wantError bool
+		linuxOnly bool
+	}
+
+	cases := []pathCase{
+		{
+			name:      "rel_4094_missing_slash_ok",
+			rawPath:   strings.Repeat("./", 2043) + "missing/",
+			wantError: false,
+			linuxOnly: true,
+		},
+		{
+			name:      "rel_4095_missing_double_slash_ok",
+			rawPath:   strings.Repeat("./", 2043) + "missing//",
+			wantError: false,
+			linuxOnly: true,
+		},
+		{
+			name:      "abs_4095_missing_slash_ok",
+			rawPath:   "/" + strings.Repeat("./", 2043) + "missing/",
+			wantError: false,
+			linuxOnly: true,
+		},
+		{
+			name:      "rel_4096_missing_slash_enametoolong",
+			rawPath:   strings.Repeat("./", 2044) + "missing/",
+			wantError: true,
+		},
+		{
+			name:      "rel_4101_settings_enametoolong",
+			rawPath:   strings.Repeat("./", 2044) + "settings.json",
+			wantError: true,
+		},
+		{
+			name:      "abs_4096_missing_double_slash_enametoolong",
+			rawPath:   "/" + strings.Repeat("./", 2043) + "missing//",
+			wantError: true,
+		},
+		{
+			name:      "rel_258_name_max_enametoolong",
+			rawPath:   "./" + strings.Repeat("a", 256),
+			wantError: true,
+		},
+	}
+
+	scopes := []struct {
+		name   string
+		envKey string
+		other  string
+	}{
+		{name: "system_settings", envKey: "QWEN_CODE_SYSTEM_SETTINGS_PATH", other: "QWEN_CODE_SYSTEM_DEFAULTS_PATH"},
+		{name: "system_defaults", envKey: "QWEN_CODE_SYSTEM_DEFAULTS_PATH", other: "QWEN_CODE_SYSTEM_SETTINGS_PATH"},
+	}
+
+	for _, sc := range scopes {
+		for _, tc := range cases {
+			t.Run(sc.name+"/"+tc.name, func(t *testing.T) {
+				if tc.linuxOnly && runtime.GOOS != "linux" {
+					t.Skip("exact 4096-byte PATH_MAX boundary control is Linux-specific")
+				}
+				clearEnv(t)
+				t.Setenv("HOME", extDir)
+				t.Setenv("QWEN_HOME", userDir)
+				t.Setenv(sc.envKey, tc.rawPath)
+				t.Setenv(sc.other, filepath.Join(extDir, "absent-other.json"))
+
+				if _, derr := DiscoverWorkspaceLocalQwenConfigInRoot(root, wsDir); derr != nil {
+					t.Fatalf("DiscoverWorkspaceLocalQwenConfigInRoot = %v, want nil", derr)
+				}
+
+				snap, lerr := LoadEffectiveQwenSettingsInRoot(root, wsDir)
+				if snap.WorkspaceDiscoveryErr != nil {
+					t.Fatalf("WorkspaceDiscoveryErr = %v, want nil", snap.WorkspaceDiscoveryErr)
+				}
+				if tc.wantError {
+					if lerr == nil || snap.LoadErr == nil {
+						t.Fatalf("LoadEffectiveQwenSettingsInRoot = (err=%v, LoadErr=%v), want both non-nil ENAMETOOLONG", lerr, snap.LoadErr)
+					}
+					if !errors.Is(lerr, unix.ENAMETOOLONG) {
+						t.Fatalf("LoadEffectiveQwenSettingsInRoot err = %v, want errors.Is(_, ENAMETOOLONG)", lerr)
+					}
+					if auth, model, ep, ok := ResolveQwenActiveEndpoint("station/weights", snap); ok || auth != "" || model != "" || ep != "" {
+						t.Fatalf("ResolveQwenActiveEndpoint = (%q, %q, %q, %v), want empty/false", auth, model, ep, ok)
+					}
+					return
+				}
+				if lerr != nil || snap.LoadErr != nil {
+					t.Fatalf("LoadEffectiveQwenSettingsInRoot = (err=%v, LoadErr=%v), want both nil", lerr, snap.LoadErr)
+				}
+				if _, model, ep, ok := ResolveQwenActiveEndpoint("station/weights", snap); !ok || model != "station/weights" || ep != "http://127.0.0.1:8242/v1" {
 					t.Fatalf("ResolveQwenActiveEndpoint = (%q, %q, %v), want loopback", model, ep, ok)
 				}
 			})

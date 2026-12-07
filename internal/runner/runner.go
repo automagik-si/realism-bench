@@ -130,9 +130,9 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 	}
 	recipeLocal := req.Recipe != nil && strings.TrimSpace(req.Recipe.HardwareGPUs) != ""
 	hintLocal := localityHint(req, modelLabel)
-	initialPublicModel := runstore.CanonicalModel(modelLabel, req.Recipe, hintLocal)
+	reservedPublicModel := runstore.CanonicalModel(modelLabel, req.Recipe, hintLocal)
 
-	runID, runDir, finalDir, err := store.ReserveStagingRunDir(req.Task.ID, req.Harness, initialPublicModel)
+	runID, runDir, finalDir, err := store.ReserveStagingRunDir(req.Task.ID, req.Harness, reservedPublicModel)
 	if err != nil {
 		return runstore.RunBundle{}, err
 	}
@@ -160,25 +160,6 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 		preHomeRoots = nil
 	}()
 
-	// Copy starter workspace & scene rail.json if declared
-	if req.Task.StarterDir != "" || len(req.Task.RailBytes) > 0 {
-		if err := req.Task.CopyStarter(workDir); err != nil {
-			scrubNeeded = false
-			if rmErr := os.RemoveAll(runDir); rmErr != nil {
-				err = errors.Join(err, fmt.Errorf("remove partial staging dir: %w", rmErr))
-			}
-			return runstore.RunBundle{}, err
-		}
-	}
-
-	// Open ONE pinned *os.Root workspace handle and record its directory identity so
-	// discovery, post-run cleanup, and pre-publication identity verification all operate
-	// on the exact same directory inode.
-	wsRoot, wsInfo, err = openPinnedWorkspaceRoot(workDir)
-	if err != nil {
-		return runstore.RunBundle{}, unpublishedRunError(runDir, fmt.Errorf("pin workspace root: %w", err))
-	}
-
 	telOpts := TelemetryOpts{
 		Harness:         req.Harness,
 		Profile:         req.Profile,
@@ -203,102 +184,56 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 		endpointIsLocal  bool
 		explicitRemote   bool
 		vllmMetricsURL   string
+		effectiveIsLocal bool
+		endpointLocality string
+		finalPublicModel string
+		promptFile       string
+		prevRunDirs      []string
 	)
-	if isQwenHarness {
-		// Load effective Qwen settings ONCE after staging through the pinned workspace root
-		// so endpoint locality, public model, run ID re-reservation, and QwenRuntimeDir all
-		// derive from a single snapshot, and bootstrap/discovery errors fail closed.
-		qwenSettingsSnap, qwenSettingsErr = harness.LoadEffectiveQwenSettingsInRoot(wsRoot, workDir)
-		if qwenSettingsSnap.WorkspaceDiscoveryErr != nil {
-			scrubNeeded = false
-			return runstore.RunBundle{}, unpublishedRunError(runDir, fmt.Errorf("discover workspace runtime config: %w", qwenSettingsSnap.WorkspaceDiscoveryErr))
-		}
-		if qwenSettingsErr == nil || errors.Is(qwenSettingsErr, os.ErrNotExist) {
-			endpointIsLocal, explicitRemote, vllmMetricsURL = ResolveEndpointLocalityWithSettings(telOpts, qwenSettingsSnap)
-		}
-	} else {
-		endpointIsLocal, explicitRemote, vllmMetricsURL = ResolveEndpointLocality(telOpts)
-	}
-	discovered, derr := harness.DiscoverAndPinWorkspaceLocalQwenConfigInRoot(wsRoot, workDir)
-	if derr != nil {
-		scrubNeeded = false
-		return runstore.RunBundle{}, unpublishedRunError(runDir, fmt.Errorf("discover workspace runtime config: %w", derr))
-	}
-	preHomeRoots = discovered.HomeRoots
-	if err := validateWorkspaceConfigPaths(
-		[][]string{qwenSettingsSnap.WorkspaceLocalConfigRelPaths, discovered.RelPaths},
-		[][]string{qwenSettingsSnap.WorkspaceLocalHomeRelDirs, discovered.HomeRelDirs},
-	); err != nil {
-		scrubNeeded = false
-		return runstore.RunBundle{}, unpublishedRunError(runDir, err)
-	}
-	extraConfigRelPaths = mergeWorkspaceRelPaths(qwenSettingsSnap.WorkspaceLocalConfigRelPaths, discovered.RelPaths)
-	extraHomeRelDirs = mergeWorkspaceHomeRelDirs(qwenSettingsSnap.WorkspaceLocalHomeRelDirs, discovered.HomeRelDirs)
-	if err := validateNoProtectedCoreInodeCollisionInRoot(wsRoot, extraConfigRelPaths, extraHomeRelDirs); err != nil {
-		scrubNeeded = false
-		return runstore.RunBundle{}, unpublishedRunError(runDir, err)
-	}
-	if starterDir, ok, serr := req.Task.DiskStarterDir(); serr == nil && ok {
-		if starterRoot, oerr := os.OpenRoot(starterDir); oerr == nil {
-			ierr := validateNoProtectedCoreInodeCollisionInRoot(starterRoot, extraConfigRelPaths, extraHomeRelDirs)
-			_ = starterRoot.Close()
-			if ierr != nil {
-				scrubNeeded = false
-				return runstore.RunBundle{}, unpublishedRunError(runDir, ierr)
-			}
-		}
-	}
-	effectiveIsLocal := req.IsLocal || recipeLocal || endpointIsLocal || (!explicitRemote && modelHintLocal)
-	endpointLocality := ""
-	if endpointIsLocal {
-		endpointLocality = "local"
-	} else if explicitRemote && !effectiveIsLocal {
-		endpointLocality = "remote"
-	}
-	finalPublicModel := runstore.CanonicalModel(modelLabel, req.Recipe, effectiveIsLocal)
 
-	// If child-workspace context (e.g., trusted workspace .qwen/settings.json or workspace-relative
-	// QWEN_HOME inside starter) changed the resolved public model identity, reserve a matching
-	// staging directory while keeping the single pre-captured settings snapshot.
-	if finalPublicModel != initialPublicModel {
-		reservedPublicModel := finalPublicModel
-		oldRunDir := runDir
-		newRunID, newRunDir, newFinalDir, rerr := store.ReserveStagingRunDir(req.Task.ID, req.Harness, reservedPublicModel)
-		if rerr != nil {
-			closePinnedHomeRoots(preHomeRoots)
-			preHomeRoots = nil
-			_ = wsRoot.Close()
-			wsRoot = nil
-			_ = os.RemoveAll(oldRunDir)
-			return runstore.RunBundle{}, rerr
-		}
-		newWorkDir := filepath.Join(newRunDir, "workspace")
+	// Stage, initialize PROMPT.md + Git, and evaluate authoritative Qwen settings/locality in a
+	// bounded convergence loop (up to 3 attempts). Re-evaluating after PROMPT.md and .git exist
+	// ensures operator overrides referencing runner-created entries match the child process, and
+	// re-evaluating after re-reservation (without reusing discarded staging directories) ensures
+	// overrides referencing an earlier staging path converge cleanly in the actual launch workspace.
+	const maxStagingAttempts = 3
+	for attempt := 0; attempt < maxStagingAttempts; attempt++ {
+		telOpts.WorkDir = workDir
+		extraConfigRelPaths = nil
+		extraHomeRelDirs = nil
+		qwenSettingsSnap = harness.QwenSettings{}
+		qwenSettingsErr = nil
+		endpointIsLocal, explicitRemote, vllmMetricsURL = false, false, ""
+
+		// Copy starter workspace & scene rail.json if declared
 		if req.Task.StarterDir != "" || len(req.Task.RailBytes) > 0 {
-			if cerr := req.Task.CopyStarter(newWorkDir); cerr != nil {
-				closePinnedHomeRoots(preHomeRoots)
-				preHomeRoots = nil
-				_ = wsRoot.Close()
-				wsRoot = nil
-				if rmErr := os.RemoveAll(oldRunDir); rmErr != nil {
-					cerr = errors.Join(cerr, fmt.Errorf("remove previous staging dir: %w", rmErr))
+			if err := req.Task.CopyStarter(workDir); err != nil {
+				scrubNeeded = false
+				if rmErr := os.RemoveAll(runDir); rmErr != nil {
+					err = errors.Join(err, fmt.Errorf("remove partial staging dir: %w", rmErr))
 				}
-				if rmErr := os.RemoveAll(newRunDir); rmErr != nil {
-					cerr = errors.Join(cerr, fmt.Errorf("remove partial staging dir: %w", rmErr))
-				}
-				return runstore.RunBundle{}, cerr
+				return runstore.RunBundle{}, err
 			}
 		}
-		closePinnedHomeRoots(preHomeRoots)
-		preHomeRoots = nil
-		_ = wsRoot.Close()
-		wsRoot = nil
-		_ = os.RemoveAll(oldRunDir)
-		runID, runDir, finalDir, workDir = newRunID, newRunDir, newFinalDir, newWorkDir
-		telOpts.WorkDir = workDir
+
+		// Open ONE pinned *os.Root workspace handle and record its directory identity so
+		// discovery, post-run cleanup, and pre-publication identity verification all operate
+		// on the exact same directory inode.
 		wsRoot, wsInfo, err = openPinnedWorkspaceRoot(workDir)
 		if err != nil {
 			scrubNeeded = false
 			return runstore.RunBundle{}, unpublishedRunError(runDir, fmt.Errorf("pin workspace root: %w", err))
+		}
+
+		// Run pre-Git discovery & security validation BEFORE writing PROMPT.md or initializing
+		// Git so workspace-local Qwen configs/homes are always excluded from the initial commit.
+		var preQwenSnap harness.QwenSettings
+		if isQwenHarness {
+			preQwenSnap, _ = harness.LoadEffectiveQwenSettingsInRoot(wsRoot, workDir)
+			if preQwenSnap.WorkspaceDiscoveryErr != nil {
+				scrubNeeded = false
+				return runstore.RunBundle{}, unpublishedRunError(runDir, fmt.Errorf("discover workspace runtime config: %w", preQwenSnap.WorkspaceDiscoveryErr))
+			}
 		}
 		discovered, derr := harness.DiscoverAndPinWorkspaceLocalQwenConfigInRoot(wsRoot, workDir)
 		if derr != nil {
@@ -307,42 +242,123 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 		}
 		preHomeRoots = discovered.HomeRoots
 		if err := validateWorkspaceConfigPaths(
-			[][]string{extraConfigRelPaths, discovered.RelPaths},
-			[][]string{extraHomeRelDirs, discovered.HomeRelDirs},
+			[][]string{preQwenSnap.WorkspaceLocalConfigRelPaths, discovered.RelPaths},
+			[][]string{preQwenSnap.WorkspaceLocalHomeRelDirs, discovered.HomeRelDirs},
 		); err != nil {
 			scrubNeeded = false
 			return runstore.RunBundle{}, unpublishedRunError(runDir, err)
 		}
-		extraConfigRelPaths = mergeWorkspaceRelPaths(extraConfigRelPaths, discovered.RelPaths)
-		extraHomeRelDirs = mergeWorkspaceHomeRelDirs(extraHomeRelDirs, discovered.HomeRelDirs)
+		extraConfigRelPaths = mergeWorkspaceRelPaths(preQwenSnap.WorkspaceLocalConfigRelPaths, discovered.RelPaths)
+		extraHomeRelDirs = mergeWorkspaceHomeRelDirs(preQwenSnap.WorkspaceLocalHomeRelDirs, discovered.HomeRelDirs)
 		if err := validateNoProtectedCoreInodeCollisionInRoot(wsRoot, extraConfigRelPaths, extraHomeRelDirs); err != nil {
 			scrubNeeded = false
 			return runstore.RunBundle{}, unpublishedRunError(runDir, err)
 		}
+		if starterDir, ok, serr := req.Task.DiskStarterDir(); serr == nil && ok {
+			if starterRoot, oerr := os.OpenRoot(starterDir); oerr == nil {
+				ierr := validateNoProtectedCoreInodeCollisionInRoot(starterRoot, extraConfigRelPaths, extraHomeRelDirs)
+				_ = starterRoot.Close()
+				if ierr != nil {
+					scrubNeeded = false
+					return runstore.RunBundle{}, unpublishedRunError(runDir, ierr)
+				}
+			}
+		}
+
+		promptFile = filepath.Join(workDir, "PROMPT.md")
+		if err := os.WriteFile(promptFile, []byte(req.Task.Prompt), 0o644); err != nil {
+			return runstore.RunBundle{}, err
+		}
+		if err := initGitRepoWithHomesInRoot(wsRoot, workDir, extraHomeRelDirs, extraConfigRelPaths); err != nil {
+			scrubNeeded = false
+			return runstore.RunBundle{}, unpublishedRunError(runDir, fmt.Errorf("initialize workspace git repo: %w", err))
+		}
+
 		if isQwenHarness {
+			// Take the authoritative post-setup Qwen settings snapshot AFTER PROMPT.md and .git
+			// exist in this exact launch workspace so endpoint locality, public model, runtime
+			// dir, and launch options match what the child process will load.
+			qwenSettingsSnap, qwenSettingsErr = harness.LoadEffectiveQwenSettingsInRoot(wsRoot, workDir)
+			if qwenSettingsSnap.WorkspaceDiscoveryErr != nil {
+				scrubNeeded = false
+				return runstore.RunBundle{}, unpublishedRunError(runDir, fmt.Errorf("discover workspace runtime config: %w", qwenSettingsSnap.WorkspaceDiscoveryErr))
+			}
+			if err := validateWorkspaceConfigPaths(
+				[][]string{qwenSettingsSnap.WorkspaceLocalConfigRelPaths},
+				[][]string{qwenSettingsSnap.WorkspaceLocalHomeRelDirs},
+			); err != nil {
+				scrubNeeded = false
+				return runstore.RunBundle{}, unpublishedRunError(runDir, err)
+			}
+			extraConfigRelPaths = mergeWorkspaceRelPaths(extraConfigRelPaths, qwenSettingsSnap.WorkspaceLocalConfigRelPaths)
+			extraHomeRelDirs = mergeWorkspaceHomeRelDirs(extraHomeRelDirs, qwenSettingsSnap.WorkspaceLocalHomeRelDirs)
+			if err := validateNoProtectedCoreInodeCollisionInRoot(wsRoot, extraConfigRelPaths, extraHomeRelDirs); err != nil {
+				scrubNeeded = false
+				return runstore.RunBundle{}, unpublishedRunError(runDir, err)
+			}
 			if qwenSettingsErr == nil || errors.Is(qwenSettingsErr, os.ErrNotExist) {
 				endpointIsLocal, explicitRemote, vllmMetricsURL = ResolveEndpointLocalityWithSettings(telOpts, qwenSettingsSnap)
 			} else {
 				endpointIsLocal, explicitRemote, vllmMetricsURL = false, false, ""
 			}
-			effectiveIsLocal = req.IsLocal || recipeLocal || endpointIsLocal || (!explicitRemote && modelHintLocal)
-			endpointLocality = ""
-			if endpointIsLocal {
-				endpointLocality = "local"
-			} else if explicitRemote && !effectiveIsLocal {
-				endpointLocality = "remote"
-			}
-			finalPublicModel = runstore.CanonicalModel(modelLabel, req.Recipe, effectiveIsLocal)
+		} else {
+			endpointIsLocal, explicitRemote, vllmMetricsURL = ResolveEndpointLocality(telOpts)
 		}
-		if finalPublicModel != reservedPublicModel {
+
+		effectiveIsLocal = req.IsLocal || recipeLocal || endpointIsLocal || (!explicitRemote && modelHintLocal)
+		endpointLocality = ""
+		if endpointIsLocal {
+			endpointLocality = "local"
+		} else if explicitRemote && !effectiveIsLocal {
+			endpointLocality = "remote"
+		}
+		finalPublicModel = runstore.CanonicalModel(modelLabel, req.Recipe, effectiveIsLocal)
+
+		if finalPublicModel == reservedPublicModel {
+			break
+		}
+
+		closePinnedHomeRoots(preHomeRoots)
+		preHomeRoots = nil
+		_ = wsRoot.Close()
+		wsRoot = nil
+
+		if attempt == maxStagingAttempts-1 {
 			scrubNeeded = false
-			closePinnedHomeRoots(preHomeRoots)
-			preHomeRoots = nil
-			_ = wsRoot.Close()
-			wsRoot = nil
 			_ = os.RemoveAll(runDir)
 			return runstore.RunBundle{}, fmt.Errorf("reserved public model %q drifted to %q", reservedPublicModel, finalPublicModel)
 		}
+
+		// Reserve a fresh staging directory for finalPublicModel that cannot collide with
+		// either current runDir (kept on disk during reservation) or any previously discarded
+		// staging dirs (briefly claimed via empty 0700 placeholders during reservation only).
+		oldRunDir := runDir
+		var tempPlaceholders []string
+		for _, d := range prevRunDirs {
+			if mkErr := os.Mkdir(d, 0o700); mkErr == nil {
+				tempPlaceholders = append(tempPlaceholders, d)
+			}
+		}
+		newRunID, newRunDir, newFinalDir, rerr := store.ReserveStagingRunDir(req.Task.ID, req.Harness, finalPublicModel)
+		for _, d := range tempPlaceholders {
+			_ = os.Remove(d)
+		}
+		if rerr != nil {
+			scrubNeeded = false
+			_ = os.RemoveAll(oldRunDir)
+			return runstore.RunBundle{}, rerr
+		}
+		if rmErr := os.RemoveAll(oldRunDir); rmErr != nil {
+			scrubNeeded = false
+			if rmNewErr := os.RemoveAll(newRunDir); rmNewErr != nil {
+				rmErr = errors.Join(rmErr, fmt.Errorf("remove new staging dir: %w", rmNewErr))
+			}
+			return runstore.RunBundle{}, fmt.Errorf("remove previous staging dir: %w", rmErr)
+		}
+		prevRunDirs = append(prevRunDirs, oldRunDir)
+		runID, runDir, finalDir = newRunID, newRunDir, newFinalDir
+		workDir = filepath.Join(runDir, "workspace")
+		reservedPublicModel = finalPublicModel
 	}
 
 	// When a recipe's declared model replaces the route the run was produced through (e.g.
@@ -359,14 +375,6 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 		}
 	}
 
-	promptFile := filepath.Join(workDir, "PROMPT.md")
-	if err := os.WriteFile(promptFile, []byte(req.Task.Prompt), 0o644); err != nil {
-		return runstore.RunBundle{}, err
-	}
-	if err := initGitRepoWithHomesInRoot(wsRoot, workDir, extraHomeRelDirs, extraConfigRelPaths); err != nil {
-		scrubNeeded = false
-		return runstore.RunBundle{}, unpublishedRunError(runDir, fmt.Errorf("initialize workspace git repo: %w", err))
-	}
 	if isQwenHarness {
 		telOpts.QwenRuntimeDir = harness.QwenRuntimeDirFromSettings(qwenSettingsSnap, workDir)
 	}

@@ -3933,6 +3933,12 @@ func collectQwenWorkspaceLocalConfigInRoot(root *os.Root, absWS, realWS string, 
 	}
 
 	addLiteralFile := func(rawCandidate string, propagateExternalErr bool) error {
+		if lerr := checkLiteralPathLimitInRoot(root, rawCandidate); lerr != nil {
+			if isLiteralPathLimitErr(lerr) {
+				return nil
+			}
+			return lerr
+		}
 		rel, class, aerr := workspaceLocalLiteralRelFileInRoot(root, absWS, realWS, rawCandidate, propagateExternalErr)
 		if aerr != nil {
 			return aerr
@@ -4211,6 +4217,9 @@ func validateOperatorExecutionSandbox(obj *orderedJSONObj) error {
 }
 
 func loadSettingsLayerJSON(filePath string) (*orderedJSONObj, bool, error) {
+	if lerr := checkLiteralPathLimitInRoot(nil, filePath); lerr != nil {
+		return nil, false, fmt.Errorf("operator settings path %q: %w", filePath, lerr)
+	}
 	raw, err := readBoundedRegularFileAtPath(filePath, maxQwenSettingsFileBytes)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -4232,6 +4241,9 @@ func loadSettingsLayerJSON(filePath string) (*orderedJSONObj, bool, error) {
 }
 
 func loadLiteralSettingsLayerInRoot(root *os.Root, absWS, realWS, rawPath, fullPath string) (*orderedJSONObj, bool, bool, error) {
+	if lerr := checkLiteralPathLimitInRoot(root, rawPath); lerr != nil {
+		return nil, false, false, fmt.Errorf("operator settings path %q: %w", rawPath, lerr)
+	}
 	if root != nil {
 		raw, class, err := readWorkspaceLiteralFileInRoot(root, absWS, realWS, rawPath, maxQwenSettingsFileBytes)
 		switch class {

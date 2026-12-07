@@ -4687,3 +4687,382 @@ func TestFix26GitAttributesCUnquoteFallbackAndDirDescent(t *testing.T) {
 		}
 	})
 }
+
+func TestFix28PostSetupOperatorSettingsConvergenceAndPathLimits(t *testing.T) {
+	const loopbackStationJSON = `{"security":{"auth":{"selectedType":"openai"}},"model":{"name":"station/weights"},"modelProviders":{"openai":[{"id":"station/weights","baseUrl":"http://127.0.0.1:8242/v1"}]}}`
+	const loopbackOpenAIJSON = `{"security":{"auth":{"selectedType":"openai"}},"model":{"name":"openai/weights"},"modelProviders":{"openai":[{"id":"openai/weights","baseUrl":"http://127.0.0.1:8242/v1"}]}}`
+
+	clearEnv := func(t *testing.T) {
+		t.Helper()
+		for _, k := range []string{
+			"QWEN_HOME", "QWEN_RUNTIME_DIR", "QWEN_AUTH_TYPE", "QWEN_MODEL",
+			"OPENAI_MODEL", "OPENAI_BASE_URL", "OPENAI_API_KEY",
+			"ANTHROPIC_MODEL", "ANTHROPIC_BASE_URL", "GEMINI_MODEL", "GOOGLE_MODEL",
+			"QWEN_CODE_SYSTEM_SETTINGS_PATH", "QWEN_CODE_SYSTEM_DEFAULTS_PATH",
+			"QWEN_CODE_TRUSTED_FOLDERS_PATH",
+			"REALISM_BENCH_METRICS_URL", "REALISM_BENCH_VLLM_METRICS",
+		} {
+			t.Setenv(k, "")
+		}
+	}
+
+	makeMinimalTask := func(t *testing.T, id string) tasks.Task {
+		t.Helper()
+		taskDir := t.TempDir()
+		starterDir := filepath.Join(taskDir, "starter")
+		if err := os.MkdirAll(starterDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(starterDir, "index.txt"), []byte("hello\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return tasks.Task{
+			ID:         id,
+			Dir:        taskDir,
+			StarterDir: "starter",
+			Prompt:     "Build a small demo without JSON.\n",
+		}
+	}
+
+	scopes := []struct {
+		name   string
+		envKey string
+		other  string
+	}{
+		{name: "system_settings", envKey: "QWEN_CODE_SYSTEM_SETTINGS_PATH", other: "QWEN_CODE_SYSTEM_DEFAULTS_PATH"},
+		{name: "system_defaults", envKey: "QWEN_CODE_SYSTEM_DEFAULTS_PATH", other: "QWEN_CODE_SYSTEM_SETTINGS_PATH"},
+	}
+
+	// Finding 1: evaluate authoritative Qwen settings & endpoint locality AFTER PROMPT.md and .git exist.
+	t.Run("finding1_post_setup_prompt_and_git_paths", func(t *testing.T) {
+		cases := []struct {
+			name         string
+			rawPath      string
+			wantModel    string
+			wantLocal    bool
+			wantLocality string
+		}{
+			{name: "prompt_trailing_slash", rawPath: "./PROMPT.md/", wantModel: "station/weights", wantLocal: false, wantLocality: ""},
+			{name: "git_dir_trailing_slash", rawPath: "./.git/", wantModel: "station/weights", wantLocal: false, wantLocality: ""},
+			{name: "git_head_trailing_slash", rawPath: "./.git/HEAD/", wantModel: "station/weights", wantLocal: false, wantLocality: ""},
+			{name: "prompt_file", rawPath: "./PROMPT.md", wantModel: "station/weights", wantLocal: false, wantLocality: ""},
+			{name: "missing_trailing_slash_control", rawPath: "./missing/", wantModel: "local/weights", wantLocal: true, wantLocality: "local"},
+		}
+
+		for _, sc := range scopes {
+			for _, tc := range cases {
+				t.Run(sc.name+"/"+tc.name, func(t *testing.T) {
+					clearEnv(t)
+					homeDir := t.TempDir()
+					qwenHome := filepath.Join(homeDir, "qwen-home")
+					if err := os.MkdirAll(qwenHome, 0o755); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(filepath.Join(qwenHome, "settings.json"), []byte(loopbackStationJSON), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					t.Setenv("HOME", homeDir)
+					t.Setenv("QWEN_HOME", qwenHome)
+					t.Setenv(sc.envKey, tc.rawPath)
+					t.Setenv(sc.other, filepath.Join(homeDir, "absent-other.json"))
+
+					orig := runAgent
+					runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
+						if _, err := os.Stat(filepath.Join(opts.WorkDir, "PROMPT.md")); err != nil {
+							t.Errorf("PROMPT.md missing in child WorkDir: %v", err)
+						}
+						if _, err := os.Stat(filepath.Join(opts.WorkDir, ".git", "HEAD")); err != nil {
+							t.Errorf(".git/HEAD missing in child WorkDir: %v", err)
+						}
+						now := time.Now()
+						return hud.Result{ExitCode: 0, StartedAt: now, EndedAt: now, WallS: 0.01}, nil
+					}
+					t.Cleanup(func() { runAgent = orig })
+
+					st, err := runstore.Open(t.TempDir())
+					if err != nil {
+						t.Fatal(err)
+					}
+					bundle, err := Execute(context.Background(), st, RunRequest{
+						Task:        makeMinimalTask(t, "alpha"),
+						User:        "tester",
+						Harness:     "qwen",
+						Model:       "station/weights",
+						CustomCmd:   "true",
+						Headless:    true,
+						DisableHUD:  true,
+						SkipPower:   true,
+						SkipMetrics: true,
+					})
+					if err != nil {
+						t.Fatalf("Execute: %v", err)
+					}
+					if bundle.Meta.Model != tc.wantModel || bundle.Meta.IsLocal != tc.wantLocal || bundle.Meta.EndpointLocality != tc.wantLocality {
+						t.Fatalf("meta = (model=%q, is_local=%v, locality=%q), want (%q, %v, %q)",
+							bundle.Meta.Model, bundle.Meta.IsLocal, bundle.Meta.EndpointLocality,
+							tc.wantModel, tc.wantLocal, tc.wantLocality)
+					}
+				})
+			}
+		}
+	})
+
+	// Finding 2: exact initial staging workspace path converges cleanly without reusing discarded dirs.
+	t.Run("finding2_exact_staging_workspace_convergence", func(t *testing.T) {
+		waitFreshSecond := func() string {
+			for {
+				now := time.Now()
+				if now.Nanosecond() < int(400*time.Millisecond) {
+					return now.Format("20060102-150405")
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+		}
+
+		for _, sc := range scopes {
+			for _, trailing := range []string{"", "/"} {
+				suffixName := "no_slash"
+				if trailing != "" {
+					suffixName = "trailing_slash"
+				}
+
+				t.Run(sc.name+"/local_slug_converges/"+suffixName, func(t *testing.T) {
+					clearEnv(t)
+					homeDir := t.TempDir()
+					qwenHome := filepath.Join(homeDir, "qwen-home")
+					if err := os.MkdirAll(qwenHome, 0o755); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(filepath.Join(qwenHome, "settings.json"), []byte(loopbackStationJSON), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					t.Setenv("HOME", homeDir)
+					t.Setenv("QWEN_HOME", qwenHome)
+					t.Setenv(sc.other, filepath.Join(homeDir, "absent-other.json"))
+
+					storeRoot := t.TempDir()
+					st, err := runstore.Open(storeRoot)
+					if err != nil {
+						t.Fatal(err)
+					}
+					ts := waitFreshSecond()
+					collidingWS := filepath.Join(storeRoot, ".staging", "alpha", ts+"_qwen_local-weights", "workspace")
+					t.Setenv(sc.envKey, collidingWS+trailing)
+
+					var childWorkDir string
+					var collidingExistsAtLaunch bool
+					orig := runAgent
+					runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
+						childWorkDir = opts.WorkDir
+						_, serr := os.Lstat(collidingWS)
+						collidingExistsAtLaunch = serr == nil
+						now := time.Now()
+						return hud.Result{ExitCode: 0, StartedAt: now, EndedAt: now, WallS: 0.01}, nil
+					}
+					t.Cleanup(func() { runAgent = orig })
+
+					bundle, err := Execute(context.Background(), st, RunRequest{
+						Task:        makeMinimalTask(t, "alpha"),
+						User:        "tester",
+						Harness:     "qwen",
+						Model:       "station/weights",
+						CustomCmd:   "true",
+						Headless:    true,
+						DisableHUD:  true,
+						SkipPower:   true,
+						SkipMetrics: true,
+					})
+					if err != nil {
+						t.Fatalf("Execute: %v", err)
+					}
+					if collidingExistsAtLaunch {
+						t.Fatalf("colliding initial staging workspace %q still existed when child launched in %q", collidingWS, childWorkDir)
+					}
+					if childWorkDir == collidingWS {
+						t.Fatalf("child launched in colliding initial workspace %q; expected fresh converged workspace", childWorkDir)
+					}
+					if bundle.Meta.Model != "local/weights" || !bundle.Meta.IsLocal || bundle.Meta.EndpointLocality != "local" {
+						t.Fatalf("meta = (model=%q, is_local=%v, locality=%q), want (local/weights, true, local)",
+							bundle.Meta.Model, bundle.Meta.IsLocal, bundle.Meta.EndpointLocality)
+					}
+					if !strings.Contains(bundle.Meta.ID, "_qwen_local-weights") {
+						t.Fatalf("runID = %q, want _qwen_local-weights slug", bundle.Meta.ID)
+					}
+					entries, rerr := os.ReadDir(filepath.Join(storeRoot, ".staging", "alpha"))
+					if rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+						t.Fatalf("ReadDir staging: %v", rerr)
+					}
+					if len(entries) != 0 {
+						t.Fatalf("leftover staging directories: %v", entries)
+					}
+				})
+
+				t.Run(sc.name+"/stable_openai_slug_control/"+suffixName, func(t *testing.T) {
+					clearEnv(t)
+					homeDir := t.TempDir()
+					qwenHome := filepath.Join(homeDir, "qwen-home")
+					if err := os.MkdirAll(qwenHome, 0o755); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(filepath.Join(qwenHome, "settings.json"), []byte(loopbackOpenAIJSON), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					t.Setenv("HOME", homeDir)
+					t.Setenv("QWEN_HOME", qwenHome)
+					t.Setenv(sc.other, filepath.Join(homeDir, "absent-other.json"))
+
+					storeRoot := t.TempDir()
+					st, err := runstore.Open(storeRoot)
+					if err != nil {
+						t.Fatal(err)
+					}
+					ts := waitFreshSecond()
+					collidingWS := filepath.Join(storeRoot, ".staging", "alpha", ts+"_qwen_openai-weights", "workspace")
+					t.Setenv(sc.envKey, collidingWS+trailing)
+
+					var childWorkDir string
+					orig := runAgent
+					runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
+						childWorkDir = opts.WorkDir
+						now := time.Now()
+						return hud.Result{ExitCode: 52, StartedAt: now, EndedAt: now, WallS: 0.01}, nil
+					}
+					t.Cleanup(func() { runAgent = orig })
+
+					bundle, err := Execute(context.Background(), st, RunRequest{
+						Task:        makeMinimalTask(t, "alpha"),
+						User:        "tester",
+						Harness:     "qwen",
+						Model:       "openai/weights",
+						CustomCmd:   "true",
+						Headless:    true,
+						DisableHUD:  true,
+						SkipPower:   true,
+						SkipMetrics: true,
+					})
+					if err != nil {
+						t.Fatalf("Execute: %v", err)
+					}
+					if childWorkDir != collidingWS {
+						t.Fatalf("childWorkDir = %q, want exact colliding workspace %q", childWorkDir, collidingWS)
+					}
+					if bundle.Meta.Model != "openai/weights" || bundle.Meta.IsLocal || bundle.Meta.EndpointLocality != "" {
+						t.Fatalf("meta = (model=%q, is_local=%v, locality=%q), want (openai/weights, false, \"\")",
+							bundle.Meta.Model, bundle.Meta.IsLocal, bundle.Meta.EndpointLocality)
+					}
+					entries, rerr := os.ReadDir(filepath.Join(storeRoot, ".staging", "alpha"))
+					if rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+						t.Fatalf("ReadDir staging: %v", rerr)
+					}
+					if len(entries) != 0 {
+						t.Fatalf("leftover staging directories: %v", entries)
+					}
+				})
+			}
+		}
+	})
+
+	// Finding 3: Linux PATH_MAX / NAME_MAX boundary parity through runner.Execute.
+	t.Run("finding3_overlong_operator_paths_in_execute", func(t *testing.T) {
+		cases := []struct {
+			name         string
+			rawPath      string
+			wantModel    string
+			wantLocal    bool
+			wantLocality string
+			linuxOnly    bool
+		}{
+			{
+				name:         "rel_4094_missing_slash",
+				rawPath:      strings.Repeat("./", 2043) + "missing/",
+				wantModel:    "local/weights",
+				wantLocal:    true,
+				wantLocality: "local",
+				linuxOnly:    true,
+			},
+			{
+				name:         "rel_4095_missing_double_slash",
+				rawPath:      strings.Repeat("./", 2043) + "missing//",
+				wantModel:    "local/weights",
+				wantLocal:    true,
+				wantLocality: "local",
+				linuxOnly:    true,
+			},
+			{
+				name:         "rel_4096_missing_slash",
+				rawPath:      strings.Repeat("./", 2044) + "missing/",
+				wantModel:    "station/weights",
+				wantLocal:    false,
+				wantLocality: "",
+			},
+			{
+				name:         "rel_4101_settings_json",
+				rawPath:      strings.Repeat("./", 2044) + "settings.json",
+				wantModel:    "station/weights",
+				wantLocal:    false,
+				wantLocality: "",
+			},
+			{
+				name:         "rel_258_name_max",
+				rawPath:      "./" + strings.Repeat("a", 256),
+				wantModel:    "station/weights",
+				wantLocal:    false,
+				wantLocality: "",
+			},
+		}
+
+		for _, sc := range scopes {
+			for _, tc := range cases {
+				t.Run(sc.name+"/"+tc.name, func(t *testing.T) {
+					if tc.linuxOnly && runtime.GOOS != "linux" {
+						t.Skip("exact 4096-byte PATH_MAX boundary control is Linux-specific")
+					}
+					clearEnv(t)
+					homeDir := t.TempDir()
+					qwenHome := filepath.Join(homeDir, "qwen-home")
+					if err := os.MkdirAll(qwenHome, 0o755); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(filepath.Join(qwenHome, "settings.json"), []byte(loopbackStationJSON), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					t.Setenv("HOME", homeDir)
+					t.Setenv("QWEN_HOME", qwenHome)
+					t.Setenv(sc.envKey, tc.rawPath)
+					t.Setenv(sc.other, filepath.Join(homeDir, "absent-other.json"))
+
+					orig := runAgent
+					runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
+						now := time.Now()
+						return hud.Result{ExitCode: 0, StartedAt: now, EndedAt: now, WallS: 0.01}, nil
+					}
+					t.Cleanup(func() { runAgent = orig })
+
+					st, err := runstore.Open(t.TempDir())
+					if err != nil {
+						t.Fatal(err)
+					}
+					bundle, err := Execute(context.Background(), st, RunRequest{
+						Task:        makeMinimalTask(t, "alpha"),
+						User:        "tester",
+						Harness:     "qwen",
+						Model:       "station/weights",
+						CustomCmd:   "true",
+						Headless:    true,
+						DisableHUD:  true,
+						SkipPower:   true,
+						SkipMetrics: true,
+					})
+					if err != nil {
+						t.Fatalf("Execute: %v", err)
+					}
+					if bundle.Meta.Model != tc.wantModel || bundle.Meta.IsLocal != tc.wantLocal || bundle.Meta.EndpointLocality != tc.wantLocality {
+						t.Fatalf("meta = (model=%q, is_local=%v, locality=%q), want (%q, %v, %q)",
+							bundle.Meta.Model, bundle.Meta.IsLocal, bundle.Meta.EndpointLocality,
+							tc.wantModel, tc.wantLocal, tc.wantLocality)
+					}
+				})
+			}
+		}
+	})
+}
