@@ -18,6 +18,7 @@ import (
 	"strings"
 	"syscall"
 	"unicode"
+	"unicode/utf8"
 
 	"automagik.si/lmark/internal/runstore"
 	"automagik.si/lmark/internal/tasks"
@@ -2686,7 +2687,7 @@ func IsQwenSensitiveConfigFileName(name string) bool {
 	if isDotEnvFileName(name) {
 		return true
 	}
-	if name == "oauth_creds.lock" {
+	if name == "oauth_creds.lock" || name == "settings.json.corrupted" {
 		return true
 	}
 	if rest, ok := strings.CutPrefix(name, "oauth_creds.lock.stale."); ok {
@@ -2724,6 +2725,7 @@ func QwenHomeGitExcludePatterns() []string {
 		".env.*",
 		"oauth_creds.lock",
 		"oauth_creds.lock.stale." + qwenGitUUIDv4Glob,
+		"settings.json.corrupted",
 	}
 	for digits := 1; digits <= 10; digits++ {
 		pidGlob := "[1-9]" + strings.Repeat("[0-9]", digits-1)
@@ -4096,13 +4098,11 @@ func loadSettingsLayerJSON(filePath string) (*orderedJSONObj, bool, error) {
 		}
 		return nil, false, err
 	}
-	clean, err := sanitizeJSONC(raw)
+	obj, err := parseOrderedJSONObject(stripSettingsJSONComments(raw))
 	if err != nil {
-		return nil, false, err
-	}
-	obj, err := parseOrderedJSONObject(clean)
-	if err != nil {
-		return nil, false, err
+		// Match Qwen 0.29.5 readSettingsLayers (chunk-IH52ZLCU.js): a malformed or non-object
+		// settings layer falls back to empty {} while remaining valid layers still apply.
+		return nil, false, nil
 	}
 	return obj, true, nil
 }
@@ -4123,13 +4123,9 @@ func loadLiteralSettingsLayerInRoot(root *os.Root, absWS, realWS, rawPath, fullP
 				}
 				return nil, false, true, err
 			}
-			clean, serr := sanitizeJSONC(raw)
-			if serr != nil {
-				return nil, false, false, serr
-			}
-			obj, perr := parseOrderedJSONObject(clean)
+			obj, perr := parseOrderedJSONObject(stripSettingsJSONComments(raw))
 			if perr != nil {
-				return nil, false, false, perr
+				return nil, false, false, nil
 			}
 			return obj, true, false, nil
 		default:
@@ -4155,13 +4151,9 @@ func loadHomeSettingsLayerInRoot(root *os.Root, absWS, realWS, globalDir string,
 				}
 				return nil, false, true, err
 			}
-			clean, serr := sanitizeJSONC(raw)
-			if serr != nil {
-				return nil, false, false, serr
-			}
-			obj, perr := parseOrderedJSONObject(clean)
+			obj, perr := parseOrderedJSONObject(stripSettingsJSONComments(raw))
 			if perr != nil {
-				return nil, false, false, perr
+				return nil, false, false, nil
 			}
 			return obj, true, false, nil
 		}
@@ -4281,15 +4273,10 @@ func LoadEffectiveQwenSettingsInRoot(root *os.Root, workspaceDir string) (QwenSe
 				rerr = os.ErrNotExist
 			}
 			if rerr == nil {
-				clean, serr := sanitizeJSONC(raw)
-				if serr != nil {
-					return earlySnap, serr
+				if parsed, perr := parseOrderedJSONObject(stripSettingsJSONComments(raw)); perr == nil {
+					wsObj = parsed
+					hasWS = true
 				}
-				wsObj, err = parseOrderedJSONObject(clean)
-				if err != nil {
-					return earlySnap, err
-				}
-				hasWS = true
 			} else if !isPathNotExistOrNotDir(rerr) {
 				earlySnap.WorkspaceDiscoveryErr = errors.Join(earlySnap.WorkspaceDiscoveryErr, rerr)
 				return earlySnap, rerr
@@ -4725,6 +4712,119 @@ func ResolveQwenActiveEndpoint(requestedModel string, settings QwenSettings) (au
 		return authType, modelID, settings.Security.Auth.BaseURL, true
 	}
 	return authType, modelID, "", false
+}
+
+func isEscapedQuote(s []byte, quotePos int) bool {
+	index := quotePos - 1
+	backslashCount := 0
+	for index >= 0 && s[index] == '\\' {
+		index--
+		backslashCount++
+	}
+	return backslashCount%2 == 1
+}
+
+func isJSSpaceRune(r rune) bool {
+	switch r {
+	case ' ', '\t', '\n', '\r', '\v', '\f',
+		'\u00A0', '\uFEFF', '\u1680',
+		'\u2028', '\u2029', '\u202F', '\u205F', '\u3000':
+		return true
+	}
+	return r >= '\u2000' && r <= '\u200A'
+}
+
+func stripCommentWithWhitespace(segment []byte) []byte {
+	out := make([]byte, 0, len(segment))
+	for i := 0; i < len(segment); {
+		r, size := utf8.DecodeRune(segment[i:])
+		if r != utf8.RuneError || size != 1 {
+			if isJSSpaceRune(r) {
+				out = append(out, segment[i:i+size]...)
+			} else {
+				out = append(out, ' ')
+			}
+		} else {
+			out = append(out, ' ')
+		}
+		i += size
+	}
+	return out
+}
+
+// stripSettingsJSONComments matches Qwen 0.29.5 readSettingsLayers
+// (chunk-IH52ZLCU.js + node_modules/strip-json-comments/index.js in chunk-EKRCICRK.js):
+// strips at most one leading UTF-8 BOM, then strips // (terminated only by \r\n or \n,
+// NOT bare \r) and /* ... */ (including unclosed /* and /*/ to EOF) comments outside JSON
+// strings, replacing non-whitespace comment characters with ASCII space while preserving
+// JS whitespace runes. Trailing commas are NOT stripped so strict JSON parsing rejects them.
+func stripSettingsJSONComments(raw []byte) []byte {
+	s := bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
+
+	const (
+		commentNone   = 0
+		commentSingle = 1
+		commentMulti  = 2
+	)
+
+	insideString := false
+	insideComment := commentNone
+	offset := 0
+	out := make([]byte, 0, len(s))
+
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		hasNext := i+1 < len(s)
+		var next byte
+		if hasNext {
+			next = s[i+1]
+		}
+
+		if insideComment == commentNone && c == '"' {
+			if !isEscapedQuote(s, i) {
+				insideString = !insideString
+			}
+		}
+		if insideString {
+			continue
+		}
+
+		if insideComment == commentNone && c == '/' && hasNext && next == '/' {
+			out = append(out, s[offset:i]...)
+			offset = i
+			insideComment = commentSingle
+			i++
+		} else if insideComment == commentSingle && c == '\r' && hasNext && next == '\n' {
+			i++
+			insideComment = commentNone
+			out = append(out, stripCommentWithWhitespace(s[offset:i])...)
+			offset = i
+			continue
+		} else if insideComment == commentSingle && c == '\n' {
+			insideComment = commentNone
+			out = append(out, stripCommentWithWhitespace(s[offset:i])...)
+			offset = i
+		} else if insideComment == commentNone && c == '/' && hasNext && next == '*' {
+			out = append(out, s[offset:i]...)
+			offset = i
+			insideComment = commentMulti
+			i++
+			continue
+		} else if insideComment == commentMulti && c == '*' && hasNext && next == '/' {
+			i++
+			insideComment = commentNone
+			out = append(out, stripCommentWithWhitespace(s[offset:i+1])...)
+			offset = i + 1
+			continue
+		}
+	}
+
+	if insideComment != commentNone {
+		out = append(out, stripCommentWithWhitespace(s[offset:])...)
+	} else {
+		out = append(out, s[offset:]...)
+	}
+	return out
 }
 
 func isJSONASCIIWhitespace(c byte) bool {

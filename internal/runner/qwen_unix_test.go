@@ -3300,8 +3300,9 @@ func TestFix23RunnerAtomicUnlinkAndSystemGitAttributes(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read .git/info/reset-attributes: %v", err)
 		}
-		if string(resetBytes) != workspaceGitResetAttributesContent {
-			t.Fatalf(".git/info/reset-attributes = %q, want %q", string(resetBytes), workspaceGitResetAttributesContent)
+		wantReset := buildWorkspaceGitResetAttributesContent(nil)
+		if string(resetBytes) != wantReset {
+			t.Fatalf(".git/info/reset-attributes = %q, want %q", string(resetBytes), wantReset)
 		}
 		freshHome := t.TempDir()
 		freshEnv := []string{"PATH=" + os.Getenv("PATH"), "HOME=" + freshHome}
@@ -3529,6 +3530,467 @@ func TestFix23RunnerAtomicUnlinkAndSystemGitAttributes(t *testing.T) {
 						tc.wantModel, tc.wantLocal, tc.wantLocality)
 				}
 			})
+		}
+	})
+}
+
+func TestFix24SettingsFallbackCorruptedScrubAndCrossFileGitAttrMacros(t *testing.T) {
+	clearQwenEnv := func(t *testing.T) {
+		t.Helper()
+		for _, k := range []string{
+			"QWEN_HOME", "QWEN_RUNTIME_DIR", "QWEN_CODE_SYSTEM_SETTINGS_PATH",
+			"QWEN_CODE_SYSTEM_DEFAULTS_PATH", "QWEN_CODE_TRUSTED_FOLDERS_PATH",
+			"OPENAI_BASE_URL", "OPENAI_MODEL", "QWEN_MODEL", "QWEN_AUTH_TYPE",
+		} {
+			t.Setenv(k, "")
+			_ = os.Unsetenv(k)
+		}
+	}
+
+	t.Run("Finding 1: runner publishes exact model and locality for all 5 Astra workspace settings.json fixtures", func(t *testing.T) {
+		wsBase := `{"security":{"auth":{"selectedType":"openai"}},"model":{"name":"station/weights"},"modelProviders":{"openai":[{"id":"station/weights","baseUrl":"http://127.0.0.1:8241/v1"}]}}`
+		wsTrailingObj := `{"security":{"auth":{"selectedType":"openai"}},"model":{"name":"station/weights"},"modelProviders":{"openai":[{"id":"station/weights","baseUrl":"http://127.0.0.1:8241/v1"}]},}`
+		wsTrailingArr := `{"security":{"auth":{"selectedType":"openai"}},"model":{"name":"station/weights"},"modelProviders":{"openai":[{"id":"station/weights","baseUrl":"http://127.0.0.1:8241/v1"},]}}`
+
+		for _, tc := range []struct {
+			name         string
+			wsBody       string
+			wantModel    string
+			wantLocal    bool
+			wantLocality string
+		}{
+			{name: "ordinary_json", wsBody: wsBase, wantModel: "local/weights", wantLocal: true, wantLocality: "local"},
+			{name: "lf_comment", wsBody: "// note\n" + wsBase, wantModel: "local/weights", wantLocal: true, wantLocality: "local"},
+			{name: "crlf_comment", wsBody: "// note\r\n" + wsBase, wantModel: "local/weights", wantLocal: true, wantLocality: "local"},
+			{name: "bare_cr_comment", wsBody: "// note\r" + wsBase, wantModel: "station/weights", wantLocal: false, wantLocality: "remote"},
+			{name: "trailing_comma_obj", wsBody: wsTrailingObj, wantModel: "station/weights", wantLocal: false, wantLocality: "remote"},
+			{name: "trailing_comma_arr", wsBody: wsTrailingArr, wantModel: "station/weights", wantLocal: false, wantLocality: "remote"},
+			{name: "unclosed_block_comment", wsBody: wsBase + " /* unclosed", wantModel: "local/weights", wantLocal: true, wantLocality: "local"},
+			{name: "slash_star_slash", wsBody: wsBase + " /*/", wantModel: "local/weights", wantLocal: true, wantLocality: "local"},
+			{name: "malformed_comma_only", wsBody: `{,}`, wantModel: "station/weights", wantLocal: false, wantLocality: "remote"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				clearQwenEnv(t)
+				homeDir := t.TempDir()
+				t.Setenv("HOME", homeDir)
+				if err := os.MkdirAll(filepath.Join(homeDir, ".qwen"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(homeDir, ".qwen", "settings.json"), []byte(`{
+					"security": {"folderTrust": {"enabled": true}, "auth": {"selectedType": "openai"}},
+					"model": {"name": "station/weights"},
+					"modelProviders": {"openai": [{"id": "station/weights", "baseUrl": "https://station.example.com/v1"}]}
+				}`), 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				taskDir := t.TempDir()
+				starterDir := filepath.Join(taskDir, "starter")
+				if err := os.MkdirAll(filepath.Join(starterDir, ".qwen"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(starterDir, "package.json"), []byte(`{"name":"demo"}`), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(starterDir, "index.html"), []byte("<!doctype html>\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(starterDir, ".qwen", "settings.json"), []byte(tc.wsBody), 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				storeRoot := t.TempDir()
+				if err := os.WriteFile(filepath.Join(homeDir, ".qwen", "trustedFolders.json"), []byte(fmt.Sprintf("{%q:\"TRUST_FOLDER\"}", storeRoot)), 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				orig := runAgent
+				runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
+					now := time.Now()
+					return hud.Result{ExitCode: 0, StartedAt: now, EndedAt: now, WallS: 0.1}, nil
+				}
+				t.Cleanup(func() { runAgent = orig })
+
+				st, err := runstore.Open(storeRoot)
+				if err != nil {
+					t.Fatal(err)
+				}
+				bundle, err := Execute(context.Background(), st, RunRequest{
+					Task:        tasks.Task{ID: "r-rain-window", Dir: taskDir, StarterDir: "starter", Prompt: "build"},
+					User:        "tester",
+					Harness:     "qwen",
+					Model:       "station/weights",
+					Headless:    true,
+					DisableHUD:  true,
+					SkipPower:   true,
+					SkipMetrics: true,
+				})
+				if err != nil {
+					t.Fatalf("Execute(%s): %v", tc.name, err)
+				}
+				if bundle.Meta.Model != tc.wantModel || bundle.Meta.IsLocal != tc.wantLocal || bundle.Meta.EndpointLocality != tc.wantLocality {
+					t.Fatalf("Execute(%s) meta = (Model=%q, IsLocal=%v, EndpointLocality=%q), want (%q, %v, %q)",
+						tc.name, bundle.Meta.Model, bundle.Meta.IsLocal, bundle.Meta.EndpointLocality,
+						tc.wantModel, tc.wantLocal, tc.wantLocality)
+				}
+			})
+		}
+	})
+
+	t.Run("Finding 2: settings.json.corrupted excluded from baseline, scrubbed post-run, rejected in git history, unrelated files kept", func(t *testing.T) {
+		clearQwenEnv(t)
+		homeDir := t.TempDir()
+		t.Setenv("HOME", homeDir)
+		t.Setenv("QWEN_HOME", "./custom-qwen-home")
+
+		taskDir := t.TempDir()
+		starterDir := filepath.Join(taskDir, "starter")
+		for _, sub := range []string{".qwen", "custom-qwen-home"} {
+			if err := os.MkdirAll(filepath.Join(starterDir, sub), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for rel, body := range map[string]string{
+			"package.json":                          `{"name":"demo"}`,
+			"index.html":                            "<!doctype html>\n",
+			"app.corrupted":                         "preserve-app",
+			"notes.json.corrupted":                  "preserve-notes-json",
+			".qwen/notes.corrupted":                 "preserve-qwen-notes",
+			".qwen/settings.json.corrupted":         `{"pre":"existing-recovery-fixture",}`,
+			"custom-qwen-home/settings.json.corrupted": `{"pre":"custom-home-recovery",}`,
+		} {
+			if err := os.WriteFile(filepath.Join(starterDir, rel), []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		orig := runAgent
+		runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
+			// Simulate Qwen 0.29.5 creating settings.json.corrupted during the run in both homes.
+			for _, rel := range []string{".qwen/settings.json.corrupted", "custom-qwen-home/settings.json.corrupted"} {
+				if err := os.WriteFile(filepath.Join(opts.WorkDir, rel), []byte(`{"runtime":"recovery-copy",}`), 0o600); err != nil {
+					t.Fatalf("write runtime %s: %v", rel, err)
+				}
+			}
+			now := time.Now()
+			return hud.Result{ExitCode: 0, StartedAt: now, EndedAt: now, WallS: 0.1}, nil
+		}
+		t.Cleanup(func() { runAgent = orig })
+
+		st, err := runstore.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		bundle, err := Execute(context.Background(), st, RunRequest{
+			Task:        tasks.Task{ID: "r-rain-window", Dir: taskDir, StarterDir: "starter", Prompt: "build"},
+			User:        "tester",
+			Harness:     "qwen",
+			Model:       "test-model",
+			Headless:    true,
+			DisableHUD:  true,
+			SkipPower:   true,
+			SkipMetrics: true,
+		})
+		if err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		pubWS := filepath.Join(bundle.Dir, "workspace")
+
+		// Both pre-existing and agent-created settings.json.corrupted must be absent from workspace & git.
+		for _, scrubbed := range []string{".qwen/settings.json.corrupted", "custom-qwen-home/settings.json.corrupted"} {
+			if _, err := os.Lstat(filepath.Join(pubWS, scrubbed)); !os.IsNotExist(err) {
+				t.Fatalf("expected %s to be scrubbed, lstat err=%v", scrubbed, err)
+			}
+		}
+		// Unrelated *.corrupted files must be preserved untouched!
+		for rel, want := range map[string]string{
+			"app.corrupted":        "preserve-app",
+			"notes.json.corrupted": "preserve-notes-json",
+			".qwen/notes.corrupted": "preserve-qwen-notes",
+		} {
+			got, err := os.ReadFile(filepath.Join(pubWS, rel))
+			if err != nil || string(got) != want {
+				t.Fatalf("unrelated file %s = (%q, %v), want (%q, nil)", rel, string(got), err, want)
+			}
+		}
+		// Verify Git history/objects contain neither recovery copy.
+		if err := verifyNoSensitivePathsInGit(pubWS, nil, []string{"custom-qwen-home"}); err != nil {
+			t.Fatalf("verifyNoSensitivePathsInGit on clean published bundle: %v", err)
+		}
+
+		// Negative control: if settings.json.corrupted is force-committed into git, verifyNoSensitivePathsInGit MUST refuse.
+		badWS := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(badWS, ".qwen"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := initGitRepoWithHomes(badWS, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(badWS, ".qwen", "settings.json.corrupted"), []byte(`{,}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := runGitChecked(badWS, "add", "-f", ".qwen/settings.json.corrupted"); err != nil {
+			t.Fatal(err)
+		}
+		if err := verifyNoSensitivePathsInGit(badWS, nil, nil); err == nil {
+			t.Fatal("verifyNoSensitivePathsInGit accepted .qwen/settings.json.corrupted in git index, want error")
+		}
+		if err := runGitChecked(badWS, "commit", "-q", "-m", "leak", "--no-verify"); err != nil {
+			t.Fatal(err)
+		}
+		if err := runGitChecked(badWS, "rm", "-q", "--cached", ".qwen/settings.json.corrupted"); err != nil {
+			t.Fatal(err)
+		}
+		if err := verifyNoSensitivePathsInGit(badWS, nil, nil); err == nil {
+			t.Fatal("verifyNoSensitivePathsInGit accepted .qwen/settings.json.corrupted in git history, want error")
+		}
+	})
+
+	t.Run("Finding 3: cross-file /etc/gitattributes macros, nested .gitattributes, post-run refresh, hijacked binary, and workspace-owned macros", func(t *testing.T) {
+		clearQwenEnv(t)
+		homeDir := t.TempDir()
+		t.Setenv("HOME", homeDir)
+
+		idBlob := "$Id: 0000000000000000000000000000000000000000 $\n"
+		taskDir := t.TempDir()
+		starterDir := filepath.Join(taskDir, "starter")
+		if err := os.MkdirAll(filepath.Join(starterDir, "sub"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		rootGitAttrs := strings.Join([]string{
+			"[attr]ws-owned ident",
+			"attr-check.txt binary",
+			"index.html release-id",
+			"ws-macro.txt ws-owned",
+			"\"spaced file.html\" quoted-macro",
+			"",
+		}, "\n")
+		subGitAttrs := "nested.html release-id\n"
+		starterFiles := map[string]string{
+			"package.json":     `{"name":"demo"}`,
+			"index.html":       idBlob,
+			"sub/nested.html":  idBlob,
+			"attr-check.txt":   idBlob,
+			"ws-macro.txt":     "hello\n",
+			"spaced file.html": idBlob,
+			".gitattributes":   rootGitAttrs,
+			"sub/.gitattributes": subGitAttrs,
+		}
+		for rel, body := range starterFiles {
+			if err := os.WriteFile(filepath.Join(starterDir, rel), []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		orig := runAgent
+		runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
+			// Also exercise post-run refresh: agent adds a nested .gitattributes referencing a new custom macro.
+			if err := os.MkdirAll(filepath.Join(opts.WorkDir, "agentdir"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(opts.WorkDir, "agentdir", ".gitattributes"), []byte("added.html agent-macro\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(opts.WorkDir, "agentdir", "added.html"), []byte(idBlob), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := runGitChecked(opts.WorkDir, "add", "agentdir/.gitattributes", "agentdir/added.html"); err != nil {
+				t.Fatal(err)
+			}
+			if err := runGitChecked(opts.WorkDir, "commit", "-q", "-m", "agent adds nested gitattributes", "--no-verify"); err != nil {
+				t.Fatal(err)
+			}
+			now := time.Now()
+			return hud.Result{ExitCode: 0, StartedAt: now, EndedAt: now, WallS: 0.1}, nil
+		}
+		t.Cleanup(func() { runAgent = orig })
+
+		st, err := runstore.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		bundle, err := Execute(context.Background(), st, RunRequest{
+			Task:        tasks.Task{ID: "r-rain-window", Dir: taskDir, StarterDir: "starter", Prompt: "build"},
+			User:        "tester",
+			Harness:     "qwen",
+			Model:       "test-model",
+			Headless:    true,
+			DisableHUD:  true,
+			SkipPower:   true,
+			SkipMetrics: true,
+		})
+		if err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		pubWS := filepath.Join(bundle.Dir, "workspace")
+
+		// Verify .git/info/reset-attributes includes [attr]binary -diff -merge -text and all workspace + post-run custom macro shadows.
+		resetBytes, err := os.ReadFile(filepath.Join(pubWS, ".git", "info", "reset-attributes"))
+		if err != nil {
+			t.Fatalf("read reset-attributes: %v", err)
+		}
+		resetText := string(resetBytes)
+		for _, wantLine := range []string{
+			"[attr]binary -diff -merge -text\n",
+			"[attr]agent-macro\n",
+			"[attr]quoted-macro\n",
+			"[attr]release-id\n",
+			"[attr]ws-owned\n",
+			workspaceGitResetAttributesContent,
+		} {
+			if !strings.Contains(resetText, wantLine) {
+				t.Fatalf("reset-attributes missing %q:\n%s", wantLine, resetText)
+			}
+		}
+
+		// Verify starter blobs are byte-exact in HEAD~1 (baseline commit).
+		for _, rel := range []string{"index.html", "sub/nested.html", "attr-check.txt", "spaced file.html"} {
+			gotBlob, err := runGitCheckedOutput(pubWS, "show", "HEAD~1:"+rel)
+			if err != nil || gotBlob != idBlob {
+				t.Fatalf("baseline blob %s = (%q, %v), want exact %q", rel, gotBlob, err, idBlob)
+			}
+		}
+
+		bwrapPath, lookErr := exec.LookPath("bwrap")
+		if lookErr != nil {
+			t.Logf("bwrap not installed; skipping mounted /etc/gitattributes cross-file macro check")
+			return
+		}
+		sysAttrFile := filepath.Join(t.TempDir(), "sys-gitattributes")
+		sysAttrContent := strings.Join([]string{
+			"index.html ident",
+			"[attr]release-id ident",
+			"[attr]quoted-macro ident",
+			"[attr]agent-macro ident",
+			"[attr]binary ident",
+			"[attr]text ident",
+			"[attr]ws-owned text",
+			"",
+		}, "\n")
+		if err := os.WriteFile(sysAttrFile, []byte(sysAttrContent), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		freshHome := t.TempDir()
+		freshEnv := []string{"PATH=" + os.Getenv("PATH"), "HOME=" + freshHome}
+
+		runInBwrap := func(cwd string, env []string, gitArgs ...string) (string, error) {
+			args := []string{
+				"--bind", "/", "/",
+				"--dev", "/dev",
+				"--proc", "/proc",
+				"--overlay-src", "/etc",
+				"--tmp-overlay", "/etc",
+				"--ro-bind", sysAttrFile, "/etc/gitattributes",
+				"--chdir", cwd,
+				"git",
+			}
+			args = append(args, gitArgs...)
+			cmd := exec.Command(bwrapPath, args...)
+			cmd.Env = env
+			out, err := cmd.CombinedOutput()
+			return string(out), err
+		}
+
+		// Positive control: unisolated repo sees system macro [attr]release-id ident.
+		ctrlRepo := t.TempDir()
+		if out, err := runInBwrap(ctrlRepo, freshEnv, "init", "-q"); err != nil {
+			t.Logf("bwrap userns unavailable (%v: %s); skipping mounted /etc/gitattributes sub-check", err, strings.TrimSpace(out))
+			return
+		}
+		if err := os.WriteFile(filepath.Join(ctrlRepo, ".gitattributes"), []byte("index.html release-id\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if ctrlOut, err := runInBwrap(ctrlRepo, freshEnv, "check-attr", "ident", "--", "index.html"); err != nil || !strings.Contains(ctrlOut, "index.html: ident: set") {
+			t.Fatalf("positive control cross-file system macro failed: err=%v out=%q", err, ctrlOut)
+		}
+
+		// Immediate fresh-HOME git status --porcelain (before any mtime touch) MUST be empty!
+		if out, err := runInBwrap(pubWS, freshEnv, "status", "--porcelain"); err != nil || strings.TrimSpace(out) != "" {
+			t.Fatalf("immediate fresh-HOME bwrap git status = (%q, %v), want empty", out, err)
+		}
+
+		// Check attributes under mounted /etc/gitattributes!
+		checkAttrExpectations := []struct {
+			file  string
+			attrs []string
+			wants []string
+		}{
+			{
+				file:  "index.html",
+				attrs: []string{"ident", "release-id"},
+				wants: []string{"ident: unspecified", "release-id: set"},
+			},
+			{
+				file:  "sub/nested.html",
+				attrs: []string{"ident", "release-id"},
+				wants: []string{"ident: unspecified", "release-id: set"},
+			},
+			{
+				file:  "spaced file.html",
+				attrs: []string{"ident", "quoted-macro"},
+				wants: []string{"ident: unspecified", "quoted-macro: set"},
+			},
+			{
+				file:  "agentdir/added.html",
+				attrs: []string{"ident", "agent-macro"},
+				wants: []string{"ident: unspecified", "agent-macro: set"},
+			},
+			{
+				file:  "attr-check.txt",
+				attrs: []string{"binary", "ident", "diff", "merge", "text"},
+				wants: []string{"binary: set", "ident: unspecified", "diff: unset", "merge: unset", "text: unset"},
+			},
+			{
+				file:  "ws-macro.txt",
+				attrs: []string{"ident", "text", "ws-owned"},
+				wants: []string{"ident: set", "text: unspecified", "ws-owned: set"},
+			},
+		}
+		for _, tc := range checkAttrExpectations {
+			args := append([]string{"check-attr"}, tc.attrs...)
+			args = append(args, "--", tc.file)
+			out, err := runInBwrap(pubWS, freshEnv, args...)
+			if err != nil {
+				t.Fatalf("bwrap check-attr %s: %v\n%s", tc.file, err, out)
+			}
+			for _, want := range tc.wants {
+				if !strings.Contains(out, want) {
+					t.Fatalf("bwrap check-attr %s missing %q:\n%s", tc.file, want, out)
+				}
+			}
+		}
+
+		// Touch timestamps so Git re-examines file contents, then verify status across all 5 views!
+		future := time.Now().Add(2 * time.Second)
+		for _, rel := range []string{"index.html", "sub/nested.html", "attr-check.txt", "ws-macro.txt", "spaced file.html", "agentdir/added.html"} {
+			if err := os.Chtimes(filepath.Join(pubWS, rel), future, future); err != nil {
+				t.Fatal(err)
+			}
+		}
+		outsideDir := t.TempDir()
+		for _, tc := range []struct {
+			name string
+			cwd  string
+			env  []string
+			args []string
+		}{
+			{name: "producer_root", cwd: pubWS, env: os.Environ(), args: []string{"status", "--porcelain"}},
+			{name: "fresh_root", cwd: pubWS, env: freshEnv, args: []string{"status", "--porcelain"}},
+			{name: "fresh_subdir", cwd: filepath.Join(pubWS, "sub"), env: freshEnv, args: []string{"status", "--porcelain"}},
+			{name: "fresh_git_dir_work_tree", cwd: outsideDir, env: freshEnv, args: []string{"--git-dir=" + filepath.Join(pubWS, ".git"), "--work-tree=" + pubWS, "status", "--porcelain"}},
+		} {
+			out, err := runInBwrap(tc.cwd, tc.env, tc.args...)
+			if err != nil || strings.TrimSpace(out) != "" {
+				t.Fatalf("bwrap git %s after mtime refresh = (%q, %v), want empty", tc.name, out, err)
+			}
+		}
+
+		movedWS := filepath.Join(t.TempDir(), "moved-bundle-ws")
+		if err := os.Rename(pubWS, movedWS); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := runInBwrap(movedWS, freshEnv, "status", "--porcelain"); err != nil || strings.TrimSpace(out) != "" {
+			t.Fatalf("bwrap git status after move = (%q, %v), want empty", out, err)
 		}
 	})
 }

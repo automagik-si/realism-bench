@@ -2277,15 +2277,17 @@ func TestFix23HarnessJSONCParity(t *testing.T) {
 			})
 		}
 
-		// CR-terminated single-line comments inside settings.json itself must also parse cleanly.
+		// settings.json uses Qwen 0.29.5 strip-json-comments + strict JSON.parse + malformed-layer
+		// fallback to {} (NOT jsonc-parser), so bare CR after // eats the object and falls back
+		// to the user remote provider, while LF/CRLF // and unclosed /* or /*/ succeed.
 		writeTrust(fmt.Sprintf("{%q:\"TRUST_FOLDER\"}", wsPath))
 		writeWSSettings("// ws comment\r" + wsJSON)
 		cfg, err := LoadEffectiveQwenSettingsInRoot(root, wsPath)
 		if err != nil {
 			t.Fatalf("LoadEffectiveQwenSettingsInRoot(CR comment in ws settings): %v", err)
 		}
-		if _, model, ep, ok := ResolveQwenActiveEndpoint("", cfg); !ok || model != "local/weights" || ep != "http://127.0.0.1:8241/v1" {
-			t.Fatalf("CR ws settings = (%q, %q, %v), want local/weights", model, ep, ok)
+		if _, model, ep, ok := ResolveQwenActiveEndpoint("", cfg); !ok || model != "station/weights" || ep != "https://station.example.com/v1" {
+			t.Fatalf("CR ws settings = (%q, %q, %v), want user fallback (station/weights, https://station.example.com/v1, true)", model, ep, ok)
 		}
 		writeWSSettings(wsJSON)
 
@@ -2315,12 +2317,283 @@ func TestFix23HarnessJSONCParity(t *testing.T) {
 			})
 		}
 
-		// Invalid block comments or invalid commas in workspace settings.json must return a parse error.
+		// Malformed workspace settings.json falls back to empty {} (user remote provider),
+		// while appended unclosed /* and /*/ succeed (strip-json-comments parity).
 		writeTrust(fmt.Sprintf("{%q:\"TRUST_FOLDER\"}", wsPath))
-		for _, bad := range []string{`{} /* unclosed`, `{} /*/`, `{,}`, `{"a":1,,}`, `{/*c*/,}`} {
+		for _, okBody := range []string{wsJSON + " /* unclosed", wsJSON + " /*/"} {
+			writeWSSettings(okBody)
+			cfg, err := LoadEffectiveQwenSettingsInRoot(root, wsPath)
+			if err != nil {
+				t.Fatalf("LoadEffectiveQwenSettingsInRoot(ws settings %q): %v", okBody, err)
+			}
+			if _, model, ep, ok := ResolveQwenActiveEndpoint("", cfg); !ok || model != "local/weights" || ep != "http://127.0.0.1:8241/v1" {
+				t.Fatalf("ws settings %q = (%q, %q, %v), want local/weights", okBody, model, ep, ok)
+			}
+		}
+		for _, bad := range []string{`{,}`, `{"a":1,,}`, `{/*c*/,}`, `[]`, `null`, ``} {
 			writeWSSettings(bad)
-			if _, err := LoadEffectiveQwenSettingsInRoot(root, wsPath); err == nil {
-				t.Fatalf("LoadEffectiveQwenSettingsInRoot(ws settings %q) = nil, want parse error", bad)
+			cfg, err := LoadEffectiveQwenSettingsInRoot(root, wsPath)
+			if err != nil {
+				t.Fatalf("LoadEffectiveQwenSettingsInRoot(malformed ws settings %q) unexpected error: %v", bad, err)
+			}
+			if _, model, ep, ok := ResolveQwenActiveEndpoint("", cfg); !ok || model != "station/weights" || ep != "https://station.example.com/v1" {
+				t.Fatalf("malformed ws settings %q = (%q, %q, %v), want user fallback station/weights", bad, model, ep, ok)
+			}
+		}
+	})
+}
+
+func TestFix24SettingsLoaderAndCorruptedRecovery(t *testing.T) {
+	t.Run("stripSettingsJSONComments direct parity with Qwen 0.29.5 strip-json-comments", func(t *testing.T) {
+		validCases := []struct {
+			name string
+			raw  string
+		}{
+			{name: "ordinary", raw: `{"a":1}`},
+			{name: "bom", raw: "\xef\xbb\xbf" + `{"a":1}`},
+			{name: "lf_line_comment", raw: "// c\n{\"a\":1}"},
+			{name: "crlf_line_comment", raw: "// c\r\n{\"a\":1}"},
+			{name: "eof_line_comment", raw: `{"a":1}// eof`},
+			{name: "closed_block", raw: `/* c */{"a":1}`},
+			{name: "empty_block", raw: `/**/{"a":1}`},
+			{name: "unclosed_block_after_obj", raw: `{"a":1} /* unclosed`},
+			{name: "slash_star_slash_after_obj", raw: `{"a":1} /*/`},
+			{name: "quoted_delimiters", raw: `{"a":"// /* */","b":"esc\" // still str","c":"esc\\"} // real`},
+		}
+		for _, tc := range validCases {
+			t.Run(tc.name, func(t *testing.T) {
+				stripped := stripSettingsJSONComments([]byte(tc.raw))
+				if _, err := parseOrderedJSONObject(stripped); err != nil {
+					t.Fatalf("parseOrderedJSONObject(stripSettingsJSONComments(%q) = %q) failed: %v", tc.raw, string(stripped), err)
+				}
+			})
+		}
+
+		invalidCases := []struct {
+			name string
+			raw  string
+		}{
+			{name: "bare_cr_eats_object", raw: "// c\r{\"a\":1}"},
+			{name: "trailing_comma_object", raw: `{"a":1,}`},
+			{name: "trailing_comma_array", raw: `{"a":[1,]}`},
+			{name: "comma_only", raw: `{,}`},
+			{name: "root_array", raw: `[1,2]`},
+			{name: "root_null", raw: `null`},
+			{name: "empty", raw: ``},
+			{name: "js_nbsp_preserved_in_comment", raw: "/*\u00a0*/{\"a\":1}"},
+		}
+		for _, tc := range invalidCases {
+			t.Run(tc.name, func(t *testing.T) {
+				stripped := stripSettingsJSONComments([]byte(tc.raw))
+				if obj, err := parseOrderedJSONObject(stripped); err == nil {
+					t.Fatalf("expected parse error for %q (stripped=%q), got %+v", tc.raw, string(stripped), obj)
+				}
+			})
+		}
+	})
+
+	t.Run("Finding 1: all 5 Astra settings.json table rows and security fail-closed errors", func(t *testing.T) {
+		for _, k := range []string{
+			"QWEN_HOME", "QWEN_CODE_SYSTEM_SETTINGS_PATH", "QWEN_CODE_SYSTEM_DEFAULTS_PATH",
+			"QWEN_CODE_TRUSTED_FOLDERS_PATH", "OPENAI_BASE_URL", "OPENAI_MODEL", "QWEN_MODEL",
+		} {
+			t.Setenv(k, "")
+			_ = os.Unsetenv(k)
+		}
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		qwenHome := filepath.Join(home, ".qwen")
+		if err := os.MkdirAll(qwenHome, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		userJSON := `{
+			"security": {"folderTrust": {"enabled": true}, "auth": {"selectedType": "openai"}},
+			"model": {"name": "station/weights"},
+			"modelProviders": {"openai": [{"id": "station/weights", "baseUrl": "https://station.example.com/v1"}]}
+		}`
+		if err := os.WriteFile(filepath.Join(qwenHome, "settings.json"), []byte(userJSON), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		wsPath := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(wsPath, ".qwen"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(qwenHome, "trustedFolders.json"), []byte(fmt.Sprintf("{%q:\"TRUST_FOLDER\"}", wsPath)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		root, err := os.OpenRoot(wsPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = root.Close() })
+
+		wsBase := `{"security":{"auth":{"selectedType":"openai"}},"model":{"name":"station/weights"},"modelProviders":{"openai":[{"id":"station/weights","baseUrl":"http://127.0.0.1:8241/v1"}]}}`
+		wsTrailingObj := `{"security":{"auth":{"selectedType":"openai"}},"model":{"name":"station/weights"},"modelProviders":{"openai":[{"id":"station/weights","baseUrl":"http://127.0.0.1:8241/v1"}]},}`
+		wsTrailingArr := `{"security":{"auth":{"selectedType":"openai"}},"model":{"name":"station/weights"},"modelProviders":{"openai":[{"id":"station/weights","baseUrl":"http://127.0.0.1:8241/v1"},]}}`
+
+		cases := []struct {
+			name   string
+			body   string
+			wantEP string
+		}{
+			{name: "ordinary_json", body: wsBase, wantEP: "http://127.0.0.1:8241/v1"},
+			{name: "lf_line_comment", body: "// note\n" + wsBase, wantEP: "http://127.0.0.1:8241/v1"},
+			{name: "crlf_line_comment", body: "// note\r\n" + wsBase, wantEP: "http://127.0.0.1:8241/v1"},
+			{name: "bare_cr_after_comment", body: "// note\r" + wsBase, wantEP: "https://station.example.com/v1"},
+			{name: "trailing_comma_object", body: wsTrailingObj, wantEP: "https://station.example.com/v1"},
+			{name: "trailing_comma_array", body: wsTrailingArr, wantEP: "https://station.example.com/v1"},
+			{name: "unclosed_block_comment", body: wsBase + " /* unclosed", wantEP: "http://127.0.0.1:8241/v1"},
+			{name: "slash_star_slash", body: wsBase + " /*/", wantEP: "http://127.0.0.1:8241/v1"},
+			{name: "malformed_comma_only", body: `{,}`, wantEP: "https://station.example.com/v1"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if err := os.WriteFile(filepath.Join(wsPath, ".qwen", "settings.json"), []byte(tc.body), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				cfg, err := LoadEffectiveQwenSettingsInRoot(root, wsPath)
+				if err != nil {
+					t.Fatalf("LoadEffectiveQwenSettingsInRoot(%s): %v", tc.name, err)
+				}
+				if cfg.WorkspaceDiscoveryErr != nil {
+					t.Fatalf("LoadEffectiveQwenSettingsInRoot(%s) WorkspaceDiscoveryErr = %v, want nil", tc.name, cfg.WorkspaceDiscoveryErr)
+				}
+				_, model, ep, ok := ResolveQwenActiveEndpoint("station/weights", cfg)
+				if !ok || model != "station/weights" || ep != tc.wantEP {
+					t.Fatalf("%s resolved = (model=%q, ep=%q, ok=%v), want (station/weights, %q, true)", tc.name, model, ep, ok, tc.wantEP)
+				}
+			})
+		}
+
+		// Security errors on workspace settings.json MUST still fail closed!
+		t.Run("security_oversized_fails_closed", func(t *testing.T) {
+			big := make([]byte, maxQwenSettingsFileBytes+64)
+			for i := range big {
+				big[i] = ' '
+			}
+			big[0], big[len(big)-1] = '{', '}'
+			if err := os.WriteFile(filepath.Join(wsPath, ".qwen", "settings.json"), big, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			snap, err := LoadEffectiveQwenSettingsInRoot(root, wsPath)
+			if err == nil || snap.WorkspaceDiscoveryErr == nil {
+				t.Fatalf("oversized workspace settings.json = (err=%v, discErr=%v), want both non-nil", err, snap.WorkspaceDiscoveryErr)
+			}
+		})
+
+		t.Run("security_chmod_0000_fails_closed", func(t *testing.T) {
+			if os.Geteuid() == 0 {
+				t.Skip("running as root bypasses chmod 0000")
+			}
+			p := filepath.Join(wsPath, ".qwen", "settings.json")
+			if err := os.WriteFile(p, []byte(`{}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(p, 0o000); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(p, 0o600) })
+			snap, err := LoadEffectiveQwenSettingsInRoot(root, wsPath)
+			if err == nil || snap.WorkspaceDiscoveryErr == nil {
+				t.Fatalf("chmod 0000 workspace settings.json = (err=%v, discErr=%v), want both non-nil", err, snap.WorkspaceDiscoveryErr)
+			}
+		})
+
+		t.Run("security_fifo_fails_closed_nonblocking", func(t *testing.T) {
+			p := filepath.Join(wsPath, ".qwen", "settings.json")
+			_ = os.Remove(p)
+			if err := unix.Mkfifo(p, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Remove(p) })
+			done := make(chan struct{})
+			var snap QwenSettings
+			var lerr error
+			go func() {
+				snap, lerr = LoadEffectiveQwenSettingsInRoot(root, wsPath)
+				close(done)
+			}()
+			select {
+			case <-done:
+				if lerr == nil || snap.WorkspaceDiscoveryErr == nil {
+					t.Fatalf("FIFO workspace settings.json = (err=%v, discErr=%v), want both non-nil", lerr, snap.WorkspaceDiscoveryErr)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("LoadEffectiveQwenSettingsInRoot blocked on FIFO workspace settings.json")
+			}
+		})
+	})
+
+	t.Run("Finding 2: settings.json.corrupted classification, git exclude, and discovery", func(t *testing.T) {
+		if !IsQwenSensitiveConfigFileName("settings.json.corrupted") {
+			t.Fatal("IsQwenSensitiveConfigFileName(settings.json.corrupted) = false, want true")
+		}
+		for _, unrelated := range []string{
+			"app.corrupted",
+			"notes.json.corrupted",
+			"notes.corrupted",
+			"settings.json.corrupted.bak",
+			"settings.json.corrupted.lock",
+			"trustedFolders.json.corrupted",
+		} {
+			if IsQwenSensitiveConfigFileName(unrelated) {
+				t.Fatalf("IsQwenSensitiveConfigFileName(%q) = true, want false", unrelated)
+			}
+		}
+		if IsQwenLockDirName("settings.json.corrupted.lock") {
+			t.Fatal("IsQwenLockDirName(settings.json.corrupted.lock) = true, want false")
+		}
+		foundExclude := false
+		for _, pat := range QwenHomeGitExcludePatterns() {
+			if pat == "settings.json.corrupted" {
+				foundExclude = true
+				break
+			}
+		}
+		if !foundExclude {
+			t.Fatalf("QwenHomeGitExcludePatterns() missing settings.json.corrupted: %v", QwenHomeGitExcludePatterns())
+		}
+
+		ws := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(ws, ".qwen"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(ws, "custom-home"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for rel, body := range map[string]string{
+			".qwen/settings.json.corrupted":       "{,}",
+			".qwen/notes.corrupted":               "keep",
+			"custom-home/settings.json.corrupted": "{,}",
+			"custom-home/notes.json.corrupted":    "keep",
+			"app.corrupted":                       "keep",
+		} {
+			if err := os.WriteFile(filepath.Join(ws, rel), []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		t.Setenv("QWEN_HOME", "./custom-home")
+		root, err := os.OpenRoot(ws)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = root.Close() })
+		disc, err := DiscoverWorkspaceLocalQwenConfigInRoot(root, ws)
+		if err != nil {
+			t.Fatalf("DiscoverWorkspaceLocalQwenConfigInRoot: %v", err)
+		}
+		gotSet := map[string]bool{}
+		for _, p := range disc.RelPaths {
+			gotSet[p] = true
+		}
+		for _, want := range []string{".qwen/settings.json.corrupted", "custom-home/settings.json.corrupted"} {
+			if !gotSet[want] {
+				t.Fatalf("DiscoverWorkspaceLocalQwenConfigInRoot missing %q in %v", want, disc.RelPaths)
+			}
+		}
+		for _, unwanted := range []string{".qwen/notes.corrupted", "custom-home/notes.json.corrupted", "app.corrupted"} {
+			if gotSet[unwanted] {
+				t.Fatalf("DiscoverWorkspaceLocalQwenConfigInRoot unexpectedly included %q in %v", unwanted, disc.RelPaths)
 			}
 		}
 	})

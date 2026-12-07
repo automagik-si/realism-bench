@@ -250,18 +250,18 @@ func TestDetectQwenModels(t *testing.T) {
 	tmp := t.TempDir()
 	settingsPath := filepath.Join(tmp, "settings.json")
 	settingsJSON := "\xef\xbb\xbf" + `{
-  // JSONC single-line comment with "quotes"
+  // single-line comment with "quotes"
   "modelProviders": {
     /* block comment before openai providers */
     "openai": [
-      {"id": "Qwen/Qwen4-35B-A3B", "name": "Qwen4 35B \"Local\" \\", "baseUrl": "http://127.0.0.1:8000/v1",},
+      {"id": "Qwen/Qwen4-35B-A3B", "name": "Qwen4 35B \"Local\" \\", "baseUrl": "http://127.0.0.1:8000/v1"},
       {"id": "Qwen/Qwen4-Coder", "name": "Qwen4 Coder", "baseUrl": "http://localhost:8001/v1"},
-      {"id": "Qwen/Qwen4-35B-A3B", "name": "Duplicate Entry"}, // trailing comma in array
-    ],
+      {"id": "Qwen/Qwen4-35B-A3B", "name": "Duplicate Entry"} // comment after last array entry
+    ]
   },
   "model": {
-    "name": "Qwen/Qwen4-Default",
-  },
+    "name": "Qwen/Qwen4-Default"
+  }
 }`
 	if err := os.WriteFile(settingsPath, []byte(settingsJSON), 0o644); err != nil {
 		t.Fatal(err)

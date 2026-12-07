@@ -3,6 +3,7 @@ package runner
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -533,6 +534,9 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 			if gerr := verifyNoSensitivePathsInGit(workDir, allSensitivePaths, allHomeRelDirs); gerr != nil {
 				return runstore.RunBundle{}, errors.Join(err, unpublishedRunError(runDir, gerr))
 			}
+			if rerr := writeWorkspaceGitResetAttributesInRoot(wsRoot, workDir, false); rerr != nil {
+				return runstore.RunBundle{}, errors.Join(err, unpublishedRunError(runDir, rerr))
+			}
 			if merr := runstore.WriteStarterExcludedManifest(runDir, allSensitivePaths); merr != nil {
 				return runstore.RunBundle{}, errors.Join(err, unpublishedRunError(runDir, fmt.Errorf("write starter excluded manifest: %w", merr)))
 			}
@@ -690,6 +694,9 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 	}
 	if gerr := verifyNoSensitivePathsInGit(workDir, allSensitivePaths, allHomeRelDirs); gerr != nil {
 		return runstore.RunBundle{}, unpublishedRunError(runDir, gerr)
+	}
+	if rerr := writeWorkspaceGitResetAttributesInRoot(wsRoot, workDir, false); rerr != nil {
+		return runstore.RunBundle{}, unpublishedRunError(runDir, rerr)
 	}
 	if merr := runstore.WriteStarterExcludedManifest(runDir, allSensitivePaths); merr != nil {
 		return runstore.RunBundle{}, unpublishedRunError(runDir, fmt.Errorf("write starter excluded manifest: %w", merr))
@@ -1770,18 +1777,292 @@ func writeWorkspaceGitExclude(dir string, homeRelDirs, extraRelPaths []string) e
 const (
 	workspaceGitResetAttributesRelPath = ".git/info/reset-attributes"
 	workspaceGitResetAttributesContent = "* !text !eol !ident !filter !working-tree-encoding !crlf !diff !merge !binary !whitespace !export-ignore !export-subst !delta !encoding !conflict-marker-size\n"
+	maxWorkspaceGitAttributesFileBytes = 1 << 20 // 1 MiB per .gitattributes file
 )
 
-func writeWorkspaceGitResetAttributes(dir string) error {
-	infoDir := filepath.Join(dir, ".git", "info")
-	if err := os.MkdirAll(infoDir, 0o755); err != nil {
-		return fmt.Errorf("create git info dir for reset-attributes: %w", err)
+var gitBuiltinNonBinaryAttrNames = []string{
+	"text",
+	"eol",
+	"ident",
+	"filter",
+	"working-tree-encoding",
+	"crlf",
+	"diff",
+	"merge",
+	"whitespace",
+	"export-ignore",
+	"export-subst",
+	"delta",
+	"encoding",
+	"conflict-marker-size",
+}
+
+var gitBuiltinAttrNames = map[string]bool{
+	"text":                  true,
+	"eol":                   true,
+	"ident":                 true,
+	"filter":                true,
+	"working-tree-encoding": true,
+	"crlf":                  true,
+	"diff":                  true,
+	"merge":                 true,
+	"binary":                true,
+	"whitespace":            true,
+	"export-ignore":         true,
+	"export-subst":          true,
+	"delta":                 true,
+	"encoding":              true,
+	"conflict-marker-size":  true,
+}
+
+func isValidGitAttrName(name string) bool {
+	if len(name) == 0 {
+		return false
 	}
-	resetPath := filepath.Join(infoDir, "reset-attributes")
-	if err := os.WriteFile(resetPath, []byte(workspaceGitResetAttributesContent), 0o644); err != nil {
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		isAlnum := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+		if i == 0 {
+			if !isAlnum && c != '_' && c != '.' {
+				return false
+			}
+		} else {
+			if !isAlnum && c != '_' && c != '.' && c != '-' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// parseGitAttributesCustomNames extracts all valid custom (non-built-in) Git attribute names
+// referenced on rule or macro lines in raw .gitattributes bytes.
+func parseGitAttributesCustomNames(raw []byte, out map[string]struct{}) {
+	raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
+	for _, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimSuffix(line, "\r")
+		i := 0
+		for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
+			i++
+		}
+		if i >= len(line) || line[i] == '#' {
+			continue
+		}
+		// Skip the first field ([attr]<macro>, C-quoted pattern, or unquoted pattern).
+		switch {
+		case strings.HasPrefix(line[i:], "[attr]"):
+			for i < len(line) && line[i] != ' ' && line[i] != '\t' {
+				i++
+			}
+		case line[i] == '"':
+			i++
+			for i < len(line) {
+				if line[i] == '\\' {
+					i += 2
+					continue
+				}
+				if line[i] == '"' {
+					i++
+					break
+				}
+				i++
+			}
+			for i < len(line) && line[i] != ' ' && line[i] != '\t' {
+				i++
+			}
+		default:
+			for i < len(line) && line[i] != ' ' && line[i] != '\t' {
+				if line[i] == '\\' && i+1 < len(line) && (line[i+1] == ' ' || line[i+1] == '\t' || line[i+1] == '\\') {
+					i += 2
+					continue
+				}
+				i++
+			}
+		}
+		if i >= len(line) {
+			continue
+		}
+		for _, tok := range strings.Fields(line[i:]) {
+			if strings.Contains(tok, "=") {
+				continue
+			}
+			if strings.HasPrefix(tok, "-") || strings.HasPrefix(tok, "!") {
+				tok = tok[1:]
+			}
+			if !isValidGitAttrName(tok) || gitBuiltinAttrNames[tok] {
+				continue
+			}
+			out[tok] = struct{}{}
+		}
+	}
+}
+
+// collectWorkspaceGitAttributeNames walks the workspace using pinned *os.Root handles
+// (skipping .git/ and never following symlinks) to gather sorted unique custom Git attribute
+// names referenced in root and nested .gitattributes files (plus .git/info/attributes if present).
+func collectWorkspaceGitAttributeNames(wsRoot *os.Root, workDir string) ([]string, error) {
+	root := wsRoot
+	if root == nil {
+		var err error
+		root, err = os.OpenRoot(workDir)
+		if err != nil {
+			return nil, fmt.Errorf("open workspace root for gitattributes scan: %w", err)
+		}
+		defer root.Close()
+	}
+
+	names := make(map[string]struct{})
+	var walk func(cur *os.Root)
+	walk = func(cur *os.Root) {
+		df, err := cur.Open(".")
+		if err != nil {
+			return
+		}
+		entries, rerr := df.ReadDir(-1)
+		_ = df.Close()
+		if rerr != nil {
+			return
+		}
+		for _, e := range entries {
+			name := e.Name()
+			if name == ".git" {
+				continue
+			}
+			if name == ".gitattributes" {
+				st, lerr := cur.Lstat(name)
+				if lerr != nil || st.Mode()&os.ModeSymlink != 0 || !st.Mode().IsRegular() {
+					continue
+				}
+				raw, berr := tasks.ReadBoundedRegularFileInRoot(cur, name, maxWorkspaceGitAttributesFileBytes)
+				if berr != nil {
+					continue
+				}
+				parseGitAttributesCustomNames(raw, names)
+				continue
+			}
+			st, lerr := cur.Lstat(name)
+			if lerr != nil || st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
+				continue
+			}
+			sub, oerr := cur.OpenRoot(name)
+			if oerr != nil {
+				continue
+			}
+			subSt, serr := sub.Stat(".")
+			if serr == nil && os.SameFile(st, subSt) {
+				walk(sub)
+			}
+			_ = sub.Close()
+		}
+	}
+	walk(root)
+
+	if infoRoot, closeInfo, err := openRealSubdirRoot(root, []string{".git", "info"}); err == nil {
+		if st, lerr := infoRoot.Lstat("attributes"); lerr == nil && st.Mode()&os.ModeSymlink == 0 && st.Mode().IsRegular() {
+			if raw, berr := tasks.ReadBoundedRegularFileInRoot(infoRoot, "attributes", maxWorkspaceGitAttributesFileBytes); berr == nil {
+				parseGitAttributesCustomNames(raw, names)
+			}
+		}
+		closeInfo()
+	}
+
+	out := make([]string, 0, len(names))
+	for name := range names {
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+func buildWorkspaceGitResetAttributesContent(customAttrNames []string) string {
+	var b strings.Builder
+	b.WriteString("[attr]binary -diff -merge -text\n")
+	for _, name := range gitBuiltinNonBinaryAttrNames {
+		b.WriteString("[attr]")
+		b.WriteString(name)
+		b.WriteByte('\n')
+	}
+	for _, name := range customAttrNames {
+		b.WriteString("[attr]")
+		b.WriteString(name)
+		b.WriteByte('\n')
+	}
+	b.WriteString(workspaceGitResetAttributesContent)
+	return b.String()
+}
+
+func writeWorkspaceGitResetAttributesInRoot(wsRoot *os.Root, dir string, createInfoDir bool) error {
+	root := wsRoot
+	if root == nil {
+		var err error
+		root, err = os.OpenRoot(dir)
+		if err != nil {
+			return fmt.Errorf("open workspace root for reset-attributes: %w", err)
+		}
+		defer root.Close()
+	}
+	if createInfoDir {
+		gitRoot, closeGit, gerr := openRealSubdirRoot(root, []string{".git"})
+		if gerr != nil {
+			return fmt.Errorf("open .git dir for reset-attributes: %w", gerr)
+		}
+		if err := gitRoot.Mkdir("info", 0o755); err != nil && !errors.Is(err, os.ErrExist) {
+			closeGit()
+			return fmt.Errorf("create git info dir for reset-attributes: %w", err)
+		}
+		closeGit()
+	}
+	infoRoot, closeInfo, err := openRealSubdirRoot(root, []string{".git", "info"})
+	if err != nil {
+		if !createInfoDir && isWorkspaceNotExistOrNotDir(err) {
+			return nil
+		}
+		return fmt.Errorf("open git info dir for reset-attributes: %w", err)
+	}
+	defer closeInfo()
+
+	customAttrs, err := collectWorkspaceGitAttributeNames(root, dir)
+	if err != nil {
+		return err
+	}
+	content := buildWorkspaceGitResetAttributesContent(customAttrs)
+
+	st, lerr := infoRoot.Lstat("reset-attributes")
+	if lerr != nil && !isWorkspaceNotExistOrNotDir(lerr) {
+		return fmt.Errorf("stat git reset-attributes: %w", lerr)
+	}
+	var f *os.File
+	if lerr == nil {
+		if st.Mode()&os.ModeSymlink != 0 || !st.Mode().IsRegular() {
+			return fmt.Errorf("refusing non-regular %s", workspaceGitResetAttributesRelPath)
+		}
+		f, err = infoRoot.OpenFile("reset-attributes", os.O_WRONLY|os.O_TRUNC, 0o644)
+		if err != nil {
+			return fmt.Errorf("open git reset-attributes: %w", err)
+		}
+		fi, serr := f.Stat()
+		if serr != nil || !fi.Mode().IsRegular() || !os.SameFile(st, fi) {
+			_ = f.Close()
+			return fmt.Errorf("git reset-attributes changed during open")
+		}
+	} else {
+		f, err = infoRoot.OpenFile("reset-attributes", os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+		if err != nil {
+			return fmt.Errorf("create git reset-attributes: %w", err)
+		}
+	}
+	if _, err := io.WriteString(f, content); err != nil {
+		_ = f.Close()
 		return fmt.Errorf("write git reset-attributes: %w", err)
 	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("close git reset-attributes: %w", err)
+	}
 	return nil
+}
+
+func writeWorkspaceGitResetAttributes(dir string) error {
+	return writeWorkspaceGitResetAttributesInRoot(nil, dir, true)
 }
 
 func initGitRepoWithHomesInRoot(wsRoot *os.Root, dir string, homeRelDirs, extraRelPaths []string) error {
@@ -1821,7 +2102,7 @@ func initGitRepoWithHomesInRoot(wsRoot *os.Root, dir string, homeRelDirs, extraR
 	if err := runGitChecked(dir, "config", "core.excludesFile", os.DevNull); err != nil {
 		return fmt.Errorf("git config core.excludesFile: %w", err)
 	}
-	if err := writeWorkspaceGitResetAttributes(dir); err != nil {
+	if err := writeWorkspaceGitResetAttributesInRoot(wsRoot, dir, true); err != nil {
 		return err
 	}
 	if err := runGitChecked(dir, "config", "core.attributesFile", workspaceGitResetAttributesRelPath); err != nil {

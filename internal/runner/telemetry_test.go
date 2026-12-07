@@ -262,7 +262,8 @@ func TestQwenSessionTelemetryAndLocalEndpoint(t *testing.T) {
 	t.Setenv("REALISM_BENCH_METRICS_URL", "")
 	t.Setenv("REALISM_BENCH_VLLM_METRICS", "")
 
-	// 1. Write synthetic JSONC ~/.qwen/settings.json with BOM, comments, trailing commas, and local/remote baseUrls.
+	// 1. Write synthetic ~/.qwen/settings.json with BOM, comments, and local/remote baseUrls
+	// matching Qwen 0.29.5 strip-json-comments + strict JSON.parse syntax.
 	qwenDir := filepath.Join(home, ".qwen")
 	if err := os.MkdirAll(qwenDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -272,10 +273,10 @@ func TestQwenSessionTelemetryAndLocalEndpoint(t *testing.T) {
   "modelProviders": {
     "openai": [
       /* local vllm */
-      {"id": "Qwen/Qwen4-35B-A3B", "name": "Local Qwen4", "baseUrl": "http://127.0.0.1:8000/v1",},
-      {"id": "cloud-model", "name": "Remote Model", "baseUrl": "https://api.example.com/v1"},
-    ],
-  },
+      {"id": "Qwen/Qwen4-35B-A3B", "name": "Local Qwen4", "baseUrl": "http://127.0.0.1:8000/v1"},
+      {"id": "cloud-model", "name": "Remote Model", "baseUrl": "https://api.example.com/v1"}
+    ]
+  }
 }`
 	if err := os.WriteFile(filepath.Join(qwenDir, "settings.json"), []byte(settings), 0o644); err != nil {
 		t.Fatal(err)
