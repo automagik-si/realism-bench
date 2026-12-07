@@ -899,12 +899,16 @@ func cloneOrderedJSONValue(v any) any {
 	}
 }
 
-func resolveEnvVarsInOrderedJSONValue(v any, bootEnv, homeEnv map[string]string, getMode func() qwenProcessEnvEqualsMode, ambiguous *bool) any {
+type ambiguousJSONString struct {
+	val string
+}
+
+func resolveEnvVarsInOrderedJSONValue(v any, bootEnv, homeEnv map[string]string, getMode func() qwenProcessEnvEqualsMode) any {
 	switch x := v.(type) {
 	case string:
 		resolved, amb := resolveQwenEnvVarsWithEnvAndModeTracked(x, bootEnv, homeEnv, getMode)
-		if amb && ambiguous != nil {
-			*ambiguous = true
+		if amb {
+			return ambiguousJSONString{val: resolved}
 		}
 		return resolved
 	case *orderedJSONObj:
@@ -913,18 +917,61 @@ func resolveEnvVarsInOrderedJSONValue(v any, bootEnv, homeEnv map[string]string,
 		}
 		out := newOrderedJSONObj()
 		for _, f := range x.Fields {
-			out.Set(f.Key, resolveEnvVarsInOrderedJSONValue(f.Val, bootEnv, homeEnv, getMode, ambiguous))
+			out.Set(f.Key, resolveEnvVarsInOrderedJSONValue(f.Val, bootEnv, homeEnv, getMode))
 		}
 		return out
 	case []any:
 		out := make([]any, len(x))
 		for i, item := range x {
-			out[i] = resolveEnvVarsInOrderedJSONValue(item, bootEnv, homeEnv, getMode, ambiguous)
+			out[i] = resolveEnvVarsInOrderedJSONValue(item, bootEnv, homeEnv, getMode)
 		}
 		return out
 	default:
 		return v
 	}
+}
+
+func hasAmbiguousJSONValue(v any) bool {
+	switch x := v.(type) {
+	case ambiguousJSONString:
+		return true
+	case *orderedJSONObj:
+		if x == nil {
+			return false
+		}
+		for _, f := range x.Fields {
+			if hasAmbiguousJSONValue(f.Val) {
+				return true
+			}
+		}
+		return false
+	case []any:
+		for _, item := range x {
+			if hasAmbiguousJSONValue(item) {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+func hasAmbiguousEffectiveQwenSettings(trustCheckObj, mergedObj *orderedJSONObj) bool {
+	if trustCheckObj != nil {
+		if enVal, ok := getOrderedJSONNestedProperty(trustCheckObj, "security.folderTrust.enabled"); ok && hasAmbiguousJSONValue(enVal) {
+			return true
+		}
+	}
+	if mergedObj == nil {
+		return false
+	}
+	for _, key := range []string{"env", "security", "model", "modelProviders", "providerProtocol", "advanced"} {
+		if val, ok := mergedObj.Get(key); ok && hasAmbiguousJSONValue(val) {
+			return true
+		}
+	}
+	return false
 }
 
 func stripWorkspaceRestrictedJSON(ws *orderedJSONObj) *orderedJSONObj {
@@ -1063,6 +1110,13 @@ func writeOrderedJSON(buf *bytes.Buffer, v any) error {
 		}
 		buf.WriteByte(']')
 		return nil
+	case ambiguousJSONString:
+		b, err := json.Marshal(x.val)
+		if err != nil {
+			return err
+		}
+		buf.Write(b)
+		return nil
 	case json.Number:
 		buf.WriteString(x.String())
 		return nil
@@ -1094,6 +1148,8 @@ func jsTruthyValue(v any) bool {
 		return tv
 	case string:
 		return tv != ""
+	case ambiguousJSONString:
+		return tv.val != ""
 	case float64:
 		return tv != 0 && !math.IsNaN(tv)
 	case json.Number:
@@ -2686,44 +2742,171 @@ func classifyLinuxELFEqualsMode(binPath string) qwenProcessEnvEqualsMode {
 	return classifyOpenLinuxELF(ef, binPath)
 }
 
+const maxLinuxShebangLineBytes = 255
+
+func splitASCIISpaceTab(s string) []string {
+	return strings.FieldsFunc(s, func(r rune) bool {
+		return r == ' ' || r == '\t'
+	})
+}
+
 func parseShebangLine(data []byte) (interp, rest string, ok bool) {
 	if len(data) < 2 || data[0] != '#' || data[1] != '!' {
 		return "", "", false
 	}
-	line := string(data[2:])
-	if nl := strings.IndexByte(line, '\n'); nl >= 0 {
-		line = line[:nl]
+	rawLine := data
+	if nl := bytes.IndexByte(rawLine, '\n'); nl >= 0 {
+		rawLine = rawLine[:nl]
 	}
-	line = strings.TrimSpace(strings.TrimSuffix(line, "\r"))
+	if len(rawLine) > maxLinuxShebangLineBytes || bytes.IndexByte(rawLine, 0) >= 0 {
+		return "", "", false
+	}
+	// Match Linux fs/binfmt_script.c: trim only ASCII space and tab (never '\r').
+	line := strings.Trim(string(rawLine[2:]), " \t")
 	if line == "" {
 		return "", "", false
 	}
 	if idx := strings.IndexAny(line, " \t"); idx >= 0 {
-		return line[:idx], strings.TrimSpace(line[idx+1:]), true
+		return line[:idx], strings.TrimLeft(line[idx+1:], " \t"), true
 	}
 	return line, "", true
 }
 
-// parseStrictEnvShebangTarget parses arguments after `#!<path>/env` strictly:
-// allows optional `-S` only, rejects all other flags (`-i`, `-u`, etc.), `VAR=VAL`
-// assignments, and shell/expansion syntax, and returns the target program and trailing args.
+// parseStrictEnvShebangTarget parses the single Linux kernel-supplied argument after
+// `#!<path>/env` with exact `-S`/`-S<arg>`/`--split-string=<arg>` parity:
+// without split-string, any space or tab causes Linux env to fail (exit 127) and returns false;
+// with split-string, splits on ASCII space/tab only, rejects expansion/quoting/comment syntax,
+// flags (`-i`, `-u`, `--`, etc.), and `VAR=VAL` assignments, returning the target program and trailing args.
 func parseStrictEnvShebangTarget(rest string) (prog string, trailing []string, ok bool) {
-	fields := strings.Fields(rest)
-	if len(fields) == 0 {
+	if rest == "" || strings.ContainsAny(rest, "\r\x00\v\f") {
 		return "", nil, false
 	}
-	idx := 0
-	if fields[idx] == "-S" {
-		idx++
-		if idx >= len(fields) {
+	var (
+		payload string
+		split   bool
+	)
+	switch {
+	case strings.HasPrefix(rest, "-S"):
+		split = true
+		payload = rest[2:]
+	case strings.HasPrefix(rest, "--split-string="):
+		split = true
+		payload = rest[len("--split-string="):]
+	}
+	if split {
+		if strings.ContainsAny(payload, "$\\'\"#;\r\x00\v\f") {
 			return "", nil, false
 		}
+		fields := splitASCIISpaceTab(payload)
+		if len(fields) == 0 {
+			return "", nil, false
+		}
+		prog = fields[0]
+		if prog == "" || strings.HasPrefix(prog, "-") || strings.Contains(prog, "=") {
+			return "", nil, false
+		}
+		return prog, fields[1:], true
 	}
-	prog = fields[idx]
-	if prog == "" || strings.HasPrefix(prog, "-") || strings.Contains(prog, "=") || strings.ContainsAny(prog, "$'\"\\") {
+	if strings.ContainsAny(rest, " \t") {
 		return "", nil, false
 	}
-	return prog, fields[idx+1:], true
+	if strings.HasPrefix(rest, "-") || strings.ContainsAny(rest, "=$'\"\\#") {
+		return "", nil, false
+	}
+	return rest, nil, true
+}
+
+func hasUnsafeNodeExecFlag(args []string) bool {
+	for _, arg := range args {
+		if arg == "--" {
+			break
+		}
+		switch arg {
+		case "-r", "--require", "--import", "--loader", "--experimental-loader",
+			"-e", "--eval", "-p", "--print",
+			"--env-file", "--env-file-if-exists", "-c", "--check":
+			return true
+		}
+		for _, prefix := range []string{
+			"--require=", "--import=", "--loader=", "--experimental-loader=",
+			"--eval=", "--print=", "--env-file=", "--env-file-if-exists=",
+			"-r=", "-e=", "-p=",
+		} {
+			if strings.HasPrefix(arg, prefix) {
+				return true
+			}
+		}
+		if len(arg) > 2 && arg[0] == '-' && arg[1] != '-' {
+			if strings.ContainsAny(arg[1:], "rep") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func parseDirectLoaderTarget(args []string) (targetProg string, progArgs []string, ok bool) {
+	i := 0
+	for i < len(args) {
+		arg := args[i]
+		if arg == "--" {
+			i++
+			break
+		}
+		if !strings.HasPrefix(arg, "-") {
+			break
+		}
+		switch arg {
+		case "--library-path", "--preload", "--argv0", "--inhibit-rpath", "--audit",
+			"--glibc-hwcaps-prepend", "--glibc-hwcaps-mask":
+			if i+1 >= len(args) {
+				return "", nil, false
+			}
+			i += 2
+			continue
+		case "--list", "--verify", "--inhibit-cache", "--list-diagnostics":
+			i++
+			continue
+		}
+		matchedEq := false
+		for _, prefix := range []string{
+			"--library-path=", "--preload=", "--argv0=", "--inhibit-rpath=", "--audit=",
+			"--glibc-hwcaps-prepend=", "--glibc-hwcaps-mask=",
+		} {
+			if strings.HasPrefix(arg, prefix) {
+				matchedEq = true
+				break
+			}
+		}
+		if matchedEq {
+			i++
+			continue
+		}
+		return "", nil, false
+	}
+	if i >= len(args) || args[i] == "" {
+		return "", nil, false
+	}
+	return args[i], args[i+1:], true
+}
+
+func isDirectDynamicLoaderELF(ef *elf.File) bool {
+	if ef == nil || ef.Type != elf.ET_DYN {
+		return false
+	}
+	for _, p := range ef.Progs {
+		if p.Type == elf.PT_INTERP && p.Filesz > 0 {
+			return false
+		}
+	}
+	if sonames, err := ef.DynString(elf.DT_SONAME); err == nil {
+		for _, soname := range sonames {
+			if classifyLoaderName(soname) != qwenEnvEqualsUnknown {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func matchExactArgForwardToken(line string, i int) (tok string, adv int, ok bool) {
@@ -2846,15 +3029,16 @@ func tokenizeStrictShellLine(line string) ([]strictShellWord, bool) {
 
 // parseSingleCommandShellLauncher parses a bounded (<= 4 KiB) POSIX shell launcher script
 // containing strictly one non-empty, non-comment command line and returns its unambiguous
-// target executable command. Any multi-line script, conditional, variable expansion, pipeline,
-// redirection, env assignment, builtin, or shell sub-invocation returns ("", false).
-func parseSingleCommandShellLauncher(data []byte) (string, bool) {
+// target executable command and trailing arguments. Any multi-line script, conditional,
+// variable expansion, pipeline, redirection, env assignment, builtin, or shell sub-invocation
+// returns ("", nil, false).
+func parseSingleCommandShellLauncher(data []byte) (string, []string, bool) {
 	if len(data) > maxShellLauncherBytes || bytes.IndexByte(data, 0) >= 0 {
-		return "", false
+		return "", nil, false
 	}
 	nl := bytes.IndexByte(data, '\n')
 	if nl < 0 {
-		return "", false
+		return "", nil, false
 	}
 	body := string(data[nl+1:])
 	var singleLine string
@@ -2866,55 +3050,64 @@ func parseSingleCommandShellLauncher(data []byte) (string, bool) {
 			continue
 		}
 		if found {
-			return "", false
+			return "", nil, false
 		}
 		singleLine = trimmed
 		found = true
 	}
 	if !found {
-		return "", false
+		return "", nil, false
 	}
 
 	words, ok := tokenizeStrictShellLine(singleLine)
 	if !ok || len(words) == 0 {
-		return "", false
+		return "", nil, false
 	}
 	// Reject any leading VAR=VAL assignment word before the command.
 	if strings.Contains(words[0].text, "=") {
-		return "", false
+		return "", nil, false
 	}
 	if words[0].text == "exec" && !words[0].quoted {
 		words = words[1:]
 		if len(words) == 0 {
-			return "", false
+			return "", nil, false
 		}
 		if words[0].text == "--" && !words[0].quoted {
 			words = words[1:]
 			if len(words) == 0 {
-				return "", false
+				return "", nil, false
 			}
 		} else if strings.HasPrefix(words[0].text, "-") {
-			return "", false
+			return "", nil, false
 		}
 	}
 
 	cmd := words[0].text
 	if cmd == "" || strings.HasPrefix(cmd, "-") || strings.Contains(cmd, "=") || strings.Contains(cmd, "$") || isDisallowedShellLauncherCommand(cmd) {
-		return "", false
+		return "", nil, false
 	}
+	startIdx := 1
 	if filepath.Base(cmd) == "env" {
 		if cmd != "env" && !filepath.IsAbs(cmd) {
-			return "", false
+			return "", nil, false
 		}
 		if len(words) < 2 || words[1].text == "" || strings.HasPrefix(words[1].text, "-") || strings.Contains(words[1].text, "=") || strings.Contains(words[1].text, "$") {
-			return "", false
+			return "", nil, false
 		}
 		cmd = words[1].text
 		if filepath.Base(cmd) == "env" || isDisallowedShellLauncherCommand(cmd) {
-			return "", false
+			return "", nil, false
+		}
+		startIdx = 2
+	}
+	var args []string
+	if startIdx < len(words) {
+		args = make([]string, 0, len(words)-startIdx)
+		for _, w := range words[startIdx:] {
+			args = append(args, w.text)
 		}
 	}
-	return cmd, true
+	return cmd, args, true
 }
 
 func isAllowedShellShebangRest(rest string) bool {
@@ -2941,6 +3134,21 @@ func classifyLinuxExecutable(binPath, pathEnv string, depth int) qwenProcessEnvE
 
 	if ef, err := elf.NewFile(f); err == nil {
 		defer ef.Close()
+		if depth > 0 {
+			binBase := filepath.Base(binPath)
+			realBase := ""
+			if realPath, rerr := filepath.EvalSymlinks(binPath); rerr == nil && realPath != "" {
+				realBase = filepath.Base(realPath)
+			}
+			allowedELF := isNodeBinaryName(binBase) || isNodeBinaryName(realBase) ||
+				binBase == "qwen" || realBase == "qwen" ||
+				classifyLoaderName(binBase) != qwenEnvEqualsUnknown ||
+				classifyLoaderName(realBase) != qwenEnvEqualsUnknown ||
+				isDirectDynamicLoaderELF(ef)
+			if !allowedELF {
+				return qwenEnvEqualsUnknown
+			}
+		}
 		return classifyOpenLinuxELF(ef, binPath)
 	}
 
@@ -2959,7 +3167,7 @@ func classifyLinuxExecutable(binPath, pathEnv string, depth int) qwenProcessEnvE
 	base := filepath.Base(interp)
 
 	parseShellBody := func() qwenProcessEnvEqualsMode {
-		cmd, ok := parseSingleCommandShellLauncher(data)
+		cmd, args, ok := parseSingleCommandShellLauncher(data)
 		if !ok {
 			return qwenEnvEqualsUnknown
 		}
@@ -2975,7 +3183,43 @@ func classifyLinuxExecutable(binPath, pathEnv string, depth int) qwenProcessEnvE
 		if target == "" {
 			return qwenEnvEqualsUnknown
 		}
-		return classifyLinuxExecutable(target, pathEnv, depth+1)
+		targetBase := filepath.Base(target)
+		realBase := ""
+		if realPath, rerr := filepath.EvalSymlinks(target); rerr == nil && realPath != "" {
+			realBase = filepath.Base(realPath)
+		}
+		switch {
+		case isNodeBinaryName(targetBase) || isNodeBinaryName(realBase):
+			if hasUnsafeNodeExecFlag(args) {
+				return qwenEnvEqualsUnknown
+			}
+			return classifyLinuxExecutable(target, pathEnv, depth+1)
+		case classifyLoaderName(targetBase) != qwenEnvEqualsUnknown || classifyLoaderName(realBase) != qwenEnvEqualsUnknown:
+			prog, progArgs, ok := parseDirectLoaderTarget(args)
+			if !ok {
+				return qwenEnvEqualsUnknown
+			}
+			progBase := filepath.Base(prog)
+			progRealBase := ""
+			if filepath.IsAbs(prog) {
+				if realProg, rerr := filepath.EvalSymlinks(prog); rerr == nil && realProg != "" {
+					progRealBase = filepath.Base(realProg)
+				}
+			}
+			progIsNode := isNodeBinaryName(progBase) || isNodeBinaryName(progRealBase)
+			progIsQwen := progBase == "qwen" || progRealBase == "qwen"
+			if !progIsNode && !progIsQwen {
+				return qwenEnvEqualsUnknown
+			}
+			if progIsNode && hasUnsafeNodeExecFlag(progArgs) {
+				return qwenEnvEqualsUnknown
+			}
+			return classifyLinuxExecutable(target, pathEnv, depth+1)
+		case targetBase == "qwen" || realBase == "qwen":
+			return classifyLinuxExecutable(target, pathEnv, depth+1)
+		default:
+			return qwenEnvEqualsUnknown
+		}
 	}
 
 	switch {
@@ -2994,6 +3238,9 @@ func classifyLinuxExecutable(binPath, pathEnv string, depth int) qwenProcessEnvE
 		if !isNodeBinaryName(progBase) {
 			return qwenEnvEqualsUnknown
 		}
+		if hasUnsafeNodeExecFlag(trailing) {
+			return qwenEnvEqualsUnknown
+		}
 		var target string
 		if strings.Contains(prog, "/") {
 			if !filepath.IsAbs(prog) {
@@ -3008,6 +3255,11 @@ func classifyLinuxExecutable(binPath, pathEnv string, depth int) qwenProcessEnvE
 		}
 		return classifyLinuxExecutable(target, pathEnv, depth+1)
 	case isNodeBinaryName(base):
+		if rest != "" {
+			if strings.ContainsAny(rest, " \t\r\x00\v\f") || !strings.HasPrefix(rest, "-") || hasUnsafeNodeExecFlag([]string{rest}) {
+				return qwenEnvEqualsUnknown
+			}
+		}
 		return classifyLinuxExecutable(interp, pathEnv, depth+1)
 	case isPOSIXShellName(base):
 		if !isAllowedShellShebangRest(rest) {
@@ -6264,22 +6516,18 @@ func LoadEffectiveQwenSettingsInRoot(root *os.Root, workspaceDir string) (QwenSe
 		}
 	}
 
-	var (
-		ambiguousEnvRead   bool
-		wsAmbiguousEnvRead bool
-	)
 	getEqualsMode := memoizedQwenProcessEnvEqualsMode(procEnv, absWS, realWS)
 	if systemObj != nil {
-		systemObj = resolveEnvVarsInOrderedJSONValue(systemObj, bootEnv, homeEnvFallback, getEqualsMode, &ambiguousEnvRead).(*orderedJSONObj)
+		systemObj = resolveEnvVarsInOrderedJSONValue(systemObj, bootEnv, homeEnvFallback, getEqualsMode).(*orderedJSONObj)
 	}
 	if systemDefaultsObj != nil {
-		systemDefaultsObj = resolveEnvVarsInOrderedJSONValue(systemDefaultsObj, bootEnv, homeEnvFallback, getEqualsMode, &ambiguousEnvRead).(*orderedJSONObj)
+		systemDefaultsObj = resolveEnvVarsInOrderedJSONValue(systemDefaultsObj, bootEnv, homeEnvFallback, getEqualsMode).(*orderedJSONObj)
 	}
 	if userObj != nil {
-		userObj = resolveEnvVarsInOrderedJSONValue(userObj, bootEnv, homeEnvFallback, getEqualsMode, &ambiguousEnvRead).(*orderedJSONObj)
+		userObj = resolveEnvVarsInOrderedJSONValue(userObj, bootEnv, homeEnvFallback, getEqualsMode).(*orderedJSONObj)
 	}
 	if wsObj != nil {
-		wsObj = resolveEnvVarsInOrderedJSONValue(wsObj, bootEnv, homeEnvFallback, getEqualsMode, &wsAmbiguousEnvRead).(*orderedJSONObj)
+		wsObj = resolveEnvVarsInOrderedJSONValue(wsObj, bootEnv, homeEnvFallback, getEqualsMode).(*orderedJSONObj)
 	}
 
 	trustCheckObj := mergeOrderedJSONObjects(systemDefaultsObj, userObj, systemObj)
@@ -6304,14 +6552,12 @@ func LoadEffectiveQwenSettingsInRoot(root *os.Root, workspaceDir string) (QwenSe
 	var safeWorkspaceObj *orderedJSONObj
 	if workspaceActive && isTrusted && wsObj != nil {
 		safeWorkspaceObj = stripWorkspaceRestrictedJSON(wsObj)
-		if wsAmbiguousEnvRead {
-			ambiguousEnvRead = true
-		}
 	} else {
 		hasWS = false
 	}
 
 	mergedObj := mergeOrderedJSONObjects(systemDefaultsObj, userObj, safeWorkspaceObj, systemObj)
+	effectiveAmbiguous := hasAmbiguousEffectiveQwenSettings(trustCheckObj, mergedObj)
 
 	var effective QwenSettings
 	mergedBytes, err := marshalOrderedJSON(mergedObj)
@@ -6346,7 +6592,7 @@ func LoadEffectiveQwenSettingsInRoot(root *os.Root, workspaceDir string) (QwenSe
 		effective.LoadErr = errors.Join(effective.LoadErr, overlayLoadErr)
 		return effective, effective.LoadErr
 	}
-	if ambiguousEnvRead {
+	if effectiveAmbiguous {
 		effective.LoadErr = errors.Join(effective.LoadErr, errors.New("qwen settings interpolation depends on ambiguous runtime libc getenv('=') behavior"))
 		return effective, effective.LoadErr
 	}

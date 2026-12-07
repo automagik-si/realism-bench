@@ -8253,3 +8253,479 @@ func TestFix40QwenRuntimeLibcDetection(t *testing.T) {
 		}
 	})
 }
+
+func TestFix42QwenLauncherAmbiguityAndShebangParity(t *testing.T) {
+	t.Run("HIGH 3 unit: parseShebangLine and parseStrictEnvShebangTarget Linux parity", func(t *testing.T) {
+		shebangCases := []struct {
+			name       string
+			data       []byte
+			wantOK     bool
+			wantInterp string
+			wantRest   string
+		}{
+			{name: "basic_env_node", data: []byte("#!/usr/bin/env node\n"), wantOK: true, wantInterp: "/usr/bin/env", wantRest: "node"},
+			{name: "env_unsplit_arg", data: []byte("#!/usr/bin/env node --no-warnings\n"), wantOK: true, wantInterp: "/usr/bin/env", wantRest: "node --no-warnings"},
+			{name: "env_attached_S", data: []byte("#!/usr/bin/env -Snode --no-warnings\n"), wantOK: true, wantInterp: "/usr/bin/env", wantRest: "-Snode --no-warnings"},
+			{name: "env_crlf_preserves_cr", data: []byte("#!/usr/bin/env node\r\n"), wantOK: true, wantInterp: "/usr/bin/env", wantRest: "node\r"},
+			{name: "trims_trailing_spaces_tabs_only", data: []byte("#!  /usr/bin/env\t node  \t\n"), wantOK: true, wantInterp: "/usr/bin/env", wantRest: "node"},
+			{name: "nul_byte_rejected", data: []byte("#!/usr/bin/env\x00node\n"), wantOK: false},
+			{name: "over_255_bytes_rejected", data: []byte("#!/usr/bin/env " + strings.Repeat("a", 250) + "\n"), wantOK: false},
+		}
+		for _, tc := range shebangCases {
+			t.Run(tc.name, func(t *testing.T) {
+				interp, rest, ok := parseShebangLine(tc.data)
+				if ok != tc.wantOK || interp != tc.wantInterp || rest != tc.wantRest {
+					t.Fatalf("parseShebangLine(%q) = (%q, %q, %v), want (%q, %q, %v)",
+						string(tc.data), interp, rest, ok, tc.wantInterp, tc.wantRest, tc.wantOK)
+				}
+			})
+		}
+
+		envCases := []struct {
+			name         string
+			shebang      string
+			wantOK       bool
+			wantProg     string
+			wantTrailing []string
+		}{
+			{name: "env_node", shebang: "#!/usr/bin/env node\n", wantOK: true, wantProg: "node"},
+			{name: "env_node_unsplit_flag", shebang: "#!/usr/bin/env node --no-warnings\n", wantOK: false},
+			{name: "env_S_space", shebang: "#!/usr/bin/env -S node --no-warnings\n", wantOK: true, wantProg: "node", wantTrailing: []string{"--no-warnings"}},
+			{name: "env_S_attached", shebang: "#!/usr/bin/env -Snode --no-warnings\n", wantOK: true, wantProg: "node", wantTrailing: []string{"--no-warnings"}},
+			{name: "env_split_string_eq", shebang: "#!/usr/bin/env --split-string=node --no-warnings\n", wantOK: true, wantProg: "node", wantTrailing: []string{"--no-warnings"}},
+			{name: "env_S_max_old_space", shebang: "#!/usr/bin/env -S node --max-old-space-size=512 --enable-source-maps\n", wantOK: true, wantProg: "node", wantTrailing: []string{"--max-old-space-size=512", "--enable-source-maps"}},
+			{name: "env_crlf", shebang: "#!/usr/bin/env node\r\n", wantOK: false},
+			{name: "env_S_assignment", shebang: "#!/usr/bin/env -S FOO=1 node\n", wantOK: false},
+			{name: "env_S_var_expansion", shebang: "#!/usr/bin/env -S ${NODE}\n", wantOK: false},
+			{name: "env_S_flag_before_prog", shebang: "#!/usr/bin/env -S -u HOME node\n", wantOK: false},
+			{name: "env_S_quotes", shebang: "#!/usr/bin/env -S 'node' --no-warnings\n", wantOK: false},
+			{name: "env_S_empty", shebang: "#!/usr/bin/env -S   \n", wantOK: false},
+			{name: "env_sh_unsplit_flag", shebang: "#!/usr/bin/env sh -e\n", wantOK: false},
+			{name: "env_S_sh_e", shebang: "#!/usr/bin/env -S sh -e\n", wantOK: true, wantProg: "sh", wantTrailing: []string{"-e"}},
+		}
+		for _, tc := range envCases {
+			t.Run(tc.name, func(t *testing.T) {
+				_, rest, ok := parseShebangLine([]byte(tc.shebang))
+				if !ok {
+					t.Fatalf("parseShebangLine(%q) unexpectedly failed", tc.shebang)
+				}
+				prog, trailing, gotOK := parseStrictEnvShebangTarget(rest)
+				if gotOK != tc.wantOK || prog != tc.wantProg || len(trailing) != len(tc.wantTrailing) {
+					t.Fatalf("parseStrictEnvShebangTarget(%q) = (%q, %v, %v), want (%q, %v, %v)",
+						rest, prog, trailing, gotOK, tc.wantProg, tc.wantTrailing, tc.wantOK)
+				}
+				for i := range trailing {
+					if trailing[i] != tc.wantTrailing[i] {
+						t.Fatalf("trailing[%d] = %q, want %q", i, trailing[i], tc.wantTrailing[i])
+					}
+				}
+			})
+		}
+	})
+
+	if runtime.GOOS != "linux" {
+		return
+	}
+
+	clearEnv := func(t *testing.T) {
+		t.Helper()
+		for _, kv := range os.Environ() {
+			k, _, _ := strings.Cut(kv, "=")
+			uk := strings.ToUpper(k)
+			if strings.HasPrefix(uk, "QWEN_") || strings.HasPrefix(uk, "OPENAI_") ||
+				strings.HasPrefix(uk, "ANTHROPIC_") || strings.HasPrefix(uk, "GEMINI_") ||
+				strings.HasPrefix(uk, "DASHSCOPE_") || strings.HasPrefix(uk, "D15_") ||
+				uk == "HOME" || uk == "USERPROFILE" || uk == "XDG_CONFIG_HOME" {
+				t.Setenv(k, "")
+				_ = os.Unsetenv(k)
+			}
+		}
+	}
+
+	glibcNodePath := func(t *testing.T) string {
+		t.Helper()
+		if hostNode, err := exec.LookPath("node"); err == nil && classifyLinuxELFEqualsMode(hostNode) == qwenEnvEqualsValuePrefix {
+			return hostNode
+		}
+		p := filepath.Join(t.TempDir(), "node-glibc")
+		writeMinimalELF64WithInterp(t, p, "/lib64/ld-linux-x86-64.so.2")
+		return p
+	}
+
+	setupEnv := func(t *testing.T, pathVal, wantURL string) (homeDir, qHome, sysDir, wsDir string, root *os.Root) {
+		t.Helper()
+		clearEnv(t)
+		homeDir = t.TempDir()
+		qHome = filepath.Join(homeDir, "qwen-home")
+		sysDir = filepath.Join(homeDir, "sys")
+		wsDir = t.TempDir()
+		for _, d := range []string{qHome, sysDir} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		t.Setenv("PATH", pathVal)
+		t.Setenv("HOME", homeDir)
+		t.Setenv("QWEN_HOME", qHome)
+		t.Setenv("OPENAI_API_KEY", "dummy-key")
+		t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", filepath.Join(sysDir, "absent-sys.json"))
+		t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", filepath.Join(sysDir, "absent-def.json"))
+		t.Setenv("D15_PAIR", "west="+wantURL)
+		t.Setenv("D15_ROUTE", wantURL)
+
+		var err error
+		root, err = os.OpenRoot(wsDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = root.Close() })
+		return homeDir, qHome, sysDir, wsDir, root
+	}
+
+	t.Run("HIGH 1: intermediary launchers return unknown while direct node and dynamic-loader targets classify accurately", func(t *testing.T) {
+		hostNode := glibcNodePath(t)
+		wantURL := "http://127.0.0.1:36742"
+
+		niceBin, err := exec.LookPath("nice")
+		if err != nil {
+			niceBin = filepath.Join(t.TempDir(), "nice")
+			writeMinimalELF64WithInterp(t, niceBin, "/lib64/ld-linux-x86-64.so.2")
+		}
+		timeoutBin, err := exec.LookPath("timeout")
+		if err != nil {
+			timeoutBin = filepath.Join(t.TempDir(), "timeout")
+			writeMinimalELF64WithInterp(t, timeoutBin, "/lib64/ld-linux-x86-64.so.2")
+		}
+
+		// Defense-in-depth: classifyLinuxExecutable at depth > 0 must reject non-node/non-loader ELFs.
+		if mode := classifyLinuxExecutable(niceBin, os.Getenv("PATH"), 1); mode != qwenEnvEqualsUnknown {
+			t.Fatalf("classifyLinuxExecutable(nice, depth=1) = %v, want qwenEnvEqualsUnknown", mode)
+		}
+
+		muslDir := t.TempDir()
+		ldMusl := filepath.Join(muslDir, "ld-musl-x86_64.so.1")
+		writeMinimalELF64HeaderOnly(t, ldMusl, elf.ET_DYN)
+		muslNode := filepath.Join(muslDir, "node")
+		writeMinimalELF64WithInterp(t, muslNode, "/lib/ld-musl-x86_64.so.1")
+		ldLinux := filepath.Join(muslDir, "ld-linux-x86-64.so.2")
+		writeMinimalELF64HeaderOnly(t, ldLinux, elf.ET_DYN)
+
+		unknownCases := []struct {
+			name   string
+			script string
+		}{
+			{
+				name:   "nice_wrapping_musl_node",
+				script: fmt.Sprintf("#!/bin/sh\nexec %q -n 5 %q /opt/qwen/cli.js \"$@\"\n", niceBin, muslNode),
+			},
+			{
+				name:   "nice_wrapping_glibc_node",
+				script: fmt.Sprintf("#!/bin/sh\nexec %q -n 5 %q /opt/qwen/cli.js \"$@\"\n", niceBin, hostNode),
+			},
+			{
+				name:   "env_nice_wrapping_musl_node",
+				script: fmt.Sprintf("#!/bin/sh\nexec /usr/bin/env nice -n 5 %q /opt/qwen/cli.js \"$@\"\n", muslNode),
+			},
+			{
+				name:   "timeout_wrapping_node",
+				script: fmt.Sprintf("#!/bin/sh\nexec %q 60 %q /opt/qwen/cli.js \"$@\"\n", timeoutBin, hostNode),
+			},
+			{
+				name:   "ld_linux_wrapping_nice",
+				script: fmt.Sprintf("#!/bin/sh\nexec %q %q -n 5 %q /opt/qwen/cli.js \"$@\"\n", ldLinux, niceBin, muslNode),
+			},
+			{
+				name:   "ld_linux_with_library_path_wrapping_nice",
+				script: fmt.Sprintf("#!/bin/sh\nexec %q --library-path /lib64 %q -n 5 %q /opt/qwen/cli.js \"$@\"\n", ldLinux, niceBin, muslNode),
+			},
+			{
+				name:   "node_with_require_flag",
+				script: fmt.Sprintf("#!/bin/sh\nexec %q -r ./preload.js /opt/qwen/cli.js \"$@\"\n", hostNode),
+			},
+			{
+				name:   "node_with_import_eq_flag",
+				script: fmt.Sprintf("#!/bin/sh\nexec %q --import=./hook.mjs /opt/qwen/cli.js \"$@\"\n", hostNode),
+			},
+			{
+				name:   "node_with_eval_flag",
+				script: fmt.Sprintf("#!/bin/sh\nexec %q --eval=1\n", hostNode),
+			},
+			{
+				name:   "ld_musl_wrapping_node_with_require_flag",
+				script: fmt.Sprintf("#!/bin/sh\nexec %q --library-path /tmp/alpine/lib %q -r ./preload.js /opt/qwen/cli.js \"$@\"\n", ldMusl, muslNode),
+			},
+		}
+
+		for _, tc := range unknownCases {
+			t.Run(tc.name, func(t *testing.T) {
+				binDir := t.TempDir()
+				if err := os.WriteFile(filepath.Join(binDir, "qwen"), []byte(tc.script), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				pathVal := binDir + string(os.PathListSeparator) + filepath.Dir(niceBin) + string(os.PathListSeparator) + os.Getenv("PATH")
+				if mode := detectQwenProcessEnvEqualsMode(map[string]string{"PATH": pathVal}, "", ""); mode != qwenEnvEqualsUnknown {
+					t.Fatalf("detectQwenProcessEnvEqualsMode(%s) = %v, want qwenEnvEqualsUnknown", tc.name, mode)
+				}
+			})
+		}
+
+		// End-to-end settings check for nice-wrapped musl launcher:
+		// ${D15_PAIR=west} fails closed (LoadErr != nil), while plain ${D15_ROUTE} resolves Local.
+		niceBinDir := t.TempDir()
+		niceLauncher := fmt.Sprintf("#!/bin/sh\nexec %q -n 5 %q --library-path %q %q /opt/qwen/cli.js \"$@\"\n", niceBin, ldMusl, muslDir, muslNode)
+		if err := os.WriteFile(filepath.Join(niceBinDir, "qwen"), []byte(niceLauncher), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		nicePath := niceBinDir + string(os.PathListSeparator) + os.Getenv("PATH")
+		_, qHome, _, wsDir, root := setupEnv(t, nicePath, wantURL)
+		if err := os.WriteFile(filepath.Join(qHome, "settings.json"),
+			[]byte(`{"$version":4,"advanced":{"excludedEnvVars":false},"env":{"OPENAI_BASE_URL":"${D15_PAIR=west}"}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if snap, lerr := LoadEffectiveQwenSettingsInRoot(root, wsDir); lerr == nil || snap.LoadErr == nil {
+			t.Fatalf("LoadEffectiveQwenSettingsInRoot(nice launcher + equals) = (%v, %v), want non-nil LoadErr", lerr, snap.LoadErr)
+		}
+		if err := os.WriteFile(filepath.Join(qHome, "settings.json"),
+			[]byte(`{"$version":4,"advanced":{"excludedEnvVars":false},"env":{"OPENAI_BASE_URL":"${D15_ROUTE}"}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		snapPlain, lerrPlain := LoadEffectiveQwenSettingsInRoot(root, wsDir)
+		if lerrPlain != nil || snapPlain.LoadErr != nil {
+			t.Fatalf("LoadEffectiveQwenSettingsInRoot(nice launcher + plain) = (%v, %v), want nil", lerrPlain, snapPlain.LoadErr)
+		}
+		if _, _, ep, ok := ResolveQwenActiveEndpoint("station/weights", snapPlain); !ok || ep != wantURL {
+			t.Fatalf("ResolveQwenActiveEndpoint(nice launcher + plain) = (%q, %v), want (%q, true)", ep, ok, wantURL)
+		}
+
+		// Positive controls: direct ld-musl with --library-path still returns Reject;
+		// commented glibc node launcher still returns ValuePrefix.
+		ldMuslBinDir := t.TempDir()
+		ldMuslScript := fmt.Sprintf("#!/bin/sh\nexec %q --library-path %q %q /opt/qwen/cli.js \"$@\"\n", ldMusl, muslDir, muslNode)
+		if err := os.WriteFile(filepath.Join(ldMuslBinDir, "qwen"), []byte(ldMuslScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if mode := detectQwenProcessEnvEqualsMode(map[string]string{"PATH": ldMuslBinDir + string(os.PathListSeparator) + os.Getenv("PATH")}, "", ""); mode != qwenEnvEqualsReject {
+			t.Fatalf("detectQwenProcessEnvEqualsMode(ld-musl --library-path node) = %v, want qwenEnvEqualsReject", mode)
+		}
+
+		commentBinDir := t.TempDir()
+		commentScript := fmt.Sprintf("#!/bin/sh\n# note: ld-musl is used on Alpine\nexec %q --no-warnings /opt/qwen/cli.js \"$@\"\n", hostNode)
+		if err := os.WriteFile(filepath.Join(commentBinDir, "qwen"), []byte(commentScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if mode := detectQwenProcessEnvEqualsMode(map[string]string{"PATH": commentBinDir + string(os.PathListSeparator) + os.Getenv("PATH")}, "", ""); mode != qwenEnvEqualsValuePrefix {
+			t.Fatalf("detectQwenProcessEnvEqualsMode(commented glibc launcher) = %v, want qwenEnvEqualsValuePrefix", mode)
+		}
+	})
+
+	t.Run("HIGH 2: per-value ambiguity carries through layer precedence, trust, restricted stripping, and unrelated keys", func(t *testing.T) {
+		hostNode := glibcNodePath(t)
+		wantURL := "http://127.0.0.1:36743"
+
+		// Opaque home-selected shim so equals interpolation is ambiguous.
+		shimBin := t.TempDir()
+		shim := fmt.Sprintf("#!/bin/sh\nif [ -x \"$HOME/node\" ]; then exec \"$HOME/node\" \"$@\"; fi\nexec %q \"$@\"\n", hostNode)
+		if err := os.WriteFile(filepath.Join(shimBin, "node"), []byte(shim), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(shimBin, "qwen"), []byte("#!/usr/bin/env node\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		shimPath := shimBin + string(os.PathListSeparator) + os.Getenv("PATH")
+
+		t.Run("overridden_systemDefaults_equals_by_user_plain_succeeds", func(t *testing.T) {
+			_, qHome, sysDir, wsDir, root := setupEnv(t, shimPath, wantURL)
+			sysDefPath := filepath.Join(sysDir, "system-defaults.json")
+			t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", sysDefPath)
+			if err := os.WriteFile(sysDefPath,
+				[]byte(`{"$version":4,"env":{"OPENAI_BASE_URL":"${D15_PAIR=west}"}}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(qHome, "settings.json"),
+				[]byte(`{"$version":4,"advanced":{"excludedEnvVars":false},"env":{"OPENAI_BASE_URL":"${D15_ROUTE}"}}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			snap, lerr := LoadEffectiveQwenSettingsInRoot(root, wsDir)
+			if lerr != nil || snap.LoadErr != nil {
+				t.Fatalf("LoadEffectiveQwenSettingsInRoot(overridden default) = (%v, %v), want nil", lerr, snap.LoadErr)
+			}
+			if _, _, ep, ok := ResolveQwenActiveEndpoint("station/weights", snap); !ok || ep != wantURL {
+				t.Fatalf("ResolveQwenActiveEndpoint = (%q, %v), want (%q, true)", ep, ok, wantURL)
+			}
+		})
+
+		t.Run("reverse_override_user_ambiguous_fails_closed", func(t *testing.T) {
+			_, qHome, sysDir, wsDir, root := setupEnv(t, shimPath, wantURL)
+			sysDefPath := filepath.Join(sysDir, "system-defaults.json")
+			t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", sysDefPath)
+			if err := os.WriteFile(sysDefPath,
+				[]byte(`{"$version":4,"env":{"OPENAI_BASE_URL":"${D15_ROUTE}"}}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(qHome, "settings.json"),
+				[]byte(`{"$version":4,"advanced":{"excludedEnvVars":false},"env":{"OPENAI_BASE_URL":"${D15_PAIR=west}"}}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			snap, lerr := LoadEffectiveQwenSettingsInRoot(root, wsDir)
+			if lerr == nil || snap.LoadErr == nil {
+				t.Fatalf("LoadEffectiveQwenSettingsInRoot(reverse override) = (%v, %v), want non-nil LoadErr", lerr, snap.LoadErr)
+			}
+		})
+
+		t.Run("trust_override_clears_default_ambiguity", func(t *testing.T) {
+			_, qHome, sysDir, wsDir, root := setupEnv(t, shimPath, wantURL)
+			sysDefPath := filepath.Join(sysDir, "system-defaults.json")
+			t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", sysDefPath)
+			if err := os.WriteFile(sysDefPath,
+				[]byte(`{"$version":4,"security":{"folderTrust":{"enabled":"${D15_PAIR=west}"}}}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(qHome, "settings.json"),
+				[]byte(`{"$version":4,"security":{"folderTrust":{"enabled":false}},"advanced":{"excludedEnvVars":false},"env":{"OPENAI_BASE_URL":"${D15_ROUTE}"}}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			snap, lerr := LoadEffectiveQwenSettingsInRoot(root, wsDir)
+			if lerr != nil || snap.LoadErr != nil {
+				t.Fatalf("LoadEffectiveQwenSettingsInRoot(trust override) = (%v, %v), want nil", lerr, snap.LoadErr)
+			}
+			if _, _, ep, ok := ResolveQwenActiveEndpoint("station/weights", snap); !ok || ep != wantURL {
+				t.Fatalf("ResolveQwenActiveEndpoint(trust override) = (%q, %v), want (%q, true)", ep, ok, wantURL)
+			}
+		})
+
+		t.Run("stripped_workspace_restricted_key_does_not_taint", func(t *testing.T) {
+			_, qHome, _, wsDir, root := setupEnv(t, shimPath, wantURL)
+			if err := os.WriteFile(filepath.Join(qHome, "settings.json"),
+				[]byte(`{"$version":4,"security":{"folderTrust":{"enabled":false}},"advanced":{"excludedEnvVars":false},"env":{"OPENAI_BASE_URL":"${D15_ROUTE}"}}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			wsQwenDir := filepath.Join(wsDir, ".qwen")
+			if err := os.MkdirAll(wsQwenDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			// security.folderTrust and model.catalogRefresh are workspace-restricted and stripped before merge.
+			if err := os.WriteFile(filepath.Join(wsQwenDir, "settings.json"),
+				[]byte(`{"$version":4,"security":{"folderTrust":{"enabled":"${D15_PAIR=west}"}},"model":{"catalogRefresh":"${D15_PAIR=west}"}}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			snap, lerr := LoadEffectiveQwenSettingsInRoot(root, wsDir)
+			if lerr != nil || snap.LoadErr != nil {
+				t.Fatalf("LoadEffectiveQwenSettingsInRoot(stripped restricted ws keys) = (%v, %v), want nil", lerr, snap.LoadErr)
+			}
+			if _, _, ep, ok := ResolveQwenActiveEndpoint("station/weights", snap); !ok || ep != wantURL {
+				t.Fatalf("ResolveQwenActiveEndpoint(stripped restricted ws keys) = (%q, %v), want (%q, true)", ep, ok, wantURL)
+			}
+		})
+
+		t.Run("unrelated_ui_theme_ambiguity_does_not_suppress_telemetry", func(t *testing.T) {
+			_, qHome, _, wsDir, root := setupEnv(t, shimPath, wantURL)
+			if err := os.WriteFile(filepath.Join(qHome, "settings.json"),
+				[]byte(`{"$version":4,"ui":{"theme":"${D15_PAIR=west}"},"advanced":{"excludedEnvVars":false},"env":{"OPENAI_BASE_URL":"${D15_ROUTE}"}}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			snap, lerr := LoadEffectiveQwenSettingsInRoot(root, wsDir)
+			if lerr != nil || snap.LoadErr != nil {
+				t.Fatalf("LoadEffectiveQwenSettingsInRoot(unrelated ui.theme) = (%v, %v), want nil", lerr, snap.LoadErr)
+			}
+			if _, _, ep, ok := ResolveQwenActiveEndpoint("station/weights", snap); !ok || ep != wantURL {
+				t.Fatalf("ResolveQwenActiveEndpoint(unrelated ui.theme) = (%q, %v), want (%q, true)", ep, ok, wantURL)
+			}
+		})
+
+		t.Run("union_array_excludedEnvVars_preserves_ambiguity", func(t *testing.T) {
+			_, qHome, sysDir, wsDir, root := setupEnv(t, shimPath, wantURL)
+			sysDefPath := filepath.Join(sysDir, "system-defaults.json")
+			t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", sysDefPath)
+			if err := os.WriteFile(sysDefPath,
+				[]byte(`{"$version":4,"advanced":{"excludedEnvVars":["${D15_PAIR=west}"]}}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(qHome, "settings.json"),
+				[]byte(`{"$version":4,"advanced":{"excludedEnvVars":["OTHER_VAR"]},"env":{"OPENAI_BASE_URL":"${D15_ROUTE}"}}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			snap, lerr := LoadEffectiveQwenSettingsInRoot(root, wsDir)
+			if lerr == nil || snap.LoadErr == nil {
+				t.Fatalf("LoadEffectiveQwenSettingsInRoot(union excludedEnvVars) = (%v, %v), want non-nil LoadErr", lerr, snap.LoadErr)
+			}
+		})
+	})
+
+	t.Run("HIGH 3 integration: real /usr/bin/env shebang execution matches classifier", func(t *testing.T) {
+		hostNode, err := exec.LookPath("node")
+		if err != nil {
+			t.Skip("node not found on PATH")
+		}
+		if classifyLinuxELFEqualsMode(hostNode) != qwenEnvEqualsValuePrefix {
+			t.Skip("host node is not glibc")
+		}
+		if _, err := os.Stat("/usr/bin/env"); err != nil {
+			t.Skip("/usr/bin/env not available")
+		}
+
+		// 1. #!/usr/bin/env node --no-warnings -> real kernel+env exits 127 AND classifier returns Unknown.
+		unsplitDir := t.TempDir()
+		unsplitScript := filepath.Join(unsplitDir, "qwen")
+		if err := os.WriteFile(unsplitScript, []byte("#!/usr/bin/env node --no-warnings\nconsole.log('ok');\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cmdUnsplit := exec.Command(unsplitScript)
+		cmdUnsplit.Env = []string{"PATH=" + filepath.Dir(hostNode) + string(os.PathListSeparator) + "/usr/bin:/bin"}
+		if runErr := cmdUnsplit.Run(); runErr == nil {
+			t.Fatalf("expected #!/usr/bin/env node --no-warnings to fail on Linux, got exit 0")
+		} else if exitErr, ok := runErr.(*exec.ExitError); !ok || exitErr.ExitCode() != 127 {
+			t.Fatalf("expected exit 127 for #!/usr/bin/env node --no-warnings, got %v", runErr)
+		}
+		if mode := detectQwenProcessEnvEqualsMode(map[string]string{"PATH": unsplitDir + string(os.PathListSeparator) + filepath.Dir(hostNode) + ":/usr/bin:/bin"}, "", ""); mode != qwenEnvEqualsUnknown {
+			t.Fatalf("detectQwenProcessEnvEqualsMode(unsplit env node --no-warnings) = %v, want qwenEnvEqualsUnknown", mode)
+		}
+
+		// 2. #!/usr/bin/env -Snode --no-warnings -> real kernel+env runs Node cleanly AND classifier returns ValuePrefix.
+		attachedDir := t.TempDir()
+		attachedScript := filepath.Join(attachedDir, "qwen")
+		if err := os.WriteFile(attachedScript, []byte("#!/usr/bin/env -Snode --no-warnings\nconsole.log('attached-ok');\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cmdAttached := exec.Command(attachedScript)
+		cmdAttached.Env = []string{"PATH=" + filepath.Dir(hostNode) + string(os.PathListSeparator) + "/usr/bin:/bin"}
+		out, runErr := cmdAttached.CombinedOutput()
+		if runErr != nil || strings.TrimSpace(string(out)) != "attached-ok" {
+			t.Fatalf("expected #!/usr/bin/env -Snode --no-warnings to print attached-ok, got (%q, %v)", string(out), runErr)
+		}
+		if mode := detectQwenProcessEnvEqualsMode(map[string]string{"PATH": attachedDir + string(os.PathListSeparator) + filepath.Dir(hostNode) + ":/usr/bin:/bin"}, "", ""); mode != qwenEnvEqualsValuePrefix {
+			t.Fatalf("detectQwenProcessEnvEqualsMode(attached -Snode --no-warnings) = %v, want qwenEnvEqualsValuePrefix", mode)
+		}
+
+		// 3. #!/usr/bin/env -S node -r ./preload.js -> unsafe preload flag returns Unknown.
+		preloadDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(preloadDir, "qwen"), []byte("#!/usr/bin/env -S node -r ./preload.js\nconsole.log('ok');\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if mode := detectQwenProcessEnvEqualsMode(map[string]string{"PATH": preloadDir + string(os.PathListSeparator) + filepath.Dir(hostNode) + ":/usr/bin:/bin"}, "", ""); mode != qwenEnvEqualsUnknown {
+			t.Fatalf("detectQwenProcessEnvEqualsMode(-S node -r ./preload.js) = %v, want qwenEnvEqualsUnknown", mode)
+		}
+
+		// 4. Direct #!/path/to/node shebang flag checks.
+		directCases := []struct {
+			name    string
+			shebang string
+			want    qwenProcessEnvEqualsMode
+		}{
+			{name: "direct_node_single_safe_flag", shebang: fmt.Sprintf("#!%s --no-warnings\n", hostNode), want: qwenEnvEqualsValuePrefix},
+			{name: "direct_node_unsplit_multi_flag", shebang: fmt.Sprintf("#!%s --no-warnings --enable-source-maps\n", hostNode), want: qwenEnvEqualsUnknown},
+			{name: "direct_node_unsafe_require", shebang: fmt.Sprintf("#!%s --require=./preload.js\n", hostNode), want: qwenEnvEqualsUnknown},
+			{name: "direct_node_crlf", shebang: fmt.Sprintf("#!%s\r\n", hostNode), want: qwenEnvEqualsUnknown},
+		}
+		for _, tc := range directCases {
+			t.Run(tc.name, func(t *testing.T) {
+				d := t.TempDir()
+				if err := os.WriteFile(filepath.Join(d, "qwen"), []byte(tc.shebang+"console.log(1);\n"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if mode := detectQwenProcessEnvEqualsMode(map[string]string{"PATH": d + string(os.PathListSeparator) + os.Getenv("PATH")}, "", ""); mode != tc.want {
+					t.Fatalf("detectQwenProcessEnvEqualsMode(%s) = %v, want %v", tc.name, mode, tc.want)
+				}
+			})
+		}
+	})
+}
