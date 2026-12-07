@@ -531,6 +531,11 @@ type QwenSettings struct {
 	// operator settings layers (systemDefaults, user, system) or decoding merged settings.
 	// When non-nil, callers must NOT attribute an active local/remote endpoint from this snapshot.
 	LoadErr error `json:"-"`
+
+	// BlockingIOErr records any named pipe (FIFO) detected on a Qwen config or trust path
+	// (including symlinks resolving to a FIFO). When non-nil, runners MUST refuse to launch
+	// native Qwen because Qwen's synchronous reader would block indefinitely waiting for a writer.
+	BlockingIOErr error `json:"-"`
 }
 
 func (s QwenSettings) lookupEnv(key string) (string, bool) {
@@ -2146,6 +2151,9 @@ func evalQwenWorkspaceTrustInRoot(root *os.Root, absWS, realWS, targetDir, trust
 		localErr   error
 	)
 	if envPath := env["QWEN_CODE_TRUSTED_FOLDERS_PATH"]; envPath != "" {
+		if lerr := checkLiteralPathLimitInRoot(root, envPath); lerr != nil && errors.Is(lerr, tasks.ErrFIFO) {
+			return qwenTrustUndecided, fmt.Errorf("read trustedFolders override %q: %w", envPath, lerr)
+		}
 		if root != nil {
 			var (
 				class   wsPathClass
@@ -2177,11 +2185,19 @@ func evalQwenWorkspaceTrustInRoot(root *os.Root, absWS, realWS, targetDir, trust
 			if tfPath == "" {
 				return qwenTrustUndecided, nil
 			}
-			raw, err = readBoundedRegularFileAtPath(tfPath, maxQwenSettingsFileBytes)
+			if root != nil && !filepath.IsAbs(envPath) && baseCWD == absWS {
+				raw, err = readBoundedRegularFileRelativeToRoot(root, envPath, tfPath, maxQwenSettingsFileBytes)
+			} else {
+				raw, err = readBoundedRegularFileAtPath(tfPath, maxQwenSettingsFileBytes)
+			}
 		}
 	} else {
 		if globalDir == "" {
 			return qwenTrustUndecided, nil
+		}
+		tfDefault := filepath.Join(globalDir, "trustedFolders.json")
+		if lerr := checkLiteralPathLimitInRoot(nil, tfDefault); lerr != nil && errors.Is(lerr, tasks.ErrFIFO) {
+			return qwenTrustUndecided, fmt.Errorf("read trustedFolders %q: %w", tfDefault, lerr)
 		}
 		if root != nil {
 			var readErr error
@@ -2202,6 +2218,9 @@ func evalQwenWorkspaceTrustInRoot(root *os.Root, absWS, realWS, targetDir, trust
 		}
 	}
 	if err != nil {
+		if errors.Is(err, tasks.ErrFIFO) {
+			return qwenTrustUndecided, err
+		}
 		return qwenTrustUndecided, localErr
 	}
 	clean, serr := sanitizeJSONC(raw)
@@ -3937,7 +3956,9 @@ func collectQwenWorkspaceLocalConfigInRoot(root *os.Root, absWS, realWS string, 
 			if isLiteralPathLimitErr(lerr) {
 				return nil
 			}
-			return lerr
+			if !errors.Is(lerr, tasks.ErrFIFO) {
+				return lerr
+			}
 		}
 		rel, class, aerr := workspaceLocalLiteralRelFileInRoot(root, absWS, realWS, rawCandidate, propagateExternalErr)
 		if aerr != nil {
@@ -4216,6 +4237,20 @@ func validateOperatorExecutionSandbox(obj *orderedJSONObj) error {
 	return nil
 }
 
+func parseOperatorSettingsLayerBytes(raw []byte, label string) (*orderedJSONObj, bool, error) {
+	obj, err := parseOrderedJSONObject(stripSettingsJSONComments(raw))
+	if err != nil {
+		// Match Qwen 0.29.5 readOperatorSettingsScopes (chunk-EKRCICRK.js): operator settings
+		// layers (systemDefaults, user, system) fail with InvalidExecutionSandboxConfigError
+		// (exit 52) on invalid JSON or non-object roots; only workspace settings recover to {}.
+		return nil, false, fmt.Errorf("parse operator settings %q: %w", label, err)
+	}
+	if verr := validateOperatorExecutionSandbox(obj); verr != nil {
+		return nil, false, fmt.Errorf("operator settings %q: %w", label, verr)
+	}
+	return obj, true, nil
+}
+
 func loadSettingsLayerJSON(filePath string) (*orderedJSONObj, bool, error) {
 	if lerr := checkLiteralPathLimitInRoot(nil, filePath); lerr != nil {
 		return nil, false, fmt.Errorf("operator settings path %q: %w", filePath, lerr)
@@ -4227,17 +4262,7 @@ func loadSettingsLayerJSON(filePath string) (*orderedJSONObj, bool, error) {
 		}
 		return nil, false, err
 	}
-	obj, err := parseOrderedJSONObject(stripSettingsJSONComments(raw))
-	if err != nil {
-		// Match Qwen 0.29.5 readOperatorSettingsScopes (chunk-EKRCICRK.js): operator settings
-		// layers (systemDefaults, user, system) fail with InvalidExecutionSandboxConfigError
-		// (exit 52) on invalid JSON or non-object roots; only workspace settings recover to {}.
-		return nil, false, fmt.Errorf("parse operator settings %q: %w", filePath, err)
-	}
-	if verr := validateOperatorExecutionSandbox(obj); verr != nil {
-		return nil, false, fmt.Errorf("operator settings %q: %w", filePath, verr)
-	}
-	return obj, true, nil
+	return parseOperatorSettingsLayerBytes(raw, filePath)
 }
 
 func loadLiteralSettingsLayerInRoot(root *os.Root, absWS, realWS, rawPath, fullPath string) (*orderedJSONObj, bool, bool, error) {
@@ -4270,17 +4295,22 @@ func loadLiteralSettingsLayerInRoot(root *os.Root, absWS, realWS, rawPath, fullP
 				}
 				return nil, false, true, err
 			}
-			obj, perr := parseOrderedJSONObject(stripSettingsJSONComments(raw))
-			if perr != nil {
-				return nil, false, false, fmt.Errorf("parse operator settings %q: %w", rawPath, perr)
-			}
-			if verr := validateOperatorExecutionSandbox(obj); verr != nil {
-				return nil, false, false, fmt.Errorf("operator settings %q: %w", rawPath, verr)
-			}
-			return obj, true, false, nil
+			obj, ok, perr := parseOperatorSettingsLayerBytes(raw, rawPath)
+			return obj, ok, false, perr
 		default:
 			if err != nil {
 				return nil, false, true, err
+			}
+			if !filepath.IsAbs(rawPath) {
+				extRaw, rerr := readBoundedRegularFileRelativeToRoot(root, rawPath, fullPath, maxQwenSettingsFileBytes)
+				if rerr != nil {
+					if errors.Is(rerr, os.ErrNotExist) {
+						return nil, false, false, nil
+					}
+					return nil, false, false, rerr
+				}
+				obj, ok, perr := parseOperatorSettingsLayerBytes(extRaw, rawPath)
+				return obj, ok, false, perr
 			}
 		}
 	}
@@ -4292,6 +4322,10 @@ func loadHomeSettingsLayerInRoot(root *os.Root, absWS, realWS, globalDir string,
 	if globalDir == "" {
 		return nil, false, false, nil
 	}
+	userSettingsPath := filepath.Join(globalDir, "settings.json")
+	if lerr := checkLiteralPathLimitInRoot(nil, userSettingsPath); lerr != nil && errors.Is(lerr, tasks.ErrFIFO) {
+		return nil, false, false, fmt.Errorf("operator settings path %q: %w", userSettingsPath, lerr)
+	}
 	if root != nil {
 		raw, local, err := readWorkspaceHomeFileInRoot(root, absWS, realWS, globalDir, "settings.json", maxQwenSettingsFileBytes, propagateExternalErr)
 		if local {
@@ -4300,21 +4334,15 @@ func loadHomeSettingsLayerInRoot(root *os.Root, absWS, realWS, globalDir string,
 					return nil, false, true, nil
 				}
 				if isOperatorNotDirErr(err) {
-					return nil, false, false, fmt.Errorf("operator settings path %q: %w", filepath.Join(globalDir, "settings.json"), err)
+					return nil, false, false, fmt.Errorf("operator settings path %q: %w", userSettingsPath, err)
 				}
 				return nil, false, true, err
 			}
-			obj, perr := parseOrderedJSONObject(stripSettingsJSONComments(raw))
-			if perr != nil {
-				return nil, false, false, fmt.Errorf("parse operator settings %q: %w", filepath.Join(globalDir, "settings.json"), perr)
-			}
-			if verr := validateOperatorExecutionSandbox(obj); verr != nil {
-				return nil, false, false, fmt.Errorf("operator settings %q: %w", filepath.Join(globalDir, "settings.json"), verr)
-			}
-			return obj, true, false, nil
+			obj, ok, perr := parseOperatorSettingsLayerBytes(raw, userSettingsPath)
+			return obj, ok, false, perr
 		}
 	}
-	obj, ok, err := loadSettingsLayerJSON(filepath.Join(globalDir, "settings.json"))
+	obj, ok, err := loadSettingsLayerJSON(userSettingsPath)
 	return obj, ok, false, err
 }
 
@@ -4363,8 +4391,14 @@ func LoadEffectiveQwenSettingsInRoot(root *os.Root, workspaceDir string) (QwenSe
 	}
 
 	var opErr error
+	recordBlockingIO := func(err error) {
+		if err != nil && errors.Is(err, tasks.ErrFIFO) {
+			earlySnap.BlockingIOErr = errors.Join(earlySnap.BlockingIOErr, err)
+		}
+	}
 	systemObj, hasSystem, sysLocalIOErr, err := loadLiteralSettingsLayerInRoot(localRoot, absWS, realWS, systemSettingsRaw, systemSettingsPath)
 	if err != nil {
+		recordBlockingIO(err)
 		if sysLocalIOErr {
 			earlySnap.WorkspaceDiscoveryErr = errors.Join(earlySnap.WorkspaceDiscoveryErr, err)
 			earlySnap.LoadErr = err
@@ -4374,6 +4408,7 @@ func LoadEffectiveQwenSettingsInRoot(root *os.Root, workspaceDir string) (QwenSe
 	}
 	systemDefaultsObj, hasSystemDefaults, defLocalIOErr, err := loadLiteralSettingsLayerInRoot(localRoot, absWS, realWS, systemDefaultsRaw, systemDefaultsPath)
 	if err != nil {
+		recordBlockingIO(err)
 		if defLocalIOErr {
 			earlySnap.WorkspaceDiscoveryErr = errors.Join(earlySnap.WorkspaceDiscoveryErr, err)
 			earlySnap.LoadErr = err
@@ -4383,12 +4418,37 @@ func LoadEffectiveQwenSettingsInRoot(root *os.Root, workspaceDir string) (QwenSe
 	}
 	userObj, hasUser, userLocalIOErr, err := loadHomeSettingsLayerInRoot(localRoot, absWS, realWS, globalDir, bootEnv["QWEN_HOME"] != "")
 	if err != nil {
+		recordBlockingIO(err)
 		if userLocalIOErr {
 			earlySnap.WorkspaceDiscoveryErr = errors.Join(earlySnap.WorkspaceDiscoveryErr, err)
 			earlySnap.LoadErr = err
 			return earlySnap, err
 		}
 		opErr = errors.Join(opErr, err)
+	}
+	procTF := procEnv["QWEN_CODE_TRUSTED_FOLDERS_PATH"]
+	bootTF := bootEnv["QWEN_CODE_TRUSTED_FOLDERS_PATH"]
+	if procTF != "" {
+		if lerr := checkLiteralPathLimitInRoot(localRoot, procTF); lerr != nil && errors.Is(lerr, tasks.ErrFIFO) {
+			fifoErr := fmt.Errorf("trustedFolders override %q: %w", procTF, lerr)
+			recordBlockingIO(fifoErr)
+			opErr = errors.Join(opErr, fifoErr)
+		}
+	}
+	if bootTF != "" && bootTF != procTF {
+		if lerr := checkLiteralPathLimitInRoot(localRoot, bootTF); lerr != nil && errors.Is(lerr, tasks.ErrFIFO) {
+			fifoErr := fmt.Errorf("trustedFolders override %q: %w", bootTF, lerr)
+			recordBlockingIO(fifoErr)
+			opErr = errors.Join(opErr, fifoErr)
+		}
+	}
+	if globalDir != "" {
+		tfDefault := filepath.Join(globalDir, "trustedFolders.json")
+		if lerr := checkLiteralPathLimitInRoot(nil, tfDefault); lerr != nil && errors.Is(lerr, tasks.ErrFIFO) {
+			fifoErr := fmt.Errorf("trustedFolders %q: %w", tfDefault, lerr)
+			recordBlockingIO(fifoErr)
+			opErr = errors.Join(opErr, fifoErr)
+		}
 	}
 	if opErr != nil {
 		earlySnap.LoadErr = opErr
@@ -4434,7 +4494,11 @@ func LoadEffectiveQwenSettingsInRoot(root *os.Root, workspaceDir string) (QwenSe
 					if oerr != nil {
 						rerr = oerr
 					} else {
-						raw, rerr = readBoundedRegularFileInOpenRoot(dirRoot, "settings.json", maxQwenSettingsFileBytes)
+						if lerr := checkLiteralPathLimitInRoot(dirRoot, "settings.json"); lerr != nil && errors.Is(lerr, tasks.ErrFIFO) {
+							rerr = lerr
+						} else {
+							raw, rerr = readBoundedRegularFileInOpenRoot(dirRoot, "settings.json", maxQwenSettingsFileBytes)
+						}
 						closeDir()
 					}
 				} else {
@@ -4449,6 +4513,7 @@ func LoadEffectiveQwenSettingsInRoot(root *os.Root, workspaceDir string) (QwenSe
 					hasWS = true
 				}
 			} else if !isPathNotExistOrNotDir(rerr) {
+				recordBlockingIO(rerr)
 				earlySnap.WorkspaceDiscoveryErr = errors.Join(earlySnap.WorkspaceDiscoveryErr, rerr)
 				earlySnap.LoadErr = rerr
 				return earlySnap, rerr
@@ -4476,6 +4541,11 @@ func LoadEffectiveQwenSettingsInRoot(root *os.Root, workspaceDir string) (QwenSe
 	var trustLocalErr error
 	if ws != "" {
 		dec, terr := evalQwenWorkspaceTrustInRoot(localRoot, absWS, realWS, ws, ws, globalDir, folderTrustEnabled, bootEnv)
+		if terr != nil && errors.Is(terr, tasks.ErrFIFO) {
+			recordBlockingIO(terr)
+			earlySnap.LoadErr = errors.Join(earlySnap.LoadErr, terr)
+			return earlySnap, terr
+		}
 		trustLocalErr = terr
 		isTrusted = dec == qwenTrustAllowed
 	}

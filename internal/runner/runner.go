@@ -128,6 +128,17 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 	if modelLabel == "" {
 		modelLabel = "default"
 	}
+	// Materialize the isolated CLI binary (<store>/bin/realism-bench) ONCE before locality
+	// hinting and the staging convergence loop so operator overrides targeting
+	// <store>/bin/realism-bench or <store>/bin/realism-bench/ observe the exact same
+	// runner-owned file on disk as the launched child process.
+	var isolatedBinDir, isolatedBinPath string
+	if req.Harness != "manual" {
+		if exe, eerr := os.Executable(); eerr == nil && exe != "" {
+			isolatedBinDir, isolatedBinPath = ensureIsolatedCLI(store.Root, exe)
+		}
+	}
+
 	recipeLocal := req.Recipe != nil && strings.TrimSpace(req.Recipe.HardwareGPUs) != ""
 	hintLocal := localityHint(req, modelLabel)
 	reservedPublicModel := runstore.CanonicalModel(modelLabel, req.Recipe, hintLocal)
@@ -191,8 +202,24 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 		prevRunDirs      []string
 	)
 
-	// Stage, initialize PROMPT.md + Git, and evaluate authoritative Qwen settings/locality in a
-	// bounded convergence loop (up to 3 attempts). Re-evaluating after PROMPT.md and .git exist
+	refuseBlockingFIFO := func(blockingErr error) (runstore.RunBundle, error) {
+		closePinnedHomeRoots(preHomeRoots)
+		preHomeRoots = nil
+		if wsRoot != nil {
+			_ = wsRoot.Close()
+			wsRoot = nil
+		}
+		scrubNeeded = false
+		retErr := fmt.Errorf("refusing to launch Qwen with blocking FIFO config path: %w", blockingErr)
+		if rmErr := os.RemoveAll(runDir); rmErr != nil {
+			retErr = errors.Join(retErr, fmt.Errorf("remove staging dir: %w", rmErr))
+		}
+		return runstore.RunBundle{}, retErr
+	}
+
+	// Stage, initialize PROMPT.md, .git, and initial meta.json, then evaluate authoritative Qwen
+	// settings/locality in a bounded convergence loop (up to 3 attempts). Re-evaluating after
+	// all runner-owned files (<store>/bin/realism-bench, PROMPT.md, .git, meta.json) exist
 	// ensures operator overrides referencing runner-created entries match the child process, and
 	// re-evaluating after re-reservation (without reusing discarded staging directories) ensures
 	// overrides referencing an earlier staging path converge cleanly in the actual launch workspace.
@@ -230,6 +257,9 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 		var preQwenSnap harness.QwenSettings
 		if isQwenHarness {
 			preQwenSnap, _ = harness.LoadEffectiveQwenSettingsInRoot(wsRoot, workDir)
+			if preQwenSnap.BlockingIOErr != nil {
+				return refuseBlockingFIFO(preQwenSnap.BlockingIOErr)
+			}
 			if preQwenSnap.WorkspaceDiscoveryErr != nil {
 				scrubNeeded = false
 				return runstore.RunBundle{}, unpublishedRunError(runDir, fmt.Errorf("discover workspace runtime config: %w", preQwenSnap.WorkspaceDiscoveryErr))
@@ -274,11 +304,32 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 			return runstore.RunBundle{}, unpublishedRunError(runDir, fmt.Errorf("initialize workspace git repo: %w", err))
 		}
 
+		// Materialize initial meta.json in runDir BEFORE the authoritative Qwen settings
+		// snapshot so operator overrides targeting ../meta.json or ../meta.json/ observe the
+		// exact same runner-owned file on disk as the launched child process. The complete
+		// final meta.json is saved and sealed immediately after convergence.
+		initialMeta := runstore.RunMeta{
+			ID:              runID,
+			Task:            req.Task.ID,
+			SuiteVersion:    req.Task.SuiteVersion,
+			TaskVersion:     req.Task.TaskVersion,
+			ProtocolVersion: req.Task.ProtocolVersion,
+			User:            req.User,
+			Harness:         req.Harness,
+			Model:           reservedPublicModel,
+		}
+		if err := store.SaveMeta(runDir, initialMeta); err != nil {
+			return runstore.RunBundle{}, err
+		}
+
 		if isQwenHarness {
-			// Take the authoritative post-setup Qwen settings snapshot AFTER PROMPT.md and .git
-			// exist in this exact launch workspace so endpoint locality, public model, runtime
-			// dir, and launch options match what the child process will load.
+			// Take the authoritative post-setup Qwen settings snapshot AFTER <store>/bin/realism-bench,
+			// PROMPT.md, .git, and meta.json exist in this exact launch workspace so endpoint locality,
+			// public model, runtime dir, and launch options match what the child process will load.
 			qwenSettingsSnap, qwenSettingsErr = harness.LoadEffectiveQwenSettingsInRoot(wsRoot, workDir)
+			if qwenSettingsSnap.BlockingIOErr != nil {
+				return refuseBlockingFIFO(qwenSettingsSnap.BlockingIOErr)
+			}
 			if qwenSettingsSnap.WorkspaceDiscoveryErr != nil {
 				scrubNeeded = false
 				return runstore.RunBundle{}, unpublishedRunError(runDir, fmt.Errorf("discover workspace runtime config: %w", qwenSettingsSnap.WorkspaceDiscoveryErr))
@@ -497,10 +548,9 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 			"LMARK_PROMPT_FILE=" + promptFile,
 			"LMARK_PROMPT=" + req.Task.Prompt,
 		}
-		if exe, eerr := os.Executable(); eerr == nil && exe != "" {
-			binDir, binPath := ensureIsolatedCLI(store.Root, exe)
-			env = append(env, "REALISM_BENCH_BIN="+binPath)
-			if newPath := prependDirToPath(binDir, os.Getenv("PATH")); newPath != "" {
+		if isolatedBinPath != "" {
+			env = append(env, "REALISM_BENCH_BIN="+isolatedBinPath)
+			if newPath := prependDirToPath(isolatedBinDir, os.Getenv("PATH")); newPath != "" {
 				env = append(env, "PATH="+newPath)
 			}
 		}

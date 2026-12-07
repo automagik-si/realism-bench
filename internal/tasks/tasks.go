@@ -24,6 +24,10 @@ const (
 	maxStarterFileBytes = 4 << 20 // 4 MiB cap for starter template reads
 )
 
+// ErrFIFO is wrapped by bounded regular-file readers when a target path resolves to a named pipe
+// (FIFO) so callers can refuse to launch external child processes that would block opening it.
+var ErrFIFO = errors.New("named pipe (FIFO)")
+
 // NormalizeSuiteVersion canonicalizes user-provided suite version strings ("1", "v1.0", "2", "v2.0")
 // into "1.0" or "2.0".
 func NormalizeSuiteVersion(v string) (string, error) {

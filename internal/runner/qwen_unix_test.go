@@ -5066,3 +5066,473 @@ func TestFix28PostSetupOperatorSettingsConvergenceAndPathLimits(t *testing.T) {
 		}
 	})
 }
+
+func TestFix29RunnerOwnedFilesExternalRelativePathsAndFIFORefusal(t *testing.T) {
+	const loopbackStationJSON = `{"$version":4,"security":{"auth":{"selectedType":"openai"}},"model":{"name":"station/weights"},"modelProviders":{"openai":[{"id":"station/weights","baseUrl":"http://127.0.0.1:8242/v1"}]}}`
+
+	clearEnv := func(t *testing.T) {
+		t.Helper()
+		for _, k := range []string{
+			"QWEN_HOME", "QWEN_RUNTIME_DIR", "QWEN_AUTH_TYPE", "QWEN_MODEL",
+			"OPENAI_MODEL", "OPENAI_BASE_URL", "OPENAI_API_KEY",
+			"ANTHROPIC_MODEL", "ANTHROPIC_BASE_URL", "GEMINI_MODEL", "GOOGLE_MODEL",
+			"QWEN_CODE_SYSTEM_SETTINGS_PATH", "QWEN_CODE_SYSTEM_DEFAULTS_PATH",
+			"QWEN_CODE_TRUSTED_FOLDERS_PATH",
+			"REALISM_BENCH_METRICS_URL", "REALISM_BENCH_VLLM_METRICS",
+		} {
+			t.Setenv(k, "")
+		}
+	}
+
+	makeMinimalTask := func(t *testing.T, id string) tasks.Task {
+		t.Helper()
+		taskDir := t.TempDir()
+		starterDir := filepath.Join(taskDir, "starter")
+		if err := os.MkdirAll(starterDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(starterDir, "index.txt"), []byte("hello\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return tasks.Task{
+			ID:         id,
+			Dir:        taskDir,
+			StarterDir: "starter",
+			Prompt:     "Build a small demo without JSON.\n",
+		}
+	}
+
+	scopes := []struct {
+		name   string
+		envKey string
+		other  string
+	}{
+		{name: "system_settings", envKey: "QWEN_CODE_SYSTEM_SETTINGS_PATH", other: "QWEN_CODE_SYSTEM_DEFAULTS_PATH"},
+		{name: "system_defaults", envKey: "QWEN_CODE_SYSTEM_DEFAULTS_PATH", other: "QWEN_CODE_SYSTEM_SETTINGS_PATH"},
+	}
+
+	// Finding 1: <fresh-store>/bin/realism-bench and ../meta.json are materialized BEFORE
+	// the authoritative Qwen settings snapshot on a fresh store.
+	t.Run("finding1_fresh_store_meta_and_isolated_cli", func(t *testing.T) {
+		type runnerOwnedCase struct {
+			name         string
+			makePath     func(storeRoot string) string
+			wantModel    string
+			wantLocal    bool
+			wantLocality string
+		}
+		cases := []runnerOwnedCase{
+			{
+				name:         "parent_meta_json_trailing_slash",
+				makePath:     func(_ string) string { return "../meta.json/" },
+				wantModel:    "station/weights",
+				wantLocal:    false,
+				wantLocality: "",
+			},
+			{
+				name:         "fresh_store_bin_realism_bench_trailing_slash",
+				makePath:     func(storeRoot string) string { return filepath.Join(storeRoot, "bin", "realism-bench") + "/" },
+				wantModel:    "station/weights",
+				wantLocal:    false,
+				wantLocality: "",
+			},
+			{
+				name:         "parent_no_such_json_trailing_slash_control",
+				makePath:     func(_ string) string { return "../no-such.json/" },
+				wantModel:    "local/weights",
+				wantLocal:    true,
+				wantLocality: "local",
+			},
+		}
+
+		for _, sc := range scopes {
+			for _, tc := range cases {
+				t.Run(sc.name+"/"+tc.name, func(t *testing.T) {
+					clearEnv(t)
+					homeDir := t.TempDir()
+					qwenHome := filepath.Join(homeDir, "qwen-home")
+					if err := os.MkdirAll(qwenHome, 0o755); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(filepath.Join(qwenHome, "settings.json"), []byte(loopbackStationJSON), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					freshStoreRoot := t.TempDir()
+					st, err := runstore.Open(freshStoreRoot)
+					if err != nil {
+						t.Fatal(err)
+					}
+
+					t.Setenv("HOME", homeDir)
+					t.Setenv("QWEN_HOME", qwenHome)
+					t.Setenv(sc.envKey, tc.makePath(freshStoreRoot))
+					t.Setenv(sc.other, filepath.Join(homeDir, "absent-other.json"))
+
+					orig := runAgent
+					runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
+						if _, err := os.Stat(filepath.Join(filepath.Dir(opts.WorkDir), "meta.json")); err != nil {
+							t.Errorf("../meta.json missing at child launch: %v", err)
+						}
+						if _, err := os.Stat(filepath.Join(freshStoreRoot, "bin", "realism-bench")); err != nil {
+							t.Errorf("<store>/bin/realism-bench missing at child launch: %v", err)
+						}
+						now := time.Now()
+						return hud.Result{ExitCode: 0, StartedAt: now, EndedAt: now, WallS: 0.01}, nil
+					}
+					t.Cleanup(func() { runAgent = orig })
+
+					bundle, err := Execute(context.Background(), st, RunRequest{
+						Task:        makeMinimalTask(t, "alpha"),
+						User:        "tester",
+						Harness:     "qwen",
+						Model:       "station/weights",
+						CustomCmd:   "true",
+						Headless:    true,
+						DisableHUD:  true,
+						SkipPower:   true,
+						SkipMetrics: true,
+					})
+					if err != nil {
+						t.Fatalf("Execute: %v", err)
+					}
+					if bundle.Meta.Model != tc.wantModel || bundle.Meta.IsLocal != tc.wantLocal || bundle.Meta.EndpointLocality != tc.wantLocality {
+						t.Fatalf("meta = (model=%q, is_local=%v, locality=%q), want (%q, %v, %q)",
+							bundle.Meta.Model, bundle.Meta.IsLocal, bundle.Meta.EndpointLocality,
+							tc.wantModel, tc.wantLocal, tc.wantLocality)
+					}
+				})
+			}
+		}
+	})
+
+	// Finding 2: external relative paths crossing workspace boundary below PATH_MAX retain
+	// loopback attribution through runner.Execute while 4096B still fails with ENAMETOOLONG.
+	t.Run("finding2_external_relative_paths_in_execute", func(t *testing.T) {
+		cases := []struct {
+			name         string
+			rawPath      string
+			wantModel    string
+			wantLocal    bool
+			wantLocality string
+			linuxOnly    bool
+		}{
+			{
+				name:         "rel_ext_4094_missing",
+				rawPath:      "../" + strings.Repeat("./", 2042) + "missing",
+				wantModel:    "local/weights",
+				wantLocal:    true,
+				wantLocality: "local",
+				linuxOnly:    true,
+			},
+			{
+				name:         "rel_ext_4095_slash_missing",
+				rawPath:      "../" + strings.Repeat("./", 2042) + "/missing",
+				wantModel:    "local/weights",
+				wantLocal:    true,
+				wantLocality: "local",
+				linuxOnly:    true,
+			},
+			{
+				name:         "rel_ext_4095_missing_slash",
+				rawPath:      "../" + strings.Repeat("./", 2042) + "missing/",
+				wantModel:    "local/weights",
+				wantLocal:    true,
+				wantLocality: "local",
+				linuxOnly:    true,
+			},
+			{
+				name:         "rel_ext_4096_missing_enametoolong",
+				rawPath:      "../" + strings.Repeat("./", 2043) + "missing",
+				wantModel:    "station/weights",
+				wantLocal:    false,
+				wantLocality: "",
+			},
+		}
+
+		for _, sc := range scopes {
+			for _, tc := range cases {
+				t.Run(sc.name+"/"+tc.name, func(t *testing.T) {
+					if tc.linuxOnly && runtime.GOOS != "linux" {
+						t.Skip("exact Linux PATH_MAX (4096) boundary test")
+					}
+					clearEnv(t)
+					homeDir := t.TempDir()
+					qwenHome := filepath.Join(homeDir, "qwen-home")
+					if err := os.MkdirAll(qwenHome, 0o755); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(filepath.Join(qwenHome, "settings.json"), []byte(loopbackStationJSON), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					t.Setenv("HOME", homeDir)
+					t.Setenv("QWEN_HOME", qwenHome)
+					t.Setenv(sc.envKey, tc.rawPath)
+					t.Setenv(sc.other, filepath.Join(homeDir, "absent-other.json"))
+
+					orig := runAgent
+					runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
+						now := time.Now()
+						return hud.Result{ExitCode: 0, StartedAt: now, EndedAt: now, WallS: 0.01}, nil
+					}
+					t.Cleanup(func() { runAgent = orig })
+
+					st, err := runstore.Open(t.TempDir())
+					if err != nil {
+						t.Fatal(err)
+					}
+					bundle, err := Execute(context.Background(), st, RunRequest{
+						Task:        makeMinimalTask(t, "alpha"),
+						User:        "tester",
+						Harness:     "qwen",
+						Model:       "station/weights",
+						CustomCmd:   "true",
+						Headless:    true,
+						DisableHUD:  true,
+						SkipPower:   true,
+						SkipMetrics: true,
+					})
+					if err != nil {
+						t.Fatalf("Execute: %v", err)
+					}
+					if bundle.Meta.Model != tc.wantModel || bundle.Meta.IsLocal != tc.wantLocal || bundle.Meta.EndpointLocality != tc.wantLocality {
+						t.Fatalf("meta = (model=%q, is_local=%v, locality=%q), want (%q, %v, %q)",
+							bundle.Meta.Model, bundle.Meta.IsLocal, bundle.Meta.EndpointLocality,
+							tc.wantModel, tc.wantLocal, tc.wantLocality)
+					}
+				})
+			}
+		}
+	})
+
+	// Finding 3: refuse to launch Qwen on bare FIFOs and symlinks-to-FIFOs with clean
+	// staging cleanup, 0 published runs, 0 leftover staging dirs, and clear diagnostic.
+	t.Run("finding3_refuse_blocking_fifo_before_launch", func(t *testing.T) {
+		fifoDir := t.TempDir()
+		bareFIFO := filepath.Join(fifoDir, "pipe.fifo")
+		if err := unix.Mkfifo(bareFIFO, 0o600); err != nil {
+			t.Fatalf("mkfifo: %v", err)
+		}
+		symFIFO := filepath.Join(fifoDir, "sym_to_fifo")
+		if err := os.Symlink(bareFIFO, symFIFO); err != nil {
+			t.Fatalf("symlink: %v", err)
+		}
+
+		for _, sc := range scopes {
+			for _, tc := range []struct {
+				name     string
+				makePath func(storeRoot string) string
+			}{
+				{
+					name:     "abs_bare_fifo",
+					makePath: func(_ string) string { return bareFIFO },
+				},
+				{
+					name:     "abs_symlink_to_fifo",
+					makePath: func(_ string) string { return symFIFO },
+				},
+				{
+					name: "rel_external_bare_fifo",
+					makePath: func(storeRoot string) string {
+						stagingDir := filepath.Join(storeRoot, ".staging")
+						if err := os.MkdirAll(stagingDir, 0o700); err != nil {
+							t.Fatal(err)
+						}
+						p := filepath.Join(stagingDir, "rel_pipe.fifo")
+						if err := unix.Mkfifo(p, 0o600); err != nil {
+							t.Fatal(err)
+						}
+						return "../../../rel_pipe.fifo"
+					},
+				},
+			} {
+				t.Run(sc.name+"/"+tc.name, func(t *testing.T) {
+					clearEnv(t)
+					homeDir := t.TempDir()
+					qwenHome := filepath.Join(homeDir, "qwen-home")
+					if err := os.MkdirAll(qwenHome, 0o755); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(filepath.Join(qwenHome, "settings.json"), []byte(loopbackStationJSON), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					storeRoot := t.TempDir()
+					st, err := runstore.Open(storeRoot)
+					if err != nil {
+						t.Fatal(err)
+					}
+					t.Setenv("HOME", homeDir)
+					t.Setenv("QWEN_HOME", qwenHome)
+					t.Setenv(sc.envKey, tc.makePath(storeRoot))
+					t.Setenv(sc.other, filepath.Join(homeDir, "absent-other.json"))
+
+					agentCalled := false
+					orig := runAgent
+					runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
+						agentCalled = true
+						now := time.Now()
+						return hud.Result{ExitCode: 0, StartedAt: now, EndedAt: now, WallS: 0.01}, nil
+					}
+					t.Cleanup(func() { runAgent = orig })
+
+					done := make(chan error, 1)
+					go func() {
+						_, err := Execute(context.Background(), st, RunRequest{
+							Task:        makeMinimalTask(t, "alpha"),
+							User:        "tester",
+							Harness:     "qwen",
+							Model:       "station/weights",
+							Headless:    true,
+							DisableHUD:  true,
+							SkipPower:   true,
+							SkipMetrics: true,
+						})
+						done <- err
+					}()
+					select {
+					case err := <-done:
+						if err == nil {
+							t.Fatal("Execute with FIFO config = nil error, want refusal")
+						}
+						if !errors.Is(err, tasks.ErrFIFO) {
+							t.Fatalf("Execute err = %v, want errors.Is(_, tasks.ErrFIFO)", err)
+						}
+						if !strings.Contains(err.Error(), "FIFO") {
+							t.Fatalf("Execute err = %q, want diagnostic mentioning FIFO", err.Error())
+						}
+					case <-time.After(2 * time.Second):
+						t.Fatal("Execute blocked on unopened FIFO")
+					}
+					if agentCalled {
+						t.Fatal("runAgent was invoked despite blocking FIFO config path")
+					}
+					runs, lerr := st.List("")
+					if lerr != nil {
+						t.Fatal(lerr)
+					}
+					if len(runs) != 0 {
+						t.Fatalf("published runs = %d, want 0", len(runs))
+					}
+					entries, rerr := os.ReadDir(filepath.Join(storeRoot, ".staging", "alpha"))
+					if rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+						t.Fatalf("ReadDir staging: %v", rerr)
+					}
+					if len(entries) != 0 {
+						t.Fatalf("leftover staging directories: %v", entries)
+					}
+				})
+			}
+
+			// Control: trailing slash on FIFO still proceeds (ENOTDIR, not blocking FIFO).
+			t.Run(sc.name+"/fifo_trailing_slash_enotdir_control", func(t *testing.T) {
+				clearEnv(t)
+				homeDir := t.TempDir()
+				qwenHome := filepath.Join(homeDir, "qwen-home")
+				if err := os.MkdirAll(qwenHome, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(qwenHome, "settings.json"), []byte(loopbackStationJSON), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				storeRoot := t.TempDir()
+				st, err := runstore.Open(storeRoot)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("HOME", homeDir)
+				t.Setenv("QWEN_HOME", qwenHome)
+				t.Setenv(sc.envKey, bareFIFO+"/")
+				t.Setenv(sc.other, filepath.Join(homeDir, "absent-other.json"))
+
+				agentCalled := false
+				orig := runAgent
+				runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
+					agentCalled = true
+					now := time.Now()
+					return hud.Result{ExitCode: 52, StartedAt: now, EndedAt: now, WallS: 0.01}, nil
+				}
+				t.Cleanup(func() { runAgent = orig })
+
+				bundle, err := Execute(context.Background(), st, RunRequest{
+					Task:        makeMinimalTask(t, "alpha"),
+					User:        "tester",
+					Harness:     "qwen",
+					Model:       "station/weights",
+					CustomCmd:   "true",
+					Headless:    true,
+					DisableHUD:  true,
+					SkipPower:   true,
+					SkipMetrics: true,
+				})
+				if err != nil {
+					t.Fatalf("Execute(fifo/): %v", err)
+				}
+				if !agentCalled {
+					t.Fatal("expected runAgent to be invoked for trailing-slash ENOTDIR control")
+				}
+				if bundle.Meta.Model != "station/weights" || bundle.Meta.IsLocal || bundle.Meta.EndpointLocality != "" {
+					t.Fatalf("meta = (model=%q, is_local=%v, locality=%q), want (station/weights, false, \"\")",
+						bundle.Meta.Model, bundle.Meta.IsLocal, bundle.Meta.EndpointLocality)
+				}
+			})
+		}
+
+		// Also verify QWEN_HOME/settings.json FIFO refuses launch cleanly.
+		t.Run("qwen_home_settings_fifo_refuses_launch", func(t *testing.T) {
+			clearEnv(t)
+			homeDir := t.TempDir()
+			qwenHome := filepath.Join(homeDir, "qwen-home")
+			if err := os.MkdirAll(qwenHome, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := unix.Mkfifo(filepath.Join(qwenHome, "settings.json"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			storeRoot := t.TempDir()
+			st, err := runstore.Open(storeRoot)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("HOME", homeDir)
+			t.Setenv("QWEN_HOME", qwenHome)
+			t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", filepath.Join(homeDir, "absent-sys.json"))
+			t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", filepath.Join(homeDir, "absent-def.json"))
+
+			agentCalled := false
+			orig := runAgent
+			runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
+				agentCalled = true
+				now := time.Now()
+				return hud.Result{ExitCode: 0, StartedAt: now, EndedAt: now, WallS: 0.01}, nil
+			}
+			t.Cleanup(func() { runAgent = orig })
+
+			_, err = Execute(context.Background(), st, RunRequest{
+				Task:        makeMinimalTask(t, "alpha"),
+				User:        "tester",
+				Harness:     "qwen",
+				Model:       "station/weights",
+				Headless:    true,
+				DisableHUD:  true,
+				SkipPower:   true,
+				SkipMetrics: true,
+			})
+			if err == nil || !errors.Is(err, tasks.ErrFIFO) {
+				t.Fatalf("Execute(QWEN_HOME/settings.json FIFO) = %v, want tasks.ErrFIFO", err)
+			}
+			if agentCalled {
+				t.Fatal("runAgent was invoked despite FIFO QWEN_HOME/settings.json")
+			}
+			runs, _ := st.List("")
+			if len(runs) != 0 {
+				t.Fatalf("published runs = %d, want 0", len(runs))
+			}
+			entries, rerr := os.ReadDir(filepath.Join(storeRoot, ".staging", "alpha"))
+			if rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+				t.Fatalf("ReadDir staging: %v", rerr)
+			}
+			if len(entries) != 0 {
+				t.Fatalf("leftover staging directories: %v", entries)
+			}
+		})
+	})
+}

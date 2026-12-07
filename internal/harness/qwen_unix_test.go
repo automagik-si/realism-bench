@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"automagik.si/lmark/internal/tasks"
 	"golang.org/x/sys/unix"
 )
 
@@ -3309,16 +3310,24 @@ func TestFix28LiteralOperatorPathLimits(t *testing.T) {
 		}
 		done := make(chan error, 1)
 		go func() {
-			if err := checkLiteralPathLimitInRoot(root, "./pipe.fifo"); err != nil {
-				done <- err
+			if err := checkLiteralPathLimitInRoot(root, "./pipe.fifo"); !errors.Is(err, tasks.ErrFIFO) {
+				done <- fmt.Errorf("./pipe.fifo err = %v, want tasks.ErrFIFO", err)
 				return
 			}
-			done <- checkLiteralPathLimitInRoot(root, filepath.Join(extDir, "pipe.fifo"))
+			if err := checkLiteralPathLimitInRoot(root, filepath.Join(extDir, "pipe.fifo")); !errors.Is(err, tasks.ErrFIFO) {
+				done <- fmt.Errorf("ext pipe.fifo err = %v, want tasks.ErrFIFO", err)
+				return
+			}
+			if err := checkLiteralPathLimitInRoot(root, filepath.Join(extDir, "pipe.fifo")+"/"); err != nil {
+				done <- fmt.Errorf("ext pipe.fifo/ err = %v, want nil (ENOTDIR handled later)", err)
+				return
+			}
+			done <- nil
 		}()
 		select {
 		case err := <-done:
 			if err != nil {
-				t.Fatalf("FIFO checkLiteralPathLimitInRoot = %v, want nil", err)
+				t.Fatalf("FIFO checkLiteralPathLimitInRoot: %v", err)
 			}
 		case <-time.After(2 * time.Second):
 			t.Fatal("checkLiteralPathLimitInRoot blocked on FIFO")
@@ -3423,4 +3432,309 @@ func TestFix28LiteralOperatorPathLimits(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestFix29ExternalRelativePathLimitAndFIFODetection(t *testing.T) {
+	const loopbackJSON = `{"security":{"auth":{"selectedType":"openai"}},"model":{"name":"station/weights"},"modelProviders":{"openai":[{"id":"station/weights","baseUrl":"http://127.0.0.1:8242/v1"}]}}`
+	const extOverrideJSON = `{"security":{"auth":{"selectedType":"openai"}},"model":{"name":"station/weights"},"modelProviders":{"openai":[{"id":"station/weights","baseUrl":"http://127.0.0.1:8299/v1"}]}}`
+
+	clearEnv := func(t *testing.T) {
+		t.Helper()
+		for _, k := range []string{
+			"QWEN_HOME", "QWEN_RUNTIME_DIR", "QWEN_AUTH_TYPE", "QWEN_MODEL",
+			"OPENAI_MODEL", "OPENAI_BASE_URL", "OPENAI_API_KEY",
+			"ANTHROPIC_MODEL", "ANTHROPIC_BASE_URL", "GEMINI_MODEL", "GOOGLE_MODEL",
+			"QWEN_CODE_SYSTEM_SETTINGS_PATH", "QWEN_CODE_SYSTEM_DEFAULTS_PATH",
+			"QWEN_CODE_TRUSTED_FOLDERS_PATH",
+		} {
+			t.Setenv(k, "")
+		}
+	}
+
+	parentDir := t.TempDir()
+	wsDir := filepath.Join(parentDir, "workspace")
+	if err := os.MkdirAll(wsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	userDir := filepath.Join(parentDir, "valid-user")
+	if err := os.MkdirAll(userDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(userDir, "settings.json"), []byte(loopbackJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(parentDir, "ext.json"), []byte(extOverrideJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	parentFIFO := filepath.Join(parentDir, "pipe.fifo")
+	if err := unix.Mkfifo(parentFIFO, 0o600); err != nil {
+		t.Fatalf("mkfifo parent pipe.fifo: %v", err)
+	}
+	parentSymFIFO := filepath.Join(parentDir, "sym_to_fifo")
+	if err := os.Symlink(parentFIFO, parentSymFIFO); err != nil {
+		t.Fatalf("symlink parent sym_to_fifo: %v", err)
+	}
+	wsFIFO := filepath.Join(wsDir, "pipe.fifo")
+	if err := unix.Mkfifo(wsFIFO, 0o600); err != nil {
+		t.Fatalf("mkfifo ws pipe.fifo: %v", err)
+	}
+	if err := os.Symlink(parentFIFO, filepath.Join(wsDir, "sym_to_fifo")); err != nil {
+		t.Fatalf("symlink ws sym_to_fifo: %v", err)
+	}
+
+	root, err := os.OpenRoot(wsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = root.Close() })
+
+	scopes := []struct {
+		name   string
+		envKey string
+		other  string
+	}{
+		{name: "system_settings", envKey: "QWEN_CODE_SYSTEM_SETTINGS_PATH", other: "QWEN_CODE_SYSTEM_DEFAULTS_PATH"},
+		{name: "system_defaults", envKey: "QWEN_CODE_SYSTEM_DEFAULTS_PATH", other: "QWEN_CODE_SYSTEM_SETTINGS_PATH"},
+	}
+
+	t.Run("finding2_external_relative_paths_crossing_workspace_boundary", func(t *testing.T) {
+		type relCase struct {
+			name        string
+			rawPath     string
+			wantErr     bool
+			wantErrIs   error
+			wantEP      string
+			linuxOnly   bool
+		}
+		cases := []relCase{
+			{
+				name:      "rel_ext_4094_missing",
+				rawPath:   "../" + strings.Repeat("./", 2042) + "missing",
+				wantEP:    "http://127.0.0.1:8242/v1",
+				linuxOnly: true,
+			},
+			{
+				name:      "rel_ext_4095_slash_missing",
+				rawPath:   "../" + strings.Repeat("./", 2042) + "/missing",
+				wantEP:    "http://127.0.0.1:8242/v1",
+				linuxOnly: true,
+			},
+			{
+				name:      "rel_ext_4095_missing_slash",
+				rawPath:   "../" + strings.Repeat("./", 2042) + "missing/",
+				wantEP:    "http://127.0.0.1:8242/v1",
+				linuxOnly: true,
+			},
+			{
+				name:      "rel_ext_4096_missing_enametoolong",
+				rawPath:   "../" + strings.Repeat("./", 2043) + "missing",
+				wantErr:   true,
+				wantErrIs: unix.ENAMETOOLONG,
+			},
+			{
+				name:      "rel_ext_long_valid_json",
+				rawPath:   "../" + strings.Repeat("./", 2040) + "ext.json",
+				wantEP:    "http://127.0.0.1:8299/v1",
+				linuxOnly: true,
+			},
+			{
+				name:      "rel_ext_long_file_trailing_slash_enotdir",
+				rawPath:   "../" + strings.Repeat("./", 2040) + "ext.json/",
+				wantErr:   true,
+				wantErrIs: unix.ENOTDIR,
+				linuxOnly: true,
+			},
+		}
+
+		for _, sc := range scopes {
+			for _, tc := range cases {
+				t.Run(sc.name+"/"+tc.name, func(t *testing.T) {
+					if tc.linuxOnly && runtime.GOOS != "linux" {
+						t.Skip("exact Linux PATH_MAX (4096) boundary test")
+					}
+					clearEnv(t)
+					t.Setenv("HOME", parentDir)
+					t.Setenv("QWEN_HOME", userDir)
+					t.Setenv(sc.envKey, tc.rawPath)
+					t.Setenv(sc.other, filepath.Join(parentDir, "absent-other.json"))
+
+					if _, derr := DiscoverWorkspaceLocalQwenConfigInRoot(root, wsDir); derr != nil {
+						t.Fatalf("DiscoverWorkspaceLocalQwenConfigInRoot = %v, want nil", derr)
+					}
+
+					snap, lerr := LoadEffectiveQwenSettingsInRoot(root, wsDir)
+					if snap.WorkspaceDiscoveryErr != nil {
+						t.Fatalf("WorkspaceDiscoveryErr = %v, want nil", snap.WorkspaceDiscoveryErr)
+					}
+					if snap.BlockingIOErr != nil {
+						t.Fatalf("BlockingIOErr = %v, want nil", snap.BlockingIOErr)
+					}
+					if tc.wantErr {
+						if lerr == nil || snap.LoadErr == nil {
+							t.Fatalf("LoadEffectiveQwenSettingsInRoot = (err=%v, LoadErr=%v), want non-nil", lerr, snap.LoadErr)
+						}
+						if tc.wantErrIs != nil && !errors.Is(lerr, tc.wantErrIs) {
+							t.Fatalf("err = %v, want errors.Is(_, %v)", lerr, tc.wantErrIs)
+						}
+						if auth, model, ep, ok := ResolveQwenActiveEndpoint("station/weights", snap); ok || auth != "" || model != "" || ep != "" {
+							t.Fatalf("ResolveQwenActiveEndpoint = (%q, %q, %q, %v), want empty/false", auth, model, ep, ok)
+						}
+						return
+					}
+					if lerr != nil || snap.LoadErr != nil {
+						t.Fatalf("LoadEffectiveQwenSettingsInRoot = (err=%v, LoadErr=%v), want nil", lerr, snap.LoadErr)
+					}
+					wantEP := tc.wantEP
+					if sc.envKey == "QWEN_CODE_SYSTEM_DEFAULTS_PATH" && tc.name == "rel_ext_long_valid_json" {
+						// user layer overrides systemDefaults
+						wantEP = "http://127.0.0.1:8242/v1"
+					}
+					if _, model, ep, ok := ResolveQwenActiveEndpoint("station/weights", snap); !ok || model != "station/weights" || ep != wantEP {
+						t.Fatalf("ResolveQwenActiveEndpoint = (%q, %q, %v), want (station/weights, %q, true)", model, ep, ok, wantEP)
+					}
+				})
+			}
+		}
+	})
+
+	t.Run("finding3_fifo_and_symlink_to_fifo_populate_blocking_io_err", func(t *testing.T) {
+		fifoCases := []struct {
+			name            string
+			rawPath         string
+			wantBlockingErr bool
+		}{
+			{name: "abs_bare_fifo", rawPath: parentFIFO, wantBlockingErr: true},
+			{name: "rel_ext_bare_fifo", rawPath: "../pipe.fifo", wantBlockingErr: true},
+			{name: "rel_ws_bare_fifo", rawPath: "./pipe.fifo", wantBlockingErr: true},
+			{name: "abs_symlink_to_fifo", rawPath: parentSymFIFO, wantBlockingErr: true},
+			{name: "rel_ext_symlink_to_fifo", rawPath: "../sym_to_fifo", wantBlockingErr: true},
+			{name: "rel_ws_symlink_to_fifo", rawPath: "./sym_to_fifo", wantBlockingErr: true},
+			{name: "abs_fifo_trailing_slash_enotdir_control", rawPath: parentFIFO + "/", wantBlockingErr: false},
+			{name: "rel_ext_fifo_trailing_slash_enotdir_control", rawPath: "../pipe.fifo/", wantBlockingErr: false},
+		}
+
+		for _, sc := range scopes {
+			for _, tc := range fifoCases {
+				t.Run(sc.name+"/"+tc.name, func(t *testing.T) {
+					clearEnv(t)
+					t.Setenv("HOME", parentDir)
+					t.Setenv("QWEN_HOME", userDir)
+					t.Setenv(sc.envKey, tc.rawPath)
+					t.Setenv(sc.other, filepath.Join(parentDir, "absent-other.json"))
+
+					if _, derr := DiscoverWorkspaceLocalQwenConfigInRoot(root, wsDir); derr != nil {
+						t.Fatalf("DiscoverWorkspaceLocalQwenConfigInRoot = %v, want nil", derr)
+					}
+
+					done := make(chan struct{})
+					var snap QwenSettings
+					var lerr error
+					go func() {
+						snap, lerr = LoadEffectiveQwenSettingsInRoot(root, wsDir)
+						close(done)
+					}()
+					select {
+					case <-done:
+					case <-time.After(2 * time.Second):
+						t.Fatalf("LoadEffectiveQwenSettingsInRoot blocked on %q", tc.rawPath)
+					}
+
+					if lerr == nil || snap.LoadErr == nil {
+						t.Fatalf("LoadEffectiveQwenSettingsInRoot = (err=%v, LoadErr=%v), want both non-nil", lerr, snap.LoadErr)
+					}
+					if tc.wantBlockingErr {
+						if !errors.Is(snap.BlockingIOErr, tasks.ErrFIFO) {
+							t.Fatalf("BlockingIOErr = %v, want errors.Is(_, tasks.ErrFIFO)", snap.BlockingIOErr)
+						}
+					} else if snap.BlockingIOErr != nil {
+						t.Fatalf("BlockingIOErr = %v, want nil for trailing-slash ENOTDIR control", snap.BlockingIOErr)
+					}
+				})
+			}
+		}
+
+		// Also verify QWEN_HOME/settings.json, QWEN_CODE_TRUSTED_FOLDERS_PATH, and
+		// QWEN_HOME/trustedFolders.json (bare FIFO and symlink-to-FIFO).
+		t.Run("qwen_home_settings_fifo_and_symlink", func(t *testing.T) {
+			for _, kind := range []string{"bare", "symlink"} {
+				t.Run(kind, func(t *testing.T) {
+					clearEnv(t)
+					qHome := t.TempDir()
+					dst := filepath.Join(qHome, "settings.json")
+					if kind == "bare" {
+						if err := unix.Mkfifo(dst, 0o600); err != nil {
+							t.Fatal(err)
+						}
+					} else {
+						if err := os.Symlink(parentFIFO, dst); err != nil {
+							t.Fatal(err)
+						}
+					}
+					t.Setenv("HOME", parentDir)
+					t.Setenv("QWEN_HOME", qHome)
+					t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", filepath.Join(parentDir, "absent-sys.json"))
+					t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", filepath.Join(parentDir, "absent-def.json"))
+
+					snap, lerr := LoadEffectiveQwenSettingsInRoot(root, wsDir)
+					if lerr == nil || !errors.Is(snap.BlockingIOErr, tasks.ErrFIFO) {
+						t.Fatalf("QWEN_HOME/settings.json (%s) = (err=%v, BlockingIOErr=%v), want tasks.ErrFIFO", kind, lerr, snap.BlockingIOErr)
+					}
+				})
+			}
+		})
+
+		t.Run("trusted_folders_override_and_default_fifo", func(t *testing.T) {
+			for _, tc := range []struct {
+				name  string
+				setup func(t *testing.T, qHome string)
+			}{
+				{
+					name: "env_override_bare_fifo",
+					setup: func(t *testing.T, _ string) {
+						t.Setenv("QWEN_CODE_TRUSTED_FOLDERS_PATH", parentFIFO)
+					},
+				},
+				{
+					name: "env_override_symlink_to_fifo",
+					setup: func(t *testing.T, _ string) {
+						t.Setenv("QWEN_CODE_TRUSTED_FOLDERS_PATH", parentSymFIFO)
+					},
+				},
+				{
+					name: "default_trusted_folders_bare_fifo",
+					setup: func(t *testing.T, qHome string) {
+						if err := unix.Mkfifo(filepath.Join(qHome, "trustedFolders.json"), 0o600); err != nil {
+							t.Fatal(err)
+						}
+					},
+				},
+				{
+					name: "default_trusted_folders_symlink_to_fifo",
+					setup: func(t *testing.T, qHome string) {
+						if err := os.Symlink(parentFIFO, filepath.Join(qHome, "trustedFolders.json")); err != nil {
+							t.Fatal(err)
+						}
+					},
+				},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					clearEnv(t)
+					qHome := t.TempDir()
+					if err := os.WriteFile(filepath.Join(qHome, "settings.json"), []byte(loopbackJSON), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					t.Setenv("HOME", parentDir)
+					t.Setenv("QWEN_HOME", qHome)
+					t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", filepath.Join(parentDir, "absent-sys.json"))
+					t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", filepath.Join(parentDir, "absent-def.json"))
+					tc.setup(t, qHome)
+
+					snap, lerr := LoadEffectiveQwenSettingsInRoot(root, wsDir)
+					if lerr == nil || !errors.Is(snap.BlockingIOErr, tasks.ErrFIFO) {
+						t.Fatalf("%s = (err=%v, BlockingIOErr=%v), want tasks.ErrFIFO", tc.name, lerr, snap.BlockingIOErr)
+					}
+				})
+			}
+		})
+	})
 }

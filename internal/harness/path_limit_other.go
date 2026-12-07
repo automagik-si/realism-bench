@@ -22,3 +22,7 @@ func checkLiteralPathLimitInRoot(_ *os.Root, rawPath string) error {
 func isLiteralPathLimitErr(err error) bool {
 	return errors.Is(err, syscall.EINVAL)
 }
+
+func readBoundedRegularFileRelativeToRoot(_ *os.Root, _, fullPath string, maxBytes int64) ([]byte, error) {
+	return readBoundedRegularFileAtPath(fullPath, maxBytes)
+}

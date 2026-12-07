@@ -69,6 +69,10 @@ func openRegularFileAtFD(dirFD int, leaf, displayPath string) (*os.File, os.File
 		_ = unix.Close(fd)
 		return nil, nil, 0, &os.PathError{Op: "fstat", Path: displayPath, Err: err}
 	}
+	if (uint32(st.Mode) & unix.S_IFMT) == unix.S_IFIFO {
+		_ = unix.Close(fd)
+		return nil, nil, 0, fmt.Errorf("file %q is a %w (non-regular)", displayPath, ErrFIFO)
+	}
 	if (uint32(st.Mode) & unix.S_IFMT) != unix.S_IFREG {
 		_ = unix.Close(fd)
 		return nil, nil, 0, fmt.Errorf("file %q is not a regular file", displayPath)
