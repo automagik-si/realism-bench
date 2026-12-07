@@ -2711,28 +2711,47 @@ func findQwenSessionFiles(workDir, runtimeDir string, startedAt, endedAt time.Ti
 
 	var candidates []string
 	seenCand := map[string]bool{}
-	addMatches := func(pattern string) {
-		matches, _ := filepath.Glob(pattern)
-		for _, m := range matches {
-			if !seenCand[m] {
-				seenCand[m] = true
-				candidates = append(candidates, m)
+	addChatsFromProjectDir := func(projDir string) {
+		chatsDir := filepath.Join(projDir, "chats")
+		entries, err := os.ReadDir(chatsDir)
+		if err != nil {
+			return
+		}
+		for _, e := range entries {
+			if e.IsDir() || !strings.HasSuffix(e.Name(), ".jsonl") {
+				continue
+			}
+			fp := filepath.Join(chatsDir, e.Name())
+			if !seenCand[fp] {
+				seenCand[fp] = true
+				candidates = append(candidates, fp)
 			}
 		}
 	}
 	for _, d := range canonDirs {
-		addMatches(filepath.Join(projectsDir, encodeQwenDir(d), "chats", "*.jsonl"))
+		addChatsFromProjectDir(filepath.Join(projectsDir, encodeQwenDir(d)))
 	}
 	if len(candidates) == 0 {
 		cleanWork := canonDirs[0]
 		runDir := filepath.Dir(cleanWork)
 		runSlug := filepath.Base(runDir)
 		taskSlug := filepath.Base(filepath.Dir(runDir))
-		if taskSlug != "" && taskSlug != "." && taskSlug != "/" && runSlug != "" && runSlug != "." && runSlug != "/" {
-			addMatches(filepath.Join(projectsDir, "*"+taskSlug+"-"+runSlug+"*", "chats", "*.jsonl"))
-		}
-		if len(candidates) == 0 && runSlug != "" && runSlug != "." && runSlug != "/" {
-			addMatches(filepath.Join(projectsDir, "*"+runSlug+"*", "chats", "*.jsonl"))
+		if projEntries, err := os.ReadDir(projectsDir); err == nil {
+			if taskSlug != "" && taskSlug != "." && taskSlug != "/" && runSlug != "" && runSlug != "." && runSlug != "/" {
+				needle := taskSlug + "-" + runSlug
+				for _, e := range projEntries {
+					if e.IsDir() && strings.Contains(e.Name(), needle) {
+						addChatsFromProjectDir(filepath.Join(projectsDir, e.Name()))
+					}
+				}
+			}
+			if len(candidates) == 0 && runSlug != "" && runSlug != "." && runSlug != "/" {
+				for _, e := range projEntries {
+					if e.IsDir() && strings.Contains(e.Name(), runSlug) {
+						addChatsFromProjectDir(filepath.Join(projectsDir, e.Name()))
+					}
+				}
+			}
 		}
 	}
 	sort.Strings(candidates)

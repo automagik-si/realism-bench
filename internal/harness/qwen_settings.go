@@ -2980,6 +2980,8 @@ var qwenSafeNodeZeroArgOpts = map[string]bool{
 	"--no-extra-info-on-fatal-exception":      true,
 	"--no-experimental-global-navigator":      true,
 	"--no-experimental-repl-await":            true,
+	"-i":                                      true,
+	"--interactive":                           true,
 }
 
 // Known safe Node v22 options that accept either bare form or =value without consuming next arg.
@@ -3004,16 +3006,48 @@ var qwenNodeNonExecOpts = map[string]bool{
 	"--experimental-sea-config": true,
 	"-c":                        true,
 	"--check":                   true,
-	"-i":                        true,
-	"--interactive":             true,
 	"--input-type":              true,
 }
 
-// Known safe Node v22 V8 flags that ONLY accept --opt=<non-empty-val>.
-// Space-separated `--opt <val>` causes Node v22 to exit 9 ("Error: illegal value for flag").
+// Known safe Node v22 V8 size_t flags that ONLY accept --opt=<val> parsed by V8 TryParseUnsigned
+// (empty string resets to default 0; otherwise C strtoul base-10 with optional leading ASCII
+// isspace, optional +/- sign, and all remaining bytes ASCII decimal digits).
+// Space-separated `--opt <val>` or invalid values cause Node v22 to exit 9.
 var qwenSafeNodeEqualsOnlyOpts = map[string]bool{
 	"--max-old-space-size":  true,
 	"--max-semi-space-size": true,
+}
+
+// isValidV8SizeTFlagValue matches V8 flags.cc TryParseUnsigned for size_t flags
+// (--max-old-space-size, --max-semi-space-size) on Node v22:
+//   - empty string "" resets to default 0 (accepted)
+//   - otherwise skip leading C isspace, optional single '+' or '-', then 1+ ASCII digits to end.
+func isValidV8SizeTFlagValue(val string) bool {
+	if val == "" {
+		return true
+	}
+	i := 0
+	for i < len(val) {
+		switch val[i] {
+		case ' ', '\t', '\n', '\v', '\f', '\r':
+			i++
+		default:
+			goto sign
+		}
+	}
+sign:
+	if i < len(val) && (val[i] == '+' || val[i] == '-') {
+		i++
+	}
+	if i >= len(val) {
+		return false
+	}
+	for ; i < len(val); i++ {
+		if val[i] < '0' || val[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // Known safe Node v22 1-arg execution options (accept either --opt=val or --opt val).
@@ -3109,12 +3143,16 @@ func validateNodeLauncherArgs(args []string, requireScript bool) qwenNodeArgsSta
 			// Unexpected positional operand in shebang trailing args would replace the script path.
 			return nodeArgsOpaque
 		}
-		if opt, val, hasEq := strings.Cut(arg, "="); hasEq {
+		opt, val, hasEq := strings.Cut(arg, "=")
+		if strings.ContainsAny(opt, " \t\r\v\f\n\x00") {
+			return nodeArgsNonExec
+		}
+		if hasEq {
 			if qwenNodeNonExecOpts[opt] {
 				return nodeArgsNonExec
 			}
 			if qwenSafeNodeEqualsOnlyOpts[opt] {
-				if val == "" {
+				if !isValidV8SizeTFlagValue(val) {
 					return nodeArgsNonExec
 				}
 				i++
@@ -3132,7 +3170,7 @@ func validateNodeLauncherArgs(args []string, requireScript bool) qwenNodeArgsSta
 		if qwenSafeNodeEqualsOnlyOpts[arg] {
 			return nodeArgsNonExec
 		}
-		if len(arg) > 2 && arg[0] == '-' && arg[1] != '-' && strings.ContainsAny(arg[1:], "vhci") {
+		if len(arg) > 2 && arg[0] == '-' && arg[1] != '-' && strings.ContainsAny(arg[1:], "vhc") {
 			return nodeArgsNonExec
 		}
 		if qwenSafeNodeZeroArgOpts[arg] || qwenSafeNodeOptionalEqOpts[arg] {
@@ -3155,34 +3193,67 @@ func validateNodeLauncherArgs(args []string, requireScript bool) qwenNodeArgsSta
 }
 
 func parseDirectLoaderTarget(args []string, loaderMode qwenProcessEnvEqualsMode) (targetProg string, progArgs []string, status qwenLoaderArgsStatus) {
-	i := 0
-	for i < len(args) {
-		arg := args[i]
-		if arg == "--" {
-			i++
-			break
-		}
-		if !strings.HasPrefix(arg, "-") {
-			break
-		}
-		if opt, _, hasEq := strings.Cut(arg, "="); hasEq {
-			switch opt {
-			case "--verify", "--list", "--list-diagnostics", "--list-tunables", "--help", "--version",
-				"--library-path", "--argv0", "--inhibit-rpath", "--inhibit-cache",
-				"--glibc-hwcaps-prepend", "--glibc-hwcaps-mask", "--preload", "--audit":
-				// Neither glibc rtld nor musl dynlink accepts `=`-form option spellings (exits 1);
-				// diagnostic flags also never execute the target program.
-				return "", nil, loaderArgsNonExec
-			default:
+	switch loaderMode {
+	case qwenEnvEqualsReject: // musl ld-musl (ldso/dynlink.c)
+		i := 0
+		for i < len(args) {
+			arg := args[i]
+			if arg == "--" {
+				i++
+				break
+			}
+			if !strings.HasPrefix(arg, "-") {
+				break
+			}
+			if opt, _, hasEq := strings.Cut(arg, "="); hasEq {
+				switch opt {
+				case "--library-path", "--argv0":
+					i++
+					continue
+				case "--preload":
+					return "", nil, loaderArgsOpaque
+				default:
+					return "", nil, loaderArgsNonExec
+				}
+			}
+			switch arg {
+			case "--library-path", "--argv0":
+				if i+1 >= len(args) {
+					return "", nil, loaderArgsNonExec
+				}
+				i += 2
+				continue
+			case "--preload":
+				if i+1 >= len(args) {
+					return "", nil, loaderArgsNonExec
+				}
 				return "", nil, loaderArgsOpaque
+			default:
+				// musl ld-musl terminates on --list and rejects every other flag (including
+				// glibc-only options like --inhibit-cache, --verify, etc.) with exit 1.
+				return "", nil, loaderArgsNonExec
 			}
 		}
-		switch arg {
-		case "--verify", "--list", "--list-diagnostics", "--list-tunables", "--help", "--version":
+		if i >= len(args) || args[i] == "" {
 			return "", nil, loaderArgsNonExec
 		}
-		switch loaderMode {
-		case qwenEnvEqualsValuePrefix: // glibc ld-linux / ld64.so
+		return args[i], args[i+1:], loaderArgsValid
+
+	case qwenEnvEqualsValuePrefix: // glibc ld-linux / ld64.so (elf/rtld.c)
+		i := 0
+		for i < len(args) {
+			arg := args[i]
+			if arg == "--" {
+				i++
+				break
+			}
+			if !strings.HasPrefix(arg, "-") {
+				break
+			}
+			if strings.Contains(arg, "=") {
+				// glibc rtld rejects `=`-form option spellings without running the target.
+				return "", nil, loaderArgsNonExec
+			}
 			switch arg {
 			case "--library-path", "--argv0", "--inhibit-rpath",
 				"--glibc-hwcaps-prepend", "--glibc-hwcaps-mask":
@@ -3200,32 +3271,19 @@ func parseDirectLoaderTarget(args []string, loaderMode qwenProcessEnvEqualsMode)
 				}
 				return "", nil, loaderArgsOpaque
 			default:
-				return "", nil, loaderArgsOpaque
+				// Diagnostic flags (--list, --verify, --list-diagnostics, --list-tunables,
+				// --help, --version) and unrecognized flags exit without running the target.
+				return "", nil, loaderArgsNonExec
 			}
-		case qwenEnvEqualsReject: // musl ld-musl
-			switch arg {
-			case "--library-path", "--argv0":
-				if i+1 >= len(args) {
-					return "", nil, loaderArgsNonExec
-				}
-				i += 2
-				continue
-			case "--preload":
-				if i+1 >= len(args) {
-					return "", nil, loaderArgsNonExec
-				}
-				return "", nil, loaderArgsOpaque
-			default:
-				return "", nil, loaderArgsOpaque
-			}
-		default:
-			return "", nil, loaderArgsOpaque
 		}
+		if i >= len(args) || args[i] == "" {
+			return "", nil, loaderArgsNonExec
+		}
+		return args[i], args[i+1:], loaderArgsValid
+
+	default:
+		return "", nil, loaderArgsOpaque
 	}
-	if i >= len(args) || args[i] == "" {
-		return "", nil, loaderArgsNonExec
-	}
-	return args[i], args[i+1:], loaderArgsValid
 }
 
 func isDirectDynamicLoaderELF(ef *elf.File) bool {
@@ -3617,7 +3675,7 @@ func classifyLinuxExecutableWithStatus(binPath, pathEnv string, depth int) (qwen
 		return classifyLinuxExecutableWithStatus(target, pathEnv, depth+1)
 	case isNodeBinaryName(base):
 		if rest != "" {
-			if strings.ContainsAny(rest, " \t\r\x00\v\f") {
+			if strings.IndexByte(rest, 0) >= 0 || !strings.HasPrefix(rest, "-") {
 				return qwenEnvEqualsUnknown, qwenLauncherNonExec
 			}
 			switch validateNodeLauncherArgs([]string{rest}, false) {
@@ -7349,25 +7407,28 @@ func ResolveQwenActiveEndpoint(requestedModel string, settings QwenSettings) (au
 	if settings.LoadErr != nil || settings.NonExecLauncher {
 		return "", "", "", false
 	}
+	committedAuthType := resolveQwenSelectedAuthType(settings)
 	if settings.altBranch == nil {
-		return resolveQwenActiveEndpointSingle(requestedModel, settings)
+		return resolveQwenActiveEndpointSingleWithAuth(requestedModel, committedAuthType, settings)
 	}
 	if settings.primaryBranchLoadErr != nil || settings.altBranch.LoadErr != nil || settings.altBranch.primaryBranchLoadErr != nil {
 		return "", "", "", false
 	}
-	a1, m1, b1, ok1 := resolveQwenActiveEndpointSingle(requestedModel, settings)
-	a2, m2, b2, ok2 := resolveQwenActiveEndpointSingle(requestedModel, *settings.altBranch)
+	a1, m1, b1, ok1 := resolveQwenActiveEndpointSingleWithAuth(requestedModel, committedAuthType, settings)
+	a2, m2, b2, ok2 := resolveQwenActiveEndpointSingleWithAuth(requestedModel, committedAuthType, *settings.altBranch)
 	if a1 == a2 && m1 == m2 && b1 == b2 && ok1 == ok2 {
 		return a1, m1, b1, ok1
 	}
 	return "", "", "", false
 }
 
-func resolveQwenActiveEndpointSingle(requestedModel string, settings QwenSettings) (authType, modelID, baseURL string, hasBaseURL bool) {
+func resolveQwenActiveEndpointSingleWithAuth(requestedModel, selectedAuthType string, settings QwenSettings) (authType, modelID, baseURL string, hasBaseURL bool) {
 	if settings.LoadErr != nil || settings.NonExecLauncher {
 		return "", "", "", false
 	}
-	selectedAuthType := resolveQwenSelectedAuthType(settings)
+	if selectedAuthType == "" {
+		selectedAuthType = "openai"
+	}
 	reqModel := strings.TrimSpace(requestedModel)
 	if selectedAuthType == "qwen-subscription" || selectedAuthType == "qwen-oauth" {
 		return selectedAuthType, reqModel, "https://qwen.aliyun.com", true
