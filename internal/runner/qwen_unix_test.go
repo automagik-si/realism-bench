@@ -5951,3 +5951,284 @@ func TestFix30RunnerFIFOPreflightParity(t *testing.T) {
 		})
 	})
 }
+
+func TestFix31RunnerQwenMigrationDanglingDotEnvAndTrustSymlinks(t *testing.T) {
+	clearEnv := func(t *testing.T) {
+		t.Helper()
+		for _, k := range []string{
+			"QWEN_HOME",
+			"QWEN_RUNTIME_DIR",
+			"QWEN_CODE_SYSTEM_SETTINGS_PATH",
+			"QWEN_CODE_SYSTEM_DEFAULTS_PATH",
+			"QWEN_CODE_TRUSTED_FOLDERS_PATH",
+			"QWEN_CODE_DISABLE_SETTINGS_CACHE",
+			"OPENAI_BASE_URL",
+			"OPENAI_MODEL",
+			"OPENAI_API_KEY",
+		} {
+			t.Setenv(k, "")
+			_ = os.Unsetenv(k)
+		}
+	}
+
+	makeMinimalTask := func(t *testing.T, id string) tasks.Task {
+		t.Helper()
+		taskDir := t.TempDir()
+		starterDir := filepath.Join(taskDir, "starter")
+		if err := os.MkdirAll(starterDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(starterDir, "index.txt"), []byte("hello\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return tasks.Task{
+			ID:         id,
+			Dir:        taskDir,
+			StarterDir: "starter",
+			Prompt:     "Build a small demo without JSON.\n",
+		}
+	}
+
+	makeReq := func(t *testing.T) RunRequest {
+		t.Helper()
+		return RunRequest{
+			Task:        makeMinimalTask(t, "alpha"),
+			User:        "tester",
+			Harness:     "qwen",
+			Model:       "station/weights",
+			Headless:    true,
+			DisableHUD:  true,
+			SkipPower:   true,
+			SkipMetrics: true,
+		}
+	}
+
+	runStubbed := func(t *testing.T, st *runstore.Store, req RunRequest) (runstore.RunBundle, error) {
+		t.Helper()
+		orig := runAgent
+		runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
+			now := time.Now()
+			return hud.Result{ExitCode: 0, StartedAt: now, EndedAt: now, WallS: 0.01}, nil
+		}
+		t.Cleanup(func() { runAgent = orig })
+
+		type res struct {
+			b   runstore.RunBundle
+			err error
+		}
+		ch := make(chan res, 1)
+		go func() {
+			b, err := Execute(context.Background(), st, req)
+			ch <- res{b: b, err: err}
+		}()
+		select {
+		case r := <-ch:
+			return r.b, r.err
+		case <-time.After(2 * time.Second):
+			t.Fatal("Execute blocked on FIFO")
+			return runstore.RunBundle{}, nil
+		}
+	}
+
+	assertLocalAttribution := func(t *testing.T, bundle runstore.RunBundle) {
+		t.Helper()
+		if bundle.Meta.Model != "local/weights" {
+			t.Fatalf("manifest Model = %q, want local/weights", bundle.Meta.Model)
+		}
+		if !bundle.Meta.IsLocal {
+			t.Fatalf("manifest IsLocal = false, want true")
+		}
+		if bundle.Meta.EndpointLocality != "local" {
+			t.Fatalf("manifest EndpointLocality = %q, want local", bundle.Meta.EndpointLocality)
+		}
+	}
+
+	t.Run("Finding 1: legacy v1 folderTrust skips untrusted ancestor FIFO and publishes local run", func(t *testing.T) {
+		sysLoopbackJSON := `{
+			"security": {"auth": {"selectedType": "openai"}},
+			"model": {"name": "station/weights"},
+			"modelProviders": {"openai": [{"id": "station/weights", "baseUrl": "http://127.0.0.1:8251/v1"}]}
+		}`
+
+		for _, tc := range []struct {
+			name        string
+			userJSON    string
+			wantRefused bool
+		}{
+			{name: "v1_explicit", userJSON: `{"$version":1,"folderTrust":true}`, wantRefused: false},
+			{name: "v1_no_version", userJSON: `{"folderTrust":true}`, wantRefused: false},
+			{name: "v4_nested", userJSON: `{"$version":4,"security":{"folderTrust":{"enabled":true}}}`, wantRefused: false},
+			{name: "v4_top_level_unmigrated_refuses_fifo", userJSON: `{"$version":4,"folderTrust":true}`, wantRefused: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				clearEnv(t)
+				homeDir := t.TempDir()
+				qHome := filepath.Join(homeDir, "qwen-home")
+				sysDir := filepath.Join(homeDir, "sys")
+				storeRoot := t.TempDir()
+				for _, d := range []string{qHome, sysDir} {
+					if err := os.MkdirAll(d, 0o755); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := os.WriteFile(filepath.Join(qHome, "settings.json"), []byte(tc.userJSON), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(qHome, "trustedFolders.json"), []byte(`{}`), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				sysPath := filepath.Join(sysDir, "settings.json")
+				if err := os.WriteFile(sysPath, []byte(sysLoopbackJSON), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := unix.Mkfifo(filepath.Join(storeRoot, ".env"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				t.Setenv("HOME", homeDir)
+				t.Setenv("QWEN_HOME", qHome)
+				t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", sysPath)
+				t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", filepath.Join(sysDir, "absent-def.json"))
+
+				st, err := runstore.Open(storeRoot)
+				if err != nil {
+					t.Fatal(err)
+				}
+				bundle, err := runStubbed(t, st, makeReq(t))
+				if tc.wantRefused {
+					if err == nil || !errors.Is(err, tasks.ErrFIFO) {
+						t.Fatalf("Execute = %v, want errors.Is(_, tasks.ErrFIFO)", err)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("Execute = %v, want nil", err)
+				}
+				assertLocalAttribution(t, bundle)
+			})
+		}
+	})
+
+	t.Run("Finding 2: dangling staging .env symlink does not hide regular ancestor store/.env locality", func(t *testing.T) {
+		clearEnv(t)
+		homeDir := t.TempDir()
+		qHome := filepath.Join(homeDir, "qwen-home")
+		storeRoot := t.TempDir()
+		if err := os.MkdirAll(qHome, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(storeRoot, ".staging"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(qHome, "settings.json"), []byte(`{"security":{"folderTrust":{"enabled":false},"auth":{"selectedType":"openai"}}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("missing-sibling", filepath.Join(storeRoot, ".staging", ".env")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(storeRoot, ".env"), []byte("OPENAI_BASE_URL=http://127.0.0.1:8252/v1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("HOME", homeDir)
+		t.Setenv("QWEN_HOME", qHome)
+		t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", filepath.Join(homeDir, "absent-sys.json"))
+		t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", filepath.Join(homeDir, "absent-def.json"))
+
+		st, err := runstore.Open(storeRoot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bundle, err := runStubbed(t, st, makeReq(t))
+		if err != nil {
+			t.Fatalf("Execute = %v, want nil", err)
+		}
+		assertLocalAttribution(t, bundle)
+	})
+
+	t.Run("Finding 3: external trustedFolders.json symlink publishes local attribution and rejects FIFO targets", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			mode        string
+			targetFIFO  bool
+			wantRefused bool
+		}{
+			{name: "override_abs_regular", mode: "override_abs"},
+			{name: "override_rel_ext_regular", mode: "override_rel_ext"},
+			{name: "default_home_regular", mode: "default_home"},
+			{name: "override_abs_fifo", mode: "override_abs", targetFIFO: true, wantRefused: true},
+			{name: "default_home_fifo", mode: "default_home", targetFIFO: true, wantRefused: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				clearEnv(t)
+				homeDir := t.TempDir()
+				qHome := filepath.Join(homeDir, "qwen-home")
+				storeRoot := t.TempDir()
+				if err := os.MkdirAll(qHome, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(qHome, "settings.json"), []byte(`{"security":{"folderTrust":{"enabled":true},"auth":{"selectedType":"openai"}}}`), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(storeRoot, ".env"), []byte("OPENAI_BASE_URL=http://127.0.0.1:8253/v1\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				targetPath := filepath.Join(t.TempDir(), "real-trust.json")
+				if tc.targetFIFO {
+					if err := unix.Mkfifo(targetPath, 0o600); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					if err := os.WriteFile(targetPath, []byte(fmt.Sprintf(`{%q: "TRUST_FOLDER"}`, storeRoot)), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				switch tc.mode {
+				case "override_abs":
+					sym := filepath.Join(homeDir, "override-trust.json")
+					if err := os.Symlink(targetPath, sym); err != nil {
+						t.Fatal(err)
+					}
+					t.Setenv("QWEN_CODE_TRUSTED_FOLDERS_PATH", sym)
+				case "override_rel_ext":
+					sym := filepath.Join(storeRoot, "rel-trust.json")
+					if err := os.Symlink(targetPath, sym); err != nil {
+						t.Fatal(err)
+					}
+					// Staging workspace is <store>/.staging/<taskID>/<runID>/workspace (4 levels below storeRoot).
+					t.Setenv("QWEN_CODE_TRUSTED_FOLDERS_PATH", "../../../../rel-trust.json")
+				case "default_home":
+					if err := os.Symlink(targetPath, filepath.Join(qHome, "trustedFolders.json")); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				t.Setenv("HOME", homeDir)
+				t.Setenv("QWEN_HOME", qHome)
+				t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", filepath.Join(homeDir, "absent-sys.json"))
+				t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", filepath.Join(homeDir, "absent-def.json"))
+
+				st, err := runstore.Open(storeRoot)
+				if err != nil {
+					t.Fatal(err)
+				}
+				bundle, err := runStubbed(t, st, makeReq(t))
+				if tc.wantRefused {
+					if err == nil || !errors.Is(err, tasks.ErrFIFO) {
+						t.Fatalf("Execute = %v, want errors.Is(_, tasks.ErrFIFO)", err)
+					}
+					runs, _ := st.List("")
+					if len(runs) != 0 {
+						t.Fatalf("published runs = %d, want 0", len(runs))
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("Execute = %v, want nil", err)
+				}
+				assertLocalAttribution(t, bundle)
+			})
+		}
+	})
+}

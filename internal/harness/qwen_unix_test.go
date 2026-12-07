@@ -4230,3 +4230,391 @@ func TestFix30FIFOPreflightParity(t *testing.T) {
 		}
 	})
 }
+
+func TestFix31QwenMigrationDanglingDotEnvAndTrustSymlinks(t *testing.T) {
+	clearEnv := func(t *testing.T) {
+		t.Helper()
+		for _, k := range []string{
+			"QWEN_HOME", "QWEN_RUNTIME_DIR", "QWEN_CODE_SYSTEM_SETTINGS_PATH",
+			"QWEN_CODE_SYSTEM_DEFAULTS_PATH", "QWEN_CODE_TRUSTED_FOLDERS_PATH",
+			"OPENAI_BASE_URL", "OPENAI_MODEL", "QWEN_MODEL", "QWEN_AUTH_TYPE",
+		} {
+			t.Setenv(k, "")
+			_ = os.Unsetenv(k)
+		}
+	}
+
+	mustLoadNonBlocking := func(t *testing.T, root *os.Root, wsDir string) (QwenSettings, error) {
+		t.Helper()
+		type res struct {
+			snap QwenSettings
+			err  error
+		}
+		ch := make(chan res, 1)
+		go func() {
+			s, err := LoadEffectiveQwenSettingsInRoot(root, wsDir)
+			ch <- res{snap: s, err: err}
+		}()
+		select {
+		case r := <-ch:
+			return r.snap, r.err
+		case <-time.After(2 * time.Second):
+			t.Fatal("LoadEffectiveQwenSettingsInRoot blocked on FIFO")
+			return QwenSettings{}, nil
+		}
+	}
+
+	t.Run("Finding 1: V1ToV2Migration version gating, folderTrust untrusted ancestor FIFO skip, and V5ToV4Migration", func(t *testing.T) {
+		sysLoopbackJSON := `{
+			"security": {"auth": {"selectedType": "openai"}},
+			"model": {"name": "station/weights"},
+			"modelProviders": {"openai": [{"id": "station/weights", "baseUrl": "http://127.0.0.1:8241/v1"}]}
+		}`
+
+		cases := []struct {
+			name            string
+			userSettings    string
+			wantBlockingErr bool
+			wantEP          string
+		}{
+			{
+				name:            "v1_explicit_folderTrust_true_skips_untrusted_ancestor_fifo",
+				userSettings:    `{"$version": 1, "folderTrust": true}`,
+				wantBlockingErr: false,
+				wantEP:          "http://127.0.0.1:8241/v1",
+			},
+			{
+				name:            "no_version_folderTrust_true_skips_untrusted_ancestor_fifo",
+				userSettings:    `{"folderTrust": true}`,
+				wantBlockingErr: false,
+				wantEP:          "http://127.0.0.1:8241/v1",
+			},
+			{
+				name:            "v4_top_level_folderTrust_does_not_migrate_admits_ancestor_fifo",
+				userSettings:    `{"$version": 4, "folderTrust": true}`,
+				wantBlockingErr: true,
+			},
+			{
+				name:            "v4_nested_folderTrust_enabled_skips_untrusted_ancestor_fifo",
+				userSettings:    `{"$version": 4, "security": {"folderTrust": {"enabled": true}}}`,
+				wantBlockingErr: false,
+				wantEP:          "http://127.0.0.1:8241/v1",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				clearEnv(t)
+				homeDir := t.TempDir()
+				qHome := filepath.Join(homeDir, "qwen-home")
+				sysDir := filepath.Join(homeDir, "sys")
+				ancDir := t.TempDir()
+				wsDir := filepath.Join(ancDir, "ws")
+				for _, d := range []string{qHome, sysDir, wsDir} {
+					if err := os.MkdirAll(d, 0o755); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := os.WriteFile(filepath.Join(qHome, "settings.json"), []byte(tc.userSettings), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(qHome, "trustedFolders.json"), []byte(`{}`), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				sysPath := filepath.Join(sysDir, "settings.json")
+				if err := os.WriteFile(sysPath, []byte(sysLoopbackJSON), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := unix.Mkfifo(filepath.Join(ancDir, ".env"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				t.Setenv("HOME", homeDir)
+				t.Setenv("QWEN_HOME", qHome)
+				t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", sysPath)
+				t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", filepath.Join(sysDir, "absent-def.json"))
+
+				root, err := os.OpenRoot(wsDir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = root.Close() })
+
+				snap, lerr := mustLoadNonBlocking(t, root, wsDir)
+				if tc.wantBlockingErr {
+					if lerr == nil || !errors.Is(snap.BlockingIOErr, tasks.ErrFIFO) {
+						t.Fatalf("got (err=%v, BlockingIOErr=%v), want tasks.ErrFIFO", lerr, snap.BlockingIOErr)
+					}
+					return
+				}
+				if lerr != nil || snap.LoadErr != nil || snap.BlockingIOErr != nil || snap.WorkspaceDiscoveryErr != nil {
+					t.Fatalf("got (err=%v, LoadErr=%v, BlockingIOErr=%v, WorkspaceDiscoveryErr=%v), want all nil",
+						lerr, snap.LoadErr, snap.BlockingIOErr, snap.WorkspaceDiscoveryErr)
+				}
+				if _, model, ep, ok := ResolveQwenActiveEndpoint("station/weights", snap); !ok || model != "station/weights" || ep != tc.wantEP {
+					t.Fatalf("ResolveQwenActiveEndpoint = (model=%q, ep=%q, ok=%v), want (station/weights, %q, true)", model, ep, ok, tc.wantEP)
+				}
+			})
+		}
+
+		t.Run("v1_combined_folderTrust_selectedAuthType_model_and_existing_security_auth", func(t *testing.T) {
+			clearEnv(t)
+			homeDir := t.TempDir()
+			qHome := filepath.Join(homeDir, "qwen-home")
+			ancDir := t.TempDir()
+			wsDir := filepath.Join(ancDir, "ws")
+			for _, d := range []string{qHome, wsDir} {
+				if err := os.MkdirAll(d, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Combined v1 keys migrate all three cleanly.
+			v1Combined := `{
+				"$version": 1,
+				"folderTrust": true,
+				"selectedAuthType": "openai",
+				"model": "station/weights",
+				"modelProviders": {"openai": [{"id": "station/weights", "baseUrl": "http://127.0.0.1:8242/v1"}]}
+			}`
+			if err := os.WriteFile(filepath.Join(qHome, "settings.json"), []byte(v1Combined), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(qHome, "trustedFolders.json"), []byte(`{}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := unix.Mkfifo(filepath.Join(ancDir, ".env"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("HOME", homeDir)
+			t.Setenv("QWEN_HOME", qHome)
+			t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", filepath.Join(homeDir, "absent-sys.json"))
+			t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", filepath.Join(homeDir, "absent-def.json"))
+
+			root, err := os.OpenRoot(wsDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = root.Close() })
+
+			snap, lerr := mustLoadNonBlocking(t, root, wsDir)
+			if lerr != nil || snap.BlockingIOErr != nil {
+				t.Fatalf("v1 combined load = (err=%v, BlockingIOErr=%v), want nil", lerr, snap.BlockingIOErr)
+			}
+			if auth, model, ep, ok := ResolveQwenActiveEndpoint("", snap); !ok || auth != "openai" || model != "station/weights" || ep != "http://127.0.0.1:8242/v1" {
+				t.Fatalf("v1 combined resolved = (auth=%q, model=%q, ep=%q, ok=%v), want (openai, station/weights, http://127.0.0.1:8242/v1, true)", auth, model, ep, ok)
+			}
+
+			// v1 with existing security.auth preserves security.auth alongside migrated security.folderTrust.enabled.
+			v1WithExistingSec := `{
+				"$version": 1,
+				"folderTrust": true,
+				"security": {"auth": {"selectedType": "openai"}},
+				"model": "station/weights",
+				"modelProviders": {"openai": [{"id": "station/weights", "baseUrl": "http://127.0.0.1:8243/v1"}]}
+			}`
+			if err := os.WriteFile(filepath.Join(qHome, "settings.json"), []byte(v1WithExistingSec), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			snap2, lerr2 := mustLoadNonBlocking(t, root, wsDir)
+			if lerr2 != nil || snap2.BlockingIOErr != nil {
+				t.Fatalf("v1 with security.auth load = (err=%v, BlockingIOErr=%v), want nil", lerr2, snap2.BlockingIOErr)
+			}
+			if auth, model, ep, ok := ResolveQwenActiveEndpoint("", snap2); !ok || auth != "openai" || model != "station/weights" || ep != "http://127.0.0.1:8243/v1" {
+				t.Fatalf("v1 with security.auth resolved = (auth=%q, model=%q, ep=%q, ok=%v), want (openai, station/weights, http://127.0.0.1:8243/v1, true)", auth, model, ep, ok)
+			}
+		})
+
+		t.Run("v5_to_v4_unwraps_wrapped_modelProviders_with_and_without_version", func(t *testing.T) {
+			for _, body := range []string{
+				`{"$version":5,"security":{"auth":{"selectedType":"openai"}},"model":{"name":"station/weights"},"modelProviders":{"openai":{"protocol":"openai","models":[{"id":"station/weights","baseUrl":"http://127.0.0.1:8244/v1"}]}}}`,
+				`{"security":{"auth":{"selectedType":"openai"}},"model":{"name":"station/weights"},"modelProviders":{"openai":{"models":[{"id":"station/weights","baseUrl":"http://127.0.0.1:8244/v1"}]}}}`,
+			} {
+				clearEnv(t)
+				homeDir := t.TempDir()
+				qHome := filepath.Join(homeDir, "qwen-home")
+				wsDir := t.TempDir()
+				if err := os.MkdirAll(qHome, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(qHome, "settings.json"), []byte(body), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("HOME", homeDir)
+				t.Setenv("QWEN_HOME", qHome)
+				t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", filepath.Join(homeDir, "absent-sys.json"))
+				t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", filepath.Join(homeDir, "absent-def.json"))
+
+				root, err := os.OpenRoot(wsDir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				snap, lerr := mustLoadNonBlocking(t, root, wsDir)
+				_ = root.Close()
+				if lerr != nil {
+					t.Fatalf("v5 load (%s): %v", body, lerr)
+				}
+				if _, model, ep, ok := ResolveQwenActiveEndpoint("station/weights", snap); !ok || model != "station/weights" || ep != "http://127.0.0.1:8244/v1" {
+					t.Fatalf("v5 resolved = (model=%q, ep=%q, ok=%v), want (station/weights, http://127.0.0.1:8244/v1, true)", model, ep, ok)
+				}
+			}
+		})
+	})
+
+	t.Run("Finding 2: dangling external ancestor .env symlink skipped while regular ancestor and symlink-to-regular .env load", func(t *testing.T) {
+		for _, ancKind := range []string{"regular_ancestor", "symlink_to_regular_ancestor"} {
+			t.Run(ancKind, func(t *testing.T) {
+				clearEnv(t)
+				homeDir := t.TempDir()
+				qHome := filepath.Join(homeDir, "qwen-home")
+				storeDir := t.TempDir()
+				stagingDir := filepath.Join(storeDir, ".staging")
+				wsDir := filepath.Join(stagingDir, "alpha", "run-1", "workspace")
+				for _, d := range []string{qHome, wsDir} {
+					if err := os.MkdirAll(d, 0o755); err != nil {
+						t.Fatal(err)
+					}
+				}
+				userSettings := `{"security":{"folderTrust":{"enabled":false},"auth":{"selectedType":"openai"}}}`
+				if err := os.WriteFile(filepath.Join(qHome, "settings.json"), []byte(userSettings), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				// Dangling symlink closer to workspace MUST NOT hide valid store/.env.
+				if err := os.Symlink("missing-sibling", filepath.Join(stagingDir, ".env")); err != nil {
+					t.Fatal(err)
+				}
+				if ancKind == "regular_ancestor" {
+					if err := os.WriteFile(filepath.Join(storeDir, ".env"), []byte("OPENAI_BASE_URL=http://127.0.0.1:8245/v1\n"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					extReal := filepath.Join(t.TempDir(), "external-real.env")
+					if err := os.WriteFile(extReal, []byte("OPENAI_BASE_URL=http://127.0.0.1:8245/v1\n"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Symlink(extReal, filepath.Join(storeDir, ".env")); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				t.Setenv("HOME", homeDir)
+				t.Setenv("QWEN_HOME", qHome)
+				t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", filepath.Join(homeDir, "absent-sys.json"))
+				t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", filepath.Join(homeDir, "absent-def.json"))
+
+				root, err := os.OpenRoot(wsDir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = root.Close() })
+
+				snap, lerr := mustLoadNonBlocking(t, root, wsDir)
+				if lerr != nil || snap.BlockingIOErr != nil {
+					t.Fatalf("load = (err=%v, BlockingIOErr=%v), want nil", lerr, snap.BlockingIOErr)
+				}
+				_, model, ep, ok := ResolveQwenActiveEndpoint("station/weights", snap)
+				if !ok || model != "station/weights" || ep != "http://127.0.0.1:8245/v1" {
+					t.Fatalf("ResolveQwenActiveEndpoint = (model=%q, ep=%q, ok=%v), want (station/weights, http://127.0.0.1:8245/v1, true)", model, ep, ok)
+				}
+			})
+		}
+	})
+
+	t.Run("Finding 3: external trustedFolders.json symlinks to regular JSON grant trust while symlinks to FIFO fail nonblockingly", func(t *testing.T) {
+		trustEnabledJSON := `{"security":{"folderTrust":{"enabled":true},"auth":{"selectedType":"openai"}}}`
+
+		cases := []struct {
+			name            string
+			mode            string // "override_abs", "override_rel_ext", "default_home"
+			targetFIFO      bool
+			wantBlockingErr bool
+		}{
+			{name: "override_abs_symlink_to_regular_json", mode: "override_abs", targetFIFO: false},
+			{name: "override_rel_ext_symlink_to_regular_json", mode: "override_rel_ext", targetFIFO: false},
+			{name: "default_qwen_home_symlink_to_regular_json", mode: "default_home", targetFIFO: false},
+			{name: "override_abs_symlink_to_fifo_refused", mode: "override_abs", targetFIFO: true, wantBlockingErr: true},
+			{name: "override_rel_ext_symlink_to_fifo_refused", mode: "override_rel_ext", targetFIFO: true, wantBlockingErr: true},
+			{name: "default_qwen_home_symlink_to_fifo_refused", mode: "default_home", targetFIFO: true, wantBlockingErr: true},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				clearEnv(t)
+				homeDir := t.TempDir()
+				qHome := filepath.Join(homeDir, "qwen-home")
+				storeDir := t.TempDir()
+				wsDir := filepath.Join(storeDir, ".staging", "alpha", "run-1", "workspace")
+				for _, d := range []string{qHome, wsDir} {
+					if err := os.MkdirAll(d, 0o755); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := os.WriteFile(filepath.Join(qHome, "settings.json"), []byte(trustEnabledJSON), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(storeDir, ".env"), []byte("OPENAI_BASE_URL=http://127.0.0.1:8246/v1\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				targetDir := t.TempDir()
+				targetPath := filepath.Join(targetDir, "real-trusted-folders.json")
+				if tc.targetFIFO {
+					if err := unix.Mkfifo(targetPath, 0o600); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					body := fmt.Sprintf(`{%q: "TRUST_FOLDER"}`, storeDir)
+					if err := os.WriteFile(targetPath, []byte(body), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				switch tc.mode {
+				case "override_abs":
+					sym := filepath.Join(homeDir, "trust-link.json")
+					if err := os.Symlink(targetPath, sym); err != nil {
+						t.Fatal(err)
+					}
+					t.Setenv("QWEN_CODE_TRUSTED_FOLDERS_PATH", sym)
+				case "override_rel_ext":
+					sym := filepath.Join(storeDir, "rel-trust-link.json")
+					if err := os.Symlink(targetPath, sym); err != nil {
+						t.Fatal(err)
+					}
+					// Relative external path from wsDir (<store>/.staging/alpha/run-1/workspace) to <store>/rel-trust-link.json.
+					t.Setenv("QWEN_CODE_TRUSTED_FOLDERS_PATH", "../../../../rel-trust-link.json")
+				case "default_home":
+					if err := os.Symlink(targetPath, filepath.Join(qHome, "trustedFolders.json")); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				t.Setenv("HOME", homeDir)
+				t.Setenv("QWEN_HOME", qHome)
+				t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", filepath.Join(homeDir, "absent-sys.json"))
+				t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", filepath.Join(homeDir, "absent-def.json"))
+
+				root, err := os.OpenRoot(wsDir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = root.Close() })
+
+				snap, lerr := mustLoadNonBlocking(t, root, wsDir)
+				if tc.wantBlockingErr {
+					if lerr == nil || !errors.Is(snap.BlockingIOErr, tasks.ErrFIFO) {
+						t.Fatalf("got (err=%v, BlockingIOErr=%v), want tasks.ErrFIFO", lerr, snap.BlockingIOErr)
+					}
+					return
+				}
+				if lerr != nil || snap.BlockingIOErr != nil || snap.WorkspaceDiscoveryErr != nil {
+					t.Fatalf("got (err=%v, BlockingIOErr=%v, WorkspaceDiscoveryErr=%v), want all nil",
+						lerr, snap.BlockingIOErr, snap.WorkspaceDiscoveryErr)
+				}
+				_, model, ep, ok := ResolveQwenActiveEndpoint("station/weights", snap)
+				if !ok || model != "station/weights" || ep != "http://127.0.0.1:8246/v1" {
+					t.Fatalf("ResolveQwenActiveEndpoint = (model=%q, ep=%q, ok=%v), want (station/weights, http://127.0.0.1:8246/v1, true)", model, ep, ok)
+				}
+			})
+		}
+	})
+}

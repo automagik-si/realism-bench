@@ -4,6 +4,8 @@ package harness
 
 import (
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	"strings"
 	"syscall"
@@ -25,4 +27,39 @@ func isLiteralPathLimitErr(err error) bool {
 
 func readBoundedRegularFileRelativeToRoot(_ *os.Root, _, fullPath string, maxBytes int64) ([]byte, error) {
 	return readBoundedRegularFileAtPath(fullPath, maxBytes)
+}
+
+func readExternalRegularFileFollowingSymlinks(_ *os.Root, _, fullPath string, maxBytes int64) ([]byte, error) {
+	if maxBytes < 0 {
+		return nil, fmt.Errorf("invalid byte limit %d", maxBytes)
+	}
+	if fullPath == "" {
+		return nil, os.ErrNotExist
+	}
+	if strings.ContainsRune(fullPath, '\x00') {
+		return nil, &os.PathError{Op: "open", Path: fullPath, Err: syscall.EINVAL}
+	}
+	f, err := os.Open(fullPath)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("file %q is not a regular file", fullPath)
+	}
+	if fi.Size() > maxBytes {
+		return nil, fmt.Errorf("file %q exceeds %d byte limit (%d bytes)", fullPath, maxBytes, fi.Size())
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("file %q exceeds %d byte limit", fullPath, maxBytes)
+	}
+	return data, nil
 }

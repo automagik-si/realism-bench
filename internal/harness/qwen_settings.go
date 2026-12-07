@@ -1103,6 +1103,424 @@ func folderTrustEnabledFromJSON(obj *orderedJSONObj) bool {
 	return jsTruthyValue(enVal)
 }
 
+// --- Qwen 0.29.5 in-memory settings migrations (V1ToV2Migration + V5ToV4Migration) ---
+
+type qwenMigrationMapping struct {
+	v1Key  string
+	v2Path string
+}
+
+// Exact V1_TO_V2_MIGRATION_MAP from Qwen Code v0.29.5 (chunk-LMUSSYJH.js).
+var qwenV1ToV2MigrationEntries = []qwenMigrationMapping{
+	{"accessibility", "ui.accessibility"},
+	{"allowedTools", "tools.allowed"},
+	{"allowMCPServers", "mcp.allowed"},
+	{"autoAccept", "tools.autoAccept"},
+	{"autoConfigureMaxOldSpaceSize", "advanced.autoConfigureMemory"},
+	{"bugCommand", "advanced.bugCommand"},
+	{"chatCompression", "model.chatCompression"},
+	{"checkpointing", "general.checkpointing"},
+	{"coreTools", "tools.core"},
+	{"contextFileName", "context.fileName"},
+	{"customThemes", "ui.customThemes"},
+	{"customWittyPhrases", "ui.customWittyPhrases"},
+	{"debugKeystrokeLogging", "general.debugKeystrokeLogging"},
+	{"dnsResolutionOrder", "advanced.dnsResolutionOrder"},
+	{"enforcedAuthType", "security.auth.enforcedType"},
+	{"excludeTools", "tools.exclude"},
+	{"excludeMCPServers", "mcp.excluded"},
+	{"excludedProjectEnvVars", "advanced.excludedEnvVars"},
+	{"extensions", "extensions"},
+	{"fileFiltering", "context.fileFiltering"},
+	{"folderTrustFeature", "security.folderTrust.featureEnabled"},
+	{"folderTrust", "security.folderTrust.enabled"},
+	{"hasSeenIdeIntegrationNudge", "ide.hasSeenNudge"},
+	{"hideWindowTitle", "ui.hideWindowTitle"},
+	{"showStatusInTitle", "ui.showStatusInTitle"},
+	{"hideTips", "ui.hideTips"},
+	{"showLineNumbers", "ui.showLineNumbers"},
+	{"showCitations", "ui.showCitations"},
+	{"ideMode", "ide.enabled"},
+	{"includeDirectories", "context.includeDirectories"},
+	{"loadMemoryFromIncludeDirectories", "context.loadFromIncludeDirectories"},
+	{"maxSessionTurns", "model.maxSessionTurns"},
+	{"mcpServers", "mcpServers"},
+	{"mcpServerCommand", "mcp.serverCommand"},
+	{"memoryImportFormat", "context.importFormat"},
+	{"model", "model.name"},
+	{"preferredEditor", "general.preferredEditor"},
+	{"sandbox", "tools.sandbox"},
+	{"selectedAuthType", "security.auth.selectedType"},
+	{"shouldUseNodePtyShell", "tools.shell.enableInteractiveShell"},
+	{"shellPager", "tools.shell.pager"},
+	{"shellShowColor", "tools.shell.showColor"},
+	{"skipNextSpeakerCheck", "model.skipNextSpeakerCheck"},
+	{"telemetry", "telemetry"},
+	{"theme", "ui.theme"},
+	{"toolDiscoveryCommand", "tools.discoveryCommand"},
+	{"toolCallCommand", "tools.callCommand"},
+	{"usageStatisticsEnabled", "privacy.usageStatisticsEnabled"},
+	{"useExternalAuth", "security.auth.useExternal"},
+	{"useRipgrep", "tools.useRipgrep"},
+	{"vimMode", "general.vimMode"},
+	{"enableWelcomeBack", "ui.enableWelcomeBack"},
+	{"approvalMode", "tools.approvalMode"},
+	{"sessionTokenLimit", "model.sessionTokenLimit"},
+	{"contentGenerator", "model.generationConfig"},
+	{"skipLoopDetection", "model.skipLoopDetection"},
+	{"skipStartupContext", "model.skipStartupContext"},
+	{"enableOpenAILogging", "model.enableOpenAILogging"},
+	{"tavilyApiKey", "advanced.tavilyApiKey"},
+}
+
+// Exact V1_TO_V2_PRESERVE_DISABLE_MAP from Qwen Code v0.29.5 (chunk-LMUSSYJH.js).
+var qwenV1ToV2PreserveDisableEntries = []qwenMigrationMapping{
+	{"disableAutoUpdate", "general.disableAutoUpdate"},
+	{"disableUpdateNag", "general.disableUpdateNag"},
+	{"disableLoadingPhrases", "ui.accessibility.disableLoadingPhrases"},
+	{"disableFuzzySearch", "context.fileFiltering.disableFuzzySearch"},
+	{"disableCacheControl", "model.generationConfig.disableCacheControl"},
+}
+
+// Exact V2_CONTAINER_KEYS from Qwen Code v0.29.5 (chunk-LMUSSYJH.js).
+var qwenV2ContainerKeys = map[string]bool{
+	"ui":         true,
+	"tools":      true,
+	"mcp":        true,
+	"advanced":   true,
+	"model":      true,
+	"general":    true,
+	"context":    true,
+	"security":   true,
+	"ide":        true,
+	"privacy":    true,
+	"telemetry":  true,
+	"extensions": true,
+}
+
+// Exact CONSOLIDATED_DISABLE_KEYS from Qwen Code v0.29.5 (chunk-LMUSSYJH.js).
+var qwenConsolidatedDisableKeys = map[string]bool{
+	"disableAutoUpdate": true,
+	"disableUpdateNag":  true,
+}
+
+// Exact V1_INDICATOR_KEYS from Qwen Code v0.29.5 (chunk-LMUSSYJH.js).
+var qwenV1IndicatorKeys = []string{
+	"theme",
+	"model",
+	"autoAccept",
+	"hideTips",
+	"vimMode",
+	"checkpointing",
+	"accessibility",
+	"allowedTools",
+	"allowMCPServers",
+	"autoConfigureMaxOldSpaceSize",
+	"bugCommand",
+	"chatCompression",
+	"coreTools",
+	"contextFileName",
+	"customThemes",
+	"customWittyPhrases",
+	"debugKeystrokeLogging",
+	"dnsResolutionOrder",
+	"enforcedAuthType",
+	"excludeTools",
+	"excludeMCPServers",
+	"excludedProjectEnvVars",
+	"fileFiltering",
+	"folderTrustFeature",
+	"folderTrust",
+	"hasSeenIdeIntegrationNudge",
+	"hideWindowTitle",
+	"showStatusInTitle",
+	"showLineNumbers",
+	"showCitations",
+	"ideMode",
+	"includeDirectories",
+	"loadMemoryFromIncludeDirectories",
+	"maxSessionTurns",
+	"mcpServerCommand",
+	"memoryImportFormat",
+	"preferredEditor",
+	"sandbox",
+	"selectedAuthType",
+	"shouldUseNodePtyShell",
+	"shellPager",
+	"shellShowColor",
+	"skipNextSpeakerCheck",
+	"toolDiscoveryCommand",
+	"toolCallCommand",
+	"usageStatisticsEnabled",
+	"useExternalAuth",
+	"useRipgrep",
+	"enableWelcomeBack",
+	"approvalMode",
+	"sessionTokenLimit",
+	"contentGenerator",
+	"skipLoopDetection",
+	"skipStartupContext",
+	"enableOpenAILogging",
+	"tavilyApiKey",
+	"disableAutoUpdate",
+	"disableUpdateNag",
+	"disableLoadingPhrases",
+	"disableFuzzySearch",
+	"disableCacheControl",
+}
+
+var qwenV1ToV2PathLookup = func() map[string]string {
+	m := make(map[string]string, len(qwenV1ToV2MigrationEntries)+len(qwenV1ToV2PreserveDisableEntries))
+	for _, e := range qwenV1ToV2MigrationEntries {
+		m[e.v1Key] = e.v2Path
+	}
+	for _, e := range qwenV1ToV2PreserveDisableEntries {
+		if _, exists := m[e.v1Key]; !exists {
+			m[e.v1Key] = e.v2Path
+		}
+	}
+	return m
+}()
+
+func isOrderedJSONPlainObject(v any) bool {
+	o, ok := v.(*orderedJSONObj)
+	return ok && o != nil
+}
+
+func jsonNumericValue(v any) (float64, bool) {
+	switch x := v.(type) {
+	case json.Number:
+		f, err := x.Float64()
+		if err != nil || math.IsNaN(f) {
+			return 0, false
+		}
+		return f, true
+	case float64:
+		if math.IsNaN(x) {
+			return 0, false
+		}
+		return x, true
+	case int:
+		return float64(x), true
+	case int64:
+		return float64(x), true
+	default:
+		return 0, false
+	}
+}
+
+func isUnsafeJSONPathSegment(seg string) bool {
+	return seg == "__proto__" || seg == "constructor" || seg == "prototype"
+}
+
+func setOrderedJSONNestedPropertySafe(obj *orderedJSONObj, dottedPath string, value any) {
+	if obj == nil || dottedPath == "" {
+		return
+	}
+	keys := strings.Split(dottedPath, ".")
+	for _, k := range keys {
+		if isUnsafeJSONPathSegment(k) {
+			return
+		}
+	}
+	lastKey := keys[len(keys)-1]
+	if lastKey == "" {
+		return
+	}
+	current := obj
+	for _, key := range keys[:len(keys)-1] {
+		nextVal, exists := current.Get(key)
+		if !exists {
+			child := newOrderedJSONObj()
+			current.Set(key, child)
+			current = child
+			continue
+		}
+		nextObj, ok := nextVal.(*orderedJSONObj)
+		if !ok || nextObj == nil {
+			return
+		}
+		current = nextObj
+	}
+	current.Set(lastKey, value)
+}
+
+// shouldMigrateQwenV1ToV2 mirrors Qwen 0.29.5 V1ToV2Migration.shouldMigrate (chunk-IH52ZLCU.js).
+func shouldMigrateQwenV1ToV2(obj *orderedJSONObj) bool {
+	if obj == nil {
+		return false
+	}
+	if verVal, ok := obj.Get("$version"); ok {
+		if verNum, isNum := jsonNumericValue(verVal); isNum && verNum >= 2 {
+			return false
+		}
+	}
+	for _, key := range qwenV1IndicatorKeys {
+		val, exists := obj.Get(key)
+		if !exists {
+			continue
+		}
+		if isOrderedJSONPlainObject(val) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// migrateQwenV1ToV2 mirrors Qwen 0.29.5 V1ToV2Migration.migrate (chunk-IH52ZLCU.js).
+func migrateQwenV1ToV2(source *orderedJSONObj) *orderedJSONObj {
+	result := newOrderedJSONObj()
+	processedKeys := map[string]bool{}
+
+	for _, entry := range qwenV1ToV2MigrationEntries {
+		val, exists := source.Get(entry.v1Key)
+		if !exists {
+			continue
+		}
+		if qwenV2ContainerKeys[entry.v1Key] && isOrderedJSONPlainObject(val) {
+			result.Set(entry.v1Key, cloneOrderedJSONValue(val))
+			processedKeys[entry.v1Key] = true
+			continue
+		}
+		if valObj, isObj := val.(*orderedJSONObj); isObj && valObj != nil && strings.HasPrefix(entry.v2Path, entry.v1Key+".") {
+			for _, nf := range valObj.Fields {
+				setOrderedJSONNestedPropertySafe(result, entry.v2Path+"."+nf.Key, cloneOrderedJSONValue(nf.Val))
+			}
+		} else {
+			setOrderedJSONNestedPropertySafe(result, entry.v2Path, cloneOrderedJSONValue(val))
+		}
+		processedKeys[entry.v1Key] = true
+	}
+
+	for _, entry := range qwenV1ToV2PreserveDisableEntries {
+		val, exists := source.Get(entry.v1Key)
+		if !exists {
+			continue
+		}
+		if qwenConsolidatedDisableKeys[entry.v1Key] {
+			b, isBool := val.(bool)
+			setOrderedJSONNestedPropertySafe(result, entry.v2Path, isBool && b)
+		} else if b, isBool := val.(bool); isBool {
+			setOrderedJSONNestedPropertySafe(result, entry.v2Path, b)
+		}
+		processedKeys[entry.v1Key] = true
+	}
+
+	if mcpVal, exists := source.Get("mcpServers"); exists {
+		result.Set("mcpServers", cloneOrderedJSONValue(mcpVal))
+		processedKeys["mcpServers"] = true
+	}
+
+	for _, f := range source.Fields {
+		if processedKeys[f.Key] {
+			continue
+		}
+		prefix := f.Key + "."
+		isParentOfMigratedPath := false
+		for pk := range processedKeys {
+			if v2Path, ok := qwenV1ToV2PathLookup[pk]; ok && strings.HasPrefix(v2Path, prefix) {
+				isParentOfMigratedPath = true
+				break
+			}
+		}
+		if isParentOfMigratedPath {
+			if existingObj, isObj := f.Val.(*orderedJSONObj); isObj && existingObj != nil {
+				for _, nf := range existingObj.Fields {
+					fullNestedPath := f.Key + "." + nf.Key
+					wasProcessed := false
+					for pk := range processedKeys {
+						if v2Path, ok := qwenV1ToV2PathLookup[pk]; ok && v2Path == fullNestedPath {
+							wasProcessed = true
+							break
+						}
+					}
+					if !wasProcessed {
+						setOrderedJSONNestedPropertySafe(result, fullNestedPath, cloneOrderedJSONValue(nf.Val))
+					}
+				}
+			} else {
+				result.Set(f.Key, cloneOrderedJSONValue(f.Val))
+			}
+		} else {
+			result.Set(f.Key, cloneOrderedJSONValue(f.Val))
+		}
+	}
+
+	result.Set("$version", json.Number("2"))
+	result.canonicalOrder()
+	return result
+}
+
+// shouldMigrateQwenV5ToV4 mirrors Qwen 0.29.5 V5ToV4Migration.shouldMigrate (chunk-IH52ZLCU.js).
+func shouldMigrateQwenV5ToV4(obj *orderedJSONObj) bool {
+	if obj == nil {
+		return false
+	}
+	if verVal, hasVer := obj.Get("$version"); hasVer {
+		verNum, isNum := jsonNumericValue(verVal)
+		return isNum && verNum == 5
+	}
+	mpVal, ok := obj.Get("modelProviders")
+	if !ok {
+		return false
+	}
+	mpObj, ok := mpVal.(*orderedJSONObj)
+	if !ok || mpObj == nil {
+		return false
+	}
+	for _, f := range mpObj.Fields {
+		if isOrderedJSONPlainObject(f.Val) {
+			return true
+		}
+	}
+	return false
+}
+
+// migrateQwenV5ToV4 mirrors Qwen 0.29.5 V5ToV4Migration.migrate (chunk-IH52ZLCU.js).
+func migrateQwenV5ToV4(source *orderedJSONObj) *orderedJSONObj {
+	result := cloneOrderedJSONValue(source).(*orderedJSONObj)
+	if mpVal, ok := result.Get("modelProviders"); ok {
+		if mpObj, ok := mpVal.(*orderedJSONObj); ok && mpObj != nil {
+			for _, f := range mpObj.Fields {
+				if _, isArr := f.Val.([]any); isArr {
+					continue
+				}
+				provObj, isObj := f.Val.(*orderedJSONObj)
+				if !isObj || provObj == nil {
+					continue
+				}
+				if modelsVal, hasModels := provObj.Get("models"); hasModels {
+					if modelsArr, isArr := modelsVal.([]any); isArr {
+						mpObj.Set(f.Key, modelsArr)
+						continue
+					}
+				}
+				mpObj.Set(f.Key, []any{})
+			}
+		}
+	}
+	result.Set("$version", json.Number("4"))
+	result.canonicalOrder()
+	return result
+}
+
+// migrateQwenSettingsLayerInMemory applies Qwen 0.29.5's in-memory convergence migrations
+// (V1ToV2Migration followed by V5ToV4Migration) without mutating disk files.
+func migrateQwenSettingsLayerInMemory(obj *orderedJSONObj) *orderedJSONObj {
+	if obj == nil {
+		return nil
+	}
+	current := obj
+	if shouldMigrateQwenV1ToV2(current) {
+		current = migrateQwenV1ToV2(current)
+	}
+	if shouldMigrateQwenV5ToV4(current) {
+		current = migrateQwenV5ToV4(current)
+	}
+	return current
+}
+
 // --- Path & environment helpers ---
 
 // resolveQwenPath matches Qwen 0.29.5 Storage.resolvePath(dir, cwd) / resolveConfigPathLite:
@@ -1544,7 +1962,7 @@ func preResolveQwenHomeEnvBootInRoot(root *os.Root, absWS, realWS string, procEn
 				if allSet {
 					return nil
 				}
-				raw, err = tasks.ReadBoundedRegularFileInDir(dir, ".env", maxQwenEnvFileBytes)
+				raw, err = readExternalRegularFileFollowingSymlinks(nil, "", filepath.Join(dir, ".env"), maxQwenEnvFileBytes)
 				if err != nil {
 					if bErr := detectExternalDotEnvFIFO(dir, ".env", err); bErr != nil {
 						blockingErrs = append(blockingErrs, bErr)
@@ -1556,7 +1974,7 @@ func preResolveQwenHomeEnvBootInRoot(root *os.Root, absWS, realWS string, procEn
 			if allSet {
 				return nil
 			}
-			raw, err = tasks.ReadBoundedRegularFileInDir(dir, ".env", maxQwenEnvFileBytes)
+			raw, err = readExternalRegularFileFollowingSymlinks(nil, "", filepath.Join(dir, ".env"), maxQwenEnvFileBytes)
 			if err != nil {
 				if bErr := detectExternalDotEnvFIFO(dir, ".env", err); bErr != nil {
 					blockingErrs = append(blockingErrs, bErr)
@@ -1685,7 +2103,7 @@ func loadQwenHomeEnvFallbackInRoot(root *os.Root, absWS, realWS, globalQwenDir s
 				}
 				closeDir()
 			} else {
-				raw, err = tasks.ReadBoundedRegularFileInDir(dir, ".env", maxQwenEnvFileBytes)
+				raw, err = readExternalRegularFileFollowingSymlinks(nil, "", filepath.Join(dir, ".env"), maxQwenEnvFileBytes)
 				if err != nil {
 					if bErr := detectExternalDotEnvFIFO(dir, ".env", err); bErr != nil {
 						blockingErrs = append(blockingErrs, bErr)
@@ -1694,7 +2112,7 @@ func loadQwenHomeEnvFallbackInRoot(root *os.Root, absWS, realWS, globalQwenDir s
 				}
 			}
 		} else {
-			raw, err = tasks.ReadBoundedRegularFileInDir(dir, ".env", maxQwenEnvFileBytes)
+			raw, err = readExternalRegularFileFollowingSymlinks(nil, "", filepath.Join(dir, ".env"), maxQwenEnvFileBytes)
 			if err != nil {
 				if bErr := detectExternalDotEnvFIFO(dir, ".env", err); bErr != nil {
 					blockingErrs = append(blockingErrs, bErr)
@@ -2252,9 +2670,9 @@ func evalQwenWorkspaceTrustInRoot(root *os.Root, absWS, realWS, targetDir, trust
 				return qwenTrustUndecided, nil, nil
 			}
 			if root != nil && !filepath.IsAbs(envPath) && baseCWD == absWS {
-				raw, err = readBoundedRegularFileRelativeToRoot(root, envPath, tfPath, maxQwenSettingsFileBytes)
+				raw, err = readExternalRegularFileFollowingSymlinks(root, envPath, tfPath, maxQwenSettingsFileBytes)
 			} else {
-				raw, err = readBoundedRegularFileAtPath(tfPath, maxQwenSettingsFileBytes)
+				raw, err = readExternalRegularFileFollowingSymlinks(nil, "", tfPath, maxQwenSettingsFileBytes)
 			}
 		}
 	} else {
@@ -2287,7 +2705,7 @@ func evalQwenWorkspaceTrustInRoot(root *os.Root, absWS, realWS, targetDir, trust
 			if lerr := checkLiteralPathLimitInRoot(nil, tfDefault); lerr != nil && errors.Is(lerr, tasks.ErrFIFO) {
 				return qwenTrustUndecided, nil, fmt.Errorf("read trustedFolders %q: %w", tfDefault, lerr)
 			}
-			raw, err = tasks.ReadBoundedRegularFileInDir(globalDir, "trustedFolders.json", maxQwenSettingsFileBytes)
+			raw, err = readExternalRegularFileFollowingSymlinks(nil, "", tfDefault, maxQwenSettingsFileBytes)
 		}
 	}
 	if err != nil {
@@ -2508,12 +2926,12 @@ func buildEffectiveQwenEnvOverlay(root *os.Root, absWS, realWS string, cfg QwenS
 					return false
 				}
 			} else {
-				if _, err := os.Lstat(normalized); err != nil {
+				if _, err := os.Stat(normalized); err != nil {
 					return false
 				}
 			}
 		} else {
-			if _, err := os.Lstat(normalized); err != nil {
+			if _, err := os.Stat(normalized); err != nil {
 				return false
 			}
 		}
@@ -2624,7 +3042,7 @@ func buildEffectiveQwenEnvOverlay(root *os.Root, absWS, realWS string, cfg QwenS
 				closeDir()
 			} else {
 				leaf := filepath.Base(envPath)
-				raw, err = tasks.ReadBoundedRegularFileInDir(dirPath, leaf, maxQwenEnvFileBytes)
+				raw, err = readExternalRegularFileFollowingSymlinks(nil, "", filepath.Join(dirPath, leaf), maxQwenEnvFileBytes)
 				if err != nil {
 					if bErr := detectExternalDotEnvFIFO(dirPath, leaf, err); bErr != nil {
 						blockingErrs = append(blockingErrs, bErr)
@@ -2635,7 +3053,7 @@ func buildEffectiveQwenEnvOverlay(root *os.Root, absWS, realWS string, cfg QwenS
 		} else {
 			dirPath := filepath.Dir(envPath)
 			leaf := filepath.Base(envPath)
-			raw, err = tasks.ReadBoundedRegularFileInDir(dirPath, leaf, maxQwenEnvFileBytes)
+			raw, err = readExternalRegularFileFollowingSymlinks(nil, "", filepath.Join(dirPath, leaf), maxQwenEnvFileBytes)
 			if err != nil {
 				if bErr := detectExternalDotEnvFIFO(dirPath, leaf, err); bErr != nil {
 					blockingErrs = append(blockingErrs, bErr)
@@ -4344,7 +4762,7 @@ func parseOperatorSettingsLayerBytes(raw []byte, label string) (*orderedJSONObj,
 	if verr := validateOperatorExecutionSandbox(obj); verr != nil {
 		return nil, false, fmt.Errorf("operator settings %q: %w", label, verr)
 	}
-	return obj, true, nil
+	return migrateQwenSettingsLayerInMemory(obj), true, nil
 }
 
 func loadSettingsLayerJSON(filePath string) (*orderedJSONObj, bool, error) {
@@ -4585,7 +5003,7 @@ func LoadEffectiveQwenSettingsInRoot(root *os.Root, workspaceDir string) (QwenSe
 			}
 			if rerr == nil {
 				if parsed, perr := parseOrderedJSONObject(stripSettingsJSONComments(raw)); perr == nil {
-					wsObj = parsed
+					wsObj = migrateQwenSettingsLayerInMemory(parsed)
 					hasWS = true
 				}
 			} else if !isPathNotExistOrNotDir(rerr) {

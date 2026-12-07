@@ -218,3 +218,168 @@ func readBoundedRegularFileRelativeToRoot(root *os.Root, rawPath, fullPath strin
 	}
 	return data, nil
 }
+
+// readExternalRegularFileFollowingSymlinks reads an external operator file (such as
+// trustedFolders.json or an external .env file) following symlinks to a verified regular file
+// without blocking on FIFOs. When root != nil and rawPath is a non-empty relative path, the
+// open is anchored directly to root's directory descriptor via unix.Openat using the literal
+// rawPath (preserving exact kernel PATH_MAX semantics); otherwise it opens fullPath directly.
+// Opens use O_RDONLY|O_NONBLOCK|O_CLOEXEC (without O_NOFOLLOW) and immediately verify via
+// fstat that the descriptor is S_IFREG (returning tasks.ErrFIFO on S_IFIFO).
+func readExternalRegularFileFollowingSymlinks(root *os.Root, rawPath, fullPath string, maxBytes int64) ([]byte, error) {
+	if maxBytes < 0 {
+		return nil, fmt.Errorf("invalid byte limit %d", maxBytes)
+	}
+	useRootRel := root != nil && rawPath != "" && !filepath.IsAbs(rawPath)
+	targetPath := fullPath
+	if useRootRel {
+		targetPath = rawPath
+	}
+	if targetPath == "" {
+		return nil, os.ErrNotExist
+	}
+	if strings.ContainsRune(targetPath, '\x00') {
+		op := "open"
+		if useRootRel {
+			op = "openat"
+		}
+		return nil, &os.PathError{Op: op, Path: targetPath, Err: unix.EINVAL}
+	}
+
+	_, _, hasLeaf := splitUncleanedParentAndLeaf(targetPath)
+	openedFD := -1
+	openFromFD := func(dirFD int, useAt bool) error {
+		var st unix.Stat_t
+		statTarget := func() error {
+			for {
+				var err error
+				if useAt {
+					err = unix.Fstatat(dirFD, targetPath, &st, 0)
+				} else {
+					err = unix.Stat(targetPath, &st)
+				}
+				if err != unix.EINTR {
+					return err
+				}
+			}
+		}
+
+		if !hasLeaf {
+			if serr := statTarget(); serr != nil {
+				return &os.PathError{Op: "stat", Path: targetPath, Err: serr}
+			}
+			switch uint32(st.Mode) & unix.S_IFMT {
+			case unix.S_IFDIR:
+				return fmt.Errorf("file %q is a directory", targetPath)
+			case unix.S_IFIFO:
+				return fmt.Errorf("file %q is a %w (non-regular)", targetPath, tasks.ErrFIFO)
+			default:
+				return fmt.Errorf("file %q is not a regular file", targetPath)
+			}
+		}
+
+		if serr := statTarget(); serr == nil && (uint32(st.Mode)&unix.S_IFMT) == unix.S_IFIFO {
+			return fmt.Errorf("file %q is a %w (non-regular)", targetPath, tasks.ErrFIFO)
+		}
+
+		var (
+			newFD int
+			oerr  error
+		)
+		for {
+			if useAt {
+				newFD, oerr = unix.Openat(dirFD, targetPath, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+			} else {
+				newFD, oerr = unix.Open(targetPath, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+			}
+			if oerr != unix.EINTR {
+				break
+			}
+		}
+		if oerr != nil {
+			op := "open"
+			if useAt {
+				op = "openat"
+			}
+			return &os.PathError{Op: op, Path: targetPath, Err: oerr}
+		}
+
+		var ferr error
+		for {
+			ferr = unix.Fstat(newFD, &st)
+			if ferr != unix.EINTR {
+				break
+			}
+		}
+		if ferr != nil {
+			_ = unix.Close(newFD)
+			return &os.PathError{Op: "fstat", Path: targetPath, Err: ferr}
+		}
+		if (uint32(st.Mode) & unix.S_IFMT) == unix.S_IFIFO {
+			_ = unix.Close(newFD)
+			return fmt.Errorf("file %q is a %w (non-regular)", targetPath, tasks.ErrFIFO)
+		}
+		if (uint32(st.Mode) & unix.S_IFMT) != unix.S_IFREG {
+			_ = unix.Close(newFD)
+			return fmt.Errorf("file %q is not a regular file", targetPath)
+		}
+		openedFD = newFD
+		return nil
+	}
+
+	if useRootRel {
+		dirFile, err := root.Open(".")
+		if err != nil {
+			return nil, err
+		}
+		defer dirFile.Close()
+
+		rawConn, err := dirFile.SyscallConn()
+		if err != nil {
+			return nil, err
+		}
+		var ctrlErr error
+		if cerr := rawConn.Control(func(fd uintptr) {
+			ctrlErr = openFromFD(int(fd), true)
+		}); cerr != nil {
+			if openedFD >= 0 {
+				_ = unix.Close(openedFD)
+			}
+			return nil, cerr
+		}
+		if ctrlErr != nil {
+			if openedFD >= 0 {
+				_ = unix.Close(openedFD)
+			}
+			return nil, ctrlErr
+		}
+	} else {
+		if err := openFromFD(-1, false); err != nil {
+			if openedFD >= 0 {
+				_ = unix.Close(openedFD)
+			}
+			return nil, err
+		}
+	}
+
+	f := os.NewFile(uintptr(openedFD), targetPath)
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, &os.PathError{Op: "fstat", Path: targetPath, Err: err}
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("file %q is not a regular file", targetPath)
+	}
+	if info.Size() > maxBytes {
+		return nil, fmt.Errorf("file %q exceeds %d byte limit (%d bytes)", targetPath, maxBytes, info.Size())
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("file %q exceeds %d byte limit", targetPath, maxBytes)
+	}
+	return data, nil
+}
