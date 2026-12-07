@@ -3,6 +3,7 @@
 package harness
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -2125,6 +2126,202 @@ func TestFix22HarnessReentryExistsAndHugeNumberTrustRules(t *testing.T) {
 		}
 		if _, _, ep, ok := ResolveQwenActiveEndpoint("", cfg); !ok || ep != "https://user.example.com/v1" {
 			t.Fatalf("malformed JSON endpoint = (%q, %v), want undecided user provider https://user.example.com/v1", ep, ok)
+		}
+	})
+}
+
+func TestFix23HarnessJSONCParity(t *testing.T) {
+	t.Run("sanitizeJSONC direct syntax parity table", func(t *testing.T) {
+		validCases := []struct {
+			name string
+			raw  string
+		}{
+			{name: "cr_line_comment", raw: "// note\r{\"/ws\":\"TRUST_FOLDER\"}"},
+			{name: "crlf_line_comment", raw: "// note\r\n{\"/ws\":\"TRUST_FOLDER\"}"},
+			{name: "lf_line_comment", raw: "// note\n{\"/ws\":\"TRUST_FOLDER\"}"},
+			{name: "eof_line_comment", raw: "{\"/ws\":\"TRUST_FOLDER\"}//eof"},
+			{name: "empty_block_comment", raw: "/**/{}"},
+			{name: "triple_star_block_comment", raw: "/***/{}"},
+			{name: "comments_inside_strings", raw: `{"a":"// not a comment /* neither */",}`},
+			{name: "valid_trailing_comma_object", raw: `{"/ws":"TRUST_FOLDER",}`},
+			{name: "valid_trailing_comma_cr_comment", raw: "{\"a\":1, // c\r}"},
+			{name: "valid_trailing_comma_array_block_comment", raw: `[1, /* c */ ]`},
+			{name: "valid_trailing_comma_huge_number", raw: `{"/huge":1e309,"/ws":"TRUST_FOLDER",}`},
+			{name: "valid_single_bom", raw: "\xef\xbb\xbf{\"a\":1,}"},
+			{name: "valid_nested_trailing_commas", raw: `{"a":[1,2,],"b":{},}`},
+		}
+		for _, tc := range validCases {
+			t.Run("valid/"+tc.name, func(t *testing.T) {
+				clean, err := sanitizeJSONC([]byte(tc.raw))
+				if err != nil {
+					t.Fatalf("sanitizeJSONC(%q) unexpected error: %v", tc.raw, err)
+				}
+				var rawObj json.RawMessage
+				if err := json.Unmarshal(clean, &rawObj); err != nil {
+					t.Fatalf("json.Unmarshal(sanitizeJSONC(%q) = %q) failed: %v", tc.raw, string(clean), err)
+				}
+			})
+		}
+
+		invalidCases := []struct {
+			name string
+			raw  string
+		}{
+			{name: "unclosed_block_after_obj", raw: `{} /* unclosed`},
+			{name: "slash_star_slash_after_obj", raw: `{} /*/`},
+			{name: "bare_open_block", raw: `/*`},
+			{name: "unclosed_block_after_key", raw: `{"a":1}/*`},
+			{name: "comma_only_object", raw: `{,}`},
+			{name: "comma_only_array", raw: `[,]`},
+			{name: "double_trailing_comma_array", raw: `[1,,]`},
+			{name: "double_trailing_comma_object", raw: `{"a":1,,}`},
+			{name: "colon_comma_object", raw: `{"a":,}`},
+			{name: "comment_then_comma_object", raw: `{/*c*/,}`},
+			{name: "nested_comma_only_array", raw: `{"a":[,]}`},
+			{name: "leading_comma", raw: `,}`},
+			{name: "double_bom", raw: "\xef\xbb\xbf\xef\xbb\xbf{}"},
+			{name: "block_comment_no_token_merge_num", raw: `{"a":1/*c*/2}`},
+			{name: "block_comment_no_token_merge_ident", raw: `{"a":tru/*c*/e}`},
+		}
+		for _, tc := range invalidCases {
+			t.Run("invalid/"+tc.name, func(t *testing.T) {
+				clean, err := sanitizeJSONC([]byte(tc.raw))
+				if err != nil {
+					return
+				}
+				var rawObj json.RawMessage
+				if uerr := json.Unmarshal(clean, &rawObj); uerr == nil {
+					t.Fatalf("expected error for %q, but sanitizeJSONC produced valid JSON %q", tc.raw, string(clean))
+				}
+			})
+		}
+	})
+
+	t.Run("CR CRLF LF EOF comments and malformed JSONC affect trust and settings identically to Qwen", func(t *testing.T) {
+		baseDir := t.TempDir()
+		homeDir := filepath.Join(baseDir, "home")
+		wsPath := filepath.Join(baseDir, "ws")
+		if err := os.MkdirAll(filepath.Join(homeDir, ".qwen"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(wsPath, ".qwen"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("HOME", homeDir)
+		for _, k := range []string{"QWEN_HOME", "QWEN_CODE_SYSTEM_SETTINGS_PATH", "QWEN_CODE_SYSTEM_DEFAULTS_PATH", "QWEN_CODE_TRUSTED_FOLDERS_PATH"} {
+			t.Setenv(k, "")
+			_ = os.Unsetenv(k)
+		}
+		writeUserSettings := func(body string) {
+			t.Helper()
+			if err := os.WriteFile(filepath.Join(homeDir, ".qwen", "settings.json"), []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		writeWSSettings := func(body string) {
+			t.Helper()
+			if err := os.WriteFile(filepath.Join(wsPath, ".qwen", "settings.json"), []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		writeTrust := func(body string) {
+			t.Helper()
+			if err := os.WriteFile(filepath.Join(homeDir, ".qwen", "trustedFolders.json"), []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		userJSON := `{
+			"security": {"folderTrust": {"enabled": true}, "auth": {"selectedType": "openai"}},
+			"model": {"name": "station/weights"},
+			"modelProviders": {"openai": [{"id": "station/weights", "baseUrl": "https://station.example.com/v1"}]}
+		}`
+		wsJSON := `{
+			"security": {"auth": {"selectedType": "openai"}},
+			"model": {"name": "local/weights"},
+			"modelProviders": {"openai": [{"id": "local/weights", "baseUrl": "http://127.0.0.1:8241/v1"}]}
+		}`
+		writeUserSettings(userJSON)
+		writeWSSettings(wsJSON)
+
+		root, err := os.OpenRoot(wsPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = root.Close() })
+
+		// Valid CR, CRLF, LF, EOF comments, empty block comment, and valid trailing comma + 1e309
+		// must all select workspace local/weights + local endpoint locality.
+		validTrustCases := []struct {
+			name string
+			body string
+		}{
+			{name: "cr_comment", body: fmt.Sprintf("// note\r{%q:\"TRUST_FOLDER\"}", wsPath)},
+			{name: "crlf_comment", body: fmt.Sprintf("// note\r\n{%q:\"TRUST_FOLDER\"}", wsPath)},
+			{name: "lf_comment", body: fmt.Sprintf("// note\n{%q:\"TRUST_FOLDER\"}", wsPath)},
+			{name: "eof_comment", body: fmt.Sprintf("{%q:\"TRUST_FOLDER\"}// eof", wsPath)},
+			{name: "empty_block_and_trailing_comma", body: fmt.Sprintf("/**/{%q:\"TRUST_FOLDER\", // c\r}", wsPath)},
+			{name: "huge_number_and_trailing_comma", body: fmt.Sprintf("{\"/huge\":1e309,\"/neg\":-1e309,%q:\"TRUST_FOLDER\",}", wsPath)},
+		}
+		for _, tc := range validTrustCases {
+			t.Run("trust_valid/"+tc.name, func(t *testing.T) {
+				writeTrust(tc.body)
+				cfg, err := LoadEffectiveQwenSettingsInRoot(root, wsPath)
+				if err != nil {
+					t.Fatalf("LoadEffectiveQwenSettingsInRoot(%s): %v", tc.name, err)
+				}
+				_, model, ep, ok := ResolveQwenActiveEndpoint("", cfg)
+				if !ok || model != "local/weights" || ep != "http://127.0.0.1:8241/v1" {
+					t.Fatalf("%s resolved = (model=%q, ep=%q, ok=%v), want (local/weights, http://127.0.0.1:8241/v1, true)", tc.name, model, ep, ok)
+				}
+			})
+		}
+
+		// CR-terminated single-line comments inside settings.json itself must also parse cleanly.
+		writeTrust(fmt.Sprintf("{%q:\"TRUST_FOLDER\"}", wsPath))
+		writeWSSettings("// ws comment\r" + wsJSON)
+		cfg, err := LoadEffectiveQwenSettingsInRoot(root, wsPath)
+		if err != nil {
+			t.Fatalf("LoadEffectiveQwenSettingsInRoot(CR comment in ws settings): %v", err)
+		}
+		if _, model, ep, ok := ResolveQwenActiveEndpoint("", cfg); !ok || model != "local/weights" || ep != "http://127.0.0.1:8241/v1" {
+			t.Fatalf("CR ws settings = (%q, %q, %v), want local/weights", model, ep, ok)
+		}
+		writeWSSettings(wsJSON)
+
+		// Invalid block comments and misplaced commas in trustedFolders.json must fail parsing
+		// and fall back to undecided (user remote provider).
+		invalidTrustCases := []struct {
+			name string
+			body string
+		}{
+			{name: "unclosed_block", body: fmt.Sprintf("{%q:\"TRUST_FOLDER\"} /* unclosed", wsPath)},
+			{name: "slash_star_slash", body: fmt.Sprintf("{%q:\"TRUST_FOLDER\"} /*/", wsPath)},
+			{name: "comma_only", body: `{,}`},
+			{name: "double_comma", body: fmt.Sprintf("{%q:\"TRUST_FOLDER\",,}", wsPath)},
+			{name: "comment_comma", body: `{/*c*/,}`},
+		}
+		for _, tc := range invalidTrustCases {
+			t.Run("trust_invalid/"+tc.name, func(t *testing.T) {
+				writeTrust(tc.body)
+				cfg, err := LoadEffectiveQwenSettingsInRoot(root, wsPath)
+				if err != nil {
+					t.Fatalf("LoadEffectiveQwenSettingsInRoot(%s): %v", tc.name, err)
+				}
+				_, model, ep, ok := ResolveQwenActiveEndpoint("", cfg)
+				if !ok || model != "station/weights" || ep != "https://station.example.com/v1" {
+					t.Fatalf("%s resolved = (model=%q, ep=%q, ok=%v), want undecided user (station/weights, https://station.example.com/v1, true)", tc.name, model, ep, ok)
+				}
+			})
+		}
+
+		// Invalid block comments or invalid commas in workspace settings.json must return a parse error.
+		writeTrust(fmt.Sprintf("{%q:\"TRUST_FOLDER\"}", wsPath))
+		for _, bad := range []string{`{} /* unclosed`, `{} /*/`, `{,}`, `{"a":1,,}`, `{/*c*/,}`} {
+			writeWSSettings(bad)
+			if _, err := LoadEffectiveQwenSettingsInRoot(root, wsPath); err == nil {
+				t.Fatalf("LoadEffectiveQwenSettingsInRoot(ws settings %q) = nil, want parse error", bad)
+			}
 		}
 	})
 }

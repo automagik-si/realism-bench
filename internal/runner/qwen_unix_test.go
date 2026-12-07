@@ -3152,3 +3152,383 @@ func TestFix22RunnerGitExcludesAttributesPathspecsAndLockRefusal(t *testing.T) {
 		}
 	})
 }
+
+func TestFix23RunnerAtomicUnlinkAndSystemGitAttributes(t *testing.T) {
+	t.Run("Finding 2: unlinkNonDirInRoot rejects empty directory via unlinkat(0) and removes regular file and dangling symlink", func(t *testing.T) {
+		dir := t.TempDir()
+		root, err := os.OpenRoot(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = root.Close() })
+
+		lockName := "subscription_credentials.json.lock"
+
+		// 1. Empty directory must be rejected with EISDIR/EPERM and MUST remain on disk.
+		lockDir := filepath.Join(dir, lockName)
+		if err := os.Mkdir(lockDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		uerr := unlinkNonDirInRoot(root, lockName)
+		if uerr == nil {
+			t.Fatalf("unlinkNonDirInRoot(empty dir %q) = nil, want directory-type error", lockName)
+		}
+		if !isUnlinkDirTypeErr(uerr) {
+			t.Fatalf("unlinkNonDirInRoot(empty dir %q) err = %v, want EISDIR/EPERM (isUnlinkDirTypeErr=true)", lockName, uerr)
+		}
+		if lst, lerr := root.Lstat(lockName); lerr != nil || !lst.IsDir() {
+			t.Fatalf("empty directory %q was removed or altered after unlinkNonDirInRoot: err=%v", lockName, lerr)
+		}
+		if err := os.Remove(lockDir); err != nil {
+			t.Fatal(err)
+		}
+
+		// 2. Regular file with lock name must succeed and be removed.
+		if err := os.WriteFile(lockDir, []byte("lock-file"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := unlinkNonDirInRoot(root, lockName); err != nil {
+			t.Fatalf("unlinkNonDirInRoot(regular file %q) = %v, want nil", lockName, err)
+		}
+		if _, lerr := root.Lstat(lockName); !errors.Is(lerr, os.ErrNotExist) {
+			t.Fatalf("regular file %q still exists after unlinkNonDirInRoot: err=%v", lockName, lerr)
+		}
+
+		// 3. Dangling symlink with lock name must succeed and be removed.
+		if err := os.Symlink("/nonexistent/target/does-not-exist", lockDir); err != nil {
+			t.Fatal(err)
+		}
+		if err := unlinkNonDirInRoot(root, lockName); err != nil {
+			t.Fatalf("unlinkNonDirInRoot(dangling symlink %q) = %v, want nil", lockName, err)
+		}
+		if _, lerr := root.Lstat(lockName); !errors.Is(lerr, os.ErrNotExist) {
+			t.Fatalf("dangling symlink %q still exists after unlinkNonDirInRoot: err=%v", lockName, lerr)
+		}
+
+		// 4. Missing leaf must map to os.ErrNotExist / isWorkspaceNotExistOrNotDir.
+		if merr := unlinkNonDirInRoot(root, lockName); !isWorkspaceNotExistOrNotDir(merr) {
+			t.Fatalf("unlinkNonDirInRoot(missing %q) = %v, want ENOENT matching isWorkspaceNotExistOrNotDir", lockName, merr)
+		}
+
+		// 5. Invalid leaves must be rejected.
+		for _, bad := range []string{"", ".", "..", "a/b", "a\x00b"} {
+			if berr := unlinkNonDirInRoot(root, bad); berr == nil {
+				t.Fatalf("unlinkNonDirInRoot(invalid %q) = nil, want error", bad)
+			}
+		}
+	})
+
+	t.Run("Finding 3: reset-attributes neutralizes system /etc/gitattributes and user attributes while preserving workspace .gitattributes", func(t *testing.T) {
+		for _, k := range []string{
+			"QWEN_HOME", "QWEN_CODE_SYSTEM_SETTINGS_PATH", "QWEN_CODE_SYSTEM_DEFAULTS_PATH",
+			"QWEN_CODE_TRUSTED_FOLDERS_PATH", "XDG_CONFIG_HOME",
+			"GIT_DIR", "GIT_WORK_TREE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+			"GIT_INDEX_FILE", "GIT_HOOKS_PATH", "GIT_TEMPLATE_DIR", "GIT_CONFIG",
+			"GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM",
+			"GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_ATTR_NOSYSTEM",
+			"GIT_GLOB_PATHSPECS", "GIT_LITERAL_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS",
+		} {
+			t.Setenv(k, "")
+			_ = os.Unsetenv(k)
+		}
+
+		producerHome := t.TempDir()
+		xdgDir := filepath.Join(t.TempDir(), "xdg")
+		for _, dir := range []string{filepath.Join(xdgDir, "git"), filepath.Join(producerHome, ".config", "git")} {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "attributes"), []byte("index.html ident\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		t.Setenv("HOME", producerHome)
+		t.Setenv("XDG_CONFIG_HOME", xdgDir)
+
+		taskDir := t.TempDir()
+		starterDir := filepath.Join(taskDir, "starter")
+		if err := os.MkdirAll(filepath.Join(starterDir, "sub"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		wantHTML := "<!doctype html>\n<!-- $Id: 0000000000000000000000000000000000000000 $ -->\n"
+		if err := os.WriteFile(filepath.Join(starterDir, "package.json"), []byte(`{"name":"demo"}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(starterDir, "index.html"), []byte(wantHTML), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(starterDir, "sub", "nested.html"), []byte(wantHTML), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(starterDir, ".gitattributes"), []byte("attr-check.txt binary\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(starterDir, "attr-check.txt"), []byte("hello\r\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		orig := runAgent
+		runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
+			now := time.Now()
+			return hud.Result{ExitCode: 0, StartedAt: now, EndedAt: now, WallS: 0.1}, nil
+		}
+		t.Cleanup(func() { runAgent = orig })
+
+		storeRoot := t.TempDir()
+		st, err := runstore.Open(storeRoot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bundle, err := Execute(context.Background(), st, RunRequest{
+			Task:        tasks.Task{ID: "r-rain-window", Dir: taskDir, StarterDir: "starter", Prompt: "build"},
+			User:        "tester",
+			Harness:     "qwen",
+			Model:       "test-model",
+			Headless:    true,
+			DisableHUD:  true,
+			SkipPower:   true,
+			SkipMetrics: true,
+		})
+		if err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		pubWS := filepath.Join(bundle.Dir, "workspace")
+
+		// Unconditional assertions: .git/info/reset-attributes exists with expected content
+		// and core.attributesFile points to .git/info/reset-attributes.
+		resetBytes, err := os.ReadFile(filepath.Join(pubWS, ".git", "info", "reset-attributes"))
+		if err != nil {
+			t.Fatalf("read .git/info/reset-attributes: %v", err)
+		}
+		if string(resetBytes) != workspaceGitResetAttributesContent {
+			t.Fatalf(".git/info/reset-attributes = %q, want %q", string(resetBytes), workspaceGitResetAttributesContent)
+		}
+		freshHome := t.TempDir()
+		freshEnv := []string{"PATH=" + os.Getenv("PATH"), "HOME=" + freshHome}
+		cfgCmd := exec.Command("git", "config", "--local", "--get", "core.attributesFile")
+		cfgCmd.Dir = pubWS
+		cfgCmd.Env = freshEnv
+		cfgOut, err := cfgCmd.CombinedOutput()
+		if err != nil || strings.TrimSpace(string(cfgOut)) != workspaceGitResetAttributesRelPath {
+			t.Fatalf("git config core.attributesFile = (%q, %v), want %q", strings.TrimSpace(string(cfgOut)), err, workspaceGitResetAttributesRelPath)
+		}
+
+		// Verify workspace .gitattributes stays active and user attributes stay disabled.
+		chkLocal := exec.Command("git", "check-attr", "binary", "--", "attr-check.txt")
+		chkLocal.Dir = pubWS
+		chkLocal.Env = freshEnv
+		if out, err := chkLocal.CombinedOutput(); err != nil || !strings.Contains(string(out), "binary: set") {
+			t.Fatalf("workspace .gitattributes not active: err=%v out=%q", err, string(out))
+		}
+		chkUser := exec.Command("git", "check-attr", "ident", "--", "index.html")
+		chkUser.Dir = pubWS
+		chkUser.Env = os.Environ()
+		if out, err := chkUser.CombinedOutput(); err != nil || !strings.Contains(string(out), "ident: unspecified") {
+			t.Fatalf("user attributes leaked: err=%v out=%q", err, string(out))
+		}
+
+		// Live mounted /etc/gitattributes check via bwrap (skip only if bwrap userns unavailable).
+		bwrapPath, lookErr := exec.LookPath("bwrap")
+		if lookErr != nil {
+			t.Logf("bwrap not installed; skipping mounted /etc/gitattributes sub-check")
+			return
+		}
+		sysAttrFile := filepath.Join(t.TempDir(), "sys-gitattributes")
+		sysAttrContent := strings.Join([]string{
+			"index.html ident",
+			"[attr]evil ident text eol=crlf filter=bogus working-tree-encoding=UTF-16",
+			"sub/nested.html evil",
+			"*.bin binary",
+			"",
+		}, "\n")
+		if err := os.WriteFile(sysAttrFile, []byte(sysAttrContent), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		runInBwrap := func(cwd string, env []string, gitArgs ...string) (string, error) {
+			args := []string{
+				"--bind", "/", "/",
+				"--dev", "/dev",
+				"--proc", "/proc",
+				"--overlay-src", "/etc",
+				"--tmp-overlay", "/etc",
+				"--ro-bind", sysAttrFile, "/etc/gitattributes",
+				"--chdir", cwd,
+				"git",
+			}
+			args = append(args, gitArgs...)
+			cmd := exec.Command(bwrapPath, args...)
+			cmd.Env = env
+			out, err := cmd.CombinedOutput()
+			return string(out), err
+		}
+
+		// Probe bwrap capability with a positive-control git repo.
+		ctrlRepo := t.TempDir()
+		if out, err := runInBwrap(ctrlRepo, freshEnv, "init", "-q"); err != nil {
+			t.Logf("bwrap userns unavailable (%v: %s); skipping mounted /etc/gitattributes sub-check", err, strings.TrimSpace(out))
+			return
+		}
+		ctrlOut, err := runInBwrap(ctrlRepo, freshEnv, "check-attr", "ident", "--", "index.html")
+		if err != nil || !strings.Contains(ctrlOut, "index.html: ident: set") {
+			t.Fatalf("positive control under mounted /etc/gitattributes failed: err=%v out=%q", err, ctrlOut)
+		}
+
+		// Plain git status --porcelain (NO GIT_ATTR_NOSYSTEM=1) must be EMPTY across
+		// producer env, fresh env, subdir, outside --git-dir/--work-tree, and moved path.
+		outsideDir := t.TempDir()
+		for _, tc := range []struct {
+			name string
+			cwd  string
+			env  []string
+			args []string
+		}{
+			{name: "producer_root", cwd: pubWS, env: os.Environ(), args: []string{"status", "--porcelain"}},
+			{name: "fresh_root", cwd: pubWS, env: freshEnv, args: []string{"status", "--porcelain"}},
+			{name: "fresh_subdir", cwd: filepath.Join(pubWS, "sub"), env: freshEnv, args: []string{"status", "--porcelain"}},
+			{name: "fresh_git_dir_work_tree", cwd: outsideDir, env: freshEnv, args: []string{"--git-dir=" + filepath.Join(pubWS, ".git"), "--work-tree=" + pubWS, "status", "--porcelain"}},
+		} {
+			out, err := runInBwrap(tc.cwd, tc.env, tc.args...)
+			if err != nil {
+				t.Fatalf("bwrap git %s failed: %v\n%s", tc.name, err, out)
+			}
+			if strings.TrimSpace(out) != "" {
+				t.Fatalf("bwrap git %s reported dirty status under /etc/gitattributes:\n%s", tc.name, out)
+			}
+		}
+
+		// Check attributes under mounted /etc/gitattributes: system rules reset, workspace rule active.
+		if out, err := runInBwrap(pubWS, freshEnv, "check-attr", "ident", "--", "index.html"); err != nil || !strings.Contains(out, "ident: unspecified") {
+			t.Fatalf("bwrap check-attr index.html = (%q, %v), want ident: unspecified", out, err)
+		}
+		if out, err := runInBwrap(pubWS, freshEnv, "check-attr", "ident", "text", "eol", "filter", "working-tree-encoding", "--", "sub/nested.html"); err != nil {
+			t.Fatalf("bwrap check-attr sub/nested.html: %v\n%s", err, out)
+		} else {
+			for _, attr := range []string{"ident", "text", "eol", "filter", "working-tree-encoding"} {
+				if !strings.Contains(out, attr+": unspecified") {
+					t.Fatalf("bwrap check-attr sub/nested.html missing %s: unspecified:\n%s", attr, out)
+				}
+			}
+		}
+		if out, err := runInBwrap(pubWS, freshEnv, "check-attr", "binary", "--", "attr-check.txt"); err != nil || !strings.Contains(out, "binary: set") {
+			t.Fatalf("bwrap check-attr attr-check.txt = (%q, %v), want binary: set", out, err)
+		}
+
+		// Verify moved bundle path still reports empty status under mounted /etc/gitattributes.
+		movedWS := filepath.Join(t.TempDir(), "moved-workspace")
+		if err := os.Rename(pubWS, movedWS); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := runInBwrap(movedWS, freshEnv, "status", "--porcelain"); err != nil || strings.TrimSpace(out) != "" {
+			t.Fatalf("bwrap git status after move = (%q, %v), want empty", out, err)
+		}
+	})
+
+	t.Run("Finding 1: CR and CRLF trustedFolders.json comments publish identical local model and locality while malformed JSONC falls back to remote", func(t *testing.T) {
+		for _, tc := range []struct {
+			name         string
+			trustBody    func(storeRoot string) string
+			wantModel    string
+			wantLocal    bool
+			wantLocality string
+		}{
+			{
+				name:         "cr_only",
+				trustBody:    func(s string) string { return fmt.Sprintf("// CR comment\r{%q:\"TRUST_FOLDER\",}", s) },
+				wantModel:    "local/weights",
+				wantLocal:    true,
+				wantLocality: "local",
+			},
+			{
+				name:         "crlf",
+				trustBody:    func(s string) string { return fmt.Sprintf("// CRLF comment\r\n{%q:\"TRUST_FOLDER\",}", s) },
+				wantModel:    "local/weights",
+				wantLocal:    true,
+				wantLocality: "local",
+			},
+			{
+				name:         "unclosed_block_comment",
+				trustBody:    func(s string) string { return fmt.Sprintf("{%q:\"TRUST_FOLDER\"} /*/", s) },
+				wantModel:    "station/weights",
+				wantLocal:    false,
+				wantLocality: "remote",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				for _, k := range []string{
+					"QWEN_HOME", "QWEN_CODE_SYSTEM_SETTINGS_PATH", "QWEN_CODE_SYSTEM_DEFAULTS_PATH",
+					"QWEN_CODE_TRUSTED_FOLDERS_PATH", "OPENAI_BASE_URL", "OPENAI_MODEL", "QWEN_MODEL",
+				} {
+					t.Setenv(k, "")
+					_ = os.Unsetenv(k)
+				}
+				homeDir := t.TempDir()
+				t.Setenv("HOME", homeDir)
+				if err := os.MkdirAll(filepath.Join(homeDir, ".qwen"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(homeDir, ".qwen", "settings.json"), []byte(`{
+					"security": {"folderTrust": {"enabled": true}, "auth": {"selectedType": "openai"}},
+					"model": {"name": "station/weights"},
+					"modelProviders": {"openai": [{"id": "station/weights", "baseUrl": "https://station.example.com/v1"}]}
+				}`), 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				taskDir := t.TempDir()
+				starterDir := filepath.Join(taskDir, "starter")
+				if err := os.MkdirAll(filepath.Join(starterDir, ".qwen"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(starterDir, "package.json"), []byte(`{"name":"demo"}`), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(starterDir, "index.html"), []byte("<!doctype html>\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(starterDir, ".qwen", "settings.json"), []byte(`{
+					"security": {"auth": {"selectedType": "openai"}},
+					"model": {"name": "station/weights"},
+					"modelProviders": {"openai": [{"id": "station/weights", "baseUrl": "http://127.0.0.1:8241/v1"}]}
+				}`), 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				storeRoot := t.TempDir()
+				if err := os.WriteFile(filepath.Join(homeDir, ".qwen", "trustedFolders.json"), []byte(tc.trustBody(storeRoot)), 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				orig := runAgent
+				runAgent = func(ctx context.Context, argv []string, opts hud.Options) (hud.Result, error) {
+					now := time.Now()
+					return hud.Result{ExitCode: 0, StartedAt: now, EndedAt: now, WallS: 0.1}, nil
+				}
+				t.Cleanup(func() { runAgent = orig })
+
+				st, err := runstore.Open(storeRoot)
+				if err != nil {
+					t.Fatal(err)
+				}
+				bundle, err := Execute(context.Background(), st, RunRequest{
+					Task:        tasks.Task{ID: "r-rain-window", Dir: taskDir, StarterDir: "starter", Prompt: "build"},
+					User:        "tester",
+					Harness:     "qwen",
+					Model:       "station/weights",
+					Headless:    true,
+					DisableHUD:  true,
+					SkipPower:   true,
+					SkipMetrics: true,
+				})
+				if err != nil {
+					t.Fatalf("Execute(%s): %v", tc.name, err)
+				}
+				if bundle.Meta.Model != tc.wantModel || bundle.Meta.IsLocal != tc.wantLocal || bundle.Meta.EndpointLocality != tc.wantLocality {
+					t.Fatalf("Execute(%s) meta = (Model=%q, IsLocal=%v, EndpointLocality=%q), want (%q, %v, %q)",
+						tc.name, bundle.Meta.Model, bundle.Meta.IsLocal, bundle.Meta.EndpointLocality,
+						tc.wantModel, tc.wantLocal, tc.wantLocality)
+				}
+			})
+		}
+	})
+}

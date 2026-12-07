@@ -1320,9 +1320,12 @@ func removeEntryInRoot(root *os.Root, leaf, displayRel string, protectedCoreInfo
 		}
 		return false, fmt.Errorf("leftover Qwen lock directory %q present in workspace; refusing publication because verified atomic directory removal cannot be guaranteed", displayRel)
 	}
-	if err := root.Remove(leaf); err != nil {
+	if err := unlinkNonDirInRoot(root, leaf); err != nil {
 		if isWorkspaceNotExistOrNotDir(err) {
 			return false, nil
+		}
+		if harness.IsQwenLockDirName(leaf) && isUnlinkDirTypeErr(err) {
+			return false, fmt.Errorf("leftover Qwen lock directory %q present in workspace; refusing publication because non-directory unlink was rejected: %w", displayRel, err)
 		}
 		return false, err
 	}
@@ -1454,7 +1457,7 @@ func scrubWorkspaceRuntimeConfigInRoot(root *os.Root, extraRelPaths, homeRelDirs
 	} else if qst.Mode()&os.ModeSymlink != 0 {
 		if matchesProtectedCoreInfo(qst, protectedCoreInfos) {
 			errs = append(errs, fmt.Errorf("refusing removal of %q aliasing protected core starter entry", ".qwen"))
-		} else if rerr := root.Remove(".qwen"); rerr != nil && !isWorkspaceNotExistOrNotDir(rerr) {
+		} else if rerr := unlinkNonDirInRoot(root, ".qwen"); rerr != nil && !isWorkspaceNotExistOrNotDir(rerr) {
 			errs = append(errs, rerr)
 		} else if rerr == nil {
 			recordScrubbed(".qwen")
@@ -1764,6 +1767,23 @@ func writeWorkspaceGitExclude(dir string, homeRelDirs, extraRelPaths []string) e
 	return os.WriteFile(excludePath, []byte(b.String()), 0o644)
 }
 
+const (
+	workspaceGitResetAttributesRelPath = ".git/info/reset-attributes"
+	workspaceGitResetAttributesContent = "* !text !eol !ident !filter !working-tree-encoding !crlf !diff !merge !binary !whitespace !export-ignore !export-subst !delta !encoding !conflict-marker-size\n"
+)
+
+func writeWorkspaceGitResetAttributes(dir string) error {
+	infoDir := filepath.Join(dir, ".git", "info")
+	if err := os.MkdirAll(infoDir, 0o755); err != nil {
+		return fmt.Errorf("create git info dir for reset-attributes: %w", err)
+	}
+	resetPath := filepath.Join(infoDir, "reset-attributes")
+	if err := os.WriteFile(resetPath, []byte(workspaceGitResetAttributesContent), 0o644); err != nil {
+		return fmt.Errorf("write git reset-attributes: %w", err)
+	}
+	return nil
+}
+
 func initGitRepoWithHomesInRoot(wsRoot *os.Root, dir string, homeRelDirs, extraRelPaths []string) error {
 	if err := validateNoProtectedCoreCollision(extraRelPaths); err != nil {
 		return err
@@ -1801,7 +1821,10 @@ func initGitRepoWithHomesInRoot(wsRoot *os.Root, dir string, homeRelDirs, extraR
 	if err := runGitChecked(dir, "config", "core.excludesFile", os.DevNull); err != nil {
 		return fmt.Errorf("git config core.excludesFile: %w", err)
 	}
-	if err := runGitChecked(dir, "config", "core.attributesFile", os.DevNull); err != nil {
+	if err := writeWorkspaceGitResetAttributes(dir); err != nil {
+		return err
+	}
+	if err := runGitChecked(dir, "config", "core.attributesFile", workspaceGitResetAttributesRelPath); err != nil {
 		return fmt.Errorf("git config core.attributesFile: %w", err)
 	}
 	cleanHomes := mergeWorkspaceHomeRelDirs([]string{".qwen"}, homeRelDirs)

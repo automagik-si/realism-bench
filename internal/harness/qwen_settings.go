@@ -2191,8 +2191,12 @@ func evalQwenWorkspaceTrustInRoot(root *os.Root, absWS, realWS, targetDir, trust
 	if err != nil {
 		return qwenTrustUndecided, localErr
 	}
+	clean, serr := sanitizeJSONC(raw)
+	if serr != nil {
+		return qwenTrustUndecided, nil
+	}
 	var rules map[string]json.RawMessage
-	if err := json.Unmarshal(sanitizeJSONC(raw), &rules); err != nil {
+	if err := json.Unmarshal(clean, &rules); err != nil {
 		return qwenTrustUndecided, nil
 	}
 	locationVariants, locErr := qwenTrustPathVariantsInRoot(root, absWS, realWS, targetDir, "")
@@ -4092,7 +4096,11 @@ func loadSettingsLayerJSON(filePath string) (*orderedJSONObj, bool, error) {
 		}
 		return nil, false, err
 	}
-	obj, err := parseOrderedJSONObject(sanitizeJSONC(raw))
+	clean, err := sanitizeJSONC(raw)
+	if err != nil {
+		return nil, false, err
+	}
+	obj, err := parseOrderedJSONObject(clean)
 	if err != nil {
 		return nil, false, err
 	}
@@ -4115,7 +4123,11 @@ func loadLiteralSettingsLayerInRoot(root *os.Root, absWS, realWS, rawPath, fullP
 				}
 				return nil, false, true, err
 			}
-			obj, perr := parseOrderedJSONObject(sanitizeJSONC(raw))
+			clean, serr := sanitizeJSONC(raw)
+			if serr != nil {
+				return nil, false, false, serr
+			}
+			obj, perr := parseOrderedJSONObject(clean)
 			if perr != nil {
 				return nil, false, false, perr
 			}
@@ -4143,7 +4155,11 @@ func loadHomeSettingsLayerInRoot(root *os.Root, absWS, realWS, globalDir string,
 				}
 				return nil, false, true, err
 			}
-			obj, perr := parseOrderedJSONObject(sanitizeJSONC(raw))
+			clean, serr := sanitizeJSONC(raw)
+			if serr != nil {
+				return nil, false, false, serr
+			}
+			obj, perr := parseOrderedJSONObject(clean)
 			if perr != nil {
 				return nil, false, false, perr
 			}
@@ -4265,7 +4281,11 @@ func LoadEffectiveQwenSettingsInRoot(root *os.Root, workspaceDir string) (QwenSe
 				rerr = os.ErrNotExist
 			}
 			if rerr == nil {
-				wsObj, err = parseOrderedJSONObject(sanitizeJSONC(raw))
+				clean, serr := sanitizeJSONC(raw)
+				if serr != nil {
+					return earlySnap, serr
+				}
+				wsObj, err = parseOrderedJSONObject(clean)
 				if err != nil {
 					return earlySnap, err
 				}
@@ -4707,9 +4727,14 @@ func ResolveQwenActiveEndpoint(requestedModel string, settings QwenSettings) (au
 	return authType, modelID, "", false
 }
 
-// sanitizeJSONC strips a leading UTF-8 BOM, single-line // and block /* */ comments outside JSON
-// string literals, and trailing commas before } or ] outside JSON string literals.
-func sanitizeJSONC(raw []byte) []byte {
+func isJSONASCIIWhitespace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\r' || c == '\n'
+}
+
+// sanitizeJSONC strips at most one leading UTF-8 BOM, single-line // (CR or LF terminated)
+// and closed block /* */ comments outside JSON string literals, and valid trailing commas
+// before } or ] outside JSON string literals, returning an error on unterminated block comments.
+func sanitizeJSONC(raw []byte) ([]byte, error) {
 	raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
 
 	// Pass 1: strip // and /* */ comments outside JSON strings.
@@ -4739,20 +4764,24 @@ func sanitizeJSONC(raw []byte) []byte {
 		if c == '/' && i+1 < len(raw) {
 			if raw[i+1] == '/' {
 				i += 2
-				for i < len(raw) && raw[i] != '\n' {
+				for i < len(raw) && raw[i] != '\n' && raw[i] != '\r' {
 					i++
 				}
 				continue
 			}
 			if raw[i+1] == '*' {
 				i += 2
-				for i+1 < len(raw) && !(raw[i] == '*' && raw[i+1] == '/') {
+				closed := false
+				for i+1 < len(raw) {
+					if raw[i] == '*' && raw[i+1] == '/' {
+						i += 2
+						closed = true
+						break
+					}
 					i++
 				}
-				if i+1 < len(raw) {
-					i += 2
-				} else {
-					i = len(raw)
+				if !closed {
+					return nil, errors.New("unterminated JSONC block comment")
 				}
 				noComments = append(noComments, ' ')
 				continue
@@ -4762,10 +4791,11 @@ func sanitizeJSONC(raw []byte) []byte {
 		i++
 	}
 
-	// Pass 2: strip trailing commas before } or ] outside JSON strings.
+	// Pass 2: strip valid trailing commas before } or ] outside JSON strings.
 	out := make([]byte, 0, len(noComments))
 	inString = false
 	escaped = false
+	var prevNonWS byte
 	for i := 0; i < len(noComments); i++ {
 		c := noComments[i]
 		if inString {
@@ -4776,6 +4806,7 @@ func sanitizeJSONC(raw []byte) []byte {
 				escaped = true
 			} else if c == '"' {
 				inString = false
+				prevNonWS = '"'
 			}
 			continue
 		}
@@ -4786,14 +4817,21 @@ func sanitizeJSONC(raw []byte) []byte {
 		}
 		if c == ',' {
 			j := i + 1
-			for j < len(noComments) && (noComments[j] == ' ' || noComments[j] == '\t' || noComments[j] == '\r' || noComments[j] == '\n') {
+			for j < len(noComments) && isJSONASCIIWhitespace(noComments[j]) {
 				j++
 			}
-			if j < len(noComments) && (noComments[j] == '}' || noComments[j] == ']') {
+			if j < len(noComments) && (noComments[j] == '}' || noComments[j] == ']') &&
+				prevNonWS != 0 && prevNonWS != '{' && prevNonWS != '[' && prevNonWS != ',' && prevNonWS != ':' {
 				continue
 			}
+			out = append(out, c)
+			prevNonWS = ','
+			continue
 		}
 		out = append(out, c)
+		if !isJSONASCIIWhitespace(c) {
+			prevNonWS = c
+		}
 	}
-	return out
+	return out, nil
 }
