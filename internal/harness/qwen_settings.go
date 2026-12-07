@@ -6099,6 +6099,74 @@ func isValidNodeWarningsReader(r io.Reader) bool {
 	return sawWarning
 }
 
+type nodeWebStorageSchemaSpec struct {
+	tblName      string
+	expectNull   bool
+	canonicalSQL string
+}
+
+// canonicalizeSQLiteDDL normalizes SQLite DDL whitespace outside single-quoted string
+// literals while preserving single-quoted literals (including escaped ”) verbatim.
+// ASCII whitespace runs collapse to a single space, and whitespace adjacent to DDL
+// punctuation/operators (( ) , ; + - = >) is removed so benign formatting differences
+// match while any column, type, default, constraint, or trigger-body change is rejected.
+func canonicalizeSQLiteDDL(sql string) string {
+	isPunctOrOp := func(b byte) bool {
+		switch b {
+		case '(', ')', ',', ';', '+', '-', '=', '>':
+			return true
+		default:
+			return false
+		}
+	}
+	var out strings.Builder
+	out.Grow(len(sql))
+	inSingleQuote := false
+	pendingSpace := false
+	lastWasPunctOrOp := false
+	for i := 0; i < len(sql); i++ {
+		b := sql[i]
+		if inSingleQuote {
+			out.WriteByte(b)
+			if b == '\'' {
+				if i+1 < len(sql) && sql[i+1] == '\'' {
+					i++
+					out.WriteByte('\'')
+				} else {
+					inSingleQuote = false
+					lastWasPunctOrOp = false
+				}
+			}
+			continue
+		}
+		switch b {
+		case ' ', '\t', '\r', '\n':
+			pendingSpace = true
+		case '\'':
+			if pendingSpace && out.Len() > 0 && !lastWasPunctOrOp {
+				out.WriteByte(' ')
+			}
+			pendingSpace = false
+			out.WriteByte('\'')
+			inSingleQuote = true
+		default:
+			if isPunctOrOp(b) {
+				pendingSpace = false
+				out.WriteByte(b)
+				lastWasPunctOrOp = true
+				continue
+			}
+			if pendingSpace && out.Len() > 0 && !lastWasPunctOrOp {
+				out.WriteByte(' ')
+			}
+			pendingSpace = false
+			out.WriteByte(b)
+			lastWasPunctOrOp = false
+		}
+	}
+	return out.String()
+}
+
 var (
 	nodeWebStorageRequiredSchemaObjects = []string{
 		"table:nodejs_webstorage",
@@ -6107,18 +6175,45 @@ var (
 		"trigger:nodejs_quota_update",
 		"trigger:nodejs_quota_delete",
 	}
-	nodeWebStorageAllowedSchemaObjects = map[string]bool{
-		"table:nodejs_webstorage":                         true,
-		"table:nodejs_webstorage_state":                   true,
-		"index:sqlite_autoindex_nodejs_webstorage_1":      true,
-		"index:sqlite_autoindex_nodejs_webstorage_state_1": true,
-		"trigger:nodejs_quota_insert":                     true,
-		"trigger:nodejs_quota_update":                     true,
-		"trigger:nodejs_quota_delete":                     true,
-		// SQLite internal planner statistics tables created by Node's PRAGMA optimize on
-		// subsequent Web Storage opens/writes (names are reserved by SQLite itself).
-		"table:sqlite_stat1": true,
-		"table:sqlite_stat4": true,
+	nodeWebStorageAllowedSchemaSpecs = map[string]nodeWebStorageSchemaSpec{
+		"table:nodejs_webstorage": {
+			tblName:      "nodejs_webstorage",
+			canonicalSQL: "CREATE TABLE nodejs_webstorage(key BLOB NOT NULL,value BLOB NOT NULL,PRIMARY KEY(key))STRICT",
+		},
+		"table:nodejs_webstorage_state": {
+			tblName:      "nodejs_webstorage_state",
+			canonicalSQL: "CREATE TABLE nodejs_webstorage_state(max_size INTEGER NOT NULL DEFAULT 10485760,total_size INTEGER NOT NULL,schema_version INTEGER NOT NULL DEFAULT 0,single_row_ INTEGER NOT NULL DEFAULT 1 CHECK(single_row_=1),PRIMARY KEY(single_row_))STRICT",
+		},
+		"index:sqlite_autoindex_nodejs_webstorage_1": {
+			tblName:    "nodejs_webstorage",
+			expectNull: true,
+		},
+		"index:sqlite_autoindex_nodejs_webstorage_state_1": {
+			tblName:    "nodejs_webstorage_state",
+			expectNull: true,
+		},
+		"trigger:nodejs_quota_insert": {
+			tblName:      "nodejs_webstorage",
+			canonicalSQL: "CREATE TRIGGER nodejs_quota_insert AFTER INSERT ON nodejs_webstorage FOR EACH ROW BEGIN UPDATE nodejs_webstorage_state SET total_size=total_size+OCTET_LENGTH(NEW.key)+OCTET_LENGTH(NEW.value);SELECT RAISE(ABORT,'QuotaExceeded')WHERE EXISTS(SELECT 1 FROM nodejs_webstorage_state WHERE total_size>max_size);END",
+		},
+		"trigger:nodejs_quota_update": {
+			tblName:      "nodejs_webstorage",
+			canonicalSQL: "CREATE TRIGGER nodejs_quota_update AFTER UPDATE ON nodejs_webstorage FOR EACH ROW BEGIN UPDATE nodejs_webstorage_state SET total_size=total_size+((OCTET_LENGTH(NEW.key)+OCTET_LENGTH(NEW.value))-(OCTET_LENGTH(OLD.key)+OCTET_LENGTH(OLD.value)));SELECT RAISE(ABORT,'QuotaExceeded')WHERE EXISTS(SELECT 1 FROM nodejs_webstorage_state WHERE total_size>max_size);END",
+		},
+		"trigger:nodejs_quota_delete": {
+			tblName:      "nodejs_webstorage",
+			canonicalSQL: "CREATE TRIGGER nodejs_quota_delete AFTER DELETE ON nodejs_webstorage FOR EACH ROW BEGIN UPDATE nodejs_webstorage_state SET total_size=total_size-(OCTET_LENGTH(OLD.key)+OCTET_LENGTH(OLD.value));END",
+		},
+		// SQLite internal planner statistics tables created by Node's PRAGMA optimize / ANALYZE
+		// on subsequent Web Storage opens/writes (names are reserved by SQLite itself).
+		"table:sqlite_stat1": {
+			tblName:      "sqlite_stat1",
+			canonicalSQL: "CREATE TABLE sqlite_stat1(tbl,idx,stat)",
+		},
+		"table:sqlite_stat4": {
+			tblName:      "sqlite_stat4",
+			canonicalSQL: "CREATE TABLE sqlite_stat4(tbl,idx,neq,nlt,ndlt,sample)",
+		},
 	}
 )
 
@@ -6505,7 +6600,7 @@ func validateNodeWebStorageSQLiteMaster(pageSize int, maxPayload uint64, pageSli
 				var bodyTotal uint64
 				for c := 0; c < 5; c++ {
 					sz, ok := sqliteSerialTypeSize(st[c])
-					if !ok {
+					if !ok || sz > payloadSize || bodyTotal > payloadSize-sz {
 						return false
 					}
 					colLens[c] = sz
@@ -6514,24 +6609,46 @@ func validateNodeWebStorageSQLiteMaster(pageSize int, maxPayload uint64, pageSli
 				if recHdrSize+bodyTotal != payloadSize {
 					return false
 				}
-				// sqlite_master columns 0..2 (type, name, tbl_name) must be TEXT.
+				// sqlite_master columns 0..2 (type, name, tbl_name) must be TEXT, and
+				// column 3 (rootpage) must be a SQLite integer serial type.
 				if st[0] < 13 || st[0]%2 != 1 || st[1] < 13 || st[1]%2 != 1 || st[2] < 13 || st[2]%2 != 1 {
+					return false
+				}
+				if !((st[3] >= 1 && st[3] <= 6) || st[3] == 8 || st[3] == 9) {
 					return false
 				}
 				off0 := recHdrSize
 				off1 := off0 + colLens[0]
 				off2 := off1 + colLens[1]
-				if off2 > uint64(len(payload)) {
+				off3 := off2 + colLens[2]
+				off4 := off3 + colLens[3]
+				off5 := off4 + colLens[4]
+				if off5 != payloadSize || off5 > uint64(len(payload)) {
 					return false
 				}
 				objType, ok1 := decodeSQLiteText(payload[off0:off1], encoding)
 				objName, ok2 := decodeSQLiteText(payload[off1:off2], encoding)
-				if !ok1 || !ok2 {
+				tblName, ok3 := decodeSQLiteText(payload[off2:off3], encoding)
+				if !ok1 || !ok2 || !ok3 {
 					return false
 				}
 				objKey := objType + ":" + objName
-				if !nodeWebStorageAllowedSchemaObjects[objKey] || seenObjects[objKey] {
+				spec, ok := nodeWebStorageAllowedSchemaSpecs[objKey]
+				if !ok || seenObjects[objKey] || tblName != spec.tblName {
 					return false
+				}
+				if spec.expectNull {
+					if st[4] != 0 {
+						return false
+					}
+				} else {
+					if st[4] < 13 || st[4]%2 != 1 {
+						return false
+					}
+					objSQL, ok4 := decodeSQLiteText(payload[off4:off5], encoding)
+					if !ok4 || canonicalizeSQLiteDDL(objSQL) != spec.canonicalSQL {
+						return false
+					}
 				}
 				seenObjects[objKey] = true
 			}

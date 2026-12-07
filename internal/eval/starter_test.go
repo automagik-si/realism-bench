@@ -1,6 +1,7 @@
 package eval
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -3552,6 +3553,379 @@ process.exit(0);
 		if repEdited.StarterUnmodified || repEdited.InstallExit != 99 {
 			t.Fatalf("eval.Run(d55 edited src/main.js) = {StarterUnmodified:%v InstallExit:%d Reason:%q}, want build reached",
 				repEdited.StarterUnmodified, repEdited.InstallExit, repEdited.FailureReason)
+		}
+	})
+}
+
+func TestFix58RootGitfileAndWebStorageDDLValidation(t *testing.T) {
+	t.Run("HIGH 1: root .git gitfile layout handled without following target across Check and Run", func(t *testing.T) {
+		customTask, installMarker := makeInstallMarkerTask(t, "r-fix58-gitfile")
+		resetMarker := func(t *testing.T) {
+			t.Helper()
+			_ = os.Remove(installMarker)
+		}
+		assertUntouchedBoth := func(t *testing.T, label, workDir string, store *runstore.Store, runID string) {
+			t.Helper()
+			resetMarker(t)
+			repCheck, err := Check(context.Background(), workDir, CheckOptions{TaskID: customTask.ID})
+			if err != nil {
+				t.Fatalf("Check(%s): %v", label, err)
+			}
+			if !repCheck.StarterUnmodified || repCheck.Passed {
+				t.Fatalf("Check(%s) = {StarterUnmodified:%v Passed:%v Reason:%q}, want {true false}",
+					label, repCheck.StarterUnmodified, repCheck.Passed, repCheck.FailureReason)
+			}
+			if _, serr := os.Stat(installMarker); !errors.Is(serr, os.ErrNotExist) {
+				t.Fatalf("Check(%s): expected 0 npm calls, marker stat err=%v", label, serr)
+			}
+			if store != nil && runID != "" {
+				resetMarker(t)
+				repRun, err := Run(context.Background(), store, runID, Options{})
+				if err != nil {
+					t.Fatalf("Run(%s): %v", label, err)
+				}
+				if !repRun.StarterUnmodified || repRun.Passed {
+					t.Fatalf("Run(%s) = {StarterUnmodified:%v Passed:%v Reason:%q}, want {true false}",
+						label, repRun.StarterUnmodified, repRun.Passed, repRun.FailureReason)
+				}
+				if _, serr := os.Stat(installMarker); !errors.Is(serr, os.ErrNotExist) {
+					t.Fatalf("Run(%s): expected 0 npm calls, marker stat err=%v", label, serr)
+				}
+			}
+		}
+		assertReachesBuildBoth := func(t *testing.T, label, workDir string, store *runstore.Store, runID string) {
+			t.Helper()
+			resetMarker(t)
+			repCheck, err := Check(context.Background(), workDir, CheckOptions{TaskID: customTask.ID})
+			if err != nil {
+				t.Fatalf("Check(%s): %v", label, err)
+			}
+			if repCheck.StarterUnmodified || repCheck.InstallExit != 99 {
+				t.Fatalf("Check(%s) = {StarterUnmodified:%v InstallExit:%d Reason:%q}, want build reached",
+					label, repCheck.StarterUnmodified, repCheck.InstallExit, repCheck.FailureReason)
+			}
+			if store != nil && runID != "" {
+				resetMarker(t)
+				repRun, err := Run(context.Background(), store, runID, Options{})
+				if err != nil {
+					t.Fatalf("Run(%s): %v", label, err)
+				}
+				if repRun.StarterUnmodified || repRun.InstallExit != 99 {
+					t.Fatalf("Run(%s) = {StarterUnmodified:%v InstallExit:%d Reason:%q}, want build reached",
+						label, repRun.StarterUnmodified, repRun.InstallExit, repRun.FailureReason)
+				}
+			}
+		}
+
+		newSavedRun := func(t *testing.T) (*runstore.Store, string, string) {
+			t.Helper()
+			store, err := runstore.Open(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			runID, runDir, err := store.NewRunDir(customTask.ID, "qwen", "test-model")
+			if err != nil {
+				t.Fatal(err)
+			}
+			workDir := filepath.Join(runDir, "workspace")
+			if err := customTask.CopyStarter(workDir); err != nil {
+				t.Fatal(err)
+			}
+			meta := runstore.RunMeta{
+				ID:              runID,
+				Task:            customTask.ID,
+				SuiteVersion:    customTask.SuiteVersion,
+				TaskVersion:     customTask.TaskVersion,
+				ProtocolVersion: customTask.ProtocolVersion,
+				User:            "tester",
+				Harness:         "qwen",
+				Model:           "test-model",
+				StartedAt:       time.Now().UTC(),
+				EndedAt:         time.Now().UTC(),
+			}
+			if err := store.SaveMeta(runDir, meta); err != nil {
+				t.Fatal(err)
+			}
+			return store, runID, workDir
+		}
+
+		// 1. Standard .git/ directory -> untouched on both Check and Run.
+		storeDir, runIDDir, workDirDir := newSavedRun(t)
+		if err := os.MkdirAll(filepath.Join(workDirDir, ".git"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(workDirDir, ".git", "HEAD"), []byte("ref: refs/heads/main\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		assertUntouchedBoth(t, "standard .git dir", workDirDir, storeDir, runIDDir)
+
+		// 2. Real git separate-git-dir and git worktree add layouts -> untouched on both Check and Run.
+		if gitPath, gerr := exec.LookPath("git"); gerr == nil {
+			storeSep, runIDSep, workDirSep := newSavedRun(t)
+			sepMeta := filepath.Join(t.TempDir(), "meta.git")
+			if out, err := exec.Command(gitPath, "init", "--separate-git-dir", sepMeta, workDirSep).CombinedOutput(); err != nil {
+				t.Fatalf("git init --separate-git-dir: %v (%s)", err, string(out))
+			}
+			assertUntouchedBoth(t, "git separate-git-dir", workDirSep, storeSep, runIDSep)
+
+			// Genuine scene edit inside separate-git-dir workspace -> reaches build on both Check and Run.
+			if err := os.WriteFile(filepath.Join(workDirSep, "rain.mjs"), []byte("export const rain = 0.8;\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			assertReachesBuildBoth(t, "separate-git-dir + rain.mjs", workDirSep, storeSep, runIDSep)
+
+			// Real git worktree add layout.
+			mainRepo := t.TempDir()
+			if err := customTask.CopyStarter(mainRepo); err != nil {
+				t.Fatal(err)
+			}
+			runGit := func(dir string, args ...string) {
+				t.Helper()
+				cmd := exec.Command(gitPath, args...)
+				cmd.Dir = dir
+				cmd.Env = append(os.Environ(),
+					"GIT_AUTHOR_NAME=tester", "GIT_AUTHOR_EMAIL=tester@example.com",
+					"GIT_COMMITTER_NAME=tester", "GIT_COMMITTER_EMAIL=tester@example.com",
+				)
+				if out, err := cmd.CombinedOutput(); err != nil {
+					t.Fatalf("git %v: %v (%s)", args, err, string(out))
+				}
+			}
+			runGit(mainRepo, "init")
+			runGit(mainRepo, "add", "-A")
+			runGit(mainRepo, "commit", "-m", "starter")
+
+			storeWT, runIDWT, workDirWT := newSavedRun(t)
+			if err := os.RemoveAll(workDirWT); err != nil {
+				t.Fatal(err)
+			}
+			runGit(mainRepo, "worktree", "add", "-b", "wt-test", workDirWT)
+			assertUntouchedBoth(t, "git worktree add", workDirWT, storeWT, runIDWT)
+		}
+
+		// 3. Valid gitfile variants (CRLF, relative path, nonexistent target never followed).
+		for _, tc := range []struct {
+			name    string
+			content string
+		}{
+			{name: "CRLF gitfile", content: "gitdir: /nonexistent/fix58/meta.git\r\n"},
+			{name: "relative gitfile", content: "gitdir: ../meta.git\n"},
+			{name: "no trailing newline gitfile", content: "gitdir: /nonexistent/fix58/no-newline.git"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				st, rid, wd := newSavedRun(t)
+				if err := os.WriteFile(filepath.Join(wd, ".git"), []byte(tc.content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				assertUntouchedBoth(t, tc.name, wd, st, rid)
+			})
+		}
+
+		// 4. Forged / invalid root .git files and nested sub/.git -> reach build on both Check and Run.
+		invalidGitFiles := []struct {
+			name    string
+			relPath string
+			content []byte
+		}{
+			{name: "JSON payload in root .git", relPath: ".git", content: []byte(`{"frame":2}` + "\n")},
+			{name: "multiline root .git", relPath: ".git", content: []byte("gitdir: /tmp/meta.git\nextra\n")},
+			{name: "no space after gitdir:", relPath: ".git", content: []byte("gitdir:/tmp/meta.git\n")},
+			{name: "empty gitdir path", relPath: ".git", content: []byte("gitdir: \n")},
+			{name: "whitespace-only gitdir path", relPath: ".git", content: []byte("gitdir:   \t \n")},
+			{name: "NUL byte in gitdir path", relPath: ".git", content: []byte("gitdir: /tmp/meta\x00.git\n")},
+			{name: "oversized >8KiB gitfile", relPath: ".git", content: append([]byte("gitdir: /"), bytes.Repeat([]byte("a"), maxGitFileBytes)...)},
+			{name: "nested sub/.git regular file", relPath: "sub/.git", content: []byte("gitdir: /tmp/meta.git\n")},
+		}
+		for _, tc := range invalidGitFiles {
+			t.Run(tc.name, func(t *testing.T) {
+				st, rid, wd := newSavedRun(t)
+				target := filepath.Join(wd, filepath.FromSlash(tc.relPath))
+				if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(target, tc.content, 0o644); err != nil {
+					t.Fatal(err)
+				}
+				assertReachesBuildBoth(t, tc.name, wd, st, rid)
+			})
+		}
+
+		// 5. Symlink and FIFO at root .git (non-Windows) -> never followed, never blocks, reaches build!
+		if runtime.GOOS != "windows" {
+			t.Run("symlink root .git", func(t *testing.T) {
+				st, rid, wd := newSavedRun(t)
+				outside := filepath.Join(t.TempDir(), "real-gitfile")
+				if err := os.WriteFile(outside, []byte("gitdir: /tmp/meta.git\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(outside, filepath.Join(wd, ".git")); err != nil {
+					t.Fatal(err)
+				}
+				assertReachesBuildBoth(t, "symlink root .git", wd, st, rid)
+			})
+
+			t.Run("FIFO root .git does not block", func(t *testing.T) {
+				st, rid, wd := newSavedRun(t)
+				fifoPath := filepath.Join(wd, ".git")
+				if out, err := exec.Command("mkfifo", fifoPath).CombinedOutput(); err != nil {
+					t.Fatalf("mkfifo %s: %v (%s)", fifoPath, err, string(out))
+				}
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					assertReachesBuildBoth(t, "FIFO root .git", wd, st, rid)
+				}()
+				select {
+				case <-done:
+				case <-time.After(3 * time.Second):
+					t.Fatal("starter gate blocked on FIFO root .git")
+				}
+			})
+		}
+	})
+
+	t.Run("HIGH 2: ALTER TABLE on Web Storage ls.sqlite reaches build in WAL and after close with and without manifest", func(t *testing.T) {
+		hostNode, err := exec.LookPath("node")
+		if err != nil {
+			t.Skip("node not available")
+		}
+		customTask, installMarker := makeInstallMarkerTask(t, "r-fix58-webstorage-ddl")
+		store, err := runstore.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		runID, runDir, err := store.NewRunDir(customTask.ID, "qwen", "test-model")
+		if err != nil {
+			t.Fatal(err)
+		}
+		workDir := filepath.Join(runDir, "workspace")
+		if err := customTask.CopyStarter(workDir); err != nil {
+			t.Fatal(err)
+		}
+		meta := runstore.RunMeta{
+			ID:              runID,
+			Task:            customTask.ID,
+			SuiteVersion:    customTask.SuiteVersion,
+			TaskVersion:     customTask.TaskVersion,
+			ProtocolVersion: customTask.ProtocolVersion,
+			User:            "tester",
+			Harness:         "qwen",
+			Model:           "test-model",
+			StartedAt:       time.Now().UTC(),
+			EndedAt:         time.Now().UTC(),
+		}
+		if err := store.SaveMeta(runDir, meta); err != nil {
+			t.Fatal(err)
+		}
+
+		lsPath := filepath.Join(workDir, "ls.sqlite")
+		if out, err := exec.Command(hostNode, "--experimental-webstorage", "--localstorage-file="+lsPath, "-e", `localStorage.setItem("init","1");`).CombinedOutput(); err != nil {
+			t.Fatalf("seed ls.sqlite: %v (%s)", err, string(out))
+		}
+		origDBBytes, err := os.ReadFile(lsPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sha256Digest := func(b []byte) string {
+			sum := sha256.Sum256(b)
+			return "sha256:" + hex.EncodeToString(sum[:])
+		}
+		origHash := sha256Digest(origDBBytes)
+		v2Manifest := fmt.Sprintf(`{"version":2,"path_hashes":[],"diagnostic_entries":[{"path_hash":%q,"content_hash":%q,"kind":"localstorage"}]}`+"\n",
+			runstore.HashStarterExcludedRelPath("ls.sqlite"),
+			origHash,
+		)
+		manPath := filepath.Join(runDir, runstore.StarterExcludedFile)
+		if err := os.WriteFile(manPath, []byte(v2Manifest), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. Control: ordinary update + ANALYZE in WAL -> untouched with and without manifest!
+		analyzeJS := fmt.Sprintf(`const {DatabaseSync} = require('node:sqlite'); const db = new DatabaseSync(%q); db.prepare('INSERT OR REPLACE INTO nodejs_webstorage(key, value) VALUES (?, ?)').run(Buffer.from('a','utf16le'), Buffer.from('b','utf16le')); db.exec('ANALYZE;'); process.exit(0);`, lsPath)
+		if out, err := exec.Command(hostNode, "-e", analyzeJS).CombinedOutput(); err != nil {
+			t.Fatalf("control ANALYZE WAL: %v (%s)", err, string(out))
+		}
+		_ = os.Remove(installMarker)
+		if rep, err := Run(context.Background(), store, runID, Options{}); err != nil || !rep.StarterUnmodified || rep.Passed {
+			t.Fatalf("Run(ANALYZE WAL + manifest) = (%+v, %v), want untouched", rep, err)
+		}
+		if _, serr := os.Stat(installMarker); !errors.Is(serr, os.ErrNotExist) {
+			t.Fatalf("expected 0 npm calls on ANALYZE WAL, marker stat err=%v", serr)
+		}
+		// Close normally -> still untouched!
+		closeJS := fmt.Sprintf(`const {DatabaseSync} = require('node:sqlite'); const db = new DatabaseSync(%q); db.prepare('SELECT 1 FROM sqlite_master LIMIT 1').get(); db.close();`, lsPath)
+		if out, err := exec.Command(hostNode, "-e", closeJS).CombinedOutput(); err != nil {
+			t.Fatalf("close after ANALYZE: %v (%s)", err, string(out))
+		}
+		if _, serr := os.Stat(lsPath + "-wal"); !errors.Is(serr, os.ErrNotExist) {
+			t.Fatalf("expected WAL removed after ANALYZE close, stat err=%v", serr)
+		}
+		if rep, err := Run(context.Background(), store, runID, Options{}); err != nil || !rep.StarterUnmodified || rep.Passed {
+			t.Fatalf("Run(ANALYZE closed + manifest) = (%+v, %v), want untouched", rep, err)
+		}
+
+		// Reset ls.sqlite to original bytes matching v2 manifest digest.
+		if err := os.WriteFile(lsPath, origDBBytes, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// 2. ALTER TABLE nodejs_webstorage ADD COLUMN rain_intensity REAL + UPDATE -> lives in WAL while main file still matches v2 manifest digest!
+		alterJS := fmt.Sprintf(`const {DatabaseSync} = require('node:sqlite'); const db = new DatabaseSync(%q); db.exec('ALTER TABLE nodejs_webstorage ADD COLUMN rain_intensity REAL; UPDATE nodejs_webstorage SET rain_intensity = 0.8;'); process.exit(0);`, lsPath)
+		if out, err := exec.Command(hostNode, "-e", alterJS).CombinedOutput(); err != nil {
+			t.Fatalf("ALTER TABLE WAL: %v (%s)", err, string(out))
+		}
+		curMainBytes, err := os.ReadFile(lsPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sha256Digest(curMainBytes) != origHash {
+			t.Fatalf("expected main ls.sqlite digest to still match v2 manifest while ALTER TABLE is in WAL")
+		}
+		// With manifest present -> reaches build!
+		_ = os.Remove(installMarker)
+		if rep, err := Run(context.Background(), store, runID, Options{}); err != nil || rep.StarterUnmodified || rep.InstallExit != 99 {
+			t.Fatalf("Run(ALTER TABLE in WAL + manifest) = {StarterUnmodified:%v InstallExit:%d Reason:%q err:%v}, want build reached",
+				rep.StarterUnmodified, rep.InstallExit, rep.FailureReason, err)
+		}
+		// Without manifest -> reaches build!
+		if err := os.Remove(manPath); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Remove(installMarker)
+		if rep, err := Run(context.Background(), store, runID, Options{}); err != nil || rep.StarterUnmodified || rep.InstallExit != 99 {
+			t.Fatalf("Run(ALTER TABLE in WAL, no manifest) = {StarterUnmodified:%v InstallExit:%d Reason:%q err:%v}, want build reached",
+				rep.StarterUnmodified, rep.InstallExit, rep.FailureReason, err)
+		}
+
+		// 3. Normal close (WAL removed, main ls.sqlite digest changed) -> reaches build both WITH and WITHOUT manifest!
+		if out, err := exec.Command(hostNode, "-e", closeJS).CombinedOutput(); err != nil {
+			t.Fatalf("close after ALTER TABLE: %v (%s)", err, string(out))
+		}
+		if _, serr := os.Stat(lsPath + "-wal"); !errors.Is(serr, os.ErrNotExist) {
+			t.Fatalf("expected WAL removed after ALTER TABLE close, stat err=%v", serr)
+		}
+		closedMainBytes, err := os.ReadFile(lsPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sha256Digest(closedMainBytes) == origHash {
+			t.Fatalf("expected main ls.sqlite digest to change after ALTER TABLE checkpoint+close")
+		}
+		if err := os.WriteFile(manPath, []byte(v2Manifest), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Remove(installMarker)
+		if rep, err := Run(context.Background(), store, runID, Options{}); err != nil || rep.StarterUnmodified || rep.InstallExit != 99 {
+			t.Fatalf("Run(ALTER TABLE closed + manifest) = {StarterUnmodified:%v InstallExit:%d Reason:%q err:%v}, want build reached",
+				rep.StarterUnmodified, rep.InstallExit, rep.FailureReason, err)
+		}
+		if err := os.Remove(manPath); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Remove(installMarker)
+		if rep, err := Run(context.Background(), store, runID, Options{}); err != nil || rep.StarterUnmodified || rep.InstallExit != 99 {
+			t.Fatalf("Run(ALTER TABLE closed, no manifest) = {StarterUnmodified:%v InstallExit:%d Reason:%q err:%v}, want build reached",
+				rep.StarterUnmodified, rep.InstallExit, rep.FailureReason, err)
 		}
 	})
 }

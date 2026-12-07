@@ -13840,3 +13840,168 @@ process.exit(0);
 		}
 	})
 }
+
+func TestFix58NodeWebStorageSQLiteMasterDDLValidation(t *testing.T) {
+	t.Run("canonicalizeSQLiteDDL normalizes whitespace outside string literals", func(t *testing.T) {
+		got := canonicalizeSQLiteDDL("  CREATE   TABLE\tnodejs_webstorage (\n  key BLOB NOT NULL,\r\n  value BLOB NOT NULL,\n  PRIMARY KEY( key ) )  STRICT  ")
+		want := nodeWebStorageAllowedSchemaSpecs["table:nodejs_webstorage"].canonicalSQL
+		if got != want {
+			t.Fatalf("canonicalizeSQLiteDDL(table) = %q, want %q", got, want)
+		}
+
+		// Preserve single-quoted literals (including spaces and escaped quotes) verbatim.
+		lit := canonicalizeSQLiteDDL("SELECT RAISE( ABORT , 'Quota  ''Exceeded'' (x)' ) WHERE total_size > max_size ;")
+		wantLit := "SELECT RAISE(ABORT,'Quota  ''Exceeded'' (x)')WHERE total_size>max_size;"
+		if lit != wantLit {
+			t.Fatalf("canonicalizeSQLiteDDL(literal) = %q, want %q", lit, wantLit)
+		}
+
+		// Any added column or renamed column changes canonical DDL.
+		added := canonicalizeSQLiteDDL("CREATE TABLE nodejs_webstorage(key BLOB NOT NULL, value BLOB NOT NULL, PRIMARY KEY(key), rain_intensity REAL) STRICT")
+		if added == want {
+			t.Fatal("canonicalizeSQLiteDDL collapsed added column to base table DDL")
+		}
+	})
+
+	hostNode, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not available")
+	}
+	t.Run("real Node Web Storage DDL validation accepts ANALYZE and rejects schema mutations", func(t *testing.T) {
+		baseDir := t.TempDir()
+		baseDBPath := filepath.Join(baseDir, "ls.sqlite")
+		if out, err := exec.Command(hostNode, "--experimental-webstorage", "--localstorage-file="+baseDBPath, "-e", `localStorage.setItem("k","v");`).CombinedOutput(); err != nil {
+			t.Fatalf("seed node webstorage: %v (%s)", err, string(out))
+		}
+		baseDBBytes, err := os.ReadFile(baseDBPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !IsValidNodeWebStorageSQLite(baseDBBytes) {
+			t.Fatal("IsValidNodeWebStorageSQLite rejected freshly created Node Web Storage DB")
+		}
+
+		cloneDB := func(t *testing.T, name string) string {
+			t.Helper()
+			p := filepath.Join(t.TempDir(), name)
+			if err := os.WriteFile(p, baseDBBytes, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			return p
+		}
+
+		// 1. ANALYZE (creates sqlite_stat1) must pass both while live in -wal and after close.
+		analyzePath := cloneDB(t, "analyze.sqlite")
+		analyzeWALJS := fmt.Sprintf(`const {DatabaseSync} = require('node:sqlite'); const db = new DatabaseSync(%q); db.exec('ANALYZE;'); process.exit(0);`, analyzePath)
+		if out, err := exec.Command(hostNode, "-e", analyzeWALJS).CombinedOutput(); err != nil {
+			t.Fatalf("ANALYZE (WAL): %v (%s)", err, string(out))
+		}
+		aDB, _ := os.ReadFile(analyzePath)
+		aWAL, _ := os.ReadFile(analyzePath + "-wal")
+		if len(aWAL) == 0 {
+			t.Fatal("expected non-empty WAL after ANALYZE + process.exit(0)")
+		}
+		if _, ok := InspectNodeWebStorageSQLiteWithWAL(aDB, aWAL); !ok {
+			t.Fatal("InspectNodeWebStorageSQLiteWithWAL rejected genuine Web Storage DB after ANALYZE in WAL")
+		}
+		closeJS := fmt.Sprintf(`const {DatabaseSync} = require('node:sqlite'); const db = new DatabaseSync(%q); db.prepare('SELECT 1 FROM sqlite_master LIMIT 1').get(); db.close();`, analyzePath)
+		if out, err := exec.Command(hostNode, "-e", closeJS).CombinedOutput(); err != nil {
+			t.Fatalf("close after ANALYZE: %v (%s)", err, string(out))
+		}
+		if _, err := os.Stat(analyzePath + "-wal"); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected WAL removed after close, stat err=%v", err)
+		}
+		aDBClosed, _ := os.ReadFile(analyzePath)
+		if !IsValidNodeWebStorageSQLite(aDBClosed) {
+			t.Fatal("IsValidNodeWebStorageSQLite rejected genuine Web Storage DB after ANALYZE + close")
+		}
+
+		// 2. ALTER TABLE nodejs_webstorage ADD COLUMN rain_intensity REAL -> rejected in WAL AND after close!
+		alterPath := cloneDB(t, "alter.sqlite")
+		alterWALJS := fmt.Sprintf(`const {DatabaseSync} = require('node:sqlite'); const db = new DatabaseSync(%q); db.exec('ALTER TABLE nodejs_webstorage ADD COLUMN rain_intensity REAL; UPDATE nodejs_webstorage SET rain_intensity = 0.8;'); process.exit(0);`, alterPath)
+		if out, err := exec.Command(hostNode, "-e", alterWALJS).CombinedOutput(); err != nil {
+			t.Fatalf("ALTER TABLE (WAL): %v (%s)", err, string(out))
+		}
+		altDB, _ := os.ReadFile(alterPath)
+		altWAL, _ := os.ReadFile(alterPath + "-wal")
+		if len(altWAL) == 0 {
+			t.Fatal("expected non-empty WAL after ALTER TABLE + process.exit(0)")
+		}
+		if _, ok := InspectNodeWebStorageSQLiteWithWAL(altDB, altWAL); ok {
+			t.Fatal("InspectNodeWebStorageSQLiteWithWAL accepted ALTER TABLE nodejs_webstorage ADD COLUMN rain_intensity REAL in WAL")
+		}
+		closeAlterJS := fmt.Sprintf(`const {DatabaseSync} = require('node:sqlite'); const db = new DatabaseSync(%q); db.prepare('SELECT 1 FROM sqlite_master LIMIT 1').get(); db.close();`, alterPath)
+		if out, err := exec.Command(hostNode, "-e", closeAlterJS).CombinedOutput(); err != nil {
+			t.Fatalf("close after ALTER TABLE: %v (%s)", err, string(out))
+		}
+		if _, err := os.Stat(alterPath + "-wal"); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected WAL removed after ALTER TABLE close, stat err=%v", err)
+		}
+		altDBClosed, _ := os.ReadFile(alterPath)
+		if IsValidNodeWebStorageSQLite(altDBClosed) {
+			t.Fatal("IsValidNodeWebStorageSQLite accepted ALTER TABLE nodejs_webstorage ADD COLUMN rain_intensity REAL after close")
+		}
+
+		// 3. Other schema mutations: state table ADD COLUMN, sqlite_stat1 ADD COLUMN, RENAME COLUMN, modified trigger.
+		mutations := []struct {
+			name string
+			sql  string
+		}{
+			{
+				name: "ALTER TABLE nodejs_webstorage_state ADD COLUMN extra INT",
+				sql:  `ALTER TABLE nodejs_webstorage_state ADD COLUMN extra INT;`,
+			},
+			{
+				name: "ANALYZE + tampered sqlite_stat1 DDL via writable_schema",
+				sql:  `ANALYZE; PRAGMA writable_schema=ON; UPDATE sqlite_master SET sql='CREATE TABLE sqlite_stat1(tbl,idx,stat,extra)' WHERE name='sqlite_stat1'; PRAGMA writable_schema=OFF;`,
+			},
+			{
+				name: "tampered tbl_name on nodejs_quota_insert via writable_schema",
+				sql:  `PRAGMA writable_schema=ON; UPDATE sqlite_master SET tbl_name='nodejs_webstorage_state' WHERE name='nodejs_quota_insert'; PRAGMA writable_schema=OFF;`,
+			},
+			{
+				name: "non-NULL sql on sqlite_autoindex_nodejs_webstorage_1 via writable_schema",
+				sql:  `PRAGMA writable_schema=ON; UPDATE sqlite_master SET sql='CREATE INDEX sqlite_autoindex_nodejs_webstorage_1 ON nodejs_webstorage(key)' WHERE name='sqlite_autoindex_nodejs_webstorage_1'; PRAGMA writable_schema=OFF;`,
+			},
+			{
+				name: "ALTER TABLE nodejs_webstorage RENAME COLUMN value TO payload",
+				sql:  `ALTER TABLE nodejs_webstorage RENAME COLUMN value TO payload;`,
+			},
+			{
+				name: "replaced trigger body nodejs_quota_insert",
+				sql:  `DROP TRIGGER nodejs_quota_insert; CREATE TRIGGER nodejs_quota_insert AFTER INSERT ON nodejs_webstorage FOR EACH ROW BEGIN SELECT 1; END;`,
+			},
+		}
+		for _, tc := range mutations {
+			t.Run(tc.name, func(t *testing.T) {
+				// Check in WAL before close.
+				pWAL := cloneDB(t, "mut-wal.sqlite")
+				walJS := fmt.Sprintf(`const {DatabaseSync} = require('node:sqlite'); const db = new DatabaseSync(%q); db.exec(%q); process.exit(0);`, pWAL, tc.sql)
+				if out, err := exec.Command(hostNode, "-e", walJS).CombinedOutput(); err != nil {
+					t.Fatalf("mutate (WAL): %v (%s)", err, string(out))
+				}
+				mDB, _ := os.ReadFile(pWAL)
+				mWAL, _ := os.ReadFile(pWAL + "-wal")
+				if len(mWAL) == 0 {
+					t.Fatalf("expected non-empty WAL for %s", tc.name)
+				}
+				if _, ok := InspectNodeWebStorageSQLiteWithWAL(mDB, mWAL); ok {
+					t.Fatalf("InspectNodeWebStorageSQLiteWithWAL accepted %s in WAL", tc.name)
+				}
+				// Check after normal close (checkpointed into main DB, WAL removed).
+				pClosed := cloneDB(t, "mut-closed.sqlite")
+				cJS := fmt.Sprintf(`const {DatabaseSync} = require('node:sqlite'); const db = new DatabaseSync(%q); db.exec(%q); db.close();`, pClosed, tc.sql)
+				if out, err := exec.Command(hostNode, "-e", cJS).CombinedOutput(); err != nil {
+					t.Fatalf("mutate+close: %v (%s)", err, string(out))
+				}
+				if _, err := os.Stat(pClosed + "-wal"); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("expected WAL removed after mutate+close, stat err=%v", err)
+				}
+				mDBClosed, _ := os.ReadFile(pClosed)
+				if IsValidNodeWebStorageSQLite(mDBClosed) {
+					t.Fatalf("IsValidNodeWebStorageSQLite accepted %s after close", tc.name)
+				}
+			})
+		}
+	})
+}
