@@ -489,6 +489,52 @@ func TestAlex050SessionDiscoveryPriorityAndDedup(t *testing.T) {
 			t.Fatalf("expected parent+worker input 150, got %+v", u)
 		}
 	})
+
+	t.Run("absent target rejects -2 collision and -max longer-model neighbors while keeping legacy slug fallback", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("ALEX_SESSIONS_DIR", "")
+		t.Setenv("ALEX_HOME", "")
+
+		dotAlex := filepath.Join(home, ".alex", "sessions")
+		now := time.Now()
+
+		// 1. Absent target ..._family-1.2 must not match -2 collision or -max longer-model staging dirs.
+		familySlug := "20261212-090909_alex_family-1.2"
+		familyWork := filepath.Join(home, ".realism-bench", "runs", "r-rain-window", familySlug, "workspace")
+		writeAlexSession(dotAlex, "--realism-bench--staging-r-rain-window-20261212-090909_alex_family-1-2-2-workspace", "sess-col", 999, 100, []string{"c1"})
+		writeAlexSession(dotAlex, "--realism-bench--staging-r-rain-window-20261212-090909_alex_family-1-2-max-workspace", "sess-fmax", 888, 100, []string{"m1"})
+		writeAlexSession(dotAlex, "20261212-090909_alex_family-1-2-2", "sess-leg-col", 777, 100, []string{"lc1"})
+
+		top, sub := findAlexSessionFiles(familyWork, now.Add(-time.Minute), now.Add(time.Minute))
+		if len(top) != 0 || len(sub) != 0 {
+			t.Fatalf("expected no session files for absent family-1.2, got top=%v sub=%v", top, sub)
+		}
+		if u := CollectUsage(TelemetryOpts{Harness: "alex", Model: "family-1.2", WorkDir: familyWork}, now.Add(-time.Minute), now.Add(time.Minute), false, vllmSnapshot{}, vllmSnapshot{}, nil); u != nil {
+			t.Fatalf("expected nil usage for absent family-1.2, got %+v", u)
+		}
+		if o := CollectOrchestration(TelemetryOpts{Harness: "alex", Model: "family-1.2", WorkDir: familyWork}, now.Add(-time.Minute), now.Add(time.Minute), 10.0, nil, "2.0", 1); o != nil && o.Source == "alex" {
+			t.Fatalf("expected non-alex orchestration for absent family-1.2, got %+v", o)
+		}
+
+		// 2. Absent target ..._gpt-5.1-codex must not match ..._gpt-5-1-codex-max neighbor.
+		codexSlug := "20261212-090909_alex_gpt-5.1-codex"
+		codexWork := filepath.Join(home, ".realism-bench", "runs", "r-rain-window", codexSlug, "workspace")
+		writeAlexSession(dotAlex, "--realism-bench--staging-r-rain-window-20261212-090909_alex_gpt-5-1-codex-max-workspace", "sess-cmax", 555, 55, []string{"x1"})
+		writeAlexSession(dotAlex, "20261212-090909_alex_gpt-5-1-codex-max", "sess-cmax-leg", 444, 44, []string{"x2"})
+
+		top, sub = findAlexSessionFiles(codexWork, now.Add(-time.Minute), now.Add(time.Minute))
+		if len(top) != 0 || len(sub) != 0 {
+			t.Fatalf("expected no session files for absent gpt-5.1-codex, got top=%v sub=%v", top, sub)
+		}
+
+		// 3. Genuinely legacy slug-only directory still matches when present.
+		writeAlexSession(dotAlex, "20261212-090909_alex_family-1-2", "sess-legacy", 321, 10, []string{"leg1"})
+		top, sub = findAlexSessionFiles(familyWork, now.Add(-time.Minute), now.Add(time.Minute))
+		if len(top) != 1 || len(sub) != 1 {
+			t.Fatalf("expected legacy slug-only dir to match family-1.2, got top=%v sub=%v", top, sub)
+		}
+	})
 }
 
 func TestQwenSessionTelemetryAndLocalEndpoint(t *testing.T) {

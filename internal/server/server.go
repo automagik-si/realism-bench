@@ -4146,10 +4146,10 @@ func (s *Server) pickRunScreenshotURL(b runstore.RunBundle, pubRunID string) str
 }
 
 func leaderboardModelKey(r LeaderboardRow) string {
-	m := strings.ToLower(strings.TrimSpace(r.Model))
-	if m == "" && r.Recipe != nil {
-		m = strings.ToLower(strings.TrimSpace(r.Recipe.Model))
+	if r.Recipe != nil && strings.TrimSpace(r.Recipe.Model) != "" {
+		return strings.ToLower(strings.TrimSpace(r.Recipe.Model))
 	}
+	m := strings.ToLower(strings.TrimSpace(r.Model))
 	if m == "" {
 		return strings.ToLower(strings.TrimSpace(r.SystemKey))
 	}

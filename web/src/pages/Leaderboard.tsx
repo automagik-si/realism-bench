@@ -125,6 +125,13 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
       .then((r) => r.json())
       .then((d: LeaderboardResponse) => {
         if (isCurrent()) {
+          const nextEngines = new Set(
+            (d?.rows || [])
+              .filter((r) => !r.is_reality)
+              .map((r) => (r.recipe?.engine || "").trim().toLowerCase())
+              .filter(Boolean),
+          );
+          setEngineFilter((cur) => (cur && !nextEngines.has(cur.toLowerCase()) ? "" : cur));
           setData(d);
         }
       })
@@ -160,6 +167,13 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
     return Array.from(set).sort();
   }, [rawRows]);
 
+  const effectiveEngineFilter = useMemo(() => {
+    if (!engineFilter) return "";
+    return availableEngines.some((eng) => eng.toLowerCase() === engineFilter.toLowerCase())
+      ? engineFilter
+      : "";
+  }, [engineFilter, availableEngines]);
+
   const colorByStack = useMemo(() => {
     const aiRows = rawRows.filter((r) => !r.is_reality);
     const providers = new Set(aiRows.map((r) => r.provider || "Other"));
@@ -169,8 +183,8 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
 
   const rows = useMemo(() => {
     const filtered = rawRows.filter((r) => {
-      if (engineFilter && !r.is_reality) {
-        if ((r.recipe?.engine || "").trim().toLowerCase() !== engineFilter.toLowerCase()) {
+      if (effectiveEngineFilter && !r.is_reality) {
+        if ((r.recipe?.engine || "").trim().toLowerCase() !== effectiveEngineFilter.toLowerCase()) {
           return false;
         }
       }
@@ -189,7 +203,7 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
       );
     });
     return sortRows(filtered, sortBy);
-  }, [rawRows, engineFilter, search, sortBy]);
+  }, [rawRows, effectiveEngineFilter, search, sortBy]);
 
   const isMultiScene = task === "";
   const scenesDenom = data?.scenes_total ?? 5;
@@ -227,7 +241,7 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
         </select>
 
         {availableEngines.length > 0 && (
-          <select className="select" value={engineFilter} onChange={(e) => setEngineFilter(e.target.value)}>
+          <select className="select" value={effectiveEngineFilter} onChange={(e) => setEngineFilter(e.target.value)}>
             <option value="">All Inference Engines</option>
             {availableEngines.map((eng) => (
               <option key={eng} value={eng}>

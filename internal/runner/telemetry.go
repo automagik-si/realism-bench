@@ -2553,6 +2553,55 @@ func findSessionFilesInBaseExact(base, workDir string, startedAt, endedAt time.T
 	return nil, nil
 }
 
+func dirEncodesTaskRunLeafLayout(dirName string, target sessionSearchTarget) bool {
+	if target.workLeaf == "" {
+		return false
+	}
+	normLeaf := dotNormalizeSessionSeg(target.workLeaf)
+	hasLeaf := strings.HasSuffix(dirName, "-"+target.workLeaf) ||
+		(normLeaf != "" && strings.HasSuffix(dirName, "-"+normLeaf))
+	if !hasLeaf {
+		return false
+	}
+	if strings.Contains(dirName, "-runs-") || strings.Contains(dirName, "-staging-") {
+		return true
+	}
+	if target.taskSlug != "" {
+		normTask := dotNormalizeSessionSeg(target.taskSlug)
+		if hasBoundedSessionToken(dirName, target.taskSlug) || (normTask != "" && hasBoundedSessionToken(dirName, normTask)) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchesFallbackSessionDir(dirName string, target sessionSearchTarget) bool {
+	if target.runSlug == "" {
+		return false
+	}
+	if dirEncodesTaskRunLeafLayout(dirName, target) {
+		return matchesExactTaskRunSuffixDir(dirName, target)
+	}
+	normRun := dotNormalizeSessionSeg(target.runSlug)
+	normLeaf := dotNormalizeSessionSeg(target.workLeaf)
+	for _, pair := range [][2]string{{target.runSlug, target.workLeaf}, {normRun, normLeaf}} {
+		r, l := pair[0], pair[1]
+		if r == "" {
+			continue
+		}
+		if dirName == r || strings.HasSuffix(dirName, "-"+r) || strings.HasSuffix(dirName, "_"+r) {
+			return true
+		}
+		if l != "" {
+			rl := r + "-" + l
+			if dirName == rl || strings.HasSuffix(dirName, "-"+rl) || strings.HasSuffix(dirName, "_"+rl) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func findSessionFilesInBaseFallback(base, workDir string, startedAt, endedAt time.Time) (topFiles []string, subagentFiles []string) {
 	if strings.TrimSpace(base) == "" || strings.TrimSpace(workDir) == "" {
 		return nil, nil
@@ -2561,13 +2610,12 @@ func findSessionFilesInBaseFallback(base, workDir string, startedAt, endedAt tim
 	if target.runSlug == "" {
 		return nil, nil
 	}
-	normRun := dotNormalizeSessionSeg(target.runSlug)
 	winStart := startedAt.Add(-10 * time.Second)
 	winEnd := endedAt.Add(30 * time.Second)
 
 	var fallbackDirs []string
 	for _, name := range listSessionSubdirs(base) {
-		if hasBoundedSessionToken(name, target.runSlug) || (normRun != "" && hasBoundedSessionToken(name, normRun)) {
+		if matchesFallbackSessionDir(name, target) {
 			fallbackDirs = append(fallbackDirs, filepath.Join(base, name))
 		}
 	}

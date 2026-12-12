@@ -722,3 +722,106 @@ func TestRecomputeMissingOrchestrationAndPatchPreservation(t *testing.T) {
 		t.Fatalf("standalone run must keep empty SuiteID after backfill, got %+v", standaloneReloaded.Meta.Orchestration)
 	}
 }
+
+func TestRecomputeAndSubmitPatchRejectLongerRunNeighbors(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("ALEX_SESSIONS_DIR", "")
+	t.Setenv("ALEX_HOME", "")
+
+	storeRoot := filepath.Join(home, ".realism-bench")
+	t.Setenv("REALISM_BENCH_HOME", storeRoot)
+	t.Setenv("LMARK_HOME", "")
+
+	store, err := runstore.Open(storeRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().UTC()
+	recPath := filepath.Join(t.TempDir(), "recipe.json")
+	if err := os.WriteFile(recPath, []byte(`{"id":"r/test","engine":"API","model":"gpt-5.1-codex"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer ts.Close()
+
+	for _, tc := range []struct {
+		name      string
+		model     string
+		neighbors []string
+	}{
+		{
+			name:      "collision -2 neighbor",
+			model:     "family-1.2",
+			neighbors: []string{"-2"},
+		},
+		{
+			name:      "longer -max model neighbor",
+			model:     "gpt-5.1-codex",
+			neighbors: []string{"-max"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runID, runDir, err := store.NewRunDir("r-rain-window", "alex", tc.model)
+			if err != nil {
+				t.Fatal(err)
+			}
+			normSlug := strings.ReplaceAll(filepath.Base(runDir), ".", "-")
+			for _, suf := range tc.neighbors {
+				sessDir := filepath.Join(home, ".alex", "sessions", "--realism-bench--staging-r-rain-window-"+normSlug+suf+"-workspace")
+				subDir := filepath.Join(sessDir, "neighbor")
+				if err := os.MkdirAll(subDir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(sessDir, "neighbor.jsonl"), []byte(
+					`{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","name":"task","arguments":{"tasks":[{"id":"n1"},{"id":"n2"}]}}]}}`+"\n",
+				), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				for _, wid := range []string{"n1", "n2"} {
+					if err := os.WriteFile(filepath.Join(subDir, wid+".jsonl"), []byte(
+						`{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","name":"write","arguments":{}}]}}`+"\n",
+					), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+
+			if err := store.SaveMeta(runDir, runstore.RunMeta{
+				ID:           runID,
+				Task:         "r-rain-window",
+				SuiteVersion: "2.0",
+				User:         "demo",
+				Harness:      "alex",
+				Model:        tc.model,
+				StartedAt:    now.Add(-time.Minute),
+				EndedAt:      now,
+				WallSeconds:  60,
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			bundle, err := store.Load(runID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if recomputeMissingOrchestration(store, &bundle) {
+				t.Fatalf("expected recomputeMissingOrchestration to ignore %s", tc.name)
+			}
+			if err := cmdSubmit([]string{runID, "--patch", "--recipe", recPath, "--cloud", ts.URL, "--token", "tok"}); err != nil {
+				t.Fatalf("cmdSubmit --patch --recipe failed: %v", err)
+			}
+			reloaded, err := store.Load(runID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if reloaded.Meta.Orchestration != nil {
+				t.Fatalf("expected nil Orchestration after reload, got %+v", reloaded.Meta.Orchestration)
+			}
+		})
+	}
+}

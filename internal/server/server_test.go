@@ -4236,3 +4236,90 @@ func TestLeaderboardDistinctModelsTieBreakAndEscapedScreenshots(t *testing.T) {
 		t.Fatalf("GET %s = %d %q, want 200 png-frame#1.png", shotURL, imgCode, string(imgBody))
 	}
 }
+
+func TestLeaderboardBestPerModelEffortMaxAuthoritativeRecipe(t *testing.T) {
+	st, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	allScenes := []string{"r-rain-window", "r-glass-counter", "r-wet-lot", "dusk-regatta", "last-call"}
+	rt := true
+	seed := func(task, model, effort string, rec *runstore.RecipeInfo, fps, wallS float64) {
+		t.Helper()
+		id, dir, err := st.NewRunDir(task, "alex", model)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.SaveMeta(dir, runstore.RunMeta{
+			ID:           id,
+			Task:         task,
+			SuiteVersion: "2.0",
+			User:         "tester",
+			Harness:      "alex",
+			Model:        model,
+			Effort:       effort,
+			WallSeconds:  wallS,
+			Recipe:       rec,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.SaveEval(dir, runstore.EvalReport{
+			RunID:        id,
+			Task:         task,
+			SuiteVersion: "2.0",
+			Passed:       true,
+			AvgFPS:       fps,
+			Realtime:     &rt,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	recCodex := &runstore.RecipeInfo{ID: "openai/codex", Engine: "API", Model: "gpt-5.1-codex"}
+	recCodexMax := &runstore.RecipeInfo{ID: "openai/codex-max", Engine: "API", Model: "gpt-5.1-codex-max"}
+	recStrata := &runstore.RecipeInfo{ID: "qwen4/strata", Engine: "Strata", Model: "Qwen/Qwen4-35B-A3B"}
+	recVLLM := &runstore.RecipeInfo{ID: "qwen4/vllm", Engine: "vLLM", Model: "Qwen/Qwen4-35B-A3B"}
+
+	for _, sc := range allScenes {
+		seed(sc, "gpt-5.1-codex", "max", recCodex, 60, 180)
+		seed(sc, "gpt-5.1-codex-max", "max", recCodexMax, 60, 200)
+		seed(sc, "Qwen/Qwen4-35B-A3B", "high", recStrata, 60, 180)
+		seed(sc, "Qwen/Qwen4-35B-A3B", "high", recVLLM, 45, 400)
+		// Non-recipe route aliases with matching effort suffix still deduplicate.
+		seed(sc, "claude-sonnet-5", "high", nil, 60, 220)
+		seed(sc, "claude-sonnet-5-high", "high", nil, 45, 420)
+	}
+
+	srv := server.New(server.Options{Store: st, ValidRunsOnly: false})
+	defer srv.Close()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	resp, err := http.Get(ts.URL + "/api/v1/leaderboard?suite=2.0&best_per_model=1&complete=1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var out struct {
+		Rows []server.LeaderboardRow `json:"rows"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Rows) != 4 {
+		t.Fatalf("got %d rows, want 4 (gpt-5.1-codex, gpt-5.1-codex-max, qwen4/strata, claude-sonnet-5): %+v", len(out.Rows), out.Rows)
+	}
+	models := map[string]int{}
+	for _, r := range out.Rows {
+		models[r.Model]++
+		if r.Model == "Qwen/Qwen4-35B-A3B" && (r.Recipe == nil || r.Recipe.ID != "qwen4/strata") {
+			t.Fatalf("expected winning stack qwen4/strata for Qwen4, got %+v", r.Recipe)
+		}
+	}
+	if models["gpt-5.1-codex"] != 1 || models["gpt-5.1-codex-max"] != 1 {
+		t.Fatalf("expected both gpt-5.1-codex and gpt-5.1-codex-max with Effort=max to survive, got %v", models)
+	}
+	if models["Qwen/Qwen4-35B-A3B"] != 1 || models["claude-sonnet-5"] != 1 {
+		t.Fatalf("expected same-model stacks and non-recipe effort suffix to deduplicate, got %v", models)
+	}
+}
