@@ -584,7 +584,7 @@ func recomputeMissingOrchestration(store *runstore.Store, bundle *runstore.RunBu
 	if strings.TrimSpace(bundle.Meta.Harness) == "" || bundle.Meta.StartedAt.IsZero() || bundle.Meta.EndedAt.IsZero() {
 		return false
 	}
-	suiteID := bundle.Meta.SuiteVersion
+	suiteID := ""
 	suiteConc := 0
 	var prevSuiteWall, prevTokPerSec float64
 	if prev := bundle.Meta.Orchestration; prev != nil {

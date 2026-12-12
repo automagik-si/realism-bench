@@ -385,6 +385,110 @@ func TestAlex050SessionDiscoveryPriorityAndDedup(t *testing.T) {
 			t.Fatalf("collectAlexSessionDirs = %v, want 2 deduplicated dirs", dirs)
 		}
 	})
+
+	t.Run("prefers exact scene+run across all roots and rejects other scene candidates", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("ALEX_HOME", "")
+
+		sharedSlug := "20261212-030000_alex_qwen4"
+		rainWorkDir := filepath.Join(home, ".realism-bench", "runs", "r-rain-window", sharedSlug, "workspace")
+
+		customSess := filepath.Join(t.TempDir(), "custom-sessions")
+		dotAlex := filepath.Join(home, ".alex", "sessions")
+		t.Setenv("ALEX_SESSIONS_DIR", customSess)
+
+		// Higher-priority root has only r-wet-lot with the same runSlug (both encoded and slug-only dir).
+		writeAlexSession(customSess, "--realism-bench-runs-r-wet-lot-"+sharedSlug+"-workspace", "r-wet-lot", 999, 99, []string{"w1"})
+		writeAlexSession(customSess, sharedSlug, "r-wet-lot", 888, 88, []string{"w2"})
+
+		// Lower-priority root has the exact r-rain-window session.
+		writeAlexSession(dotAlex, "--realism-bench-runs-r-rain-window-"+sharedSlug+"-workspace", "r-rain-window", 500, 50, []string{"r1", "r2"})
+
+		now := time.Now()
+		opts := TelemetryOpts{Harness: "alex", Model: "Qwen/Qwen4-35B-A3B", WorkDir: rainWorkDir}
+		o := CollectOrchestration(opts, now.Add(-time.Minute), now.Add(time.Minute), 10.0, nil, "2.0", 1)
+		if o == nil || o.SubagentsSpawned != 2 {
+			t.Fatalf("expected exact r-rain-window match from lower-priority root (2 subagents), got %+v", o)
+		}
+		u := CollectUsage(opts, now.Add(-time.Minute), now.Add(time.Minute), false, vllmSnapshot{}, vllmSnapshot{}, nil)
+		// parent (500+50) + 2*50 = 650
+		if u == nil || u.InputTokens != 650 {
+			t.Fatalf("expected r-rain-window usage (650 input), got %+v", u)
+		}
+
+		// When no root has r-rain-window, r-wet-lot candidates must still be rejected.
+		if err := os.RemoveAll(dotAlex); err != nil {
+			t.Fatal(err)
+		}
+		top, sub := findAlexSessionFiles(rainWorkDir, now.Add(-time.Minute), now.Add(time.Minute))
+		if len(top) != 0 || len(sub) != 0 {
+			t.Fatalf("expected other-scene candidates to be rejected, got top=%v sub=%v", top, sub)
+		}
+	})
+
+	t.Run("matches dot-normalized component-bounded task-run-workspace suffix across staging to runs publication", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("ALEX_SESSIONS_DIR", "")
+		t.Setenv("ALEX_HOME", "")
+
+		runSlug := "20261212-031500_alex_family-1.2"
+		workDir := filepath.Join(home, ".realism-bench", "runs", "r-rain-window", runSlug, "workspace")
+		dotAlex := filepath.Join(home, ".alex", "sessions")
+
+		// Recorded under .staging/ with dots normalized to dashes.
+		writeAlexSession(dotAlex, "--realism-bench--staging-r-rain-window-20261212-031500_alex_family-1-2-workspace", "sess", 400, 100, []string{"sub1"})
+		// Neighboring family-1.20 directory must not match component-bounded family-1.2.
+		writeAlexSession(dotAlex, "--realism-bench--staging-r-rain-window-20261212-031500_alex_family-1-20-workspace", "sess20", 777, 77, []string{"sub20a", "sub20b"})
+
+		now := time.Now()
+		top, sub := findAlexSessionFiles(workDir, now.Add(-time.Minute), now.Add(time.Minute))
+		if len(top) != 1 || len(sub) != 1 {
+			t.Fatalf("expected 1 parent and 1 worker for dotted slug, got top=%v sub=%v", top, sub)
+		}
+	})
+
+	t.Run("deduplicating lexically earlier parent alias preserves canonical parent sibling workers", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("ALEX_SESSIONS_DIR", "")
+		t.Setenv("ALEX_HOME", "")
+
+		runSlug := "20261212-032000_alex_qwen4"
+		workDir := filepath.Join(home, ".realism-bench", "runs", "r-rain-window", runSlug, "workspace")
+		sessDir := filepath.Join(home, ".alex", "sessions", "--realism-bench-runs-r-rain-window-"+runSlug+"-workspace")
+		realSubDir := filepath.Join(sessDir, "real-parent")
+		if err := os.MkdirAll(realSubDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		realParent := filepath.Join(sessDir, "real-parent.jsonl")
+		if err := os.WriteFile(realParent, []byte(
+			`{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","name":"task","arguments":{"tasks":[{"id":"w1"}]}}],"usage":{"input":100,"output":10}}}`+"\n",
+		), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		realWorker := filepath.Join(realSubDir, "w1.jsonl")
+		if err := os.WriteFile(realWorker, []byte(
+			`{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","name":"write","arguments":{}}],"usage":{"input":50,"output":5}}}`+"\n",
+		), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		aliasParent := filepath.Join(sessDir, "a-alias.jsonl")
+		if err := os.Symlink(realParent, aliasParent); err != nil {
+			t.Skipf("symlink not supported: %v", err)
+		}
+
+		now := time.Now()
+		top, sub := findAlexSessionFiles(workDir, now.Add(-time.Minute), now.Add(time.Minute))
+		if len(top) != 1 || len(sub) != 1 {
+			t.Fatalf("expected 1 deduplicated parent and 1 worker, got top=%v sub=%v", top, sub)
+		}
+		u := CollectUsage(TelemetryOpts{Harness: "alex", Model: "Qwen/Qwen4-35B-A3B", WorkDir: workDir}, now.Add(-time.Minute), now.Add(time.Minute), false, vllmSnapshot{}, vllmSnapshot{}, nil)
+		if u == nil || u.InputTokens != 150 {
+			t.Fatalf("expected parent+worker input 150, got %+v", u)
+		}
+	})
 }
 
 func TestQwenSessionTelemetryAndLocalEndpoint(t *testing.T) {

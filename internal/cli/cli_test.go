@@ -678,4 +678,47 @@ func TestRecomputeMissingOrchestrationAndPatchPreservation(t *testing.T) {
 	if afterPatch.Meta.Orchestration == nil || afterPatch.Meta.Orchestration.SubagentsSpawned != 99 || afterPatch.Meta.Recipe == nil || afterPatch.Meta.Recipe.ID != "r/test" {
 		t.Fatalf("cmdSubmit --patch failed to preserve orchestration alongside recipe: %+v", afterPatch.Meta)
 	}
+
+	// Standalone v2.0 run with nil Orchestration must backfill with empty SuiteID (never "2.0").
+	standaloneID, standaloneDir, err := store.NewRunDir("r-rain-window", "alex", "Qwen/Qwen4-35B-A3B")
+	if err != nil {
+		t.Fatal(err)
+	}
+	standaloneSlug := filepath.Base(standaloneDir)
+	standaloneSessDir := filepath.Join(home, ".alex", "sessions", "--realism-bench--staging-r-rain-window-"+standaloneSlug+"-workspace")
+	if err := os.MkdirAll(standaloneSessDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(standaloneSessDir, "standalone.jsonl"), []byte(
+		`{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","name":"task","arguments":{"tasks":[{"id":"w1"}]}}]}}`+"\n",
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveMeta(standaloneDir, runstore.RunMeta{
+		ID:           standaloneID,
+		Task:         "r-rain-window",
+		SuiteVersion: "2.0",
+		User:         "demo",
+		Harness:      "alex",
+		Model:        "Qwen/Qwen4-35B-A3B",
+		StartedAt:    now.Add(-time.Minute),
+		EndedAt:      now,
+		WallSeconds:  60,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	standaloneBundle, err := store.Load(standaloneID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !recomputeMissingOrchestration(store, &standaloneBundle) {
+		t.Fatal("expected recomputeMissingOrchestration to backfill standalone v2.0 run")
+	}
+	standaloneReloaded, err := store.Load(standaloneID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if standaloneReloaded.Meta.Orchestration == nil || standaloneReloaded.Meta.Orchestration.SuiteID != "" {
+		t.Fatalf("standalone run must keep empty SuiteID after backfill, got %+v", standaloneReloaded.Meta.Orchestration)
+	}
 }

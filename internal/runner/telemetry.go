@@ -2209,8 +2209,15 @@ func collectAlexCandidateDirs(dirs []string) []string {
 // subagent JSONL files across $ALEX_SESSIONS_DIR, $ALEX_HOME/sessions, ~/.alex/sessions, and
 // legacy ~/.alex-harness/sessions in priority order during [startedAt, endedAt].
 func findAlexSessionFiles(workDir string, startedAt, endedAt time.Time) (topFiles []string, subagentFiles []string) {
-	for _, base := range collectAlexSessionDirs() {
-		top, sub := findSessionFilesInBase(base, workDir, startedAt, endedAt)
+	dirs := collectAlexSessionDirs()
+	for _, base := range dirs {
+		top, sub := findSessionFilesInBaseExact(base, workDir, startedAt, endedAt)
+		if len(top) > 0 || len(sub) > 0 {
+			return top, sub
+		}
+	}
+	for _, base := range dirs {
+		top, sub := findSessionFilesInBaseFallback(base, workDir, startedAt, endedAt)
 		if len(top) > 0 || len(sub) > 0 {
 			return top, sub
 		}
@@ -2232,86 +2239,349 @@ func findOmpSessionFiles(profile, workDir string, startedAt, endedAt time.Time) 
 	return findSessionFilesInBase(base, workDir, startedAt, endedAt)
 }
 
-func findSessionFilesInBase(base, workDir string, startedAt, endedAt time.Time) (topFiles []string, subagentFiles []string) {
-	if strings.TrimSpace(base) == "" || strings.TrimSpace(workDir) == "" {
-		return nil, nil
-	}
-	// Session roots encode paths relative to $HOME with leading "-" (e.g. "-.realism-bench-runs-<task>-<slug>-workspace"
-	// or alex 0.5.0 "--realism-bench--staging-<task>-<slug>-workspace").
-	// Match "<task>-<slug>" so parallel panes launched in the same second never collide across scenes.
+type sessionSearchTarget struct {
+	cleanWork  string
+	workLeaf   string
+	runSlug    string
+	taskSlug   string
+	encoded    string
+	encodedDot string
+	relEnc     string
+	relEncDot  string
+	rawSuffix  string
+	normSuffix string
+}
+
+func isValidSessionPathSeg(s string) bool {
+	return s != "" && s != "." && s != ".." && s != string(filepath.Separator)
+}
+
+func dotNormalizeSessionSeg(s string) string {
+	return strings.ReplaceAll(s, ".", "-")
+}
+
+func buildSessionSearchTarget(workDir string) sessionSearchTarget {
 	cleanWork := filepath.Clean(workDir)
+	workLeaf := filepath.Base(cleanWork)
+	if !isValidSessionPathSeg(workLeaf) {
+		workLeaf = ""
+	}
 	runDir := filepath.Dir(cleanWork)
 	runSlug := filepath.Base(runDir)
-	taskSlug := filepath.Base(filepath.Dir(runDir))
+	if !isValidSessionPathSeg(runSlug) {
+		runSlug = ""
+	}
+	taskParent := filepath.Dir(runDir)
+	taskSlug := ""
+	if taskParent != runDir {
+		if cand := filepath.Base(taskParent); isValidSessionPathSeg(cand) {
+			taskSlug = cand
+		}
+	}
 	encoded := encodeSessionDir(cleanWork)
-
-	var candidates []string
-	if taskSlug != "" && taskSlug != "." && taskSlug != string(filepath.Separator) &&
-		runSlug != "" && runSlug != "." && runSlug != string(filepath.Separator) {
-		taskAndRun := taskSlug + "-" + runSlug
-		candidates, _ = filepath.Glob(filepath.Join(base, "*"+taskAndRun+"*", "*.jsonl"))
+	var relEnc string
+	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+		if rel, rerr := filepath.Rel(filepath.Clean(home), cleanWork); rerr == nil && rel != "" && rel != "." && !strings.HasPrefix(rel, "..") {
+			relEnc = strings.ReplaceAll(filepath.ToSlash(rel), "/", "-")
+		}
 	}
-	if len(candidates) == 0 && encoded != "" {
-		candidates, _ = filepath.Glob(filepath.Join(base, "*"+encoded+"*", "*.jsonl"))
-		if len(candidates) == 0 {
-			if dotDash := strings.ReplaceAll(encoded, ".", "-"); dotDash != encoded {
-				candidates, _ = filepath.Glob(filepath.Join(base, "*"+dotDash+"*", "*.jsonl"))
+	var rawSuffix, normSuffix string
+	if taskSlug != "" && runSlug != "" && workLeaf != "" {
+		rawSuffix = taskSlug + "-" + runSlug + "-" + workLeaf
+		normSuffix = dotNormalizeSessionSeg(taskSlug) + "-" + dotNormalizeSessionSeg(runSlug) + "-" + dotNormalizeSessionSeg(workLeaf)
+	}
+	return sessionSearchTarget{
+		cleanWork:  cleanWork,
+		workLeaf:   workLeaf,
+		runSlug:    runSlug,
+		taskSlug:   taskSlug,
+		encoded:    encoded,
+		encodedDot: dotNormalizeSessionSeg(encoded),
+		relEnc:     relEnc,
+		relEncDot:  dotNormalizeSessionSeg(relEnc),
+		rawSuffix:  rawSuffix,
+		normSuffix: normSuffix,
+	}
+}
+
+func listSessionSubdirs(base string) []string {
+	entries, err := os.ReadDir(base)
+	if err != nil {
+		return nil
+	}
+	var dirs []string
+	for _, e := range entries {
+		name := e.Name()
+		if !e.IsDir() {
+			if st, serr := os.Stat(filepath.Join(base, name)); serr != nil || !st.IsDir() {
+				continue
+			}
+		}
+		dirs = append(dirs, name)
+	}
+	sort.Strings(dirs)
+	return dirs
+}
+
+func matchesExactSessionPathDir(dirName string, target sessionSearchTarget) bool {
+	for _, cand := range []string{target.encoded, target.encodedDot, target.relEnc, target.relEncDot} {
+		if cand != "" && (dirName == cand || dirName == "-"+cand) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchesExactTaskRunSuffixDir(dirName string, target sessionSearchTarget) bool {
+	for _, suf := range []string{target.rawSuffix, target.normSuffix} {
+		if suf != "" && (dirName == suf || strings.HasSuffix(dirName, "-"+suf)) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasBoundedSessionToken(haystack, token string) bool {
+	if haystack == "" || token == "" {
+		return false
+	}
+	isDelim := func(b byte) bool {
+		return b == '-' || b == '_' || b == '/'
+	}
+	offset := 0
+	for {
+		idx := strings.Index(haystack[offset:], token)
+		if idx < 0 {
+			return false
+		}
+		start := offset + idx
+		end := start + len(token)
+		leftOK := start == 0 || isDelim(haystack[start-1])
+		rightOK := end == len(haystack) || isDelim(haystack[end])
+		if leftOK && rightOK {
+			return true
+		}
+		offset = start + 1
+	}
+}
+
+func knownBenchmarkTaskIDs() []string {
+	seen := map[string]bool{}
+	var ids []string
+	for _, suite := range []string{tasks.SuiteVersionV1, tasks.SuiteVersionV2} {
+		list, err := tasks.ListForSuite(suite)
+		if err != nil {
+			continue
+		}
+		for _, t := range list {
+			if t.ID != "" && !seen[t.ID] {
+				seen[t.ID] = true
+				ids = append(ids, t.ID)
 			}
 		}
 	}
-	if len(candidates) == 0 {
-		if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
-			if rel, rerr := filepath.Rel(filepath.Clean(home), cleanWork); rerr == nil && rel != "" && rel != "." && !strings.HasPrefix(rel, "..") {
-				relEnc := strings.ReplaceAll(filepath.ToSlash(rel), "/", "-")
-				relEnc = strings.ReplaceAll(relEnc, ".", "-")
-				candidates, _ = filepath.Glob(filepath.Join(base, "*-"+relEnc+"*", "*.jsonl"))
+	sort.Strings(ids)
+	return ids
+}
+
+func candidateIdentifiesOtherScene(dirName, fp string, target sessionSearchTarget) bool {
+	if target.taskSlug == "" {
+		return false
+	}
+	normTask := dotNormalizeSessionSeg(target.taskSlug)
+	normRun := dotNormalizeSessionSeg(target.runSlug)
+	normLeaf := dotNormalizeSessionSeg(target.workLeaf)
+
+	// 1. If dirName encodes <otherTask>/<run>/<workLeaf>, reject unless it matches target's task.
+	if target.runSlug != "" && target.workLeaf != "" {
+		for _, pair := range [][2]string{{target.runSlug, target.workLeaf}, {normRun, normLeaf}} {
+			r, l := pair[0], pair[1]
+			if r == "" || l == "" {
+				continue
+			}
+			tail := r + "-" + l
+			if (dirName == tail || strings.HasSuffix(dirName, "-"+tail)) && !matchesExactTaskRunSuffixDir(dirName, target) {
+				return true
 			}
 		}
 	}
-	if len(candidates) == 0 && runSlug != "" && runSlug != "." && runSlug != string(filepath.Separator) {
-		candidates, _ = filepath.Glob(filepath.Join(base, "*"+runSlug+"*", "*.jsonl"))
+
+	// 2. If dirName encodes -runs-<otherTask>-<run> or -staging-<otherTask>-<run>, reject when <otherTask> differs.
+	for _, r := range []string{target.runSlug, normRun} {
+		if r == "" {
+			continue
+		}
+		if rIdx := strings.LastIndex(dirName, "-"+r); rIdx > 0 {
+			beforeRun := dirName[:rIdx]
+			for _, marker := range []string{"-runs-", "-staging-"} {
+				if mIdx := strings.LastIndex(beforeRun, marker); mIdx >= 0 {
+					otherTask := beforeRun[mIdx+len(marker):]
+					if otherTask != "" && otherTask != target.taskSlug && otherTask != normTask {
+						return true
+					}
+				}
+			}
+		}
 	}
 
-	winStart := startedAt.Add(-10 * time.Second)
-	winEnd := endedAt.Add(30 * time.Second)
+	// 3. Reject if dirName or JSONL filename explicitly carries a different known scene/task ID.
+	fileBase := strings.TrimSuffix(filepath.Base(fp), ".jsonl")
+	stripRun := func(s string) string {
+		if target.runSlug != "" {
+			s = strings.ReplaceAll(s, target.runSlug, "")
+		}
+		if normRun != "" && normRun != target.runSlug {
+			s = strings.ReplaceAll(s, normRun, "")
+		}
+		return s
+	}
+	strippedDir := stripRun(dirName)
+	strippedFile := stripRun(fileBase)
+	for _, knownID := range knownBenchmarkTaskIDs() {
+		normKnown := dotNormalizeSessionSeg(knownID)
+		if knownID == target.taskSlug || normKnown == normTask {
+			continue
+		}
+		if hasBoundedSessionToken(strippedDir, knownID) || hasBoundedSessionToken(strippedDir, normKnown) ||
+			hasBoundedSessionToken(strippedFile, knownID) || hasBoundedSessionToken(strippedFile, normKnown) {
+			return true
+		}
+	}
+	return false
+}
+
+func collectSessionFilesFromDirs(dirs []string, target sessionSearchTarget, winStart, winEnd time.Time) (topFiles []string, subagentFiles []string) {
 	seenTop := map[string]bool{}
-	seenSub := map[string]bool{}
-	for _, fp := range candidates {
-		st, err := os.Stat(fp)
-		if err != nil || st.IsDir() || st.ModTime().Before(winStart) || st.ModTime().After(winEnd) {
-			continue
+	seenSubDir := map[string]bool{}
+	var subDirs []string
+	addSubDir := func(d string) {
+		if d == "" {
+			return
 		}
-		canonTop := canonicalizePath(fp)
-		if canonTop == "" {
-			canonTop = filepath.Clean(fp)
+		clean := filepath.Clean(d)
+		if !seenSubDir[clean] {
+			seenSubDir[clean] = true
+			subDirs = append(subDirs, clean)
 		}
-		if seenTop[canonTop] {
-			continue
-		}
-		seenTop[canonTop] = true
-		topFiles = append(topFiles, fp)
-		// Subagent logs live inside a sibling directory matching the session filename stem.
-		subDir := strings.TrimSuffix(fp, ".jsonl")
-		if subMatches, err := filepath.Glob(filepath.Join(subDir, "*.jsonl")); err == nil {
-			for _, sf := range subMatches {
-				if filepath.Base(sf) == "changes.jsonl" {
-					continue
-				}
-				canonSub := canonicalizePath(sf)
-				if canonSub == "" {
-					canonSub = filepath.Clean(sf)
-				}
-				if seenSub[canonSub] {
-					continue
-				}
-				seenSub[canonSub] = true
-				subagentFiles = append(subagentFiles, sf)
+	}
+
+	for _, dir := range dirs {
+		matches, _ := filepath.Glob(filepath.Join(dir, "*.jsonl"))
+		sort.Strings(matches)
+		dirName := filepath.Base(dir)
+		for _, fp := range matches {
+			if candidateIdentifiesOtherScene(dirName, fp, target) {
+				continue
 			}
+			st, err := os.Stat(fp)
+			if err != nil || st.IsDir() || st.ModTime().Before(winStart) || st.ModTime().After(winEnd) {
+				continue
+			}
+			canonTop := canonicalizePath(fp)
+			if canonTop == "" {
+				canonTop = filepath.Clean(fp)
+			}
+			if candidateIdentifiesOtherScene(filepath.Base(filepath.Dir(canonTop)), canonTop, target) {
+				continue
+			}
+			// Collect sibling subagent directories from both the canonical/real parent path and the
+			// observed path before parent deduplication skips aliases, so a lexically earlier alias
+			// never hides workers located beside the real parent JSONL.
+			addSubDir(strings.TrimSuffix(canonTop, ".jsonl"))
+			addSubDir(strings.TrimSuffix(fp, ".jsonl"))
+
+			if seenTop[canonTop] {
+				continue
+			}
+			seenTop[canonTop] = true
+			topFiles = append(topFiles, canonTop)
+		}
+	}
+
+	seenSub := map[string]bool{}
+	for _, subDir := range subDirs {
+		subMatches, err := filepath.Glob(filepath.Join(subDir, "*.jsonl"))
+		if err != nil {
+			continue
+		}
+		for _, sf := range subMatches {
+			if filepath.Base(sf) == "changes.jsonl" {
+				continue
+			}
+			canonSub := canonicalizePath(sf)
+			if canonSub == "" {
+				canonSub = filepath.Clean(sf)
+			}
+			if seenSub[canonSub] {
+				continue
+			}
+			seenSub[canonSub] = true
+			subagentFiles = append(subagentFiles, canonSub)
 		}
 	}
 	sort.Strings(topFiles)
 	sort.Strings(subagentFiles)
 	return topFiles, subagentFiles
+}
+
+func findSessionFilesInBaseExact(base, workDir string, startedAt, endedAt time.Time) (topFiles []string, subagentFiles []string) {
+	if strings.TrimSpace(base) == "" || strings.TrimSpace(workDir) == "" {
+		return nil, nil
+	}
+	target := buildSessionSearchTarget(workDir)
+	winStart := startedAt.Add(-10 * time.Second)
+	winEnd := endedAt.Add(30 * time.Second)
+
+	subdirs := listSessionSubdirs(base)
+	var exactPathDirs, exactSuffixDirs []string
+	for _, name := range subdirs {
+		full := filepath.Join(base, name)
+		if matchesExactSessionPathDir(name, target) {
+			exactPathDirs = append(exactPathDirs, full)
+		} else if matchesExactTaskRunSuffixDir(name, target) {
+			exactSuffixDirs = append(exactSuffixDirs, full)
+		}
+	}
+	if len(exactPathDirs) > 0 {
+		if top, sub := collectSessionFilesFromDirs(exactPathDirs, target, winStart, winEnd); len(top) > 0 || len(sub) > 0 {
+			return top, sub
+		}
+	}
+	if len(exactSuffixDirs) > 0 {
+		return collectSessionFilesFromDirs(exactSuffixDirs, target, winStart, winEnd)
+	}
+	return nil, nil
+}
+
+func findSessionFilesInBaseFallback(base, workDir string, startedAt, endedAt time.Time) (topFiles []string, subagentFiles []string) {
+	if strings.TrimSpace(base) == "" || strings.TrimSpace(workDir) == "" {
+		return nil, nil
+	}
+	target := buildSessionSearchTarget(workDir)
+	if target.runSlug == "" {
+		return nil, nil
+	}
+	normRun := dotNormalizeSessionSeg(target.runSlug)
+	winStart := startedAt.Add(-10 * time.Second)
+	winEnd := endedAt.Add(30 * time.Second)
+
+	var fallbackDirs []string
+	for _, name := range listSessionSubdirs(base) {
+		if hasBoundedSessionToken(name, target.runSlug) || (normRun != "" && hasBoundedSessionToken(name, normRun)) {
+			fallbackDirs = append(fallbackDirs, filepath.Join(base, name))
+		}
+	}
+	if len(fallbackDirs) == 0 {
+		return nil, nil
+	}
+	return collectSessionFilesFromDirs(fallbackDirs, target, winStart, winEnd)
+}
+
+func findSessionFilesInBase(base, workDir string, startedAt, endedAt time.Time) (topFiles []string, subagentFiles []string) {
+	if top, sub := findSessionFilesInBaseExact(base, workDir, startedAt, endedAt); len(top) > 0 || len(sub) > 0 {
+		return top, sub
+	}
+	return findSessionFilesInBaseFallback(base, workDir, startedAt, endedAt)
 }
 
 // parseAlexSessionUsage reads alex-harness session JSONL files (parent + subagents) for workDir.

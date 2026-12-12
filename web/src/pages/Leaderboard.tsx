@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { AnalyticsCharts } from "../components/AnalyticsCharts";
 import type { LeaderboardResponse, LeaderboardRow, TaskItem } from "../types";
 import {
@@ -90,6 +90,7 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
   const [data, setData] = useState<LeaderboardResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [copiedKey, setCopiedKey] = useState("");
+  const leaderboardReqSeqRef = useRef(0);
 
   function copyRecipeForAgent(key: string, text: string) {
     if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -109,17 +110,42 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
   }, []);
 
   useEffect(() => {
+    const reqSeq = ++leaderboardReqSeqRef.current;
+    const controller = new AbortController();
+    let cancelled = false;
+    const isCurrent = () => !cancelled && reqSeq === leaderboardReqSeqRef.current;
+
     setLoading(true);
     const params = new URLSearchParams();
     params.set("suite", "2.0");
     if (task) params.set("task", task);
     if (!allStacks) params.set("best_per_model", "1");
     if (!includeIncomplete) params.set("complete", "1");
-    fetch(`/api/v1/leaderboard?${params.toString()}`)
+    fetch(`/api/v1/leaderboard?${params.toString()}`, { signal: controller.signal })
       .then((r) => r.json())
-      .then((d: LeaderboardResponse) => setData(d))
-      .catch(() => setData(null))
-      .finally(() => setLoading(false));
+      .then((d: LeaderboardResponse) => {
+        if (isCurrent()) {
+          setData(d);
+        }
+      })
+      .catch((err) => {
+        if (err instanceof DOMException && err.name === "AbortError") {
+          return;
+        }
+        if (isCurrent()) {
+          setData(null);
+        }
+      })
+      .finally(() => {
+        if (isCurrent()) {
+          setLoading(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
   }, [task, allStacks, includeIncomplete]);
 
   const rawRows = data?.rows || [];

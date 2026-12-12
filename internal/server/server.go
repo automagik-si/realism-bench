@@ -15,6 +15,7 @@ import (
 	"math"
 	mrand "math/rand/v2"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -2344,7 +2345,10 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 		if rows[i].AvgJudgeScore != rows[j].AvgJudgeScore {
 			return rows[i].AvgJudgeScore > rows[j].AvgJudgeScore
 		}
-		return rows[i].AvgWallS < rows[j].AvgWallS
+		if rows[i].AvgWallS != rows[j].AvgWallS {
+			return rows[i].AvgWallS < rows[j].AvgWallS
+		}
+		return rows[i].SystemKey < rows[j].SystemKey
 	})
 	if bestPerModel {
 		seenModels := make(map[string]bool, len(rows))
@@ -4131,7 +4135,11 @@ func (s *Server) pickRunScreenshotURL(b runstore.RunBundle, pubRunID string) str
 	addList(b.Eval.Screenshots)
 	for _, rel := range ordered {
 		if s.hasValidRunImage(b, rel) {
-			return "/media/" + pubRunID + "/" + rel
+			segs := strings.Split(pubRunID+"/"+rel, "/")
+			for i, seg := range segs {
+				segs[i] = url.PathEscape(seg)
+			}
+			return "/media/" + strings.Join(segs, "/")
 		}
 	}
 	return ""
@@ -4139,18 +4147,15 @@ func (s *Server) pickRunScreenshotURL(b runstore.RunBundle, pubRunID string) str
 
 func leaderboardModelKey(r LeaderboardRow) string {
 	m := strings.ToLower(strings.TrimSpace(r.Model))
+	if m == "" && r.Recipe != nil {
+		m = strings.ToLower(strings.TrimSpace(r.Recipe.Model))
+	}
 	if m == "" {
 		return strings.ToLower(strings.TrimSpace(r.SystemKey))
 	}
 	eff := strings.ToLower(strings.TrimSpace(r.Effort))
 	if eff != "" && strings.HasSuffix(m, "-"+eff) && len(m) > len(eff)+1 {
 		m = strings.TrimSuffix(m, "-"+eff)
-	}
-	for _, suf := range []string{"-minimal", "-low", "-medium", "-high", "-xhigh", "-max", "-ultra"} {
-		if len(m) > len(suf) && strings.HasSuffix(m, suf) {
-			m = strings.TrimSuffix(m, suf)
-			break
-		}
 	}
 	return m
 }

@@ -4122,3 +4122,117 @@ func TestLeaderboardBestPerModelCompleteAndScreenshots(t *testing.T) {
 		t.Fatalf("best_per_model=1: got %d rows, want 5 (Reality + 4 distinct models): %+v", len(bestAll), bestAll)
 	}
 }
+
+func TestLeaderboardDistinctModelsTieBreakAndEscapedScreenshots(t *testing.T) {
+	st, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	allScenes := []string{"r-rain-window", "r-glass-counter", "r-wet-lot", "dusk-regatta", "last-call"}
+	rt := true
+	seed := func(task, model, effort string, rec *runstore.RecipeInfo, shotName string) {
+		t.Helper()
+		id, dir, err := st.NewRunDir(task, "alex", model)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.SaveMeta(dir, runstore.RunMeta{
+			ID:           id,
+			Task:         task,
+			SuiteVersion: "2.0",
+			User:         "tester",
+			Harness:      "alex",
+			Model:        model,
+			Effort:       effort,
+			WallSeconds:  180,
+			Recipe:       rec,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		ev := runstore.EvalReport{
+			RunID:        id,
+			Task:         task,
+			SuiteVersion: "2.0",
+			Passed:       true,
+			AvgFPS:       60,
+			Realtime:     &rt,
+		}
+		if shotName != "" {
+			if err := os.WriteFile(filepath.Join(dir, "screenshots", shotName), []byte("png-"+shotName), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			ev.CheckpointShots = []string{"screenshots/" + shotName}
+		}
+		if err := st.SaveEval(dir, ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Distinct model IDs gpt-5.1-codex and gpt-5.1-codex-max with empty effort must both survive best_per_model=1.
+	recCodex := &runstore.RecipeInfo{ID: "openai/codex", Engine: "API", Model: "gpt-5.1-codex"}
+	recCodexMax := &runstore.RecipeInfo{ID: "openai/codex-max", Engine: "API", Model: "gpt-5.1-codex-max"}
+	// Tied recipes for the same model must sort deterministically by SystemKey ascending.
+	recTiedA := &runstore.RecipeInfo{ID: "qwen4/alpha-stack", Engine: "Strata", Model: "Qwen/Qwen4-35B-A3B"}
+	recTiedB := &runstore.RecipeInfo{ID: "qwen4/zeta-stack", Engine: "vLLM", Model: "Qwen/Qwen4-35B-A3B"}
+
+	for i, sc := range allScenes {
+		shot := ""
+		if i == 0 {
+			shot = "frame#1.png"
+		}
+		seed(sc, "gpt-5.1-codex", "", recCodex, shot)
+		seed(sc, "gpt-5.1-codex-max", "", recCodexMax, "")
+		seed(sc, "Qwen/Qwen4-35B-A3B", "high", recTiedA, "")
+		seed(sc, "Qwen/Qwen4-35B-A3B", "high", recTiedB, "")
+	}
+
+	srv := server.New(server.Options{Store: st, ValidRunsOnly: false})
+	defer srv.Close()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// Repeated requests must return deterministic winner qwen4/alpha-stack (never flip to zeta-stack).
+	var shotURL string
+	for iter := 0; iter < 20; iter++ {
+		resp, err := http.Get(ts.URL + "/api/v1/leaderboard?suite=2.0&best_per_model=1&complete=1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out struct {
+			Rows []server.LeaderboardRow `json:"rows"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			resp.Body.Close()
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if len(out.Rows) != 3 {
+			t.Fatalf("iter %d: got %d rows, want 3 (gpt-5.1-codex, gpt-5.1-codex-max, Qwen4): %+v", iter, len(out.Rows), out.Rows)
+		}
+		models := map[string]bool{}
+		var qwenRecipe string
+		for _, r := range out.Rows {
+			models[r.Model] = true
+			if r.Model == "Qwen/Qwen4-35B-A3B" && r.Recipe != nil {
+				qwenRecipe = r.Recipe.ID
+			}
+			if r.Model == "gpt-5.1-codex" && len(r.SceneScores) > 0 {
+				shotURL = r.SceneScores[0].ScreenshotURL
+			}
+		}
+		if !models["gpt-5.1-codex"] || !models["gpt-5.1-codex-max"] {
+			t.Fatalf("expected both gpt-5.1-codex and gpt-5.1-codex-max to survive best_per_model=1, got %v", models)
+		}
+		if qwenRecipe != "qwen4/alpha-stack" {
+			t.Fatalf("iter %d: tied winner = %q, want deterministic qwen4/alpha-stack", iter, qwenRecipe)
+		}
+	}
+
+	if !strings.HasSuffix(shotURL, "/screenshots/frame%231.png") {
+		t.Fatalf("expected escaped screenshot URL ending in frame%%231.png, got %q", shotURL)
+	}
+	imgCode, imgBody := httpDo(t, http.MethodGet, ts.URL+shotURL, "")
+	if imgCode != http.StatusOK || string(imgBody) != "png-frame#1.png" {
+		t.Fatalf("GET %s = %d %q, want 200 png-frame#1.png", shotURL, imgCode, string(imgBody))
+	}
+}
