@@ -1047,6 +1047,7 @@ type SceneScore struct {
 	JudgeModel           string  `json:"judge_model,omitempty"`
 	Runs                 int     `json:"runs"`
 	RunID                string  `json:"run_id,omitempty"`
+	ScreenshotURL        string  `json:"screenshot_url,omitempty"`
 	FailureReason        string  `json:"failure_reason,omitempty"`
 }
 
@@ -1332,6 +1333,7 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 	modelFilter := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("model")))
 	realtimeOnly := r.URL.Query().Get("realtime") == "1" || r.URL.Query().Get("realtime") == "true"
 	completeOnly := r.URL.Query().Get("complete") == "1" || r.URL.Query().Get("complete") == "true"
+	bestPerModel := r.URL.Query().Get("best_per_model") == "1" || r.URL.Query().Get("best_per_model") == "true"
 
 	allRuns, err := s.opts.Store.List(taskFilter)
 	if err != nil {
@@ -2041,6 +2043,7 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 						sceneV2 = true
 					}
 					ss.RunID = runstore.PublicRunID(sa.bestRun.Meta)
+					ss.ScreenshotURL = s.pickRunScreenshotURL(*sa.bestRun, ss.RunID)
 					ss.Evaluated = sa.bestRun.Eval != nil
 					ss.WallS = sa.bestRun.Meta.WallSeconds
 					if ss.WallS > 0 {
@@ -2243,7 +2246,7 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 			computeRealismScore(&r)
 		}
 
-		if completeOnly && (r.ScenesTotal == 0 || r.ScenesCompleted < r.ScenesTotal) {
+		if completeOnly && (r.ScenesTotal == 0 || r.ScenesCompleted < r.ScenesTotal || r.ScenesPassed < r.ScenesTotal) {
 			continue
 		}
 		rows = append(rows, r)
@@ -2343,6 +2346,23 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 		}
 		return rows[i].AvgWallS < rows[j].AvgWallS
 	})
+	if bestPerModel {
+		seenModels := make(map[string]bool, len(rows))
+		deduped := make([]LeaderboardRow, 0, len(rows))
+		for _, row := range rows {
+			if row.IsReality {
+				deduped = append(deduped, row)
+				continue
+			}
+			mk := leaderboardModelKey(row)
+			if seenModels[mk] {
+				continue
+			}
+			seenModels[mk] = true
+			deduped = append(deduped, row)
+		}
+		rows = deduped
+	}
 	rank := 0
 	for i := range rows {
 		if rows[i].IsReality {
@@ -4051,6 +4071,88 @@ func (s *Server) hasValidRunVideo(b runstore.RunBundle, videoRel string) bool {
 	}
 	_ = f.Close()
 	return st.Size() > 0
+}
+
+func isAllowedImageAsset(assetRel string) bool {
+	if !isAllowedPublicMediaAsset(assetRel) {
+		return false
+	}
+	segs := strings.Split(assetRel, "/")
+	return len(segs) == 2 && (segs[0] == "screenshots" || segs[0] == "offrail")
+}
+
+func (s *Server) hasValidRunImage(b runstore.RunBundle, imageRel string) bool {
+	if !isAllowedImageAsset(imageRel) || s.opts.Store == nil {
+		return false
+	}
+	relRunDir, err := s.relRunDir(b.Dir)
+	if err != nil {
+		return false
+	}
+	f, err := openMediaNoFollow(s.opts.Store.RunsDir(), relRunDir, imageRel)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || !st.Mode().IsRegular() {
+		return false
+	}
+	return st.Size() > 0
+}
+
+func (s *Server) pickRunScreenshotURL(b runstore.RunBundle, pubRunID string) string {
+	if b.Eval == nil || pubRunID == "" {
+		return ""
+	}
+	var ordered []string
+	seen := map[string]bool{}
+	addList := func(list []string) {
+		if len(list) == 0 {
+			return
+		}
+		// Prefer the middle checkpoint frame first (representative mid-scene shot), then fall back to 0..N.
+		mid := len(list) / 2
+		candidates := make([]string, 0, len(list))
+		candidates = append(candidates, list[mid])
+		for i, rel := range list {
+			if i != mid {
+				candidates = append(candidates, rel)
+			}
+		}
+		for _, rel := range candidates {
+			if rel != "" && !seen[rel] {
+				seen[rel] = true
+				ordered = append(ordered, rel)
+			}
+		}
+	}
+	addList(b.Eval.CheckpointShots)
+	addList(b.Eval.Screenshots)
+	for _, rel := range ordered {
+		if s.hasValidRunImage(b, rel) {
+			return "/media/" + pubRunID + "/" + rel
+		}
+	}
+	return ""
+}
+
+func leaderboardModelKey(r LeaderboardRow) string {
+	m := strings.ToLower(strings.TrimSpace(r.Model))
+	if m == "" {
+		return strings.ToLower(strings.TrimSpace(r.SystemKey))
+	}
+	eff := strings.ToLower(strings.TrimSpace(r.Effort))
+	if eff != "" && strings.HasSuffix(m, "-"+eff) && len(m) > len(eff)+1 {
+		m = strings.TrimSuffix(m, "-"+eff)
+	}
+	for _, suf := range []string{"-minimal", "-low", "-medium", "-high", "-xhigh", "-max", "-ultra"} {
+		if len(m) > len(suf) && strings.HasSuffix(m, suf) {
+			m = strings.TrimSuffix(m, suf)
+			break
+		}
+	}
+	return m
 }
 
 func (s *Server) hasValidRealTakeVideo(rt runstore.RealTake) bool {

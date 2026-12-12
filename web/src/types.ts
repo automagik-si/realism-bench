@@ -313,6 +313,7 @@ export interface SceneScore {
   judge_model?: string;
   runs: number;
   run_id?: string;
+  screenshot_url?: string;
   failure_reason?: string;
 }
 

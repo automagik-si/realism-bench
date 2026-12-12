@@ -564,8 +564,61 @@ func cmdEval(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	if bundle, lerr := store.Load(runID); lerr == nil {
+		_ = recomputeMissingOrchestration(store, &bundle)
+	}
 	printEvalSummary(ev)
 	return nil
+}
+
+// recomputeMissingOrchestration backfills harness-sourced OrchestrationInfo onto a local run's
+// meta.json when it is absent or workspace-only (e.g. runs executed prior to alex 0.5.0 session
+// discovery), preserving existing suite metadata and leaving already-populated orchestration intact.
+func recomputeMissingOrchestration(store *runstore.Store, bundle *runstore.RunBundle) bool {
+	if store == nil || bundle == nil || bundle.Dir == "" {
+		return false
+	}
+	if prev := bundle.Meta.Orchestration; prev != nil && prev.Source != "" && prev.Source != "workspace" {
+		return false
+	}
+	if strings.TrimSpace(bundle.Meta.Harness) == "" || bundle.Meta.StartedAt.IsZero() || bundle.Meta.EndedAt.IsZero() {
+		return false
+	}
+	suiteID := bundle.Meta.SuiteVersion
+	suiteConc := 0
+	var prevSuiteWall, prevTokPerSec float64
+	if prev := bundle.Meta.Orchestration; prev != nil {
+		if prev.SuiteID != "" {
+			suiteID = prev.SuiteID
+		}
+		suiteConc = prev.SuiteConcurrency
+		prevSuiteWall = prev.SuiteWallSeconds
+		prevTokPerSec = prev.EffectiveTokPerSec
+	}
+	orch := runner.CollectOrchestration(
+		runner.TelemetryOpts{
+			Harness: bundle.Meta.Harness,
+			Model:   bundle.Meta.Model,
+			WorkDir: filepath.Join(bundle.Dir, "workspace"),
+		},
+		bundle.Meta.StartedAt,
+		bundle.Meta.EndedAt,
+		bundle.Meta.WallSeconds,
+		bundle.Meta.Usage,
+		suiteID,
+		suiteConc,
+	)
+	if orch == nil || orch.Source == "" || orch.Source == "workspace" {
+		return false
+	}
+	if prevSuiteWall > 0 && orch.SuiteWallSeconds == 0 {
+		orch.SuiteWallSeconds = prevSuiteWall
+	}
+	if prevTokPerSec > 0 && orch.EffectiveTokPerSec == 0 {
+		orch.EffectiveTokPerSec = prevTokPerSec
+	}
+	bundle.Meta.Orchestration = orch
+	return store.SaveMeta(bundle.Dir, bundle.Meta) == nil
 }
 
 // stdinIsTTY reports whether stdin is an interactive terminal. Tests replace it.
@@ -900,6 +953,7 @@ func cmdSubmit(args []string) error {
 		}
 	}
 	if *patchOnly {
+		_ = recomputeMissingOrchestration(store, &bundle)
 		if resolvedRecipe != nil {
 			if err := store.SaveMeta(bundle.Dir, bundle.Meta); err != nil {
 				return fmt.Errorf("save local meta with recipe: %w", err)

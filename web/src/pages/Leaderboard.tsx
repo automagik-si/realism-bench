@@ -56,12 +56,36 @@ function sortRows(rows: LeaderboardRow[], sortBy: SortKey): LeaderboardRow[] {
   });
 }
 
+function SceneThumbImg({
+  src,
+  alt,
+  fallback,
+}: {
+  src: string;
+  alt: string;
+  fallback: React.ReactNode;
+}) {
+  const [broken, setBroken] = useState(false);
+  if (broken) return <>{fallback}</>;
+  return (
+    <img
+      className="scene-thumb-img"
+      src={src}
+      alt={alt}
+      loading="lazy"
+      decoding="async"
+      onError={() => setBroken(true)}
+    />
+  );
+}
+
 export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
   const [tasks, setTasks] = useState<TaskItem[]>([]);
   const [task, setTask] = useState("");
   const [engineFilter, setEngineFilter] = useState("");
   const [sortBy, setSortBy] = useState<SortKey>("score");
-  const [completeOnly, setCompleteOnly] = useState(false);
+  const [allStacks, setAllStacks] = useState(false);
+  const [includeIncomplete, setIncludeIncomplete] = useState(false);
   const [search, setSearch] = useState("");
   const [data, setData] = useState<LeaderboardResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -89,13 +113,14 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
     const params = new URLSearchParams();
     params.set("suite", "2.0");
     if (task) params.set("task", task);
-    if (completeOnly && task === "") params.set("complete", "1");
+    if (!allStacks) params.set("best_per_model", "1");
+    if (!includeIncomplete) params.set("complete", "1");
     fetch(`/api/v1/leaderboard?${params.toString()}`)
       .then((r) => r.json())
       .then((d: LeaderboardResponse) => setData(d))
       .catch(() => setData(null))
       .finally(() => setLoading(false));
-  }, [task, completeOnly]);
+  }, [task, allStacks, includeIncomplete]);
 
   const rawRows = data?.rows || [];
 
@@ -144,6 +169,10 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
   const scenesDenom = data?.scenes_total ?? 5;
   const hasAnyRecipe = rows.some((r) => Boolean(r.recipe));
   const hasAnyJudge = rows.some((r) => (r.avg_judge_score ?? 0) > 0);
+  const hasAnyScreenshots = rows.some(
+    (r) => !r.is_reality && (r.scene_scores || []).some((sc) => Boolean(sc.screenshot_url)),
+  );
+  const hasAnyAIRows = rows.some((r) => !r.is_reality);
 
   return (
     <div>
@@ -197,15 +226,25 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
           onChange={(e) => setSearch(e.target.value)}
         />
 
-        {isMultiScene && (
-          <button
-            className={`toggle-pill ${completeOnly ? "active" : ""}`}
-            onClick={() => setCompleteOnly((v) => !v)}
-          >
-            <span>{completeOnly ? "✓" : "○"}</span>
-            <span>Full 5/5 Runs Only</span>
-          </button>
-        )}
+        <button
+          type="button"
+          className={`toggle-pill ${allStacks ? "active" : ""}`}
+          onClick={() => setAllStacks((v) => !v)}
+          title="Reveal every inference stack and recipe instead of only the top run per model"
+        >
+          <span>{allStacks ? "✓" : "○"}</span>
+          <span>All stacks/recipes</span>
+        </button>
+
+        <button
+          type="button"
+          className={`toggle-pill ${includeIncomplete ? "active" : ""}`}
+          onClick={() => setIncludeIncomplete((v) => !v)}
+          title="Include partial (<5/5) or non-passing runs"
+        >
+          <span>{includeIncomplete ? "✓" : "○"}</span>
+          <span>Include incomplete</span>
+        </button>
       </div>
 
       {!loading && rows.length > 0 && (
@@ -218,6 +257,16 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
         ) : rows.length === 0 ? (
           <div className="empty-state">
             <div>No Suite v2.0 runs match this filter yet.</div>
+            {!includeIncomplete && (
+              <button
+                type="button"
+                className="btn"
+                style={{ marginTop: 12 }}
+                onClick={() => setIncludeIncomplete(true)}
+              >
+                Include incomplete runs
+              </button>
+            )}
           </div>
         ) : (
           <div className="table-wrap">
@@ -229,7 +278,8 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
                   {hasAnyRecipe && <th>Inference Stack</th>}
                   <th>Score</th>
                   {hasAnyJudge && <th>Visual Rubric</th>}
-                  {isMultiScene && <th>Scenes</th>}
+                  {isMultiScene && <th>{hasAnyScreenshots ? "Scenes & Previews" : "Scenes"}</th>}
+                  {!isMultiScene && hasAnyScreenshots && <th>Preview</th>}
                   <th>Human Rating</th>
                   <th>Time · Power</th>
                   <th>Teamwork</th>
@@ -375,58 +425,146 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
 
                       {isMultiScene && (
                         <td className="coverage-cell">
-                          <div className="scene-chips">
-                            {(r.scene_scores || []).map((sc) => {
-                              const cls = r.is_reality
-                                ? "reality"
-                                : !sc.completed
+                          {hasAnyScreenshots && !r.is_reality ? (
+                            <div className="scene-strip">
+                              {(r.scene_scores || []).map((sc) => {
+                                const cls = !sc.completed
                                   ? "missing"
                                   : !sc.evaluated
                                     ? "pending"
                                     : sc.passed
                                       ? "done"
                                       : "fail";
-                              const tipParts = [sceneFriendlyName(sc.id)];
-                              if (sc.completed) {
-                                tipParts.push(`${sc.score.toLocaleString()} pts`);
-                                if ((sc.judge_score ?? 0) > 0) tipParts.push(`Rubric ${sc.judge_score!.toFixed(1)}/100`);
-                                if (sc.avg_fps) tipParts.push(`${Math.round(sc.avg_fps)} fps`);
-                                if (sc.wall_s) tipParts.push(formatMinutes(sc.wall_s));
-                                if (!r.is_reality) {
+                                const tipParts = [sceneFriendlyName(sc.id)];
+                                if (sc.completed) {
+                                  tipParts.push(`${sc.score.toLocaleString()} pts`);
+                                  if ((sc.judge_score ?? 0) > 0) tipParts.push(`Rubric ${sc.judge_score!.toFixed(1)}/100`);
+                                  if (sc.avg_fps) tipParts.push(`${Math.round(sc.avg_fps)} fps`);
+                                  if (sc.wall_s) tipParts.push(formatMinutes(sc.wall_s));
                                   if (!sc.evaluated) tipParts.push("Pending evaluation");
                                   else if (!sc.passed) tipParts.push(sc.failure_reason ? `Failed: ${sc.failure_reason}` : "Failed checks");
+                                } else {
+                                  tipParts.push("not tested yet");
                                 }
-                              } else {
-                                tipParts.push("not tested yet");
-                              }
-                              return (
-                                <button
-                                  key={sc.id}
-                                  type="button"
-                                  className={`scene-chip ${cls}`}
-                                  title={tipParts.join(" · ")}
-                                  onClick={() => {
-                                    if (r.is_reality) return;
-                                    if (sc.completed && sc.run_id) {
-                                      onOpenRun(sc.run_id);
-                                    } else {
-                                      setTask(sc.id);
-                                    }
-                                  }}
-                                >
-                                  <span>{sceneFriendlyShort(sc.id, sc.label)}</span>
-                                  {!r.is_reality && (sc.judge_score ?? 0) > 0 && (
-                                    <span className="scene-chip-pts">{Math.round(sc.judge_score!)}</span>
-                                  )}
-                                </button>
-                              );
-                            })}
-                          </div>
+                                const fallback = (
+                                  <span className="scene-thumb-placeholder">
+                                    {sc.completed ? (sc.passed ? "✓" : "✕") : "—"}
+                                  </span>
+                                );
+                                return (
+                                  <button
+                                    key={sc.id}
+                                    type="button"
+                                    className={`scene-thumb-card ${cls}`}
+                                    title={tipParts.join(" · ")}
+                                    onClick={() => {
+                                      if (sc.completed && sc.run_id) {
+                                        onOpenRun(sc.run_id);
+                                      } else {
+                                        setTask(sc.id);
+                                      }
+                                    }}
+                                  >
+                                    <span className="scene-thumb-frame">
+                                      {sc.screenshot_url ? (
+                                        <SceneThumbImg
+                                          src={sc.screenshot_url}
+                                          alt={`${friendlyModelName(r.model, r.effort)} — ${sceneFriendlyName(sc.id)}`}
+                                          fallback={fallback}
+                                        />
+                                      ) : (
+                                        fallback
+                                      )}
+                                    </span>
+                                    <span className="scene-thumb-foot">
+                                      <span>{sceneFriendlyShort(sc.id, sc.label)}</span>
+                                      {(sc.judge_score ?? 0) > 0 && (
+                                        <span className="scene-chip-pts">{Math.round(sc.judge_score!)}</span>
+                                      )}
+                                    </span>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          ) : (
+                            <div className="scene-chips">
+                              {(r.scene_scores || []).map((sc) => {
+                                const cls = r.is_reality
+                                  ? "reality"
+                                  : !sc.completed
+                                    ? "missing"
+                                    : !sc.evaluated
+                                      ? "pending"
+                                      : sc.passed
+                                        ? "done"
+                                        : "fail";
+                                const tipParts = [sceneFriendlyName(sc.id)];
+                                if (sc.completed) {
+                                  tipParts.push(`${sc.score.toLocaleString()} pts`);
+                                  if ((sc.judge_score ?? 0) > 0) tipParts.push(`Rubric ${sc.judge_score!.toFixed(1)}/100`);
+                                  if (sc.avg_fps) tipParts.push(`${Math.round(sc.avg_fps)} fps`);
+                                  if (sc.wall_s) tipParts.push(formatMinutes(sc.wall_s));
+                                  if (!r.is_reality) {
+                                    if (!sc.evaluated) tipParts.push("Pending evaluation");
+                                    else if (!sc.passed) tipParts.push(sc.failure_reason ? `Failed: ${sc.failure_reason}` : "Failed checks");
+                                  }
+                                } else {
+                                  tipParts.push("not tested yet");
+                                }
+                                return (
+                                  <button
+                                    key={sc.id}
+                                    type="button"
+                                    className={`scene-chip ${cls}`}
+                                    title={tipParts.join(" · ")}
+                                    onClick={() => {
+                                      if (r.is_reality) return;
+                                      if (sc.completed && sc.run_id) {
+                                        onOpenRun(sc.run_id);
+                                      } else {
+                                        setTask(sc.id);
+                                      }
+                                    }}
+                                  >
+                                    <span>{sceneFriendlyShort(sc.id, sc.label)}</span>
+                                    {!r.is_reality && (sc.judge_score ?? 0) > 0 && (
+                                      <span className="scene-chip-pts">{Math.round(sc.judge_score!)}</span>
+                                    )}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          )}
                           {!r.is_reality && scTotal > 0 && (
                             <div className="muted" style={{ marginTop: 4 }}>
                               {scPassed} passed · {scDone}/{scTotal} completed
                             </div>
                           )}
+                        </td>
+                      )}
+
+                      {!isMultiScene && hasAnyScreenshots && (
+                        <td>
+                          {(() => {
+                            const sc = (r.scene_scores || [])[0];
+                            if (r.is_reality || !sc?.screenshot_url) {
+                              return <span className="muted">—</span>;
+                            }
+                            return (
+                              <button
+                                type="button"
+                                className="single-scene-thumb"
+                                title={`Open ${friendlyModelName(r.model, r.effort)} — ${sceneFriendlyName(sc.id)}`}
+                                onClick={() => sc.run_id && onOpenRun(sc.run_id)}
+                              >
+                                <SceneThumbImg
+                                  src={sc.screenshot_url}
+                                  alt={`${friendlyModelName(r.model, r.effort)} — ${sceneFriendlyName(sc.id)}`}
+                                  fallback={<span className="scene-thumb-placeholder">—</span>}
+                                />
+                              </button>
+                            );
+                          })()}
                         </td>
                       )}
 
@@ -508,6 +646,19 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
                 })}
               </tbody>
             </table>
+          </div>
+        )}
+        {!loading && rows.length > 0 && !hasAnyAIRows && !includeIncomplete && (
+          <div className="empty-state" style={{ padding: "18px 24px", borderTop: "1px solid var(--border)" }}>
+            <div className="muted">No complete 5/5 passing AI runs match this filter yet.</div>
+            <button
+              type="button"
+              className="btn"
+              style={{ marginTop: 10 }}
+              onClick={() => setIncludeIncomplete(true)}
+            >
+              Include incomplete runs
+            </button>
           </div>
         )}
       </div>

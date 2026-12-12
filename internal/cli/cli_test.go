@@ -569,3 +569,113 @@ func TestBuildServeOptionsValidRunsOnly(t *testing.T) {
 		t.Fatalf("local view mode must set EnableLive=true, got %+v", viewOpts)
 	}
 }
+
+func TestRecomputeMissingOrchestrationAndPatchPreservation(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("ALEX_SESSIONS_DIR", "")
+	t.Setenv("ALEX_HOME", "")
+
+	storeRoot := filepath.Join(home, ".realism-bench")
+	t.Setenv("REALISM_BENCH_HOME", storeRoot)
+	t.Setenv("LMARK_HOME", "")
+
+	store, err := runstore.Open(storeRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().UTC()
+	runID, runDir, err := store.NewRunDir("r-rain-window", "alex", "Qwen/Qwen4-35B-A3B")
+	if err != nil {
+		t.Fatal(err)
+	}
+	slug := filepath.Base(runDir)
+	sessDir := filepath.Join(home, ".alex", "sessions", "--realism-bench--staging-r-rain-window-"+slug+"-workspace")
+	subDir := filepath.Join(sessDir, "alex-050")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sessDir, "alex-050.jsonl"), []byte(
+		`{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","name":"task","arguments":{"tasks":[{"id":"a"},{"id":"b"}]}}]}}`+"\n",
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subDir, "a.jsonl"), []byte(
+		`{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","name":"write","arguments":{}}]}}`+"\n",
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	meta := runstore.RunMeta{
+		ID:           runID,
+		Task:         "r-rain-window",
+		SuiteVersion: "2.0",
+		User:         "demo",
+		Harness:      "alex",
+		Model:        "Qwen/Qwen4-35B-A3B",
+		StartedAt:    now.Add(-time.Minute),
+		EndedAt:      now,
+		WallSeconds:  60,
+		Orchestration: &runstore.OrchestrationInfo{
+			SuiteID:          "suite-1",
+			SuiteConcurrency: 5,
+			SuiteWallSeconds: 120,
+			Source:           "workspace",
+		},
+	}
+	if err := store.SaveMeta(runDir, meta); err != nil {
+		t.Fatal(err)
+	}
+
+	bundle, err := store.Load(runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !recomputeMissingOrchestration(store, &bundle) {
+		t.Fatal("expected recomputeMissingOrchestration to recover alex 0.5.0 orchestration")
+	}
+	reloaded, err := store.Load(runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.Meta.Orchestration == nil || reloaded.Meta.Orchestration.Source != "alex" ||
+		reloaded.Meta.Orchestration.SubagentsSpawned != 2 || reloaded.Meta.Orchestration.MaxParallelSubagents != 2 ||
+		reloaded.Meta.Orchestration.SuiteID != "suite-1" || reloaded.Meta.Orchestration.SuiteWallSeconds != 120 {
+		t.Fatalf("unexpected recomputed orchestration: %+v", reloaded.Meta.Orchestration)
+	}
+
+	// Subsequent call must preserve existing harness orchestration without overwriting.
+	reloaded.Meta.Orchestration.SubagentsSpawned = 99
+	if err := store.SaveMeta(runDir, reloaded.Meta); err != nil {
+		t.Fatal(err)
+	}
+	reloaded2, _ := store.Load(runID)
+	if recomputeMissingOrchestration(store, &reloaded2) {
+		t.Fatal("expected recomputeMissingOrchestration to preserve existing harness orchestration")
+	}
+	if reloaded2.Meta.Orchestration.SubagentsSpawned != 99 {
+		t.Fatalf("existing orchestration overwritten: %+v", reloaded2.Meta.Orchestration)
+	}
+
+	// cmdSubmit --patch --recipe preserves local Orchestration in meta.json.
+	recPath := filepath.Join(t.TempDir(), "recipe.json")
+	if err := os.WriteFile(recPath, []byte(`{"id":"r/test","engine":"vLLM","model":"Qwen/Qwen4-35B-A3B"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer ts.Close()
+	if err := cmdSubmit([]string{runID, "--patch", "--recipe", recPath, "--cloud", ts.URL, "--token", "tok"}); err != nil {
+		t.Fatalf("cmdSubmit --patch --recipe failed: %v", err)
+	}
+	afterPatch, err := store.Load(runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterPatch.Meta.Orchestration == nil || afterPatch.Meta.Orchestration.SubagentsSpawned != 99 || afterPatch.Meta.Recipe == nil || afterPatch.Meta.Recipe.ID != "r/test" {
+		t.Fatalf("cmdSubmit --patch failed to preserve orchestration alongside recipe: %+v", afterPatch.Meta)
+	}
+}

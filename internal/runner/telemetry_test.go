@@ -219,6 +219,8 @@ func TestParseOrchestrationAllHarnessesAndModules(t *testing.T) {
 func TestAlexHarnessSessionTelemetry(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("ALEX_SESSIONS_DIR", "")
+	t.Setenv("ALEX_HOME", "")
 	workDir := filepath.Join(home, ".realism-bench", "runs", "r-rain-window", "alex-run-1", "workspace")
 	sessDir := filepath.Join(home, ".alex-harness", "sessions", "-.realism-bench-runs-r-rain-window-alex-run-1-workspace")
 	subDir := filepath.Join(sessDir, "alex-1")
@@ -248,6 +250,141 @@ func TestAlexHarnessSessionTelemetry(t *testing.T) {
 	if o == nil || o.Source != "alex" || o.SubagentsSpawned != 3 || o.MaxParallelSubagents != 3 || o.ParallelToolBatches != 1 || o.ToolCallsTotal != 2 {
 		t.Fatalf("unexpected alex orchestration: %+v", o)
 	}
+}
+
+func TestAlex050SessionDiscoveryPriorityAndDedup(t *testing.T) {
+	writeAlexSession := func(base, encodedDir, stem string, parentInput, subInput int64, subagents []string) {
+		t.Helper()
+		sessDir := filepath.Join(base, encodedDir)
+		subDir := filepath.Join(sessDir, stem)
+		if err := os.MkdirAll(subDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		var taskObjs []string
+		for _, id := range subagents {
+			taskObjs = append(taskObjs, fmt.Sprintf(`{"id":%q,"objective":"build"}`, id))
+		}
+		parentBody := fmt.Sprintf(
+			`{"type":"session_meta","cwd":"/work","role":"orchestrator"}`+"\n"+
+				`{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","name":"task","arguments":{"tasks":[%s]}}],"usage":{"input":%d,"cacheRead":200,"cacheWrite":50,"output":100,"reasoningTokens":40,"cost":{"total":0.015}}}}`+"\n"+
+				`{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","name":"bash","arguments":{}},{"type":"toolCall","name":"view_image","arguments":{}}]}}`+"\n"+
+				`{"type":"run_summary","status":"completed"}`+"\n",
+			strings.Join(taskObjs, ","), parentInput,
+		)
+		if err := os.WriteFile(filepath.Join(sessDir, stem+".jsonl"), []byte(parentBody), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		for _, id := range subagents {
+			subBody := fmt.Sprintf(
+				`{"type":"session_meta","role":"worker"}`+"\n"+
+					`{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","name":"write","arguments":{"path":"src/modules/mod.js"}}],"usage":{"input":%d,"cacheRead":50,"output":30,"reasoningTokens":10,"cost":{"total":0.005}}}}`+"\n",
+				subInput,
+			)
+			if err := os.WriteFile(filepath.Join(subDir, id+".jsonl"), []byte(subBody), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	t.Run("unified ~/.alex/sessions staging layout parses usage and orchestration", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("ALEX_SESSIONS_DIR", "")
+		t.Setenv("ALEX_HOME", "")
+
+		// Simulate run published to runs/ while alex 0.5.0 session dir was encoded from .staging/
+		workDir := filepath.Join(home, ".realism-bench", "runs", "r-rain-window", "20261212-014711_alex_qwen4", "workspace")
+		writeAlexSession(
+			filepath.Join(home, ".alex", "sessions"),
+			"--realism-bench--staging-r-rain-window-20261212-014711_alex_qwen4-workspace",
+			"r-rain-window_20261212-014711_alex_qwen4",
+			1000, 300, []string{"glass-rain", "neon-sign", "exterior-lot", "optics-post"},
+		)
+
+		now := time.Now()
+		opts := TelemetryOpts{Harness: "alex", Model: "Qwen/Qwen4-35B-A3B", WorkDir: workDir}
+		u := CollectUsage(opts, now.Add(-time.Minute), now.Add(time.Minute), false, vllmSnapshot{}, vllmSnapshot{}, nil)
+		// input = (1000+50) + 4*300 = 2250; cacheRead = 200 + 4*50 = 400; output = 100 + 4*30 = 220; reasoning = 40 + 4*10 = 80
+		if u == nil || u.InputTokens != 2250 || u.CachedInputTokens != 400 || u.OutputTokens != 220 || u.ReasoningTokens != 80 {
+			t.Fatalf("unexpected alex 0.5.0 usage: %+v", u)
+		}
+		o := CollectOrchestration(opts, now.Add(-time.Minute), now.Add(time.Minute), 10.0, u, "2.0", 5)
+		// tool_calls_total: 1 task + 2 parent tools + 4 subagent writes = 7; batches: 1 task batch + 1 parallel bash+view_image = 2
+		if o == nil || o.Source != "alex" || o.SubagentsSpawned != 4 || o.MaxParallelSubagents != 4 || o.ParallelToolBatches != 2 || o.ToolCallsTotal != 7 {
+			t.Fatalf("unexpected alex 0.5.0 orchestration: %+v", o)
+		}
+	})
+
+	t.Run("priority order ALEX_SESSIONS_DIR > ALEX_HOME/sessions > ~/.alex/sessions > ~/.alex-harness/sessions", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		workDir := filepath.Join(home, ".realism-bench", "runs", "r-wet-lot", "alex-prio-1", "workspace")
+		enc := "--realism-bench-runs-r-wet-lot-alex-prio-1-workspace"
+
+		customSess := filepath.Join(t.TempDir(), "custom-sessions")
+		alexHome := filepath.Join(t.TempDir(), "alex-home")
+		dotAlex := filepath.Join(home, ".alex", "sessions")
+		legacy := filepath.Join(home, ".alex-harness", "sessions")
+
+		writeAlexSession(legacy, enc, "s-legacy", 100, 10, []string{"a"})
+		writeAlexSession(dotAlex, enc, "s-dot-alex", 200, 20, []string{"a", "b"})
+		writeAlexSession(filepath.Join(alexHome, "sessions"), enc, "s-alex-home", 300, 30, []string{"a", "b", "c"})
+		writeAlexSession(customSess, enc, "s-custom", 400, 40, []string{"a", "b", "c", "d"})
+
+		now := time.Now()
+		opts := TelemetryOpts{Harness: "alex", Model: "Qwen/Qwen4-35B-A3B", WorkDir: workDir}
+
+		// 1. $ALEX_SESSIONS_DIR wins over all others
+		t.Setenv("ALEX_SESSIONS_DIR", customSess)
+		t.Setenv("ALEX_HOME", alexHome)
+		o := CollectOrchestration(opts, now.Add(-time.Minute), now.Add(time.Minute), 10.0, nil, "2.0", 1)
+		if o == nil || o.SubagentsSpawned != 4 {
+			t.Fatalf("expected ALEX_SESSIONS_DIR (4 subagents), got %+v", o)
+		}
+
+		// 2. Empty/non-matching $ALEX_SESSIONS_DIR falls through to $ALEX_HOME/sessions
+		t.Setenv("ALEX_SESSIONS_DIR", t.TempDir())
+		o = CollectOrchestration(opts, now.Add(-time.Minute), now.Add(time.Minute), 10.0, nil, "2.0", 1)
+		if o == nil || o.SubagentsSpawned != 3 {
+			t.Fatalf("expected ALEX_HOME/sessions (3 subagents), got %+v", o)
+		}
+
+		// 3. Unset $ALEX_HOME falls through to ~/.alex/sessions before legacy ~/.alex-harness/sessions
+		t.Setenv("ALEX_HOME", "")
+		o = CollectOrchestration(opts, now.Add(-time.Minute), now.Add(time.Minute), 10.0, nil, "2.0", 1)
+		if o == nil || o.SubagentsSpawned != 2 {
+			t.Fatalf("expected ~/.alex/sessions (2 subagents), got %+v", o)
+		}
+	})
+
+	t.Run("dedupes symlinked and duplicate session base paths", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		dotAlex := filepath.Join(home, ".alex", "sessions")
+		if err := os.MkdirAll(dotAlex, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		linkDir := filepath.Join(t.TempDir(), "sessions-link")
+		if err := os.Symlink(dotAlex, linkDir); err != nil {
+			t.Skipf("symlink not supported: %v", err)
+		}
+		alexHome := filepath.Join(t.TempDir(), "alex-home")
+		if err := os.MkdirAll(alexHome, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(dotAlex, filepath.Join(alexHome, "sessions")); err != nil {
+			t.Fatal(err)
+		}
+
+		t.Setenv("ALEX_SESSIONS_DIR", linkDir)
+		t.Setenv("ALEX_HOME", alexHome)
+
+		dirs := collectAlexSessionDirs()
+		// linkDir, alexHome/sessions, and dotAlex all resolve to dotAlex -> only 1 entry plus legacy ~/.alex-harness/sessions
+		if len(dirs) != 2 {
+			t.Fatalf("collectAlexSessionDirs = %v, want 2 deduplicated dirs", dirs)
+		}
+	})
 }
 
 func TestQwenSessionTelemetryAndLocalEndpoint(t *testing.T) {

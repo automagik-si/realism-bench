@@ -1872,3 +1872,107 @@ tbody tr.reality-row {
   font-size: 13px;
   line-height: 1.55;
 }
+
+/* --- Visual Printscreen Strip per Leaderboard Row --- */
+.scene-strip {
+  display: flex;
+  flex-wrap: nowrap;
+  gap: 5px;
+}
+
+.scene-thumb-card {
+  display: flex;
+  flex-direction: column;
+  width: 58px;
+  padding: 0;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--muted);
+  overflow: hidden;
+  cursor: pointer;
+  transition: transform 0.12s ease, border-color 0.12s ease, box-shadow 0.12s ease;
+  text-align: center;
+}
+
+.scene-thumb-card:hover {
+  transform: translateY(-1px);
+  border-color: var(--border-hi);
+  color: var(--text);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.25);
+}
+
+.scene-thumb-card.done {
+  border-color: rgba(52, 211, 153, 0.45);
+}
+.scene-thumb-card.done:hover {
+  border-color: var(--good);
+}
+
+.scene-thumb-card.fail {
+  border-color: rgba(248, 113, 113, 0.45);
+}
+
+.scene-thumb-frame {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  background: #0b0f17;
+  overflow: hidden;
+}
+
+.scene-thumb-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.scene-thumb-placeholder {
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--muted);
+  opacity: 0.7;
+}
+
+.scene-thumb-foot {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  padding: 2px 3px;
+  font-family: var(--mono);
+  font-size: 10px;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+
+.scene-thumb-card.done .scene-thumb-foot {
+  background: var(--good-dim);
+  color: var(--good);
+}
+
+.scene-thumb-card.fail .scene-thumb-foot {
+  background: var(--bad-dim);
+  color: var(--bad);
+}
+
+.single-scene-thumb {
+  display: block;
+  width: 96px;
+  aspect-ratio: 16 / 9;
+  padding: 0;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: #0b0f17;
+  overflow: hidden;
+  cursor: pointer;
+  transition: transform 0.12s ease, border-color 0.12s ease;
+}
+
+.single-scene-thumb:hover {
+  transform: translateY(-1px);
+  border-color: var(--accent);
+}

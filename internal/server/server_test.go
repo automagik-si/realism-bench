@@ -3960,3 +3960,165 @@ func TestJudgeRejectsProviderQualifiedDefaultLeaf(t *testing.T) {
 		t.Fatalf("concrete judge with default in its name: status=%d body=%s", code, resp)
 	}
 }
+
+func TestLeaderboardBestPerModelCompleteAndScreenshots(t *testing.T) {
+	st, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	allScenes := []string{"r-rain-window", "r-glass-counter", "r-wet-lot", "dusk-regatta", "last-call"}
+	rt := true
+	seedV2 := func(task, model, effort string, rec *runstore.RecipeInfo, fps float64, wallS float64, passed bool, writeShots bool) string {
+		t.Helper()
+		id, dir, err := st.NewRunDir(task, "alex", model)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.SaveMeta(dir, runstore.RunMeta{
+			ID:           id,
+			Task:         task,
+			SuiteVersion: "2.0",
+			User:         "tester",
+			Harness:      "alex",
+			Model:        model,
+			Effort:       effort,
+			WallSeconds:  wallS,
+			Recipe:       rec,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		ev := runstore.EvalReport{
+			RunID:        id,
+			Task:         task,
+			SuiteVersion: "2.0",
+			Passed:       passed,
+			AvgFPS:       fps,
+			Realtime:     &rt,
+		}
+		if writeShots {
+			for _, name := range []string{"cp_0.png", "cp_1.png", "cp_2.png"} {
+				p := filepath.Join(dir, "screenshots", name)
+				if err := os.WriteFile(p, []byte("png-"+name), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				ev.CheckpointShots = append(ev.CheckpointShots, "screenshots/"+name)
+				ev.Screenshots = append(ev.Screenshots, "screenshots/"+name)
+			}
+		}
+		if err := st.SaveEval(dir, ev); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+
+	// Model A (Qwen/Qwen4-35B-A3B):
+	// - Stack 1 (strata): 5/5 passing, fast (higher score) + screenshots on r-rain-window
+	// - Stack 2 (vllm): 5/5 passing, slower (lower score)
+	// - Stack 3 (ollama): partial 2/5 passing
+	recStrata := &runstore.RecipeInfo{ID: "qwen4/strata-fp8", Engine: "Strata", Model: "Qwen/Qwen4-35B-A3B"}
+	recVLLM := &runstore.RecipeInfo{ID: "qwen4/vllm-fp8", Engine: "vLLM", Model: "Qwen/Qwen4-35B-A3B"}
+	recOllama := &runstore.RecipeInfo{ID: "qwen4/ollama", Engine: "Ollama", Model: "Qwen/Qwen4-35B-A3B"}
+	for i, sc := range allScenes {
+		seedV2(sc, "Qwen/Qwen4-35B-A3B", "high", recStrata, 60, 180, true, i == 0)
+		seedV2(sc, "Qwen/Qwen4-35B-A3B-high", "high", recVLLM, 45, 900, true, false)
+	}
+	seedV2("r-rain-window", "Qwen/Qwen4-35B-A3B", "", recOllama, 60, 180, true, false)
+	seedV2("r-glass-counter", "Qwen/Qwen4-35B-A3B", "", recOllama, 60, 180, true, false)
+
+	// Model B (claude-sonnet-5): 5/5 complete passing
+	for _, sc := range allScenes {
+		seedV2(sc, "claude-sonnet-5", "", nil, 60, 300, true, false)
+	}
+
+	// Model C (partial-only-model): only 2/5 passing
+	seedV2("r-rain-window", "partial-only-model", "", nil, 60, 180, true, false)
+	seedV2("r-glass-counter", "partial-only-model", "", nil, 60, 180, true, false)
+
+	// Model D (five-with-one-fail): 5/5 completed, 4/5 passing (1 failed scene, visible in local view mode)
+	for i, sc := range allScenes {
+		seedV2(sc, "five-with-one-fail", "", nil, 60, 180, i != 4, false)
+	}
+
+	// Seed a RealTake so Reality row is present and never dropped by best_per_model=1.
+	rtDir := filepath.Join(st.RealTakesDir(), "real-r1")
+	if err := os.MkdirAll(rtDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rtDir, "take.mp4"), []byte("real-mp4"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	takeMeta, _ := json.Marshal(runstore.RealTake{
+		ID: "real-r1", SuiteVersion: "2.0", Task: "r-rain-window", VideoFile: "take.mp4",
+	})
+	if err := os.WriteFile(filepath.Join(rtDir, "take.json"), takeMeta, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := server.New(server.Options{Store: st, ValidRunsOnly: false})
+	defer srv.Close()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	getLB := func(q string) []server.LeaderboardRow {
+		resp, err := http.Get(ts.URL + "/api/v1/leaderboard?" + q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var out struct {
+			Rows []server.LeaderboardRow `json:"rows"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			t.Fatal(err)
+		}
+		return out.Rows
+	}
+
+	// 1. Backward compatibility: omitting best_per_model and complete returns Reality + all 6 AI systems.
+	allRows := getLB("suite=2.0")
+	if len(allRows) != 7 {
+		t.Fatalf("omitted params: got %d rows, want 7 (Reality + 6 systems): %+v", len(allRows), allRows)
+	}
+
+	// 2. complete=1 hides partial runs and 5/5 runs with failures (keeps Reality + Strata + vLLM + Claude).
+	compRows := getLB("suite=2.0&complete=1")
+	if len(compRows) != 4 {
+		t.Fatalf("complete=1: got %d rows, want 4 (Reality + 3 complete 5/5 passing systems): %+v", len(compRows), compRows)
+	}
+
+	// 3. best_per_model=1&complete=1 keeps Reality (#0) + single best complete 5/5 passing row per model:
+	//    Strata for Qwen/Qwen4-35B-A3B (#1) and claude-sonnet-5 (#2).
+	bestComp := getLB("suite=2.0&best_per_model=1&complete=1")
+	if len(bestComp) != 3 {
+		t.Fatalf("best_per_model=1&complete=1: got %d rows, want 3: %+v", len(bestComp), bestComp)
+	}
+	if !bestComp[0].IsReality || bestComp[0].Rank != 0 {
+		t.Fatalf("row 0 should be Reality rank 0, got %+v", bestComp[0])
+	}
+	if bestComp[1].Rank != 1 || bestComp[1].Recipe == nil || bestComp[1].Recipe.ID != "qwen4/strata-fp8" {
+		t.Fatalf("row 1 should be rank 1 Qwen strata stack, got %+v", bestComp[1])
+	}
+	if bestComp[2].Rank != 2 || bestComp[2].Model != "claude-sonnet-5" {
+		t.Fatalf("row 2 should be rank 2 claude-sonnet-5, got %+v", bestComp[2])
+	}
+
+	// 4. ScreenshotURL populated on SceneScore[0] (r-rain-window) for Strata using mid-checkpoint cp_1.png,
+	//    and served over /media/<run_id>/screenshots/cp_1.png.
+	shotURL := bestComp[1].SceneScores[0].ScreenshotURL
+	if !strings.HasSuffix(shotURL, "/screenshots/cp_1.png") || !strings.HasPrefix(shotURL, "/media/") {
+		t.Fatalf("unexpected screenshot_url = %q", shotURL)
+	}
+	if bestComp[1].SceneScores[1].ScreenshotURL != "" {
+		t.Fatalf("expected empty screenshot_url when no PNG files written, got %q", bestComp[1].SceneScores[1].ScreenshotURL)
+	}
+	imgCode, imgBody := httpDo(t, http.MethodGet, ts.URL+shotURL, "")
+	if imgCode != http.StatusOK || string(imgBody) != "png-cp_1.png" {
+		t.Fatalf("GET %s = %d %q, want 200 png-cp_1.png", shotURL, imgCode, string(imgBody))
+	}
+
+	// 5. best_per_model=1 without complete=1 includes partial-only-model and five-with-one-fail once each.
+	bestAll := getLB("suite=2.0&best_per_model=1")
+	if len(bestAll) != 5 {
+		t.Fatalf("best_per_model=1: got %d rows, want 5 (Reality + 4 distinct models): %+v", len(bestAll), bestAll)
+	}
+}
