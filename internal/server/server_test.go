@@ -4602,8 +4602,8 @@ func TestSubmitPublicRoleModelRoundTripAndJudgeIndependence(t *testing.T) {
 			t.Fatalf("run detail leaked %q: %s", secret, string(detailBody))
 		}
 	}
-	if !strings.Contains(string(detailBody), `"local/Qwen4-35B-A3B"`) {
-		t.Fatalf("expected host-neutral local/Qwen4-35B-A3B in run detail, got %s", string(detailBody))
+	if !strings.Contains(string(detailBody), `"local/Qwen4-35B-A3B"`) || !strings.Contains(string(detailBody), `"local/qwen4:35b"`) {
+		t.Fatalf("expected host-neutral local/Qwen4-35B-A3B and local/qwen4:35b in run detail, got %s", string(detailBody))
 	}
 	for _, selfJudge := range []string{"Qwen/Qwen4-35B-A3B-high", "qwen4:35b-max"} {
 		if err := client.AttachJudge(ts.URL, "", res2.RunID, &runstore.JudgeReport{
@@ -4616,5 +4616,49 @@ func TestSubmitPublicRoleModelRoundTripAndJudgeIndependence(t *testing.T) {
 		JudgeModel: "google/gemini-2.5-pro", Overall: 88, Summary: "ok",
 	}); err != nil {
 		t.Fatalf("independent AttachJudge failed: %v", err)
+	}
+
+	// Private DNS/IP tags across all 3 roles (including projected home-prefixed verifier)
+	// never leak in /api/v1/runs or /api/v1/runs/{id}.
+	id3, dir3, err := src.NewRunDir("r-rain-window", "alex", "primary")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tagBundle := runstore.RunBundle{
+		Dir: dir3,
+		Meta: runstore.RunMeta{
+			ID:           id3,
+			Task:         "r-rain-window",
+			SuiteVersion: tasks.SuiteVersionV2,
+			User:         "tester",
+			Harness:      "alex",
+			Model:        "primary",
+			StartedAt:    time.Now().UTC(),
+			Orchestration: &runstore.OrchestrationInfo{
+				OrchestratorModel: "org/qwen:192.0.2.10",
+				WorkerModel:       "qwen:fixture.home.arpa",
+				VerifierModel:     "/home/example/models/qwen:fixture.home.arpa",
+				Source:            "alex",
+			},
+		},
+		Eval: &runstore.EvalReport{RunID: id3, Passed: true},
+	}
+	res3, err := client.Submit(ts.URL, "", tagBundle)
+	if err != nil || !res3.OK {
+		t.Fatalf("tagBundle Submit failed: err=%v res=%+v", err, res3)
+	}
+	for _, endpoint := range []string{"/api/v1/runs", "/api/v1/runs/" + res3.RunID} {
+		resp, err := http.Get(ts.URL + endpoint)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		body := string(raw)
+		for _, secret := range []string{"fixture.home.arpa", "192.0.2.10", "/home/example"} {
+			if strings.Contains(body, secret) {
+				t.Fatalf("GET %s leaked %q: %s", endpoint, secret, body)
+			}
+		}
 	}
 }

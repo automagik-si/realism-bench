@@ -2069,8 +2069,8 @@ func TestExecuteOrchestratorFallbackAfterJSONL(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Execute fallback case: %v", err)
 	}
-	if b1.Meta.Orchestration == nil || b1.Meta.Orchestration.OrchestratorModel != "Qwen/Qwen4-35B-A3B" {
-		t.Fatalf("expected fallback OrchestratorModel=Qwen/Qwen4-35B-A3B, got %+v", b1.Meta.Orchestration)
+	if b1.Meta.Orchestration == nil || b1.Meta.Orchestration.OrchestratorModel != "Qwen/Qwen4-35B-A3B" || b1.Meta.Orchestration.OrchestratorModelSource != "fallback" {
+		t.Fatalf("expected fallback OrchestratorModel=Qwen/Qwen4-35B-A3B source=fallback, got %+v", b1.Meta.Orchestration)
 	}
 	if b1.Meta.Orchestration.WorkerModel != "Qwen/Qwen4-35B" || b1.Meta.Orchestration.VerifierModel != "openai/gpt-5.1-codex" {
 		t.Fatalf("unexpected propagated worker/verifier models: %+v", b1.Meta.Orchestration)
@@ -2094,7 +2094,22 @@ func TestExecuteOrchestratorFallbackAfterJSONL(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Execute jsonl case: %v", err)
 	}
-	if b2.Meta.Orchestration == nil || b2.Meta.Orchestration.OrchestratorModel != "anthropic/claude-opus-4-6" {
-		t.Fatalf("expected JSONL OrchestratorModel=anthropic/claude-opus-4-6, got %+v", b2.Meta.Orchestration)
+	if b2.Meta.Orchestration == nil || b2.Meta.Orchestration.OrchestratorModel != "anthropic/claude-opus-4-6" || b2.Meta.Orchestration.OrchestratorModelSource != "parsed" {
+		t.Fatalf("expected JSONL OrchestratorModel=anthropic/claude-opus-4-6 source=parsed, got %+v", b2.Meta.Orchestration)
+	}
+
+	// 3) Explicit OrchestratorModel override wins over JSONL and records "explicit".
+	b3, err := Execute(context.Background(), st, RunRequest{
+		Task: tasks.Task{ID: "r-rain-window", Title: "Rain"},
+		User: "tester", Harness: "alex", Model: "local/alex-swarm",
+		Recipe:            &runstore.RecipeInfo{ID: "qwen4", Model: "Qwen/Qwen4-35B-A3B"},
+		OrchestratorModel: "Qwen/Qwen4-35B-A3B",
+		Headless:          true, DisableHUD: true, SkipPower: true, SkipMetrics: true,
+	})
+	if err != nil {
+		t.Fatalf("Execute explicit case: %v", err)
+	}
+	if b3.Meta.Orchestration == nil || b3.Meta.Orchestration.OrchestratorModel != "Qwen/Qwen4-35B-A3B" || b3.Meta.Orchestration.OrchestratorModelSource != "explicit" {
+		t.Fatalf("expected explicit OrchestratorModel=Qwen/Qwen4-35B-A3B source=explicit, got %+v", b3.Meta.Orchestration)
 	}
 }

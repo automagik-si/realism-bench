@@ -1499,6 +1499,8 @@ func TestSanitizeRoleModelForPublic(t *testing.T) {
 		"openai/gpt-5.1-codex-max",
 		"qwen/qwen3:32b",
 		"qwen4:35b",
+		"org/qwen:v2.1",
+		"qwen4:q4_k_m",
 		"  deepseek/deepseek-v3  ",
 	}
 	for _, raw := range allowed {
@@ -1518,6 +1520,7 @@ func TestSanitizeRoleModelForPublic(t *testing.T) {
 		"node.ts.net/Qwen4-35B-A3B":              "local/Qwen4-35B-A3B",
 		"10.0.0.5:8000/Qwen4-35B":                "local/Qwen4-35B",
 		"[::1]:8000/qwen4":                       "local/qwen4",
+		"[::1]./qwen4:35b":                       "local/qwen4:35b",
 		"localhost/Qwen4-35B":                    "local/Qwen4-35B",
 	}
 	for raw, want := range projected {
@@ -1564,6 +1567,24 @@ func TestSanitizeRoleModelForPublic(t *testing.T) {
 		"srv.corp/model",
 		"gw.intranet/model",
 		"node.ts.net/model",
+		"qwen:192.0.2.10",
+		"qwen:192.0.2.10.",
+		"org/qwen:192.0.2.10",
+		"qwen:[2001:db8::1]",
+		"qwen:2001:db8::1",
+		"qwen:localhost",
+		"qwen:sub.localhost",
+		"qwen:box.home.arpa",
+		"qwen:box.local",
+		"qwen:box.internal",
+		"qwen:box.lan",
+		"qwen:box.home",
+		"qwen:box.corp",
+		"qwen:box.intranet",
+		"qwen:box.ts.net",
+		"/home/alice/models/qwen:box.home.arpa",
+		"http://box.home.arpa/v1/qwen:192.0.2.10",
+		"[::1]./qwen:box.internal",
 		"org.with.dot/qwen4",
 		strings.Repeat("a", 129),
 	}
@@ -1582,13 +1603,14 @@ func TestSanitizeMetaForPublicSanitizesOrchestration(t *testing.T) {
 		Harness: "alex",
 		Model:   "Qwen/Qwen4-35B-A3B",
 		Orchestration: &OrchestrationInfo{
-			OrchestratorModel:  "node.ts.net/Qwen4-35B",
-			WorkerModel:        "Qwen/Qwen4-35B-A3B",
-			VerifierModel:      "http://localhost:8000/v1/models",
-			SubagentsSucceeded: 2,
-			SubagentsFailed:    1,
-			WorkerHandoffs:     3,
-			Source:             "alex",
+			OrchestratorModel:       "node.ts.net/Qwen4-35B",
+			OrchestratorModelSource: "explicit",
+			WorkerModel:             "Qwen/Qwen4-35B-A3B",
+			VerifierModel:           "http://localhost:8000/v1/models",
+			SubagentsSucceeded:      2,
+			SubagentsFailed:         1,
+			WorkerHandoffs:          3,
+			Source:                  "alex",
 		},
 	}
 	once := SanitizeMetaForPublic(raw)
@@ -1597,6 +1619,9 @@ func TestSanitizeMetaForPublicSanitizesOrchestration(t *testing.T) {
 	}
 	if once.Orchestration.OrchestratorModel != "local/Qwen4-35B" {
 		t.Fatalf("OrchestratorModel = %q, want local/Qwen4-35B", once.Orchestration.OrchestratorModel)
+	}
+	if once.Orchestration.OrchestratorModelSource != "" {
+		t.Fatalf("OrchestratorModelSource leaked publicly: %q", once.Orchestration.OrchestratorModelSource)
 	}
 	if once.Orchestration.WorkerModel != "Qwen/Qwen4-35B-A3B" {
 		t.Fatalf("WorkerModel = %q, want Qwen/Qwen4-35B-A3B", once.Orchestration.WorkerModel)

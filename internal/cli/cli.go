@@ -581,6 +581,13 @@ func cmdEval(ctx context.Context, args []string) error {
 // meta.json when it is absent or workspace-only (e.g. runs executed prior to alex 0.5.0 session
 // discovery), preserving existing suite metadata and leaving already-populated orchestration intact.
 func recomputeMissingOrchestration(store *runstore.Store, bundle *runstore.RunBundle) bool {
+	if bundle == nil {
+		return false
+	}
+	return recomputeMissingOrchestrationWithPublic(store, bundle, bundle.Meta.PublicModel())
+}
+
+func recomputeMissingOrchestrationWithPublic(store *runstore.Store, bundle *runstore.RunBundle, prePatchPublicModel string) bool {
 	if store == nil || bundle == nil || bundle.Dir == "" {
 		return false
 	}
@@ -593,7 +600,7 @@ func recomputeMissingOrchestration(store *runstore.Store, bundle *runstore.RunBu
 	suiteID := ""
 	suiteConc := 0
 	var prevSuiteWall, prevTokPerSec float64
-	var prevOrchModel, prevWorkerModel, prevVerifierModel string
+	var prevOrchModel, prevOrchSource, prevWorkerModel, prevVerifierModel string
 	if prev := bundle.Meta.Orchestration; prev != nil {
 		if prev.SuiteID != "" {
 			suiteID = prev.SuiteID
@@ -602,16 +609,22 @@ func recomputeMissingOrchestration(store *runstore.Store, bundle *runstore.RunBu
 		prevSuiteWall = prev.SuiteWallSeconds
 		prevTokPerSec = prev.EffectiveTokPerSec
 		prevOrchModel = strings.TrimSpace(prev.OrchestratorModel)
+		prevOrchSource = strings.TrimSpace(prev.OrchestratorModelSource)
 		prevWorkerModel = strings.TrimSpace(prev.WorkerModel)
 		prevVerifierModel = strings.TrimSpace(prev.VerifierModel)
 	}
+	explicitOrchModel := ""
+	if prevOrchModel != "" && (prevOrchSource == "explicit" || (prevOrchSource == "" && !strings.EqualFold(prevOrchModel, strings.TrimSpace(prePatchPublicModel)))) {
+		explicitOrchModel = prevOrchModel
+	}
 	orch := runner.CollectOrchestration(
 		runner.TelemetryOpts{
-			Harness:       bundle.Meta.Harness,
-			Model:         bundle.Meta.Model,
-			WorkerModel:   prevWorkerModel,
-			VerifierModel: prevVerifierModel,
-			WorkDir:       filepath.Join(bundle.Dir, "workspace"),
+			Harness:           bundle.Meta.Harness,
+			Model:             bundle.Meta.Model,
+			OrchestratorModel: explicitOrchModel,
+			WorkerModel:       prevWorkerModel,
+			VerifierModel:     prevVerifierModel,
+			WorkDir:           filepath.Join(bundle.Dir, "workspace"),
 		},
 		bundle.Meta.StartedAt,
 		bundle.Meta.EndedAt,
@@ -623,12 +636,10 @@ func recomputeMissingOrchestration(store *runstore.Store, bundle *runstore.RunBu
 	if orch == nil || orch.Source == "" || orch.Source == "workspace" {
 		return false
 	}
-	if prevOrchModel != "" && (strings.TrimSpace(orch.OrchestratorModel) == "" || prevOrchModel != bundle.Meta.PublicModel()) {
-		orch.OrchestratorModel = prevOrchModel
-	}
 	if strings.TrimSpace(orch.OrchestratorModel) == "" {
 		if pub := bundle.Meta.PublicModel(); pub != "" && !runstore.IsPlaceholderModel(pub) {
 			orch.OrchestratorModel = pub
+			orch.OrchestratorModelSource = "fallback"
 		}
 	}
 	if prevSuiteWall > 0 && orch.SuiteWallSeconds == 0 {
@@ -959,6 +970,7 @@ func cmdSubmit(args []string) error {
 		return fmt.Errorf("cannot publish failed or unevaluated run; only valid passing runs (eval.passed=true) may be published")
 	}
 
+	prePatchPublicModel := bundle.Meta.PublicModel()
 	resolvedRecipe, err := resolveRecipe()
 	if err != nil {
 		return err
@@ -973,7 +985,7 @@ func cmdSubmit(args []string) error {
 		}
 	}
 	if *patchOnly {
-		_ = recomputeMissingOrchestration(store, &bundle)
+		_ = recomputeMissingOrchestrationWithPublic(store, &bundle, prePatchPublicModel)
 		if resolvedRecipe != nil {
 			if err := store.SaveMeta(bundle.Dir, bundle.Meta); err != nil {
 				return fmt.Errorf("save local meta with recipe: %w", err)

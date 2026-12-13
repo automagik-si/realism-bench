@@ -3540,8 +3540,12 @@ func CollectOrchestration(opts TelemetryOpts, startedAt, endedAt time.Time, wall
 	if out == nil {
 		out = &runstore.OrchestrationInfo{}
 	}
+	if strings.TrimSpace(out.OrchestratorModel) != "" {
+		out.OrchestratorModelSource = "parsed"
+	}
 	if v := strings.TrimSpace(opts.OrchestratorModel); v != "" {
 		out.OrchestratorModel = v
+		out.OrchestratorModelSource = "explicit"
 	}
 	if v := strings.TrimSpace(opts.WorkerModel); v != "" {
 		out.WorkerModel = v

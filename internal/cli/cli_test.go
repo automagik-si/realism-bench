@@ -878,3 +878,99 @@ func TestRecomputeAndSubmitPatchRejectLongerRunNeighbors(t *testing.T) {
 		})
 	}
 }
+
+func TestRecomputeMissingOrchestrationProvenanceAndRecipePatch(t *testing.T) {
+	now := time.Now().UTC()
+	for _, tc := range []struct {
+		name       string
+		initModel  string
+		initSource string
+		patchModel string
+		wantModel  string
+		wantSource string
+	}{
+		{"explicit_equals_public", "primary", "explicit", "", "primary", "explicit"},
+		{"fallback_source_then_recipe", "primary", "fallback", "recipe-model", "parsed", "parsed"},
+		{"legacy_fallback_then_recipe", "primary", "", "recipe-model", "parsed", "parsed"},
+		{"explicit_equals_replacement_recipe", "recipe-model", "explicit", "recipe-model", "recipe-model", "explicit"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			t.Setenv("LMARK_HOME", root)
+			t.Setenv("REALISM_BENCH_HOME", root)
+			sessions := t.TempDir()
+			t.Setenv("ALEX_SESSIONS_DIR", sessions)
+
+			store, err := runstore.Open(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			id, dir, err := store.NewRunDir("r-rain-window", "alex", "primary")
+			if err != nil {
+				t.Fatal(err)
+			}
+			work := filepath.Join(dir, "workspace")
+			sessDir := filepath.Join(sessions, strings.ReplaceAll(strings.TrimPrefix(work, "/"), "/", "-"))
+			if err := os.MkdirAll(sessDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(sessDir, "late.jsonl"), []byte(
+				`{"type":"role_config","orchestrator_model":"parsed","worker_model":"parsed-worker","verifier_model":"parsed-verifier"}`+"\n"+
+					`{"type":"worker_outcome","task_id":"t1","attempt_id":"a1","status":"failed"}`+"\n",
+			), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.SaveMeta(dir, runstore.RunMeta{
+				ID:           id,
+				Task:         "r-rain-window",
+				SuiteVersion: "2.0",
+				User:         "demo",
+				Harness:      "alex",
+				Model:        "primary",
+				StartedAt:    now.Add(-time.Minute),
+				EndedAt:      now,
+				WallSeconds:  60,
+				Orchestration: &runstore.OrchestrationInfo{
+					OrchestratorModel:       tc.initModel,
+					OrchestratorModelSource: tc.initSource,
+					WorkerModel:             "explicit-worker",
+					VerifierModel:           "explicit-verifier",
+					Source:                  "workspace",
+				},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if tc.patchModel == "" {
+				b, err := store.Load(id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !recomputeMissingOrchestration(store, &b) {
+					t.Fatal("expected recomputeMissingOrchestration to backfill")
+				}
+			} else {
+				recPath := filepath.Join(root, "recipe.json")
+				if err := os.WriteFile(recPath, []byte(`{"id":"r/test","engine":"vLLM","model":"`+tc.patchModel+`"}`), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					_, _ = w.Write([]byte(`{"ok":true}`))
+				}))
+				defer srv.Close()
+				if err := cmdSubmit([]string{id, "--patch", "--recipe", recPath, "--cloud", srv.URL, "--token", "tok"}); err != nil {
+					t.Fatalf("cmdSubmit --patch --recipe failed: %v", err)
+				}
+			}
+			reloaded, err := store.Load(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			o := reloaded.Meta.Orchestration
+			if o == nil || o.Source != "alex" || o.SubagentsFailed != 1 ||
+				o.WorkerModel != "explicit-worker" || o.VerifierModel != "explicit-verifier" ||
+				o.OrchestratorModel != tc.wantModel || o.OrchestratorModelSource != tc.wantSource {
+				t.Fatalf("got %+v, want orchestrator=%q source=%q", o, tc.wantModel, tc.wantSource)
+			}
+		})
+	}
+}

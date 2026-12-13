@@ -67,8 +67,9 @@ type OrchestrationInfo struct {
 	ToolCallsTotal       int     `json:"tool_calls_total,omitempty"`
 	ModularFilesCreated  int     `json:"modular_files_created,omitempty"`
 	EffectiveTokPerSec   float64 `json:"effective_tok_per_s,omitempty"`
-	OrchestratorModel    string  `json:"orchestrator_model,omitempty"`
-	WorkerModel          string  `json:"worker_model,omitempty"`
+	OrchestratorModel       string  `json:"orchestrator_model,omitempty"`
+	OrchestratorModelSource string  `json:"orchestrator_model_source,omitempty"`
+	WorkerModel             string  `json:"worker_model,omitempty"`
 	VerifierModel        string  `json:"verifier_model,omitempty"`
 	SubagentsSucceeded   int     `json:"subagents_succeeded,omitempty"`
 	SubagentsFailed      int     `json:"subagents_failed,omitempty"`
@@ -428,7 +429,7 @@ var (
 	roleModelBasePattern  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 	roleModelTagPattern   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 	roleHostnamePattern   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9.-]{0,127}$`)
-	privateRoleHostSuffix = []string{".home.arpa", ".local", ".internal", ".lan", ".home", ".corp", ".intranet", ".ts.net"}
+	privateRoleHostSuffix = []string{".home.arpa", ".local", ".localhost", ".internal", ".lan", ".home", ".corp", ".intranet", ".ts.net"}
 	genericRolePathWords  = map[string]bool{
 		"model": true, "models": true, "v1": true, "v2": true, "v3": true,
 		"api": true, "users": true, "user": true, "home": true,
@@ -446,7 +447,7 @@ func isDrivePrefix(s string) bool {
 }
 
 func isPrivateRoleHost(host string) bool {
-	trimmed := strings.TrimSuffix(strings.Trim(host, "[]"), ".")
+	trimmed := strings.Trim(strings.TrimSuffix(host, "."), "[]")
 	if trimmed == "" {
 		return false
 	}
@@ -493,7 +494,7 @@ func isCleanRoleModelLeaf(seg string) bool {
 		if tag == "" || !roleModelTagPattern.MatchString(tag) || strings.HasSuffix(tag, ".") {
 			return false
 		}
-		if strings.Trim(tag, "0123456789") == "" {
+		if strings.Trim(tag, "0123456789") == "" || isPrivateRoleHost(tag) {
 			return false
 		}
 	}
@@ -592,6 +593,7 @@ func SanitizeOrchestrationForPublic(orch *OrchestrationInfo) *OrchestrationInfo 
 	}
 	cp := *orch
 	cp.OrchestratorModel = SanitizeRoleModelForPublic(cp.OrchestratorModel)
+	cp.OrchestratorModelSource = ""
 	cp.WorkerModel = SanitizeRoleModelForPublic(cp.WorkerModel)
 	cp.VerifierModel = SanitizeRoleModelForPublic(cp.VerifierModel)
 	return &cp

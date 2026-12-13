@@ -681,6 +681,7 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 	if orchInfo != nil && strings.TrimSpace(orchInfo.OrchestratorModel) == "" {
 		if pub := meta.PublicModel(); pub != "" && !runstore.IsPlaceholderModel(pub) {
 			orchInfo.OrchestratorModel = pub
+			orchInfo.OrchestratorModelSource = "fallback"
 		}
 	}
 
