@@ -4323,3 +4323,137 @@ func TestLeaderboardBestPerModelEffortMaxAuthoritativeRecipe(t *testing.T) {
 		t.Fatalf("expected same-model stacks and non-recipe effort suffix to deduplicate, got %v", models)
 	}
 }
+
+func TestValidateJudgeIndependenceRoleModels(t *testing.T) {
+	st, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := server.New(server.Options{Store: st, AllowSubmit: true})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// Seed a run whose worker/verifier models match prospective judges (including a private host prefix)
+	id, dir, err := st.NewRunDir("r-rain-window", "alex", "anthropic/claude-opus-4-6")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveMeta(dir, runstore.RunMeta{
+		ID: id, Task: "r-rain-window", SuiteVersion: tasks.SuiteVersionV2,
+		User: "tester", Harness: "alex", Model: "anthropic/claude-opus-4-6",
+		Orchestration: &runstore.OrchestrationInfo{
+			OrchestratorModel: "anthropic/claude-opus-4-6",
+			WorkerModel:       "mybox.ts.net/Qwen4-35B-A3B",
+			VerifierModel:     "openai/gpt-5.1-codex",
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	patchJudge := func(judgeModel string) int {
+		body, _ := json.Marshal(runstore.JudgeReport{
+			JudgeHarness: "judge", JudgeModel: judgeModel, Overall: 85, Summary: "ok",
+		})
+		req, _ := http.NewRequest(http.MethodPatch, ts.URL+"/api/v1/submissions/"+id+"/judge", bytes.NewReader(body))
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	for _, selfJudge := range []string{"claude-opus-4-6", "Qwen/Qwen4-35B-A3B-high", "gpt-5.1-codex-max"} {
+		if code := patchJudge(selfJudge); code != http.StatusBadRequest {
+			t.Fatalf("judge %q returned status %d, want 400 (role model independence)", selfJudge, code)
+		}
+	}
+	if code := patchJudge("google/gemini-2.5-pro"); code != http.StatusOK {
+		t.Fatalf("independent judge returned status %d, want 200", code)
+	}
+}
+
+func TestLeaderboardParetoAndSubagentCompletionRate(t *testing.T) {
+	st, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedScene := func(task, model string, fps, judge float64, wh float64, outTok int64, succ, fail, spawned int) {
+		b := seedRun(t, st, task, "tester", "alex", model, fps, judge)
+		b.Meta.SuiteVersion = tasks.SuiteVersionV2
+		if wh > 0 {
+			b.Meta.Energy = &runstore.EnergyInfo{EnergyWh: wh}
+		}
+		if outTok > 0 {
+			b.Meta.Usage = &runstore.UsageInfo{OutputTokens: outTok}
+		}
+		b.Meta.Orchestration = &runstore.OrchestrationInfo{
+			SubagentsSpawned: spawned, SubagentsSucceeded: succ, SubagentsFailed: fail, Source: "alex",
+		}
+		if err := st.SaveMeta(b.Dir, b.Meta); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// System A: complete judge+energy+tokens across 2 scenes, measured 0.0% subagent completion
+	seedScene("r-rain-window", "model-a", 60, 80, 50, 500_000, 0, 1, 1)
+	seedScene("r-glass-counter", "model-a", 60, 80, 50, 500_000, 0, 1, 1)
+	// Inferior duplicate run on r-rain-window (lower FPS) must NOT affect sa.bestRun Pareto metrics
+	seedScene("r-rain-window", "model-a", 15, 20, 900, 9_000_000, 1, 0, 1)
+
+	// System B: missing energy on 1 of 2 scenes -> visual_per_100wh omitted, negative counts -> completion omitted
+	seedScene("r-rain-window", "model-b", 60, 80, 50, 1_000_000, -1, 2, 2)
+	seedScene("r-glass-counter", "model-b", 60, 80, 0, 1_000_000, 1, 0, 1)
+
+	// System C: spawned > 0 but 0 succeeded & 0 failed (unavailable) -> subagent_completion_rate omitted
+	seedScene("r-rain-window", "model-c", 60, 80, 40, 1_000_000, 0, 0, 3)
+
+	srv := server.New(server.Options{Store: st})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	resp, err := http.Get(ts.URL + "/api/v1/leaderboard?suite=2.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	rawResp := map[string]any{}
+	if err := json.NewDecoder(resp.Body).Decode(&rawResp); err != nil {
+		t.Fatal(err)
+	}
+	rowsRaw, _ := json.Marshal(rawResp["rows"])
+	var rawMaps []map[string]any
+	_ = json.Unmarshal(rowsRaw, &rawMaps)
+
+	byModel := map[string]map[string]any{}
+	for _, rm := range rawMaps {
+		byModel[rm["model"].(string)] = rm
+	}
+
+	rowA := byModel["model-a"]
+	if rowA["total_output_tokens"] != float64(1_000_000) {
+		t.Fatalf("model-a total_output_tokens = %v, want 1000000", rowA["total_output_tokens"])
+	}
+	if rowA["visual_per_100wh"] != float64(160) || rowA["visual_per_mtok"] != float64(160) {
+		t.Fatalf("model-a pareto = (%v, %v), want (160, 160)", rowA["visual_per_100wh"], rowA["visual_per_mtok"])
+	}
+	if rate, ok := rowA["subagent_completion_rate"]; !ok || rate != float64(0) {
+		t.Fatalf("model-a subagent_completion_rate = (%v, ok=%v), want (0, true)", rate, ok)
+	}
+
+	rowB := byModel["model-b"]
+	if _, ok := rowB["visual_per_100wh"]; ok {
+		t.Fatalf("model-b visual_per_100wh should be omitted on partial energy denominator, got %v", rowB["visual_per_100wh"])
+	}
+	if rowB["visual_per_mtok"] != float64(80) {
+		t.Fatalf("model-b visual_per_mtok = %v, want 80", rowB["visual_per_mtok"])
+	}
+	if _, ok := rowB["subagent_completion_rate"]; ok {
+		t.Fatalf("model-b negative counts should omit subagent_completion_rate, got %v", rowB["subagent_completion_rate"])
+	}
+
+	rowC := byModel["model-c"]
+	if _, ok := rowC["subagent_completion_rate"]; ok {
+		t.Fatalf("model-c unavailable outcomes should omit subagent_completion_rate, got %v", rowC["subagent_completion_rate"])
+	}
+}

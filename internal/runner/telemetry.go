@@ -58,12 +58,15 @@ var (
 
 // TelemetryOpts configures optional cost, token, and power measurement for a run.
 type TelemetryOpts struct {
-	Harness         string
-	Profile         string
-	Model           string
-	RawModel        string
-	RawModelSet     bool
-	WorkDir         string
+	Harness           string
+	Profile           string
+	Model             string
+	RawModel          string
+	RawModelSet       bool
+	OrchestratorModel string
+	WorkerModel       string
+	VerifierModel     string
+	WorkDir           string
 	QwenRuntimeDir  string
 	QwenRuntimeDirs []string
 	IsLocalOverride bool
@@ -3521,10 +3524,7 @@ func CollectOrchestration(opts TelemetryOpts, startedAt, endedAt time.Time, wall
 	switch strings.ToLower(strings.TrimSpace(opts.Harness)) {
 	case "alex", "alex-harness":
 		top, sub := findAlexSessionFiles(opts.WorkDir, startedAt, endedAt)
-		out = parseOmpOrchestrationFiles(top, sub)
-		if out != nil {
-			out.Source = "alex"
-		}
+		out = parseAlexOrchestrationFiles(top, sub)
 	case "omp":
 		top, sub := findOmpSessionFiles(opts.Profile, opts.WorkDir, startedAt, endedAt)
 		out = parseOmpOrchestrationFiles(top, sub)
@@ -3539,6 +3539,15 @@ func CollectOrchestration(opts TelemetryOpts, startedAt, endedAt time.Time, wall
 	}
 	if out == nil {
 		out = &runstore.OrchestrationInfo{}
+	}
+	if v := strings.TrimSpace(opts.OrchestratorModel); v != "" {
+		out.OrchestratorModel = v
+	}
+	if v := strings.TrimSpace(opts.WorkerModel); v != "" {
+		out.WorkerModel = v
+	}
+	if v := strings.TrimSpace(opts.VerifierModel); v != "" {
+		out.VerifierModel = v
 	}
 
 	if opts.WorkDir != "" {
@@ -3559,8 +3568,211 @@ func CollectOrchestration(opts TelemetryOpts, startedAt, endedAt time.Time, wall
 
 	if out.SuiteID == "" && out.SuiteConcurrency == 0 && out.SubagentsSpawned == 0 &&
 		out.MaxParallelSubagents == 0 && out.ParallelToolBatches == 0 && out.ToolCallsTotal == 0 &&
-		out.ModularFilesCreated == 0 && out.EffectiveTokPerSec == 0 {
+		out.ModularFilesCreated == 0 && out.EffectiveTokPerSec == 0 &&
+		out.OrchestratorModel == "" && out.WorkerModel == "" && out.VerifierModel == "" &&
+		out.SubagentsSucceeded == 0 && out.SubagentsFailed == 0 &&
+		out.WorkerHandoffs == 0 && out.Escalations == 0 &&
+		out.VerifierRounds == 0 && out.VerifierRescues == 0 {
 		return nil
+	}
+	return out
+}
+
+type alexSummaryFields struct {
+	OrchestratorModel    string `json:"orchestrator_model"`
+	WorkerModel          string `json:"worker_model"`
+	VerifierModel        string `json:"verifier_model"`
+	SubagentsSpawned     *int   `json:"subagents_spawned"`
+	MaxParallelSubagents *int   `json:"max_parallel_subagents"`
+	ParallelToolBatches  *int   `json:"parallel_tool_batches"`
+	ToolCallsTotal       *int   `json:"tool_calls_total"`
+	SubagentsSucceeded   *int   `json:"subagents_succeeded"`
+	SubagentsFailed      *int   `json:"subagents_failed"`
+	WorkerHandoffs       *int   `json:"worker_handoffs"`
+	Escalations          *int   `json:"escalations"`
+	VerifierRounds       *int   `json:"verifier_rounds"`
+	VerifierRescues      *int   `json:"verifier_rescues"`
+}
+
+func parseAlexTerminalOutcome(recType, outcome, status string) string {
+	val := strings.ToLower(strings.TrimSpace(outcome))
+	if val == "" {
+		val = strings.ToLower(strings.TrimSpace(status))
+	}
+	switch val {
+	case "succeeded", "success", "completed", "passed", "done", "ok":
+		return "succeeded"
+	case "failed", "failure", "error", "errored", "timeout", "timed_out", "cancelled", "canceled", "aborted", "rejected":
+		return "failed"
+	case "":
+		switch recType {
+		case "worker_completed", "subagent_completed", "task_completed":
+			return "succeeded"
+		case "worker_failed", "subagent_failed", "task_failed":
+			return "failed"
+		}
+	}
+	return ""
+}
+
+func parseAlexOrchestrationFiles(topFiles, subFiles []string) *runstore.OrchestrationInfo {
+	out := parseOmpOrchestrationFiles(topFiles, subFiles)
+	if out == nil {
+		return nil
+	}
+	out.Source = "alex"
+
+	outcomes := map[string]string{}
+	var handoffs, escalations, verifierRounds, verifierRescues int
+	summaryOverrides := map[*int]int{}
+
+	applyRoles := func(src *alexSummaryFields) {
+		if src == nil {
+			return
+		}
+		if v := strings.TrimSpace(src.OrchestratorModel); v != "" {
+			out.OrchestratorModel = v
+		}
+		if v := strings.TrimSpace(src.WorkerModel); v != "" {
+			out.WorkerModel = v
+		}
+		if v := strings.TrimSpace(src.VerifierModel); v != "" {
+			out.VerifierModel = v
+		}
+	}
+	applySummary := func(src *alexSummaryFields) {
+		if src == nil {
+			return
+		}
+		applyRoles(src)
+		for _, pair := range []struct {
+			dst *int
+			ptr *int
+		}{
+			{&out.SubagentsSpawned, src.SubagentsSpawned},
+			{&out.MaxParallelSubagents, src.MaxParallelSubagents},
+			{&out.ParallelToolBatches, src.ParallelToolBatches},
+			{&out.ToolCallsTotal, src.ToolCallsTotal},
+			{&out.SubagentsSucceeded, src.SubagentsSucceeded},
+			{&out.SubagentsFailed, src.SubagentsFailed},
+			{&out.WorkerHandoffs, src.WorkerHandoffs},
+			{&out.Escalations, src.Escalations},
+			{&out.VerifierRounds, src.VerifierRounds},
+			{&out.VerifierRescues, src.VerifierRescues},
+		} {
+			if pair.ptr != nil {
+				summaryOverrides[pair.dst] = *pair.ptr
+			}
+		}
+	}
+	incCount := func(n int) int {
+		if n > 0 {
+			return n
+		}
+		return 1
+	}
+
+	allFiles := append(append([]string{}, topFiles...), subFiles...)
+	for _, fp := range allFiles {
+		f, err := os.Open(fp)
+		if err != nil {
+			continue
+		}
+		rd := bufio.NewReader(f)
+		for {
+			line, rerr := rd.ReadBytes('\n')
+			if trimmed := bytes.TrimSpace(line); len(trimmed) > 0 {
+				var rec struct {
+					Type          string             `json:"type"`
+					Role          string             `json:"role"`
+					Model         string             `json:"model"`
+					TaskID        string             `json:"task_id"`
+					AttemptID     string             `json:"attempt_id"`
+					Outcome       string             `json:"outcome"`
+					Status        string             `json:"status"`
+					Count         int                `json:"count"`
+					Rescued       bool               `json:"rescued"`
+					Orchestration *alexSummaryFields `json:"orchestration"`
+					Summary       *alexSummaryFields `json:"summary"`
+					Data          *alexSummaryFields `json:"data"`
+					alexSummaryFields
+				}
+				if json.Unmarshal(trimmed, &rec) == nil {
+					recType := strings.ToLower(strings.TrimSpace(rec.Type))
+					if recType != "message" && recType != "tool_result" && recType != "toolresult" &&
+						recType != "tool_call" && recType != "toolcall" && recType != "user" {
+						applyRoles(&rec.alexSummaryFields)
+						applyRoles(rec.Orchestration)
+						applyRoles(rec.Data)
+						applyRoles(rec.Summary)
+						if recType == "role_model" || recType == "role_config" || recType == "model_config" {
+							if m := strings.TrimSpace(rec.Model); m != "" {
+								switch strings.ToLower(strings.TrimSpace(rec.Role)) {
+								case "orchestrator":
+									out.OrchestratorModel = m
+								case "worker":
+									out.WorkerModel = m
+								case "verifier":
+									out.VerifierModel = m
+								}
+							}
+						}
+						switch recType {
+						case "worker_outcome", "subagent_outcome", "worker_result", "subagent_result",
+							"task_outcome", "worker_done", "subagent_done", "worker_end", "subagent_end",
+							"task_end", "worker_completed", "worker_failed", "subagent_completed",
+							"subagent_failed", "task_completed", "task_failed":
+							tk, ak := strings.TrimSpace(rec.TaskID), strings.TrimSpace(rec.AttemptID)
+							if tk != "" || ak != "" {
+								if term := parseAlexTerminalOutcome(recType, rec.Outcome, rec.Status); term != "" {
+									outcomes[tk+"\x00"+ak] = term
+								}
+							}
+						case "worker_handoff", "subagent_handoff", "handoff":
+							handoffs += incCount(rec.Count)
+						case "escalation", "worker_escalation", "subagent_escalation":
+							escalations += incCount(rec.Count)
+						case "verifier_round", "verification_round", "verify_round", "verifier_result":
+							verifierRounds += incCount(rec.Count)
+							if rec.Rescued || strings.EqualFold(strings.TrimSpace(rec.Outcome), "rescued") ||
+								strings.EqualFold(strings.TrimSpace(rec.Status), "rescued") {
+								verifierRescues++
+							}
+						case "verifier_rescue":
+							verifierRescues += incCount(rec.Count)
+						}
+						if recType == "orchestration_summary" || recType == "telemetry_summary" ||
+							recType == "alex_summary" || recType == "session_summary" ||
+							recType == "summary" || recType == "orchestration" ||
+							rec.Summary != nil || rec.Orchestration != nil {
+							applySummary(&rec.alexSummaryFields)
+							applySummary(rec.Orchestration)
+							applySummary(rec.Data)
+							applySummary(rec.Summary)
+						}
+					}
+				}
+			}
+			if rerr != nil {
+				break
+			}
+		}
+		_ = f.Close()
+	}
+
+	for _, term := range outcomes {
+		if term == "succeeded" {
+			out.SubagentsSucceeded++
+		} else if term == "failed" {
+			out.SubagentsFailed++
+		}
+	}
+	out.WorkerHandoffs = handoffs
+	out.Escalations = escalations
+	out.VerifierRounds = verifierRounds
+	out.VerifierRescues = verifierRescues
+	for dst, val := range summaryOverrides {
+		*dst = val
 	}
 	return out
 }

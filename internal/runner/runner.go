@@ -74,8 +74,11 @@ type RunRequest struct {
 	User             string
 	Harness          string
 	Profile          string
-	Model            string
-	Effort           string
+	Model             string
+	OrchestratorModel string
+	WorkerModel       string
+	VerifierModel     string
+	Effort            string
 	Yolo             bool
 	Headless         bool
 	CustomCmd        string
@@ -177,9 +180,12 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 		Harness:         req.Harness,
 		Profile:         req.Profile,
 		Model:           modelLabel,
-		RawModel:        strings.TrimSpace(req.Model),
-		RawModelSet:     true,
-		WorkDir:         workDir,
+		RawModel:          strings.TrimSpace(req.Model),
+		RawModelSet:       true,
+		OrchestratorModel: strings.TrimSpace(req.OrchestratorModel),
+		WorkerModel:       strings.TrimSpace(req.WorkerModel),
+		VerifierModel:     strings.TrimSpace(req.VerifierModel),
+		WorkDir:           workDir,
 		IsLocalOverride: req.IsLocal,
 		ManualCostUSD:   req.ManualCostUSD,
 		PowerCmd:        req.PowerCmd,
@@ -672,6 +678,11 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 	}
 	usageInfo, directMeta := collectUsageWithDirectMeta(telOpts, res.StartedAt, res.EndedAt, effectiveIsLocal, vllmBefore, vllmAfter, energyInfo)
 	orchInfo := CollectOrchestration(telOpts, res.StartedAt, res.EndedAt, res.WallS, usageInfo, req.SuiteID, req.SuiteConcurrency)
+	if orchInfo != nil && strings.TrimSpace(orchInfo.OrchestratorModel) == "" {
+		if pub := meta.PublicModel(); pub != "" && !runstore.IsPlaceholderModel(pub) {
+			orchInfo.OrchestratorModel = pub
+		}
+	}
 
 	if req.SuiteTelemetry != nil {
 		scrapedSourceID := ""

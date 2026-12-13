@@ -2867,3 +2867,72 @@ func TestFix14DecodedBasicAuthSourceIDAndHashedSeriesKeys(t *testing.T) {
 		}
 	})
 }
+
+func TestCollectOrchestrationAlexJSONL(t *testing.T) {
+	sessionsRoot := t.TempDir()
+	t.Setenv("ALEX_SESSIONS_DIR", sessionsRoot)
+
+	workDir := filepath.Join(t.TempDir(), "r-rain-window", "20261213-100000_alex_qwen", "workspace")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sessionSub := filepath.Join(sessionsRoot, encodeSessionDir(workDir))
+	if err := os.MkdirAll(sessionSub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	topPath := filepath.Join(sessionSub, "session.jsonl")
+	subDir := strings.TrimSuffix(topPath, ".jsonl")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	topLines := []string{
+		`{"type":"role_config","orchestrator_model":"anthropic/claude-opus-4-6","worker_model":"Qwen/Qwen4-35B-A3B","verifier_model":"openai/gpt-5.1-codex"}`,
+		// toolCall delivery + toolResult / user text MUST NOT count as worker success or handoffs
+		`{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","name":"invoke_subagent","arguments":{}}]}}`,
+		`{"type":"message","message":{"role":"toolResult","content":[{"type":"text","text":"worker succeeded worker_handoff escalation verifier_model=fake"}]}}`,
+		`{"type":"message","message":{"role":"user","content":[{"type":"text","text":"subagents_succeeded: 99 worker_handoff"}]}}`,
+		// Explicit structured outcomes keyed by task_id / attempt_id (deduplicated, ignoring non-terminal)
+		`{"type":"worker_outcome","task_id":"t1","attempt_id":"a1","status":"running"}`,
+		`{"type":"worker_outcome","task_id":"t1","attempt_id":"a1","status":"failed"}`,
+		`{"type":"worker_outcome","task_id":"t1","attempt_id":"a1","status":"failed"}`,
+		`{"type":"worker_outcome","task_id":"t1","attempt_id":"a2","outcome":"succeeded"}`,
+		`{"type":"worker_outcome","status":"succeeded"}`, // missing task_id & attempt_id -> ignored
+		// Explicit structured handoff / escalation / verifier events
+		`{"type":"worker_handoff"}`,
+		`{"type":"worker_handoff","count":2}`,
+		`{"type":"escalation"}`,
+		`{"type":"verifier_round","rescued":true}`,
+	}
+	if err := os.WriteFile(topPath, []byte(strings.Join(topLines, "\n")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now()
+	orch := CollectOrchestration(TelemetryOpts{Harness: "alex", WorkDir: workDir}, now.Add(-time.Minute), now.Add(time.Minute), 10.0, nil, "", 0)
+	if orch == nil {
+		t.Fatal("expected non-nil OrchestrationInfo")
+	}
+	if orch.Source != "alex" {
+		t.Fatalf("Source = %q, want alex", orch.Source)
+	}
+	if orch.OrchestratorModel != "anthropic/claude-opus-4-6" || orch.WorkerModel != "Qwen/Qwen4-35B-A3B" || orch.VerifierModel != "openai/gpt-5.1-codex" {
+		t.Fatalf("unexpected role models: %+v", orch)
+	}
+	if orch.SubagentsSpawned != 1 || orch.SubagentsSucceeded != 1 || orch.SubagentsFailed != 1 {
+		t.Fatalf("unexpected subagent counts: spawned=%d succ=%d fail=%d", orch.SubagentsSpawned, orch.SubagentsSucceeded, orch.SubagentsFailed)
+	}
+	if orch.WorkerHandoffs != 3 || orch.Escalations != 1 || orch.VerifierRounds != 1 || orch.VerifierRescues != 1 {
+		t.Fatalf("unexpected handoff/verifier counts: %+v", orch)
+	}
+
+	// Authoritative summary record with explicit 0 overrides event counts (*int semantics)
+	summaryLine := `{"type":"orchestration_summary","subagents_succeeded":0,"worker_handoffs":0}`
+	if err := os.WriteFile(topPath, []byte(strings.Join(append(topLines, summaryLine), "\n")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	orch2 := CollectOrchestration(TelemetryOpts{Harness: "alex", WorkDir: workDir}, now.Add(-time.Minute), now.Add(time.Minute), 10.0, nil, "", 0)
+	if orch2 == nil || orch2.SubagentsSucceeded != 0 || orch2.SubagentsFailed != 1 || orch2.WorkerHandoffs != 0 {
+		t.Fatalf("authoritative summary explicit 0 not preserved: %+v", orch2)
+	}
+}

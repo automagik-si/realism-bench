@@ -263,7 +263,7 @@ export function RealityTest({ onOpenRun, onOpenArena, onOpenLeaderboard, onOpenM
               </span>
               {reveal.run && (
                 <strong style={{ fontSize: 16 }}>
-                  {friendlyModelName(reveal.run.meta.model, reveal.run.meta.effort)}
+                  {friendlyModelName(reveal.run.meta.model, reveal.run.meta.effort, reveal.run.meta.recipe?.model)}
                 </strong>
               )}
             </div>

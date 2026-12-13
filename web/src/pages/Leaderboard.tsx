@@ -10,6 +10,7 @@ import {
   formatWh,
   friendlyModelName,
   inferenceColor,
+  resolveEngineFilter,
   sceneFriendlyName,
   sceneFriendlyShort,
 } from "../types";
@@ -167,12 +168,10 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
     return Array.from(set).sort();
   }, [rawRows]);
 
-  const effectiveEngineFilter = useMemo(() => {
-    if (!engineFilter) return "";
-    return availableEngines.some((eng) => eng.toLowerCase() === engineFilter.toLowerCase())
-      ? engineFilter
-      : "";
-  }, [engineFilter, availableEngines]);
+  const effectiveEngineFilter = useMemo(
+    () => resolveEngineFilter(engineFilter, availableEngines),
+    [engineFilter, availableEngines],
+  );
 
   const colorByStack = useMemo(() => {
     const aiRows = rawRows.filter((r) => !r.is_reality);
@@ -191,7 +190,7 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
       if (!search.trim()) return true;
       const q = search.toLowerCase();
       return (
-        friendlyModelName(r.model, r.effort).toLowerCase().includes(q) ||
+        friendlyModelName(r.model, r.effort, r.recipe?.model).toLowerCase().includes(q) ||
         r.model.toLowerCase().includes(q) ||
         (r.provider || "").toLowerCase().includes(q) ||
         (r.harness || "").toLowerCase().includes(q) ||
@@ -364,7 +363,7 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
                             title={colorByStack ? engineGroupKey(r) : r.provider || "AI"}
                           />
                           <strong>
-                            {r.is_reality ? "Real Camera Video" : friendlyModelName(r.model, r.effort)}
+                            {r.is_reality ? "Real Camera Video" : friendlyModelName(r.model, r.effort, r.recipe?.model)}
                           </strong>
                           {r.is_local && <span className="badge good">Local</span>}
                         </div>
@@ -509,7 +508,7 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
                                       {sc.screenshot_url ? (
                                         <SceneThumbImg
                                           src={sc.screenshot_url}
-                                          alt={`${friendlyModelName(r.model, r.effort)} — ${sceneFriendlyName(sc.id)}`}
+                                          alt={`${friendlyModelName(r.model, r.effort, r.recipe?.model)} — ${sceneFriendlyName(sc.id)}`}
                                           fallback={fallback}
                                         />
                                       ) : (
@@ -594,12 +593,12 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
                               <button
                                 type="button"
                                 className="single-scene-thumb"
-                                title={`Open ${friendlyModelName(r.model, r.effort)} — ${sceneFriendlyName(sc.id)}`}
+                                title={`Open ${friendlyModelName(r.model, r.effort, r.recipe?.model)} — ${sceneFriendlyName(sc.id)}`}
                                 onClick={() => sc.run_id && onOpenRun(sc.run_id)}
                               >
                                 <SceneThumbImg
                                   src={sc.screenshot_url}
-                                  alt={`${friendlyModelName(r.model, r.effort)} — ${sceneFriendlyName(sc.id)}`}
+                                  alt={`${friendlyModelName(r.model, r.effort, r.recipe?.model)} — ${sceneFriendlyName(sc.id)}`}
                                   fallback={<span className="scene-thumb-placeholder">—</span>}
                                 />
                               </button>

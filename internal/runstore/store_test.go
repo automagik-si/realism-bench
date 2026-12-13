@@ -1491,3 +1491,98 @@ func TestRunDirCreationRefusesSymlinksWithoutMutatingTargets(t *testing.T) {
 		assertPathMissing(t, filepath.Join(finalDir, "staged.txt"))
 	})
 }
+
+func TestSanitizeRoleModelForPublic(t *testing.T) {
+	allowed := []string{
+		"claude-sonnet-4-6",
+		"Qwen/Qwen4-35B-A3B",
+		"openai/gpt-5.1-codex-max",
+		"qwen/qwen3:32b",
+		"  deepseek/deepseek-v3  ",
+	}
+	for _, raw := range allowed {
+		if got := SanitizeRoleModelForPublic(raw); got != strings.TrimSpace(raw) {
+			t.Errorf("SanitizeRoleModelForPublic(%q) = %q, want %q", raw, got, strings.TrimSpace(raw))
+		}
+	}
+
+	rejected := []string{
+		"",
+		"   ",
+		"/etc/passwd",
+		"http://127.0.0.1:8000/v1/qwen",
+		"https://api.openai.com/v1/models",
+		`\\server\share\model`,
+		"../secret/model",
+		"org/model?key=1",
+		"org/model#frag",
+		"user@host/model",
+		"~/models/qwen",
+		"org/my model",
+		"a/b/c",
+		"org/",
+		".hidden/model",
+		"org/.hidden",
+		"127.0.0.1/model",
+		"10.0.0.5.",
+		"2001:db8::1",
+		"myhost:8000/model",
+		"vllm:11434",
+		"localhost/model",
+		"LOCALHOST.",
+		"gpu-box.local/Qwen4-35B",
+		"svc.internal/model",
+		"nas.lan/model",
+		"mac.home./model",
+		"srv.corp/model",
+		"gw.intranet/model",
+		"node.ts.net/model",
+		strings.Repeat("a", 129),
+	}
+	for _, raw := range rejected {
+		if got := SanitizeRoleModelForPublic(raw); got != "" {
+			t.Errorf("SanitizeRoleModelForPublic(%q) = %q, want empty", raw, got)
+		}
+	}
+}
+
+func TestSanitizeMetaForPublicSanitizesOrchestration(t *testing.T) {
+	raw := RunMeta{
+		ID:      "r-rain-window/20261205-120000_alex_qwen",
+		Task:    "r-rain-window",
+		User:    "demo",
+		Harness: "alex",
+		Model:   "Qwen/Qwen4-35B-A3B",
+		Orchestration: &OrchestrationInfo{
+			OrchestratorModel:  "node.ts.net/Qwen4-35B",
+			WorkerModel:        "Qwen/Qwen4-35B-A3B",
+			VerifierModel:      "http://localhost:8000/v1/verifier",
+			SubagentsSucceeded: 2,
+			SubagentsFailed:    1,
+			WorkerHandoffs:     3,
+			Source:             "alex",
+		},
+	}
+	once := SanitizeMetaForPublic(raw)
+	if once.Orchestration == nil {
+		t.Fatal("expected Orchestration to be preserved")
+	}
+	if once.Orchestration.OrchestratorModel != "" {
+		t.Fatalf("OrchestratorModel leaked: %q", once.Orchestration.OrchestratorModel)
+	}
+	if once.Orchestration.WorkerModel != "Qwen/Qwen4-35B-A3B" {
+		t.Fatalf("WorkerModel = %q, want Qwen/Qwen4-35B-A3B", once.Orchestration.WorkerModel)
+	}
+	if once.Orchestration.VerifierModel != "" {
+		t.Fatalf("VerifierModel leaked: %q", once.Orchestration.VerifierModel)
+	}
+	if once.Orchestration.SubagentsSucceeded != 2 || once.Orchestration.WorkerHandoffs != 3 {
+		t.Fatalf("unexpected counters: %+v", once.Orchestration)
+	}
+	if raw.Orchestration.OrchestratorModel != "node.ts.net/Qwen4-35B" {
+		t.Fatal("SanitizeMetaForPublic mutated caller Orchestration")
+	}
+	if twice := SanitizeMetaForPublic(once); !reflect.DeepEqual(once, twice) {
+		t.Fatalf("SanitizeMetaForPublic not idempotent:\nonce=%+v\ntwice=%+v", once.Orchestration, twice.Orchestration)
+	}
+}

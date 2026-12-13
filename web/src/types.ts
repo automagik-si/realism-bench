@@ -51,6 +51,15 @@ export interface OrchestrationInfo {
   tool_calls_total?: number;
   modular_files_created?: number;
   effective_tok_per_s?: number;
+  orchestrator_model?: string;
+  worker_model?: string;
+  verifier_model?: string;
+  subagents_succeeded?: number;
+  subagents_failed?: number;
+  worker_handoffs?: number;
+  escalations?: number;
+  verifier_rounds?: number;
+  verifier_rescues?: number;
   source?: string;
 }
 
@@ -395,6 +404,10 @@ export interface LeaderboardRow {
   has_energy?: boolean;
   avg_input_tokens?: number;
   avg_output_tokens?: number;
+  total_output_tokens?: number;
+  visual_per_100wh?: number;
+  visual_per_mtok?: number;
+  subagent_completion_rate?: number;
 
   avg_fps?: number;
   p95_frame_ms?: number;
@@ -488,14 +501,15 @@ export function sceneFriendlyShort(id?: string, fallback?: string): string {
   return fallback || id || "";
 }
 
-export function friendlyModelName(model: string, effort?: string): string {
-  let m = model.trim();
+export function friendlyModelName(model: string, effort?: string, recipeModel?: string): string {
+  const declared = (recipeModel || "").trim();
+  let m = (declared || model).trim();
   const slash = m.lastIndexOf("/");
   if (slash >= 0 && slash < m.length - 1) {
     m = m.slice(slash + 1);
   }
-  // Strip redundant trailing effort already in model slug
-  if (effort && m.toLowerCase().endsWith("-" + effort.toLowerCase())) {
+  // Strip redundant trailing effort only when not explicitly declared by recipe.model
+  if (!declared && effort && m.toLowerCase().endsWith("-" + effort.toLowerCase())) {
     m = m.slice(0, -(effort.length + 1));
   }
   // Turn kebab-case slugs into readable Title Case (preserving GPT/Qwen/version numbers)
@@ -523,8 +537,14 @@ export function friendlyModelName(model: string, effort?: string): string {
   return pretty;
 }
 
-export function shortModelLabel(model: string, effort?: string): string {
-  return friendlyModelName(model, effort);
+export function shortModelLabel(model: string, effort?: string, recipeModel?: string): string {
+  return friendlyModelName(model, effort, recipeModel);
+}
+
+export function resolveEngineFilter(engineFilter: string, availableEngines: string[]): string {
+  const needle = engineFilter.trim().toLowerCase();
+  if (!needle) return "";
+  return availableEngines.find((eng) => eng.trim().toLowerCase() === needle) ?? "";
 }
 
 export function formatTime(sec: number): string {
@@ -652,11 +672,11 @@ export function inferenceShortTag(recipe?: RecipeInfo | null): string {
 }
 
 export function rowChartLabel(row: LeaderboardRow, compactModelForRecipe: boolean): string {
-  const base = friendlyModelName(row.model, row.effort);
+  const base = friendlyModelName(row.model, row.effort, row.recipe?.model);
   const stack = inferenceShortTag(row.recipe);
   if (!stack) return base;
   if (compactModelForRecipe) {
-    const shortModel = friendlyModelName(row.model).replace(/\s+A3B$/i, "");
+    const shortModel = shortModelLabel(row.model, undefined, row.recipe?.model);
     return `${shortModel} · ${stack}`;
   }
   return `${base} · ${stack}`;

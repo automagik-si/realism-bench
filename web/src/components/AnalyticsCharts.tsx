@@ -722,7 +722,7 @@ export function AnalyticsCharts({ rows, isMultiScene, onOpenRun }: Props) {
                     className="aa-dot"
                     style={{ background: colorMap.get(hovered.system_key) || providerColor(hovered.provider) }}
                   />
-                  <strong>{friendlyModelName(hovered.model, hovered.effort)}</strong>
+                  <strong>{friendlyModelName(hovered.model, hovered.effort, hovered.recipe?.model)}</strong>
                   {hovered.recipe && (
                     <span className="badge">{inferenceShortTag(hovered.recipe)}</span>
                   )}

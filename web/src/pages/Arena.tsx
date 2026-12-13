@@ -178,7 +178,7 @@ export function Arena({ initialTask, onOpenRun, onOpenLeaderboard, onOpenReality
                   {reveal
                     ? reveal.is_real_a
                       ? "Real Camera"
-                      : friendlyModelName(reveal.reveal_a?.meta.model || "", reveal.reveal_a?.meta.effort)
+                      : friendlyModelName(reveal.reveal_a?.meta.model || "", reveal.reveal_a?.meta.effort, reveal.reveal_a?.meta.recipe?.model)
                     : sceneFriendlyName(pair.task)}
                 </span>
               </div>
@@ -215,7 +215,7 @@ export function Arena({ initialTask, onOpenRun, onOpenLeaderboard, onOpenReality
                   {reveal
                     ? reveal.is_real_b
                       ? "Real Camera"
-                      : friendlyModelName(reveal.reveal_b?.meta.model || "", reveal.reveal_b?.meta.effort)
+                      : friendlyModelName(reveal.reveal_b?.meta.model || "", reveal.reveal_b?.meta.effort, reveal.reveal_b?.meta.recipe?.model)
                     : sceneFriendlyName(pair.task)}
                 </span>
               </div>
@@ -315,7 +315,7 @@ function SideReveal({
     <div style={{ padding: "12px 16px", borderTop: "1px solid var(--border)", display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
       <div>
         <div style={{ fontWeight: 600, display: "flex", alignItems: "center", gap: 8 }}>
-          <span>{friendlyModelName(run.meta.model, run.meta.effort)}</span>
+          <span>{friendlyModelName(run.meta.model, run.meta.effort, run.meta.recipe?.model)}</span>
           {markedReal && <span className="badge accent">Looked Real</span>}
         </div>
         <div className="muted">

@@ -132,8 +132,10 @@ type SuitePaneOpts struct {
 	Concurrency  int
 	Harness      string
 	Profile      string
-	Model        string
-	Effort       string
+	Model         string
+	WorkerModel   string
+	VerifierModel string
+	Effort        string
 	User         string
 	CustomCmd    string
 	Yolo         bool
@@ -204,6 +206,12 @@ func BuildPaneJobs(sceneIDs []string, opts SuitePaneOpts) []PaneJob {
 		}
 		if opts.Model != "" {
 			args = append(args, "--model", opts.Model)
+		}
+		if opts.WorkerModel != "" {
+			args = append(args, "--worker-model", opts.WorkerModel)
+		}
+		if opts.VerifierModel != "" {
+			args = append(args, "--verifier-model", opts.VerifierModel)
 		}
 		if opts.Effort != "" {
 			args = append(args, "--effort", opts.Effort)

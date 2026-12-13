@@ -5530,3 +5530,21 @@ func TestFix15Finding1ParentMatchedDirectReservationCarryOver(t *testing.T) {
 		}
 	})
 }
+
+func TestBuildPaneJobsPropagatesWorkerAndVerifierModels(t *testing.T) {
+	jobs := BuildPaneJobs([]string{"r-rain-window"}, SuitePaneOpts{
+		Harness:       "alex",
+		Model:         "Qwen/Qwen4-35B-A3B",
+		WorkerModel:   "Qwen/Qwen4-35B",
+		VerifierModel: "openai/gpt-5.1-codex-max",
+	})
+	if len(jobs) != 1 {
+		t.Fatalf("len(jobs) = %d, want 1", len(jobs))
+	}
+	joined := strings.Join(jobs[0].Args, " ")
+	for _, want := range []string{"--worker-model Qwen/Qwen4-35B", "--verifier-model openai/gpt-5.1-codex-max"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("BuildPaneJobs args %q missing %q", joined, want)
+		}
+	}
+}

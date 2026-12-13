@@ -10,12 +10,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 
 	"automagik.si/lmark/internal/config"
 )
@@ -65,6 +67,15 @@ type OrchestrationInfo struct {
 	ToolCallsTotal       int     `json:"tool_calls_total,omitempty"`
 	ModularFilesCreated  int     `json:"modular_files_created,omitempty"`
 	EffectiveTokPerSec   float64 `json:"effective_tok_per_s,omitempty"`
+	OrchestratorModel    string  `json:"orchestrator_model,omitempty"`
+	WorkerModel          string  `json:"worker_model,omitempty"`
+	VerifierModel        string  `json:"verifier_model,omitempty"`
+	SubagentsSucceeded   int     `json:"subagents_succeeded,omitempty"`
+	SubagentsFailed      int     `json:"subagents_failed,omitempty"`
+	WorkerHandoffs       int     `json:"worker_handoffs,omitempty"`
+	Escalations          int     `json:"escalations,omitempty"`
+	VerifierRounds       int     `json:"verifier_rounds,omitempty"`
+	VerifierRescues      int     `json:"verifier_rescues,omitempty"`
 	Source               string  `json:"source,omitempty"` // "omp" | "claude" | "codex" | "agy" | "alex" | "qwen" | "workspace"
 }
 
@@ -407,8 +418,65 @@ func SanitizeMetaForPublic(m RunMeta) RunMeta {
 	}
 	m.Model = final
 	m.Recipe = SanitizeRecipeForPublic(m.Recipe, isLocal)
+	m.Orchestration = SanitizeOrchestrationForPublic(m.Orchestration)
 	m.Command = ""
 	return m
+}
+
+var roleModelSegmentPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
+
+// SanitizeRoleModelForPublic validates a role model identifier against a strict allowlist,
+// returning "" for any URL, path, IP literal, port suffix, or private/internal hostname.
+func SanitizeRoleModelForPublic(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.HasPrefix(s, "/") || strings.Contains(s, "://") ||
+		strings.Contains(s, "\\") || strings.Contains(s, "..") || strings.ContainsAny(s, "?#@~") {
+		return ""
+	}
+	for _, r := range s {
+		if unicode.IsSpace(r) {
+			return ""
+		}
+	}
+	segs := strings.Split(s, "/")
+	if len(segs) < 1 || len(segs) > 2 {
+		return ""
+	}
+	for _, seg := range segs {
+		if seg == "" || strings.HasPrefix(seg, ".") || !roleModelSegmentPattern.MatchString(seg) {
+			return ""
+		}
+		if colon := strings.LastIndexByte(seg, ':'); colon >= 0 {
+			if port := seg[colon+1:]; port != "" && strings.Trim(port, "0123456789") == "" {
+				return ""
+			}
+		}
+		if net.ParseIP(strings.TrimSuffix(strings.Trim(seg, "[]"), ".")) != nil {
+			return ""
+		}
+		low := strings.ToLower(strings.TrimSuffix(seg, "."))
+		if low == "localhost" {
+			return ""
+		}
+		for _, suf := range []string{".local", ".internal", ".lan", ".home", ".corp", ".intranet", ".ts.net"} {
+			if strings.HasSuffix(low, suf) {
+				return ""
+			}
+		}
+	}
+	return s
+}
+
+// SanitizeOrchestrationForPublic returns a copy of orch with role model fields sanitized.
+func SanitizeOrchestrationForPublic(orch *OrchestrationInfo) *OrchestrationInfo {
+	if orch == nil {
+		return nil
+	}
+	cp := *orch
+	cp.OrchestratorModel = SanitizeRoleModelForPublic(cp.OrchestratorModel)
+	cp.WorkerModel = SanitizeRoleModelForPublic(cp.WorkerModel)
+	cp.VerifierModel = SanitizeRoleModelForPublic(cp.VerifierModel)
+	return &cp
 }
 
 // AddModelAliases returns aliases plus extra as a new sorted slice without blank entries or

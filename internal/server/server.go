@@ -1306,8 +1306,12 @@ type LeaderboardRow struct {
 	AvgWatts        float64 `json:"avg_watts,omitempty"`
 	ElectricityUSD  float64 `json:"electricity_usd,omitempty"`
 	HasEnergy       bool    `json:"has_energy,omitempty"`
-	AvgInputTokens  int64   `json:"avg_input_tokens,omitempty"`
-	AvgOutputTokens int64   `json:"avg_output_tokens,omitempty"`
+	AvgInputTokens         int64    `json:"avg_input_tokens,omitempty"`
+	AvgOutputTokens        int64    `json:"avg_output_tokens,omitempty"`
+	TotalOutputTokens      int64    `json:"total_output_tokens,omitempty"`
+	VisualPer100Wh         float64  `json:"visual_per_100wh,omitempty"`
+	VisualPerMTok          float64  `json:"visual_per_mtok,omitempty"`
+	SubagentCompletionRate *float64 `json:"subagent_completion_rate,omitempty"`
 
 	// Axis 2: Real-Time Performance (separate badge — never blocks judging)
 	AvgFPS        float64              `json:"avg_fps,omitempty"`
@@ -2019,13 +2023,34 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 		sceneScores := make([]SceneScore, 0, len(activeScenes))
 		var sumHuman, sumCraft, sumTuring, sumGate, sumPerf, sumSpeed, sumOrch, sumCompletedTotal int
 		var bestWallSum, bestCostSum, bestEnergySum, bestJudgeSum float64
-		var bestWallN, bestCostN, bestEnergyN, bestJudgeN int
+		var bestWallN, bestCostN, bestEnergyN, bestJudgeN, selectedBestN, bestOutTokN int
+		var bestOutTokSum int64
+		var subSuccSum, subFailSum int
+		var invalidSubCounts bool
 		var bestJudgeModel string
 		var subSum, modSum, tokSSum, maxSuiteWallS float64
 		var subN, modN, tokSN, maxParSub int
 		completedCount := 0
 		passedCount := 0
 		lastCompletedTask := ""
+		recordBestPareto := func(b *runstore.RunBundle) {
+			if b == nil {
+				return
+			}
+			selectedBestN++
+			if b.Meta.Usage != nil && b.Meta.Usage.OutputTokens > 0 {
+				bestOutTokSum += b.Meta.Usage.OutputTokens
+				bestOutTokN++
+			}
+			if orch := b.Meta.Orchestration; orch != nil {
+				if orch.SubagentsSucceeded < 0 || orch.SubagentsFailed < 0 {
+					invalidSubCounts = true
+				} else {
+					subSuccSum += orch.SubagentsSucceeded
+					subFailSum += orch.SubagentsFailed
+				}
+			}
+		}
 
 		for _, sm := range activeScenes {
 			ss := SceneScore{
@@ -2040,6 +2065,7 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 				lastCompletedTask = sm.ID
 				sceneV2 := isV2Row
 				if sa.bestRun != nil {
+					recordBestPareto(sa.bestRun)
 					if sa.bestRun.Meta.SuiteVersion == tasks.SuiteVersionV2 {
 						sceneV2 = true
 					}
@@ -2158,6 +2184,17 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 					continue
 				}
 				sceneV2 := isV2Row || (sa.bestRun != nil && sa.bestRun.Meta.SuiteVersion == tasks.SuiteVersionV2)
+				if sa.bestRun != nil {
+					recordBestPareto(sa.bestRun)
+					if sa.bestRun.Meta.Energy != nil && sa.bestRun.Meta.Energy.EnergyWh > 0 {
+						bestEnergySum += sa.bestRun.Meta.Energy.EnergyWh
+						bestEnergyN++
+					}
+					if sa.bestRun.Judge != nil {
+						bestJudgeSum += sa.bestRun.Judge.Overall
+						bestJudgeN++
+					}
+				}
 				passed, gate, perf, _ := evalTechScoreForSuite(sa.bestRun.Eval, sceneV2)
 				var sp, oc int
 				if sceneV2 && sa.bestRun != nil {
@@ -2220,6 +2257,21 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 			if bestJudgeModel != "" {
 				r.JudgeModel = bestJudgeModel
 			}
+		}
+		if bestOutTokSum > 0 {
+			r.TotalOutputTokens = bestOutTokSum
+		}
+		if completedCount > 0 && selectedBestN == completedCount && bestJudgeN == selectedBestN {
+			if bestEnergyN == selectedBestN && bestEnergySum > 0 {
+				r.VisualPer100Wh = math.Round(((bestJudgeSum*100.0)/bestEnergySum)*100) / 100
+			}
+			if bestOutTokN == selectedBestN && bestOutTokSum > 0 {
+				r.VisualPerMTok = math.Round(((bestJudgeSum*1e6)/float64(bestOutTokSum))*100) / 100
+			}
+		}
+		if !invalidSubCounts && (subSuccSum+subFailSum) > 0 {
+			rate := math.Round((float64(subSuccSum)/float64(subSuccSum+subFailSum))*1000) / 10
+			r.SubagentCompletionRate = &rate
 		}
 
 		r.SceneScores = sceneScores
@@ -3572,6 +3624,21 @@ func validateJudgeIndependence(jr runstore.JudgeReport, meta runstore.RunMeta) e
 	}
 	if strings.TrimSpace(meta.ProducingRoute) != "" {
 		add(judgeModelKeys(meta.ProducingRoute))
+	}
+	if meta.Orchestration != nil {
+		for _, roleModel := range []string{
+			meta.Orchestration.OrchestratorModel,
+			meta.Orchestration.WorkerModel,
+			meta.Orchestration.VerifierModel,
+		} {
+			if strings.TrimSpace(roleModel) == "" {
+				continue
+			}
+			add(judgeModelKeys(roleModel))
+			if clean := runstore.SanitizeRoleModelForPublic(roleModel); clean != "" {
+				add(judgeModelKeys(clean))
+			}
+		}
 	}
 	for _, k := range judgeKeys {
 		if runKeys[k] {

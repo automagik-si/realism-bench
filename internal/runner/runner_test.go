@@ -2041,3 +2041,60 @@ func TestFix15CredentialsWhitespaceMissingIntermediateAndStarterManifest(t *test
 		}
 	})
 }
+
+func TestExecuteOrchestratorFallbackAfterJSONL(t *testing.T) {
+	origRun := runAgent
+	t.Cleanup(func() { runAgent = origRun })
+
+	sessionsRoot := t.TempDir()
+	t.Setenv("ALEX_SESSIONS_DIR", sessionsRoot)
+	st, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1) When neither explicit override nor JSONL reports orchestrator_model, fallback to PublicModel after JSONL parsing.
+	runAgent = func(_ context.Context, _ []string, opts hud.Options) (hud.Result, error) {
+		_ = os.WriteFile(filepath.Join(opts.WorkDir, "scene.txt"), []byte("ok\n"), 0o644)
+		now := time.Now()
+		return hud.Result{StartedAt: now, EndedAt: now.Add(time.Second), WallS: 1}, nil
+	}
+	b1, err := Execute(context.Background(), st, RunRequest{
+		Task: tasks.Task{ID: "r-rain-window", Title: "Rain"},
+		User: "tester", Harness: "alex", Model: "local/alex-swarm",
+		Recipe:      &runstore.RecipeInfo{ID: "qwen4", Model: "Qwen/Qwen4-35B-A3B"},
+		WorkerModel: "Qwen/Qwen4-35B", VerifierModel: "openai/gpt-5.1-codex",
+		Headless: true, DisableHUD: true, SkipPower: true, SkipMetrics: true,
+	})
+	if err != nil {
+		t.Fatalf("Execute fallback case: %v", err)
+	}
+	if b1.Meta.Orchestration == nil || b1.Meta.Orchestration.OrchestratorModel != "Qwen/Qwen4-35B-A3B" {
+		t.Fatalf("expected fallback OrchestratorModel=Qwen/Qwen4-35B-A3B, got %+v", b1.Meta.Orchestration)
+	}
+	if b1.Meta.Orchestration.WorkerModel != "Qwen/Qwen4-35B" || b1.Meta.Orchestration.VerifierModel != "openai/gpt-5.1-codex" {
+		t.Fatalf("unexpected propagated worker/verifier models: %+v", b1.Meta.Orchestration)
+	}
+
+	// 2) When JSONL reports orchestrator_model, do NOT overwrite with PublicModel.
+	runAgent = func(_ context.Context, _ []string, opts hud.Options) (hud.Result, error) {
+		_ = os.WriteFile(filepath.Join(opts.WorkDir, "scene.txt"), []byte("ok\n"), 0o644)
+		sDir := filepath.Join(sessionsRoot, encodeSessionDir(opts.WorkDir))
+		_ = os.MkdirAll(sDir, 0o755)
+		_ = os.WriteFile(filepath.Join(sDir, "s.jsonl"), []byte(`{"type":"role_config","orchestrator_model":"anthropic/claude-opus-4-6"}`+"\n"), 0o644)
+		now := time.Now()
+		return hud.Result{StartedAt: now, EndedAt: now.Add(time.Second), WallS: 1}, nil
+	}
+	b2, err := Execute(context.Background(), st, RunRequest{
+		Task: tasks.Task{ID: "r-rain-window", Title: "Rain"},
+		User: "tester", Harness: "alex", Model: "local/alex-swarm",
+		Recipe:   &runstore.RecipeInfo{ID: "qwen4", Model: "Qwen/Qwen4-35B-A3B"},
+		Headless: true, DisableHUD: true, SkipPower: true, SkipMetrics: true,
+	})
+	if err != nil {
+		t.Fatalf("Execute jsonl case: %v", err)
+	}
+	if b2.Meta.Orchestration == nil || b2.Meta.Orchestration.OrchestratorModel != "anthropic/claude-opus-4-6" {
+		t.Fatalf("expected JSONL OrchestratorModel=anthropic/claude-opus-4-6, got %+v", b2.Meta.Orchestration)
+	}
+}

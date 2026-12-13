@@ -214,8 +214,10 @@ func cmdRun(ctx context.Context, args []string) error {
 	var (
 		harnessID   = fs.String("harness", "", "agent harness (agy, claude, codex, qwen, omp, dsh, custom, manual)")
 		profile     = fs.String("profile", "", "optional harness profile (e.g. omp --profile custom)")
-		model       = fs.String("model", "", "model identifier")
-		effort      = fs.String("effort", "", "reasoning effort (e.g. high, xhigh)")
+		model         = fs.String("model", "", "model identifier")
+		workerModel   = fs.String("worker-model", "", "optional worker model identifier for multi-model orchestration")
+		verifierModel = fs.String("verifier-model", "", "optional verifier model identifier for multi-model orchestration")
+		effort        = fs.String("effort", "", "reasoning effort (e.g. high, xhigh)")
 		userHandle  = fs.String("user", "", "user handle for leaderboard attribution")
 		customCmd   = fs.String("cmd", "", "custom command template ({prompt} or {prompt_file})")
 		suiteFlag   = fs.String("suite", tasks.DefaultSuiteVersion, "benchmark suite version: 1.0 (baseline) or 2.0 (parallel swarm)")
@@ -323,8 +325,10 @@ func cmdRun(ctx context.Context, args []string) error {
 				Concurrency:  *concurrency,
 				Harness:      h,
 				Profile:      strings.TrimSpace(*profile),
-				Model:        strings.TrimSpace(*model),
-				Effort:       strings.TrimSpace(*effort),
+				Model:         strings.TrimSpace(*model),
+				WorkerModel:   strings.TrimSpace(*workerModel),
+				VerifierModel: strings.TrimSpace(*verifierModel),
+				Effort:        strings.TrimSpace(*effort),
 				User:         u,
 				CustomCmd:    *customCmd,
 				Yolo:         *yolo,
@@ -394,6 +398,8 @@ func cmdRun(ctx context.Context, args []string) error {
 				Harness:          h,
 				Profile:          strings.TrimSpace(*profile),
 				Model:            strings.TrimSpace(*model),
+				WorkerModel:      strings.TrimSpace(*workerModel),
+				VerifierModel:    strings.TrimSpace(*verifierModel),
 				Effort:           strings.TrimSpace(*effort),
 				Yolo:             *yolo,
 				Headless:         *headless,

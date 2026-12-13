@@ -87,7 +87,7 @@ export function RunDetail({ runID, onBack }: Props) {
             ← Back to Rankings
           </button>
           <h1>
-            {friendlyModelName(meta.model, meta.effort)} — {sceneFriendlyName(meta.task)}
+            {friendlyModelName(meta.model, meta.effort, meta.recipe?.model)} — {sceneFriendlyName(meta.task)}
           </h1>
           <p className="subtitle">
             Built from pure code in {formatTime(meta.wall_s)}
