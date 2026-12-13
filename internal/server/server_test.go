@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"io/fs"
 	"mime/multipart"
 	"net/http"
@@ -4455,5 +4456,165 @@ func TestLeaderboardParetoAndSubagentCompletionRate(t *testing.T) {
 	rowC := byModel["model-c"]
 	if _, ok := rowC["subagent_completion_rate"]; ok {
 		t.Fatalf("model-c unavailable outcomes should omit subagent_completion_rate, got %v", rowC["subagent_completion_rate"])
+	}
+
+	// System D: 2 judged scenes with energy for both, output tokens for ONLY 1 ->
+	// total_output_tokens and visual_per_mtok must be omitted, while visual_per_100wh is emitted.
+	seedScene("r-rain-window", "model-d", 60, 80, 50, 500_000, 1, 0, 1)
+	seedScene("r-glass-counter", "model-d", 60, 80, 50, 0, 1, 0, 1)
+
+	resp2, err := http.Get(ts.URL + "/api/v1/leaderboard?suite=2.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp2.Body.Close()
+	rawResp2 := map[string]any{}
+	if err := json.NewDecoder(resp2.Body).Decode(&rawResp2); err != nil {
+		t.Fatal(err)
+	}
+	rowsRaw2, _ := json.Marshal(rawResp2["rows"])
+	var rawMaps2 []map[string]any
+	_ = json.Unmarshal(rowsRaw2, &rawMaps2)
+	var rowD map[string]any
+	for _, rm := range rawMaps2 {
+		if rm["model"] == "model-d" {
+			rowD = rm
+		}
+	}
+	if rowD == nil {
+		t.Fatal("missing model-d row")
+	}
+	if _, ok := rowD["total_output_tokens"]; ok {
+		t.Fatalf("model-d partial output tokens should omit total_output_tokens, got %v", rowD["total_output_tokens"])
+	}
+	if _, ok := rowD["visual_per_mtok"]; ok {
+		t.Fatalf("model-d partial output tokens should omit visual_per_mtok, got %v", rowD["visual_per_mtok"])
+	}
+	if rowD["visual_per_100wh"] != float64(160) {
+		t.Fatalf("model-d visual_per_100wh = %v, want 160", rowD["visual_per_100wh"])
+	}
+}
+
+func TestSubmitPublicRoleModelRoundTripAndJudgeIndependence(t *testing.T) {
+	dst, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := server.New(server.Options{Store: dst, AllowSubmit: true})
+	t.Cleanup(srv.Close)
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	src, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, dir, err := src.NewRunDir("r-rain-window", "alex", "anthropic/claude-opus-4-6")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bundle := runstore.RunBundle{
+		Dir: dir,
+		Meta: runstore.RunMeta{
+			ID:           id,
+			Task:         "r-rain-window",
+			SuiteVersion: tasks.SuiteVersionV2,
+			User:         "tester",
+			Harness:      "alex",
+			Model:        "anthropic/claude-opus-4-6",
+			StartedAt:    time.Now().UTC(),
+			Orchestration: &runstore.OrchestrationInfo{
+				OrchestratorModel: "box.home.arpa/v1/models",
+				WorkerModel:       "C:/Users/alice/secret-weights",
+				VerifierModel:     "10.0.0.5:32b",
+				Source:            "alex",
+			},
+		},
+		Eval: &runstore.EvalReport{RunID: id, Passed: true},
+	}
+
+	res, err := client.Submit(ts.URL, "", bundle)
+	if err != nil || !res.OK {
+		t.Fatalf("client.Submit failed: err=%v res=%+v", err, res)
+	}
+
+	runsResp, err := http.Get(ts.URL + "/api/v1/runs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer runsResp.Body.Close()
+	rawRuns, err := io.ReadAll(runsResp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, secret := range []string{"home.arpa", "C:/", "alice", "10.0.0.5"} {
+		if strings.Contains(string(rawRuns), secret) {
+			t.Fatalf("GET /api/v1/runs leaked %q: %s", secret, string(rawRuns))
+		}
+	}
+
+	// Private-prefixed worker route preserves host-neutral leaf for judge independence
+	// both at submit time and on later PATCH /judge while leaking zero private host info.
+	id2, dir2, err := src.NewRunDir("r-rain-window", "alex", "anthropic/claude-opus-4-6")
+	if err != nil {
+		t.Fatal(err)
+	}
+	workerBundle := runstore.RunBundle{
+		Dir: dir2,
+		Meta: runstore.RunMeta{
+			ID:           id2,
+			Task:         "r-rain-window",
+			SuiteVersion: tasks.SuiteVersionV2,
+			User:         "tester",
+			Harness:      "alex",
+			Model:        "anthropic/claude-opus-4-6",
+			StartedAt:    time.Now().UTC(),
+			Orchestration: &runstore.OrchestrationInfo{
+				OrchestratorModel: "anthropic/claude-opus-4-6",
+				WorkerModel:       "gpu-box.home.arpa/Qwen4-35B-A3B",
+				VerifierModel:     "box.internal:8000/qwen4:35b",
+				Source:            "alex",
+			},
+		},
+		Eval: &runstore.EvalReport{RunID: id2, Passed: true},
+	}
+
+	// Attached matching judge must be rejected at submit time.
+	withSelfJudge := workerBundle
+	withSelfJudge.Judge = &runstore.JudgeReport{JudgeModel: "Qwen/Qwen4-35B-A3B-high", Overall: 90, Summary: "self"}
+	if _, err := client.Submit(ts.URL, "", withSelfJudge); err == nil || !strings.Contains(err.Error(), "HTTP 400") {
+		t.Fatalf("expected HTTP 400 for attached worker-matching judge, got %v", err)
+	}
+
+	// Clean submit succeeds and later PATCH /judge blocks matching worker & verifier leaves.
+	res2, err := client.Submit(ts.URL, "", workerBundle)
+	if err != nil || !res2.OK {
+		t.Fatalf("workerBundle Submit failed: err=%v res=%+v", err, res2)
+	}
+	detailResp, err := http.Get(ts.URL + "/api/v1/runs/" + res2.RunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer detailResp.Body.Close()
+	detailBody, _ := io.ReadAll(detailResp.Body)
+	for _, secret := range []string{"home.arpa", "gpu-box", "box.internal", "8000"} {
+		if strings.Contains(string(detailBody), secret) {
+			t.Fatalf("run detail leaked %q: %s", secret, string(detailBody))
+		}
+	}
+	if !strings.Contains(string(detailBody), `"local/Qwen4-35B-A3B"`) {
+		t.Fatalf("expected host-neutral local/Qwen4-35B-A3B in run detail, got %s", string(detailBody))
+	}
+	for _, selfJudge := range []string{"Qwen/Qwen4-35B-A3B-high", "qwen4:35b-max"} {
+		if err := client.AttachJudge(ts.URL, "", res2.RunID, &runstore.JudgeReport{
+			JudgeModel: selfJudge, Overall: 85, Summary: "self",
+		}); err == nil || !strings.Contains(err.Error(), "HTTP 400") {
+			t.Fatalf("AttachJudge(%q) = %v, want HTTP 400", selfJudge, err)
+		}
+	}
+	if err := client.AttachJudge(ts.URL, "", res2.RunID, &runstore.JudgeReport{
+		JudgeModel: "google/gemini-2.5-pro", Overall: 88, Summary: "ok",
+	}); err != nil {
+		t.Fatalf("independent AttachJudge failed: %v", err)
 	}
 }

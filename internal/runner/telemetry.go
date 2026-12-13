@@ -3699,8 +3699,45 @@ func parseAlexOrchestrationFiles(topFiles, subFiles []string) *runstore.Orchestr
 				}
 				if json.Unmarshal(trimmed, &rec) == nil {
 					recType := strings.ToLower(strings.TrimSpace(rec.Type))
-					if recType != "message" && recType != "tool_result" && recType != "toolresult" &&
-						recType != "tool_call" && recType != "toolcall" && recType != "user" {
+					isRoleEvent := false
+					isSummaryEvent := false
+					switch recType {
+					case "session", "session_meta", "run_start", "run_meta",
+						"role_model", "role_config", "model_config":
+						isRoleEvent = true
+					case "orchestration", "orchestration_summary", "telemetry_summary",
+						"alex_summary", "session_summary", "run_summary", "summary":
+						isRoleEvent = true
+						isSummaryEvent = true
+					case "worker_outcome", "subagent_outcome", "worker_result", "subagent_result",
+						"task_outcome", "worker_done", "subagent_done", "worker_end", "subagent_end",
+						"task_end", "worker_completed", "worker_failed", "subagent_completed",
+						"subagent_failed", "task_completed", "task_failed":
+						isRoleEvent = true
+						tk, ak := strings.TrimSpace(rec.TaskID), strings.TrimSpace(rec.AttemptID)
+						if tk != "" || ak != "" {
+							if term := parseAlexTerminalOutcome(recType, rec.Outcome, rec.Status); term != "" {
+								outcomes[tk+"\x00"+ak] = term
+							}
+						}
+					case "worker_handoff", "subagent_handoff", "handoff":
+						isRoleEvent = true
+						handoffs += incCount(rec.Count)
+					case "escalation", "worker_escalation", "subagent_escalation":
+						isRoleEvent = true
+						escalations += incCount(rec.Count)
+					case "verifier_round", "verification_round", "verify_round", "verifier_result":
+						isRoleEvent = true
+						verifierRounds += incCount(rec.Count)
+						if rec.Rescued || strings.EqualFold(strings.TrimSpace(rec.Outcome), "rescued") ||
+							strings.EqualFold(strings.TrimSpace(rec.Status), "rescued") {
+							verifierRescues++
+						}
+					case "verifier_rescue":
+						isRoleEvent = true
+						verifierRescues += incCount(rec.Count)
+					}
+					if isRoleEvent {
 						applyRoles(&rec.alexSummaryFields)
 						applyRoles(rec.Orchestration)
 						applyRoles(rec.Data)
@@ -3717,39 +3754,12 @@ func parseAlexOrchestrationFiles(topFiles, subFiles []string) *runstore.Orchestr
 								}
 							}
 						}
-						switch recType {
-						case "worker_outcome", "subagent_outcome", "worker_result", "subagent_result",
-							"task_outcome", "worker_done", "subagent_done", "worker_end", "subagent_end",
-							"task_end", "worker_completed", "worker_failed", "subagent_completed",
-							"subagent_failed", "task_completed", "task_failed":
-							tk, ak := strings.TrimSpace(rec.TaskID), strings.TrimSpace(rec.AttemptID)
-							if tk != "" || ak != "" {
-								if term := parseAlexTerminalOutcome(recType, rec.Outcome, rec.Status); term != "" {
-									outcomes[tk+"\x00"+ak] = term
-								}
-							}
-						case "worker_handoff", "subagent_handoff", "handoff":
-							handoffs += incCount(rec.Count)
-						case "escalation", "worker_escalation", "subagent_escalation":
-							escalations += incCount(rec.Count)
-						case "verifier_round", "verification_round", "verify_round", "verifier_result":
-							verifierRounds += incCount(rec.Count)
-							if rec.Rescued || strings.EqualFold(strings.TrimSpace(rec.Outcome), "rescued") ||
-								strings.EqualFold(strings.TrimSpace(rec.Status), "rescued") {
-								verifierRescues++
-							}
-						case "verifier_rescue":
-							verifierRescues += incCount(rec.Count)
-						}
-						if recType == "orchestration_summary" || recType == "telemetry_summary" ||
-							recType == "alex_summary" || recType == "session_summary" ||
-							recType == "summary" || recType == "orchestration" ||
-							rec.Summary != nil || rec.Orchestration != nil {
-							applySummary(&rec.alexSummaryFields)
-							applySummary(rec.Orchestration)
-							applySummary(rec.Data)
-							applySummary(rec.Summary)
-						}
+					}
+					if isSummaryEvent {
+						applySummary(&rec.alexSummaryFields)
+						applySummary(rec.Orchestration)
+						applySummary(rec.Data)
+						applySummary(rec.Summary)
 					}
 				}
 			}

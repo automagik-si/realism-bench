@@ -1498,6 +1498,7 @@ func TestSanitizeRoleModelForPublic(t *testing.T) {
 		"Qwen/Qwen4-35B-A3B",
 		"openai/gpt-5.1-codex-max",
 		"qwen/qwen3:32b",
+		"qwen4:35b",
 		"  deepseek/deepseek-v3  ",
 	}
 	for _, raw := range allowed {
@@ -1506,18 +1507,39 @@ func TestSanitizeRoleModelForPublic(t *testing.T) {
 		}
 	}
 
+	projected := map[string]string{
+		"http://127.0.0.1:8000/v1/qwen":          "local/qwen",
+		"http://127.0.0.1:8000/v1/qwen?key=1#f":  "local/qwen",
+		"~/models/qwen":                          "local/qwen",
+		"/home/alice/weights/Qwen4-35B":          "local/Qwen4-35B",
+		"gpu-box.local/Qwen4-35B":                "local/Qwen4-35B",
+		"box.home.arpa/qwen4:35b":                "local/qwen4:35b",
+		"box.internal:8000/qwen4:35b":            "local/qwen4:35b",
+		"node.ts.net/Qwen4-35B-A3B":              "local/Qwen4-35B-A3B",
+		"10.0.0.5:8000/Qwen4-35B":                "local/Qwen4-35B",
+		"[::1]:8000/qwen4":                       "local/qwen4",
+		"localhost/Qwen4-35B":                    "local/Qwen4-35B",
+	}
+	for raw, want := range projected {
+		if got := SanitizeRoleModelForPublic(raw); got != want {
+			t.Errorf("SanitizeRoleModelForPublic(%q) = %q, want %q", raw, got, want)
+		}
+	}
+
 	rejected := []string{
 		"",
 		"   ",
 		"/etc/passwd",
-		"http://127.0.0.1:8000/v1/qwen",
+		"C:/models/qwen4",
+		"C:/Users/alice/Qwen4-35B",
 		"https://api.openai.com/v1/models",
+		"http://localhost:8000/v1/models",
+		"http://localhost:8000/v1/users",
 		`\\server\share\model`,
 		"../secret/model",
 		"org/model?key=1",
 		"org/model#frag",
 		"user@host/model",
-		"~/models/qwen",
 		"org/my model",
 		"a/b/c",
 		"org/",
@@ -1525,18 +1547,24 @@ func TestSanitizeRoleModelForPublic(t *testing.T) {
 		"org/.hidden",
 		"127.0.0.1/model",
 		"10.0.0.5.",
+		"10.0.0.5:32b",
+		"10.0.0.5.:32b",
+		"[2001:db8::1]:32b",
 		"2001:db8::1",
 		"myhost:8000/model",
 		"vllm:11434",
 		"localhost/model",
 		"LOCALHOST.",
-		"gpu-box.local/Qwen4-35B",
+		"box.home.arpa",
+		"box.home.arpa:32b",
+		"box.internal:8000",
 		"svc.internal/model",
 		"nas.lan/model",
 		"mac.home./model",
 		"srv.corp/model",
 		"gw.intranet/model",
 		"node.ts.net/model",
+		"org.with.dot/qwen4",
 		strings.Repeat("a", 129),
 	}
 	for _, raw := range rejected {
@@ -1556,7 +1584,7 @@ func TestSanitizeMetaForPublicSanitizesOrchestration(t *testing.T) {
 		Orchestration: &OrchestrationInfo{
 			OrchestratorModel:  "node.ts.net/Qwen4-35B",
 			WorkerModel:        "Qwen/Qwen4-35B-A3B",
-			VerifierModel:      "http://localhost:8000/v1/verifier",
+			VerifierModel:      "http://localhost:8000/v1/models",
 			SubagentsSucceeded: 2,
 			SubagentsFailed:    1,
 			WorkerHandoffs:     3,
@@ -1567,8 +1595,8 @@ func TestSanitizeMetaForPublicSanitizesOrchestration(t *testing.T) {
 	if once.Orchestration == nil {
 		t.Fatal("expected Orchestration to be preserved")
 	}
-	if once.Orchestration.OrchestratorModel != "" {
-		t.Fatalf("OrchestratorModel leaked: %q", once.Orchestration.OrchestratorModel)
+	if once.Orchestration.OrchestratorModel != "local/Qwen4-35B" {
+		t.Fatalf("OrchestratorModel = %q, want local/Qwen4-35B", once.Orchestration.OrchestratorModel)
 	}
 	if once.Orchestration.WorkerModel != "Qwen/Qwen4-35B-A3B" {
 		t.Fatalf("WorkerModel = %q, want Qwen/Qwen4-35B-A3B", once.Orchestration.WorkerModel)

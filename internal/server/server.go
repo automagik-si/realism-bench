@@ -2258,7 +2258,7 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 				r.JudgeModel = bestJudgeModel
 			}
 		}
-		if bestOutTokSum > 0 {
+		if completedCount > 0 && selectedBestN == completedCount && bestOutTokN == selectedBestN && bestOutTokSum > 0 {
 			r.TotalOutputTokens = bestOutTokSum
 		}
 		if completedCount > 0 && selectedBestN == completedCount && bestJudgeN == selectedBestN {

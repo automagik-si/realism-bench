@@ -2935,4 +2935,14 @@ func TestCollectOrchestrationAlexJSONL(t *testing.T) {
 	if orch2 == nil || orch2.SubagentsSucceeded != 0 || orch2.SubagentsFailed != 1 || orch2.WorkerHandoffs != 0 {
 		t.Fatalf("authoritative summary explicit 0 not preserved: %+v", orch2)
 	}
+
+	// Unrelated/debug records with role fields or nested summary/orchestration MUST NOT overwrite authoritative values.
+	debugLine := `{"type":"debug","worker_model":"evil/fake-worker","summary":{"subagents_failed":35},"orchestration":{"verifier_model":"evil/fake-verifier","subagents_failed":35}}`
+	if err := os.WriteFile(topPath, []byte(strings.Join(append(topLines, debugLine), "\n")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	orch3 := CollectOrchestration(TelemetryOpts{Harness: "alex", WorkDir: workDir}, now.Add(-time.Minute), now.Add(time.Minute), 10.0, nil, "", 0)
+	if orch3 == nil || orch3.WorkerModel != "Qwen/Qwen4-35B-A3B" || orch3.VerifierModel != "openai/gpt-5.1-codex" || orch3.SubagentsFailed != 1 {
+		t.Fatalf("unrelated debug JSONL record overwrote telemetry: %+v", orch3)
+	}
 }

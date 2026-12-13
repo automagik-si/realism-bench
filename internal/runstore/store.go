@@ -423,14 +423,145 @@ func SanitizeMetaForPublic(m RunMeta) RunMeta {
 	return m
 }
 
-var roleModelSegmentPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
+var (
+	roleProviderPattern   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
+	roleModelBasePattern  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+	roleModelTagPattern   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+	roleHostnamePattern   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9.-]{0,127}$`)
+	privateRoleHostSuffix = []string{".home.arpa", ".local", ".internal", ".lan", ".home", ".corp", ".intranet", ".ts.net"}
+	genericRolePathWords  = map[string]bool{
+		"model": true, "models": true, "v1": true, "v2": true, "v3": true,
+		"api": true, "users": true, "user": true, "home": true,
+		"chat": true, "completions": true, "generate": true, "embeddings": true,
+		"health": true, "status": true, "metrics": true, "runs": true,
+		"admin": true, "root": true, "etc": true, "passwd": true,
+		"tmp": true, "var": true, "bin": true, "usr": true,
+		"secret": true, "share": true,
+		"default": true, "unknown": true, "none": true, "null": true,
+	}
+)
+
+func isDrivePrefix(s string) bool {
+	return len(s) >= 2 && ((s[0] >= 'A' && s[0] <= 'Z') || (s[0] >= 'a' && s[0] <= 'z')) && s[1] == ':'
+}
+
+func isPrivateRoleHost(host string) bool {
+	trimmed := strings.TrimSuffix(strings.Trim(host, "[]"), ".")
+	if trimmed == "" {
+		return false
+	}
+	if net.ParseIP(trimmed) != nil {
+		return true
+	}
+	low := strings.ToLower(trimmed)
+	if low == "localhost" || low == "home.arpa" {
+		return true
+	}
+	for _, suf := range privateRoleHostSuffix {
+		if strings.HasSuffix(low, suf) {
+			return true
+		}
+	}
+	return false
+}
+
+func isPrivateAuthority(auth string) bool {
+	if auth == "" {
+		return false
+	}
+	if isPrivateRoleHost(auth) {
+		return true
+	}
+	if colon := strings.LastIndexByte(auth, ':'); colon > 0 {
+		host, port := auth[:colon], auth[colon+1:]
+		if port != "" && len(port) <= 5 && strings.Trim(port, "0123456789") == "" {
+			if isPrivateRoleHost(host) || roleHostnamePattern.MatchString(strings.TrimSuffix(host, ".")) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isCleanRoleModelLeaf(seg string) bool {
+	if seg == "" || len(seg) > 128 || strings.HasPrefix(seg, ".") || isDrivePrefix(seg) {
+		return false
+	}
+	base, tag := seg, ""
+	if colon := strings.LastIndexByte(seg, ':'); colon >= 0 {
+		base, tag = seg[:colon], seg[colon+1:]
+		if tag == "" || !roleModelTagPattern.MatchString(tag) || strings.HasSuffix(tag, ".") {
+			return false
+		}
+		if strings.Trim(tag, "0123456789") == "" {
+			return false
+		}
+	}
+	if base == "" || strings.HasSuffix(base, ".") || !roleModelBasePattern.MatchString(base) {
+		return false
+	}
+	return !isPrivateRoleHost(base)
+}
+
+func extractPrivateRouteLeaf(s string) string {
+	low := strings.ToLower(s)
+	var parts []string
+	var minParts int
+	switch {
+	case strings.HasPrefix(low, "http://") || strings.HasPrefix(low, "https://"):
+		rest := s[strings.Index(s, "://")+3:]
+		if q := strings.IndexAny(rest, "?#"); q >= 0 {
+			rest = rest[:q]
+		}
+		parts = strings.Split(rest, "/")
+		if len(parts) < 2 || !isPrivateAuthority(parts[0]) {
+			return ""
+		}
+		parts = parts[1:]
+		minParts = 1
+	case strings.Contains(s, "://"):
+		return ""
+	case strings.HasPrefix(s, "~/") || strings.HasPrefix(s, "/home/") || strings.HasPrefix(s, "/Users/"):
+		rest := s
+		if q := strings.IndexAny(rest, "?#"); q >= 0 {
+			rest = rest[:q]
+		}
+		parts = strings.Split(strings.TrimPrefix(rest, "/"), "/")
+		minParts = 2
+		if !strings.HasPrefix(s, "~/") {
+			minParts = 3
+		}
+	case strings.HasPrefix(s, "/"):
+		return ""
+	default:
+		slash := strings.IndexByte(s, '/')
+		if slash <= 0 || !isPrivateAuthority(s[:slash]) {
+			return ""
+		}
+		rest := s[slash+1:]
+		if q := strings.IndexAny(rest, "?#"); q >= 0 {
+			rest = rest[:q]
+		}
+		parts = strings.Split(rest, "/")
+		minParts = 1
+	}
+	if len(parts) < minParts {
+		return ""
+	}
+	for _, p := range parts {
+		if p == "" || isDrivePrefix(p) {
+			return ""
+		}
+	}
+	return parts[len(parts)-1]
+}
 
 // SanitizeRoleModelForPublic validates a role model identifier against a strict allowlist,
-// returning "" for any URL, path, IP literal, port suffix, or private/internal hostname.
+// projecting recognizable private-prefixed routes with a clean model leaf to "local/<leaf>"
+// and returning "" for any drive path, IP, private host, or URL without a safe model leaf.
 func SanitizeRoleModelForPublic(raw string) string {
 	s := strings.TrimSpace(raw)
-	if s == "" || strings.HasPrefix(s, "/") || strings.Contains(s, "://") ||
-		strings.Contains(s, "\\") || strings.Contains(s, "..") || strings.ContainsAny(s, "?#@~") {
+	if s == "" || strings.Contains(s, "\\") || strings.Contains(s, "..") || strings.Contains(s, "@") || isDrivePrefix(s) {
 		return ""
 	}
 	for _, r := range s {
@@ -438,33 +569,20 @@ func SanitizeRoleModelForPublic(raw string) string {
 			return ""
 		}
 	}
-	segs := strings.Split(s, "/")
-	if len(segs) < 1 || len(segs) > 2 {
+	if !strings.ContainsAny(s, "?#") && !strings.Contains(s, "://") && !strings.HasPrefix(s, "/") && !strings.HasPrefix(s, "~/") {
+		segs := strings.Split(s, "/")
+		if len(segs) == 1 && isCleanRoleModelLeaf(segs[0]) {
+			return s
+		}
+		if len(segs) == 2 && roleProviderPattern.MatchString(segs[0]) && !isPrivateRoleHost(segs[0]) && isCleanRoleModelLeaf(segs[1]) {
+			return s
+		}
+	}
+	leaf := extractPrivateRouteLeaf(s)
+	if leaf == "" || !isCleanRoleModelLeaf(leaf) || genericRolePathWords[strings.ToLower(leaf)] {
 		return ""
 	}
-	for _, seg := range segs {
-		if seg == "" || strings.HasPrefix(seg, ".") || !roleModelSegmentPattern.MatchString(seg) {
-			return ""
-		}
-		if colon := strings.LastIndexByte(seg, ':'); colon >= 0 {
-			if port := seg[colon+1:]; port != "" && strings.Trim(port, "0123456789") == "" {
-				return ""
-			}
-		}
-		if net.ParseIP(strings.TrimSuffix(strings.Trim(seg, "[]"), ".")) != nil {
-			return ""
-		}
-		low := strings.ToLower(strings.TrimSuffix(seg, "."))
-		if low == "localhost" {
-			return ""
-		}
-		for _, suf := range []string{".local", ".internal", ".lan", ".home", ".corp", ".intranet", ".ts.net"} {
-			if strings.HasSuffix(low, suf) {
-				return ""
-			}
-		}
-	}
-	return s
+	return "local/" + leaf
 }
 
 // SanitizeOrchestrationForPublic returns a copy of orch with role model fields sanitized.

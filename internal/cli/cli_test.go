@@ -721,6 +721,59 @@ func TestRecomputeMissingOrchestrationAndPatchPreservation(t *testing.T) {
 	if standaloneReloaded.Meta.Orchestration == nil || standaloneReloaded.Meta.Orchestration.SuiteID != "" {
 		t.Fatalf("standalone run must keep empty SuiteID after backfill, got %+v", standaloneReloaded.Meta.Orchestration)
 	}
+
+	// Late backfill preserves existing WorkerModel, VerifierModel, and OrchestratorModel across reload.
+	roleID, roleDir, err := store.NewRunDir("r-rain-window", "alex", "anthropic/claude-opus-4-6")
+	if err != nil {
+		t.Fatal(err)
+	}
+	roleSlug := filepath.Base(roleDir)
+	roleSessDir := filepath.Join(home, ".alex", "sessions", "--realism-bench--staging-r-rain-window-"+roleSlug+"-workspace")
+	if err := os.MkdirAll(roleSessDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(roleSessDir, "late.jsonl"), []byte(
+		`{"type":"worker_outcome","task_id":"t1","attempt_id":"a1","status":"failed"}`+"\n",
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveMeta(roleDir, runstore.RunMeta{
+		ID:           roleID,
+		Task:         "r-rain-window",
+		SuiteVersion: "2.0",
+		User:         "demo",
+		Harness:      "alex",
+		Model:        "anthropic/claude-opus-4-6",
+		StartedAt:    now.Add(-time.Minute),
+		EndedAt:      now,
+		WallSeconds:  45,
+		Orchestration: &runstore.OrchestrationInfo{
+			OrchestratorModel: "anthropic/claude-opus-4-6",
+			WorkerModel:       "Qwen/Qwen4-35B-A3B",
+			VerifierModel:     "openai/gpt-5.1-codex",
+			Source:            "workspace",
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	roleBundle, err := store.Load(roleID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !recomputeMissingOrchestration(store, &roleBundle) {
+		t.Fatal("expected recomputeMissingOrchestration to backfill late alex outcome")
+	}
+	roleReloaded, err := store.Load(roleID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := roleReloaded.Meta.Orchestration
+	if o == nil || o.Source != "alex" || o.SubagentsFailed != 1 ||
+		o.OrchestratorModel != "anthropic/claude-opus-4-6" ||
+		o.WorkerModel != "Qwen/Qwen4-35B-A3B" ||
+		o.VerifierModel != "openai/gpt-5.1-codex" {
+		t.Fatalf("late backfill altered role provenance or missed failure: %+v", o)
+	}
 }
 
 func TestRecomputeAndSubmitPatchRejectLongerRunNeighbors(t *testing.T) {
