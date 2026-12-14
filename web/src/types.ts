@@ -230,6 +230,7 @@ export interface JudgeReport {
 }
 
 export interface RunScoreSummary {
+  scoring_version?: string;
   total: number;
   human: number;
   craft?: number;
@@ -238,11 +239,33 @@ export interface RunScoreSummary {
   perf: number;
   speed?: number;
   efficiency?: number;
+  score_gate?: number;
+  score_perf?: number;
+  score_craft?: number;
+  score_turing?: number;
+  score_speed?: number;
   score_efficiency?: number;
+  score_orch?: number;
+  score_human?: number;
+  score_low?: number;
+  score_high?: number;
   orch?: number;
   craft_source?: string;
+  judge_count?: number;
+  judge_models?: string[];
+  judge_status?: string;
+  provisional?: boolean;
+  eligible?: boolean;
+  exclusion_reasons?: string[];
+  cost_basis?: string;
+  cost_coverage?: string;
+  wall_coverage?: string;
+  rt_source?: string;
+  distinct_voters?: number;
   avg_realism_tier?: number;
   tier_votes?: number;
+  fooled_count?: number;
+  fooling_total?: number;
   fooling_rate: number;
   fooling_ci_low: number;
   fooling_ci_high: number;
@@ -299,6 +322,7 @@ export interface SceneScore {
   id: string;
   label: string;
   tier?: string;
+  scoring_version?: string;
   completed: boolean;
   evaluated?: boolean;
   score: number;
@@ -310,7 +334,15 @@ export interface SceneScore {
   score_speed?: number;
   score_efficiency?: number;
   score_orch?: number;
+  score_low?: number;
+  score_high?: number;
   craft_source?: string;
+  rt_source?: string;
+  cost_basis?: string;
+  cost_effective_usd?: number;
+  wall_valid?: boolean;
+  cost_valid?: boolean;
+  judge_valid?: boolean;
   passed: boolean;
   avg_fps?: number;
   realtime: boolean;
@@ -323,12 +355,52 @@ export interface SceneScore {
   effective_tok_per_s?: number;
   avg_realism_tier?: number;
   tier_votes?: number;
+  reality_votes?: number;
+  fooled_count?: number;
+  distinct_voters?: number;
   judge_score?: number;
   judge_model?: string;
   runs: number;
   run_id?: string;
   screenshot_url?: string;
   failure_reason?: string;
+}
+
+export interface OutlierCategoryWinner {
+  system_key: string;
+  model: string;
+  effort?: string;
+  harness: string;
+  provider?: string;
+  recipe_badge?: string;
+  latest_run_id?: string;
+  score: number;
+  score_craft: number;
+  mean_craft_q?: number;
+  avg_judge_score?: number;
+  avg_wall_s?: number;
+  max_wall_s?: number;
+  suite_wall_s?: number;
+  throughput_per_hour?: number;
+  amortized_s?: number;
+  overlap?: number;
+  total_cost_usd?: number;
+  avg_cost_usd?: number;
+  total_energy_wh?: number;
+  cost_basis?: string;
+  is_local?: boolean;
+  is_open_weights?: boolean;
+}
+
+export interface OutlierCategory {
+  id: string;
+  label: string;
+  metric: string;
+  quality_min?: number;
+  provisional: boolean;
+  scope: string;
+  winners: OutlierCategoryWinner[];
+  pareto_count?: number;
 }
 
 export interface LeaderboardRow {
@@ -347,6 +419,7 @@ export interface LeaderboardRow {
   provider?: string;
   is_local?: boolean;
 
+  scoring_version?: string;
   score: number;
   score_human: number;
   score_craft?: number;
@@ -356,7 +429,31 @@ export interface LeaderboardRow {
   score_speed?: number;
   score_efficiency?: number;
   score_orch?: number;
+  score_low?: number;
+  score_high?: number;
   craft_source?: string;
+
+  judge_count?: number;
+  judge_models?: string[];
+  judge_status?: string;
+  provisional?: boolean;
+  eligible?: boolean;
+  exclusion_reasons?: string[];
+  cost_basis?: string;
+  cost_coverage?: string;
+  wall_coverage?: string;
+  suite_wall_verified?: boolean;
+  throughput_per_hour?: number;
+  amortized_s?: number;
+  overlap?: number;
+  max_wall_s?: number;
+  rt_source?: string;
+  distinct_voters?: number;
+  mean_craft_q?: number;
+  is_open_weights?: boolean;
+  pareto_frontier?: boolean;
+  badge_scope?: string;
+  badges?: string[];
 
   scenes_completed: number;
   scenes_passed?: number;
@@ -429,6 +526,14 @@ export interface LeaderboardRow {
 export interface LeaderboardResponse {
   active_suite: string;
   suite_versions: string[];
+  scoring_version?: string;
+  provisional?: boolean;
+  provisional_reason?: string;
+  judge_models?: string[];
+  badge_scope?: string;
+  categories?: OutlierCategory[];
+  real_control_votes?: number;
+  real_control_rate?: number;
   task: string;
   mode?: "suite_index" | "tier_index" | "single_scene";
   scenes_total?: number;
@@ -574,9 +679,72 @@ export function formatMinutes(sec: number): string {
 
 export function formatUSD(usd?: number): string {
   if (usd === undefined || !Number.isFinite(usd) || usd <= 0) return "—";
-  if (usd < 0.01) return `$${usd.toFixed(3)}`;
-  if (usd < 1) return `$${usd.toFixed(2)}`;
+  if (usd < 0.001) {
+    return `$${usd.toFixed(6).replace(/0+$/, "").replace(/\.$/, "")}`;
+  }
+  if (usd < 0.01) {
+    const trimmed = usd.toFixed(6).replace(/0+$/, "");
+    const dec = trimmed.split(".")[1] || "";
+    if (dec.length <= 3) return `$${usd.toFixed(3)}`;
+    return `$${trimmed}`;
+  }
+  if (usd < 1) {
+    const three = usd.toFixed(3);
+    return three.endsWith("0") ? `$${usd.toFixed(2)}` : `$${three}`;
+  }
   return `$${usd.toFixed(2)}`;
+}
+
+export function craftSourceLabel(src?: string): string {
+  switch (src) {
+    case "judge":
+      return "judge prior";
+    case "blended":
+      return "blended";
+    case "human_lower_bound":
+      return "human lower bound";
+    case "pending":
+      return "pending judge";
+    case "mixed":
+      return "mixed";
+    case "human":
+      return "human";
+    default:
+      return "";
+  }
+}
+
+export function formatBadgeLabel(badge: string): string {
+  switch (badge) {
+    case "overall":
+      return "Overall";
+    case "visual_craft":
+      return "Visual Craft";
+    case "value_40":
+      return "Value ≥40";
+    case "value_55":
+      return "Value ≥55";
+    case "value_75":
+      return "Value ≥75";
+    case "lowest_spend":
+      return "Lowest Spend";
+    case "lowest_spend_electricity":
+      return "Lowest Elec";
+    case "lowest_spend_billed":
+      return "Lowest Billed";
+    case "fastest_scene":
+      return "Fastest Scene";
+    case "fastest_suite":
+      return "Fastest Suite";
+    case "best_local":
+      return "Best Local";
+    case "best_open_weights":
+      return "Best Open";
+    case "pareto_frontier":
+      return "Pareto";
+    default:
+      return badge;
+  }
 }
 
 export function formatWh(wh?: number): string {

@@ -1023,39 +1023,51 @@ func activeScenesForFilter(taskFilter, tierFilter string, taskTiers map[string]s
 }
 
 type SceneScore struct {
-	ID                   string  `json:"id"`
-	Label                string  `json:"label"`
-	Tier                 string  `json:"tier,omitempty"`
-	Completed            bool    `json:"completed"`
-	Evaluated            bool    `json:"evaluated,omitempty"`
-	Score                int     `json:"score"`
-	ScoreHuman           int     `json:"score_human"`
-	ScoreCraft           int     `json:"score_craft"`
-	ScoreTuring          int     `json:"score_turing"`
-	ScoreGate            int     `json:"score_gate"`
-	ScorePerf            int     `json:"score_perf"`
-	ScoreSpeed           int     `json:"score_speed,omitempty"`
-	ScoreEfficiency      int     `json:"score_efficiency,omitempty"`
-	ScoreOrch            int     `json:"score_orch,omitempty"`
-	CraftSource          string  `json:"craft_source,omitempty"`
-	Passed               bool    `json:"passed"`
-	AvgFPS               float64 `json:"avg_fps,omitempty"`
-	Realtime             bool    `json:"realtime"`
-	WallS                float64 `json:"wall_s,omitempty"`
-	CostUSD              float64 `json:"cost_usd,omitempty"`
-	EnergyWh             float64 `json:"energy_wh,omitempty"`
-	SubagentsSpawned     int     `json:"subagents_spawned,omitempty"`
-	MaxParallelSubagents int     `json:"max_parallel_subagents,omitempty"`
-	ModularFiles         int     `json:"modular_files,omitempty"`
-	EffectiveTokPerSec   float64 `json:"effective_tok_per_s,omitempty"`
-	AvgRealismTier       float64 `json:"avg_realism_tier,omitempty"`
-	TierVotes            int     `json:"tier_votes,omitempty"`
-	JudgeScore           float64 `json:"judge_score,omitempty"`
-	JudgeModel           string  `json:"judge_model,omitempty"`
-	Runs                 int     `json:"runs"`
-	RunID                string  `json:"run_id,omitempty"`
-	ScreenshotURL        string  `json:"screenshot_url,omitempty"`
-	FailureReason        string  `json:"failure_reason,omitempty"`
+	ID                   string   `json:"id"`
+	Label                string   `json:"label"`
+	Tier                 string   `json:"tier,omitempty"`
+	ScoringVersion       string   `json:"scoring_version,omitempty"`
+	Completed            bool     `json:"completed"`
+	Evaluated            bool     `json:"evaluated,omitempty"`
+	Score                int      `json:"score"`
+	ScoreHuman           int      `json:"score_human"`
+	ScoreCraft           int      `json:"score_craft"`
+	ScoreTuring          int      `json:"score_turing"`
+	ScoreGate            int      `json:"score_gate"`
+	ScorePerf            int      `json:"score_perf"`
+	ScoreSpeed           int      `json:"score_speed"`
+	ScoreEfficiency      int      `json:"score_efficiency"`
+	ScoreOrch            int      `json:"score_orch"`
+	ScoreLow             *int     `json:"score_low,omitempty"`
+	ScoreHigh            *int     `json:"score_high,omitempty"`
+	CraftSource          string   `json:"craft_source,omitempty"`
+	RTSource             string   `json:"rt_source,omitempty"`
+	CostBasis            string   `json:"cost_basis,omitempty"`
+	CostEffectiveUSD     *float64 `json:"cost_effective_usd,omitempty"`
+	WallValid            *bool    `json:"wall_valid,omitempty"`
+	CostValid            *bool    `json:"cost_valid,omitempty"`
+	JudgeValid           *bool    `json:"judge_valid,omitempty"`
+	Passed               bool     `json:"passed"`
+	AvgFPS               float64  `json:"avg_fps,omitempty"`
+	Realtime             bool     `json:"realtime"`
+	WallS                float64  `json:"wall_s,omitempty"`
+	CostUSD              float64  `json:"cost_usd,omitempty"`
+	EnergyWh             float64  `json:"energy_wh,omitempty"`
+	SubagentsSpawned     int      `json:"subagents_spawned,omitempty"`
+	MaxParallelSubagents int      `json:"max_parallel_subagents,omitempty"`
+	ModularFiles         int      `json:"modular_files,omitempty"`
+	EffectiveTokPerSec   float64  `json:"effective_tok_per_s,omitempty"`
+	AvgRealismTier       float64  `json:"avg_realism_tier,omitempty"`
+	TierVotes            int      `json:"tier_votes,omitempty"`
+	RealityVotes         int      `json:"reality_votes,omitempty"`
+	FooledCount          int      `json:"fooled_count,omitempty"`
+	DistinctVoters       int      `json:"distinct_voters,omitempty"`
+	JudgeScore           float64  `json:"judge_score,omitempty"`
+	JudgeModel           string   `json:"judge_model,omitempty"`
+	Runs                 int      `json:"runs"`
+	RunID                string   `json:"run_id,omitempty"`
+	ScreenshotURL        string   `json:"screenshot_url,omitempty"`
+	FailureReason        string   `json:"failure_reason,omitempty"`
 }
 
 // maxFailureReasonLen caps SceneScore.FailureReason so scene-chip tooltips stay readable.
@@ -1246,17 +1258,43 @@ type LeaderboardRow struct {
 
 	// Headline Benchmark Score (0 – 10,000 pts)
 	// v1.0: Human 6,000 (Craft 3,000 + Turing 3,000) + Gate 2,500 + FPS 1,500
-	// v2.2: Visual Realism 5,500 (Craft 3,000 [Bayesian judge->human] + Turing 2,500) + Gate 1,700 + Real-Time Floor 800 + Speed 1,000 + Cost/Energy Efficiency 1,000
+	// v2.2 (audited): Gate 1,600 + Rendering 400 + Visual Craft 6,200 + Human Reality Test 400 + Delivery Speed 600 + Cost Efficiency 800
+	ScoringVersion  string `json:"scoring_version,omitempty"`
 	Score           int    `json:"score"`
 	ScoreHuman      int    `json:"score_human"`
 	ScoreCraft      int    `json:"score_craft"`
 	ScoreTuring     int    `json:"score_turing"`
 	ScoreGate       int    `json:"score_gate"`
 	ScorePerf       int    `json:"score_perf"`
-	ScoreSpeed      int    `json:"score_speed,omitempty"`
-	ScoreEfficiency int    `json:"score_efficiency,omitempty"`
-	ScoreOrch       int    `json:"score_orch,omitempty"`
+	ScoreSpeed      int    `json:"score_speed"`
+	ScoreEfficiency int    `json:"score_efficiency"`
+	ScoreOrch       int    `json:"score_orch"`
+	ScoreLow        int    `json:"score_low"`
+	ScoreHigh       int    `json:"score_high"`
 	CraftSource     string `json:"craft_source,omitempty"`
+
+	// Audited RFC v2.2 provenance, coverage, eligibility, batch wall, and outlier badges
+	JudgeCount        int      `json:"judge_count"`
+	JudgeModels       []string `json:"judge_models,omitempty"`
+	JudgeStatus       string   `json:"judge_status,omitempty"`
+	Provisional       bool     `json:"provisional"`
+	Eligible          bool     `json:"eligible"`
+	ExclusionReasons  []string `json:"exclusion_reasons,omitempty"`
+	CostBasis         string   `json:"cost_basis,omitempty"`
+	CostCoverage      string   `json:"cost_coverage,omitempty"`
+	WallCoverage      string   `json:"wall_coverage,omitempty"`
+	SuiteWallVerified bool     `json:"suite_wall_verified"`
+	ThroughputPerHour float64  `json:"throughput_per_hour,omitempty"`
+	AmortizedS        float64  `json:"amortized_s,omitempty"`
+	Overlap           float64  `json:"overlap,omitempty"`
+	MaxWallS          float64  `json:"max_wall_s,omitempty"`
+	RTSource          string   `json:"rt_source,omitempty"`
+	DistinctVoters    int      `json:"distinct_voters"`
+	MeanCraftQ        float64  `json:"mean_craft_q,omitempty"`
+	IsOpenWeights     bool     `json:"is_open_weights,omitempty"`
+	ParetoFrontier    bool     `json:"pareto_frontier,omitempty"`
+	BadgeScope        string   `json:"badge_scope,omitempty"`
+	Badges            []string `json:"badges,omitempty"`
 
 	// Equal-weight suite coverage & per-scene breakdown (R1..C2)
 	ScenesCompleted int          `json:"scenes_completed"`
@@ -1385,16 +1423,41 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 		suiteFilter = "all"
 	}
 
-	// Filter runs
+	// Build one shared verified run-specific Reality vote ledger for Suite 2.0 BEFORE UI filters
+	// so detail, selection, and leaderboard rows share identical deduplicated vote evidence.
+	allVotes, err := s.opts.Store.ListVotes(taskFilter)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		writeErr(w, http.StatusInternalServerError, "could not read the vote ledger")
+		return
+	}
+	allRealityVotes, err := s.opts.Store.ListRealityVotes(taskFilter)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		writeErr(w, http.StatusInternalServerError, "could not read the reality vote ledger")
+		return
+	}
+	v22Ledger := buildV22RealityLedger(allRuns, allRealityVotes)
+
+	// Filter runs (partitioning group keys by (SystemKey, SuiteVersion) so suite=all never merges versions)
 	var runs []runstore.RunBundle
-	runToSys := map[string]string{}
+	runToGroup := map[string]string{}
 	runToTask := map[string]string{}
+	// For Suite 2.0, keep unfiltered suite-level Arena opponents in the BT roster so UI filters never drop opponents.
+	var arenaScopeRuns []runstore.RunBundle
+	arenaRunToGroup := map[string]string{}
+	arenaRunToTask := map[string]string{}
 	for _, b := range allRuns {
-		if suiteFilter != "all" && b.Meta.SuiteVersion != suiteFilter {
+		sv := effectiveSuiteVersion(b.Meta.SuiteVersion)
+		if suiteFilter != "all" && sv != suiteFilter {
 			continue
 		}
 		if tierFilter != "" && strings.ToLower(taskTiers[b.Meta.Task]) != tierFilter {
 			continue
+		}
+		gk := b.Meta.SystemKey() + "\x00" + sv
+		if sv == tasks.SuiteVersionV2 {
+			arenaScopeRuns = append(arenaScopeRuns, b)
+			arenaRunToGroup[b.Meta.ID] = gk
+			arenaRunToTask[b.Meta.ID] = b.Meta.Task
 		}
 		if harnessFilter != "" && strings.ToLower(b.Meta.Harness) != harnessFilter {
 			continue
@@ -1406,21 +1469,23 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 			!strings.Contains(strings.ToLower(b.Meta.PublicModel()), modelFilter) {
 			continue
 		}
-		if realtimeOnly && (b.Eval == nil || b.Eval.Realtime == nil || !*b.Eval.Realtime) {
-			continue
+		if realtimeOnly {
+			if sv == tasks.SuiteVersionV2 {
+				res := scoreSceneV22(&b, v22Ledger.forRun(b.Meta.ID))
+				if !res.Realtime {
+					continue
+				}
+			} else if b.Eval == nil || b.Eval.Realtime == nil || !*b.Eval.Realtime {
+				continue
+			}
 		}
 		runs = append(runs, b)
-		runToSys[b.Meta.ID] = b.Meta.SystemKey()
+		runToGroup[b.Meta.ID] = gk
 		runToTask[b.Meta.ID] = b.Meta.Task
 	}
 
 	// Vote tiers: public-passkey counts only votes from verified humans; all adds the unverified
 	// (and legacy, tier-less) votes. Both counts are reported whatever tier is selected.
-	allVotes, err := s.opts.Store.ListVotes(taskFilter)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		writeErr(w, http.StatusInternalServerError, "could not read the vote ledger")
-		return
-	}
 	var votes []runstore.VoteRecord
 	verifiedVotes, unverifiedVotes := 0, 0
 	for _, v := range allVotes {
@@ -1442,11 +1507,6 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 		votes = append(votes, v)
 	}
 
-	allRealityVotes, err := s.opts.Store.ListRealityVotes(taskFilter)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		writeErr(w, http.StatusInternalServerError, "could not read the reality vote ledger")
-		return
-	}
 	var realityVotes []runstore.RealityVote
 	verifiedRealityVotes, unverifiedRealityVotes := 0, 0
 	for _, rv := range allRealityVotes {
@@ -1475,6 +1535,7 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 		bestTech      int
 		bestPassed    bool
 		bestFPS       float64
+		bestV22       v22SceneResult
 		rvTotal       int
 		rvGuessedReal int
 		tierSum       float64
@@ -1490,7 +1551,9 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 	}
 
 	type sysAgg struct {
+		groupKey       string
 		key            string
+		suiteVersion   string
 		task           string
 		meta           runstore.RunMeta
 		runs           []runstore.RunBundle
@@ -1521,6 +1584,7 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 		outTokSum      int64
 		tokN           int
 		isLocal        bool
+		isLocalV2      bool
 		hasVideo       bool
 		latestID       string
 		rvTotal        int
@@ -1545,22 +1609,32 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 
 	bySys := map[string]*sysAgg{}
 	var rosterSystems []string
+	rosterSeen := map[string]bool{}
 	var rosterBuilds []rating.Build
 
 	for _, b := range runs {
+		sv := effectiveSuiteVersion(b.Meta.SuiteVersion)
 		sk := b.Meta.SystemKey()
-		agg, ok := bySys[sk]
+		gk := sk + "\x00" + sv
+		agg, ok := bySys[gk]
 		if !ok {
+			metaCopy := b.Meta
+			metaCopy.SuiteVersion = sv
 			agg = &sysAgg{
+				groupKey:       gk,
 				key:            sk,
+				suiteVersion:   sv,
 				task:           b.Meta.Task,
-				meta:           b.Meta,
+				meta:           metaCopy,
 				byScene:        map[string]*sceneAgg{},
 				latestID:       runstore.PublicRunID(b.Meta),
 				giveawayCounts: map[string]int{},
 			}
-			bySys[sk] = agg
-			rosterSystems = append(rosterSystems, sk)
+			bySys[gk] = agg
+			if !rosterSeen[gk] {
+				rosterSeen[gk] = true
+				rosterSystems = append(rosterSystems, gk)
+			}
 		}
 		agg.runs = append(agg.runs, b)
 		agg.wallSum += b.Meta.WallSeconds
@@ -1590,6 +1664,9 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 		}
 		if b.Meta.EffectiveIsLocal() {
 			agg.isLocal = true
+		}
+		if isExplicitLocalInference(b.Meta) {
+			agg.isLocalV2 = true
 		}
 		if b.Meta.Recipe != nil {
 			if agg.meta.Recipe == nil {
@@ -1639,23 +1716,56 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		// Deduplicate per (system, scene) by keeping the best run for that scene
+		// Deduplicate per (system, suite_version, scene) by keeping the best run for that scene
 		sa := getSceneAgg(agg, b.Meta.Task)
 		sa.runs++
-		candPassed, candTech, candFPS := sceneRunSelectionScore(b)
-		if isBetterSceneRun(sa.bestRun, sa.bestPassed, sa.bestTech, sa.bestFPS, b, candPassed, candTech, candFPS) {
-			bCopy := b
-			sa.bestRun = &bCopy
-			sa.bestPassed = candPassed
-			sa.bestTech = candTech
-			sa.bestFPS = candFPS
+		if sv == tasks.SuiteVersionV2 {
+			candRes := scoreSceneV22(&b, v22Ledger.forRun(b.Meta.ID))
+			if isBetterSceneRunV22(sa.bestRun, sa.bestV22, b, candRes) {
+				bCopy := b
+				sa.bestRun = &bCopy
+				sa.bestV22 = candRes
+				sa.bestPassed = candRes.Passed
+				sa.bestTech = candRes.Total
+				sa.bestFPS = candRes.AvgFPS
+			}
+		} else {
+			candPassed, candTech, candFPS := sceneRunSelectionScore(b)
+			if isBetterSceneRun(sa.bestRun, sa.bestPassed, sa.bestTech, sa.bestFPS, b, candPassed, candTech, candFPS) {
+				bCopy := b
+				sa.bestRun = &bCopy
+				sa.bestPassed = candPassed
+				sa.bestTech = candTech
+				sa.bestFPS = candFPS
+			}
 		}
 
 		loc := b.Meta.SourceLOC
-		rosterBuilds = append(rosterBuilds, rating.Build{Run: b.Meta.ID, System: sk, LOC: &loc})
+		rosterBuilds = append(rosterBuilds, rating.Build{Run: b.Meta.ID, System: gk, LOC: &loc})
 	}
 
-	// Tally single-clip Human Eval votes (1–5 Realism Ladder + strict Fooled-Me) per system & per scene
+	// For Suite 2.0, ensure Arena opponents filtered out by UI filters remain in the BT roster
+	// so Arena ratings never shift when filtering by harness/model/deployment/complete.
+	if suiteFilter == tasks.SuiteVersionV2 && len(arenaScopeRuns) > 0 {
+		buildSeen := map[string]bool{}
+		for _, rb := range rosterBuilds {
+			buildSeen[rb.Run] = true
+		}
+		for _, b := range arenaScopeRuns {
+			gk := arenaRunToGroup[b.Meta.ID]
+			if !rosterSeen[gk] {
+				rosterSeen[gk] = true
+				rosterSystems = append(rosterSystems, gk)
+			}
+			if !buildSeen[b.Meta.ID] {
+				buildSeen[b.Meta.ID] = true
+				loc := b.Meta.SourceLOC
+				rosterBuilds = append(rosterBuilds, rating.Build{Run: b.Meta.ID, System: gk, LOC: &loc})
+			}
+		}
+	}
+
+	// Tally single-clip Human Eval votes (1–5 Realism Ladder + strict Fooled-Me) for Suite 1.0 & real controls
 	realClipVotes := 0
 	realClipCalledReal := 0
 	for _, rv := range realityVotes {
@@ -1667,8 +1777,8 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 			}
 			continue
 		}
-		if sk, ok := runToSys[rv.ClipID]; ok {
-			if agg, ok := bySys[sk]; ok {
+		if gk, ok := runToGroup[rv.ClipID]; ok {
+			if agg, ok := bySys[gk]; ok {
 				agg.rvTotal++
 				agg.foolTotal++
 				if isFooled {
@@ -1723,7 +1833,7 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 	btScores := map[string]rating.Row{}
 	btCounts := map[string]rating.Tally{}
 	eloFallback := map[string]float64{}
-	sceneElo := map[string]map[string]float64{} // sceneID -> systemKey -> elo
+	sceneElo := map[string]map[string]float64{} // sceneID -> groupKey -> elo
 	if len(rosterSystems) >= 2 && len(votes) > 0 {
 		roster := rating.Roster{Systems: rosterSystems, Builds: rosterBuilds}
 		var ballots []rating.Ballot
@@ -1744,16 +1854,20 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 			if sceneID == "" {
 				if t := runToTask[v.RunA]; t != "" {
 					sceneID = t
+				} else if t := runToTask[v.RunB]; t != "" {
+					sceneID = t
+				} else if t := arenaRunToTask[v.RunA]; t != "" {
+					sceneID = t
 				} else {
-					sceneID = runToTask[v.RunB]
+					sceneID = arenaRunToTask[v.RunB]
 				}
 			}
 
 			// Direct AI vs Reality tallies
 			if v.IsRealA != v.IsRealB && v.Outcome != "both_bad" {
 				if v.IsRealA {
-					if sk, ok := runToSys[v.RunB]; ok {
-						if agg := bySys[sk]; agg != nil {
+					if gk, ok := runToGroup[v.RunB]; ok {
+						if agg := bySys[gk]; agg != nil {
 							agg.vsRealTotal++
 							if v.Outcome == "B" {
 								agg.vsRealWins++
@@ -1768,8 +1882,8 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 						}
 					}
 				} else {
-					if sk, ok := runToSys[v.RunA]; ok {
-						if agg := bySys[sk]; agg != nil {
+					if gk, ok := runToGroup[v.RunA]; ok {
+						if agg := bySys[gk]; agg != nil {
 							agg.vsRealTotal++
 							if v.Outcome == "A" {
 								agg.vsRealWins++
@@ -1921,38 +2035,53 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 	}
 
 	rows := make([]LeaderboardRow, 0, len(bySys)+1)
+	hasV2Rows, hasV1Rows := false, false
 	for _, agg := range bySys {
-		if deployFilter == "local" && !agg.isLocal {
+		isV2Row := agg.suiteVersion == tasks.SuiteVersionV2
+		rowIsLocal := agg.isLocal
+		if isV2Row {
+			rowIsLocal = agg.isLocalV2
+		}
+		if deployFilter == "local" && !rowIsLocal {
 			continue
 		}
-		if deployFilter == "cloud" && agg.isLocal {
+		if deployFilter == "cloud" && rowIsLocal {
 			continue
+		}
+		if isV2Row {
+			hasV2Rows = true
+		} else {
+			hasV1Rows = true
 		}
 		pubModel := agg.meta.PublicModel()
 		r := LeaderboardRow{
 			SystemKey:      agg.key,
-			SuiteVersion:   agg.meta.SuiteVersion,
+			SuiteVersion:   agg.suiteVersion,
 			Task:           agg.task,
 			User:           agg.meta.User,
 			Harness:        agg.meta.Harness,
 			HarnessVersion: agg.meta.HarnessVersion,
 			Model:          pubModel,
 			Effort:         agg.meta.Effort,
-			Provider:       inferProvider(agg.meta.Harness, pubModel, agg.isLocal),
-			IsLocal:        agg.isLocal,
+			Provider:       inferProvider(agg.meta.Harness, pubModel, rowIsLocal),
+			IsLocal:        rowIsLocal,
 			Rating:         1000,
 			RunsCount:      len(agg.runs),
 			AvgWallS:       math.Round((agg.wallSum/float64(len(agg.runs)))*10) / 10,
 			IsRealtime:     agg.realtimePass > 0,
 			LatestRunID:    agg.latestID,
 			HasVideo:       agg.hasVideo,
-			Recipe:         runstore.SanitizeRecipeForPublic(agg.meta.Recipe, agg.isLocal),
+			Recipe:         runstore.SanitizeRecipeForPublic(agg.meta.Recipe, rowIsLocal),
 			RealityVotes:   agg.rvTotal,
 			TierVotes:      agg.tierN,
 			FooledCount:    agg.fooledCount,
 			FoolingTotal:   agg.foolTotal,
 			VsRealityVotes: agg.vsRealTotal,
 			ScenesTotal:    len(activeScenes),
+		}
+		if isV2Row {
+			r.ScoringVersion = scoringVersionV22
+			r.IsOpenWeights = isOpenWeightsConfig(r)
 		}
 		if agg.evaled > 0 {
 			r.PassRate = math.Round((float64(agg.passed)/float64(agg.evaled))*1000) / 10
@@ -1969,29 +2098,31 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 		if agg.p95N > 0 {
 			r.P95FrameMs = math.Round((agg.p95Sum/float64(agg.p95N))*10) / 10
 		}
-		if agg.judgeN > 0 {
-			r.AvgJudgeScore = math.Round((agg.judgeSum/float64(agg.judgeN))*10) / 10
-			r.JudgeModel = agg.judgeModel
-		}
-		if agg.tierN > 0 {
-			r.AvgRealismTier = math.Round((agg.tierSum/float64(agg.tierN))*100) / 100
-		}
-		if agg.costN > 0 {
-			r.HasCost = true
-			r.AvgCostUSD = math.Round((agg.costSum/float64(agg.costN))*10000) / 10000
-			r.CostSource = agg.costSource
+		if !isV2Row {
+			if agg.judgeN > 0 {
+				r.AvgJudgeScore = math.Round((agg.judgeSum/float64(agg.judgeN))*10) / 10
+				r.JudgeModel = agg.judgeModel
+			}
+			if agg.tierN > 0 {
+				r.AvgRealismTier = math.Round((agg.tierSum/float64(agg.tierN))*100) / 100
+			}
+			if agg.costN > 0 {
+				r.HasCost = true
+				r.AvgCostUSD = math.Round((agg.costSum/float64(agg.costN))*10000) / 10000
+				r.CostSource = agg.costSource
+			}
 		}
 		if agg.energyN > 0 {
 			r.HasEnergy = true
 			r.AvgEnergyWh = math.Round((agg.energyWhSum/float64(agg.energyN))*100) / 100
 			r.AvgWatts = math.Round((agg.wattsSum/float64(agg.energyN))*10) / 10
-			r.ElectricityUSD = math.Round((agg.elecUSDSum/float64(agg.energyN))*100000) / 100000
+			r.ElectricityUSD = roundToDecimals(agg.elecUSDSum/float64(agg.energyN), 6)
 		}
 		if agg.tokN > 0 {
 			r.AvgInputTokens = agg.inTokSum / int64(agg.tokN)
 			r.AvgOutputTokens = agg.outTokSum / int64(agg.tokN)
 		}
-		if agg.foolTotal > 0 {
+		if !isV2Row && agg.foolTotal > 0 {
 			p, lo, hi := wilson95(agg.fooledCount, agg.foolTotal)
 			r.FoolingRate = roundPct(p)
 			r.FoolingCILow = roundPct(lo)
@@ -2004,39 +2135,26 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 			r.VsRealityCILow = roundPct(lo)
 			r.VsRealityCIHigh = roundPct(hi)
 		}
-		if t, ok := btCounts[agg.key]; ok {
+		if t, ok := btCounts[agg.groupKey]; ok {
 			r.Wins = t.Wins
 			r.Losses = t.Losses
 			r.Ties = t.Ties
 			r.BothBad = t.BothBad
 			r.Votes = t.Total()
 		}
-		if br, ok := btScores[agg.key]; ok {
+		if br, ok := btScores[agg.groupKey]; ok {
 			r.Rating = math.Round(br.Value*10) / 10
 			r.CIHalfWidth = math.Round(((br.Upper-br.Lower)/2.0)*10) / 10
 			r.RankBest = br.Rank.Best
 			r.RankWorst = br.Rank.Worst
-		} else if er, ok := eloFallback[agg.key]; ok && r.Votes > 0 {
+		} else if er, ok := eloFallback[agg.groupKey]; ok && r.Votes > 0 {
 			r.Rating = math.Round(er*10) / 10
 		}
 
 		// Compute per-scene deduplicated breakdown (R1..C2) & equal-weight Suite Index
-		isV2Row := suiteFilter == tasks.SuiteVersionV2 || agg.meta.SuiteVersion == tasks.SuiteVersionV2
 		sceneScores := make([]SceneScore, 0, len(activeScenes))
-		var sumHuman, sumCraft, sumTuring, sumGate, sumPerf, sumSpeed, sumEfficiency, sumOrch, sumCompletedTotal int
-		var hasCraftJudge, hasCraftHuman bool
-		recordCraftSource := func(src string) {
-			switch src {
-			case "judge":
-				hasCraftJudge = true
-			case "human":
-				hasCraftHuman = true
-			case "blended":
-				hasCraftJudge = true
-				hasCraftHuman = true
-			}
-		}
-		var bestWallSum, bestCostSum, bestEnergySum, bestJudgeSum float64
+		var sumHuman, sumCraft, sumCraftHigh, sumTuring, sumGate, sumPerf, sumSpeed, sumEfficiency, sumOrch, sumCompletedTotal int
+		var bestWallSum, bestWallMax, bestCostSum, bestEnergySum, bestJudgeSum float64
 		var bestWallN, bestCostN, bestEnergyN, bestJudgeN, selectedBestN, bestOutTokN int
 		var bestOutTokSum int64
 		var subSuccSum, subFailSum int
@@ -2046,7 +2164,25 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 		var subN, modN, tokSN, maxParSub int
 		completedCount := 0
 		passedCount := 0
+		pendingEvalCount := 0
 		lastCompletedTask := ""
+		// Suite 2.0 provenance & coverage trackers
+		selectedByTask := map[string]*runstore.RunBundle{}
+		craftSourceSet := map[string]bool{}
+		judgeModelSet := map[string]bool{}
+		rtSourceSet := map[string]bool{}
+		costBasisCounts := map[string]int{}
+		v22WallValidPassed := 0
+		v22CostValidPassed := 0
+		v22JudgeValidPassed := 0
+		v22RTPassed := 0
+		v22CraftQSum := 0.0
+		v22Voters := map[string]bool{}
+		v22GiveawayCounts := map[string]int{}
+		v22TierVotes, v22RealityVotes, v22FooledCount := 0, 0, 0
+		v22TierSum := 0.0
+		v22HasCustomOnly := false
+
 		recordBestPareto := func(b *runstore.RunBundle) {
 			if b == nil {
 				return
@@ -2072,33 +2208,32 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 				Label: sm.Label,
 				Tier:  sm.Tier,
 			}
+			if isV2Row {
+				ss.ScoringVersion = scoringVersionV22
+			}
 			if sa := agg.byScene[sm.ID]; sa != nil && sa.runs > 0 {
 				ss.Completed = true
 				ss.Runs = sa.runs
 				completedCount++
 				lastCompletedTask = sm.ID
-				sceneV2 := isV2Row
-				var judgeScore, costUSD, energyWh float64
-				var runIsLocal bool
 				if sa.bestRun != nil {
+					selectedByTask[sm.ID] = sa.bestRun
 					recordBestPareto(sa.bestRun)
-					if sa.bestRun.Meta.SuiteVersion == tasks.SuiteVersionV2 {
-						sceneV2 = true
-					}
 					ss.RunID = runstore.PublicRunID(sa.bestRun.Meta)
 					ss.ScreenshotURL = s.pickRunScreenshotURL(*sa.bestRun, ss.RunID)
 					ss.Evaluated = sa.bestRun.Eval != nil
-					ss.WallS = sa.bestRun.Meta.WallSeconds
-					if ss.WallS > 0 {
+					if !ss.Evaluated {
+						pendingEvalCount++
+					}
+					if isFinitePos(sa.bestRun.Meta.WallSeconds) {
+						ss.WallS = sa.bestRun.Meta.WallSeconds
 						bestWallSum += ss.WallS
 						bestWallN++
+						if ss.WallS > bestWallMax {
+							bestWallMax = ss.WallS
+						}
 					}
-					if sa.bestRun.Meta.Usage != nil && sa.bestRun.Meta.Usage.CostUSD > 0 {
-						ss.CostUSD = sa.bestRun.Meta.Usage.CostUSD
-						bestCostSum += ss.CostUSD
-						bestCostN++
-					}
-					if sa.bestRun.Meta.Energy != nil && sa.bestRun.Meta.Energy.EnergyWh > 0 {
+					if sa.bestRun.Meta.Energy != nil && isFinitePos(sa.bestRun.Meta.Energy.EnergyWh) {
 						ss.EnergyWh = sa.bestRun.Meta.Energy.EnergyWh
 						bestEnergySum += ss.EnergyWh
 						bestEnergyN++
@@ -2108,14 +2243,14 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 						ss.MaxParallelSubagents = orch.MaxParallelSubagents
 						ss.ModularFiles = orch.ModularFilesCreated
 						ss.EffectiveTokPerSec = orch.EffectiveTokPerSec
-						if orch.SubagentsSpawned > 0 || sceneV2 {
+						if orch.SubagentsSpawned > 0 || isV2Row {
 							subSum += float64(orch.SubagentsSpawned)
 							subN++
 						}
 						if orch.MaxParallelSubagents > maxParSub {
 							maxParSub = orch.MaxParallelSubagents
 						}
-						if orch.ModularFilesCreated > 0 || sceneV2 {
+						if orch.ModularFilesCreated > 0 || isV2Row {
 							modSum += float64(orch.ModularFilesCreated)
 							modN++
 						}
@@ -2127,77 +2262,167 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 							maxSuiteWallS = orch.SuiteWallSeconds
 						}
 					}
-					passed, gate, perf, fps := evalTechScoreForSuite(sa.bestRun.Eval, sceneV2)
-					ss.Passed = passed
-					ss.ScoreGate = gate
-					ss.ScorePerf = perf
-					ss.AvgFPS = math.Round(fps*10) / 10
-					if !ss.Passed && sa.bestRun.Eval != nil {
+				}
+
+				if isV2Row {
+					// Audited RFC v2.2 scoring path (uses exact run-specific deduplicated ledger)
+					res := sa.bestV22
+					ss.Passed = res.Passed
+					ss.ScoreGate = res.Gate
+					ss.ScorePerf = res.Perf
+					ss.ScoreCraft = res.Craft
+					ss.ScoreTuring = res.Turing
+					ss.ScoreHuman = res.Human
+					ss.ScoreSpeed = res.Speed
+					ss.ScoreEfficiency = res.Efficiency
+					ss.ScoreOrch = 0
+					ss.Score = res.Total
+					lo, hi := res.TotalLow, res.TotalHigh
+					ss.ScoreLow = &lo
+					ss.ScoreHigh = &hi
+					ss.CraftSource = res.CraftSource
+					ss.Realtime = res.Realtime
+					ss.RTSource = res.RTSource
+					ss.CostBasis = res.Cost.Basis
+					wallOK := res.WallValid
+					costOK := res.Cost.Valid
+					judgeOK := res.JudgeValid
+					ss.WallValid = &wallOK
+					ss.CostValid = &costOK
+					ss.JudgeValid = &judgeOK
+					if res.Cost.Valid {
+						cUSD := roundToDecimals(res.Cost.USD, 6)
+						ss.CostEffectiveUSD = &cUSD
+						ss.CostUSD = cUSD
+					} else if sa.bestRun != nil && sa.bestRun.Meta.Usage != nil && isFinitePos(sa.bestRun.Meta.Usage.CostUSD) {
+						ss.CostUSD = roundToDecimals(sa.bestRun.Meta.Usage.CostUSD, 6)
+					}
+					if res.AvgFPS > 0 {
+						ss.AvgFPS = math.Round(res.AvgFPS*10) / 10
+					}
+					if !ss.Passed && sa.bestRun != nil && sa.bestRun.Eval != nil {
 						ss.FailureReason = summarizePublicFailure(sa.bestRun.Eval)
 					}
-					if sa.bestRun.Eval != nil && sa.bestRun.Eval.Realtime != nil && *sa.bestRun.Eval.Realtime {
-						ss.Realtime = true
-					}
-					judgeScore, costUSD, energyWh, runIsLocal = runBundleMetrics(sa.bestRun)
-					if sa.bestRun.Judge != nil {
-						ss.JudgeScore = math.Round(sa.bestRun.Judge.Overall*10) / 10
-						ss.JudgeModel = strings.TrimSpace(sa.bestRun.Judge.JudgeModel)
-						bestJudgeSum += sa.bestRun.Judge.Overall
+					if res.JudgeValid {
+						ss.JudgeScore = math.Round(res.JudgeScore*10) / 10
+						ss.JudgeModel = res.JudgeModel
+						bestJudgeSum += res.JudgeScore
 						bestJudgeN++
-						if bestJudgeModel == "" && ss.JudgeModel != "" {
-							bestJudgeModel = ss.JudgeModel
+						if bestJudgeModel == "" && res.JudgeModel != "" {
+							bestJudgeModel = res.JudgeModel
 						}
 					}
-				}
-				// Per-scene visual realism score (v1.0: 0..6000; v2.2: 0..5500)
-				sceneRating := r.Rating
-				if scoreMode != "single_scene" {
-					if m, ok := sceneElo[sm.ID]; ok {
-						if sr, ok2 := m[agg.key]; ok2 {
-							sceneRating = sr
-						}
+					if res.TierVotes > 0 {
+						ss.TierVotes = res.TierVotes
+						ss.AvgRealismTier = math.Round(res.AvgTier*100) / 100
 					}
-				}
-				var avgTier, foolPct float64
-				if sa.tierN > 0 {
-					avgTier = sa.tierSum / float64(sa.tierN)
-					ss.AvgRealismTier = math.Round(avgTier*100) / 100
-					ss.TierVotes = sa.tierN
-				}
-				if sa.foolTotal > 0 {
-					foolPct = (float64(sa.fooledCount) / float64(sa.foolTotal)) * 100.0
-				}
-				if sceneV2 {
-					ss.ScoreCraft, ss.ScoreTuring, ss.CraftSource = computeV2VisualScore(
-						ss.Passed, judgeScore,
-						sa.tierN, avgTier,
-						sa.arenaWins, sa.arenaLosses, sa.arenaTies, sceneRating,
-						sa.foolTotal, foolPct,
-					)
-					recordCraftSource(ss.CraftSource)
+					ss.RealityVotes = res.RealityVotes
+					ss.FooledCount = res.FooledCount
+					ss.DistinctVoters = res.DistinctVot
+
 					if sa.bestRun != nil {
-						ss.ScoreSpeed, ss.ScoreEfficiency = computeV2EfficiencyScore(
-							ss.Passed,
-							sa.bestRun.Meta.WallSeconds,
-							costUSD,
-							energyWh,
-							runIsLocal || agg.isLocal,
-							ss.ScoreCraft,
-							judgeScore,
-						)
+						if rv := v22Ledger.forRun(sa.bestRun.Meta.ID); rv != nil {
+							v22TierVotes += rv.TierCount
+							v22TierSum += rv.TierSum
+							v22RealityVotes += rv.RealityTotal
+							v22FooledCount += rv.FooledCount
+							for voter := range rv.Voters {
+								v22Voters[voter] = true
+							}
+							for cue, cnt := range rv.GiveawayCounts {
+								v22GiveawayCounts[cue] += cnt
+							}
+						}
 					}
-					ss.ScoreOrch = 0
+
+					if res.CraftSource != "" {
+						craftSourceSet[res.CraftSource] = true
+					}
+					if res.Passed {
+						if res.RTSource != "" {
+							rtSourceSet[res.RTSource] = true
+						}
+						if res.Realtime {
+							v22RTPassed++
+						}
+						if res.WallValid {
+							v22WallValidPassed++
+						}
+						costBasisCounts[res.Cost.Basis]++
+						if res.Cost.Valid {
+							v22CostValidPassed++
+							bestCostSum += res.Cost.USD
+							bestCostN++
+						}
+						if res.JudgeValid {
+							v22JudgeValidPassed++
+							if cm := canonicalJudgeCohortKey(res.JudgeModel); cm != "" {
+								judgeModelSet[cm] = true
+							}
+						}
+						v22CraftQSum += res.CraftQ
+					}
 				} else {
+					// Suite 1.0 (frozen, byte-for-byte unchanged)
+					if sa.bestRun != nil {
+						if sa.bestRun.Meta.Usage != nil && sa.bestRun.Meta.Usage.CostUSD > 0 {
+							ss.CostUSD = sa.bestRun.Meta.Usage.CostUSD
+							bestCostSum += ss.CostUSD
+							bestCostN++
+						}
+						passed, gate, perf, fps := evalTechScore(sa.bestRun.Eval)
+						ss.Passed = passed
+						ss.ScoreGate = gate
+						ss.ScorePerf = perf
+						ss.AvgFPS = math.Round(fps*10) / 10
+						if !ss.Passed && sa.bestRun.Eval != nil {
+							ss.FailureReason = summarizePublicFailure(sa.bestRun.Eval)
+						}
+						if sa.bestRun.Eval != nil && sa.bestRun.Eval.Realtime != nil && *sa.bestRun.Eval.Realtime {
+							ss.Realtime = true
+						}
+						if sa.bestRun.Judge != nil {
+							ss.JudgeScore = math.Round(sa.bestRun.Judge.Overall*10) / 10
+							ss.JudgeModel = strings.TrimSpace(sa.bestRun.Judge.JudgeModel)
+							bestJudgeSum += sa.bestRun.Judge.Overall
+							bestJudgeN++
+							if bestJudgeModel == "" && ss.JudgeModel != "" {
+								bestJudgeModel = ss.JudgeModel
+							}
+						}
+					}
+					sceneRating := r.Rating
+					if scoreMode != "single_scene" {
+						if m, ok := sceneElo[sm.ID]; ok {
+							if sr, ok2 := m[agg.groupKey]; ok2 {
+								sceneRating = sr
+							}
+						}
+					}
+					var avgTier, foolPct float64
+					if sa.tierN > 0 {
+						avgTier = sa.tierSum / float64(sa.tierN)
+						ss.AvgRealismTier = math.Round(avgTier*100) / 100
+						ss.TierVotes = sa.tierN
+					}
+					if sa.foolTotal > 0 {
+						foolPct = (float64(sa.fooledCount) / float64(sa.foolTotal)) * 100.0
+					}
 					ss.ScoreCraft, ss.ScoreTuring = computeHumanScoreV2(
 						sa.tierN, avgTier,
 						sa.arenaWins, sa.arenaLosses, sa.arenaTies, sceneRating,
 						sa.foolTotal, foolPct,
 					)
+					ss.ScoreHuman = ss.ScoreCraft + ss.ScoreTuring
+					ss.Score = ss.ScoreGate + ss.ScorePerf + ss.ScoreHuman + ss.ScoreSpeed + ss.ScoreEfficiency + ss.ScoreOrch
 				}
-				ss.ScoreHuman = ss.ScoreCraft + ss.ScoreTuring
-				ss.Score = ss.ScoreGate + ss.ScorePerf + ss.ScoreHuman + ss.ScoreSpeed + ss.ScoreEfficiency + ss.ScoreOrch
 
 				sumCraft += ss.ScoreCraft
+				if isV2Row {
+					sumCraftHigh += sa.bestV22.CraftHigh
+				} else {
+					sumCraftHigh += ss.ScoreCraft
+				}
 				sumTuring += ss.ScoreTuring
 				sumHuman += ss.ScoreHuman
 				sumGate += ss.ScoreGate
@@ -2213,82 +2438,76 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 			sceneScores = append(sceneScores, ss)
 		}
 
-		// Handle custom tasks outside canonical scenes when viewing All Scenes
+		// Custom tasks outside canonical scenes:
+		// Suite 2.0 strictly EXCLUDES custom tasks from canonical totals & awards.
+		// Suite 1.0 preserves existing custom-only fallback behavior.
 		if completedCount == 0 && len(agg.byScene) > 0 {
-			for tid, sa := range agg.byScene {
-				if activeSceneSet[tid] || sa.runs == 0 {
-					continue
-				}
-				sceneV2 := isV2Row || (sa.bestRun != nil && sa.bestRun.Meta.SuiteVersion == tasks.SuiteVersionV2)
-				var judgeScore, costUSD, energyWh float64
-				var runIsLocal bool
-				var bestEval *runstore.EvalReport
-				if sa.bestRun != nil {
-					recordBestPareto(sa.bestRun)
-					bestEval = sa.bestRun.Eval
-					judgeScore, costUSD, energyWh, runIsLocal = runBundleMetrics(sa.bestRun)
-					if sa.bestRun.Meta.Energy != nil && sa.bestRun.Meta.Energy.EnergyWh > 0 {
-						bestEnergySum += sa.bestRun.Meta.Energy.EnergyWh
-						bestEnergyN++
+			if isV2Row {
+				v22HasCustomOnly = true
+			} else {
+				for tid, sa := range agg.byScene {
+					if activeSceneSet[tid] || sa.runs == 0 {
+						continue
 					}
-					if sa.bestRun.Judge != nil {
-						bestJudgeSum += sa.bestRun.Judge.Overall
-						bestJudgeN++
-					}
-				}
-				passed, gate, perf, _ := evalTechScoreForSuite(bestEval, sceneV2)
-				var avgTier, foolPct float64
-				if sa.tierN > 0 {
-					avgTier = sa.tierSum / float64(sa.tierN)
-				}
-				if sa.foolTotal > 0 {
-					foolPct = (float64(sa.fooledCount) / float64(sa.foolTotal)) * 100.0
-				}
-				var craft, turing, sp, eff int
-				if sceneV2 {
-					var craftSource string
-					craft, turing, craftSource = computeV2VisualScore(
-						passed, judgeScore,
-						sa.tierN, avgTier,
-						sa.arenaWins, sa.arenaLosses, sa.arenaTies, r.Rating,
-						sa.foolTotal, foolPct,
-					)
-					recordCraftSource(craftSource)
+					var bestEval *runstore.EvalReport
 					if sa.bestRun != nil {
-						sp, eff = computeV2EfficiencyScore(
-							passed,
-							sa.bestRun.Meta.WallSeconds,
-							costUSD,
-							energyWh,
-							runIsLocal || agg.isLocal,
-							craft,
-							judgeScore,
-						)
+						recordBestPareto(sa.bestRun)
+						bestEval = sa.bestRun.Eval
+						if sa.bestRun.Meta.Energy != nil && sa.bestRun.Meta.Energy.EnergyWh > 0 {
+							bestEnergySum += sa.bestRun.Meta.Energy.EnergyWh
+							bestEnergyN++
+						}
+						if sa.bestRun.Judge != nil {
+							bestJudgeSum += sa.bestRun.Judge.Overall
+							bestJudgeN++
+						}
 					}
-				} else {
-					craft, turing = computeHumanScoreV2(sa.tierN, avgTier, sa.arenaWins, sa.arenaLosses, sa.arenaTies, r.Rating, sa.foolTotal, foolPct)
+					passed, gate, perf, _ := evalTechScore(bestEval)
+					var avgTier, foolPct float64
+					if sa.tierN > 0 {
+						avgTier = sa.tierSum / float64(sa.tierN)
+					}
+					if sa.foolTotal > 0 {
+						foolPct = (float64(sa.fooledCount) / float64(sa.foolTotal)) * 100.0
+					}
+					craft, turing := computeHumanScoreV2(sa.tierN, avgTier, sa.arenaWins, sa.arenaLosses, sa.arenaTies, r.Rating, sa.foolTotal, foolPct)
+					sumGate += gate
+					sumPerf += perf
+					sumCraft += craft
+					sumCraftHigh += craft
+					sumTuring += turing
+					sumHuman += craft + turing
+					sumCompletedTotal += gate + perf + craft + turing
+					completedCount++
+					if passed {
+						passedCount++
+					}
+					lastCompletedTask = tid
 				}
-				sumGate += gate
-				sumPerf += perf
-				sumCraft += craft
-				sumTuring += turing
-				sumHuman += craft + turing
-				sumSpeed += sp
-				sumEfficiency += eff
-				sumCompletedTotal += gate + perf + craft + turing + sp + eff
-				completedCount++
-				if passed {
-					passedCount++
-				}
-				lastCompletedTask = tid
 			}
 		}
 
 		if bestWallN > 0 {
 			r.TotalWallS = math.Round(bestWallSum*10) / 10
 			r.AvgWallS = math.Round((bestWallSum/float64(bestWallN))*10) / 10
+			r.MaxWallS = math.Round(bestWallMax*10) / 10
+		} else if isV2Row {
+			r.AvgWallS = 0
 		}
-		if maxSuiteWallS > 0 {
+		if isV2Row {
+			sw := verifySuiteWallV22(selectedByTask)
+			r.SuiteWallVerified = sw.Verified
+			if sw.Verified {
+				r.SuiteWallS = sw.SuiteWallS
+				r.ThroughputPerHour = sw.ThroughputPerHour
+				r.AmortizedS = sw.AmortizedS
+				r.Overlap = sw.Overlap
+				r.ParallelSpeedup = sw.Overlap
+			} else if maxSuiteWallS > 0 && scoreMode == "single_scene" {
+				// Preserve single-scene raw telemetry without marking batch verified
+				r.SuiteWallS = math.Round(maxSuiteWallS*10) / 10
+			}
+		} else if maxSuiteWallS > 0 {
 			r.SuiteWallS = math.Round(maxSuiteWallS*10) / 10
 			if r.TotalWallS > 0 {
 				r.ParallelSpeedup = math.Round((r.TotalWallS/r.SuiteWallS)*100) / 100
@@ -2304,7 +2523,16 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 		if tokSN > 0 {
 			r.EffectiveTokPerSec = math.Round((tokSSum/float64(tokSN))*10) / 10
 		}
-		if bestCostN > 0 {
+		if isV2Row {
+			if bestCostN > 0 {
+				r.HasCost = true
+				r.AvgCostUSD = roundToDecimals(bestCostSum/float64(bestCostN), 6)
+				// Never present a partial sum as a complete bill
+				if len(activeScenes) > 0 && bestCostN == len(activeScenes) {
+					r.TotalCostUSD = roundToDecimals(bestCostSum, 6)
+				}
+			}
+		} else if bestCostN > 0 {
 			r.TotalCostUSD = math.Round(bestCostSum*10000) / 10000
 			r.AvgCostUSD = math.Round((bestCostSum/float64(bestCostN))*10000) / 10000
 		}
@@ -2343,9 +2571,153 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 			r.Task = lastCompletedTask
 		}
 		if completedCount > 0 {
-			r.AvgSceneScore = int(math.Round(float64(sumCompletedTotal) / float64(completedCount)))
+			r.AvgSceneScore = roundHalfUp(float64(sumCompletedTotal) / float64(completedCount))
 		}
-		if len(activeScenes) > 0 {
+
+		if isV2Row {
+			// Audited RFC v2.2 suite aggregation & metadata (never falls back to legacy scorer)
+			r.IsRealtime = v22RTPassed > 0
+			r.RealityVotes = v22RealityVotes
+			r.TierVotes = v22TierVotes
+			r.FooledCount = v22FooledCount
+			r.FoolingTotal = v22RealityVotes
+			r.DistinctVoters = len(v22Voters)
+			if v22TierVotes > 0 {
+				r.AvgRealismTier = math.Round((v22TierSum/float64(v22TierVotes))*100) / 100
+			}
+			if v22RealityVotes > 0 {
+				p, lo, hi := wilson95(v22FooledCount, v22RealityVotes)
+				r.FoolingRate = roundPct(p)
+				r.FoolingCILow = roundPct(lo)
+				r.FoolingCIHigh = roundPct(hi)
+				r.TopGiveawayCue = topKey(v22GiveawayCounts)
+			}
+
+			if len(activeScenes) > 0 {
+				denom := float64(len(activeScenes))
+				r.ScoreGate = roundHalfUp(float64(sumGate) / denom)
+				r.ScorePerf = roundHalfUp(float64(sumPerf) / denom)
+				r.ScoreCraft = roundHalfUp(float64(sumCraft) / denom)
+				r.ScoreTuring = roundHalfUp(float64(sumTuring) / denom)
+				r.ScoreHuman = r.ScoreCraft + r.ScoreTuring
+				r.ScoreSpeed = roundHalfUp(float64(sumSpeed) / denom)
+				r.ScoreEfficiency = roundHalfUp(float64(sumEfficiency) / denom)
+				r.ScoreOrch = 0
+				r.Score = r.ScoreGate + r.ScorePerf + r.ScoreCraft + r.ScoreTuring + r.ScoreSpeed + r.ScoreEfficiency
+				craftHighSuite := roundHalfUp(float64(sumCraftHigh) / denom)
+				r.ScoreLow = r.Score
+				r.ScoreHigh = r.ScoreGate + r.ScorePerf + craftHighSuite + r.ScoreTuring + r.ScoreSpeed + r.ScoreEfficiency
+				if passedCount > 0 {
+					r.MeanCraftQ = roundToDecimals((v22CraftQSum/denom)*100.0, 2)
+				}
+			}
+
+			// Craft source across canonical scenes ("mixed" when heterogeneous)
+			if len(craftSourceSet) == 1 {
+				for src := range craftSourceSet {
+					r.CraftSource = src
+				}
+			} else if len(craftSourceSet) > 1 {
+				r.CraftSource = "mixed"
+			}
+
+			// RT source across evaluated passed scenes
+			if len(rtSourceSet) == 1 {
+				for src := range rtSourceSet {
+					r.RTSource = src
+				}
+			} else if len(rtSourceSet) > 1 {
+				r.RTSource = "mixed"
+			}
+
+			// Judge provenance
+			r.JudgeCount = v22JudgeValidPassed
+			if len(judgeModelSet) > 0 {
+				r.JudgeModels = make([]string, 0, len(judgeModelSet))
+				for jm := range judgeModelSet {
+					r.JudgeModels = append(r.JudgeModels, jm)
+				}
+				sort.Strings(r.JudgeModels)
+				if r.JudgeModel == "" {
+					r.JudgeModel = r.JudgeModels[0]
+				}
+			}
+			switch {
+			case passedCount == 0:
+				r.JudgeStatus = "none"
+			case v22JudgeValidPassed == 0:
+				r.JudgeStatus = "pending"
+			case v22JudgeValidPassed < len(activeScenes):
+				r.JudgeStatus = "partial"
+			case len(r.JudgeModels) > 1:
+				r.JudgeStatus = "mixed_judges"
+			default:
+				r.JudgeStatus = "complete"
+			}
+
+			// Cost & wall coverage and cost basis
+			r.WallCoverage = fmt.Sprintf("%d/%d", v22WallValidPassed, len(activeScenes))
+			r.CostCoverage = fmt.Sprintf("%d/%d", v22CostValidPassed, len(activeScenes))
+			if v22CostValidPassed == 0 {
+				if costBasisCounts["unverified"] > 0 {
+					r.CostBasis = "unverified"
+				} else {
+					r.CostBasis = "missing"
+				}
+			} else if v22CostValidPassed < passedCount {
+				r.CostBasis = "partial"
+			} else {
+				var validBases []string
+				for basis, cnt := range costBasisCounts {
+					if cnt > 0 && basis != "missing" && basis != "unverified" {
+						validBases = append(validBases, basis)
+					}
+				}
+				sort.Strings(validBases)
+				if len(validBases) == 1 {
+					r.CostBasis = validBases[0]
+				} else if len(validBases) > 1 {
+					r.CostBasis = "hybrid"
+				}
+			}
+			r.CostSource = r.CostBasis
+
+			// Eligibility & exclusion reasons
+			var reasons []string
+			if v22HasCustomOnly {
+				reasons = append(reasons, "non_canonical_only")
+			}
+			for _, sm := range activeScenes {
+				if !isCanonicalSceneID(sm.ID) {
+					reasons = append(reasons, "non_canonical_task")
+					break
+				}
+			}
+			if pendingEvalCount > 0 {
+				reasons = append(reasons, "pending_eval")
+			}
+			if len(activeScenes) == 0 || passedCount < len(activeScenes) {
+				reasons = append(reasons, "incomplete_passes")
+			}
+			if v22JudgeValidPassed < len(activeScenes) {
+				reasons = append(reasons, "incomplete_judging")
+			}
+			if len(r.JudgeModels) > 1 {
+				reasons = append(reasons, "mixed_row_judges")
+			}
+			if v22WallValidPassed < len(activeScenes) {
+				reasons = append(reasons, "incomplete_wall")
+			}
+			if v22CostValidPassed < len(activeScenes) {
+				reasons = append(reasons, "incomplete_cost")
+			}
+			if len(reasons) == 0 {
+				r.Eligible = true
+			} else {
+				r.ExclusionReasons = reasons
+			}
+		} else if len(activeScenes) > 0 {
+			// Suite 1.0 (frozen, byte-for-byte unchanged)
 			denom := float64(len(activeScenes))
 			r.ScoreCraft = int(math.Round(float64(sumCraft) / denom))
 			r.ScoreTuring = int(math.Round(float64(sumTuring) / denom))
@@ -2356,29 +2728,70 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 			r.ScoreEfficiency = int(math.Round(float64(sumEfficiency) / denom))
 			r.ScoreOrch = int(math.Round(float64(sumOrch) / denom))
 			r.Score = r.ScoreHuman + r.ScoreGate + r.ScorePerf + r.ScoreSpeed + r.ScoreEfficiency + r.ScoreOrch
-			if hasCraftJudge && hasCraftHuman {
-				r.CraftSource = "blended"
-			} else if hasCraftJudge {
-				r.CraftSource = "judge"
-			} else if hasCraftHuman {
-				r.CraftSource = "human"
-			}
+			r.ScoreLow = r.Score
+			r.ScoreHigh = r.Score
 		} else {
 			computeRealismScore(&r)
+			r.ScoreLow = r.Score
+			r.ScoreHigh = r.Score
 		}
 
-		if completeOnly && (r.ScenesTotal == 0 || r.ScenesCompleted < r.ScenesTotal || r.ScenesPassed < r.ScenesTotal) {
-			continue
-		}
 		rows = append(rows, r)
 	}
 
-	// Add Reality reference row when real camera takes or real votes exist
+	// Cross-judge comparability check & Pinned Outlier Category Badges on FULL Suite 2.0 configuration
+	// set BEFORE completeOnly filtering and BEFORE best_per_model collapse!
+	boardJudgeSet := map[string]bool{}
+	for _, r := range rows {
+		if r.ScoringVersion == scoringVersionV22 && !r.IsReality {
+			for _, jm := range r.JudgeModels {
+				boardJudgeSet[jm] = true
+			}
+		}
+	}
+	var boardJudgeModels []string
+	for jm := range boardJudgeSet {
+		boardJudgeModels = append(boardJudgeModels, jm)
+	}
+	sort.Strings(boardJudgeModels)
+	crossJudgeHeterogeneous := len(boardJudgeModels) > 1
+	boardProvisional := crossJudgeHeterogeneous
+	boardProvisionalReason := ""
+	if crossJudgeHeterogeneous {
+		boardProvisionalReason = fmt.Sprintf("Uncalibrated cross-judge panel (%s); scores and comparative badges are provisional.", strings.Join(boardJudgeModels, ", "))
+	}
+	for i := range rows {
+		if rows[i].ScoringVersion == scoringVersionV22 && !rows[i].IsReality {
+			rows[i].Provisional = crossJudgeHeterogeneous || !rows[i].Eligible || rows[i].CostBasis == "provisional_proxy"
+			if rows[i].Provisional && !boardProvisional {
+				boardProvisional = true
+				if boardProvisionalReason == "" {
+					boardProvisionalReason = "Some configurations have pending evaluation, partial judging, or incomplete telemetry."
+				}
+			}
+		}
+	}
+	categories := computeV22OutlierCategoriesAndBadges(rows, scoreMode, crossJudgeHeterogeneous)
+
+	// Apply completeOnly filter AFTER full-configuration badge computation
+	if completeOnly {
+		filtered := make([]LeaderboardRow, 0, len(rows))
+		for _, r := range rows {
+			if r.IsReality || (r.ScenesTotal > 0 && r.ScenesCompleted >= r.ScenesTotal && r.ScenesPassed >= r.ScenesTotal) {
+				filtered = append(filtered, r)
+			}
+		}
+		rows = filtered
+	}
+
+	// Add Reality reference row when real camera takes or real votes exist (kept outside competition!)
 	if len(realTakes) > 0 || realClipVotes > 0 {
 		refV2 := suiteFilter == tasks.SuiteVersionV2
 		refGate, refPerf, refCraft, refTuring, refSpeed, refEfficiency, refOrch := 2500, 1500, 3000, 3000, 0, 0, 0
+		refVersion := ""
 		if refV2 {
-			refGate, refPerf, refCraft, refTuring, refSpeed, refEfficiency, refOrch = 1700, 800, 3000, 2500, 1000, 1000, 0
+			refGate, refPerf, refCraft, refTuring, refSpeed, refEfficiency, refOrch = v22MaxGate, v22MaxPerf, v22MaxCraft, v22MaxTuring, v22MaxSpeed, v22MaxEfficiency, 0
+			refVersion = scoringVersionV22
 		}
 		realSceneScores := make([]SceneScore, 0, len(activeScenes))
 		for _, sm := range activeScenes {
@@ -2386,6 +2799,7 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 				ID:              sm.ID,
 				Label:           sm.Label,
 				Tier:            sm.Tier,
+				ScoringVersion:  refVersion,
 				Completed:       true,
 				Evaluated:       true,
 				Score:           10000,
@@ -2402,29 +2816,38 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 			})
 		}
 		rr := LeaderboardRow{
-			IsReality:       true,
-			SystemKey:       realitySysKey,
-			SuiteVersion:    suiteFilter,
-			Task:            taskFilter,
-			User:            "reference",
-			Harness:         "real-camera",
-			Model:           "Reality (Ground Truth)",
-			Provider:        "Reality",
-			Rating:          1000,
-			RunsCount:       len(realTakes),
-			PassRate:        100,
-			ZeroAssetRate:   100,
-			IsRealtime:      true,
-			HasVideo:        len(realTakes) > 0,
-			RealityVotes:    realClipVotes,
-			AvgRealismTier:  5.0,
-			ScenesCompleted: len(activeScenes),
-			ScenesPassed:    len(realSceneScores),
-			ScenesTotal:     len(activeScenes),
-			AvgSceneScore:   10000,
-			SceneScores:     realSceneScores,
+			IsReality:        true,
+			SystemKey:        realitySysKey,
+			SuiteVersion:     suiteFilter,
+			ScoringVersion:   refVersion,
+			Task:             taskFilter,
+			User:             "reference",
+			Harness:          "real-camera",
+			Model:            "Reality (Ground Truth)",
+			Provider:         "Reality",
+			Rating:           1000,
+			RunsCount:        len(realTakes),
+			PassRate:         100,
+			ZeroAssetRate:    100,
+			IsRealtime:       true,
+			HasVideo:         len(realTakes) > 0,
+			RealityVotes:     realClipVotes,
+			AvgRealismTier:   5.0,
+			ScenesCompleted:  len(activeScenes),
+			ScenesPassed:     len(realSceneScores),
+			ScenesTotal:      len(activeScenes),
+			AvgSceneScore:    10000,
+			SceneScores:      realSceneScores,
+			Eligible:         false,
+			ExclusionReasons: []string{"reference_footage"},
 		}
-		if realClipVotes > 0 {
+		if refV2 && v22Ledger.realControlTotal > 0 {
+			rr.RealityVotes = v22Ledger.realControlTotal
+			p, lo, hi := wilson95(v22Ledger.realControlReal, v22Ledger.realControlTotal)
+			rr.FoolingRate = roundPct(p)
+			rr.FoolingCILow = roundPct(lo)
+			rr.FoolingCIHigh = roundPct(hi)
+		} else if realClipVotes > 0 {
 			p, lo, hi := wilson95(realClipCalledReal, realClipVotes)
 			rr.FoolingRate = roundPct(p)
 			rr.FoolingCILow = roundPct(lo)
@@ -2448,30 +2871,53 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 		rr.ScoreEfficiency = refEfficiency
 		rr.ScoreOrch = refOrch
 		rr.Score = 10000
+		rr.ScoreLow = 10000
+		rr.ScoreHigh = 10000
 		rows = append(rows, rr)
 	}
 
-	sort.Slice(rows, func(i, j int) bool {
-		if rows[i].IsReality != rows[j].IsReality {
-			return rows[i].IsReality
-		}
-		if rows[i].Score != rows[j].Score {
-			return rows[i].Score > rows[j].Score
-		}
-		if rows[i].ScenesCompleted != rows[j].ScenesCompleted {
-			return rows[i].ScenesCompleted > rows[j].ScenesCompleted
-		}
-		if rows[i].Rating != rows[j].Rating {
-			return rows[i].Rating > rows[j].Rating
-		}
-		if rows[i].AvgJudgeScore != rows[j].AvgJudgeScore {
-			return rows[i].AvgJudgeScore > rows[j].AvgJudgeScore
-		}
-		if rows[i].AvgWallS != rows[j].AvgWallS {
-			return rows[i].AvgWallS < rows[j].AvgWallS
-		}
-		return rows[i].SystemKey < rows[j].SystemKey
-	})
+	useV22Ranking := suiteFilter == tasks.SuiteVersionV2 || (hasV2Rows && !hasV1Rows)
+	if useV22Ranking {
+		// Suite 2.0 (v2.2): sort strictly by Score DESC, then stable public key ASC (no Rating/Judge/Wall/FPS tie-breaks!)
+		sort.Slice(rows, func(i, j int) bool {
+			if rows[i].IsReality != rows[j].IsReality {
+				return rows[i].IsReality
+			}
+			if rows[i].Score != rows[j].Score {
+				return rows[i].Score > rows[j].Score
+			}
+			if rows[i].SystemKey != rows[j].SystemKey {
+				return rows[i].SystemKey < rows[j].SystemKey
+			}
+			return rows[i].SuiteVersion > rows[j].SuiteVersion
+		})
+	} else {
+		// Suite 1.0 (frozen, unchanged)
+		sort.Slice(rows, func(i, j int) bool {
+			if rows[i].IsReality != rows[j].IsReality {
+				return rows[i].IsReality
+			}
+			if rows[i].Score != rows[j].Score {
+				return rows[i].Score > rows[j].Score
+			}
+			if rows[i].ScenesCompleted != rows[j].ScenesCompleted {
+				return rows[i].ScenesCompleted > rows[j].ScenesCompleted
+			}
+			if rows[i].Rating != rows[j].Rating {
+				return rows[i].Rating > rows[j].Rating
+			}
+			if rows[i].AvgJudgeScore != rows[j].AvgJudgeScore {
+				return rows[i].AvgJudgeScore > rows[j].AvgJudgeScore
+			}
+			if rows[i].AvgWallS != rows[j].AvgWallS {
+				return rows[i].AvgWallS < rows[j].AvgWallS
+			}
+			if rows[i].SystemKey != rows[j].SystemKey {
+				return rows[i].SystemKey < rows[j].SystemKey
+			}
+			return rows[i].SuiteVersion > rows[j].SuiteVersion
+		})
+	}
 	if bestPerModel {
 		seenModels := make(map[string]bool, len(rows))
 		deduped := make([]LeaderboardRow, 0, len(rows))
@@ -2480,7 +2926,7 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 				deduped = append(deduped, row)
 				continue
 			}
-			mk := leaderboardModelKey(row)
+			mk := leaderboardModelKey(row) + "\x00" + row.SuiteVersion
 			if seenModels[mk] {
 				continue
 			}
@@ -2489,21 +2935,49 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 		}
 		rows = deduped
 	}
-	rank := 0
-	for i := range rows {
-		if rows[i].IsReality {
-			rows[i].Rank = 0
-			continue
+
+	if useV22Ranking {
+		// Suite 2.0 (v2.2): equal scores split rank ties (standard competition ranking 1, 1, 3)
+		aiPos := 0
+		for i := 0; i < len(rows); {
+			if rows[i].IsReality {
+				rows[i].Rank = 0
+				i++
+				continue
+			}
+			tieStartPos := aiPos + 1
+			j := i
+			for j < len(rows) && !rows[j].IsReality && rows[j].Score == rows[i].Score {
+				aiPos++
+				j++
+			}
+			tieEndPos := aiPos
+			for k := i; k < j; k++ {
+				rows[k].Rank = tieStartPos
+				if rows[k].RankBest == 0 {
+					rows[k].RankBest = tieStartPos
+					rows[k].RankWorst = tieEndPos
+				}
+			}
+			i = j
 		}
-		rank++
-		rows[i].Rank = rank
-		if rows[i].RankBest == 0 {
-			rows[i].RankBest = rank
-			rows[i].RankWorst = rank
+	} else {
+		rank := 0
+		for i := range rows {
+			if rows[i].IsReality {
+				rows[i].Rank = 0
+				continue
+			}
+			rank++
+			rows[i].Rank = rank
+			if rows[i].RankBest == 0 {
+				rows[i].RankBest = rank
+				rows[i].RankWorst = rank
+			}
 		}
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{
+	respBody := map[string]any{
 		"active_suite":             suiteFilter,
 		"suite_versions":           suites,
 		"task":                     taskFilter,
@@ -2519,7 +2993,23 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 		"verified_reality_votes":   verifiedRealityVotes,
 		"unverified_reality_votes": unverifiedRealityVotes,
 		"rows":                     rows,
-	})
+	}
+	if useV22Ranking || suiteFilter == tasks.SuiteVersionV2 {
+		respBody["scoring_version"] = scoringVersionV22
+		respBody["provisional"] = boardProvisional
+		if boardProvisionalReason != "" {
+			respBody["provisional_reason"] = boardProvisionalReason
+		}
+		respBody["judge_models"] = boardJudgeModels
+		respBody["badge_scope"] = v22BadgeScopeAllConfigs
+		respBody["categories"] = categories
+		if v22Ledger.realControlTotal > 0 {
+			p, _, _ := wilson95(v22Ledger.realControlReal, v22Ledger.realControlTotal)
+			respBody["real_control_votes"] = v22Ledger.realControlTotal
+			respBody["real_control_rate"] = roundPct(p)
+		}
+	}
+	writeJSON(w, http.StatusOK, respBody)
 }
 
 func (s *Server) handleRuns(w http.ResponseWriter, r *http.Request) {
@@ -2564,7 +3054,124 @@ func (s *Server) handleRunDetail(w http.ResponseWriter, r *http.Request) {
 	}
 	// Votes reference the stored ID; the public ID is only projected into the response.
 	pub := publicBundle(&b)
-	// Compute per-run Realism Score summary alongside meta/eval/judge
+	isV2Run := effectiveSuiteVersion(b.Meta.SuiteVersion) == tasks.SuiteVersionV2
+	if isV2Run {
+		// Suite 2.0 (RFC v2.2): share the EXACT same run-specific deduplicated Reality ledger
+		// and arithmetic as handleLeaderboard so detail == selected leaderboard scene.
+		rvs, _ := s.opts.Store.ListRealityVotes(b.Meta.Task)
+		ledger := buildV22RealityLedger([]runstore.RunBundle{b}, rvs)
+		res := scoreSceneV22(&b, ledger.forRun(b.Meta.ID))
+
+		var foolRate, foolLo, foolHi float64
+		if res.RealityVotes > 0 {
+			p, lo, hi := wilson95(res.FooledCount, res.RealityVotes)
+			foolRate = roundPct(p)
+			foolLo = roundPct(lo)
+			foolHi = roundPct(hi)
+		}
+		avgTier := 0.0
+		if res.TierVotes > 0 {
+			avgTier = math.Round(res.AvgTier*100) / 100
+		}
+		judgeCount := 0
+		var judgeModels []string
+		judgeStatus := "none"
+		if res.Passed {
+			if res.JudgeValid {
+				judgeCount = 1
+				if cm := canonicalJudgeCohortKey(res.JudgeModel); cm != "" {
+					judgeModels = []string{cm}
+				}
+				judgeStatus = "complete"
+			} else {
+				judgeStatus = "pending"
+			}
+		}
+		wallCov := "0/1"
+		if res.Passed && res.WallValid {
+			wallCov = "1/1"
+		}
+		costCov := "0/1"
+		if res.Passed && res.Cost.Valid {
+			costCov = "1/1"
+		}
+		var exclusionReasons []string
+		if !isCanonicalSceneID(b.Meta.Task) {
+			exclusionReasons = append(exclusionReasons, "non_canonical_task")
+		}
+		if !res.Evaluated {
+			exclusionReasons = append(exclusionReasons, "pending_eval")
+		}
+		if !res.Passed {
+			exclusionReasons = append(exclusionReasons, "incomplete_passes")
+		}
+		if !res.JudgeValid {
+			exclusionReasons = append(exclusionReasons, "incomplete_judging")
+		}
+		if !res.WallValid {
+			exclusionReasons = append(exclusionReasons, "incomplete_wall")
+		}
+		if !res.Cost.Valid {
+			exclusionReasons = append(exclusionReasons, "incomplete_cost")
+		}
+		eligible := len(exclusionReasons) == 0
+		provisional := !eligible || res.Cost.Basis == "provisional_proxy"
+
+		// Preserve all existing short aliases alongside canonical v2.2 fields.
+		scoreOut := map[string]any{
+			"scoring_version":  scoringVersionV22,
+			"total":            res.Total,
+			"human":            res.Human,
+			"craft":            res.Craft,
+			"turing":           res.Turing,
+			"gate":             res.Gate,
+			"perf":             res.Perf,
+			"speed":            res.Speed,
+			"efficiency":       res.Efficiency,
+			"orch":             0,
+			"score_human":      res.Human,
+			"score_craft":      res.Craft,
+			"score_turing":     res.Turing,
+			"score_gate":       res.Gate,
+			"score_perf":       res.Perf,
+			"score_speed":      res.Speed,
+			"score_efficiency": res.Efficiency,
+			"score_orch":       0,
+			"score_low":        res.TotalLow,
+			"score_high":       res.TotalHigh,
+			"craft_source":     res.CraftSource,
+			"judge_count":      judgeCount,
+			"judge_models":     judgeModels,
+			"judge_status":     judgeStatus,
+			"provisional":      provisional,
+			"eligible":         eligible,
+			"cost_basis":       res.Cost.Basis,
+			"cost_coverage":    costCov,
+			"wall_coverage":    wallCov,
+			"rt_source":        res.RTSource,
+			"distinct_voters":  res.DistinctVot,
+			"avg_realism_tier": avgTier,
+			"tier_votes":       res.TierVotes,
+			"fooled_count":     res.FooledCount,
+			"fooling_total":    res.RealityVotes,
+			"fooling_rate":     foolRate,
+			"fooling_ci_low":   foolLo,
+			"fooling_ci_high":  foolHi,
+			"reality_votes":    res.RealityVotes,
+		}
+		if len(exclusionReasons) > 0 {
+			scoreOut["exclusion_reasons"] = exclusionReasons
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"meta":  pub.Meta,
+			"eval":  pub.Eval,
+			"judge": pub.Judge,
+			"score": scoreOut,
+		})
+		return
+	}
+
+	// Suite 1.0 (frozen, byte-for-byte unchanged)
 	row := LeaderboardRow{Rating: 1000}
 	if b.Eval != nil {
 		if b.Eval.Passed {
@@ -2639,42 +3246,7 @@ func (s *Server) handleRunDetail(w http.ResponseWriter, r *http.Request) {
 		row.FoolingCILow = roundPct(lo)
 		row.FoolingCIHigh = roundPct(hi)
 	}
-	isV2Run := b.Meta.SuiteVersion == tasks.SuiteVersionV2
-	if isV2Run {
-		passed, gate, perf, _ := evalTechScoreForSuite(b.Eval, true)
-		judgeScore, costUSD, energyWh, runIsLocal := runBundleMetrics(&b)
-		foolTot := row.FoolingTotal
-		if foolTot == 0 {
-			foolTot = row.RealityVotes
-		}
-		craft, turing, craftSource := computeV2VisualScore(
-			passed, judgeScore,
-			row.TierVotes, row.AvgRealismTier,
-			row.Wins, row.Losses, row.Ties, row.Rating,
-			foolTot, row.FoolingRate,
-		)
-		sp, eff := computeV2EfficiencyScore(
-			passed,
-			b.Meta.WallSeconds,
-			costUSD,
-			energyWh,
-			runIsLocal,
-			craft,
-			judgeScore,
-		)
-		row.ScoreGate = gate
-		row.ScorePerf = perf
-		row.ScoreCraft = craft
-		row.ScoreTuring = turing
-		row.ScoreHuman = craft + turing
-		row.ScoreSpeed = sp
-		row.ScoreEfficiency = eff
-		row.ScoreOrch = 0
-		row.CraftSource = craftSource
-		row.Score = gate + perf + craft + turing + sp + eff
-	} else {
-		computeRealismScore(&row)
-	}
+	computeRealismScore(&row)
 	scoreOut := map[string]any{
 		"total":            row.Score,
 		"human":            row.ScoreHuman,
@@ -2809,209 +3381,35 @@ func inferProvider(harness, model string, isLocal bool) string {
 	}
 }
 
-// runBundleMetrics extracts the judge, cost, energy, and locality inputs used by v2.2 scoring.
-func runBundleMetrics(b *runstore.RunBundle) (judgeScore, costUSD, energyWh float64, isLocal bool) {
-	if b == nil {
-		return 0, 0, 0, false
-	}
-	if b.Judge != nil {
-		judgeScore = b.Judge.Overall
-	}
-	if b.Meta.Usage != nil && b.Meta.Usage.CostUSD > 0 {
-		costUSD = b.Meta.Usage.CostUSD
-	}
-	if b.Meta.Energy != nil && b.Meta.Energy.EnergyWh > 0 {
-		energyWh = b.Meta.Energy.EnergyWh
-	}
-	isLocal = b.Meta.EffectiveIsLocal()
-	return judgeScore, costUSD, energyWh, isLocal
-}
-
-// computeV2VisualScore computes Suite 2.0 (RFC v2.2) Visual Craft (0..3,000) and Reality Fooling /
-// Turing (0..2,500) scores. Visual Craft smoothly blends human votes with the independent visual
-// judge prior (humanW = humanN / (humanN + 8.0)) only when passed && judgeScore > 0; Turing stays
-// 100% exclusive to human Reality Test votes.
-func computeV2VisualScore(
-	passed bool,
-	judgeScore float64,
-	tierVotes int, avgTier float64,
-	arenaWins, arenaLosses, arenaTies int, ratingVal float64,
-	foolTotal int, foolingRate float64,
-) (craft int, turing int, craftSource string) {
-	humanCraft, turingV1 := computeHumanScoreV2(
-		tierVotes, avgTier,
-		arenaWins, arenaLosses, arenaTies, ratingVal,
-		foolTotal, foolingRate,
-	)
-	humanN := tierVotes + arenaWins + arenaLosses + arenaTies
-
-	judgeCraft := 0.0
-	if passed && judgeScore > 0 && !math.IsNaN(judgeScore) && !math.IsInf(judgeScore, 0) {
-		jFrac := math.Max(0, math.Min(1.0, judgeScore/100.0))
-		judgeCraft = jFrac * 3000.0
-	}
-
-	if judgeCraft > 0 {
-		humanW := float64(humanN) / (float64(humanN) + 8.0)
-		craft = int(math.Round(humanW*float64(humanCraft) + (1.0-humanW)*judgeCraft))
-		if humanN == 0 {
-			craftSource = "judge"
-		} else {
-			craftSource = "blended"
-		}
-	} else {
-		craft = humanCraft
-		if humanN > 0 {
-			craftSource = "human"
-		}
-	}
-	if craft < 0 {
-		craft = 0
-	}
-	if craft > 3000 {
-		craft = 3000
-	}
-
-	turing = int(math.Round(float64(turingV1) * 2500.0 / 3000.0))
-	if turing < 0 {
-		turing = 0
-	}
-	if turing > 2500 {
-		turing = 2500
-	}
-	return craft, turing, craftSource
-}
-
-// computeV2EfficiencyScore computes Suite 2.0 (RFC v2.2) quality-weighted Delivery Speed (0–1,000)
-// and Cost / Energy Efficiency (0–1,000). Strictly returns (0, 0) when the hard gate failed.
-func computeV2EfficiencyScore(
-	passed bool,
-	wallS, costUSD, energyWh float64,
-	isLocal bool,
-	craft int,
-	judgeScore float64,
-) (speed int, efficiency int) {
-	if !passed {
-		return 0, 0
-	}
-	var q01 float64
-	switch {
-	case craft > 0:
-		q01 = float64(craft) / 3000.0
-	case judgeScore > 0 && !math.IsNaN(judgeScore) && !math.IsInf(judgeScore, 0):
-		q01 = math.Max(0, math.Min(1.0, judgeScore/100.0))
-	default:
-		q01 = 0.35
-	}
-	qualW := math.Max(0.25, math.Min(1.0, q01))
-
-	// Delivery Speed (0–1,000): smooth log curve from <=180s (3m -> 1.0) to >=3600s (60m -> 0.0)
-	if wallS > 0 && !math.IsNaN(wallS) && !math.IsInf(wallS, 0) {
-		const minS = 180.0
-		const maxS = 3600.0
-		clampedW := math.Max(wallS, minS)
-		speedRaw := 1.0 - math.Log(clampedW/minS)/math.Log(maxS/minS)
-		speedRaw = math.Max(0, math.Min(1.0, speedRaw))
-		speed = int(math.Round(speedRaw * qualW * 1000.0))
-		if speed < 0 {
-			speed = 0
-		}
-		if speed > 1000 {
-			speed = 1000
-		}
-	}
-
-	// Cost / Energy Efficiency (0–1,000): smooth log curve from <=$0.05/scene -> 1.0 to >=$5.00/scene -> 0.0
-	var costEff float64
-	switch {
-	case costUSD > 0 && !math.IsNaN(costUSD) && !math.IsInf(costUSD, 0):
-		costEff = costUSD
-	case energyWh > 0 && !math.IsNaN(energyWh) && !math.IsInf(energyWh, 0):
-		costEff = (energyWh / 1000.0) * 0.15
-	case isLocal:
-		costEff = 0.01
-	default:
-		costEff = 1.00
-	}
-	const minCost = 0.05
-	const maxCost = 5.00
-	clampedC := math.Max(costEff, minCost)
-	costRaw := 1.0 - math.Log(clampedC/minCost)/math.Log(maxCost/minCost)
-	costRaw = math.Max(0, math.Min(1.0, costRaw))
-	efficiency = int(math.Round(costRaw * qualW * 1000.0))
-	if efficiency < 0 {
-		efficiency = 0
-	}
-	if efficiency > 1000 {
-		efficiency = 1000
-	}
-	return speed, efficiency
-}
-
+// evalTechScore computes frozen Suite 1.0 technical score: Gate 2,500 + Perf 1,500 (1,200 FPS + 300 Realtime).
 func evalTechScore(ev *runstore.EvalReport) (passed bool, gate int, perf int, avgFPS float64) {
-	return evalTechScoreForSuite(ev, false)
-}
-
-func evalTechScoreForSuite(ev *runstore.EvalReport, isV2 bool) (passed bool, gate int, perf int, avgFPS float64) {
 	if ev == nil {
 		return false, 0, 0, 0
 	}
 	passed = ev.Passed
 	avgFPS = ev.AvgFPS
-	if !isV2 {
-		// Suite 1.0 (frozen, unchanged): Gate 2,500 + Perf 1,500 (1,200 FPS + 300 Realtime)
-		if passed {
-			gate = 2500
-		}
-		if !ev.SoftwareGL {
-			if ev.AvgFPS > 0 {
-				fpsFrac := math.Min(1.0, ev.AvgFPS/60.0)
-				perf = int(math.Round(fpsFrac * 1200.0))
-			}
-			if ev.Realtime != nil && *ev.Realtime {
-				perf += 300
-			}
-			if perf > 1500 {
-				perf = 1500
-			}
-		}
-		return passed, gate, perf, avgFPS
-	}
-	// Suite 2.0 (RFC v2.2): Gate 1,700 + Real-Time Floor 800 (600 FPS up to 60 FPS + 200 smoothness)
 	if passed {
-		gate = 1700
+		gate = 2500
 	}
 	if !ev.SoftwareGL {
 		if ev.AvgFPS > 0 {
 			fpsFrac := math.Min(1.0, ev.AvgFPS/60.0)
-			perf = int(math.Round(fpsFrac * 600.0))
+			perf = int(math.Round(fpsFrac * 1200.0))
 		}
-		smooth := (ev.Realtime != nil && *ev.Realtime) ||
-			(ev.AvgFPS >= 30.0 && ev.P95FrameMs > 0 && ev.P95FrameMs <= 50.0 && ev.P99FrameMs > 0 && ev.P99FrameMs <= 83.3)
-		if smooth {
-			perf += 200
+		if ev.Realtime != nil && *ev.Realtime {
+			perf += 300
 		}
-		if perf > 800 {
-			perf = 800
+		if perf > 1500 {
+			perf = 1500
 		}
 	}
 	return passed, gate, perf, avgFPS
 }
 
-// sceneRunSelectionScore computes the per-run objective score used by isBetterSceneRun when
-// selecting the best run for a (system, scene). Suite 1.0 uses gate+perf; Suite 2.0 (RFC v2.2)
-// includes judge visual craft, speed, and cost/energy efficiency so the genuinely stronger run wins.
+// sceneRunSelectionScore computes the frozen Suite 1.0 per-run technical selection score.
 func sceneRunSelectionScore(b runstore.RunBundle) (passed bool, tech int, fps float64) {
-	isV2 := b.Meta.SuiteVersion == tasks.SuiteVersionV2
-	passed, gate, perf, fps := evalTechScoreForSuite(b.Eval, isV2)
-	tech = gate + perf
-	if isV2 {
-		judgeScore, costUSD, energyWh, isLocal := runBundleMetrics(&b)
-		craft, _, _ := computeV2VisualScore(passed, judgeScore, 0, 0, 0, 0, 0, 1000, 0, 0)
-		sp, eff := computeV2EfficiencyScore(passed, b.Meta.WallSeconds, costUSD, energyWh, isLocal, craft, judgeScore)
-		tech += craft + sp + eff
-	}
-	return passed, tech, fps
+	passed, gate, perf, fps := evalTechScore(b.Eval)
+	return passed, gate + perf, fps
 }
 
 func isBetterSceneRun(cur *runstore.RunBundle, curPassed bool, curTech int, curFPS float64, cand runstore.RunBundle, candPassed bool, candTech int, candFPS float64) bool {

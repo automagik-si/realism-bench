@@ -799,6 +799,7 @@ tbody tr.reality-row {
 .badge.bad { border-color: rgba(248, 113, 113, 0.4); color: var(--bad); background: var(--bad-dim); }
 .badge.accent { border-color: rgba(245, 158, 11, 0.45); color: var(--accent); background: var(--accent-dim); }
 .badge.cyan { border-color: rgba(56, 189, 248, 0.4); color: var(--cyan); background: var(--cyan-dim); }
+.badge.warn { border-color: rgba(245, 158, 11, 0.45); color: var(--warn); background: var(--warn-dim); }
 
 .btn {
   background: var(--surface);
@@ -1010,10 +1011,13 @@ tbody tr.reality-row {
   margin: 5px 0 4px;
 }
 
-.seg-human { background: var(--accent); }
-.seg-gate  { background: var(--good); }
-.seg-perf  { background: var(--cyan); }
-.seg-speed { background: #a78bfa; }
+.seg-human  { background: var(--accent); }
+.seg-craft  { background: var(--accent); }
+.seg-turing { background: #f59e0b; }
+.seg-gate   { background: var(--good); }
+.seg-perf   { background: var(--cyan); }
+.seg-speed  { background: #a78bfa; }
+.seg-eff    { background: #2dd4bf; }
 
 .score-sub {
   display: flex;
@@ -1975,4 +1979,146 @@ tbody tr.reality-row {
 .single-scene-thumb:hover {
   transform: translateY(-1px);
   border-color: var(--accent);
+}
+
+/* RFC v2.2 Provisional notice & Pinned Outlier Category Winners strip */
+.provisional-banner {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 11px 15px;
+  margin-bottom: 14px;
+  border-radius: 12px;
+  border: 1px solid rgba(148, 94, 6, 0.35);
+  background: var(--warn-dim);
+  color: var(--text);
+  font-size: 13px;
+}
+
+.provisional-banner strong {
+  color: var(--warn);
+}
+
+.outlier-strip-wrap {
+  margin-bottom: 16px;
+}
+
+.outlier-strip-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+
+.outlier-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(205px, 1fr));
+  gap: 10px;
+}
+
+.outlier-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.outlier-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  font-family: var(--mono);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+}
+
+.outlier-preset-row {
+  display: inline-flex;
+  gap: 4px;
+}
+
+.outlier-preset-btn {
+  border: 1px solid var(--border-hi);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  cursor: pointer;
+}
+
+.outlier-preset-btn.active {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-dim);
+}
+
+.outlier-winner-btn {
+  text-align: left;
+  background: transparent;
+  border: none;
+  padding: 0;
+  color: var(--text);
+  cursor: pointer;
+  font-family: inherit;
+}
+
+.outlier-winner-btn:hover .outlier-winner-name {
+  color: var(--accent);
+  text-decoration: underline;
+}
+
+.outlier-winner-name {
+  font-weight: 700;
+  font-size: 13.5px;
+  line-height: 1.25;
+}
+
+.outlier-winner-metric {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.outlier-winner-sub {
+  font-size: 11px;
+  color: var(--muted);
+  line-height: 1.3;
+}
+
+.row-badges {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+  margin-top: 4px;
+}
+
+.row-badge-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-family: var(--mono);
+  font-size: 10px;
+  border: 1px solid var(--border-hi);
+  background: var(--surface-2);
+  color: var(--muted);
+}
+
+.row-badge-pill.pareto {
+  border-color: rgba(45, 212, 191, 0.45);
+  color: var(--good);
+  background: var(--good-dim);
 }

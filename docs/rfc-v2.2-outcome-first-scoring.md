@@ -1,152 +1,117 @@
-# RFC v2.2: Outcome-First Scoring for Suite 2.0
+# RFC v2.2: Outcome-First Scoring for Suite 2.0 (Audited Contract)
 
-- **Status:** Accepted
-- **Scope:** Realism-Bench Suite 2.0 (`suite_version == "2.0"`). Suite 1.0 (`suite_version == "1.0"`) scoring is frozen and unchanged.
-- **Retroactivity:** Dynamically recalculated on all existing stored Suite 2.0 runs at read time (`GET /api/v1/leaderboard` and `GET /api/v1/runs/<id>`) without requiring re-execution.
+- **Status:** Accepted & Frozen (audited non-circular contract)
+- **Scope:** Realism-Bench Suite 2.0 (`suite_version == "2.0"`). Suite 1.0 (`suite_version == "1.0"`) scoring is frozen and byte-for-byte unchanged.
+- **Retroactivity:** Derived on read from stored bundles, evaluation reports, judge reports, and the verified human vote ledger (`GET /api/v1/leaderboard` and `GET /api/v1/runs/<id>`) without mutating stored bundles.
 
-## 1. Problem Statement
+## 1. Design Principles
 
-Under Suite 2.0 v2.0/v2.1 scoring (`Gate 2,000 + Perf 1,500 + Human 5,000 + Speed 900 + Orchestration 600`), real-world cold-start runs revealed four structural distortions:
+1. **Outcome over process:** Score what the user actually receives — hard-gate conformance, real-time rendering smoothness, visual craft, human reality-test fooling, single-scene delivery latency, and measured cost/energy efficiency. Retain orchestration telemetry (`subagents_spawned`, `max_parallel_subagents`, `modular_files_created`, `suite_concurrency`, `parallel_tool_batches`, `subagent_completion_rate`) as first-class metadata with zero score weight (`score_orch = 0`).
+2. **Orthogonal axes (zero circularity):** Never multiply speed or cost by visual quality. Every axis measures one independent property so improving speed or spend never alters Visual Craft, changing a judge score never alters Delivery Speed or Cost Efficiency, and adding or filtering competitors never rescales a frozen score.
+3. **Anti-junk floor by budget allocation:** Allocate `6,200` points to Visual Craft so even a maximum-bonus low-craft output (`q = 0.18`, `4,916` pts max across all remaining axes) can never catch a fully delivered `q = 0.55` output with zero performance, Turing, speed, or cost bonuses (`5,010` pts).
+4. **Honest missingness and provenance:** Never conflate a genuine measured zero (`J = 0`) with a missing judge report, never impute missing cloud or local bills, never substitute client Wh for a missing API bill, and flag uncalibrated cross-judge cohorts as `provisional`.
+5. **No model-name or victory-margin regressions:** Acceptance checks test mathematical properties, invariance under identity/metadata permutation, missingness bounds, orthogonality, deduplication, and synthetic adversarial archetypes — never hardcoded model names or prescribed leads.
 
-1. **Cold-start blindness to visual quality:** With `0` human votes, `score_human` was identically `0` even when an independent cross-family visual rubric judge clearly separated photorealistic scenes (84/100) from crude primitive geometry (26/100).
-2. **No cost or energy efficiency signal:** A model spending `$1.85/scene` scored identically on economics to one delivering higher visual quality at `$0.135/scene` or `$0.006/scene` on local hardware.
-3. **Over-weighted raw frame rate and fragile real-time flag:** `score_perf` consumed `1,500` points (30% of the cold-start budget), letting visually primitive 300–700 FPS scenes outscore visually superior 100+ FPS scenes whose `realtime` boolean missed a narrow check despite smooth `p95`/`p99` frame times.
-4. **Harness-shape penalty (`score_orch`):** Awarding up to `600` points for parallel subagent count penalized efficient sequential harnesses (`-300 pts` at `peak=1`) even when they delivered 2× faster, 13× cheaper, and +24 visual rubric points higher than a parallel swarm.
+## 2. Math Primitives
 
-## 2. Design Principles
+All intermediate computations use full IEEE-754 floating-point precision with unrounded inputs until axis rounding:
 
-- **Outcome over process:** Score what the user actually receives — valid conformance, smooth real-time playback, visual realism, delivery time, and cost/energy efficiency. Preserve orchestration metrics (`subagents_spawned`, `max_parallel_subagents`, `modular_files_created`, `suite_concurrency`, `parallel_tool_batches`, `subagent_completion_rate`) as full telemetry, never as a score tax on simpler harnesses.
-- **Cold-start accuracy with human sovereignty:** Use verified independent cross-family visual judge scores as a Bayesian prior for Visual Craft (`0–3,000`), smoothly yielding to human votes as they accumulate (`humanW = humanN / (humanN + 8)`). Keep Reality Fooling / Turing (`0–2,500`) 100% exclusive to human Reality Test votes.
-- **Quality-gated efficiency:** Weight both speed and cost/energy efficiency by effective visual quality (`qualW ∈ [0.25, 1.0]`) so low-quality primitive outputs cannot farm speed or cost points.
-- **Strict anti-gaming floors:** Failed runs earn `0` gate, `0` judge prior, `0` speed, and `0` efficiency. Unjudged runs earn `0` judge prior and a conservative `0.35` quality multiplier. Unknown cloud cost falls back to `$1.00/scene` instead of free `$0`.
+- **Half-up rounding:** `R(x) = floor(x + 0.5)` for finite `x >= 0` (else `0`).
+- **Unit clip:** `clip(x) = min(1, max(0, x))` for finite `x` (else `0`).
+- **Logarithmic utility:** For `0 < a < b` and finite `x > 0`:
+  ```text
+  L(x, a, b) = clip(ln(b / x) / ln(b / a))
+  ```
+  Missing, nonpositive (`x <= 0`), or nonfinite (`NaN`/`Inf`) observations yield `0`.
 
-## 3. v2.2 Formula (0–10,000 Points)
+## 3. Per-Scene Contract (Suite 2.0, 0–10,000 Points)
 
-For each Suite 2.0 scene (`isV2 == true`):
+A missing canonical slot, missing evaluation (`eval == nil`), or failed evaluation (`eval.passed != true`) earns **six zeros** (`G = P = C = T = S = E = 0`, including human points). Pending (`eval == nil`) and failed (`eval.passed == false`) states remain distinct in metadata.
 
-| Axis | Field | Max Pts | Summary |
+For each passed canonical Suite 2.0 scene (`eval.passed == true`):
+
+| Axis | JSON Field | Max | Formula |
 | --- | --- | ---: | --- |
-| 1. Hard Gate | `score_gate` | 1,700 | `1,700` if `eval.passed == true`, else `0` |
-| 2. Real-Time Floor | `score_perf` | 800 | `0..600` FPS scaling capped at 60 FPS + `200` smoothness bonus |
-| 3a. Visual Craft | `score_craft` | 3,000 | Bayesian blend of human craft votes and independent judge prior |
-| 3b. Reality Fooling | `score_turing` | 2,500 | 100% human Reality Test fooling rate (50% fooled ceiling) |
-| 4a. Delivery Speed | `score_speed` | 1,000 | Log curve `180s..3600s`, weighted by visual quality `qualW` |
-| 4b. Cost / Energy Efficiency | `score_efficiency` | 1,000 | Log curve `$0.05..$5.00/scene`, weighted by visual quality `qualW` |
-| Telemetry only | `score_orch` | 0 | Orchestration telemetry retained; zero score weight |
-| **Total** | **`score`** | **10,000** | `gate + perf + craft + turing + speed + efficiency` |
+| 1. Gate `G` | `score_gate` | 1,600 | `1,600` on pass |
+| 2. Rendering `P` | `score_perf` | 400 | `0` if software GL or invalid/nonpositive FPS; else `R(300 * clip(fps / 60)) + 100 * RT` |
+| 3. Visual Craft `C` | `score_craft` | 6,200 | `R(6,200 * q)` where `q = (8*j + sum(h)) / (8 + n)` |
+| 4. Human Reality Test `T` | `score_turing` | 400 | `R(400 * clip(2*f / (m + 8)))` |
+| 5. Delivery Speed `S` | `score_speed` | 600 | `R(600 * L(wall_s, 180, 7200))` |
+| 6. Cost Efficiency `E` | `score_efficiency` | 800 | `R(800 * L(usd, 0.0001, 10))` |
+| Telemetry only | `score_orch` | 0 | Always `0` |
+| Compatibility subtotal | `score_human` | 6,600 | `C + T` (labeled Visual; never double-counted) |
+| **Total** | **`score`** | **10,000** | **`G + P + C + T + S + E`** |
 
-Suite-level scores average each component across the canonical 5 scenes (`denom = len(activeScenes)`), preserving incomplete-suite scaling and maintaining exact additive consistency:
+With zero human votes (`n = m = 0`), `T = 0` and the attainable cold-start ceiling is **9,600**.
 
-```text
-score_human = score_craft + score_turing
-score       = score_gate + score_perf + score_human + score_speed + score_efficiency
-```
+### 3.1 Gate & Rendering (`G`, `P`)
 
-### 3.1 Hard Gate (`0–1,700`, `score_gate`)
+- `G = 1,600` iff `eval != nil && eval.passed == true`; else all six axes are `0`.
+- `P = 0` whenever `eval.software_gl == true` or `avg_fps` is nonfinite or `<= 0`.
+- Explicit evaluator `eval.realtime` (`true` or `false`) is trusted verbatim (`rt_source = "evaluator"`). An explicit `false` is **never** overridden by pooled `p95`/`p99`.
+- Only when legacy `eval.realtime == nil` is RT inferred (`rt_source = "inferred"`): `RT = true` iff `avg_fps >= 30`, `0 < p95 <= 50 ms`, and `p95 <= p99 <= 83.3 ms` (all finite).
+- FPS points saturate at 60 FPS with no raw FPS tie-break.
 
-```text
-score_gate = 1700 if eval.passed == true else 0
-```
+### 3.2 Visual Craft (`C`) and Bounds (`score_low`, `score_high`)
 
-### 3.2 Real-Time Floor (`0–800`, `score_perf`)
+1. Revalidate the stored `judge` report on read: matching run ID (if present), concrete `judge_model`, independent from the run's producing model/recipe/aliases/route/role models, and finite `overall ∈ [0, 100]`.
+   - If valid: `j = overall / 100` (a genuine `J = 0` counts as judged!).
+   - Otherwise: `j = 0` (conservative missing prior; never labeled as a measured zero).
+2. Over the run's deduplicated verified single-clip Reality responses with valid tier `k ∈ {1, 2, 3, 4, 5}` (`n` responses):
+   - `h = (min(k, 4) - 1) / 3` (`k=1 -> 0`, `k=2 -> 1/3`, `k=3 -> 2/3`, `k=4 -> 1`, `k=5 -> 1`).
+   - Tiers 4 and 5 contribute identical craft (`h = 1.0`) so the "fooled" claim only moves `T`.
+3. `q = (8*j + sum(h)) / (8 + n)`, kept at full precision until `C = R(6,200 * clip(q))`.
+4. **Bounds:** `score_low` uses `j = 0` on passed scenes lacking a valid judge (equal to `score`); `score_high` replaces missing `j` with `1.0` (`q_high = (8 + sum(h)) / (8 + n)`).
+5. `craft_source`:
+   - `"judge"` — valid judge, `n == 0`
+   - `"blended"` — valid judge, `n > 0`
+   - `"human_lower_bound"` — missing judge, `n > 0`
+   - `"pending"` — unevaluated run, or passed run with missing judge and `n == 0`
+   - `"mixed"` — suite row combining heterogeneous per-scene `craft_source` values
 
-When `eval != nil && !eval.software_gl`:
+### 3.3 Human Reality Test (`T`) and Deduplicated Vote Ledger
 
-- **FPS floor (`0–600`):** `round(min(1.0, avg_fps / 60.0) * 600.0)` when `avg_fps > 0` (capped at 60 FPS; zero bonus for primitive 700 FPS scenes above 60 FPS).
-- **Smoothness bonus (`+200`):** awarded if either:
-  - `eval.realtime != nil && *eval.realtime`, **or**
-  - `eval.avg_fps >= 30.0 && eval.p95_frame_ms > 0 && eval.p95_frame_ms <= 50.0 && eval.p99_frame_ms > 0 && eval.p99_frame_ms <= 83.3`
-- Clamped to `[0, 800]`. Software GL always receives `0`.
+- Construct one shared run-specific Reality vote ledger across detail, candidate selection, and leaderboard rows.
+- Include only verified single-clip Reality votes (`voter_tier == "public-passkey"`, non-empty `voter`, `is_real == false`), matching canonical run ID (stored or public alias), task, and suite version, with either valid tier `k ∈ {1..5}` or valid legacy binary response (`tier == 0 && guess ∈ {"real", "ai"}`).
+- Exclude Arena pairwise votes and `FooledA`/`FooledB` flags and exclude real reference clips.
+- Order by `(created_at ASC, id ASC)` and retain only the **first** valid verified response per `(voter, canonical_run_id)` across all segments.
+- Over those `m` deduplicated responses, let `f` be the count with `tier == 5` or legacy binary `guess == "real"`:
+  ```text
+  T = R(400 * clip(2 * f / (m + 8)))
+  ```
+- Arena pairwise A/B ratings remain a strictly separate ranking channel with zero scalar weight in v2.2.
 
-### 3.3 Visual Realism (`0–5,500`, `score_human = score_craft + score_turing`)
+### 3.4 Delivery Speed (`S`) and Verified Batch Suite Wall
 
-#### Visual Craft (`0–3,000`, `score_craft`)
+- `w` is positive finite per-scene coding `wall_s`. Missing or invalid `w` yields `S = 0` and updates `wall_coverage`. Never substitute `suite_wall_s` or token rate.
+- `S = R(600 * L(w, 180, 7200))` (3 min to 2 hours).
+- **Verified batch `suite_wall_s`:** Verified (`suite_wall_verified = true`) only when all 5 distinct canonical Suite 2.0 scenes share one non-empty `suite_id`, configuration (`system_key`), and suite version `"2.0"`, have complete positive `wall_s`, have matching positive `suite_wall_s` `W` at stored precision, and satisfy `W >= max(w)` and `sum(w) <= 5*W` (within duration rounding). When verified, publish `throughput_per_hour = 5 * 3600 / W`, `amortized_s = W / 5`, and `overlap = sum(w) / W`.
 
-1. Compute human craft `humanCraft ∈ [0, 3000]` and `turingV1 ∈ [0, 3000]` via the existing human scoring formula (`1–5` Realism Ladder `0–2,000` + A/B Craft Preference `0–1,000`), with sample count:
-   ```text
-   humanN = tierVotes + arenaWins + arenaLosses + arenaTies
-   ```
-2. Compute the independent cross-family judge prior `judgeCraft ∈ [0, 3000]`:
-   ```text
-   judgeCraft = clamp(judgeScore / 100.0, 0, 1) * 3000.0   if passed && judgeScore > 0
-              = 0                                           otherwise
-   ```
-3. Smooth Bayesian blend:
-   ```text
-   if judgeCraft > 0:
-       humanW = humanN / (humanN + 8.0)
-       craft  = round(humanW * humanCraft + (1.0 - humanW) * judgeCraft)
-   else:
-       craft  = humanCraft
-   ```
-   Clamped to `[0, 3000]`.
-   - At `humanN = 0`: `100%` independent judge prior (`craft_source = "judge"`).
-   - At `humanN = 8`: `50/50` blend (`craft_source = "blended"`).
-   - At `humanN = 32`: `80%` human / `20%` judge prior (`craft_source = "blended"`).
-   - Unjudged run with human votes: `100%` human (`craft_source = "human"`).
-   - Unjudged run with `0` human votes: `craft = 0`, `craft_source = ""` (omitted).
+### 3.5 Cost / Energy Efficiency (`E`)
 
-#### Reality Fooling / Turing (`0–2,500`, `score_turing`)
+- `E = R(800 * L(usd, 0.0001, 10))` across five price decades (`$0.0001` to `$10.00/scene`), preserving sub-cent local differences.
+- **Reference electricity tariff:** `$0.15 / kWh`.
+  - For electricity-sourced local bills (`cost_source == "electricity"`) or local-only runs lacking a bill: use measured allocated `energy_wh * 0.15 / 1000` before any stored electricity amount. If `energy_wh` is absent, normalize a positive recorded electricity amount using its known positive `kwh_rate_usd` (`amount * 0.15 / kwh_rate_usd`); otherwise mark `cost_basis = "unverified"` (`E = 0`).
+  - For genuine non-electricity bills (`harness`, `pricing_table`, `manual`, `billed`) or documented `hybrid` all-in totals: use `cost_usd` once.
+  - Historical positive `cost_usd` with empty `cost_source` is flagged `cost_basis = "provisional_proxy"`.
+  - **Never** substitute client `energy_wh` for a missing cloud/remote API bill.
+  - Missing, nonpositive, nonfinite, or unverified cost earns `E = 0` with explicit `cost_basis` and `cost_coverage`.
 
-100% exclusive to human Reality Test votes:
+## 4. Suite Aggregation, Selection, Tie-Splitting & Outlier Categories
 
-```text
-score_turing = clamp(round(turingV1 * 2500.0 / 3000.0), 0, 2500)
-```
+1. **Suite partitioning:** Group leaderboard rows by `(system_key, suite_version)` so Suite 1.0 and Suite 2.0 runs never merge under `suite=all`.
+2. **Per-scene candidate selection (Suite 2.0):** Score each candidate run with its own evidence first (including its own deduplicated Reality votes; never migrate votes), then order by `(passed DESC, total DESC, run_id ASC)`. No raw FPS or recency tie-breaks.
+3. **Canonical 5-slot aggregation:** Exclude custom non-canonical tasks from canonical 5-slot totals and awards. For each axis `A ∈ {G, P, C, T, S, E}`, `suite_A = R(sum(A_i) / 5)` over the 5 canonical Suite 2.0 slots (`r-rain-window`, `r-glass-counter`, `r-wet-lot`, `dusk-regatta`, `last-call`). `score = sum(suite_A)`. No second completion penalty (4/5 tops out at `8,000`).
+4. **Equal-score tie splitting:** Sort Suite 2.0 AI rows by `score DESC`, then `system_key ASC` for display stability only. Equal `score` rows share the exact same `rank` (standard competition ranking `1, 1, 3`). Keep the Reality reference row outside competition (`rank = 0`, `eligible = false`).
+5. **Cross-judge comparability:** Mark rows and leaderboard `provisional = true` when the Suite 2.0 cohort contains multiple uncalibrated judge models (or when a row has incomplete passes, judging, wall, or cost).
+6. **Pinned Outlier Category Badges (zero extra index points):** Computed on the full configuration set **before** `best_per_model` collapse:
+   - `overall`: highest eligible index (`5/5` canonical passes, `5/5` valid single-judge reports, complete wall & verified cost)
+   - `visual_craft`: highest `score_craft` only (`5/5` passes + `5/5` judged)
+   - `lowest_spend` (plus `lowest_spend_electricity` and `lowest_spend_billed`): lowest verified 5-pass total spend
+   - `value_40`, `value_55` (default), `value_75` + `pareto_frontier`: cheapest verified 5-pass suite meeting minimum mean Craft quality (`40`, `55`, `75` out of `100`) and non-dominated Cost–Craft Pareto frontier
+   - `fastest_scene` & `fastest_suite`: lowest mean per-scene coding wall vs lowest verified 5-scene batch wall
+   - `best_local` & `best_open_weights`: highest eligible index within independently verified local vs open-weights categories (local execution does not imply open weights)
 
-### 3.4 Quality-Weighted Delivery & Cost Efficiency (`0–2,000`)
+## 5. API Contract
 
-Strictly returns `(0, 0)` whenever `!passed`.
-
-1. **Visual quality weight `qualW ∈ [0.25, 1.0]`:**
-   ```text
-   q01   = craft / 3000.0                  if craft > 0
-         = clamp(judgeScore / 100.0, 0, 1) else if judgeScore > 0
-         = 0.35                            otherwise (conservative unjudged fallback)
-   qualW = clamp(q01, 0.25, 1.0)
-   ```
-2. **Delivery Speed (`0–1,000`, `score_speed`):**
-   Smooth logarithmic curve from `<= 180s` (3 min `-> 1.0`) to `>= 3600s` (60 min `-> 0.0`):
-   ```text
-   speedRaw    = 0                                                                 if wallS <= 0
-               = clamp(1.0 - log(max(wallS, 180.0) / 180.0) / log(3600.0 / 180.0), 0, 1)
-   score_speed = clamp(round(speedRaw * qualW * 1000.0), 0, 1000)
-   ```
-3. **Cost / Energy Efficiency (`0–1,000`, `score_efficiency`):**
-   Determine effective per-scene USD cost `costEff`:
-   ```text
-   costEff = costUSD                      if costUSD > 0
-           = (energyWh / 1000.0) * 0.15   else if energyWh > 0  ($0.15/kWh electricity rate)
-           = 0.01                         else if isLocal       (local hosting floor)
-           = 1.00                         otherwise             (conservative unknown cloud cost)
-   ```
-   Smooth logarithmic curve from `<= $0.05/scene -> 1.0` to `>= $5.00/scene -> 0.0`:
-   ```text
-   costRaw          = clamp(1.0 - log(max(costEff, 0.05) / 0.05) / log(5.00 / 0.05), 0, 1)
-   score_efficiency = clamp(round(costRaw * qualW * 1000.0), 0, 1000)
-   ```
-
-## 4. Per-Scene Best-Run Selection
-
-When deduplicating multiple runs of the same `(system, scene)` for Suite 2.0, `isBetterSceneRun` ranks passing runs by their full v2.2 objective score (`gate + perf + judge_craft + speed + efficiency`) rather than technical score alone, ensuring a visually superior passing run beats a faster lower-quality run.
-
-## 5. Reference Cold-Start Scenario
-
-At `0` human votes on passing smooth real-time scenes:
-
-| Model | Judge | Wall (s) | Cost/Scene | Gate | Perf | Craft | Speed | Eff | **v2.2 Total** |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `gpt-6.3-astra` | 84.3 | 513 | $0.135 | 1,700 | 800 | 2,529 | 548 | 661 | **6,238** |
-| `gemini-4-neon-high` | 69.0 | 1,213 | $1.590 | 1,700 | 800 | 2,070 | 251 | 172 | **4,993** |
-| `gemini-4-hydrogen-high` | 60.4 | 1,050 | $1.850 | 1,700 | 800 | 1,812 | 248 | 130 | **4,690** |
-| `Qwen4-35B` (local) | 41.6 | 2,467 | $0.006 | 1,700 | 800 | 1,248 | 52 | 416 | **4,216** |
-| `gpt-6-luna` | 26.5 | 744 | $0.286 | 1,700 | 800 | 795 | 139 | 165 | **3,599** |
-
-## 6. API & Backward Compatibility
-
-- **Suite 1.0 (`isV2 == false`):** Completely unchanged (`Gate 2,500 + Perf 1,500 + Craft 3,000 + Turing 3,000 = 10,000`).
-- **Additive JSON fields (`omitempty`):**
-  - `LeaderboardRow` and `SceneScore` gain `score_efficiency` (`int`) and `craft_source` (`"judge" | "blended" | "human"`).
-  - `GET /api/v1/runs/<id>` `score` includes `score_efficiency` (and `efficiency`) plus optional `craft_source`.
-  - `score_orch` remains in schema (always `0` / omitted for v2.2) for backward compatibility.
-- **Orchestration telemetry:** Unchanged and persisted via `PATCH /api/v1/submissions/<id>/orchestration`.
+Suite 2.0 responses expose: `scoring_version` (`"v2.2"`), all six numeric axis fields (`score_gate`, `score_perf`, `score_craft`, `score_turing`, `score_speed`, `score_efficiency` — always serialized including `0`), `score_orch` (`0`), `score_human` (`C + T`), `craft_source`, `judge_count`, `judge_models`, `judge_status`, `provisional`, `score_low`, `score_high`, `eligible`, `exclusion_reasons`, `cost_basis`, `cost_coverage`, `wall_coverage`, `suite_wall_verified`, `throughput_per_hour`, `amortized_s`, `overlap`, `rt_source`, `distinct_voters`, `pareto_frontier`, `badge_scope`, `badges[]`, and top-level `categories`. Detail endpoint (`GET /api/v1/runs/<id>`) preserves all short aliases (`total`, `human`, `craft`, `turing`, `gate`, `perf`, `speed`, `efficiency`, `orch`) alongside the canonical v2.2 fields.

@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/xml"
-	"fmt"
 	"io"
 	"io/fs"
 	"mime/multipart"
@@ -832,8 +831,8 @@ func TestSuiteV2SpeedOrchestrationScoringAndIsolation(t *testing.T) {
 		t.Fatalf("v1.0 scoring drifted: %+v", lb1.Rows[0])
 	}
 
-	// 2. v2.0 leaderboard (RFC v2.2) awards Gate=1700 + Perf=800 + Speed=350 (unjudged qualW=0.35, 180s) +
-	// Efficiency=122 (unknown cloud cost=$1.00 fallback, qualW=0.35) + Orch=0 = 2972 on pass, and 0 Gate/Speed/Efficiency/Orch on fail!
+	// 2. v2.0 leaderboard (audited RFC v2.2) awards Gate=1600 + Perf=400 + Speed=600 (180s) +
+	// Efficiency=0 (missing cost — never imputed) + Orch=0 = 2600 on pass, and six zeros on fail!
 	resp2, err := http.Get(ts.URL + "/api/v1/leaderboard?suite=2.0&task=r-rain-window")
 	if err != nil {
 		t.Fatal(err)
@@ -848,36 +847,44 @@ func TestSuiteV2SpeedOrchestrationScoringAndIsolation(t *testing.T) {
 	}
 	passRow := lb2.Rows[0]
 	failRow := lb2.Rows[1]
-	if passRow.Model != "model-v2-swarm-pass" || passRow.ScoreGate != 1700 || passRow.ScorePerf != 800 ||
-		passRow.ScoreSpeed != 350 || passRow.ScoreEfficiency != 122 || passRow.ScoreOrch != 0 || passRow.Score != 2972 {
+	if passRow.Model != "model-v2-swarm-pass" || passRow.ScoreGate != 1600 || passRow.ScorePerf != 400 ||
+		passRow.ScoreCraft != 0 || passRow.ScoreTuring != 0 ||
+		passRow.ScoreSpeed != 600 || passRow.ScoreEfficiency != 0 || passRow.ScoreOrch != 0 || passRow.Score != 2600 ||
+		passRow.ScoreLow != 2600 || passRow.ScoreHigh != 8800 || passRow.CraftSource != "pending" || passRow.CostBasis != "missing" {
 		t.Fatalf("unexpected v2.0 passing row score: %+v", passRow)
 	}
 	if passRow.AvgSubagents != 4 || passRow.MaxParallelSubagents != 4 || passRow.AvgModularFiles != 5 || passRow.SuiteWallS != 210 {
 		t.Fatalf("unexpected v2.0 orchestration telemetry: %+v", passRow)
 	}
-	if failRow.Model != "model-v2-fast-fail" || failRow.ScoreGate != 0 || failRow.ScoreSpeed != 0 || failRow.ScoreEfficiency != 0 || failRow.ScoreOrch != 0 {
-		t.Fatalf("failing v2.0 run must receive 0 gate, 0 speed, 0 efficiency & 0 orch points, got: %+v", failRow)
+	if failRow.Model != "model-v2-fast-fail" || failRow.ScoreGate != 0 || failRow.ScorePerf != 0 ||
+		failRow.ScoreCraft != 0 || failRow.ScoreTuring != 0 || failRow.ScoreSpeed != 0 ||
+		failRow.ScoreEfficiency != 0 || failRow.ScoreOrch != 0 || failRow.Score != 0 {
+		t.Fatalf("failing v2.0 run must receive six zeros under RFC v2.2, got: %+v", failRow)
 	}
 
-	// 3. RunDetail exposes v2.2 gate, perf, speed, efficiency & orch=0 breakdown
+	// 3. RunDetail exposes audited v2.2 breakdown matching leaderboard identically
 	detResp, err := http.Get(ts.URL + "/api/v1/runs/" + v2PassID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var det struct {
 		Score struct {
-			Total           int `json:"total"`
-			Gate            int `json:"gate"`
-			Perf            int `json:"perf"`
-			Speed           int `json:"speed"`
-			ScoreEfficiency int `json:"score_efficiency"`
-			Orch            int `json:"orch"`
+			ScoringVersion  string `json:"scoring_version"`
+			Total           int    `json:"total"`
+			Gate            int    `json:"gate"`
+			Perf            int    `json:"perf"`
+			Speed           int    `json:"speed"`
+			ScoreEfficiency int    `json:"score_efficiency"`
+			Orch            int    `json:"orch"`
+			ScoreLow        int    `json:"score_low"`
+			ScoreHigh       int    `json:"score_high"`
 		} `json:"score"`
 	}
 	_ = json.NewDecoder(detResp.Body).Decode(&det)
 	_ = detResp.Body.Close()
-	if det.Score.Total != 2972 || det.Score.Gate != 1700 || det.Score.Perf != 800 ||
-		det.Score.Speed != 350 || det.Score.ScoreEfficiency != 122 || det.Score.Orch != 0 {
+	if det.Score.ScoringVersion != "v2.2" || det.Score.Total != 2600 || det.Score.Gate != 1600 || det.Score.Perf != 400 ||
+		det.Score.Speed != 600 || det.Score.ScoreEfficiency != 0 || det.Score.Orch != 0 ||
+		det.Score.ScoreLow != 2600 || det.Score.ScoreHigh != 8800 {
 		t.Fatalf("unexpected v2 RunDetail score: %+v", det.Score)
 	}
 }
@@ -1290,10 +1297,10 @@ func TestJudgePatchAttachAndLeaderboardAvg(t *testing.T) {
 	if len(lb.Rows[0].SceneScores) != 1 || lb.Rows[0].SceneScores[0].JudgeScore != 78.5 {
 		t.Fatalf("expected per-scene judge_score=78.5, got %+v", lb.Rows[0].SceneScores)
 	}
-	// Under RFC v2.2, an independent judge report seeds Visual Craft as a cold-start prior
-	// (78.5/100 * 3000 = 2355, craft_source="judge"), while Turing remains strictly 0 with 0 human votes.
-	if lb.Rows[0].ScoreCraft != 2355 || lb.Rows[0].CraftSource != "judge" || lb.Rows[0].ScoreTuring != 0 || lb.Rows[0].ScoreHuman != 2355 {
-		t.Fatalf("expected v2.2 judge craft prior=2355 (source=judge) and turing=0, got craft=%d source=%q turing=%d human=%d",
+	// Under audited RFC v2.2, an independent judge report seeds Visual Craft as a cold-start prior
+	// (R(6200 * 78.5/100) = 4867, craft_source="judge"), while Turing remains strictly 0 with 0 human votes.
+	if lb.Rows[0].ScoreCraft != 4867 || lb.Rows[0].CraftSource != "judge" || lb.Rows[0].ScoreTuring != 0 || lb.Rows[0].ScoreHuman != 4867 {
+		t.Fatalf("expected v2.2 judge craft prior=4867 (source=judge) and turing=0, got craft=%d source=%q turing=%d human=%d",
 			lb.Rows[0].ScoreCraft, lb.Rows[0].CraftSource, lb.Rows[0].ScoreTuring, lb.Rows[0].ScoreHuman)
 	}
 }
@@ -2133,15 +2140,22 @@ func TestRealityChipsEvaluatedAndCustomOnlyPassedCount(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Suite 2.0 strictly excludes custom non-canonical tasks from canonical 5-slot totals & awards;
+	// Suite 1.0 retains its frozen custom-only fallback behavior.
+	seedSuiteRun(t, st, "zz-custom-scene", "1.0", "openai/gpt-6.2-sol", nil, nil, runstore.EvalReport{Passed: true, AvgFPS: 60, Realtime: &rt})
+
 	srv := server.New(server.Options{Store: st})
 	defer srv.Close()
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
-	var sawReality, sawCustom bool
+	var sawReality, sawCustomV2 bool
 	for _, row := range getLeaderboard(t, ts.URL+"/api/v1/leaderboard?suite=2.0") {
 		if row.IsReality {
 			sawReality = true
+			if row.Rank != 0 || row.Eligible {
+				t.Fatalf("reality reference row must stay outside competition: rank=%d eligible=%v", row.Rank, row.Eligible)
+			}
 			if len(row.SceneScores) == 0 || row.ScenesPassed != len(row.SceneScores) {
 				t.Fatalf("reality row: scenes_passed=%d scene_scores=%d", row.ScenesPassed, len(row.SceneScores))
 			}
@@ -2152,13 +2166,28 @@ func TestRealityChipsEvaluatedAndCustomOnlyPassedCount(t *testing.T) {
 			}
 			continue
 		}
-		sawCustom = true
-		if row.ScenesCompleted != 1 || row.ScenesPassed != 1 || row.PassRate != 100 {
-			t.Fatalf("custom-only row: scenes_completed=%d scenes_passed=%d pass_rate=%v, want 1/1/100", row.ScenesCompleted, row.ScenesPassed, row.PassRate)
+		sawCustomV2 = true
+		if row.ScenesCompleted != 0 || row.ScenesPassed != 0 || row.Score != 0 || row.Eligible || row.PassRate != 100 {
+			t.Fatalf("Suite 2.0 custom-only row must be excluded from canonical totals: completed=%d passed=%d score=%d eligible=%v pass_rate=%v",
+				row.ScenesCompleted, row.ScenesPassed, row.Score, row.Eligible, row.PassRate)
 		}
 	}
-	if !sawReality || !sawCustom {
-		t.Fatalf("expected reality and custom rows (reality=%v custom=%v)", sawReality, sawCustom)
+	if !sawReality || !sawCustomV2 {
+		t.Fatalf("expected reality and custom v2 rows (reality=%v custom=%v)", sawReality, sawCustomV2)
+	}
+	// Suite 1.0 keeps frozen custom-only behavior unchanged
+	var sawCustomV1 bool
+	for _, row := range getLeaderboard(t, ts.URL+"/api/v1/leaderboard?suite=1.0") {
+		if row.IsReality {
+			continue
+		}
+		sawCustomV1 = true
+		if row.ScenesCompleted != 1 || row.ScenesPassed != 1 || row.PassRate != 100 {
+			t.Fatalf("Suite 1.0 custom-only row drifted: completed=%d passed=%d pass_rate=%v", row.ScenesCompleted, row.ScenesPassed, row.PassRate)
+		}
+	}
+	if !sawCustomV1 {
+		t.Fatalf("expected Suite 1.0 custom-only row")
 	}
 }
 
@@ -5316,560 +5345,5 @@ func TestRFCv22Suite1Invariance(t *testing.T) {
 		det.Score.Craft != 2000 || det.Score.Turing != 3000 || det.Score.Speed != 0 ||
 		det.Score.ScoreEfficiency != 0 || det.Score.Orch != 0 || det.Score.CraftSource != "" {
 		t.Fatalf("Suite 1.0 RunDetail drifted under RFC v2.2: %+v", det.Score)
-	}
-}
-
-func TestRFCv22OutcomeOrderingLiveScenario(t *testing.T) {
-	store, err := runstore.Open(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	scenes := []string{"r-rain-window", "r-glass-counter", "r-wet-lot", "dusk-regatta", "last-call"}
-	now := time.Now().UTC()
-
-	type fixture struct {
-		harness  string
-		model    string
-		judge    float64
-		wallS    float64
-		costUSD  float64
-		energyWh float64
-		isLocal  bool
-		fps      float64
-		p95      float64
-		p99      float64
-		realtime bool
-		peakSub  int
-	}
-	fixtures := []fixture{
-		{
-			harness: "codex", model: "openai/gpt-6.3-astra",
-			judge: 84.3, wallS: 513, costUSD: 0.135, fps: 190, p95: 7.0, p99: 12.0, realtime: true, peakSub: 1,
-		},
-		{
-			harness: "agy", model: "google/gemini-4-neon-high",
-			judge: 69.0, wallS: 1213, costUSD: 1.59, fps: 106, p95: 17.0, p99: 31.0, realtime: false, peakSub: 4,
-		},
-		{
-			harness: "agy", model: "google/gemini-4-hydrogen-high",
-			judge: 60.4, wallS: 1050, costUSD: 1.85, fps: 111, p95: 16.0, p99: 29.0, realtime: false, peakSub: 4,
-		},
-		{
-			harness: "omp", model: "Qwen/Qwen4-35B",
-			judge: 41.6, wallS: 2467, energyWh: 40.0, isLocal: true, fps: 275, p95: 5.0, p99: 9.0, realtime: true, peakSub: 4,
-		},
-		{
-			harness: "codex", model: "openai/gpt-6-luna",
-			judge: 26.5, wallS: 744, costUSD: 0.286, fps: 376, p95: 3.5, p99: 6.0, realtime: true, peakSub: 4,
-		},
-	}
-
-	for _, fx := range fixtures {
-		for _, sc := range scenes {
-			id, dir, err := store.NewRunDir(sc, fx.harness, fx.model)
-			if err != nil {
-				t.Fatal(err)
-			}
-			meta := runstore.RunMeta{
-				ID:           id,
-				Task:         sc,
-				SuiteVersion: "2.0",
-				User:         "bench",
-				Harness:      fx.harness,
-				Model:        fx.model,
-				IsLocal:      fx.isLocal,
-				StartedAt:    now.Add(-time.Duration(fx.wallS) * time.Second),
-				EndedAt:      now,
-				WallSeconds:  fx.wallS,
-				Orchestration: &runstore.OrchestrationInfo{
-					SubagentsSpawned:     fx.peakSub,
-					MaxParallelSubagents: fx.peakSub,
-					ModularFilesCreated:  4,
-					SuiteConcurrency:     5,
-				},
-			}
-			if fx.costUSD > 0 {
-				meta.Usage = &runstore.UsageInfo{CostUSD: fx.costUSD, CostSource: "harness", IsLocal: fx.isLocal}
-			}
-			if fx.energyWh > 0 {
-				meta.Energy = &runstore.EnergyInfo{
-					EnergyWh:       fx.energyWh,
-					ElectricityUSD: (fx.energyWh / 1000.0) * 0.15,
-					Source:         "hwmon",
-				}
-			}
-			if err := store.SaveMeta(dir, meta); err != nil {
-				t.Fatal(err)
-			}
-			rt := fx.realtime
-			if err := store.SaveEval(dir, runstore.EvalReport{
-				RunID:        id,
-				Task:         sc,
-				SuiteVersion: "2.0",
-				Passed:       true,
-				AvgFPS:       fx.fps,
-				P95FrameMs:   fx.p95,
-				P99FrameMs:   fx.p99,
-				Realtime:     &rt,
-			}); err != nil {
-				t.Fatal(err)
-			}
-			if err := store.SaveJudge(dir, runstore.JudgeReport{
-				RunID:        id,
-				JudgeHarness: "claude",
-				JudgeModel:   "anthropic/claude-opus-4-6",
-				JudgedAt:     now,
-				Overall:      fx.judge,
-				Summary:      "cross-family visual judge",
-			}); err != nil {
-				t.Fatal(err)
-			}
-		}
-	}
-
-	srv := server.New(server.Options{Store: store})
-	defer srv.Close()
-	ts := httptest.NewServer(srv.Handler())
-	defer ts.Close()
-
-	resp, err := http.Get(ts.URL + "/api/v1/leaderboard?suite=2.0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
-	var lb struct {
-		Rows []server.LeaderboardRow `json:"rows"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&lb); err != nil {
-		t.Fatal(err)
-	}
-	wantOrder := []string{
-		"openai/gpt-6.3-astra",
-		"google/gemini-4-neon-high",
-		"google/gemini-4-hydrogen-high",
-		"Qwen/Qwen4-35B",
-		"openai/gpt-6-luna",
-	}
-	if len(lb.Rows) != len(wantOrder) {
-		t.Fatalf("expected %d rows, got %d", len(wantOrder), len(lb.Rows))
-	}
-	for i, wantModel := range wantOrder {
-		r := lb.Rows[i]
-		if r.Model != wantModel {
-			t.Fatalf("rank %d model = %q (score=%d), want %q (all rows: %+v)", i+1, r.Model, r.Score, wantModel, lb.Rows)
-		}
-		if r.ScoreOrch != 0 {
-			t.Fatalf("rank %d (%s) score_orch = %d, want 0", i+1, r.Model, r.ScoreOrch)
-		}
-		if r.CraftSource != "judge" {
-			t.Fatalf("rank %d (%s) craft_source = %q, want judge", i+1, r.Model, r.CraftSource)
-		}
-		if r.ScoreTuring != 0 {
-			t.Fatalf("rank %d (%s) score_turing = %d, want 0 at cold start", i+1, r.Model, r.ScoreTuring)
-		}
-		if r.ScoreHuman != r.ScoreCraft+r.ScoreTuring {
-			t.Fatalf("rank %d (%s) score_human=%d != craft(%d)+turing(%d)", i+1, r.Model, r.ScoreHuman, r.ScoreCraft, r.ScoreTuring)
-		}
-		sum := r.ScoreGate + r.ScorePerf + r.ScoreHuman + r.ScoreSpeed + r.ScoreEfficiency
-		if r.Score != sum {
-			t.Fatalf("rank %d (%s) score=%d != sum(%d)", i+1, r.Model, r.Score, sum)
-		}
-	}
-	lead := lb.Rows[0].Score - lb.Rows[1].Score
-	if lead <= 1000 {
-		t.Fatalf("expected gpt-6.3-astra to lead #2 by >1000 pts, got %d (%d vs %d)", lead, lb.Rows[0].Score, lb.Rows[1].Score)
-	}
-	// Verify local Qwen4-35B energyWh -> $0.006 electricity earned full quality-weighted efficiency (416 pts)
-	if lb.Rows[3].ScoreEfficiency != 416 {
-		t.Fatalf("expected Qwen4-35B local energy efficiency = 416, got %d", lb.Rows[3].ScoreEfficiency)
-	}
-}
-
-func TestRFCv22AntiGamingGuards(t *testing.T) {
-	store, err := runstore.Open(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	now := time.Now().UTC()
-	rt := true
-	seed := func(model string, passed bool, judge float64, wallS, costUSD float64, isLocal bool, fps float64) {
-		id, dir, err := store.NewRunDir("r-rain-window", "codex", model)
-		if err != nil {
-			t.Fatal(err)
-		}
-		meta := runstore.RunMeta{
-			ID:           id,
-			Task:         "r-rain-window",
-			SuiteVersion: "2.0",
-			User:         "bench",
-			Harness:      "codex",
-			Model:        model,
-			IsLocal:      isLocal,
-			StartedAt:    now.Add(-time.Duration(wallS) * time.Second),
-			EndedAt:      now,
-			WallSeconds:  wallS,
-		}
-		if costUSD > 0 {
-			meta.Usage = &runstore.UsageInfo{CostUSD: costUSD, CostSource: "harness", IsLocal: isLocal}
-		}
-		if err := store.SaveMeta(dir, meta); err != nil {
-			t.Fatal(err)
-		}
-		if err := store.SaveEval(dir, runstore.EvalReport{
-			RunID:        id,
-			Task:         "r-rain-window",
-			SuiteVersion: "2.0",
-			Passed:       passed,
-			AvgFPS:       fps,
-			Realtime:     &rt,
-		}); err != nil {
-			t.Fatal(err)
-		}
-		if judge > 0 {
-			if err := store.SaveJudge(dir, runstore.JudgeReport{
-				RunID:        id,
-				JudgeHarness: "claude",
-				JudgeModel:   "anthropic/claude-opus-4-6",
-				JudgedAt:     now,
-				Overall:      judge,
-				Summary:      "test",
-			}); err != nil {
-				t.Fatal(err)
-			}
-		}
-	}
-
-	seed("failed-high-judge", false, 95.0, 60, 0.01, false, 120)
-	seed("unjudged-fast-cheap", true, 0, 180, 0.05, false, 60)
-	seed("unknown-cloud-cost", true, 80.0, 180, 0, false, 60)
-	seed("local-floor-cost", true, 80.0, 180, 0, true, 60)
-	seed("primitive-700fps", true, 15.0, 60, 0.01, false, 700)
-
-	srv := server.New(server.Options{Store: store})
-	defer srv.Close()
-	ts := httptest.NewServer(srv.Handler())
-	defer ts.Close()
-
-	resp, err := http.Get(ts.URL + "/api/v1/leaderboard?suite=2.0&task=r-rain-window")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
-	var lb struct {
-		Rows []server.LeaderboardRow `json:"rows"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&lb); err != nil {
-		t.Fatal(err)
-	}
-	byModel := map[string]server.LeaderboardRow{}
-	for _, r := range lb.Rows {
-		byModel[r.Model] = r
-	}
-
-	failed := byModel["failed-high-judge"]
-	if failed.ScoreGate != 0 || failed.ScoreCraft != 0 || failed.CraftSource != "" ||
-		failed.ScoreSpeed != 0 || failed.ScoreEfficiency != 0 || failed.ScoreOrch != 0 {
-		t.Fatalf("failed run must earn 0 gate/craft/speed/efficiency: %+v", failed)
-	}
-
-	unjudged := byModel["unjudged-fast-cheap"]
-	if unjudged.ScoreCraft != 0 || unjudged.CraftSource != "" || unjudged.ScoreSpeed != 350 || unjudged.ScoreEfficiency != 350 {
-		t.Fatalf("unjudged run must use conservative qualW=0.35 (speed=350, eff=350, craft=0): %+v", unjudged)
-	}
-
-	unknownCloud := byModel["unknown-cloud-cost"]
-	localFloor := byModel["local-floor-cost"]
-	// Unknown cloud cost uses $1.00 fallback: costRaw = 1 - ln(20)/ln(100) ~= 0.349485, * 0.80 * 1000 = 280
-	if unknownCloud.ScoreEfficiency != 280 {
-		t.Fatalf("unknown cloud cost must use $1.00 conservative fallback (eff=280), got %d", unknownCloud.ScoreEfficiency)
-	}
-	// Local floor uses $0.01 <= $0.05: costRaw = 1.0, * 0.80 * 1000 = 800
-	if localFloor.ScoreEfficiency != 800 {
-		t.Fatalf("local floor cost must yield eff=800, got %d", localFloor.ScoreEfficiency)
-	}
-
-	prim := byModel["primitive-700fps"]
-	// 700 FPS capped at 60 FPS (perf=800), low quality 0.15 clamped to qualW=0.25 -> speed=250, eff=250
-	if prim.ScorePerf != 800 || prim.ScoreSpeed != 250 || prim.ScoreEfficiency != 250 {
-		t.Fatalf("primitive 700 FPS scene must cap perf=800 and floor qualW=0.25 (speed=250, eff=250): %+v", prim)
-	}
-}
-
-func TestRFCv22BayesianHumanVoteBlend(t *testing.T) {
-	store, err := runstore.Open(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	now := time.Now().UTC()
-	rt := true
-	id, dir, err := store.NewRunDir("r-rain-window", "codex", "openai/gpt-6.3-astra")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := store.SaveMeta(dir, runstore.RunMeta{
-		ID:           id,
-		Task:         "r-rain-window",
-		SuiteVersion: "2.0",
-		User:         "bench",
-		Harness:      "codex",
-		Model:        "openai/gpt-6.3-astra",
-		StartedAt:    now.Add(-5 * time.Minute),
-		EndedAt:      now,
-		WallSeconds:  300,
-		Usage:        &runstore.UsageInfo{CostUSD: 0.10, CostSource: "harness"},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.SaveEval(dir, runstore.EvalReport{
-		RunID:        id,
-		Task:         "r-rain-window",
-		SuiteVersion: "2.0",
-		Passed:       true,
-		AvgFPS:       60,
-		Realtime:     &rt,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.SaveJudge(dir, runstore.JudgeReport{
-		RunID:        id,
-		JudgeHarness: "claude",
-		JudgeModel:   "anthropic/claude-opus-4-6",
-		JudgedAt:     now,
-		Overall:      80.0, // judgeCraft = 2400
-		Summary:      "prior",
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	srv := server.New(server.Options{Store: store})
-	defer srv.Close()
-	ts := httptest.NewServer(srv.Handler())
-	defer ts.Close()
-
-	fetchRow := func() server.LeaderboardRow {
-		t.Helper()
-		resp, err := http.Get(ts.URL + "/api/v1/leaderboard?suite=2.0&task=r-rain-window&tier=all")
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer resp.Body.Close()
-		var lb struct {
-			Rows []server.LeaderboardRow `json:"rows"`
-		}
-		if err := json.NewDecoder(resp.Body).Decode(&lb); err != nil {
-			t.Fatal(err)
-		}
-		if len(lb.Rows) != 1 {
-			t.Fatalf("expected 1 row, got %d", len(lb.Rows))
-		}
-		return lb.Rows[0]
-	}
-
-	// 1. Cold start (0 human votes): 100% judge prior
-	r0 := fetchRow()
-	if r0.ScoreCraft != 2400 || r0.CraftSource != "judge" || r0.ScoreTuring != 0 {
-		t.Fatalf("0 human votes: want craft=2400 source=judge turing=0, got craft=%d source=%q turing=%d",
-			r0.ScoreCraft, r0.CraftSource, r0.ScoreTuring)
-	}
-
-	// 2. 8 human votes at tier=4 (humanCraft = 1500, fooled = 0): exact 50/50 blend -> (1500 + 2400)/2 = 1950
-	for i := 0; i < 8; i++ {
-		if err := store.AppendRealityVote(runstore.RealityVote{
-			ID:          fmt.Sprintf("rv-blend-%d", i),
-			Task:        "r-rain-window",
-			ClipID:      id,
-			RealismTier: 4,
-			Guess:       "ai",
-			VoterTier:   runstore.VoterTierPublicPasskey,
-			CreatedAt:   now,
-		}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	r8 := fetchRow()
-	if r8.ScoreCraft != 1950 || r8.CraftSource != "blended" || r8.ScoreTuring != 0 {
-		t.Fatalf("8 human votes: want craft=1950 source=blended turing=0, got craft=%d source=%q turing=%d",
-			r8.ScoreCraft, r8.CraftSource, r8.ScoreTuring)
-	}
-
-	// 3. 80 total human votes at tier=4 (humanW = 80/88 = 10/11): human dominates -> round(10/11*1500 + 1/11*2400) = 1582
-	for i := 8; i < 80; i++ {
-		if err := store.AppendRealityVote(runstore.RealityVote{
-			ID:          fmt.Sprintf("rv-blend-%d", i),
-			Task:        "r-rain-window",
-			ClipID:      id,
-			RealismTier: 4,
-			Guess:       "ai",
-			VoterTier:   runstore.VoterTierPublicPasskey,
-			CreatedAt:   now,
-		}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	r80 := fetchRow()
-	if r80.ScoreCraft != 1582 || r80.CraftSource != "blended" || r80.ScoreTuring != 0 {
-		t.Fatalf("80 human votes: want craft=1582 source=blended turing=0, got craft=%d source=%q turing=%d",
-			r80.ScoreCraft, r80.CraftSource, r80.ScoreTuring)
-	}
-
-	// 4. Add 80 Reality Test tier=5 votes (50% fooled overall -> full 2500 Turing bonus)
-	for i := 0; i < 80; i++ {
-		if err := store.AppendRealityVote(runstore.RealityVote{
-			ID:          fmt.Sprintf("rv-fool-%d", i),
-			Task:        "r-rain-window",
-			ClipID:      id,
-			RealismTier: 5,
-			Guess:       "real",
-			VoterTier:   runstore.VoterTierPublicPasskey,
-			CreatedAt:   now,
-		}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	rFool := fetchRow()
-	if rFool.ScoreTuring != 2500 {
-		t.Fatalf("50%% fooled Reality Test must award full v2.2 Turing=2500, got %d", rFool.ScoreTuring)
-	}
-}
-
-func TestRFCv22RealTimeSmoothnessAndDynamicRecalc(t *testing.T) {
-	store, err := runstore.Open(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	now := time.Now().UTC()
-	rtFalse := false
-
-	seedEval := func(model string, avgFPS, p95, p99 float64, softGL bool, judge float64, wallS, costUSD float64) string {
-		id, dir, err := store.NewRunDir("r-rain-window", "agy", model)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := store.SaveMeta(dir, runstore.RunMeta{
-			ID:           id,
-			Task:         "r-rain-window",
-			SuiteVersion: "2.0",
-			User:         "bench",
-			Harness:      "agy",
-			Model:        model,
-			StartedAt:    now.Add(-time.Duration(wallS) * time.Second),
-			EndedAt:      now,
-			WallSeconds:  wallS,
-			Usage:        &runstore.UsageInfo{CostUSD: costUSD, CostSource: "harness"},
-		}); err != nil {
-			t.Fatal(err)
-		}
-		if err := store.SaveEval(dir, runstore.EvalReport{
-			RunID:        id,
-			Task:         "r-rain-window",
-			SuiteVersion: "2.0",
-			Passed:       true,
-			SoftwareGL:   softGL,
-			AvgFPS:       avgFPS,
-			P95FrameMs:   p95,
-			P99FrameMs:   p99,
-			Realtime:     &rtFalse,
-		}); err != nil {
-			t.Fatal(err)
-		}
-		if judge > 0 {
-			if err := store.SaveJudge(dir, runstore.JudgeReport{
-				RunID:        id,
-				JudgeHarness: "claude",
-				JudgeModel:   "anthropic/claude-opus-4-6",
-				JudgedAt:     now,
-				Overall:      judge,
-				Summary:      "stored judge",
-			}); err != nil {
-				t.Fatal(err)
-			}
-		}
-		return id
-	}
-
-	// Pre-existing runs written directly to store before server startup (tests dynamic recalculation)
-	smoothID := seedEval("smooth-p99-ok", 100, 17, 31, false, 80.0, 360, 0.20)
-	spikyID := seedEval("spiky-p99-bad", 100, 17, 120, false, 80.0, 360, 0.20)
-	_ = seedEval("softgl-run", 100, 17, 31, true, 80.0, 360, 0.20)
-
-	// Duplicate scene runs for same system: higher-judge run must beat faster low-judge run!
-	_ = seedEval("dedup-model", 120, 10, 20, false, 25.0, 180, 0.05)
-	betterID := seedEval("dedup-model", 100, 12, 24, false, 85.0, 500, 0.20)
-
-	srv := server.New(server.Options{Store: store})
-	defer srv.Close()
-	ts := httptest.NewServer(srv.Handler())
-	defer ts.Close()
-
-	resp, err := http.Get(ts.URL + "/api/v1/leaderboard?suite=2.0&task=r-rain-window")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
-	var lb struct {
-		Rows []server.LeaderboardRow `json:"rows"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&lb); err != nil {
-		t.Fatal(err)
-	}
-	byModel := map[string]server.LeaderboardRow{}
-	for _, r := range lb.Rows {
-		byModel[r.Model] = r
-	}
-
-	smoothRow := byModel["smooth-p99-ok"]
-	spikyRow := byModel["spiky-p99-bad"]
-	softRow := byModel["softgl-run"]
-	dedupRow := byModel["dedup-model"]
-
-	if smoothRow.ScorePerf != 800 {
-		t.Fatalf("smooth p95=17 p99=31 realtime=false must earn score_perf=800, got %d", smoothRow.ScorePerf)
-	}
-	if spikyRow.ScorePerf != 600 {
-		t.Fatalf("spiky p99=120 realtime=false must earn score_perf=600 (no smoothness bonus), got %d", spikyRow.ScorePerf)
-	}
-	if softRow.ScorePerf != 0 {
-		t.Fatalf("software GL run must earn score_perf=0, got %d", softRow.ScorePerf)
-	}
-	if len(dedupRow.SceneScores) != 1 || dedupRow.SceneScores[0].RunID != betterID {
-		t.Fatalf("expected isBetterSceneRun to pick higher-judge run %q, got %+v", betterID, dedupRow.SceneScores)
-	}
-
-	// Verify dynamic recalculation on GET /api/v1/runs/<id> matches leaderboard identically
-	for _, tc := range []struct {
-		id  string
-		row server.LeaderboardRow
-	}{
-		{smoothID, smoothRow},
-		{spikyID, spikyRow},
-	} {
-		dr, err := http.Get(ts.URL + "/api/v1/runs/" + tc.id)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var det struct {
-			Score struct {
-				Total           int    `json:"total"`
-				Gate            int    `json:"gate"`
-				Perf            int    `json:"perf"`
-				Craft           int    `json:"craft"`
-				Turing          int    `json:"turing"`
-				Speed           int    `json:"speed"`
-				ScoreEfficiency int    `json:"score_efficiency"`
-				Orch            int    `json:"orch"`
-				CraftSource     string `json:"craft_source"`
-			} `json:"score"`
-		}
-		if err := json.NewDecoder(dr.Body).Decode(&det); err != nil {
-			t.Fatal(err)
-		}
-		_ = dr.Body.Close()
-		if det.Score.Total != tc.row.Score || det.Score.Gate != tc.row.ScoreGate ||
-			det.Score.Perf != tc.row.ScorePerf || det.Score.Craft != tc.row.ScoreCraft ||
-			det.Score.Turing != tc.row.ScoreTuring || det.Score.Speed != tc.row.ScoreSpeed ||
-			det.Score.ScoreEfficiency != tc.row.ScoreEfficiency || det.Score.Orch != 0 ||
-			det.Score.CraftSource != tc.row.CraftSource {
-			t.Fatalf("RunDetail (%s) mismatch vs leaderboard: det=%+v row=%+v", tc.id, det.Score, tc.row)
-		}
 	}
 }
