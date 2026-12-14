@@ -56,6 +56,8 @@ var (
 	reGenericXMLPaired  = regexp.MustCompile(`(?i)<([a-z][a-z0-9_:-]*)(?:\s+[^<>]*)?>[^<>]*</([a-z][a-z0-9_:-]*)\s*>`)
 	reGenericXMLSelf    = regexp.MustCompile(`(?i)<([a-z][a-z0-9_:-]*)(?:\s+[^<>]*)?/>`)
 	reGenericXMLClose   = regexp.MustCompile(`(?i)</([a-z][a-z0-9_:-]*)\s*>`)
+	reExplicitToolCall  = regexp.MustCompile(`(?i)\b(?:function_call|tool_call|tool_response|call:[a-z_][a-z0-9_.]*)\s*\(`)
+	reCodeCallOpen      = regexp.MustCompile(`\b([a-zA-Z_][a-zA-Z0-9_.]*)\(`)
 	reCodeCall          = regexp.MustCompile(`\b([a-zA-Z_][a-zA-Z0-9_.]*)\(([^()\n]{0,80})\)`)
 	reRawCurrencyBRL    = regexp.MustCompile(`(?i)R\$\s*\d+(?:[.,]\d+)*`)
 	reRawCurrencySymbol = regexp.MustCompile(`(?i)(?:US\$|USD|EUR|GBP|BRL|\$|€|£)\s*\d+(?:[.,]\d+)*`)
@@ -269,19 +271,26 @@ func findGenericXMLTag(text string) (string, bool) {
 }
 
 func findCodeFunctionCall(text string) (string, bool) {
+	// Detect explicit tool-call prefixes independently of argument nesting or length (live_voice.rs:939-974).
+	if m := reExplicitToolCall.FindString(text); m != "" {
+		return m, true
+	}
+	for _, m := range reCodeCallOpen.FindAllStringSubmatch(text, -1) {
+		if len(m) < 2 {
+			continue
+		}
+		fn := m[1]
+		fnLower := strings.ToLower(fn)
+		if _, isKnownFn := knownCodeFuncNames[fnLower]; isKnownFn || strings.ContainsAny(fn, "_.") {
+			return m[0], true
+		}
+	}
 	matches := reCodeCall.FindAllStringSubmatch(text, -1)
 	for _, m := range matches {
 		if len(m) < 3 {
 			continue
 		}
-		fn := m[1]
-		fnLower := strings.ToLower(fn)
 		arg := strings.TrimSpace(m[2])
-		// Detect explicit tool/code function syntax BEFORE plural-marker exceptions (live_voice.rs:868-918).
-		_, isKnownFn := knownCodeFuncNames[fnLower]
-		if fnLower == "function_call" || fnLower == "tool_call" || isKnownFn || strings.ContainsAny(fn, "_.") {
-			return m[0], true
-		}
 		// Ignore natural language plural/gender markers like item(s), plano(s), filho(a), dia(s).
 		switch strings.ToLower(arg) {
 		case "s", "es", "a", "o", "as", "os":

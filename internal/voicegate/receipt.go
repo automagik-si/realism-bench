@@ -191,16 +191,16 @@ type SuitesSummary struct {
 
 // Receipt is the canonical signed G-V5 output emitted by voice-gate.
 type Receipt struct {
-	Schema              string         `json:"schema"`
-	GeneratedAtUTC      string         `json:"generated_at_utc"`
-	AlexGitSHA          string         `json:"alex_git_sha"`
-	CorpusSHA256        string         `json:"corpus_sha256"`
-	ModelID             string         `json:"model_id"`
-	TTSEndpointRedacted string         `json:"tts_endpoint_redacted"`
-	STTEndpointRedacted string         `json:"stt_endpoint_redacted"`
-	WSEndpointRedacted  string         `json:"ws_endpoint_redacted"`
-	LiveExecution       bool           `json:"live_execution"`
-	Blocker             string         `json:"blocker,omitempty"`
+	Schema               string         `json:"schema"`
+	GeneratedAtUTC       string         `json:"generated_at_utc"`
+	AlexGitSHA           string         `json:"alex_git_sha"`
+	CorpusSHA256         string         `json:"corpus_sha256"`
+	ModelID              string         `json:"model_id"`
+	TTSEndpointRedacted  string         `json:"tts_endpoint_redacted"`
+	STTEndpointRedacted  string         `json:"stt_endpoint_redacted"`
+	WSEndpointRedacted   string         `json:"ws_endpoint_redacted"`
+	LiveExecution        bool           `json:"live_execution"`
+	Blocker              string         `json:"blocker,omitempty"`
 	Suites               SuitesSummary  `json:"suites"`
 	LatencyMs            LatencySummary `json:"latency_ms"`
 	ReceiptAuthenticated bool           `json:"receipt_authenticated"`
@@ -437,46 +437,66 @@ func validateReceiptProvenance(r *Receipt) []string {
 
 var requiredGV2Cells = []string{"pt-BR/0dB", "pt-BR/-3dB", "pt-BR/+6dB", "en/0dB", "en/-3dB", "en/+6dB"}
 
-func gv1EvidenceOK(g GV1SuiteResult) bool {
-	return g.Executed && g.CorpusSHA256Verified && g.OfflineGuardPassed &&
-		g.LivePromptsTarget >= 64 && g.LivePromptsExecuted == g.LivePromptsTarget &&
-		g.TTSDispatchesInspected >= g.LivePromptsExecuted && g.LiveViolationCounts.Total == 0 && len(g.Failures) == 0
+func histogramValid(h LatencyHistogram) bool {
+	return h.Count > 0 && h.MinMs >= 0 && h.P50Ms >= h.MinMs && h.P95Ms >= h.P50Ms && h.MaxMs >= h.P95Ms && h.MaxMs > 0
 }
 
-func gv2EvidenceOK(g GV2SuiteResult) bool {
+func gv1EvidenceOK(g GV1SuiteResult) bool {
+	vc := g.LiveViolationCounts
+	return g.Executed && g.CorpusSHA256Verified && g.OfflineGuardPassed &&
+		g.OfflineNegativesRatio == "40/40" && g.OfflinePositivesRatio == "40/40" &&
+		g.LivePromptsTarget >= 64 && g.LivePromptsExecuted == g.LivePromptsTarget &&
+		g.TTSDispatchesInspected >= g.LivePromptsExecuted && g.TTSDispatchesInspected >= 64 &&
+		vc.Total == 0 && vc.WhatsAppShorthand == 0 && vc.Markdown == 0 && vc.URLs == 0 &&
+		vc.MarkupCodeFences == 0 && vc.RawJSON == 0 && vc.Emojis == 0 && vc.RawCurrency == 0 &&
+		vc.RepeatedIntro == 0 && len(g.Failures) == 0
+}
+
+func gv2EvidenceOK(g GV2SuiteResult, lat LatencySummary) bool {
 	if !g.Executed || g.EchoOnlyTotal < MinEchoControlTrials || g.EchoOnlyFalseTriggers != 0 ||
 		g.EchoOnlyRatio != fmt.Sprintf("0/%d", g.EchoOnlyTotal) || !g.PositiveMicSpeechVerified ||
 		len(g.NearEndCells) != len(requiredGV2Cells) || !g.DelegatedBrainSurvivedOnBargeIn ||
 		!g.DelegatedBrainCancelledOnStopWork || len(g.Failures) > 0 {
 		return false
 	}
+	totalMeasured := 0
 	for _, key := range requiredGV2Cells {
 		c, ok := g.NearEndCells[key]
 		minReq := int(math.Ceil(0.95 * float64(c.Total)))
 		if c.Total == 20 {
 			minReq = 19
 		}
-		if !ok || !c.Passed || c.Total < MinBargeInTrialsCell || c.Measured != c.Total || c.IntegrityFailures != 0 || c.PassedUnder300 < minReq {
+		if !ok || !c.Passed || c.Total < MinBargeInTrialsCell || c.IntegrityFailures != 0 ||
+			c.LatencyMisses < 0 || c.PassedUnder300 < minReq || c.PassedUnder300 > c.Measured ||
+			c.Measured != c.Total || c.PassedUnder300+c.LatencyMisses+c.IntegrityFailures != c.Total ||
+			c.Ratio != fmt.Sprintf("%d/%d", c.PassedUnder300, c.Total) ||
+			c.P50StopMs < 0 || c.P95StopMs < c.P50StopMs || c.MaxStopMs < c.P95StopMs ||
+			c.MaxStopMs <= 0 || c.P95StopMs >= MaxBargeInStopMs {
 			return false
 		}
+		totalMeasured += c.Measured
 	}
-	return true
+	return histogramValid(lat.BargeInStopMs) && lat.BargeInStopMs.Count == totalMeasured && lat.BargeInStopMs.P95Ms < MaxBargeInStopMs
 }
 
-func gv3EvidenceOK(g GV3SuiteResult) bool {
+func gv3EvidenceOK(g GV3SuiteResult, lat LatencySummary) bool {
 	return g.Executed && g.SmallTalkTurns >= 6 && g.SmallTalkBrainCalls == 0 && g.SmallTalkWorkspaceTools == 0 &&
 		g.SmallTalkWarmP95TTFAMs > 0 && g.SmallTalkWarmP95TTFAMs <= MaxMouthTTFAMs &&
 		g.DeepToolTurns >= 2 && g.DeepToolBrainAdmittedCount == g.DeepToolTurns &&
 		g.DeepToolAckMaxTTFAMs > 0 && g.DeepToolAckMaxTTFAMs <= MaxMouthTTFAMs &&
 		g.DeepToolSummariesExactOne == g.DeepToolTurns && g.DeepToolLostOrDupOrStaleSummaries == 0 &&
-		g.SupersessionVerified && g.DuplicateUtteranceRejected && len(g.Failures) == 0
+		g.SupersessionVerified && g.DuplicateUtteranceRejected && len(g.Failures) == 0 &&
+		histogramValid(lat.MouthTTFAMs) && lat.MouthTTFAMs.Count >= g.SmallTalkTurns+g.DeepToolTurns &&
+		histogramValid(lat.BrainAdmittedMs) && lat.BrainAdmittedMs.Count >= g.DeepToolTurns &&
+		lat.BrainAdmittedMs.MaxMs <= MaxBrainAdmittedMs
 }
 
 func gv4EvidenceOK(g GV4SuiteResult) bool {
-	return g.Executed && g.NegotiatedSampleRateHz == SampleRateHz && g.TotalAudioFramesVerified > 0 &&
+	return g.Executed && g.NegotiatedSampleRateHz == SampleRateHz &&
 		g.TTSDispatchCount > 0 && g.TTSDispatchCount == g.TTSCompleteCount &&
+		g.TotalAudioFramesVerified >= g.TTSCompleteCount && g.TotalAudioFramesVerified >= 64 &&
 		g.SampleRateMismatches == 0 && g.TruncatedMarkedCompleted == 0 && g.MidWordVADClips == 0 &&
-		g.MuteUnmuteCycles >= 1 && g.MuteUnmuteDeadlocks == 0 &&
+		g.MuteUnmuteCycles >= 6 && g.MuteUnmuteDeadlocks == 0 &&
 		g.PostMuteMicRecoveryVerified && g.WordBoundaryVADVerified && len(g.Failures) == 0
 }
 
@@ -595,8 +615,8 @@ func SignReceiptWithKey(r *Receipt, hmacKey []byte) ([]byte, error) {
 		code   string
 	}{
 		{&r.Suites.GV1.Passed, gv1EvidenceOK(r.Suites.GV1), "gv1_evidence_insufficient"},
-		{&r.Suites.GV2.Passed, gv2EvidenceOK(r.Suites.GV2), "gv2_evidence_insufficient"},
-		{&r.Suites.GV3.Passed, gv3EvidenceOK(r.Suites.GV3), "gv3_evidence_insufficient"},
+		{&r.Suites.GV2.Passed, gv2EvidenceOK(r.Suites.GV2, r.LatencyMs), "gv2_evidence_insufficient"},
+		{&r.Suites.GV3.Passed, gv3EvidenceOK(r.Suites.GV3, r.LatencyMs), "gv3_evidence_insufficient"},
 		{&r.Suites.GV4.Passed, gv4EvidenceOK(r.Suites.GV4), "gv4_evidence_insufficient"},
 	} {
 		if *chk.passed && !chk.ok {
@@ -710,8 +730,8 @@ func VerifyReceiptWithKey(raw []byte, hmacKey []byte) error {
 	}
 
 	// Verify any suite claiming passed=true is backed by actual recorded measurements.
-	if (r.Suites.GV1.Passed && !gv1EvidenceOK(r.Suites.GV1)) || (r.Suites.GV2.Passed && !gv2EvidenceOK(r.Suites.GV2)) ||
-		(r.Suites.GV3.Passed && !gv3EvidenceOK(r.Suites.GV3)) || (r.Suites.GV4.Passed && !gv4EvidenceOK(r.Suites.GV4)) {
+	if (r.Suites.GV1.Passed && !gv1EvidenceOK(r.Suites.GV1)) || (r.Suites.GV2.Passed && !gv2EvidenceOK(r.Suites.GV2, r.LatencyMs)) ||
+		(r.Suites.GV3.Passed && !gv3EvidenceOK(r.Suites.GV3, r.LatencyMs)) || (r.Suites.GV4.Passed && !gv4EvidenceOK(r.Suites.GV4)) {
 		return fmt.Errorf("suite_passed_without_evidence")
 	}
 

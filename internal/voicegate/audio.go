@@ -515,6 +515,47 @@ func VerifyExercisedMixSNR(echoWin, scaledNearWin, mixedWin []int16, targetSNRdB
 	return gotSNR, nil
 }
 
+func normCorr(a, b []int16, step int) float64 {
+	var dot, ea, eb float64
+	for i := 0; i < len(a); i += step {
+		fa, fb := float64(a[i]), float64(b[i])
+		dot += fa * fb
+		ea += fa * fa
+		eb += fb * fb
+	}
+	if ea < 1e4 || eb < 1e4 {
+		return 0
+	}
+	return math.Abs(dot) / math.Sqrt(ea*eb)
+}
+
+// WaveformsCorrelated reports whether a's active voiced window matches any lag in b with
+// normalized cross-correlation >= threshold (invariant to offset, padding, and scaling).
+func WaveformsCorrelated(a, b []int16, threshold float64) bool {
+	if len(a) < HopSamples*4 || len(b) < HopSamples*4 {
+		return false
+	}
+	startA := max(0, FindActiveVoiceWindow(a, 0, 4, HopSamples, 150.0, 90.0))
+	winLen := min(len(a)-startA, min(len(b), HopSamples*4))
+	segB := b[:min(len(b), SampleRateHz*3)]
+	if winLen < HopSamples*4 || len(segB) < winLen {
+		return false
+	}
+	segA := a[startA : startA+winLen]
+	bestLag, bestC := 0, -1.0
+	for lag := 0; lag+winLen <= len(segB); lag += 6 {
+		if c := normCorr(segA, segB[lag:lag+winLen], 6); c > bestC {
+			bestC, bestLag = c, lag
+		}
+	}
+	for lag := max(0, bestLag-6); lag <= min(len(segB)-winLen, bestLag+6); lag++ {
+		if normCorr(segA, segB[lag:lag+winLen], 1) >= threshold {
+			return true
+		}
+	}
+	return false
+}
+
 // LocalPlaybackSink models a real paced audio output sink playing current-cue PCM16 frames
 // hop-by-hop and halting immediately with observed cessation timestamps on barge-in.
 type LocalPlaybackSink struct {
@@ -523,8 +564,11 @@ type LocalPlaybackSink struct {
 	playing         bool
 	stopped         bool
 	wasActiveOnStop bool
+	voicedPlayed    bool
 	stopReqCh       chan struct{}
 	stoppedCh       chan time.Time
+	voicedPlayedCh  chan struct{}
+	voicedOnce      sync.Once
 	hopInterval     time.Duration
 	startedOnce     sync.Once
 	stopOnce        sync.Once
@@ -536,9 +580,10 @@ func NewLocalPlaybackSink(hopInterval time.Duration) *LocalPlaybackSink {
 		hopInterval = DefaultHopDuration
 	}
 	return &LocalPlaybackSink{
-		stopReqCh:   make(chan struct{}),
-		stoppedCh:   make(chan time.Time, 1),
-		hopInterval: hopInterval,
+		stopReqCh:      make(chan struct{}),
+		stoppedCh:      make(chan time.Time, 1),
+		voicedPlayedCh: make(chan struct{}),
+		hopInterval:    hopInterval,
 	}
 }
 
@@ -580,14 +625,33 @@ func (p *LocalPlaybackSink) run() {
 			return
 		case <-ticker.C:
 			p.mu.Lock()
+			var hop []int16
 			if len(p.queue) >= HopSamples {
+				hop = p.queue[:HopSamples]
 				p.queue = p.queue[HopSamples:]
-			} else {
+			} else if len(p.queue) > 0 {
+				hop = p.queue
 				p.queue = nil
+			}
+			if len(hop) > 0 && ComputeRMS(hop) >= 150.0 {
+				p.voicedPlayed = true
+				p.voicedOnce.Do(func() { close(p.voicedPlayedCh) })
 			}
 			p.mu.Unlock()
 		}
 	}
+}
+
+// PlayedVoiced reports whether the sink actually played out at least one voiced hop on a playback tick.
+func (p *LocalPlaybackSink) PlayedVoiced() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.voicedPlayed
+}
+
+// VoicedPlayedCh is closed once the sink plays out its first voiced hop.
+func (p *LocalPlaybackSink) VoicedPlayedCh() <-chan struct{} {
+	return p.voicedPlayedCh
 }
 
 // Stop halts local playback, flushes any buffered audio, and blocks until playback has
@@ -681,11 +745,17 @@ func (a *EchoCancellerVAD) Reset() error {
 	a.winStart, a.winEnd = 0, a.taps
 	return nil
 }
-func (a *EchoCancellerVAD) Step(mic, ref []int16) (HopDecision, error) { return a.ProcessHop(mic, ref), nil }
-func (a *EchoCancellerVAD) Close() error                               { return nil }
+func (a *EchoCancellerVAD) Step(mic, ref []int16) (HopDecision, error) {
+	return a.ProcessHop(mic, ref), nil
+}
+func (a *EchoCancellerVAD) Close() error { return nil }
 
 type goHopDetector struct{ *EchoCancellerVAD }
-func (g goHopDetector) PrimeReference(p []int16) error { g.EchoCancellerVAD.PrimeReference(p); return nil }
+
+func (g goHopDetector) PrimeReference(p []int16) error {
+	g.EchoCancellerVAD.PrimeReference(p)
+	return nil
+}
 
 const webEchoBridgeScript = `import { pathToFileURL } from "node:url";
 import readline from "node:readline";
@@ -1071,6 +1141,25 @@ func DetectMidWordClip(samples []int16, sampleRate int) (bool, string) {
 	rms := ComputeRMS(samples)
 	if rms < 50.0 {
 		return true, "silent_pcm_buffer"
+	}
+	// Require >= 80 ms of sustained voiced sub-frames (rejects impulse clicks padded with zeros).
+	if subLen := sampleRate / 200; subLen >= 20 {
+		voicedSubs := 0
+		for off := 0; off+subLen <= len(samples); off += subLen {
+			sub := samples[off : off+subLen]
+			active := 0
+			for _, s := range sub {
+				if s >= 50 || s <= -50 {
+					active++
+				}
+			}
+			if active*4 >= subLen && ComputeRMS(sub) >= 100.0 {
+				voicedSubs++
+			}
+		}
+		if voicedSubs < 16 {
+			return true, "insufficient_voiced_speech_duration"
+		}
 	}
 
 	// Check for sustained full-scale digital clipping (>5%) and DC offset / stuck signal.

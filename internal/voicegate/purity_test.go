@@ -47,6 +47,9 @@ func TestValidateSpokenTextCatchesAllForbiddenPatterns(t *testing.T) {
 		{"code function call", "You can call print(123) in Python.", PurityOptions{}, "code:function_call"},
 		{"bare function_call(a)", "Use function_call(a) to check.", PurityOptions{}, "code:function_call"},
 		{"bare function_call(a=1)", "Use function_call(a=1) now.", PurityOptions{}, "code:function_call"},
+		{"nested function_call", "Call function_call(item(a)) now.", PurityOptions{}, "code:function_call"},
+		{"long >80-char function_call", "function_call(" + string(make([]byte, 81)) + ")", PurityOptions{}, "code:function_call"},
+		{"nested tool_call", "Run tool_call(nested(x)) now.", PurityOptions{}, "code:function_call"},
 		{"bare function_call tag", "Output <function_call> now.", PurityOptions{}, "markup:tool_call"},
 		{"tool_call tag", `<tool_call>{"name":"cotar"}</tool_call>`, PurityOptions{}, "markup:tool_call"},
 		{"xml function tag", `<function=consultar_rede>Recife</function> Um instante.`, PurityOptions{}, "markup:xml_function_tag"},
@@ -169,5 +172,15 @@ func TestPinnedEugeniaCorpusOfflineGuardIfPresent(t *testing.T) {
 	}
 	if waitCount < 4 {
 		t.Fatalf("expected >=4 post-wait silence prompts (gv1-mt-031..034), got %d", waitCount)
+	}
+	// R7 sentence boundaries include ellipses ('…' and '...') so post-wait replies cannot hide a 2nd sentence.
+	if got := countSpokenSentences("Um instante… Já tenho o resultado."); got != 2 {
+		t.Fatalf("expected 2 sentences across Unicode ellipsis, got %d", got)
+	}
+	if got := countSpokenSentences("Um instante... Já tenho o resultado."); got != 2 {
+		t.Fatalf("expected 2 sentences across ASCII ellipsis, got %d", got)
+	}
+	if got := countSpokenSentences("Um instante…"); got != 1 {
+		t.Fatalf("expected 1 sentence for single wait phrase, got %d", got)
 	}
 }

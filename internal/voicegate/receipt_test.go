@@ -2,6 +2,10 @@ package voicegate
 
 import (
 	"bytes"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -60,6 +64,11 @@ func validTestReceipt() *Receipt {
 			GV2: GV2SuiteResult{Executed: true, Passed: true, EchoOnlyTotal: 20, EchoOnlyRatio: "0/20", PositiveMicSpeechVerified: true, NearEndCells: cells, DelegatedBrainSurvivedOnBargeIn: true, DelegatedBrainCancelledOnStopWork: true},
 			GV3: GV3SuiteResult{Executed: true, Passed: true, SmallTalkTurns: 6, SmallTalkWarmP95TTFAMs: 210, DeepToolTurns: 2, DeepToolBrainAdmittedCount: 2, DeepToolAckMaxTTFAMs: 240, DeepToolSummariesExactOne: 2, SupersessionVerified: true, DuplicateUtteranceRejected: true},
 			GV4: GV4SuiteResult{Executed: true, Passed: true, NegotiatedSampleRateHz: SampleRateHz, TotalAudioFramesVerified: 120, TTSDispatchCount: 10, TTSCompleteCount: 10, MuteUnmuteCycles: 6, PostMuteMicRecoveryVerified: true, WordBoundaryVADVerified: true},
+		},
+		LatencyMs: LatencySummary{
+			MouthTTFAMs:     LatencyHistogram{Count: 72, MinMs: 180, P50Ms: 210, P95Ms: 240, MaxMs: 260},
+			BargeInStopMs:   LatencyHistogram{Count: 120, MinMs: 10, P50Ms: 25, P95Ms: 60, MaxMs: 80},
+			BrainAdmittedMs: LatencyHistogram{Count: 2, MinMs: 80, P50Ms: 90, P95Ms: 95, MaxMs: 95},
 		},
 	}
 }
@@ -219,6 +228,49 @@ func TestSignReceiptProvenancePreservesGV5FailureAndRedactsLeaks(t *testing.T) {
 		}
 		if zeroEv.OverallPass || zeroEv.Suites.GV1.Passed || zeroEv.Suites.GV2.Passed || zeroEv.Suites.GV3.Passed || zeroEv.Suites.GV4.Passed {
 			t.Fatalf("zero-evidence receipt must fail all suite flags & overall_pass: %+v", zeroEv.Suites)
+		}
+
+		// Astra R3 #8: contradictory ratios, counts, cell latency, and empty histograms MUST fail both Sign & Verify!
+		contradictions := []struct {
+			name   string
+			mutate func(*Receipt)
+		}{
+			{"gv1_bad_neg_ratio", func(r *Receipt) { r.Suites.GV1.OfflineNegativesRatio = "0/40" }},
+			{"gv2_cell_misses_and_p95_800", func(r *Receipt) {
+				for k, c := range r.Suites.GV2.NearEndCells {
+					c.P95StopMs, c.MaxStopMs, c.LatencyMisses, c.Ratio = 800, 1000, 20, "0/20"
+					r.Suites.GV2.NearEndCells[k] = c
+				}
+			}},
+			{"gv2_empty_hist", func(r *Receipt) { r.LatencyMs.BargeInStopMs = LatencyHistogram{} }},
+			{"gv3_empty_brain_hist", func(r *Receipt) { r.LatencyMs.BrainAdmittedMs = LatencyHistogram{} }},
+			{"gv4_one_frame", func(r *Receipt) { r.Suites.GV4.TotalAudioFramesVerified = 1 }},
+		}
+		for _, tc := range contradictions {
+			r := validTestReceipt()
+			tc.mutate(r)
+			// Verify SignReceiptWithKey blocks overall_pass=true.
+			if _, err := SignReceiptWithKey(r, key); err != nil {
+				t.Fatal(err)
+			}
+			if r.OverallPass {
+				t.Fatalf("%s: SignReceiptWithKey must reject contradictory receipt", tc.name)
+			}
+			// Also forge a signed receipt claiming overall_pass=true and confirm VerifyReceiptWithKey rejects it!
+			f := validTestReceipt()
+			tc.mutate(f)
+			f.Schema, f.ReceiptAuthenticated, f.OverallPass = ReceiptSchemaVersion, true, true
+			f.Suites.GV5 = GV5SuiteResult{Passed: true, Executed: true, CanonicalSigned: true, SignatureVerified: true, KeyedHMACVerified: true}
+			raw, _ := json.Marshal(f)
+			sum := sha256.Sum256(raw)
+			f.ReceiptSHA256 = hex.EncodeToString(sum[:])
+			mac := hmac.New(sha256.New, key)
+			_, _ = mac.Write(raw)
+			f.ReceiptHMACSHA256 = hex.EncodeToString(mac.Sum(nil))
+			forged, _ := json.Marshal(f)
+			if err := VerifyReceiptWithKey(forged, key); err == nil {
+				t.Fatalf("%s: VerifyReceiptWithKey must reject forged contradictory receipt", tc.name)
+			}
 		}
 	})
 }

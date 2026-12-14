@@ -178,9 +178,21 @@ func TestPCM16StrictAndContinuityChecks(t *testing.T) {
 	if clipped, _ := DetectMidWordClip(make([]int16, 400), SampleRateHz); !clipped {
 		t.Fatal("all-zero silent buffer should fail DetectMidWordClip")
 	}
-	// 2-sample PCM cue (Astra R2 repro) MUST fail minimum analyzable duration check!
+	// 2-sample PCM cue (Astra R2) & 2-sample click padded with 2398 zeros (Astra R3 #7) MUST fail!
 	if clipped, reason := DetectMidWordClip([]int16{200, -200}, SampleRateHz); !clipped || reason != "insufficient_analyzable_speech_duration" {
 		t.Fatalf("2-sample PCM should fail DetectMidWordClip, got clipped=%v reason=%q", clipped, reason)
+	}
+	clickPadded := make([]int16, 2400)
+	clickPadded[0], clickPadded[1] = 5000, -5000
+	if clipped, reason := DetectMidWordClip(clickPadded, SampleRateHz); !clipped || reason != "insufficient_voiced_speech_duration" {
+		t.Fatalf("click+zeros PCM should fail DetectMidWordClip, got clipped=%v reason=%q", clipped, reason)
+	}
+	// Aligned waveform correlation catches offset/padded reuse (#1) without false-flagging distinct speech.
+	if !WaveformsCorrelated(pcm, append(make([]int16, 2400), pcm...), 0.80) {
+		t.Fatal("expected WaveformsCorrelated to catch offset/padded copy")
+	}
+	if WaveformsCorrelated(pcm, SynthesizeSpeechLikePCM(99, "en", 300, SampleRateHz), 0.80) {
+		t.Fatal("distinct speech clips must not be flagged as correlated")
 	}
 
 	// Abrupt mid-word cut where the very last sample happens to be 0 MUST STILL be caught!
@@ -220,8 +232,16 @@ func TestPCM16StrictAndContinuityChecks(t *testing.T) {
 	emptySink := NewLocalPlaybackSink(2 * time.Millisecond)
 	emptySink.Start()
 	emptySink.Stop()
-	if emptySink.WasActiveOnStop() {
-		t.Fatal("expected WasActiveOnStop()=false when stopping empty sink")
+	if emptySink.WasActiveOnStop() || emptySink.PlayedVoiced() {
+		t.Fatal("expected WasActiveOnStop()=false & PlayedVoiced()=false when stopping empty sink")
+	}
+	silentSink := NewLocalPlaybackSink(time.Millisecond)
+	silentSink.Enqueue(make([]int16, HopSamples*4))
+	silentSink.Start()
+	time.Sleep(5 * time.Millisecond)
+	silentSink.Stop()
+	if silentSink.PlayedVoiced() {
+		t.Fatal("expected PlayedVoiced()=false when only silence was played")
 	}
 }
 
