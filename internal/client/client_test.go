@@ -1,6 +1,7 @@
 package client
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -285,5 +286,54 @@ func TestSubmitEnforcesMediaAllowlistAndNoFollowInBothUploadModes(t *testing.T) 
 				}
 			})
 		})
+	}
+}
+
+func TestPatchOrchestration(t *testing.T) {
+	var gotMethod, gotPath, gotAuth string
+	var gotBody runstore.OrchestrationInfo
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotMethod = r.Method
+		gotPath = r.URL.Path
+		gotAuth = r.Header.Get("Authorization")
+		if r.Header.Get("Authorization") != "Bearer secret-tok" {
+			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+			return
+		}
+		if err := json.NewDecoder(r.Body).Decode(&gotBody); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer ts.Close()
+
+	orch := &runstore.OrchestrationInfo{
+		SubagentsSpawned:     4,
+		MaxParallelSubagents: 4,
+		ParallelToolBatches:  8,
+		ToolCallsTotal:       81,
+		ModularFilesCreated:  4,
+		Source:               "alex",
+	}
+	if err := PatchOrchestration(context.Background(), ts.URL, "secret-tok", "r-rain-window/run-1", orch); err != nil {
+		t.Fatalf("PatchOrchestration failed: %v", err)
+	}
+	if gotMethod != http.MethodPatch || gotPath != "/api/v1/submissions/r-rain-window/run-1/orchestration" {
+		t.Fatalf("unexpected request: %s %s", gotMethod, gotPath)
+	}
+	if gotAuth != "Bearer secret-tok" {
+		t.Fatalf("unexpected auth header: %q", gotAuth)
+	}
+	if gotBody.SubagentsSpawned != 4 || gotBody.MaxParallelSubagents != 4 || gotBody.ParallelToolBatches != 8 || gotBody.ToolCallsTotal != 81 {
+		t.Fatalf("unexpected payload: %+v", gotBody)
+	}
+
+	if err := PatchOrchestration(context.Background(), ts.URL, "wrong-tok", "r-rain-window/run-1", orch); err == nil || !strings.Contains(err.Error(), "HTTP 401") {
+		t.Fatalf("expected HTTP 401 on wrong token, got %v", err)
+	}
+	if err := PatchOrchestration(context.Background(), ts.URL, "secret-tok", "r-rain-window/run-1", nil); err == nil {
+		t.Fatalf("expected error for nil orchestration")
 	}
 }

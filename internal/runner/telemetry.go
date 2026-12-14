@@ -3582,20 +3582,29 @@ func CollectOrchestration(opts TelemetryOpts, startedAt, endedAt time.Time, wall
 	return out
 }
 
+type alexTaskBenchEntry struct {
+	ID        string `json:"id"`
+	TaskID    string `json:"task_id"`
+	AttemptID string `json:"attempt_id"`
+	Outcome   string `json:"outcome"`
+	Status    string `json:"status"`
+}
+
 type alexSummaryFields struct {
-	OrchestratorModel    string `json:"orchestrator_model"`
-	WorkerModel          string `json:"worker_model"`
-	VerifierModel        string `json:"verifier_model"`
-	SubagentsSpawned     *int   `json:"subagents_spawned"`
-	MaxParallelSubagents *int   `json:"max_parallel_subagents"`
-	ParallelToolBatches  *int   `json:"parallel_tool_batches"`
-	ToolCallsTotal       *int   `json:"tool_calls_total"`
-	SubagentsSucceeded   *int   `json:"subagents_succeeded"`
-	SubagentsFailed      *int   `json:"subagents_failed"`
-	WorkerHandoffs       *int   `json:"worker_handoffs"`
-	Escalations          *int   `json:"escalations"`
-	VerifierRounds       *int   `json:"verifier_rounds"`
-	VerifierRescues      *int   `json:"verifier_rescues"`
+	OrchestratorModel    string          `json:"orchestrator_model"`
+	WorkerModel          string          `json:"worker_model"`
+	VerifierModel        string          `json:"verifier_model"`
+	SubagentsSpawned     *int            `json:"subagents_spawned"`
+	MaxParallelSubagents *int            `json:"max_parallel_subagents"`
+	ParallelToolBatches  *int            `json:"parallel_tool_batches"`
+	ToolCallsTotal       *int            `json:"tool_calls_total"`
+	SubagentsSucceeded   *int            `json:"subagents_succeeded"`
+	SubagentsFailed      *int            `json:"subagents_failed"`
+	WorkerHandoffs       *int            `json:"worker_handoffs"`
+	Escalations          *int            `json:"escalations"`
+	VerifierRounds       *int            `json:"verifier_rounds"`
+	VerifierRescues      *int            `json:"verifier_rescues"`
+	TaskBench            json.RawMessage `json:"task_bench"`
 }
 
 func parseAlexTerminalOutcome(recType, outcome, status string) string {
@@ -3675,103 +3684,171 @@ func parseAlexOrchestrationFiles(topFiles, subFiles []string) *runstore.Orchestr
 		}
 		return 1
 	}
-
-	allFiles := append(append([]string{}, topFiles...), subFiles...)
-	for _, fp := range allFiles {
-		f, err := os.Open(fp)
-		if err != nil {
-			continue
+	applyTaskBenchEntries := func(entries []alexTaskBenchEntry) {
+		if len(entries) == 0 {
+			return
 		}
-		rd := bufio.NewReader(f)
-		for {
-			line, rerr := rd.ReadBytes('\n')
-			if trimmed := bytes.TrimSpace(line); len(trimmed) > 0 {
-				var rec struct {
-					Type          string             `json:"type"`
-					Role          string             `json:"role"`
-					Model         string             `json:"model"`
-					TaskID        string             `json:"task_id"`
-					AttemptID     string             `json:"attempt_id"`
-					Outcome       string             `json:"outcome"`
-					Status        string             `json:"status"`
-					Count         int                `json:"count"`
-					Rescued       bool               `json:"rescued"`
-					Orchestration *alexSummaryFields `json:"orchestration"`
-					Summary       *alexSummaryFields `json:"summary"`
-					Data          *alexSummaryFields `json:"data"`
-					alexSummaryFields
-				}
-				if json.Unmarshal(trimmed, &rec) == nil {
-					recType := strings.ToLower(strings.TrimSpace(rec.Type))
-					isRoleEvent := false
-					isSummaryEvent := false
-					switch recType {
-					case "session", "session_meta", "run_start", "run_meta",
-						"role_model", "role_config", "model_config":
-						isRoleEvent = true
-					case "orchestration", "orchestration_summary", "telemetry_summary",
-						"alex_summary", "session_summary", "run_summary", "summary":
-						isRoleEvent = true
-						isSummaryEvent = true
-					case "worker_outcome", "subagent_outcome", "worker_result", "subagent_result",
-						"task_outcome", "worker_done", "subagent_done", "worker_end", "subagent_end",
-						"task_end", "worker_completed", "worker_failed", "subagent_completed",
-						"subagent_failed", "task_completed", "task_failed":
-						isRoleEvent = true
-						tk, ak := strings.TrimSpace(rec.TaskID), strings.TrimSpace(rec.AttemptID)
-						if tk != "" || ak != "" {
-							if term := parseAlexTerminalOutcome(recType, rec.Outcome, rec.Status); term != "" {
-								outcomes[tk+"\x00"+ak] = term
-							}
-						}
-					case "worker_handoff", "subagent_handoff", "handoff":
-						isRoleEvent = true
-						handoffs += incCount(rec.Count)
-					case "escalation", "worker_escalation", "subagent_escalation":
-						isRoleEvent = true
-						escalations += incCount(rec.Count)
-					case "verifier_round", "verification_round", "verify_round", "verifier_result":
-						isRoleEvent = true
-						verifierRounds += incCount(rec.Count)
-						if rec.Rescued || strings.EqualFold(strings.TrimSpace(rec.Outcome), "rescued") ||
-							strings.EqualFold(strings.TrimSpace(rec.Status), "rescued") {
-							verifierRescues++
-						}
-					case "verifier_rescue":
-						isRoleEvent = true
-						verifierRescues += incCount(rec.Count)
+		for idx, e := range entries {
+			tk := strings.TrimSpace(e.TaskID)
+			if tk == "" {
+				tk = strings.TrimSpace(e.ID)
+			}
+			ak := strings.TrimSpace(e.AttemptID)
+			if tk == "" && ak == "" {
+				tk = fmt.Sprintf("__task_bench_%d", idx)
+			}
+			if term := parseAlexTerminalOutcome("", e.Outcome, e.Status); term != "" {
+				outcomes[tk+"\x00"+ak] = term
+			}
+		}
+		if len(entries) > out.SubagentsSpawned {
+			out.SubagentsSpawned = len(entries)
+			if out.MaxParallelSubagents == 0 {
+				out.MaxParallelSubagents = 1
+			}
+		}
+	}
+	applyTaskBench := func(raw json.RawMessage) {
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+			return
+		}
+		switch trimmed[0] {
+		case '[':
+			var entries []alexTaskBenchEntry
+			if json.Unmarshal(trimmed, &entries) == nil {
+				applyTaskBenchEntries(entries)
+			}
+		case '{':
+			var obj struct {
+				alexSummaryFields
+				Entries []alexTaskBenchEntry `json:"entries"`
+				Tasks   []alexTaskBenchEntry `json:"tasks"`
+			}
+			if json.Unmarshal(trimmed, &obj) == nil {
+				applySummary(&obj.alexSummaryFields)
+				applyTaskBenchEntries(obj.Entries)
+				applyTaskBenchEntries(obj.Tasks)
+			}
+		}
+	}
+
+	// Scan top-level session logs separately from subagent logs so child run_summary events
+	// (which report 0 subagents_spawned for the child itself) never clobber the parent's
+	// authoritative summaryOverrides.
+	for _, batch := range []struct {
+		files []string
+		isTop bool
+	}{
+		{files: topFiles, isTop: true},
+		{files: subFiles, isTop: false},
+	} {
+		for _, fp := range batch.files {
+			f, err := os.Open(fp)
+			if err != nil {
+				continue
+			}
+			rd := bufio.NewReader(f)
+			for {
+				line, rerr := rd.ReadBytes('\n')
+				if trimmed := bytes.TrimSpace(line); len(trimmed) > 0 {
+					var rec struct {
+						Type          string             `json:"type"`
+						Role          string             `json:"role"`
+						Model         string             `json:"model"`
+						TaskID        string             `json:"task_id"`
+						AttemptID     string             `json:"attempt_id"`
+						Outcome       string             `json:"outcome"`
+						Status        string             `json:"status"`
+						Count         int                `json:"count"`
+						Rescued       bool               `json:"rescued"`
+						Orchestration *alexSummaryFields `json:"orchestration"`
+						Summary       *alexSummaryFields `json:"summary"`
+						Data          *alexSummaryFields `json:"data"`
+						alexSummaryFields
 					}
-					if isRoleEvent {
-						applyRoles(&rec.alexSummaryFields)
-						applyRoles(rec.Orchestration)
-						applyRoles(rec.Data)
-						applyRoles(rec.Summary)
-						if recType == "role_model" || recType == "role_config" || recType == "model_config" {
-							if m := strings.TrimSpace(rec.Model); m != "" {
-								switch strings.ToLower(strings.TrimSpace(rec.Role)) {
-								case "orchestrator":
-									out.OrchestratorModel = m
-								case "worker":
-									out.WorkerModel = m
-								case "verifier":
-									out.VerifierModel = m
+					if json.Unmarshal(trimmed, &rec) == nil {
+						recType := strings.ToLower(strings.TrimSpace(rec.Type))
+						isRoleEvent := false
+						isSummaryEvent := false
+						switch recType {
+						case "session", "session_meta", "run_start", "run_meta",
+							"role_model", "role_config", "model_config":
+							isRoleEvent = true
+						case "orchestration", "orchestration_summary", "telemetry_summary",
+							"alex_summary", "session_summary", "run_summary", "summary":
+							isRoleEvent = true
+							isSummaryEvent = true
+						case "worker_outcome", "subagent_outcome", "worker_result", "subagent_result",
+							"task_outcome", "worker_done", "subagent_done", "worker_end", "subagent_end",
+							"task_end", "worker_completed", "worker_failed", "subagent_completed",
+							"subagent_failed", "task_completed", "task_failed":
+							isRoleEvent = true
+							tk, ak := strings.TrimSpace(rec.TaskID), strings.TrimSpace(rec.AttemptID)
+							if tk != "" || ak != "" {
+								if term := parseAlexTerminalOutcome(recType, rec.Outcome, rec.Status); term != "" {
+									outcomes[tk+"\x00"+ak] = term
+								}
+							}
+						case "worker_handoff", "subagent_handoff", "handoff":
+							isRoleEvent = true
+							handoffs += incCount(rec.Count)
+						case "escalation", "worker_escalation", "subagent_escalation":
+							isRoleEvent = true
+							escalations += incCount(rec.Count)
+						case "verifier_round", "verification_round", "verify_round", "verifier_result":
+							isRoleEvent = true
+							verifierRounds += incCount(rec.Count)
+							if rec.Rescued || strings.EqualFold(strings.TrimSpace(rec.Outcome), "rescued") ||
+								strings.EqualFold(strings.TrimSpace(rec.Status), "rescued") {
+								verifierRescues++
+							}
+						case "verifier_rescue":
+							isRoleEvent = true
+							verifierRescues += incCount(rec.Count)
+						}
+						if isRoleEvent && (batch.isTop || !isSummaryEvent) {
+							applyRoles(&rec.alexSummaryFields)
+							applyRoles(rec.Orchestration)
+							applyRoles(rec.Data)
+							applyRoles(rec.Summary)
+							if recType == "role_model" || recType == "role_config" || recType == "model_config" {
+								if m := strings.TrimSpace(rec.Model); m != "" {
+									switch strings.ToLower(strings.TrimSpace(rec.Role)) {
+									case "orchestrator":
+										out.OrchestratorModel = m
+									case "worker":
+										out.WorkerModel = m
+									case "verifier":
+										out.VerifierModel = m
+									}
 								}
 							}
 						}
-					}
-					if isSummaryEvent {
-						applySummary(&rec.alexSummaryFields)
-						applySummary(rec.Orchestration)
-						applySummary(rec.Data)
-						applySummary(rec.Summary)
+						if isSummaryEvent && batch.isTop {
+							applySummary(&rec.alexSummaryFields)
+							applySummary(rec.Orchestration)
+							applySummary(rec.Data)
+							applySummary(rec.Summary)
+							applyTaskBench(rec.TaskBench)
+							if rec.Orchestration != nil {
+								applyTaskBench(rec.Orchestration.TaskBench)
+							}
+							if rec.Data != nil {
+								applyTaskBench(rec.Data.TaskBench)
+							}
+							if rec.Summary != nil {
+								applyTaskBench(rec.Summary.TaskBench)
+							}
+						}
 					}
 				}
+				if rerr != nil {
+					break
+				}
 			}
-			if rerr != nil {
-				break
-			}
+			_ = f.Close()
 		}
-		_ = f.Close()
 	}
 
 	for _, term := range outcomes {

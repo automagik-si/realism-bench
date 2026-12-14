@@ -100,9 +100,9 @@ type Server struct {
 	pairs      map[string]*blindPair
 	challenges map[string]*realityChallenge
 
-	// patchMu serializes the load-validate-save sequence of PATCH /recipe and PATCH /judge, so
-	// two updates to one run (addressed by raw or public ID) can never both validate against
-	// the state before the other and together store a self-judging pair.
+	// patchMu serializes the load-validate-save sequence of PATCH /recipe, PATCH /judge, and
+	// PATCH /orchestration, so two updates to one run (addressed by raw or public ID) can never
+	// both validate against the state before the other and together store a self-judging pair.
 	patchMu sync.Mutex
 
 	// voteMu serializes the duplicate check, append and Voted mark of every vote submission, so
@@ -154,6 +154,11 @@ func (s *Server) Handler() http.Handler {
 	// The privacy policy lives on automagik.si; never serve the SPA for it.
 	mux.HandleFunc("/privacy", handlePrivacyRedirect)
 	mux.HandleFunc("/privacy/", handlePrivacyRedirect)
+
+	// Crawler, sitemap, and LLM discovery endpoints (must precede SPA fallback).
+	mux.HandleFunc("/robots.txt", s.handleRobotsTxt)
+	mux.HandleFunc("/sitemap.xml", s.handleSitemapXML)
+	mux.HandleFunc("/llms.txt", s.handleLLMsTxt)
 
 	// Homepage Single-Clip Reality Test (strictly blind until voted)
 	mux.HandleFunc("/api/v1/reality/next", s.handleRealityNext)
@@ -3805,6 +3810,78 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	if strings.HasSuffix(rest, "/orchestration") {
+		if r.Method != http.MethodPatch && r.Method != http.MethodPut && r.Method != http.MethodPost {
+			writeErr(w, http.StatusMethodNotAllowed, "PATCH required")
+			return
+		}
+		runID := strings.TrimSuffix(rest, "/orchestration")
+		// The body is read before the PATCH lock is taken, so a slow client never holds it.
+		body, err := io.ReadAll(io.LimitReader(r.Body, 256<<10))
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid orchestration JSON: "+err.Error())
+			return
+		}
+		trimmed := bytes.TrimSpace(body)
+		if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+			writeErr(w, http.StatusBadRequest, "invalid orchestration JSON: empty payload")
+			return
+		}
+		var orch runstore.OrchestrationInfo
+		if err := decodeSingleJSON(string(trimmed), &orch); err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid orchestration JSON: "+err.Error())
+			return
+		}
+		if orch.SuiteConcurrency < 0 || orch.SubagentsSpawned < 0 || orch.MaxParallelSubagents < 0 ||
+			orch.ParallelToolBatches < 0 || orch.ToolCallsTotal < 0 || orch.ModularFilesCreated < 0 ||
+			orch.SubagentsSucceeded < 0 || orch.SubagentsFailed < 0 || orch.WorkerHandoffs < 0 ||
+			orch.Escalations < 0 || orch.VerifierRounds < 0 || orch.VerifierRescues < 0 ||
+			math.IsNaN(orch.SuiteWallSeconds) || math.IsInf(orch.SuiteWallSeconds, 0) || orch.SuiteWallSeconds < 0 ||
+			math.IsNaN(orch.EffectiveTokPerSec) || math.IsInf(orch.EffectiveTokPerSec, 0) || orch.EffectiveTokPerSec < 0 {
+			writeErr(w, http.StatusBadRequest, "invalid orchestration payload: negative or non-finite metric")
+			return
+		}
+		savedMeta, code, msg := func() (runstore.RunMeta, int, string) {
+			s.patchMu.Lock()
+			defer s.patchMu.Unlock()
+			b, err := s.loadRun(runID)
+			if err != nil {
+				return runstore.RunMeta{}, http.StatusNotFound, err.Error()
+			}
+			// Pin the public alias before updating orchestration metadata.
+			if prevPub := runstore.PublicRunID(b.Meta); prevPub != b.Meta.ID && strings.TrimSpace(b.Meta.PublicID) == "" {
+				b.Meta.PublicID = prevPub
+			}
+			if b.Judge != nil {
+				proposedRaw := b.Meta
+				orchCopy := orch
+				proposedRaw.Orchestration = &orchCopy
+				if err := validateJudgeReport(*b.Judge, proposedRaw); err != nil {
+					return runstore.RunMeta{}, http.StatusBadRequest, "orchestration conflicts with the attached judge report: " + err.Error()
+				}
+			}
+			b.Meta.Orchestration = runstore.SanitizeOrchestrationForPublic(&orch)
+			if b.Judge != nil {
+				if err := validateJudgeReport(*b.Judge, b.Meta); err != nil {
+					return runstore.RunMeta{}, http.StatusBadRequest, "orchestration conflicts with the attached judge report: " + err.Error()
+				}
+			}
+			if err := s.opts.Store.SaveMeta(b.Dir, b.Meta); err != nil {
+				return runstore.RunMeta{}, http.StatusInternalServerError, err.Error()
+			}
+			return b.Meta, http.StatusOK, ""
+		}()
+		if msg != "" {
+			writeErr(w, code, msg)
+			return
+		}
+		writeJSON(w, code, map[string]any{
+			"ok":            true,
+			"run_id":        runstore.PublicRunID(savedMeta),
+			"orchestration": savedMeta.Orchestration,
+		})
+		return
+	}
 	if r.Method != http.MethodPost {
 		writeErr(w, http.StatusMethodNotAllowed, "POST required")
 		return
@@ -4290,6 +4367,75 @@ func mediaComponents(relRunDir, mediaRel string) ([]string, string, error) {
 		}
 	}
 	return dirs, leaf, nil
+}
+
+func (s *Server) handleRobotsTxt(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		writeErr(w, http.StatusMethodNotAllowed, "GET required")
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	if r.Method == http.MethodHead {
+		return
+	}
+	_, _ = w.Write([]byte(
+		"User-agent: *\n" +
+			"Allow: /\n" +
+			"Disallow: /api/v1/admin/\n" +
+			"Disallow: /api/v1/auth/\n" +
+			"Disallow: /api/v1/submissions\n\n" +
+			"Sitemap: https://realism.automagik.si/sitemap.xml\n",
+	))
+}
+
+func (s *Server) handleSitemapXML(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		writeErr(w, http.StatusMethodNotAllowed, "GET required")
+		return
+	}
+	w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	if r.Method == http.MethodHead {
+		return
+	}
+	_, _ = w.Write([]byte(
+		`<?xml version="1.0" encoding="UTF-8"?>` + "\n" +
+			`<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">` + "\n" +
+			`  <url><loc>https://realism.automagik.si/</loc><changefreq>daily</changefreq><priority>1.0</priority></url>` + "\n" +
+			`  <url><loc>https://realism.automagik.si/compare</loc><changefreq>daily</changefreq><priority>0.8</priority></url>` + "\n" +
+			`  <url><loc>https://realism.automagik.si/rate</loc><changefreq>daily</changefreq><priority>0.8</priority></url>` + "\n" +
+			`  <url><loc>https://realism.automagik.si/about</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>` + "\n" +
+			`</urlset>` + "\n",
+	))
+}
+
+func (s *Server) handleLLMsTxt(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		writeErr(w, http.StatusMethodNotAllowed, "GET required")
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	if r.Method == http.MethodHead {
+		return
+	}
+	_, _ = w.Write([]byte(
+		"# Realism Mark (realism-bench)\n\n" +
+			"> Zero-asset procedural 3D WebGL2/WebGPU visual coding benchmark and blind human Turing arena for AI coding agents.\n\n" +
+			"- Live Benchmark & Arena: https://realism.automagik.si\n" +
+			"- Suite: v2.0 (0-10,000 points: Human Visual Quality 2,500 + Turing Bonus 2,500 + Conformance Gate 2,000 + Real-Time Smoothness 1,500 + Delivery Speed 900 + Parallel Swarm Orchestration 600)\n" +
+			"- Rules: Pinned three@0.187.0 + custom GLSL/WGSL, zero external textures/meshes/fonts/images, deterministic rail & causal counterfactual physics gates.\n\n" +
+			"## Public JSON API\n\n" +
+			"- Leaderboard (Suite v2.0, complete best-per-model): https://realism.automagik.si/api/v1/leaderboard?suite=2.0&best_per_model=1&complete=1\n" +
+			"- Service Health: https://realism.automagik.si/api/v1/health\n" +
+			"- Scene Ladder: https://realism.automagik.si/api/v1/tasks\n" +
+			"- Evaluated Runs: https://realism.automagik.si/api/v1/runs\n\n" +
+			"## Official Links\n\n" +
+			"- Automagik: https://automagik.si\n" +
+			"- WeUnfold: https://weunfold.ai\n" +
+			"- Source Repository: https://github.com/automagik-si/realism-bench\n",
+	))
 }
 
 func (s *Server) spaHandler() http.Handler {

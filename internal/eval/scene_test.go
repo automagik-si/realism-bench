@@ -730,3 +730,81 @@ func TestComputeRealtimeFPSStagesGPUAdapterUntilSamplesPass(t *testing.T) {
 		t.Fatalf("existing adapter overwritten: gpu=%q software=%v", pre.GPUAdapter, pre.SoftwareGL)
 	}
 }
+
+func TestComputeRealtimeFPSHighFPSMultiWindowNo12kTruncation(t *testing.T) {
+	// 22,500 frames @ ~625 FPS (1.6ms/frame) across a 36s multi-window timeline (> 12,000 frame mark at 19.2s).
+	const totalFrames = 22500
+	const baseDt = 1.6
+	samples := make([][3]float64, totalFrames)
+	wallMs := 1000.0 // simulate page performance.now() starting at 1000ms
+	simS := 0.0
+	for i := 0; i < totalFrames; i++ {
+		dt := baseDt
+		if i%100 == 99 {
+			dt = 4.2 // mild tail so p99 > p95 > baseDt
+		}
+		if i == 15000 { // around t=24s (well past 12,000 frames), 1 stall frame > 83.3ms
+			dt = 92.5
+		}
+		simS += dt / 1000.0
+		wallMs += dt
+		samples[i] = [3]float64{dt, simS, wallMs}
+	}
+
+	task := tasks.Task{
+		Scene: &tasks.SceneSpec{
+			FPSWindowsS: [][2]float64{
+				{0.5, 8.0},
+				{12.0, 20.0},
+				{28.0, 35.5}, // third window well beyond 12,000 frames
+			},
+		},
+	}
+	var rep runstore.EvalReport
+	if err := computeRealtimeFPS(context.Background(), samples, task, 36.0, DefaultPolicy(), false, &rep); err != nil {
+		t.Fatalf("computeRealtimeFPS: %v", err)
+	}
+	if rep.WindowsCovered != 3 || len(rep.FPSWindows) != 3 {
+		t.Fatalf("expected all 3 windows covered past 12k frames, got windows_covered=%d len=%d", rep.WindowsCovered, len(rep.FPSWindows))
+	}
+	if rep.Realtime == nil || !*rep.Realtime {
+		t.Fatalf("expected realtime=true on fast 600+ FPS run across all 3 windows, got %v (windows=%+v)", rep.Realtime, rep.FPSWindows)
+	}
+	if rep.AvgFPS < 550 {
+		t.Fatalf("expected AvgFPS > 550, got %.1f", rep.AvgFPS)
+	}
+	if rep.P99FrameMs < rep.P95FrameMs || rep.P99FrameMs <= baseDt {
+		t.Fatalf("unexpected P99FrameMs=%.2f vs P95FrameMs=%.2f", rep.P99FrameMs, rep.P95FrameMs)
+	}
+	if rep.StallCount != 1 || len(rep.StallTimestampsMs) != 1 || rep.StallTimestampsMs[0] <= 0 {
+		t.Fatalf("expected stall_count=1 with 1 timestamp, got count=%d ts=%v", rep.StallCount, rep.StallTimestampsMs)
+	}
+
+	// Verify stall_timestamps_ms is capped at 20 when >20 stalls occur, while stall_count tracks total.
+	stally := fpsSamples(300, 16.0)
+	for i := 5; i < 65; i += 2 { // 30 stalls (> 20)
+		stally[i][0] = 95.0
+	}
+	var stallRep runstore.EvalReport
+	if err := computeRealtimeFPS(context.Background(), stally, tasks.Task{Scene: &tasks.SceneSpec{}}, 4.5, DefaultPolicy(), false, &stallRep); err != nil {
+		t.Fatalf("computeRealtimeFPS(stally): %v", err)
+	}
+	if stallRep.StallCount != 30 {
+		t.Fatalf("stall_count = %d, want 30", stallRep.StallCount)
+	}
+	if len(stallRep.StallTimestampsMs) != 20 {
+		t.Fatalf("len(stall_timestamps_ms) = %d, want 20 cap", len(stallRep.StallTimestampsMs))
+	}
+	if stallRep.P99FrameMs < 90 {
+		t.Fatalf("expected P99FrameMs >= 90 on stally samples, got %.2f", stallRep.P99FrameMs)
+	}
+
+	// Ensure scene_cdp.go does not retain the 12000-frame JS sampler cap.
+	srcBytes, err := os.ReadFile("scene_cdp.go")
+	if err != nil {
+		t.Fatalf("read scene_cdp.go: %v", err)
+	}
+	if strings.Contains(string(srcBytes), "12000") {
+		t.Fatalf("scene_cdp.go still contains 12000 frame cap")
+	}
+}

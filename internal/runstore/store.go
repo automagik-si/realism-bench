@@ -737,13 +737,14 @@ func (m RunMeta) SystemKey() string {
 }
 
 type FPSWindow struct {
-	StartS         float64 `json:"start_s"`
-	EndS           float64 `json:"end_s"`
-	AvgFPS         float64 `json:"avg_fps"`
-	P95FrameMs     float64 `json:"p95_frame_ms"`
-	Delivered      int     `json:"delivered_frames"`
-	Stalls         int     `json:"stalls"`
-	SimPerWall     float64 `json:"sim_s_per_wall_s"`
+	StartS     float64 `json:"start_s"`
+	EndS       float64 `json:"end_s"`
+	AvgFPS     float64 `json:"avg_fps"`
+	P95FrameMs float64 `json:"p95_frame_ms"`
+	P99FrameMs float64 `json:"p99_frame_ms,omitempty"`
+	Delivered  int     `json:"delivered_frames"`
+	Stalls     int     `json:"stalls"`
+	SimPerWall float64 `json:"sim_s_per_wall_s"`
 }
 
 type BriefItemResult struct {
@@ -812,14 +813,18 @@ type EvalReport struct {
 	StepModeOK       *bool   `json:"step_mode_ok,omitempty"`
 
 	// Real-time performance (Axis 2)
-	GPUAdapter    string      `json:"gpu_adapter,omitempty"`
-	Renderer      string      `json:"renderer,omitempty"`
-	SoftwareGL    bool        `json:"software_gl,omitempty"`
-	AvgFPS        float64     `json:"avg_fps,omitempty"`
-	P95FrameMs    float64     `json:"p95_frame_ms,omitempty"`
-	FPSWindows    []FPSWindow `json:"fps_windows,omitempty"`
-	Realtime      *bool       `json:"realtime,omitempty"`
-	SeekStepMsP95 float64     `json:"seek_step_ms_p95,omitempty"`
+	GPUAdapter        string      `json:"gpu_adapter,omitempty"`
+	Renderer          string      `json:"renderer,omitempty"`
+	SoftwareGL        bool        `json:"software_gl,omitempty"`
+	AvgFPS            float64     `json:"avg_fps,omitempty"`
+	P95FrameMs        float64     `json:"p95_frame_ms,omitempty"`
+	P99FrameMs        float64     `json:"p99_frame_ms,omitempty"`
+	StallCount        int         `json:"stall_count,omitempty"`
+	StallTimestampsMs []float64   `json:"stall_timestamps_ms,omitempty"`
+	WindowsCovered    int         `json:"windows_covered,omitempty"`
+	FPSWindows        []FPSWindow `json:"fps_windows,omitempty"`
+	Realtime          *bool       `json:"realtime,omitempty"`
+	SeekStepMsP95     float64     `json:"seek_step_ms_p95,omitempty"`
 
 	// Content & temporal telemetry
 	BriefCoverage  *float64          `json:"brief_coverage,omitempty"`

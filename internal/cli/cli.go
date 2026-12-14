@@ -588,11 +588,17 @@ func recomputeMissingOrchestration(store *runstore.Store, bundle *runstore.RunBu
 }
 
 func recomputeMissingOrchestrationWithPublic(store *runstore.Store, bundle *runstore.RunBundle, prePatchPublicModel string) bool {
+	return recomputeOrchestrationWithPublic(store, bundle, prePatchPublicModel, false)
+}
+
+func recomputeOrchestrationWithPublic(store *runstore.Store, bundle *runstore.RunBundle, prePatchPublicModel string, force bool) bool {
 	if store == nil || bundle == nil || bundle.Dir == "" {
 		return false
 	}
-	if prev := bundle.Meta.Orchestration; prev != nil && prev.Source != "" && prev.Source != "workspace" {
-		return false
+	if !force {
+		if prev := bundle.Meta.Orchestration; prev != nil && prev.Source != "" && prev.Source != "workspace" {
+			return false
+		}
 	}
 	if strings.TrimSpace(bundle.Meta.Harness) == "" || bundle.Meta.StartedAt.IsZero() || bundle.Meta.EndedAt.IsZero() {
 		return false
@@ -894,8 +900,9 @@ func cmdSubmit(args []string) error {
 	cloudURL := fs.String("cloud", "", "cloud server URL (defaults to config cloud_url)")
 	token := fs.String("token", "", "bearer token (defaults to config cloud_token)")
 	recipeSpec := fs.String("recipe", "", "optional inference recipe ID, JSON path, or URL to attach before submitting")
-	patchOnly := fs.Bool("patch", false, "retroactively patch --recipe and/or judge.json onto an already-submitted cloud run without re-uploading media")
+	patchOnly := fs.Bool("patch", false, "retroactively patch --recipe, --judge, and/or --orchestration onto an already-submitted cloud run without re-uploading media")
 	patchJudge := fs.Bool("judge", false, "with --patch, attach local judge.json onto the already-submitted cloud run")
+	patchOrch := fs.Bool("orchestration", false, "with --patch, attach/recompute orchestration telemetry onto the already-submitted cloud run")
 	cloudRunID := fs.String("cloud-run", "", "explicit cloud run ID when using --patch (defaults to meta.submitted_url or run ID)")
 	posArgs, flagArgs := splitPositionalAndFlags(fs, args)
 	if err := fs.Parse(flagArgs); err != nil {
@@ -985,7 +992,7 @@ func cmdSubmit(args []string) error {
 		}
 	}
 	if *patchOnly {
-		_ = recomputeMissingOrchestrationWithPublic(store, &bundle, prePatchPublicModel)
+		recomputedOrch := recomputeOrchestrationWithPublic(store, &bundle, prePatchPublicModel, *patchOrch)
 		if resolvedRecipe != nil {
 			if err := store.SaveMeta(bundle.Dir, bundle.Meta); err != nil {
 				return fmt.Errorf("save local meta with recipe: %w", err)
@@ -999,10 +1006,15 @@ func cmdSubmit(args []string) error {
 		if targetID == "" {
 			targetID = bundle.Meta.ID
 		}
-		wantJudge := *patchJudge || (resolvedRecipe == nil && bundle.Meta.Recipe == nil && bundle.Judge != nil)
-		wantRecipe := resolvedRecipe != nil || (!*patchJudge && bundle.Meta.Recipe != nil)
-		if !wantRecipe && !wantJudge {
-			return fmt.Errorf("--patch requires --recipe, --judge (with local judge.json), or a run with recipe/judge attached")
+		explicitOrchOnly := *patchOrch && resolvedRecipe == nil && !*patchJudge
+		wantJudge := *patchJudge || (!explicitOrchOnly && resolvedRecipe == nil && bundle.Meta.Recipe == nil && bundle.Judge != nil)
+		wantRecipe := resolvedRecipe != nil || (!*patchJudge && !explicitOrchOnly && bundle.Meta.Recipe != nil)
+		wantOrch := (*patchOrch || recomputedOrch) && bundle.Meta.Orchestration != nil
+		if *patchOrch && bundle.Meta.Orchestration == nil {
+			return fmt.Errorf("--orchestration specified but %s has no orchestration telemetry", bundle.Meta.ID)
+		}
+		if !wantRecipe && !wantJudge && !wantOrch {
+			return fmt.Errorf("--patch requires --recipe, --judge (with local judge.json), --orchestration, or a run with recipe/judge/orchestration attached")
 		}
 		if wantJudge {
 			if bundle.Judge == nil {
@@ -1020,6 +1032,13 @@ func cmdSubmit(args []string) error {
 				return err
 			}
 			fmt.Printf("✓ Recipe attached to cloud run: %s\n", targetID)
+		}
+		if wantOrch {
+			fmt.Printf("▶ Patching orchestration telemetry onto cloud run %s at %s...\n", targetID, url)
+			if err := client.PatchOrchestration(context.Background(), url, tok, targetID, bundle.Meta.Orchestration); err != nil {
+				return err
+			}
+			fmt.Printf("✓ Orchestration attached to cloud run: %s\n", targetID)
 		}
 		return nil
 	}

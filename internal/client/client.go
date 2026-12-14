@@ -3,6 +3,7 @@ package client
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -137,49 +138,44 @@ func wireMeta(meta runstore.RunMeta) runstore.RunMeta {
 // AttachRecipe retroactively stamps or updates a run's RecipeInfo on an already-submitted
 // cloud run via PATCH /api/v1/submissions/<runID>/recipe without re-uploading media.
 func AttachRecipe(cloudURL, token, runID string, rec *runstore.RecipeInfo) error {
-	cloudURL = strings.TrimRight(strings.TrimSpace(cloudURL), "/")
-	runID = strings.Trim(strings.TrimSpace(runID), "/")
-	if cloudURL == "" || runID == "" || rec == nil {
+	if rec == nil {
 		return fmt.Errorf("cloud URL, run ID, and recipe are required")
 	}
-	raw, err := json.Marshal(rec)
-	if err != nil {
-		return err
-	}
-	req, err := http.NewRequest(http.MethodPatch, cloudURL+"/api/v1/submissions/"+runID+"/recipe", bytes.NewReader(raw))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
-	}
-	httpClient := &http.Client{Timeout: 30 * time.Second}
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	if resp.StatusCode >= 300 {
-		return fmt.Errorf("attach recipe failed (HTTP %d): %s", resp.StatusCode, strings.TrimSpace(string(body)))
-	}
-	return nil
+	return patchSubmissionJSON(context.Background(), cloudURL, token, runID, "recipe", "attach recipe", rec)
 }
 
 // AttachJudge retroactively attaches or updates a run's JudgeReport on an already-submitted
 // cloud run via PATCH /api/v1/submissions/<runID>/judge without duplicating the run or re-uploading media.
 func AttachJudge(cloudURL, token, runID string, jr *runstore.JudgeReport) error {
-	cloudURL = strings.TrimRight(strings.TrimSpace(cloudURL), "/")
-	runID = strings.Trim(strings.TrimSpace(runID), "/")
-	if cloudURL == "" || runID == "" || jr == nil {
+	if jr == nil {
 		return fmt.Errorf("cloud URL, run ID, and judge report are required")
 	}
-	raw, err := json.Marshal(jr)
+	return patchSubmissionJSON(context.Background(), cloudURL, token, runID, "judge", "attach judge", jr)
+}
+
+// PatchOrchestration retroactively updates a run's OrchestrationInfo on an already-submitted
+// cloud run via PATCH /api/v1/submissions/<runID>/orchestration without re-uploading media.
+func PatchOrchestration(ctx context.Context, cloudURL, token, runID string, orch *runstore.OrchestrationInfo) error {
+	if orch == nil {
+		return fmt.Errorf("cloud URL, run ID, and orchestration are required")
+	}
+	return patchSubmissionJSON(ctx, cloudURL, token, runID, "orchestration", "patch orchestration", orch)
+}
+
+func patchSubmissionJSON(ctx context.Context, cloudURL, token, runID, suffix, label string, payload any) error {
+	cloudURL = strings.TrimRight(strings.TrimSpace(cloudURL), "/")
+	runID = strings.Trim(strings.TrimSpace(runID), "/")
+	if cloudURL == "" || runID == "" {
+		return fmt.Errorf("cloud URL and run ID are required")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	raw, err := json.Marshal(payload)
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequest(http.MethodPatch, cloudURL+"/api/v1/submissions/"+runID+"/judge", bytes.NewReader(raw))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPatch, cloudURL+"/api/v1/submissions/"+runID+"/"+suffix, bytes.NewReader(raw))
 	if err != nil {
 		return err
 	}
@@ -195,7 +191,7 @@ func AttachJudge(cloudURL, token, runID string, jr *runstore.JudgeReport) error 
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	if resp.StatusCode >= 300 {
-		return fmt.Errorf("attach judge failed (HTTP %d): %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return fmt.Errorf("%s failed (HTTP %d): %s", label, resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	return nil
 }

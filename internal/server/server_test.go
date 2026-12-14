@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/xml"
 	"io"
 	"io/fs"
 	"mime/multipart"
@@ -4660,5 +4661,317 @@ func TestSubmitPublicRoleModelRoundTripAndJudgeIndependence(t *testing.T) {
 				t.Fatalf("GET %s leaked %q: %s", endpoint, secret, body)
 			}
 		}
+	}
+}
+
+func TestPatchOrchestrationLifecycle(t *testing.T) {
+	src, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := server.New(server.Options{Store: dst, AllowSubmit: true, SubmitToken: "orch-tok"})
+	defer srv.Close()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	rt := true
+	id, dir, err := src.NewRunDir("r-rain-window", "alex", "Qwen/Qwen4-35B-A3B")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "showcase.mp4"), []byte("MP4-BYTES-PRESERVED"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bundle := runstore.RunBundle{
+		Dir: dir,
+		Meta: runstore.RunMeta{
+			ID:           id,
+			Task:         "r-rain-window",
+			SuiteVersion: tasks.SuiteVersionV2,
+			User:         "tester",
+			Harness:      "alex",
+			Model:        "Qwen/Qwen4-35B-A3B",
+			StartedAt:    time.Now().UTC().Add(-3 * time.Minute),
+			EndedAt:      time.Now().UTC(),
+			WallSeconds:  180,
+			Recipe:       &runstore.RecipeInfo{ID: "qwen4/recipe", Engine: "vLLM", Model: "Qwen/Qwen4-35B-A3B"},
+			Orchestration: &runstore.OrchestrationInfo{
+				ModularFilesCreated: 3,
+				ParallelToolBatches: 5,
+				Source:              "workspace",
+			},
+		},
+		Eval: &runstore.EvalReport{
+			RunID:     id,
+			Passed:    true,
+			AvgFPS:    60,
+			Realtime:  &rt,
+			VideoFile: "showcase.mp4",
+		},
+		Judge: &runstore.JudgeReport{
+			JudgeModel: "google/gemini-2.5-pro",
+			Overall:    88.0,
+			Summary:    "independent judge",
+		},
+	}
+	res, err := client.Submit(ts.URL, "orch-tok", bundle)
+	if err != nil || !res.OK {
+		t.Fatalf("Submit failed: err=%v res=%+v", err, res)
+	}
+
+	readScoreOrch := func() int {
+		t.Helper()
+		resp, err := http.Get(ts.URL + "/api/v1/runs/" + res.RunID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var out struct {
+			Score struct {
+				Orch int `json:"orch"`
+			} `json:"score"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			t.Fatal(err)
+		}
+		return out.Score.Orch
+	}
+	readLeaderboardOrch := func() int {
+		t.Helper()
+		resp, err := http.Get(ts.URL + "/api/v1/leaderboard?suite=2.0&task=r-rain-window")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var lb struct {
+			Rows []struct {
+				ScoreOrch int `json:"score_orch"`
+			} `json:"rows"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&lb); err != nil {
+			t.Fatal(err)
+		}
+		if len(lb.Rows) != 1 {
+			t.Fatalf("expected 1 leaderboard row, got %d", len(lb.Rows))
+		}
+		return lb.Rows[0].ScoreOrch
+	}
+
+	if got := readScoreOrch(); got != 200 {
+		t.Fatalf("initial run detail score_orch = %d, want 200", got)
+	}
+	if got := readLeaderboardOrch(); got != 200 {
+		t.Fatalf("initial leaderboard score_orch = %d, want 200", got)
+	}
+
+	// Auth rejection: missing or invalid bearer token -> 401.
+	if err := client.PatchOrchestration(context.Background(), ts.URL, "wrong-tok", res.RunID, &runstore.OrchestrationInfo{
+		SubagentsSpawned: 4, MaxParallelSubagents: 4, Source: "alex",
+	}); err == nil || !strings.Contains(err.Error(), "HTTP 401") {
+		t.Fatalf("expected HTTP 401 on bad token, got %v", err)
+	}
+
+	// Judge-independence enforcement: patching a role model matching the existing judge is rejected.
+	if err := client.PatchOrchestration(context.Background(), ts.URL, "orch-tok", res.RunID, &runstore.OrchestrationInfo{
+		SubagentsSpawned:     4,
+		MaxParallelSubagents: 4,
+		WorkerModel:          "google/gemini-2.5-pro-high",
+		Source:               "alex",
+	}); err == nil || !strings.Contains(err.Error(), "HTTP 400") || !strings.Contains(err.Error(), "independent") {
+		t.Fatalf("expected HTTP 400 judge independence failure, got %v", err)
+	}
+
+	// Successful patch: updates orchestration, sanitizes role models, preserves media/recipe/judge/wall,
+	// and updates score_orch from 200 -> 600.
+	patched := &runstore.OrchestrationInfo{
+		SubagentsSpawned:        4,
+		MaxParallelSubagents:    4,
+		ParallelToolBatches:     8,
+		ToolCallsTotal:          81,
+		ModularFilesCreated:     4,
+		OrchestratorModel:       "gpu-box.home.arpa:8000/anthropic/claude-opus-4-6",
+		OrchestratorModelSource: "parsed",
+		WorkerModel:             "test-rack.internal/Qwen/Qwen4-35B-A3B",
+		Source:                  "alex",
+	}
+	if err := client.PatchOrchestration(context.Background(), ts.URL, "orch-tok", res.RunID, patched); err != nil {
+		t.Fatalf("PatchOrchestration failed: %v", err)
+	}
+
+	if got := readScoreOrch(); got != 600 {
+		t.Fatalf("patched run detail score_orch = %d, want 600", got)
+	}
+	if got := readLeaderboardOrch(); got != 600 {
+		t.Fatalf("patched leaderboard score_orch = %d, want 600", got)
+	}
+
+	detailResp, err := http.Get(ts.URL + "/api/v1/runs/" + res.RunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer detailResp.Body.Close()
+	detailRaw, _ := io.ReadAll(detailResp.Body)
+	detailBody := string(detailRaw)
+	for _, secret := range []string{"home.arpa", "gpu-box", "test-rack.internal", "8000", "orchestrator_model_source"} {
+		if strings.Contains(detailBody, secret) {
+			t.Fatalf("run detail leaked %q: %s", secret, detailBody)
+		}
+	}
+	stored, err := dst.Load(res.RunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Meta.WallSeconds != 180 || stored.Meta.Recipe == nil || stored.Meta.Recipe.ID != "qwen4/recipe" ||
+		stored.Judge == nil || stored.Judge.Overall != 88.0 || stored.Eval == nil || !stored.Eval.Passed {
+		t.Fatalf("patch mutated unrelated fields: meta=%+v judge=%+v eval=%+v", stored.Meta, stored.Judge, stored.Eval)
+	}
+	mp4Bytes, err := os.ReadFile(filepath.Join(stored.Dir, "showcase.mp4"))
+	if err != nil || string(mp4Bytes) != "MP4-BYTES-PRESERVED" {
+		t.Fatalf("showcase.mp4 not preserved: err=%v data=%q", err, string(mp4Bytes))
+	}
+
+	// Submissions disabled -> 403.
+	roSrv := server.New(server.Options{Store: dst, AllowSubmit: false})
+	defer roSrv.Close()
+	roTS := httptest.NewServer(roSrv.Handler())
+	defer roTS.Close()
+	if err := client.PatchOrchestration(context.Background(), roTS.URL, "", res.RunID, patched); err == nil || !strings.Contains(err.Error(), "HTTP 403") {
+		t.Fatalf("expected HTTP 403 when AllowSubmit=false, got %v", err)
+	}
+}
+
+func TestGEODiscoveryEndpointsAndMetadata(t *testing.T) {
+	st, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	wfs, err := web.DistFS()
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := server.New(server.Options{Store: st, WebFS: wfs})
+	defer srv.Close()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	for _, tc := range []struct {
+		path     string
+		wantType string
+		mustHave []string
+	}{
+		{
+			path:     "/robots.txt",
+			wantType: "text/plain",
+			mustHave: []string{"User-agent: *", "Allow: /", "Disallow: /api/v1/admin/", "Sitemap: https://realism.automagik.si/sitemap.xml"},
+		},
+		{
+			path:     "/sitemap.xml",
+			wantType: "application/xml",
+			mustHave: []string{"https://realism.automagik.si/", "https://realism.automagik.si/compare", "https://realism.automagik.si/rate", "https://realism.automagik.si/about"},
+		},
+		{
+			path:     "/llms.txt",
+			wantType: "text/plain",
+			mustHave: []string{
+				"https://realism.automagik.si",
+				"/api/v1/leaderboard?suite=2.0&best_per_model=1&complete=1",
+				"/api/v1/health",
+				"https://automagik.si",
+				"https://weunfold.ai",
+				"https://github.com/automagik-si/realism-bench",
+			},
+		},
+	} {
+		resp, err := http.Get(ts.URL + tc.path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", tc.path, err)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		ct := resp.Header.Get("Content-Type")
+		if resp.StatusCode != http.StatusOK || !strings.HasPrefix(ct, tc.wantType) || strings.Contains(ct, "text/html") {
+			t.Fatalf("GET %s: status=%d Content-Type=%q, want 200 %s (not text/html)", tc.path, resp.StatusCode, ct, tc.wantType)
+		}
+		body := string(raw)
+		for _, sub := range tc.mustHave {
+			if !strings.Contains(body, sub) {
+				t.Fatalf("GET %s missing %q in body:\n%s", tc.path, sub, body)
+			}
+		}
+		if tc.path == "/sitemap.xml" {
+			var urlset struct {
+				XMLName xml.Name `xml:"urlset"`
+				URLs    []struct {
+					Loc string `xml:"loc"`
+				} `xml:"url"`
+			}
+			if err := xml.Unmarshal(raw, &urlset); err != nil || len(urlset.URLs) == 0 {
+				t.Fatalf("invalid sitemap.xml: err=%v urls=%d", err, len(urlset.URLs))
+			}
+		}
+	}
+
+	// Verify web/index.html and embedded dist/index.html contain canonical, meta description, OG, and valid JSON-LD.
+	srcHTML, err := os.ReadFile(filepath.Join("..", "..", "web", "index.html"))
+	if err != nil {
+		t.Fatalf("read web/index.html: %v", err)
+	}
+	distResp, err := http.Get(ts.URL + "/")
+	if err != nil {
+		t.Fatalf("GET /: %v", err)
+	}
+	distHTML, _ := io.ReadAll(distResp.Body)
+	distResp.Body.Close()
+	if distResp.StatusCode != http.StatusOK || !strings.Contains(distResp.Header.Get("Content-Type"), "text/html") {
+		t.Fatalf("GET / unexpected response: %d %q", distResp.StatusCode, distResp.Header.Get("Content-Type"))
+	}
+
+	for name, htmlBytes := range map[string][]byte{
+		"web/index.html":      srcHTML,
+		"web/dist/index.html": distHTML,
+	} {
+		html := string(htmlBytes)
+		for _, tag := range []string{
+			`<meta name="description"`,
+			`<link rel="canonical" href="https://realism.automagik.si/"`,
+			`property="og:title"`,
+			`property="og:description"`,
+			`property="og:type"`,
+			`property="og:url"`,
+			`property="og:site_name"`,
+			`name="twitter:card"`,
+			`<script type="application/ld+json">`,
+		} {
+			if !strings.Contains(html, tag) {
+				t.Fatalf("%s missing %q", name, tag)
+			}
+		}
+		start := strings.Index(html, `<script type="application/ld+json">`)
+		end := strings.Index(html[start:], `</script>`)
+		if start < 0 || end < 0 {
+			t.Fatalf("%s missing closing JSON-LD script tag", name)
+		}
+		jsonStr := strings.TrimSpace(html[start+len(`<script type="application/ld+json">`) : start+end])
+		var doc map[string]any
+		if err := json.Unmarshal([]byte(jsonStr), &doc); err != nil {
+			t.Fatalf("%s invalid JSON-LD: %v\n%s", name, err, jsonStr)
+		}
+		for _, want := range []string{"SoftwareApplication", "Dataset", "Organization", "Automagik", "WeUnfold", "https://automagik.si", "https://weunfold.ai", "https://github.com/automagik-si/realism-bench"} {
+			if !strings.Contains(jsonStr, want) {
+				t.Fatalf("%s JSON-LD missing %q", name, want)
+			}
+		}
+	}
+
+	licBytes, err := os.ReadFile(filepath.Join("..", "..", "LICENSE"))
+	if err != nil {
+		t.Fatalf("read LICENSE: %v", err)
+	}
+	if !strings.Contains(string(licBytes), "Apache License") || !strings.Contains(string(licBytes), "Version 2.0") {
+		t.Fatalf("LICENSE does not appear to be Apache-2.0")
 	}
 }

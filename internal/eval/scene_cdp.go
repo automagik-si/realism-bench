@@ -1333,7 +1333,7 @@ func measureSceneRealtimeFPS(
 			const isPlaying = (typeof info.playing === "boolean") ? info.playing : (Number(info.timeS) < durS - 0.02);
 			window.__rbFps.push([now - prev, Number(info.timeS), now]);
 			prev = now;
-			if (isPlaying && now < stopAt && window.__rbFps.length < 12000) {
+			if (isPlaying && now < stopAt) {
 				requestAnimationFrame(tick);
 			}
 		}
@@ -1373,7 +1373,7 @@ func measureSceneRealtimeFPS(
 	}
 
 	var samples [][3]float64 // [dtMs, simT, wallMs]
-	if err := cdp.evalJSONTimeout(`(window.__rbFps || []).map(s => s.map(v => Number.isFinite(v) ? v : 0))`, &samples, 5*time.Second); err != nil {
+	if err := cdp.evalJSONTimeout(`(window.__rbFps || []).map(s => s.map(v => Number.isFinite(v) ? v : 0))`, &samples, 10*time.Second); err != nil {
 		return fmt.Errorf("read rAF samples: %w", err)
 	}
 	return scoreRealtimeFPS(ctx, samples, measuredGPU, task, durS, pol, rep)
@@ -1412,19 +1412,31 @@ func computeRealtimeFPS(ctx context.Context, samples [][3]float64, task tasks.Ta
 	if len(samples) < 4 {
 		return fmt.Errorf("insufficient frames: < 4 (got %d)", len(samples))
 	}
+	baseWallMs := samples[0][2]
 	samples = samples[2:] // skip initial startup frames
 
+	const maxStallTimestamps = 20
 	var allDt []float64
+	stallCount := 0
+	var stallTimestamps []float64
 	for _, s := range samples {
 		if s[0] > 0 {
 			allDt = append(allDt, s[0])
+			if s[0] > pol.StallThresholdMs {
+				stallCount++
+				if len(stallTimestamps) < maxStallTimestamps {
+					tsMs := s[2] - baseWallMs
+					if tsMs <= 0 && s[1] > 0 {
+						tsMs = s[1] * 1000.0
+					}
+					stallTimestamps = append(stallTimestamps, round2(tsMs))
+				}
+			}
 		}
 	}
 	if len(allDt) == 0 || meanFloat(allDt) <= 0 {
 		return fmt.Errorf("no positive frame intervals collected (samples=%d)", len(samples))
 	}
-	rep.AvgFPS = round1(1000.0 / meanFloat(allDt))
-	rep.P95FrameMs = round2(percentile(allDt, 0.95))
 
 	var windows [][2]float64
 	if task.Scene != nil {
@@ -1441,6 +1453,8 @@ func computeRealtimeFPS(ctx context.Context, samples [][3]float64, task tasks.Ta
 		windows = [][2]float64{{math.Min(0.25, durS*0.15), math.Max(0.5, durS*0.85)}}
 	}
 	allRealtime := !softwareGL
+	var fpsWindows []runstore.FPSWindow
+	windowsCovered := 0
 	for _, w := range windows {
 		if w[0] >= durS {
 			continue
@@ -1467,12 +1481,14 @@ func computeRealtimeFPS(ctx context.Context, samples [][3]float64, task tasks.Ta
 			allRealtime = false
 			continue
 		}
+		windowsCovered++
 		meanMs := meanFloat(dts)
 		avgFPS := 0.0
 		if meanMs > 0 {
 			avgFPS = 1000.0 / meanMs
 		}
 		p95 := percentile(dts, 0.95)
+		p99 := percentile(dts, 0.99)
 		simPerWall := 1.0
 		if firstIdx >= 0 && lastIdx > firstIdx {
 			wallSpan := (samples[lastIdx][2] - samples[firstIdx][2]) / 1000.0
@@ -1481,11 +1497,12 @@ func computeRealtimeFPS(ctx context.Context, samples [][3]float64, task tasks.Ta
 				simPerWall = simSpan / wallSpan
 			}
 		}
-		rep.FPSWindows = append(rep.FPSWindows, runstore.FPSWindow{
+		fpsWindows = append(fpsWindows, runstore.FPSWindow{
 			StartS:     w[0],
 			EndS:       end,
 			AvgFPS:     round1(avgFPS),
 			P95FrameMs: round2(p95),
+			P99FrameMs: round2(p99),
 			Delivered:  len(dts),
 			Stalls:     stalls,
 			SimPerWall: round2(simPerWall),
@@ -1494,6 +1511,13 @@ func computeRealtimeFPS(ctx context.Context, samples [][3]float64, task tasks.Ta
 			allRealtime = false
 		}
 	}
+	rep.AvgFPS = round1(1000.0 / meanFloat(allDt))
+	rep.P95FrameMs = round2(percentile(allDt, 0.95))
+	rep.P99FrameMs = round2(percentile(allDt, 0.99))
+	rep.StallCount = stallCount
+	rep.StallTimestampsMs = stallTimestamps
+	rep.WindowsCovered = windowsCovered
+	rep.FPSWindows = append(rep.FPSWindows, fpsWindows...)
 	rep.Realtime = boolPtr(allRealtime)
 	return nil
 }

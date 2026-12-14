@@ -2946,3 +2946,61 @@ func TestCollectOrchestrationAlexJSONL(t *testing.T) {
 		t.Fatalf("unrelated debug JSONL record overwrote telemetry: %+v", orch3)
 	}
 }
+
+func TestCollectOrchestrationAlexChildSummaryDoesNotClobberParent(t *testing.T) {
+	sessionsRoot := t.TempDir()
+	t.Setenv("ALEX_SESSIONS_DIR", sessionsRoot)
+
+	workDir := filepath.Join(t.TempDir(), "r-rain-window", "20261213-110000_alex_qwen", "workspace")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sessionSub := filepath.Join(sessionsRoot, encodeSessionDir(workDir))
+	if err := os.MkdirAll(sessionSub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	topPath := filepath.Join(sessionSub, "parent.jsonl")
+	subDir := strings.TrimSuffix(topPath, ".jsonl")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	parentLines := []string{
+		`{"type":"role_config","orchestrator_model":"anthropic/claude-opus-4-6"}`,
+		`{"type":"run_summary","orchestration":{"subagents_spawned":4,"max_parallel_subagents":4,"parallel_tool_batches":8,"tool_calls_total":81,"task_bench":[{"task_id":"w1","status":"succeeded"},{"task_id":"w2","status":"succeeded"},{"task_id":"w3","status":"succeeded"},{"task_id":"w4","status":"failed"}]}}`,
+	}
+	if err := os.WriteFile(topPath, []byte(strings.Join(parentLines, "\n")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	childPath := filepath.Join(subDir, "worker-1.jsonl")
+	childLines := []string{
+		`{"type":"role_model","role":"worker","model":"Qwen/Qwen4-35B-A3B"}`,
+		`{"type":"worker_handoff","count":1}`,
+		`{"type":"escalation","count":1}`,
+		`{"type":"run_summary","orchestrator_model":"evil/should-not-override","orchestration":{"subagents_spawned":0,"max_parallel_subagents":0,"parallel_tool_batches":3,"tool_calls_total":11}}`,
+	}
+	if err := os.WriteFile(childPath, []byte(strings.Join(childLines, "\n")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now()
+	orch := CollectOrchestration(TelemetryOpts{Harness: "alex", WorkDir: workDir}, now.Add(-time.Minute), now.Add(time.Minute), 10.0, nil, "", 0)
+	if orch == nil {
+		t.Fatal("expected non-nil OrchestrationInfo")
+	}
+	if orch.SubagentsSpawned != 4 || orch.MaxParallelSubagents != 4 ||
+		orch.ParallelToolBatches != 8 || orch.ToolCallsTotal != 81 {
+		t.Fatalf("child run_summary clobbered parent counts: got spawned=%d max_par=%d batches=%d calls=%d",
+			orch.SubagentsSpawned, orch.MaxParallelSubagents, orch.ParallelToolBatches, orch.ToolCallsTotal)
+	}
+	if orch.SubagentsSucceeded != 3 || orch.SubagentsFailed != 1 {
+		t.Fatalf("task_bench outcomes not preserved: succ=%d fail=%d", orch.SubagentsSucceeded, orch.SubagentsFailed)
+	}
+	if orch.OrchestratorModel != "anthropic/claude-opus-4-6" || orch.WorkerModel != "Qwen/Qwen4-35B-A3B" {
+		t.Fatalf("unexpected role models: %+v", orch)
+	}
+	if orch.WorkerHandoffs != 1 || orch.Escalations != 1 {
+		t.Fatalf("child handoff/escalation events missed: %+v", orch)
+	}
+}

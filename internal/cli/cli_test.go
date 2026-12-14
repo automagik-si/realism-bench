@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -972,5 +973,94 @@ func TestRecomputeMissingOrchestrationProvenanceAndRecipePatch(t *testing.T) {
 				t.Fatalf("got %+v, want orchestrator=%q source=%q", o, tc.wantModel, tc.wantSource)
 			}
 		})
+	}
+}
+
+func TestCmdSubmitPatchOrchestrationBackfillsClobberedAlexRun(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("ALEX_SESSIONS_DIR", "")
+	t.Setenv("ALEX_HOME", "")
+	storeRoot := filepath.Join(home, ".realism-bench")
+	t.Setenv("REALISM_BENCH_HOME", storeRoot)
+	t.Setenv("LMARK_HOME", "")
+
+	store, err := runstore.Open(storeRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	runID, runDir, err := store.NewRunDir("r-rain-window", "alex", "Qwen/Qwen4-35B-A3B")
+	if err != nil {
+		t.Fatal(err)
+	}
+	slug := filepath.Base(runDir)
+	sessDir := filepath.Join(home, ".alex", "sessions", "--realism-bench--staging-r-rain-window-"+slug+"-workspace")
+	subDir := filepath.Join(sessDir, "parent")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sessDir, "parent.jsonl"), []byte(
+		`{"type":"run_summary","orchestration":{"subagents_spawned":4,"max_parallel_subagents":4,"parallel_tool_batches":8,"tool_calls_total":81}}`+"\n",
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subDir, "worker.jsonl"), []byte(
+		`{"type":"run_summary","orchestration":{"subagents_spawned":0,"max_parallel_subagents":0,"parallel_tool_batches":3,"tool_calls_total":11}}`+"\n",
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := store.SaveMeta(runDir, runstore.RunMeta{
+		ID:           runID,
+		Task:         "r-rain-window",
+		SuiteVersion: "2.0",
+		User:         "demo",
+		Harness:      "alex",
+		Model:        "Qwen/Qwen4-35B-A3B",
+		StartedAt:    now.Add(-time.Minute),
+		EndedAt:      now,
+		WallSeconds:  60,
+		Orchestration: &runstore.OrchestrationInfo{
+			SuiteID:              "suite-dec12",
+			SuiteConcurrency:     5,
+			SubagentsSpawned:     0,
+			MaxParallelSubagents: 0,
+			ParallelToolBatches:  3,
+			ToolCallsTotal:       11,
+			Source:               "alex",
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var gotPath string
+	var gotOrch runstore.OrchestrationInfo
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		if err := json.NewDecoder(r.Body).Decode(&gotOrch); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer ts.Close()
+
+	if err := cmdSubmit([]string{runID, "--patch", "--orchestration", "--cloud", ts.URL, "--token", "tok"}); err != nil {
+		t.Fatalf("cmdSubmit --patch --orchestration failed: %v", err)
+	}
+	if !strings.HasSuffix(gotPath, "/orchestration") {
+		t.Fatalf("expected /orchestration PATCH, got %q", gotPath)
+	}
+	if gotOrch.SubagentsSpawned != 4 || gotOrch.MaxParallelSubagents != 4 || gotOrch.ParallelToolBatches != 8 || gotOrch.ToolCallsTotal != 81 {
+		t.Fatalf("patched orchestration = %+v, want spawned=4 max_par=4 batches=8 calls=81", gotOrch)
+	}
+	reloaded, err := store.Load(runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.Meta.Orchestration == nil || reloaded.Meta.Orchestration.SubagentsSpawned != 4 || reloaded.Meta.Orchestration.SuiteID != "suite-dec12" {
+		t.Fatalf("local meta orchestration not repaired cleanly: %+v", reloaded.Meta.Orchestration)
 	}
 }
