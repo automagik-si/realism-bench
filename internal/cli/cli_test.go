@@ -1317,6 +1317,9 @@ func TestForcedRecollectionPreservesHistoricalMeasurementsAndSkipsHeaderOnlyLogs
 	}
 	defer detailResp.Body.Close()
 	var detail struct {
+		Meta struct {
+			Orchestration *runstore.OrchestrationInfo `json:"orchestration"`
+		} `json:"meta"`
 		Score struct {
 			Orch int `json:"orch"`
 		} `json:"score"`
@@ -1324,8 +1327,15 @@ func TestForcedRecollectionPreservesHistoricalMeasurementsAndSkipsHeaderOnlyLogs
 	if err := json.NewDecoder(detailResp.Body).Decode(&detail); err != nil {
 		t.Fatal(err)
 	}
-	if detail.Score.Orch != 600 {
-		t.Fatalf("server score_orch = %d, want 600", detail.Score.Orch)
+	if detail.Score.Orch != 0 {
+		t.Fatalf("server score_orch = %d, want 0 under RFC v2.2", detail.Score.Orch)
+	}
+	if detail.Meta.Orchestration == nil ||
+		detail.Meta.Orchestration.SubagentsSpawned != 4 ||
+		detail.Meta.Orchestration.MaxParallelSubagents != 4 ||
+		detail.Meta.Orchestration.ParallelToolBatches != 8 ||
+		detail.Meta.Orchestration.ModularFilesCreated != 4 {
+		t.Fatalf("server orchestration telemetry not persisted: %+v", detail.Meta.Orchestration)
 	}
 
 	// (b) Header-only session log + existing saved SubagentsSpawned=2 & worker model

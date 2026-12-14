@@ -237,7 +237,10 @@ export interface RunScoreSummary {
   gate: number;
   perf: number;
   speed?: number;
+  efficiency?: number;
+  score_efficiency?: number;
   orch?: number;
+  craft_source?: string;
   avg_realism_tier?: number;
   tier_votes?: number;
   fooling_rate: number;
@@ -305,7 +308,9 @@ export interface SceneScore {
   score_gate: number;
   score_perf: number;
   score_speed?: number;
+  score_efficiency?: number;
   score_orch?: number;
+  craft_source?: string;
   passed: boolean;
   avg_fps?: number;
   realtime: boolean;
@@ -349,7 +354,9 @@ export interface LeaderboardRow {
   score_gate: number;
   score_perf: number;
   score_speed?: number;
+  score_efficiency?: number;
   score_orch?: number;
+  craft_source?: string;
 
   scenes_completed: number;
   scenes_passed?: number;

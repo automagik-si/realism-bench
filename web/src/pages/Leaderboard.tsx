@@ -219,7 +219,7 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
         <div>
           <h1>Can AI Code Look Like Real Video?</h1>
           <p className="subtitle">
-            Suite v2.0 ranks models and open-weight inference stacks across 5 zero-asset 3D cinema scenes — comparing token quality, visual realism, parallel teamwork, speed, and smooth playback.
+            Suite v2.0 (scoring v2.2) ranks models and open-weight inference stacks across 5 zero-asset 3D cinema scenes — prioritizing visual realism, hard-gate conformance, smooth playback, delivery speed, and cost/energy efficiency.
           </p>
         </div>
         <button className="btn primary" onClick={() => onOpenArena(task)}>
@@ -330,9 +330,29 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
                 {rows.map((r, idx) => {
                   const score = r.score ?? 0;
                   const sHuman = r.score_human ?? 0;
+                  const sCraft = r.score_craft ?? 0;
+                  const sTuring = r.score_turing ?? 0;
                   const sGate = r.score_gate ?? 0;
                   const sPerf = r.score_perf ?? 0;
-                  const sSpeedOrch = (r.score_speed ?? 0) + (r.score_orch ?? 0);
+                  const sSpeed = r.score_speed ?? 0;
+                  const sEff = r.score_efficiency ?? 0;
+                  const sSpeedEff = sSpeed + sEff;
+                  const craftLabel =
+                    r.craft_source === "judge"
+                      ? "Visual Craft (judge prior)"
+                      : r.craft_source === "blended"
+                        ? "Visual Craft (blended judge + human)"
+                        : r.craft_source === "human"
+                          ? "Visual Craft (human votes)"
+                          : "Visual Craft";
+                  const scoreTip = [
+                    "scoring v2.2",
+                    `${craftLabel} ${sCraft.toLocaleString()}/3,000`,
+                    `Turing ${sTuring.toLocaleString()}/2,500`,
+                    `Gate ${sGate.toLocaleString()}/1,700`,
+                    `Real-Time ${sPerf.toLocaleString()}/800`,
+                    `Speed + Efficiency ${sSpeedEff.toLocaleString()}/2,000 (${sSpeed.toLocaleString()} + ${sEff.toLocaleString()})`,
+                  ].join(" · ");
                   const foolRate = r.fooling_rate ?? 0;
                   const foolN = r.fooling_total ?? r.reality_votes ?? 0;
                   const scDone = r.scenes_completed ?? 0;
@@ -431,15 +451,31 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
                         </div>
                         <div
                           className="score-bar"
-                          title="Human score · Verified rules · Smooth video · Speed & teamwork"
+                          title={scoreTip}
                         >
                           <div className="seg-human" style={{ width: `${(sHuman / 10000) * 100}%` }} />
                           <div className="seg-gate" style={{ width: `${(sGate / 10000) * 100}%` }} />
                           <div className="seg-perf" style={{ width: `${(sPerf / 10000) * 100}%` }} />
-                          {sSpeedOrch > 0 && (
-                            <div className="seg-speed" style={{ width: `${(sSpeedOrch / 10000) * 100}%` }} />
+                          {sSpeedEff > 0 && (
+                            <div className="seg-speed" style={{ width: `${(sSpeedEff / 10000) * 100}%` }} />
                           )}
                         </div>
+                        {!r.is_reality && (sCraft > 0 || sSpeedEff > 0) && (
+                          <div className="muted" style={{ fontSize: 10.5, marginTop: 3 }}>
+                            {[
+                              sCraft > 0
+                                ? r.craft_source === "judge"
+                                  ? `Visual Craft ${sCraft.toLocaleString()} (judge prior)`
+                                  : r.craft_source === "blended"
+                                    ? `Visual Craft ${sCraft.toLocaleString()} (blended)`
+                                    : `Visual Craft ${sCraft.toLocaleString()}`
+                                : "",
+                              sSpeedEff > 0 ? `Speed + Eff ${sSpeedEff.toLocaleString()}` : "",
+                            ]
+                              .filter(Boolean)
+                              .join(" · ")}
+                          </div>
+                        )}
                       </td>
 
                       {hasAnyJudge && (
@@ -477,6 +513,17 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
                                 const tipParts = [sceneFriendlyName(sc.id)];
                                 if (sc.completed) {
                                   tipParts.push(`${sc.score.toLocaleString()} pts`);
+                                  if ((sc.score_craft ?? 0) > 0) {
+                                    const srcNote =
+                                      sc.craft_source === "judge"
+                                        ? " (judge prior)"
+                                        : sc.craft_source === "blended"
+                                          ? " (blended)"
+                                          : "";
+                                    tipParts.push(`Craft ${sc.score_craft!.toLocaleString()}${srcNote}`);
+                                  }
+                                  const scSpeedEff = (sc.score_speed ?? 0) + (sc.score_efficiency ?? 0);
+                                  if (scSpeedEff > 0) tipParts.push(`Speed+Eff ${scSpeedEff.toLocaleString()}`);
                                   if ((sc.judge_score ?? 0) > 0) tipParts.push(`Rubric ${sc.judge_score!.toFixed(1)}/100`);
                                   if (sc.avg_fps) tipParts.push(`${Math.round(sc.avg_fps)} fps`);
                                   if (sc.wall_s) tipParts.push(formatMinutes(sc.wall_s));
@@ -540,6 +587,17 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
                                 const tipParts = [sceneFriendlyName(sc.id)];
                                 if (sc.completed) {
                                   tipParts.push(`${sc.score.toLocaleString()} pts`);
+                                  if (!r.is_reality && (sc.score_craft ?? 0) > 0) {
+                                    const srcNote =
+                                      sc.craft_source === "judge"
+                                        ? " (judge prior)"
+                                        : sc.craft_source === "blended"
+                                          ? " (blended)"
+                                          : "";
+                                    tipParts.push(`Craft ${sc.score_craft!.toLocaleString()}${srcNote}`);
+                                  }
+                                  const scSpeedEff = (sc.score_speed ?? 0) + (sc.score_efficiency ?? 0);
+                                  if (!r.is_reality && scSpeedEff > 0) tipParts.push(`Speed+Eff ${scSpeedEff.toLocaleString()}`);
                                   if ((sc.judge_score ?? 0) > 0) tipParts.push(`Rubric ${sc.judge_score!.toFixed(1)}/100`);
                                   if (sc.avg_fps) tipParts.push(`${Math.round(sc.avg_fps)} fps`);
                                   if (sc.wall_s) tipParts.push(formatMinutes(sc.wall_s));
