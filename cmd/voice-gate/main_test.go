@@ -25,8 +25,10 @@ func TestCLIFailsClosedOnMissingWSAndWritesSignedFailingReceipt(t *testing.T) {
 	code := runCLI([]string{
 		"--corpus", corpusPath,
 		"--expected-corpus-sha", sha,
-		"--alex-sha", "0dadb0c2",
-		"--model-id", "test-model",
+		"--alex-sha", "a6779ac3b768b14baf296b809be38450b821c06e",
+		"--model-id", "Qwen/Qwen4-35B-A3B",
+		"--tts-endpoint", "http://127.0.0.1:8000/v1/audio/speech",
+		"--stt-endpoint", "http://127.0.0.1:8001/v1/audio/transcriptions",
 		"--receipt-out", receiptOut,
 	})
 	if code != 1 {
@@ -38,5 +40,14 @@ func TestCLIFailsClosedOnMissingWSAndWritesSignedFailingReceipt(t *testing.T) {
 	}
 	if err := voicegate.VerifyReceipt(raw); err != nil {
 		t.Fatalf("written failing receipt failed signature verification: %v", err)
+	}
+}
+
+func TestCLIRejectsReducedTrialFlags(t *testing.T) {
+	if code := runCLI([]string{"--echo-trials", "1", "--barge-in-trials", "20"}); code != 1 {
+		t.Fatalf("expected exit code 1 when --echo-trials < 20, got %d", code)
+	}
+	if code := runCLI([]string{"--echo-trials", "20", "--barge-in-trials", "5"}); code != 1 {
+		t.Fatalf("expected exit code 1 when --barge-in-trials < 20, got %d", code)
 	}
 }

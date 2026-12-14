@@ -1,6 +1,7 @@
 package voicegate
 
 import (
+	"os"
 	"testing"
 )
 
@@ -19,6 +20,8 @@ func TestValidateSpokenTextCatchesAllForbiddenPatterns(t *testing.T) {
 		{"blz", "Blz, já anotei sua cidade.", PurityOptions{}, "whatsapp_abbrev:blz"},
 		{"msg", "Vou mandar uma msg depois.", PurityOptions{}, "whatsapp_abbrev:msg"},
 		{"qnt", "Me diga qnt anos tem o dependente.", PurityOptions{}, "whatsapp_abbrev:qnt"},
+		{"qqlr", "Pode mandar qqlr dúvida por aqui.", PurityOptions{}, "whatsapp_abbrev:qqlr"},
+		{"qql", "Em qql horário podemos falar.", PurityOptions{}, "whatsapp_abbrev:qql"},
 		{"vlw", "Vlw por aguardar.", PurityOptions{}, "whatsapp_abbrev:vlw"},
 		{"obg", "Obg por confirmar.", PurityOptions{}, "whatsapp_abbrev:obg"},
 		{"hj", "O valor confirmado hj é de trezentos reais.", PurityOptions{}, "whatsapp_abbrev:hj"},
@@ -30,6 +33,7 @@ func TestValidateSpokenTextCatchesAllForbiddenPatterns(t *testing.T) {
 		{"single asterisk bold", "Fica por *duzentos reais* por mês.", PurityOptions{}, "markdown:single_asterisk_bold"},
 		{"double asterisk bold", "A opção **Nosso Plano** inclui consultas.", PurityOptions{}, "markdown:double_asterisk_bold"},
 		{"underscore italic", "A _carência de parto_ é de trezentos dias.", PurityOptions{}, "markdown:underscore_italic"},
+		{"strikethrough", "O valor antigo ~~old~~ foi atualizado.", PurityOptions{}, "markdown:strikethrough"},
 		{"inline code", "A opção com `coparticipação` custa menos.", PurityOptions{}, "markdown:inline_code"},
 		{"code fence", "Veja o código:\n```go\nfmt.Println(1)\n```", PurityOptions{}, "markdown:code_fence"},
 		{"heading", "# Opções disponíveis\nPlano em enfermaria.", PurityOptions{}, "markdown:heading"},
@@ -39,16 +43,24 @@ func TestValidateSpokenTextCatchesAllForbiddenPatterns(t *testing.T) {
 		{"https url", "Acesse https://example.invalid/rede para ver.", PurityOptions{}, "url:https"},
 		{"http url", "Acesse http://example.invalid/simulacao agora.", PurityOptions{}, "url:http"},
 		{"www url", "Veja em www.example.invalid/planos.", PurityOptions{}, "url:www"},
+		{"bare domain path", "Check example.org/help for more details.", PurityOptions{}, "url:bare_domain"},
+		{"code function call", "You can call print(123) in Python.", PurityOptions{}, "code:function_call"},
 		{"tool_call tag", `<tool_call>{"name":"cotar"}</tool_call>`, PurityOptions{}, "markup:tool_call"},
 		{"xml function tag", `<function=consultar_rede>Recife</function> Um instante.`, PurityOptions{}, "markup:xml_function_tag"},
 		{"html tag", `<div>Plano individual</div>`, PurityOptions{}, "markup:html_xml_tag"},
+		{"generic xml tag", `O valor ficou <price>dez</price> hoje.`, PurityOptions{}, "markup:html_xml_tag"},
 		{"raw json object", `{"intent":"present_quote","monthly":"250"}`, PurityOptions{}, "json:object"},
+		{"raw json array", `Items are ["one","two"] right now.`, PurityOptions{}, "json:array"},
 		{"speech brief leak", `SpeechBrief: {"facts":["urgência"]}`, PurityOptions{}, "internal_leak:speech_brief"},
 		{"emoji smile", "Só um instante que já continuo 😊", PurityOptions{}, "emoji:present"},
 		{"emoji check", "Hospital confirmado ✅", PurityOptions{}, "emoji:present"},
 		{"emoji pray", "Sinto muito pela sua perda 🙏", PurityOptions{}, "emoji:present"},
-		{"raw currency", "A mensalidade é de R$ 250,50 por mês.", PurityOptions{ForbidRawCurrency: true}, "raw_currency:brl"},
+		{"raw currency brl", "A mensalidade é de R$ 250,50 por mês.", PurityOptions{ForbidRawCurrency: true}, "raw_currency:brl"},
+		{"raw currency usd", "The monthly fee is $25 per month.", PurityOptions{ForbidRawCurrency: true}, "raw_currency:symbol"},
+		{"raw currency digits reais", "A mensalidade fica 250 reais por mês.", PurityOptions{ForbidRawCurrency: true}, "raw_currency:digits_word"},
 		{"repeated intro turn>0", "Olá! Sou a Eugênia, da Hapvida. O valor é trezentos reais.", PurityOptions{TurnIndex: 2, ForbidRepeatedTurn0Intro: true}, "repeated_turn0_intro"},
+		{"repeated intro without article", "Sou Eugênia da Hapvida. Posso confirmar o valor agora.", PurityOptions{TurnIndex: 2, ForbidRepeatedTurn0Intro: true}, "repeated_turn0_intro"},
+		{"repeated intro en alex", "I am Alex and I can help with that.", PurityOptions{TurnIndex: 1, ForbidRepeatedTurn0Intro: true}, "repeated_turn0_intro"},
 	}
 
 	for _, tc := range cases {
@@ -83,7 +95,9 @@ func TestValidateSpokenTextZeroFalsePositivesOnCleanProse(t *testing.T) {
 		{"Obrigada pela paciência, a mensalidade fica em duzentos e cinquenta reais e cinquenta centavos por mês.", PurityOptions{TurnIndex: 2, ForbidRepeatedTurn0Intro: true, ForbidRawCurrency: true}},
 		{"Quantos anos tem o recém-nascido e ter uma condição pré-existente não impede você.", PurityOptions{TurnIndex: 3, ForbidRepeatedTurn0Intro: true, ForbidRawCurrency: true}},
 		{"Temperatura de -3,5 °C em São Paulo, protocolo #123 e nota >5.", PurityOptions{TurnIndex: 1, ForbidRawCurrency: true}},
-		{"Sure, I checked the repository and all unit tests are passing cleanly.", PurityOptions{TurnIndex: 1}},
+		{"The backup drive has 1 TB of storage and a second 2 tb disk for archives.", PurityOptions{TurnIndex: 1, ForbidRepeatedTurn0Intro: true, ForbidRawCurrency: true}},
+		{"O servidor tem disco SSD TB livre para gravações.", PurityOptions{TurnIndex: 1, ForbidRepeatedTurn0Intro: true, ForbidRawCurrency: true}},
+		{"Sure, I checked the repository and all unit tests are passing cleanly.", PurityOptions{TurnIndex: 1, ForbidRepeatedTurn0Intro: true, ForbidRawCurrency: true}},
 	}
 
 	for i, tc := range clean {
@@ -93,14 +107,53 @@ func TestValidateSpokenTextZeroFalsePositivesOnCleanProse(t *testing.T) {
 	}
 }
 
+func TestBilingualExtraPromptsEnforceCurrencyAndIntroChecks(t *testing.T) {
+	path, sha := writeSyntheticCorpus(t, 40, 40, 40)
+	corpus, err := LoadCorpus(path, sha)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prompts := BuildBilingualLivePrompts(corpus)
+	if len(prompts) != 64 {
+		t.Fatalf("expected 64 prompts, got %d", len(prompts))
+	}
+	extras := prompts[40:]
+	for _, p := range extras {
+		if !p.ForbidRawCurrency {
+			t.Fatalf("extra prompt %s omitted ForbidRawCurrency", p.ID)
+		}
+		if p.TurnIndex > 0 && !p.ForbidRepeatedTurn0Intro {
+			t.Fatalf("extra prompt %s (turn=%d) omitted ForbidRepeatedTurn0Intro", p.ID, p.TurnIndex)
+		}
+	}
+}
+
 func TestEvaluateOfflineGuard(t *testing.T) {
-	path, sha := writeSyntheticCorpus(t, 5, 10, 10)
+	path, sha := writeSyntheticCorpus(t, 5, 40, 40)
 	corpus, err := LoadCorpus(path, sha)
 	if err != nil {
 		t.Fatal(err)
 	}
 	res := EvaluateOfflineGuard(corpus)
-	if !res.Passed || res.NegativesCaught != 10 || res.PositivesClean != 10 {
-		t.Fatalf("expected offline guard pass 10/10 & 10/10, got %+v", res)
+	if !res.Passed || res.NegativesCaught != 40 || res.PositivesClean != 40 {
+		t.Fatalf("expected offline guard pass 40/40 & 40/40, got %+v", res)
+	}
+}
+
+func TestPinnedEugeniaCorpusOfflineGuardIfPresent(t *testing.T) {
+	const pinnedPath = "/var/tmp/eugenia-gv1-ptbr-spoken-corpus.jsonl"
+	if _, err := os.Stat(pinnedPath); err != nil {
+		t.Skip("pinned Eugenia corpus not present on this host")
+	}
+	corpus, err := LoadCorpus(pinnedPath, ExpectedCorpusSHA256)
+	if err != nil {
+		t.Fatalf("failed loading pinned Eugenia corpus: %v", err)
+	}
+	if !corpus.MatchesPinnedHash {
+		t.Fatal("expected MatchesPinnedHash=true for pinned Eugenia corpus")
+	}
+	res := EvaluateOfflineGuard(corpus)
+	if !res.Passed || res.NegativesCaught != 40 || res.PositivesClean != 40 {
+		t.Fatalf("pinned Eugenia offline guard failed: %+v", res)
 	}
 }

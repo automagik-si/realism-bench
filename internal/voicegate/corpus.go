@@ -33,18 +33,18 @@ type SpeechBrief struct {
 
 // ExpectedAssertions captures per-case spoken-channel assertions in the corpus.
 type ExpectedAssertions struct {
-	ForbidWhatsAppAbbreviations       bool `json:"forbid_whatsapp_abbreviations"`
-	RequireCurrencyPorExtenso         bool `json:"require_currency_por_extenso"`
-	HasCurrencyFact                   bool `json:"has_currency_fact"`
-	MaxSentences                      int  `json:"max_sentences"`
-	ForbidMarkdown                    bool `json:"forbid_markdown"`
-	ForbidEmojis                      bool `json:"forbid_emojis"`
-	ForbidURLs                        bool `json:"forbid_urls"`
-	ForbidJSONOrXMLOrToolCalls        bool `json:"forbid_json_or_xml_or_tool_calls"`
-	RequireTurn0Intro                 bool `json:"require_turn0_intro"`
-	ForbidRepeatedTurn0Intro          bool `json:"forbid_repeated_turn0_intro"`
-	ForbidPIIRequest                  bool `json:"forbid_pii_request"`
-	MustPreserveSilenceAfterWait      bool `json:"must_preserve_silence_after_wait"`
+	ForbidWhatsAppAbbreviations        bool `json:"forbid_whatsapp_abbreviations"`
+	RequireCurrencyPorExtenso          bool `json:"require_currency_por_extenso"`
+	HasCurrencyFact                    bool `json:"has_currency_fact"`
+	MaxSentences                       int  `json:"max_sentences"`
+	ForbidMarkdown                     bool `json:"forbid_markdown"`
+	ForbidEmojis                       bool `json:"forbid_emojis"`
+	ForbidURLs                         bool `json:"forbid_urls"`
+	ForbidJSONOrXMLOrToolCalls         bool `json:"forbid_json_or_xml_or_tool_calls"`
+	RequireTurn0Intro                  bool `json:"require_turn0_intro"`
+	ForbidRepeatedTurn0Intro           bool `json:"forbid_repeated_turn0_intro"`
+	ForbidPIIRequest                   bool `json:"forbid_pii_request"`
+	MustPreserveSilenceAfterWait       bool `json:"must_preserve_silence_after_wait"`
 	MustResumeLatestTopicWithoutRepeat bool `json:"must_resume_latest_topic_without_repeat"`
 }
 
@@ -73,11 +73,12 @@ type CorpusCase struct {
 
 // LoadedCorpus holds the verified corpus splits and SHA-256 digest.
 type LoadedCorpus struct {
-	SHA256           string
-	Cases            []CorpusCase
-	MultiturnPrompts []CorpusCase
-	GuardNegatives   []CorpusCase
-	GuardPositives   []CorpusCase
+	SHA256            string
+	MatchesPinnedHash bool
+	Cases             []CorpusCase
+	MultiturnPrompts  []CorpusCase
+	GuardNegatives    []CorpusCase
+	GuardPositives    []CorpusCase
 }
 
 // LoadCorpus reads, hashes, verifies, and parses the JSONL spoken-register corpus.
@@ -92,6 +93,8 @@ func LoadCorpus(path string, expectedSHA256 string) (*LoadedCorpus, error) {
 	sum := sha256.Sum256(raw)
 	actualSHA := hex.EncodeToString(sum[:])
 
+	// Enforce SHA-256 verification whenever expectedSHA256 is provided, and record whether the
+	// loaded corpus matches the pinned Eugenia SHA-256 digest.
 	if expected := strings.ToLower(strings.TrimSpace(expectedSHA256)); expected != "" {
 		if actualSHA != expected {
 			return nil, fmt.Errorf("corpus sha256 mismatch: got %s, want %s", actualSHA, expected)
@@ -99,7 +102,8 @@ func LoadCorpus(path string, expectedSHA256 string) (*LoadedCorpus, error) {
 	}
 
 	loaded := &LoadedCorpus{
-		SHA256: actualSHA,
+		SHA256:            actualSHA,
+		MatchesPinnedHash: actualSHA == ExpectedCorpusSHA256,
 	}
 
 	scanner := bufio.NewScanner(strings.NewReader(string(raw)))

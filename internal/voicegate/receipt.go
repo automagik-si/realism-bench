@@ -1,15 +1,19 @@
 package voicegate
 
 import (
+	"bytes"
+	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"net"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 )
@@ -87,30 +91,33 @@ type PurityViolationCounts struct {
 
 // GV1SuiteResult records G-V1 Modality Purity results.
 type GV1SuiteResult struct {
-	Passed                   bool                  `json:"passed"`
-	Executed                 bool                  `json:"executed"`
-	CorpusSHA256Verified     bool                  `json:"corpus_sha256_verified"`
-	OfflineNegativesRatio    string                `json:"offline_negatives_ratio"`
-	OfflinePositivesRatio    string                `json:"offline_positives_ratio"`
-	OfflineGuardPassed       bool                  `json:"offline_guard_passed"`
-	LivePromptsTarget        int                   `json:"live_prompts_target"`
-	LivePromptsExecuted      int                   `json:"live_prompts_executed"`
-	TTSDispatchesInspected   int                   `json:"tts_dispatches_inspected"`
-	LiveViolationCounts      PurityViolationCounts `json:"live_violation_counts"`
-	Failures                 []string              `json:"failures,omitempty"`
+	Passed                 bool                  `json:"passed"`
+	Executed               bool                  `json:"executed"`
+	CorpusSHA256Verified   bool                  `json:"corpus_sha256_verified"`
+	OfflineNegativesRatio  string                `json:"offline_negatives_ratio"`
+	OfflinePositivesRatio  string                `json:"offline_positives_ratio"`
+	OfflineGuardPassed     bool                  `json:"offline_guard_passed"`
+	LivePromptsTarget      int                   `json:"live_prompts_target"`
+	LivePromptsExecuted    int                   `json:"live_prompts_executed"`
+	TTSDispatchesInspected int                   `json:"tts_dispatches_inspected"`
+	LiveViolationCounts    PurityViolationCounts `json:"live_violation_counts"`
+	Failures               []string              `json:"failures,omitempty"`
 }
 
 // BargeInCellResult records pass/total and latency stats for one (locale, SNR) cell.
 type BargeInCellResult struct {
-	Locale          string  `json:"locale"`
-	SNRdB           int     `json:"snr_db"`
-	PassedUnder300  int     `json:"passed_under_300ms"`
-	Total           int     `json:"total"`
-	Ratio           string  `json:"ratio"`
-	P50StopMs       float64 `json:"p50_stop_ms"`
-	P95StopMs       float64 `json:"p95_stop_ms"`
-	MaxStopMs       float64 `json:"max_stop_ms"`
-	Passed          bool    `json:"passed"`
+	Locale            string  `json:"locale"`
+	SNRdB             int     `json:"snr_db"`
+	PassedUnder300    int     `json:"passed_under_300ms"`
+	Measured          int     `json:"measured"`
+	LatencyMisses     int     `json:"latency_misses"`
+	IntegrityFailures int     `json:"integrity_failures"`
+	Total             int     `json:"total"`
+	Ratio             string  `json:"ratio"`
+	P50StopMs         float64 `json:"p50_stop_ms"`
+	P95StopMs         float64 `json:"p95_stop_ms"`
+	MaxStopMs         float64 `json:"max_stop_ms"`
+	Passed            bool    `json:"passed"`
 }
 
 // GV2SuiteResult records G-V2 Full-Duplex Barge-In & 0 Self-Echo results.
@@ -120,6 +127,7 @@ type GV2SuiteResult struct {
 	EchoOnlyFalseTriggers             int                          `json:"echo_only_false_triggers"`
 	EchoOnlyTotal                     int                          `json:"echo_only_total"`
 	EchoOnlyRatio                     string                       `json:"echo_only_ratio"`
+	PositiveMicSpeechVerified         bool                         `json:"positive_mic_speech_verified"`
 	NearEndCells                      map[string]BargeInCellResult `json:"near_end_cells"`
 	DelegatedBrainSurvivedOnBargeIn   bool                         `json:"delegated_brain_survived_on_barge_in"`
 	DelegatedBrainCancelledOnStopWork bool                         `json:"delegated_brain_cancelled_on_stop_work"`
@@ -128,34 +136,38 @@ type GV2SuiteResult struct {
 
 // GV3SuiteResult records G-V3 Brain<->Mouth Separation & E2E Latency results.
 type GV3SuiteResult struct {
-	Passed                              bool     `json:"passed"`
-	Executed                            bool     `json:"executed"`
-	SmallTalkTurns                      int      `json:"small_talk_turns"`
-	SmallTalkBrainCalls                 int      `json:"small_talk_brain_calls"`
-	SmallTalkWorkspaceTools             int      `json:"small_talk_workspace_tools"`
-	SmallTalkWarmP95TTFAMs              float64  `json:"small_talk_warm_p95_ttfa_ms"`
-	DeepToolTurns                       int      `json:"deep_tool_turns"`
-	DeepToolAckMaxTTFAMs                float64  `json:"deep_tool_ack_max_ttfa_ms"`
-	DeepToolBrainAdmittedCount          int      `json:"deep_tool_brain_admitted_count"`
-	DeepToolSummariesExactOne           int      `json:"deep_tool_summaries_exact_one"`
-	DeepToolLostOrDupOrStaleSummaries   int      `json:"deep_tool_lost_or_dup_or_stale_summaries"`
-	Failures                            []string `json:"failures,omitempty"`
+	Passed                            bool     `json:"passed"`
+	Executed                          bool     `json:"executed"`
+	SmallTalkTurns                    int      `json:"small_talk_turns"`
+	SmallTalkBrainCalls               int      `json:"small_talk_brain_calls"`
+	SmallTalkWorkspaceTools           int      `json:"small_talk_workspace_tools"`
+	SmallTalkWarmP95TTFAMs            float64  `json:"small_talk_warm_p95_ttfa_ms"`
+	DeepToolTurns                     int      `json:"deep_tool_turns"`
+	DeepToolAckMaxTTFAMs              float64  `json:"deep_tool_ack_max_ttfa_ms"`
+	DeepToolBrainAdmittedCount        int      `json:"deep_tool_brain_admitted_count"`
+	DeepToolSummariesExactOne         int      `json:"deep_tool_summaries_exact_one"`
+	DeepToolLostOrDupOrStaleSummaries int      `json:"deep_tool_lost_or_dup_or_stale_summaries"`
+	SupersessionVerified              bool     `json:"supersession_verified"`
+	DuplicateUtteranceRejected        bool     `json:"duplicate_utterance_rejected"`
+	Failures                          []string `json:"failures,omitempty"`
 }
 
 // GV4SuiteResult records G-V4 Audio Continuity results.
 type GV4SuiteResult struct {
-	Passed                   bool     `json:"passed"`
-	Executed                 bool     `json:"executed"`
-	NegotiatedSampleRateHz   int      `json:"negotiated_sample_rate_hz"`
-	TotalAudioFramesVerified int      `json:"total_audio_frames_verified"`
-	TTSDispatchCount         int      `json:"tts_dispatch_count"`
-	TTSCompleteCount         int      `json:"tts_complete_count"`
-	SampleRateMismatches     int      `json:"sample_rate_mismatches"`
-	TruncatedMarkedCompleted int      `json:"truncated_marked_completed"`
-	MidWordVADClips          int      `json:"mid_word_vad_clips"`
-	MuteUnmuteCycles         int      `json:"mute_unmute_cycles"`
-	MuteUnmuteDeadlocks      int      `json:"mute_unmute_deadlocks"`
-	Failures                 []string `json:"failures,omitempty"`
+	Passed                      bool     `json:"passed"`
+	Executed                    bool     `json:"executed"`
+	NegotiatedSampleRateHz      int      `json:"negotiated_sample_rate_hz"`
+	TotalAudioFramesVerified    int      `json:"total_audio_frames_verified"`
+	TTSDispatchCount            int      `json:"tts_dispatch_count"`
+	TTSCompleteCount            int      `json:"tts_complete_count"`
+	SampleRateMismatches        int      `json:"sample_rate_mismatches"`
+	TruncatedMarkedCompleted    int      `json:"truncated_marked_completed"`
+	MidWordVADClips             int      `json:"mid_word_vad_clips"`
+	MuteUnmuteCycles            int      `json:"mute_unmute_cycles"`
+	MuteUnmuteDeadlocks         int      `json:"mute_unmute_deadlocks"`
+	PostMuteMicRecoveryVerified bool     `json:"post_mute_mic_recovery_verified"`
+	WordBoundaryVADVerified     bool     `json:"word_boundary_vad_verified"`
+	Failures                    []string `json:"failures,omitempty"`
 }
 
 // GV5SuiteResult records G-V5 Signed Receipt self-verification status.
@@ -164,6 +176,7 @@ type GV5SuiteResult struct {
 	Executed          bool     `json:"executed"`
 	CanonicalSigned   bool     `json:"canonical_signed"`
 	SignatureVerified bool     `json:"signature_verified"`
+	KeyedHMACVerified bool     `json:"keyed_hmac_verified,omitempty"`
 	Failures          []string `json:"failures,omitempty"`
 }
 
@@ -184,7 +197,7 @@ type Receipt struct {
 	CorpusSHA256        string         `json:"corpus_sha256"`
 	ModelID             string         `json:"model_id"`
 	TTSEndpointRedacted string         `json:"tts_endpoint_redacted"`
-	STTEndpointRedacted string         `json:"stt_endpoint_redacted,omitempty"`
+	STTEndpointRedacted string         `json:"stt_endpoint_redacted"`
 	WSEndpointRedacted  string         `json:"ws_endpoint_redacted"`
 	LiveExecution       bool           `json:"live_execution"`
 	Blocker             string         `json:"blocker,omitempty"`
@@ -192,21 +205,46 @@ type Receipt struct {
 	LatencyMs           LatencySummary `json:"latency_ms"`
 	OverallPass         bool           `json:"overall_pass"`
 	ReceiptSHA256       string         `json:"receipt_sha256"`
+	ReceiptHMACSHA256   string         `json:"receipt_hmac_sha256,omitempty"`
 }
 
-// RedactEndpoint redacts any URL to safe `scheme://host-class/path` form with zero secrets,
-// credentials, query params, private IPs, Tailscale IPs, or private hostnames.
+var (
+	allowedEndpointPaths = map[string]bool{
+		"/":                        true,
+		"/v1/live":                 true,
+		"/v1/audio/speech":         true,
+		"/v1/audio/transcriptions": true,
+		"/v1/chat/completions":     true,
+	}
+	reHex40           = regexp.MustCompile(`^[0-9a-fA-F]{40}$`)
+	reHex64           = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
+	reSafeRedactIP    = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b`)
+	reSafeRedactIPv6  = regexp.MustCompile(`\[[0-9a-fA-F:]+\](?::\d{1,5})?`)
+	reSafeRedactURL   = regexp.MustCompile(`(?i)\b(?:https?|wss?)://[^\s"']+`)
+	reSafeRedactAuth  = regexp.MustCompile(`(?i)\b(?:bearer\s+\S+|(?:api[_-]?key|token|secret|password)\s*[:=]\s*\S+)`)
+	reSafeRedactEmail = regexp.MustCompile(`(?i)\b[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}\b`)
+	reSafeRedactQuote = regexp.MustCompile(`"[^"]*"`)
+)
+
+// RedactEndpoint redacts any URL to safe `scheme://host-class/allowlisted-path` form with zero
+// secrets, credentials, query params, private IPs, Tailscale IPs, private hostnames, or custom paths.
 func RedactEndpoint(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return "unconfigured"
 	}
 	u, err := url.Parse(trimmed)
-	if err != nil || u.Scheme == "" {
+	if err != nil || u.Scheme == "" || u.Host == "" {
 		return "invalid-endpoint"
 	}
 	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" && scheme != "ws" && scheme != "wss" {
+		return "invalid-endpoint"
+	}
 	host := strings.ToLower(u.Hostname())
+	if host == "" {
+		return "invalid-endpoint"
+	}
 	hostClass := "redacted-host"
 	if host == "localhost" || host == "127.0.0.1" || host == "::1" {
 		hostClass = "loopback"
@@ -221,71 +259,298 @@ func RedactEndpoint(raw string) string {
 	if cleanPath == "" {
 		cleanPath = "/"
 	}
+	if !allowedEndpointPaths[cleanPath] {
+		cleanPath = "/redacted-path"
+	}
 	return fmt.Sprintf("%s://%s%s", scheme, hostClass, cleanPath)
 }
 
-// SignReceipt computes the deterministic canonical payload digest (`receipt_sha256`), populates
-// G-V5 status, computes `overall_pass`, and returns canonical pretty-printed JSON bytes.
+// IsValidGitSHA40 validates that sha is a full 40-hex-character git commit SHA (not short or all-zero).
+func IsValidGitSHA40(sha string) bool {
+	s := strings.TrimSpace(sha)
+	if !reHex40.MatchString(s) {
+		return false
+	}
+	// Reject degenerate all-zero / all-same placeholder SHAs.
+	allSame := true
+	first := strings.ToLower(s[:1])[0]
+	for i := 1; i < len(s); i++ {
+		if strings.ToLower(s[i : i+1])[0] != first {
+			allSame = false
+			break
+		}
+	}
+	return !allSame
+}
+
+// IsValidModelID validates that modelID is a non-trivial model identifier.
+func IsValidModelID(modelID string) bool {
+	s := strings.TrimSpace(modelID)
+	if len(s) < 3 || len(s) > 128 {
+		return false
+	}
+	switch strings.ToLower(s) {
+	case "unknown", "unconfigured", "none", "null", "n/a", "placeholder":
+		return false
+	}
+	for _, r := range s {
+		if r <= 0x20 || r > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
+// IsValidRedactedEndpoint verifies a redacted endpoint is configured (not unconfigured/invalid)
+// and matches one of the allowed schemes.
+func IsValidRedactedEndpoint(redacted string, allowedSchemes ...string) bool {
+	s := strings.TrimSpace(redacted)
+	if s == "" || s == "unconfigured" || s == "invalid-endpoint" {
+		return false
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return false
+	}
+	schemeOK := false
+	for _, want := range allowedSchemes {
+		if u.Scheme == want {
+			schemeOK = true
+			break
+		}
+	}
+	if !schemeOK {
+		return false
+	}
+	switch u.Host {
+	case "loopback", "redacted-ip", "redacted-host":
+		return true
+	default:
+		return false
+	}
+}
+
+// SanitizeReceiptText strips raw dial addresses, private IPs, unredacted URLs, secrets, emails,
+// and quoted spoken excerpts so sensitive values can never leak into serialized receipts.
+func SanitizeReceiptText(s string) string {
+	out := strings.TrimSpace(s)
+	if out == "" {
+		return ""
+	}
+	out = strings.ReplaceAll(out, "\r", " ")
+	out = strings.ReplaceAll(out, "\n", " ")
+	out = reSafeRedactAuth.ReplaceAllString(out, "[redacted-secret]")
+	out = reSafeRedactEmail.ReplaceAllString(out, "[redacted-email]")
+	out = reSafeRedactURL.ReplaceAllStringFunc(out, func(m string) string {
+		// Keep already-redacted canonical endpoint placeholders; redact everything else.
+		if IsValidRedactedEndpoint(m, "http", "https", "ws", "wss") {
+			return m
+		}
+		return RedactEndpoint(m)
+	})
+	out = reSafeRedactIPv6.ReplaceAllString(out, "[redacted-ip]")
+	out = reSafeRedactIP.ReplaceAllString(out, "[redacted-ip]")
+	out = reSafeRedactQuote.ReplaceAllString(out, "[redacted-text]")
+
+	// Restrict to printable ASCII and collapse excessive whitespace.
+	var b strings.Builder
+	b.Grow(len(out))
+	prevSpace := false
+	for _, r := range out {
+		if r < 0x20 || r > 0x7e {
+			continue
+		}
+		if r == ' ' {
+			if prevSpace {
+				continue
+			}
+			prevSpace = true
+		} else {
+			prevSpace = false
+		}
+		b.WriteRune(r)
+		if b.Len() >= 180 {
+			break
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func sanitizeFailureSlice(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(in))
+	seen := make(map[string]struct{}, len(in))
+	for _, item := range in {
+		clean := SanitizeReceiptText(item)
+		if clean == "" {
+			continue
+		}
+		if _, dup := seen[clean]; dup {
+			continue
+		}
+		seen[clean] = struct{}{}
+		out = append(out, clean)
+	}
+	return out
+}
+
+func appendUniqueFailure(dst *[]string, msg string) {
+	clean := SanitizeReceiptText(msg)
+	if clean == "" {
+		return
+	}
+	for _, existing := range *dst {
+		if existing == clean {
+			return
+		}
+	}
+	*dst = append(*dst, clean)
+}
+
+func validateReceiptProvenance(r *Receipt) []string {
+	var errs []string
+	if !IsValidGitSHA40(r.AlexGitSHA) {
+		errs = append(errs, "invalid_alex_git_sha:require_40_hex")
+	}
+	if strings.ToLower(strings.TrimSpace(r.CorpusSHA256)) != ExpectedCorpusSHA256 {
+		errs = append(errs, "corpus_sha256_not_pinned")
+	}
+	if !IsValidModelID(r.ModelID) {
+		errs = append(errs, "invalid_model_id")
+	}
+	if !IsValidRedactedEndpoint(r.TTSEndpointRedacted, "http", "https") {
+		errs = append(errs, "invalid_tts_endpoint")
+	}
+	if !IsValidRedactedEndpoint(r.STTEndpointRedacted, "http", "https") {
+		errs = append(errs, "invalid_stt_endpoint")
+	}
+	if !IsValidRedactedEndpoint(r.WSEndpointRedacted, "ws", "wss") {
+		errs = append(errs, "invalid_ws_endpoint")
+	}
+	if !r.LiveExecution {
+		errs = append(errs, "live_execution_incomplete")
+	}
+	if !(r.Suites.GV1.Executed && r.Suites.GV2.Executed && r.Suites.GV3.Executed && r.Suites.GV4.Executed) {
+		errs = append(errs, "incomplete_suite_execution")
+	}
+	return errs
+}
+
+// SignReceipt computes the deterministic canonical payload digest (`receipt_sha256`), validates
+// provenance without overwriting pre-existing G-V5 failures, sanitizes all free-form fields,
+// computes `overall_pass`, and returns canonical pretty-printed JSON bytes.
 func SignReceipt(r *Receipt) ([]byte, error) {
+	return SignReceiptWithKey(r, nil)
+}
+
+// SignReceiptWithKey signs a receipt with canonical `receipt_sha256` and, when hmacKey is
+// non-empty, additionally binds an authenticated `receipt_hmac_sha256`.
+func SignReceiptWithKey(r *Receipt, hmacKey []byte) ([]byte, error) {
 	if r == nil {
 		return nil, fmt.Errorf("receipt is nil")
 	}
 	r.Schema = ReceiptSchemaVersion
+	r.Blocker = SanitizeReceiptText(r.Blocker)
+	r.Suites.GV1.Failures = sanitizeFailureSlice(r.Suites.GV1.Failures)
+	r.Suites.GV2.Failures = sanitizeFailureSlice(r.Suites.GV2.Failures)
+	r.Suites.GV3.Failures = sanitizeFailureSlice(r.Suites.GV3.Failures)
+	r.Suites.GV4.Failures = sanitizeFailureSlice(r.Suites.GV4.Failures)
+	r.Suites.GV5.Failures = sanitizeFailureSlice(r.Suites.GV5.Failures)
+
+	// Never overwrite a pre-existing explicit G-V5 failure state.
+	if r.Suites.GV5.Executed && !r.Suites.GV5.Passed && len(r.Suites.GV5.Failures) == 0 {
+		appendUniqueFailure(&r.Suites.GV5.Failures, "gv5_preexisting_failure")
+	}
+
+	// Enforce live_execution truthfulness: cannot be true unless G-V1..G-V4 all executed.
+	if r.LiveExecution && !(r.Suites.GV1.Executed && r.Suites.GV2.Executed && r.Suites.GV3.Executed && r.Suites.GV4.Executed) {
+		r.LiveExecution = false
+		appendUniqueFailure(&r.Suites.GV5.Failures, "live_execution_claimed_without_all_suites")
+	}
+
+	for _, pe := range validateReceiptProvenance(r) {
+		appendUniqueFailure(&r.Suites.GV5.Failures, pe)
+	}
+
 	r.Suites.GV5.Executed = true
 	r.Suites.GV5.CanonicalSigned = true
 	r.Suites.GV5.SignatureVerified = true
-	r.Suites.GV5.Passed = r.AlexGitSHA != "" &&
-		r.CorpusSHA256 != "" &&
-		r.ModelID != "" &&
-		r.TTSEndpointRedacted != "" &&
-		r.LiveExecution
-
-	if !r.LiveExecution && len(r.Suites.GV5.Failures) == 0 {
-		r.Suites.GV5.Failures = append(r.Suites.GV5.Failures, "live execution did not complete")
-	}
+	r.Suites.GV5.KeyedHMACVerified = len(hmacKey) > 0
+	r.Suites.GV5.Passed = len(r.Suites.GV5.Failures) == 0 && r.LiveExecution
 
 	r.OverallPass = r.LiveExecution &&
+		strings.ToLower(strings.TrimSpace(r.CorpusSHA256)) == ExpectedCorpusSHA256 &&
 		r.Suites.GV1.Executed && r.Suites.GV1.Passed &&
 		r.Suites.GV2.Executed && r.Suites.GV2.Passed &&
 		r.Suites.GV3.Executed && r.Suites.GV3.Passed &&
 		r.Suites.GV4.Executed && r.Suites.GV4.Passed &&
 		r.Suites.GV5.Executed && r.Suites.GV5.Passed
 
-	// Compute SHA-256 over canonical compact JSON with receipt_sha256 cleared.
+	// Compute SHA-256 (and optional HMAC-SHA256) over canonical compact JSON with digest fields cleared.
 	r.ReceiptSHA256 = ""
+	r.ReceiptHMACSHA256 = ""
 	canonicalPayload, err := json.Marshal(r)
 	if err != nil {
 		return nil, fmt.Errorf("marshal canonical receipt payload: %w", err)
 	}
 	sum := sha256.Sum256(canonicalPayload)
 	r.ReceiptSHA256 = hex.EncodeToString(sum[:])
+	if len(hmacKey) > 0 {
+		mac := hmac.New(sha256.New, hmacKey)
+		_, _ = mac.Write(canonicalPayload)
+		r.ReceiptHMACSHA256 = hex.EncodeToString(mac.Sum(nil))
+	}
 
 	out, err := json.MarshalIndent(r, "", "  ")
 	if err != nil {
 		return nil, fmt.Errorf("marshal signed receipt: %w", err)
 	}
 	out = append(out, '\n')
-	if err := VerifyReceipt(out); err != nil {
+	if err := VerifyReceiptWithKey(out, hmacKey); err != nil {
 		return nil, fmt.Errorf("self-verify signed receipt: %w", err)
 	}
 	return out, nil
 }
 
-// VerifyReceipt validates the schema, required fields, and canonical `receipt_sha256` signature.
+// VerifyReceipt strictly validates schema (rejecting unknown/extra JSON fields), canonical
+// `receipt_sha256`, and overall_pass provenance consistency.
 func VerifyReceipt(raw []byte) error {
+	return VerifyReceiptWithKey(raw, nil)
+}
+
+// VerifyReceiptWithKey performs strict schema + canonical digest verification, and when hmacKey
+// is non-empty also authenticates `receipt_hmac_sha256` using constant-time HMAC comparison.
+func VerifyReceiptWithKey(raw []byte, hmacKey []byte) error {
 	var r Receipt
-	if err := json.Unmarshal(raw, &r); err != nil {
-		return fmt.Errorf("unmarshal receipt: %w", err)
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&r); err != nil {
+		return fmt.Errorf("decode receipt strictly: %w", err)
 	}
+	// Ensure no trailing JSON tokens exist after the receipt object.
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return fmt.Errorf("unexpected trailing data in receipt")
+	}
+
 	if r.Schema != ReceiptSchemaVersion {
 		return fmt.Errorf("unexpected schema %q (want %q)", r.Schema, ReceiptSchemaVersion)
 	}
 	claimed := strings.ToLower(strings.TrimSpace(r.ReceiptSHA256))
-	if len(claimed) != 64 {
-		return fmt.Errorf("invalid receipt_sha256 length: %d", len(claimed))
+	if !reHex64.MatchString(claimed) {
+		return fmt.Errorf("invalid receipt_sha256 format")
 	}
-	r.ReceiptSHA256 = ""
-	canonicalPayload, err := json.Marshal(&r)
+	claimedHMAC := strings.ToLower(strings.TrimSpace(r.ReceiptHMACSHA256))
+	if len(hmacKey) > 0 && !reHex64.MatchString(claimedHMAC) {
+		return fmt.Errorf("missing or invalid receipt_hmac_sha256")
+	}
+
+	rCopy := r
+	rCopy.ReceiptSHA256 = ""
+	rCopy.ReceiptHMACSHA256 = ""
+	canonicalPayload, err := json.Marshal(&rCopy)
 	if err != nil {
 		return fmt.Errorf("re-marshal canonical payload: %w", err)
 	}
@@ -293,6 +558,25 @@ func VerifyReceipt(raw []byte) error {
 	actual := hex.EncodeToString(sum[:])
 	if actual != claimed {
 		return fmt.Errorf("receipt_sha256 mismatch: got %s, claimed %s", actual, claimed)
+	}
+	if len(hmacKey) > 0 {
+		mac := hmac.New(sha256.New, hmacKey)
+		_, _ = mac.Write(canonicalPayload)
+		expectedHMAC := mac.Sum(nil)
+		claimedBytes, err := hex.DecodeString(claimedHMAC)
+		if err != nil || !hmac.Equal(expectedHMAC, claimedBytes) {
+			return fmt.Errorf("receipt_hmac_sha256 mismatch")
+		}
+	}
+
+	// Enforce semantic fail-closed consistency if overall_pass claims true.
+	if r.OverallPass {
+		if provErrs := validateReceiptProvenance(&r); len(provErrs) > 0 {
+			return fmt.Errorf("overall_pass=true violates provenance: %s", strings.Join(provErrs, ","))
+		}
+		if !(r.Suites.GV1.Passed && r.Suites.GV2.Passed && r.Suites.GV3.Passed && r.Suites.GV4.Passed && r.Suites.GV5.Passed) {
+			return fmt.Errorf("overall_pass=true with failing suite")
+		}
 	}
 	return nil
 }

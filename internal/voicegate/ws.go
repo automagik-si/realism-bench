@@ -4,12 +4,16 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"golang.org/x/net/websocket"
@@ -40,7 +44,7 @@ func (e *WireEvent) Uint64Field(key string) (uint64, bool) {
 	}
 	switch n := v.(type) {
 	case float64:
-		if n < 0 {
+		if math.IsNaN(n) || math.IsInf(n, 0) || n < 0 || math.Trunc(n) != n {
 			return 0, false
 		}
 		return uint64(n), true
@@ -68,6 +72,9 @@ func (e *WireEvent) Int64Field(key string) (int64, bool) {
 	}
 	switch n := v.(type) {
 	case float64:
+		if math.IsNaN(n) || math.IsInf(n, 0) || math.Trunc(n) != n {
+			return 0, false
+		}
 		return int64(n), true
 	case int64:
 		return n, true
@@ -156,7 +163,7 @@ func DialStudioV2(ctx context.Context, wsURL, bearerToken string, allowRemote bo
 
 	conn, err := websocket.DialConfig(cfg)
 	if err != nil {
-		return nil, fmt.Errorf("dial %s: %w", RedactEndpoint(wsURL), err)
+		return nil, fmt.Errorf("dial %s: %s", RedactEndpoint(wsURL), classifyTransportErr(err))
 	}
 
 	c := &StudioClient{
@@ -172,15 +179,15 @@ func DialStudioV2(ctx context.Context, wsURL, bearerToken string, allowRemote bo
 	ev, err := c.ReadEvent(hsCtx)
 	if err != nil {
 		_ = c.Close()
-		return nil, fmt.Errorf("await session.started: %w", err)
+		return nil, fmt.Errorf("await session.started: %s", classifyReadErr(err))
 	}
 	if ev.Type == "error" {
 		_ = c.Close()
-		return nil, fmt.Errorf("server error before studio.voice.v2: code=%q message=%q", ev.StringField("code"), ev.StringField("message"))
+		return nil, fmt.Errorf("server_error_pre_handshake:%s", sanitizeErrorCode(ev.StringField("code")))
 	}
 	if ev.Type != "session.started" {
 		_ = c.Close()
-		return nil, fmt.Errorf("expected session.started, got %q", ev.Type)
+		return nil, fmt.Errorf("unexpected_handshake_event:%s", sanitizeErrorCode(ev.Type))
 	}
 
 	// 2. Request upgrade into studio.voice.v2 mode.
@@ -195,7 +202,7 @@ func DialStudioV2(ctx context.Context, wsURL, bearerToken string, allowRemote bo
 		"session": sessObj,
 	}); err != nil {
 		_ = c.Close()
-		return nil, fmt.Errorf("send session.update(studio.voice.v2): %w", err)
+		return nil, fmt.Errorf("send_session_update:%s", classifyTransportErr(err))
 	}
 
 	// 3. Await studio.ready (skipping any transient output_audio.cleared emitted during handoff).
@@ -203,16 +210,14 @@ func DialStudioV2(ctx context.Context, wsURL, bearerToken string, allowRemote bo
 		ev, err = c.ReadEvent(hsCtx)
 		if err != nil {
 			_ = c.Close()
-			return nil, fmt.Errorf("await studio.ready: %w", err)
+			return nil, fmt.Errorf("await_studio_ready:%s", classifyReadErr(err))
 		}
 		if ev.Type == "output_audio.cleared" {
 			continue
 		}
 		if ev.Type == "error" {
 			_ = c.Close()
-			code := ev.StringField("code")
-			msg := ev.StringField("message")
-			return nil, fmt.Errorf("studio.voice.v2 rejected (code=%q message=%q)", code, msg)
+			return nil, fmt.Errorf("studio_v2_rejected:%s", sanitizeErrorCode(ev.StringField("code")))
 		}
 		if ev.Type == "studio.ready" {
 			sr, _ := ev.Uint64Field("sample_rate_hz")
@@ -230,7 +235,7 @@ func DialStudioV2(ctx context.Context, wsURL, bearerToken string, allowRemote bo
 			}
 			if c.ready.Mode != "studio.voice.v2" {
 				_ = c.Close()
-				return nil, fmt.Errorf("unexpected studio.ready mode %q (want studio.voice.v2)", c.ready.Mode)
+				return nil, fmt.Errorf("unexpected_studio_mode:%s", sanitizeErrorCode(c.ready.Mode))
 			}
 			break
 		}
@@ -242,17 +247,17 @@ func DialStudioV2(ctx context.Context, wsURL, bearerToken string, allowRemote bo
 		"allow_remote": allowRemote,
 	}); err != nil {
 		_ = c.Close()
-		return nil, fmt.Errorf("send studio.start: %w", err)
+		return nil, fmt.Errorf("send_studio_start:%s", classifyTransportErr(err))
 	}
 	for {
 		ev, err = c.ReadEvent(hsCtx)
 		if err != nil {
 			_ = c.Close()
-			return nil, fmt.Errorf("await studio.started: %w", err)
+			return nil, fmt.Errorf("await_studio_started:%s", classifyReadErr(err))
 		}
 		if ev.Type == "error" {
 			_ = c.Close()
-			return nil, fmt.Errorf("studio.start error (code=%q message=%q)", ev.StringField("code"), ev.StringField("message"))
+			return nil, fmt.Errorf("studio_start_error:%s", sanitizeErrorCode(ev.StringField("code")))
 		}
 		if ev.Type == "studio.started" {
 			break
@@ -267,12 +272,16 @@ func (c *StudioClient) readLoop() {
 	for {
 		var rawStr string
 		if err := websocket.Message.Receive(c.ws, &rawStr); err != nil {
-			c.events <- wsReadResult{err: err}
+			if errors.Is(err, io.EOF) {
+				c.events <- wsReadResult{err: fmt.Errorf("ws_eof: %w", io.EOF)}
+			} else {
+				c.events <- wsReadResult{err: fmt.Errorf("ws_read_error:%s", classifyReadErr(err))}
+			}
 			return
 		}
 		var obj map[string]any
 		if err := json.Unmarshal([]byte(rawStr), &obj); err != nil {
-			c.events <- wsReadResult{err: fmt.Errorf("invalid server json: %w", err)}
+			c.events <- wsReadResult{err: fmt.Errorf("ws_invalid_json")}
 			return
 		}
 		ev := &WireEvent{
@@ -318,18 +327,43 @@ func (c *StudioClient) SendJSON(payload any) error {
 	return websocket.Message.Send(c.ws, string(raw))
 }
 
+// TryReadEvent pops the next queued event without blocking. Returns (ev, err, true) if an
+// event or stream error was ready, or (nil, nil, false) if no event is queued yet.
+func (c *StudioClient) TryReadEvent() (*WireEvent, error, bool) {
+	select {
+	case res, ok := <-c.events:
+		if !ok {
+			return nil, fmt.Errorf("ws_stream_closed: %w", io.EOF), true
+		}
+		return res.ev, res.err, true
+	default:
+		return nil, nil, false
+	}
+}
+
 // ReadEvent reads the next JSON frame from the WebSocket respecting ctx deadline/cancellation
 // without mutating socket read deadlines (race-free across rapid timeouts/settle windows).
 func (c *StudioClient) ReadEvent(ctx context.Context) (*WireEvent, error) {
 	select {
 	case res, ok := <-c.events:
 		if !ok {
-			return nil, fmt.Errorf("websocket stream closed")
+			return nil, fmt.Errorf("ws_stream_closed: %w", io.EOF)
 		}
 		return res.ev, res.err
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
+}
+
+// SendCandidateUtterance submits a server-issued candidate_id utterance bound to an exact epoch.
+func (c *StudioClient) SendCandidateUtterance(candidateID, text string, epoch uint64) error {
+	return c.SendJSON(map[string]any{
+		"type":         "voice.utterance",
+		"candidate_id": candidateID,
+		"utterance_id": candidateID,
+		"epoch":        epoch,
+		"text":         text,
+	})
 }
 
 // SetInstructions updates session persona instructions and multi-turn history in studio.voice.v2.
@@ -438,4 +472,75 @@ func (c *StudioClient) Close() error {
 func stringVal(v any) string {
 	s, _ := v.(string)
 	return s
+}
+
+func classifyTransportErr(err error) string {
+	if err == nil {
+		return "ok"
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "ws_dial_timeout"
+	}
+	if errors.Is(err, context.Canceled) {
+		return "ws_dial_canceled"
+	}
+	if errors.Is(err, syscall.ECONNREFUSED) {
+		return "ws_dial_refused"
+	}
+	if errors.Is(err, syscall.ECONNRESET) {
+		return "ws_conn_reset"
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return "ws_dial_dns_failed"
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return "ws_dial_timeout"
+	}
+	low := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(low, "connection refused"):
+		return "ws_dial_refused"
+	case strings.Contains(low, "timeout"):
+		return "ws_dial_timeout"
+	case strings.Contains(low, "tls") || strings.Contains(low, "x509") || strings.Contains(low, "certificate"):
+		return "ws_dial_tls_failed"
+	case strings.Contains(low, "bad status"):
+		return "ws_handshake_rejected"
+	default:
+		return "ws_dial_failed"
+	}
+}
+
+func classifyReadErr(err error) string {
+	if err == nil {
+		return "ok"
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "ws_read_timeout"
+	}
+	if errors.Is(err, context.Canceled) {
+		return "ws_read_canceled"
+	}
+	if errors.Is(err, io.EOF) {
+		return "ws_read_eof"
+	}
+	if strings.Contains(err.Error(), "ws_invalid_json") {
+		return "ws_invalid_json"
+	}
+	return "ws_read_failed"
+}
+
+func sanitizeErrorCode(code string) string {
+	trimmed := strings.TrimSpace(code)
+	if trimmed == "" || len(trimmed) > 48 {
+		return "unknown_code"
+	}
+	for _, r := range trimmed {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' || r == '.') {
+			return "unknown_code"
+		}
+	}
+	return trimmed
 }

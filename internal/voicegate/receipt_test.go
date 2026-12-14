@@ -7,7 +7,7 @@ import (
 	"testing"
 )
 
-func TestRedactEndpointStripsSecretsIPsAndHostnames(t *testing.T) {
+func TestRedactEndpointStripsSecretsIPsHostnamesAndCustomPaths(t *testing.T) {
 	cases := []struct {
 		in   string
 		want string
@@ -16,6 +16,7 @@ func TestRedactEndpointStripsSecretsIPsAndHostnames(t *testing.T) {
 		{"http://127.0.0.1:8405/v1/audio/speech", "http://loopback/v1/audio/speech"},
 		{"ws://localhost:7700/v1/live?token=secret123", "ws://loopback/v1/live"},
 		{"https://user:supersecret@private.internal.corp:8443/v1/audio/speech?api_key=xyz", "https://redacted-host/v1/audio/speech"},
+		{"https://private.corp/tenants/acme-secret-key/custom", "https://redacted-host/redacted-path"},
 		{"http://100.64.0.42:8103/v1/audio/transcriptions", "http://redacted-ip/v1/audio/transcriptions"},
 		{"http://198.51.100.42:8000/v1/chat/completions", "http://redacted-ip/v1/chat/completions"},
 		{"http://192.0.2.10:443/v1/live", "http://redacted-ip/v1/live"},
@@ -26,7 +27,7 @@ func TestRedactEndpointStripsSecretsIPsAndHostnames(t *testing.T) {
 		if got != tc.want {
 			t.Fatalf("RedactEndpoint(%q) = %q, want %q", tc.in, got, tc.want)
 		}
-		for _, forbidden := range []string{"secret", "100.64", "198.51", "192.0.2", "private.internal", "api_key", "token="} {
+		for _, forbidden := range []string{"secret", "acme-secret-key", "100.64", "198.51", "192.0.2", "private.internal", "api_key", "token="} {
 			if strings.Contains(got, forbidden) {
 				t.Fatalf("redacted output %q leaked %q", got, forbidden)
 			}
@@ -42,13 +43,14 @@ func TestComputeHistogram(t *testing.T) {
 	}
 }
 
-func TestSignAndVerifyReceiptAndTamperDetection(t *testing.T) {
-	r := &Receipt{
+func validTestReceipt() *Receipt {
+	return &Receipt{
 		GeneratedAtUTC:      "2026-12-14T20:00:00Z",
-		AlexGitSHA:          "0dadb0c29d29f4dd79e5d1829072bc864eafbf4e",
+		AlexGitSHA:          "a6779ac3b768b14baf296b809be38450b821c06e",
 		CorpusSHA256:        ExpectedCorpusSHA256,
 		ModelID:             "Qwen/Qwen4-35B-A3B",
 		TTSEndpointRedacted: RedactEndpoint("http://127.0.0.1:8000/v1/audio/speech"),
+		STTEndpointRedacted: RedactEndpoint("http://127.0.0.1:8001/v1/audio/transcriptions"),
 		WSEndpointRedacted:  RedactEndpoint("ws://127.0.0.1:7700/v1/live"),
 		LiveExecution:       true,
 		Suites: SuitesSummary{
@@ -58,22 +60,36 @@ func TestSignAndVerifyReceiptAndTamperDetection(t *testing.T) {
 			GV4: GV4SuiteResult{Executed: true, Passed: true},
 		},
 	}
+}
 
-	signed, err := SignReceipt(r)
+func TestSignAndVerifyReceiptTamperUnknownFieldsAndHMAC(t *testing.T) {
+	key := []byte("super-secret-ci-hmac-key-2026")
+	r := validTestReceipt()
+
+	signed, err := SignReceiptWithKey(r, key)
 	if err != nil {
-		t.Fatalf("SignReceipt failed: %v", err)
+		t.Fatalf("SignReceiptWithKey failed: %v", err)
 	}
-	if !r.OverallPass {
-		t.Fatal("expected overall_pass=true when all 5 suites pass live")
+	if !r.OverallPass || !r.Suites.GV5.Passed || !r.Suites.GV5.KeyedHMACVerified {
+		t.Fatalf("expected overall_pass & GV5 & HMAC pass, got pass=%v gv5=%+v", r.OverallPass, r.Suites.GV5)
 	}
-	if err := VerifyReceipt(signed); err != nil {
-		t.Fatalf("VerifyReceipt failed on valid receipt: %v", err)
+	if err := VerifyReceiptWithKey(signed, key); err != nil {
+		t.Fatalf("VerifyReceiptWithKey failed on valid receipt: %v", err)
+	}
+	if err := VerifyReceiptWithKey(signed, []byte("wrong-key")); err == nil {
+		t.Fatal("expected VerifyReceiptWithKey to reject wrong HMAC key")
 	}
 
-	// Tamper with a single field -> VerifyReceipt MUST fail.
+	// Tamper with a known field -> VerifyReceipt MUST fail.
 	tampered := strings.Replace(string(signed), `"Qwen/Qwen4-35B-A3B"`, `"tampered-model"`, 1)
 	if err := VerifyReceipt([]byte(tampered)); err == nil {
 		t.Fatal("expected VerifyReceipt to reject tampered receipt")
+	}
+
+	// Add an unknown/extra JSON field -> VerifyReceipt MUST fail (DisallowUnknownFields).
+	withExtra := strings.Replace(string(signed), `"overall_pass": true,`, `"overall_pass": true, "injected_field": "evil",`, 1)
+	if err := VerifyReceipt([]byte(withExtra)); err == nil {
+		t.Fatal("expected VerifyReceipt to reject unknown/extra JSON field")
 	}
 
 	// WriteReceiptFile atomic write round-trip.
@@ -85,31 +101,67 @@ func TestSignAndVerifyReceiptAndTamperDetection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := VerifyReceipt(diskBytes); err != nil {
-		t.Fatalf("VerifyReceipt failed on written file: %v", err)
+	if err := VerifyReceiptWithKey(diskBytes, key); err != nil {
+		t.Fatalf("VerifyReceiptWithKey failed on written file: %v", err)
 	}
 }
 
-func TestSignReceiptFailsClosedIfAnySuiteNotPassedOrNotLive(t *testing.T) {
-	r := &Receipt{
-		GeneratedAtUTC:      "2026-12-14T20:00:00Z",
-		AlexGitSHA:          "0dadb0c29d29f4dd79e5d1829072bc864eafbf4e",
-		CorpusSHA256:        ExpectedCorpusSHA256,
-		ModelID:             "Qwen/Qwen4-35B-A3B",
-		TTSEndpointRedacted: "unconfigured",
-		WSEndpointRedacted:  "ws://loopback/v1/live",
-		LiveExecution:       false,
-		Suites: SuitesSummary{
-			GV1: GV1SuiteResult{Executed: true, Passed: true},
-			GV2: GV2SuiteResult{Executed: true, Passed: true},
-			GV3: GV3SuiteResult{Executed: true, Passed: true},
-			GV4: GV4SuiteResult{Executed: true, Passed: true},
-		},
-	}
-	if _, err := SignReceipt(r); err != nil {
-		t.Fatal(err)
-	}
-	if r.OverallPass {
-		t.Fatal("expected overall_pass=false when LiveExecution is false")
-	}
+func TestSignReceiptProvenancePreservesGV5FailureAndRedactsLeaks(t *testing.T) {
+	t.Run("rejects_short_sha_trivial_model_and_unconfigured_endpoints", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			mutate func(*Receipt)
+		}{
+			{"short_sha", func(r *Receipt) { r.AlexGitSHA = "0dadb0c2" }},
+			{"x_sha", func(r *Receipt) { r.AlexGitSHA = "x" }},
+			{"zero_sha", func(r *Receipt) { r.AlexGitSHA = strings.Repeat("0", 40) }},
+			{"trivial_model", func(r *Receipt) { r.ModelID = "x" }},
+			{"unconfigured_tts", func(r *Receipt) { r.TTSEndpointRedacted = "unconfigured" }},
+			{"unconfigured_stt", func(r *Receipt) { r.STTEndpointRedacted = "unconfigured" }},
+			{"unpinned_corpus", func(r *Receipt) { r.CorpusSHA256 = strings.Repeat("a", 64) }},
+			{"not_live", func(r *Receipt) { r.LiveExecution = false }},
+			{"incomplete_suite_live_false", func(r *Receipt) { r.Suites.GV3.Executed = false }},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				r := validTestReceipt()
+				tc.mutate(r)
+				if _, err := SignReceipt(r); err != nil {
+					t.Fatalf("SignReceipt error: %v", err)
+				}
+				if r.OverallPass || r.Suites.GV5.Passed {
+					t.Fatalf("%s: expected overall_pass=false and GV5.Passed=false, got overall=%v gv5=%+v", tc.name, r.OverallPass, r.Suites.GV5)
+				}
+			})
+		}
+	})
+
+	t.Run("never_overwrites_preexisting_gv5_failure", func(t *testing.T) {
+		r := validTestReceipt()
+		r.Suites.GV5.Executed = true
+		r.Suites.GV5.Passed = false
+		r.Suites.GV5.Failures = []string{"custom_integrity_failure"}
+		if _, err := SignReceipt(r); err != nil {
+			t.Fatal(err)
+		}
+		if r.Suites.GV5.Passed || r.OverallPass {
+			t.Fatalf("SignReceipt overwrote pre-existing G-V5 failure: gv5=%+v overall=%v", r.Suites.GV5, r.OverallPass)
+		}
+	})
+
+	t.Run("redacts_raw_dial_addresses_secrets_and_spoken_pii", func(t *testing.T) {
+		r := validTestReceipt()
+		r.Blocker = `dial tcp 10.20.30.40:7700: connect: connection refused for https://corp.internal/secret/path?token=abc123 user@example.com "Meu CPF é 123.456.789-00"`
+		r.Suites.GV1.Failures = []string{`case-1: Bearer supersecret99 in "Oi vc meu telefone"`}
+		signed, err := SignReceipt(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		text := string(signed)
+		for _, leak := range []string{"10.20.30.40", "7700", "corp.internal", "/secret/path", "abc123", "user@example.com", "123.456.789-00", "supersecret99", "meu telefone"} {
+			if strings.Contains(text, leak) {
+				t.Fatalf("signed receipt leaked sensitive substring %q in:\n%s", leak, text)
+			}
+		}
+	})
 }

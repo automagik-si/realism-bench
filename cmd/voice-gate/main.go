@@ -25,20 +25,29 @@ func runCLI(args []string) int {
 
 	fs.StringVar(&cfg.WSURL, "ws-url", "", "Live /v1/live WebSocket URL (required, e.g. ws://127.0.0.1:7700/v1/live)")
 	fs.StringVar(&cfg.TokenEnv, "token-env", "", "Optional environment variable name holding Bearer token for /v1/live")
+	fs.StringVar(&cfg.SigningKeyEnv, "signing-key-env", "", "Optional environment variable name holding HMAC-SHA256 signing key for G-V5 receipts")
 	fs.StringVar(&cfg.CorpusPath, "corpus", "/var/tmp/eugenia-gv1-ptbr-spoken-corpus.jsonl", "Path to PT-BR spoken-register JSONL corpus")
-	fs.StringVar(&cfg.ExpectedCorpusSHA, "expected-corpus-sha", voicegate.ExpectedCorpusSHA256, "Expected SHA-256 hex digest for --corpus")
-	fs.StringVar(&cfg.AlexGitSHA, "alex-sha", "", "Exact alex-harness git SHA under test")
+	fs.StringVar(&cfg.ExpectedCorpusSHA, "expected-corpus-sha", voicegate.ExpectedCorpusSHA256, "Expected SHA-256 hex digest for --corpus (overall_pass requires the pinned Eugenia corpus SHA)")
+	fs.StringVar(&cfg.AlexGitSHA, "alex-sha", "", "Exact 40-hex alex-harness git SHA under test")
 	fs.StringVar(&cfg.ModelID, "model-id", "", "Voice/LLM model ID under test")
 	fs.StringVar(&cfg.TTSEndpoint, "tts-endpoint", "", "Live TTS endpoint URL (redacted in signed receipt)")
-	fs.StringVar(&cfg.STTEndpoint, "stt-endpoint", "", "Optional live STT endpoint URL (redacted in signed receipt)")
+	fs.StringVar(&cfg.STTEndpoint, "stt-endpoint", "", "Live STT endpoint URL (redacted in signed receipt)")
+	fs.StringVar(&cfg.NearEndClipsDir, "near-end-clips-dir", "", "Optional directory containing recorded pt-BR/ and en/ near-end interrupt WAV clips")
 	fs.StringVar(&cfg.ReceiptOut, "receipt-out", "", "Output path for canonical signed G-V5 JSON receipt")
 	fs.BoolVar(&cfg.AllowRemote, "allow-remote", true, "Send allow_remote=true on studio.start")
+	fs.BoolVar(&cfg.DebugNonPassing, "debug-non-passing", false, "Explicit non-passing debug mode allowing <20 G-V2 trials (blocks overall_pass=true)")
 	fs.IntVar(&timeoutSec, "turn-timeout-s", 45, "Per-turn timeout in seconds")
-	fs.IntVar(&cfg.EchoControlTrials, "echo-trials", 20, "Number of G-V2 echo-only control clips")
-	fs.IntVar(&cfg.BargeInTrialsCell, "barge-in-trials", 20, "Number of G-V2 near-end interrupt trials per (locale, SNR) cell")
+	fs.IntVar(&cfg.EchoControlTrials, "echo-trials", voicegate.MinEchoControlTrials, "Number of G-V2 echo-only control clips (minimum 20)")
+	fs.IntVar(&cfg.BargeInTrialsCell, "barge-in-trials", voicegate.MinBargeInTrialsCell, "Number of G-V2 near-end interrupt trials per (locale, SNR) cell (minimum 20)")
 	fs.IntVar(&cfg.MuteToggleCycles, "mute-cycles", 6, "Number of G-V4 repeated mute/unmute toggle cycles")
 
 	if err := fs.Parse(args); err != nil {
+		return 1
+	}
+
+	if (cfg.EchoControlTrials < voicegate.MinEchoControlTrials || cfg.BargeInTrialsCell < voicegate.MinBargeInTrialsCell) && !cfg.DebugNonPassing {
+		fmt.Fprintf(os.Stderr, "voice-gate FAILED: --echo-trials (%d) and --barge-in-trials (%d) must be >= %d (or pass --debug-non-passing)\n",
+			cfg.EchoControlTrials, cfg.BargeInTrialsCell, voicegate.MinBargeInTrialsCell)
 		return 1
 	}
 

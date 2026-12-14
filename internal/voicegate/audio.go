@@ -2,7 +2,11 @@ package voicegate
 
 import (
 	"encoding/binary"
+	"fmt"
 	"math"
+	"os"
+	"sync"
+	"time"
 )
 
 const (
@@ -12,6 +16,8 @@ const (
 	HopSamples = 400
 	// HopBytes is the exact byte length of one input_audio.append frame (800 bytes).
 	HopBytes = HopSamples * 2
+	// DefaultHopDuration is the real-time duration of one 400-sample hop at 24 kHz (~16.67 ms).
+	DefaultHopDuration = time.Second * HopSamples / SampleRateHz
 	// OutputChunkSamples is the 100 ms output_audio.delta frame size (2400 samples).
 	OutputChunkSamples = 2400
 	// OutputChunkBytes is the 100 ms output_audio.delta byte size (4800 bytes).
@@ -35,6 +41,17 @@ func DecodePCM16LE(raw []byte) []int16 {
 		out[i] = int16(binary.LittleEndian.Uint16(raw[i*2:]))
 	}
 	return out
+}
+
+// DecodePCM16LEStrict validates non-empty, 2-byte-aligned PCM16LE payloads before decoding.
+func DecodePCM16LEStrict(raw []byte) ([]int16, error) {
+	if len(raw) == 0 {
+		return nil, fmt.Errorf("empty pcm16 payload")
+	}
+	if len(raw)%2 != 0 {
+		return nil, fmt.Errorf("unaligned pcm16 payload length %d", len(raw))
+	}
+	return DecodePCM16LE(raw), nil
 }
 
 // ComputeRMS returns the root-mean-square amplitude of PCM16 samples.
@@ -163,6 +180,330 @@ func SimulateEchoPath(farEnd []int16, delaySamples int, gain float64) []int16 {
 	return out
 }
 
+// LoadMonoWAV24k parses a standard PCM16 RIFF/WAV file (mono or stereo averaged to mono)
+// and linearly resamples to 24 kHz mono PCM16 if needed.
+func LoadMonoWAV24k(path string) ([]int16, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read wav %q: %w", path, err)
+	}
+	if len(raw) < 44 || string(raw[:4]) != "RIFF" || string(raw[8:12]) != "WAVE" {
+		return nil, fmt.Errorf("invalid wav header")
+	}
+	var (
+		audioFormat   uint16
+		numChannels   uint16
+		sampleRate    uint32
+		bitsPerSample uint16
+		dataChunk     []byte
+	)
+	off := 12
+	for off+8 <= len(raw) {
+		id := string(raw[off : off+4])
+		size := int(binary.LittleEndian.Uint32(raw[off+4 : off+8]))
+		off += 8
+		if size < 0 || off+size > len(raw) {
+			return nil, fmt.Errorf("truncated wav chunk %q", id)
+		}
+		body := raw[off : off+size]
+		switch id {
+		case "fmt ":
+			if len(body) < 16 {
+				return nil, fmt.Errorf("short wav fmt chunk")
+			}
+			audioFormat = binary.LittleEndian.Uint16(body[0:2])
+			numChannels = binary.LittleEndian.Uint16(body[2:4])
+			sampleRate = binary.LittleEndian.Uint32(body[4:8])
+			bitsPerSample = binary.LittleEndian.Uint16(body[14:16])
+		case "data":
+			dataChunk = body
+		}
+		off += size
+		if size%2 == 1 && off < len(raw) {
+			off++
+		}
+	}
+	if audioFormat != 1 || bitsPerSample != 16 || numChannels == 0 || sampleRate < 8000 || sampleRate > 96000 {
+		return nil, fmt.Errorf("unsupported wav format: fmt=%d ch=%d sr=%d bps=%d", audioFormat, numChannels, sampleRate, bitsPerSample)
+	}
+	if len(dataChunk) == 0 || len(dataChunk)%(int(numChannels)*2) != 0 {
+		return nil, fmt.Errorf("invalid wav data chunk length %d", len(dataChunk))
+	}
+	frames := len(dataChunk) / (int(numChannels) * 2)
+	mono := make([]int16, frames)
+	for i := 0; i < frames; i++ {
+		var sum int32
+		for c := 0; c < int(numChannels); c++ {
+			pos := (i*int(numChannels) + c) * 2
+			sum += int32(int16(binary.LittleEndian.Uint16(dataChunk[pos : pos+2])))
+		}
+		mono[i] = int16(sum / int32(numChannels))
+	}
+	if int(sampleRate) == SampleRateHz {
+		return mono, nil
+	}
+	outLen := int(math.Round(float64(len(mono)) * float64(SampleRateHz) / float64(sampleRate)))
+	if outLen <= 0 {
+		return nil, fmt.Errorf("empty resampled wav")
+	}
+	out := make([]int16, outLen)
+	ratio := float64(sampleRate) / float64(SampleRateHz)
+	for i := 0; i < outLen; i++ {
+		src := float64(i) * ratio
+		idx := int(src)
+		frac := src - float64(idx)
+		if idx >= len(mono)-1 {
+			out[i] = mono[len(mono)-1]
+		} else {
+			v := float64(mono[idx])*(1.0-frac) + float64(mono[idx+1])*frac
+			out[i] = clampInt16(v)
+		}
+	}
+	return out, nil
+}
+
+// SynthesizeWordBoundaryProbePCM generates a realistic two-word spoken utterance separated by
+// a brief natural inter-word micro-pause (~130 ms, well below studio.rs's 467 ms VAD hang time)
+// to verify word-boundary VAD continuity without mid-word splitting.
+func SynthesizeWordBoundaryProbePCM(seed uint64, locale string, sampleRate int) []int16 {
+	w1 := SynthesizeSpeechLikePCM(seed, locale, 260, sampleRate)
+	pause := make([]int16, (130*sampleRate)/1000)
+	w2 := SynthesizeSpeechLikePCM(seed+97, locale, 280, sampleRate)
+	out := make([]int16, 0, len(w1)+len(pause)+len(w2))
+	out = append(out, w1...)
+	out = append(out, pause...)
+	out = append(out, w2...)
+	return out
+}
+
+// FindActiveVoiceOffset locates the earliest hop-aligned sample offset in samples where at least
+// minHops consecutive hops have RMS >= minRMS (avoiding leading silence or edge fade-in).
+func FindActiveVoiceOffset(samples []int16, minHops, hopSamples int, minRMS float64) int {
+	if hopSamples <= 0 || minHops <= 0 {
+		return 0
+	}
+	totalHops := len(samples) / hopSamples
+	run := 0
+	for h := 0; h < totalHops; h++ {
+		seg := samples[h*hopSamples : (h+1)*hopSamples]
+		if ComputeRMS(seg) >= minRMS {
+			run++
+			if run >= minHops {
+				return (h - minHops + 1) * hopSamples
+			}
+		} else {
+			run = 0
+		}
+	}
+	return -1
+}
+
+// MixAtSNRExact mixes farEndEcho and nearEndSpeech over their hop-aligned overlap so that EVERY
+// exercised prefix of k >= 1 hops achieves exact pre-AEC SNR within +-0.5 dB of snrDB without
+// silence or int16 clipping. Returns (mixed, scaledNear, err).
+func MixAtSNRExact(farEndEcho []int16, nearEndSpeech []int16, snrDB float64, hopSamples int) ([]int16, []int16, error) {
+	if hopSamples <= 0 {
+		hopSamples = HopSamples
+	}
+	n := len(farEndEcho)
+	if len(nearEndSpeech) < n {
+		n = len(nearEndSpeech)
+	}
+	n = (n / hopSamples) * hopSamples
+	if n < hopSamples {
+		return nil, nil, fmt.Errorf("overlap window too short (%d samples)", n)
+	}
+	if ComputeRMS(farEndEcho[:n]) < 100.0 {
+		return nil, nil, fmt.Errorf("silent far-end echo window (rms=%.2f)", ComputeRMS(farEndEcho[:n]))
+	}
+	if ComputeRMS(nearEndSpeech[:n]) < 100.0 {
+		return nil, nil, fmt.Errorf("silent near-end speech window (rms=%.2f)", ComputeRMS(nearEndSpeech[:n]))
+	}
+
+	gainRatio := math.Pow(10.0, snrDB/20.0)
+	mixed := make([]int16, n)
+	scaledNear := make([]int16, n)
+	hops := n / hopSamples
+
+	for h := 0; h < hops; h++ {
+		start := h * hopSamples
+		end := start + hopSamples
+		echoHop := farEndEcho[start:end]
+		nearHop := nearEndSpeech[start:end]
+
+		rmsE := ComputeRMS(echoHop)
+		rmsN := ComputeRMS(nearHop)
+		if rmsE < 50.0 {
+			return nil, nil, fmt.Errorf("silent echo hop %d (rms=%.2f)", h, rmsE)
+		}
+		if rmsN < 50.0 {
+			return nil, nil, fmt.Errorf("silent near-end hop %d (rms=%.2f)", h, rmsN)
+		}
+
+		scale := (rmsE * gainRatio) / rmsN
+		for i := start; i < end; i++ {
+			sn := float64(nearEndSpeech[i]) * scale
+			if sn > float64(math.MaxInt16-1) || sn < float64(math.MinInt16+1) {
+				return nil, nil, fmt.Errorf("scaled near-end clips int16 at sample %d", i)
+			}
+			sn16 := clampInt16(sn)
+			scaledNear[i] = sn16
+			sum := float64(farEndEcho[i]) + float64(sn16)
+			if sum > float64(math.MaxInt16-1) || sum < float64(math.MinInt16+1) {
+				return nil, nil, fmt.Errorf("mixed pre-AEC signal clips int16 at sample %d", i)
+			}
+			mixed[i] = clampInt16(sum)
+		}
+	}
+	return mixed, scaledNear, nil
+}
+
+// VerifyExercisedMixSNR verifies the exact pre-AEC SNR over the ACTUAL exercised overlap window
+// and rejects silent or clipped mixes.
+func VerifyExercisedMixSNR(echoWin, scaledNearWin, mixedWin []int16, targetSNRdB, toleranceDB float64) (float64, error) {
+	if len(echoWin) == 0 || len(echoWin) != len(scaledNearWin) || len(echoWin) != len(mixedWin) {
+		return 0, fmt.Errorf("mismatched or empty exercised window lengths (%d/%d/%d)", len(echoWin), len(scaledNearWin), len(mixedWin))
+	}
+	rmsE := ComputeRMS(echoWin)
+	rmsN := ComputeRMS(scaledNearWin)
+	if rmsE < 100.0 {
+		return 0, fmt.Errorf("exercised echo window is silent (rms=%.2f)", rmsE)
+	}
+	if rmsN < 100.0 {
+		return 0, fmt.Errorf("exercised near-end window is silent (rms=%.2f)", rmsN)
+	}
+	clipped := 0
+	for _, s := range mixedWin {
+		if s >= math.MaxInt16-1 || s <= math.MinInt16+1 {
+			clipped++
+		}
+	}
+	if clipped > 0 && float64(clipped)/float64(len(mixedWin)) > 0.001 {
+		return 0, fmt.Errorf("exercised mixed window clipped (%d/%d samples)", clipped, len(mixedWin))
+	}
+	gotSNR := ComputeSNRdB(scaledNearWin, echoWin)
+	if math.IsNaN(gotSNR) || math.IsInf(gotSNR, 0) {
+		return gotSNR, fmt.Errorf("non-finite exercised SNR: %v", gotSNR)
+	}
+	if math.Abs(gotSNR-targetSNRdB) > toleranceDB {
+		return gotSNR, fmt.Errorf("exercised window SNR %.2f dB outside %.2f +- %.2f dB", gotSNR, targetSNRdB, toleranceDB)
+	}
+	return gotSNR, nil
+}
+
+// LocalPlaybackSink models a real paced audio output sink playing current-cue PCM16 frames
+// hop-by-hop and halting immediately with observed cessation timestamps on barge-in.
+type LocalPlaybackSink struct {
+	mu          sync.Mutex
+	queue       []int16
+	played      []int16
+	playing     bool
+	stopped     bool
+	stopReqCh   chan struct{}
+	stoppedCh   chan time.Time
+	hopInterval time.Duration
+	startedOnce sync.Once
+	stopOnce    sync.Once
+}
+
+// NewLocalPlaybackSink creates a paced local audio playback sink.
+func NewLocalPlaybackSink(hopInterval time.Duration) *LocalPlaybackSink {
+	if hopInterval <= 0 {
+		hopInterval = DefaultHopDuration
+	}
+	return &LocalPlaybackSink{
+		stopReqCh:   make(chan struct{}),
+		stoppedCh:   make(chan time.Time, 1),
+		hopInterval: hopInterval,
+	}
+}
+
+// Enqueue appends current-cue PCM16 samples to the active local playback buffer.
+func (p *LocalPlaybackSink) Enqueue(samples []int16) {
+	if len(samples) == 0 {
+		return
+	}
+	p.mu.Lock()
+	if !p.stopped {
+		p.queue = append(p.queue, samples...)
+	}
+	p.mu.Unlock()
+}
+
+// Start begins paced playback of queued samples in a background goroutine.
+func (p *LocalPlaybackSink) Start() {
+	p.startedOnce.Do(func() {
+		p.mu.Lock()
+		p.playing = true
+		p.mu.Unlock()
+		go p.run()
+	})
+}
+
+func (p *LocalPlaybackSink) run() {
+	ticker := time.NewTicker(p.hopInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-p.stopReqCh:
+			p.mu.Lock()
+			p.playing = false
+			p.stopped = true
+			p.queue = nil // flush unplayed audio on barge-in cessation
+			p.mu.Unlock()
+			p.stoppedCh <- time.Now()
+			return
+		case <-ticker.C:
+			p.mu.Lock()
+			if len(p.queue) >= HopSamples {
+				p.played = append(p.played, p.queue[:HopSamples]...)
+				p.queue = p.queue[HopSamples:]
+			} else if len(p.queue) > 0 {
+				p.played = append(p.played, p.queue...)
+				p.queue = nil
+			}
+			p.mu.Unlock()
+		}
+	}
+}
+
+// Stop halts local playback, flushes any buffered audio, and blocks until playback has
+// actually ceased, returning the observed cessation timestamp.
+func (p *LocalPlaybackSink) Stop() time.Time {
+	var ceased time.Time
+	p.stopOnce.Do(func() {
+		p.Start() // ensure goroutine exists if Stop called early
+		close(p.stopReqCh)
+		ceased = <-p.stoppedCh
+	})
+	if ceased.IsZero() {
+		ceased = time.Now()
+	}
+	return ceased
+}
+
+// BufferedSamples returns how many unplayed samples remain queued for output.
+func (p *LocalPlaybackSink) BufferedSamples() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.queue)
+}
+
+// NextPlayHop consumes one paced hop from the queued current-cue audio (for synchronized
+// playback+mic loop when driving acoustic echo in lockstep with real playback pacing).
+func (p *LocalPlaybackSink) NextPlayHop() ([]int16, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.stopped || len(p.queue) < HopSamples {
+		return nil, false
+	}
+	hop := make([]int16, HopSamples)
+	copy(hop, p.queue[:HopSamples])
+	p.queue = p.queue[HopSamples:]
+	p.played = append(p.played, hop...)
+	return hop, true
+}
+
 // MixAtSNR mixes farEndEcho (interference) and nearEndSpeech (desired signal) so that
 // the near-end speech RMS relative to farEndEcho RMS equals snrDB (e.g., 0, -3, +6 dB).
 // If nearEndSpeech is empty, returns a copy of farEndEcho (echo-only control clip).
@@ -235,8 +576,8 @@ func NewEchoCancellerVAD() *EchoCancellerVAD {
 		refHist:         make([]float64, taps),
 		mu:              0.35,
 		onsetHops:       3, // 3 * 16.67 ms = 50 ms onset confirmation
-		residualFloor:   420.0,
-		erleRatioThresh: 0.22,
+		residualFloor:   240.0,
+		erleRatioThresh: 0.14,
 	}
 }
 
@@ -296,7 +637,7 @@ func (a *EchoCancellerVAD) ProcessHop(micFrame, farEndRef []int16) HopDecision {
 		weightsEnergy += w * w
 	}
 	coldFilter := weightsEnergy < 1e-4
-	strongDoubleTalk := !coldFilter && farRMS > 150.0 && preResRMS > math.Max(a.residualFloor, farRMS*0.30)
+	strongDoubleTalk := !coldFilter && farRMS > 150.0 && preResRMS > math.Max(a.residualFloor, farRMS*a.erleRatioThresh)
 
 	// Second pass: run NLMS step (updating weights only when not in strong double-talk) and emit residual.
 	resSq = 0
@@ -365,35 +706,173 @@ func (a *EchoCancellerVAD) ProcessHop(micFrame, farEndRef []int16) HopDecision {
 }
 
 // DetectMidWordClip inspects a completed TTS PCM buffer (24 kHz mono) for audio continuity defects:
-// empty audio, severe sustained digital clipping (>15% full-scale samples), or an abrupt high-energy
-// mid-word cutoff at the final 2 ms (48 samples) without natural decay or edge tapering.
+// empty/silent audio, digital clipping (>5% full-scale), DC offset, abnormal zero-crossing/spectral
+// rate or pitch corruption, chunk-boundary zero dropouts, or an abrupt untapered mid-word cutoff
+// at the tail (evaluated over both the final 1 ms energy window and terminal sample).
 func DetectMidWordClip(samples []int16, sampleRate int) (bool, string) {
 	if len(samples) == 0 {
-		return true, "empty pcm buffer"
+		return true, "empty_pcm_buffer"
 	}
 	if sampleRate <= 0 {
-		return true, "invalid sample rate"
+		return true, "invalid_sample_rate"
 	}
-	// Check for all-zero (silent) output.
 	rms := ComputeRMS(samples)
-	if rms < 1.0 {
-		return true, "all-zero silent pcm buffer"
+	if rms < 50.0 {
+		return true, "silent_pcm_buffer"
 	}
-	// Check for sustained full-scale digital clipping.
+
+	// Check for sustained full-scale digital clipping (>5%) and DC offset / stuck signal.
 	clipped := 0
-	for _, s := range samples {
+	var meanSum float64
+	zeroCrossings := 0
+	for i, s := range samples {
 		if s >= math.MaxInt16-1 || s <= math.MinInt16+1 {
 			clipped++
 		}
+		meanSum += float64(s)
+		if i > 0 && ((samples[i-1] >= 0 && s < 0) || (samples[i-1] < 0 && s >= 0)) {
+			zeroCrossings++
+		}
 	}
-	if float64(clipped)/float64(len(samples)) > 0.15 {
-		return true, "excessive digital clipping (>15% full-scale)"
+	if float64(clipped)/float64(len(samples)) > 0.05 {
+		return true, "excessive_digital_clipping"
 	}
-	// Check tail edge: studio.rs applies a 6 ms cosine taper or natural speech decays toward 0;
-	// an abrupt cut mid-word with huge terminal jump (>12000) on the very last sample indicates a mid-word clip.
+	mean := meanSum / float64(len(samples))
+	if math.Abs(mean) > rms*0.50 {
+		return true, "excessive_dc_offset"
+	}
+	if zeroCrossings == 0 {
+		return true, "zero_crossings_absent"
+	}
+
+	// Calibrated short-time ZCR & autocorrelation pitch/spectral continuity check on 20 ms voiced frames.
+	frameLen := sampleRate / 50 // 480 samples @ 24 kHz
+	if frameLen >= 160 && len(samples) >= frameLen {
+		voicedFrames := 0
+		zcrSum := 0.0
+		highZCRFrames := 0
+		pitchPeriods := make([]float64, 0, len(samples)/frameLen)
+		minLag := sampleRate / 600 // 600 Hz upper pitch bound
+		maxLag := sampleRate / 60  // 60 Hz lower pitch bound
+		if maxLag >= frameLen-1 {
+			maxLag = frameLen / 2
+		}
+		for off := 0; off+frameLen <= len(samples); off += frameLen {
+			fr := samples[off : off+frameLen]
+			frRMS := ComputeRMS(fr)
+			if frRMS < rms*0.30 || frRMS < 100.0 {
+				continue
+			}
+			voicedFrames++
+			zc := 0
+			for i := 1; i < len(fr); i++ {
+				if (fr[i-1] >= 0 && fr[i] < 0) || (fr[i-1] < 0 && fr[i] >= 0) {
+					zc++
+				}
+			}
+			zcr := float64(zc) / float64(len(fr))
+			zcrSum += zcr
+			if zcr > 0.45 {
+				highZCRFrames++
+			}
+			// Normalized autocorrelation for voiced fundamental pitch continuity.
+			if maxLag > minLag {
+				var e0 float64
+				for _, v := range fr {
+					fv := float64(v)
+					e0 += fv * fv
+				}
+				if e0 > 0 {
+					bestR := 0.0
+					bestLag := 0
+					for lag := minLag; lag <= maxLag; lag++ {
+						var num, e1, e2 float64
+						lim := len(fr) - lag
+						for i := 0; i < lim; i++ {
+							a := float64(fr[i])
+							b := float64(fr[i+lag])
+							num += a * b
+							e1 += a * a
+							e2 += b * b
+						}
+						if e1 > 0 && e2 > 0 {
+							r := num / math.Sqrt(e1*e2)
+							if r > bestR {
+								bestR = r
+								bestLag = lag
+							}
+						}
+					}
+					if bestR >= 0.70 && bestLag > 0 {
+						pitchPeriods = append(pitchPeriods, float64(sampleRate)/float64(bestLag))
+					}
+				}
+			}
+		}
+		if voicedFrames > 0 {
+			meanZCR := zcrSum / float64(voicedFrames)
+			if meanZCR > 0.42 || float64(highZCRFrames)/float64(voicedFrames) > 0.50 {
+				return true, "spectral_zcr_corruption"
+			}
+			if meanZCR < 0.002 {
+				return true, "spectral_subaudible_rumble"
+			}
+		}
+		// Detect gross pitch-shift / clock-rate corruption if pitch jumps violently (>2.8x) on >50% of transitions.
+		if len(pitchPeriods) >= 4 {
+			violentJumps := 0
+			for i := 1; i < len(pitchPeriods); i++ {
+				hi := math.Max(pitchPeriods[i], pitchPeriods[i-1])
+				lo := math.Min(pitchPeriods[i], pitchPeriods[i-1])
+				if lo > 0 && hi/lo > 2.8 {
+					violentJumps++
+				}
+			}
+			if float64(violentJumps)/float64(len(pitchPeriods)-1) > 0.50 {
+				return true, "pitch_continuity_glitch"
+			}
+		}
+	}
+
+	// Check for internal 100 ms chunk-boundary dropouts (abrupt zero gap >= 10 ms bordered by high energy).
+	if len(samples) >= OutputChunkSamples+240 {
+		for b := OutputChunkSamples; b+240 < len(samples); b += OutputChunkSamples {
+			allZero := true
+			for i := b; i < b+240; i++ {
+				if samples[i] != 0 {
+					allZero = false
+					break
+				}
+			}
+			if allZero && math.Abs(float64(samples[b-1])) > 6000 {
+				return true, "chunk_boundary_dropout"
+			}
+		}
+	}
+
+	// Check tail edge: studio.rs applies a 6 ms cosine taper or natural speech decays toward 0.
+	// Evaluate BOTH the terminal sample AND the final 3 ms window (long enough to span pitch
+	// zero-crossings) so an abrupt mid-word cut cannot hide by landing near a zero crossing.
 	last := math.Abs(float64(samples[len(samples)-1]))
 	if len(samples) >= 48 && last > 12000 && last > rms*2.0 {
-		return true, "abrupt untapered high-energy tail cutoff"
+		return true, "abrupt_untapered_tail_spike"
+	}
+	tail3ms := (sampleRate * 3) / 1000
+	if tail3ms < 48 {
+		tail3ms = 48
+	}
+	if len(samples) >= sampleRate/20 && len(samples) > tail3ms {
+		tail := samples[len(samples)-tail3ms:]
+		tailRMS := ComputeRMS(tail)
+		var tailPeak float64
+		for _, s := range tail {
+			if v := math.Abs(float64(s)); v > tailPeak {
+				tailPeak = v
+			}
+		}
+		if tailRMS > rms*0.25 && tailPeak > 1500 {
+			return true, "abrupt_mid_word_tail_cutoff"
+		}
 	}
 	return false, ""
 }

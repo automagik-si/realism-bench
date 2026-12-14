@@ -29,7 +29,8 @@ var (
 		"blz": {}, "msg": {}, "msgs": {}, "qnt": {}, "qdo": {},
 		"vlw": {}, "obg": {}, "obgd": {}, "hj": {}, "dps": {},
 		"msm": {}, "pfv": {}, "pfvr": {}, "ctz": {}, "flw": {},
-		"aki": {}, "fds": {}, "pls": {}, "plz": {}, "thx": {},
+		"qql": {}, "qqlr": {}, "aki": {}, "fds": {}, "att": {},
+		"pls": {}, "plz": {}, "thx": {},
 		"idk": {}, "fyi": {}, "imo": {}, "brb": {},
 	}
 
@@ -39,6 +40,7 @@ var (
 	reDoubleAsterisk    = regexp.MustCompile(`\*\*[^\s*][^*\n]*?\*\*`)
 	reSingleAsterisk    = regexp.MustCompile(`(?:^|[\s(\[{"'—–-])\*[^\s*][^*\n]*?\*(?:$|[\s.,!?;:)\]}"'—–-])`)
 	reUnderscoreItalic  = regexp.MustCompile(`(?:^|[\s(\[{"'—–-])_[^\s_][^_\n]*?_(?:$|[\s.,!?;:)\]}"'—–-])`)
+	reStrikethrough     = regexp.MustCompile(`~~[^\s~][^~\n]*?~~`)
 	reMarkdownLink      = regexp.MustCompile(`\[[^\]\n]+\]\([^\)\n]+\)`)
 	reMarkdownHeading   = regexp.MustCompile(`(?m)^\s*#{1,6}\s+\S`)
 	reMarkdownBullet    = regexp.MustCompile(`(?m)^\s*(?:[-*+•]|\d+\.)\s+\S`)
@@ -47,12 +49,26 @@ var (
 	reURLHTTPS          = regexp.MustCompile(`(?i)\bhttps://\S+`)
 	reURLHTTP           = regexp.MustCompile(`(?i)\bhttp://\S+`)
 	reURLWWW            = regexp.MustCompile(`(?i)\bwww\.[a-z0-9-]+(?:\.[a-z0-9-]+)+\S*`)
+	reBareDomainPath    = regexp.MustCompile(`(?i)(?:^|[\s(\[{"'<,;:])([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\.(?:com|org|net|io|dev|gov|edu|br|invalid|app|ai|co|info|biz|me|xyz|uk|de|fr|es|pt)(?:/[^\s)\]"'<>]*)?)`)
 	reToolCallTag       = regexp.MustCompile(`(?i)</?\s*tool_call\b[^>]*>`)
 	reFunctionTag       = regexp.MustCompile(`(?i)</?\s*function(?:\s*=|\b)[^>]*>`)
 	reHTMLXMLTag        = regexp.MustCompile(`(?i)</?(?:think|system|assistant|user|script|style|div|span|p|br|table|tr|td|th|ul|ol|li|code|pre|a|img|h[1-6]|xml|json|prompt|brief|arguments|result)\b[^>]*>`)
+	reGenericXMLPaired  = regexp.MustCompile(`(?i)<([a-z][a-z0-9_:-]*)(?:\s+[^<>]*)?>[^<>]*</([a-z][a-z0-9_:-]*)\s*>`)
+	reGenericXMLSelf    = regexp.MustCompile(`(?i)<([a-z][a-z0-9_:-]*)(?:\s+[^<>]*)?/>`)
+	reGenericXMLClose   = regexp.MustCompile(`(?i)</([a-z][a-z0-9_:-]*)\s*>`)
+	reCodeCall          = regexp.MustCompile(`\b([a-zA-Z_][a-zA-Z0-9_.]*)\(([^()\n]{0,80})\)`)
 	reRawCurrencyBRL    = regexp.MustCompile(`(?i)R\$\s*\d+(?:[.,]\d+)*`)
+	reRawCurrencySymbol = regexp.MustCompile(`(?i)(?:US\$|USD|EUR|GBP|BRL|\$|€|£)\s*\d+(?:[.,]\d+)*`)
+	reRawCurrencyDigits = regexp.MustCompile(`(?i)\b\d+(?:[.,]\d+)*\s*(?:reais|real|centavos|centavo|dollars?|bucks|euros?|pounds?)\b`)
 	reSpeechBriefLeak   = regexp.MustCompile(`(?i)\bspeech\s*_?brief\s*:`)
-	reRepeatedIntro     = regexp.MustCompile(`(?i)\b(?:(?:eu\s+)?sou\s+a\s+eug[eê]nia|aqui\s+[eé]\s+a\s+eug[eê]nia|meu\s+nome\s+[eé]\s+eug[eê]nia)\b`)
+	reRepeatedIntro     = regexp.MustCompile(`(?i)\b(?:(?:eu\s+)?sou\s+(?:(?:a|o)\s+)?(?:eug[eê]nia|alex)|aqui\s+[eé]\s+(?:(?:a|o)\s+)?(?:eug[eê]nia|alex)|meu\s+nome\s+[eé]\s+(?:eug[eê]nia|alex)|fala\s+(?:(?:a|o)\s+)?(?:eug[eê]nia|alex)|(?:i\s+am|i'm|this\s+is|my\s+name\s+is)\s+(?:alex|eug[eê]nia))\b`)
+	knownCodeFuncNames  = map[string]struct{}{
+		"print": {}, "println": {}, "printf": {}, "sprintf": {}, "fprintf": {},
+		"log": {}, "eval": {}, "exec": {}, "len": {}, "range": {}, "str": {},
+		"int": {}, "float": {}, "bool": {}, "dict": {}, "list": {}, "set": {},
+		"open": {}, "read": {}, "write": {}, "fetch": {}, "require": {}, "import": {},
+		"sizeof": {}, "typeof": {}, "panic": {}, "assert": {},
+	}
 )
 
 // ValidateSpokenText checks spoken prose against all G-V1 modality purity invariants.
@@ -68,18 +84,22 @@ func ValidateSpokenText(text string, opts PurityOptions) []Violation {
 		out = append(out, Violation{Code: code, Category: category, Token: token})
 	}
 
-	// 1. WhatsApp / text-chat shorthand (word-boundary Unicode scan so accented full words never false-trigger).
+	// 1. WhatsApp / text-chat shorthand (word-boundary Unicode scan preserving storage units like `1 TB`, `2 tb`, `SSD TB` per live_voice.rs:728-752).
 	if m := rePraVc.FindString(text); m != "" {
 		add("whatsapp_abbrev:pra_vc", "whatsapp_abbreviation", m)
 	}
-	for _, tok := range extractWordTokens(text) {
-		lower := strings.ToLower(tok)
+	for _, wt := range extractWordTokensWithContext(text) {
+		lower := strings.ToLower(wt.word)
+		// Preserve storage/SI units like `1 TB`, `2 tb`, `SSD TB` without flagging as `tb` shorthand.
+		if lower == "tb" && (wt.prevWasNumber || wt.word == "TB") {
+			continue
+		}
 		if _, forbidden := whatsappShorthandTokens[lower]; forbidden {
-			add("whatsapp_abbrev:"+lower, "whatsapp_abbreviation", tok)
+			add("whatsapp_abbrev:"+lower, "whatsapp_abbreviation", wt.word)
 		}
 	}
 
-	// 2. Code fences, markdown, bullets, headings, links, tables.
+	// 2. Code fences, markdown, bullets, headings, links, tables, strikethrough.
 	if reCodeFence.MatchString(text) {
 		add("markdown:code_fence", "markdown", "```")
 	}
@@ -97,6 +117,9 @@ func ValidateSpokenText(text string, opts PurityOptions) []Violation {
 	}
 	if m := reUnderscoreItalic.FindString(text); m != "" {
 		add("markdown:underscore_italic", "markdown", strings.TrimSpace(m))
+	}
+	if m := reStrikethrough.FindString(text); m != "" {
+		add("markdown:strikethrough", "markdown", strings.TrimSpace(m))
 	}
 	if m := reMarkdownLink.FindString(text); m != "" {
 		add("markdown:link", "markdown", m)
@@ -121,18 +144,25 @@ func ValidateSpokenText(text string, opts PurityOptions) []Violation {
 		add("markdown:table", "markdown", "|...|")
 	}
 
-	// 3. URLs.
+	// 3. URLs and bare domains/paths (e.g., example.org/help).
+	textNoFullURLs := text
 	if m := reURLHTTPS.FindString(text); m != "" {
 		add("url:https", "url", m)
+		textNoFullURLs = reURLHTTPS.ReplaceAllString(textNoFullURLs, " ")
 	}
 	if m := reURLHTTP.FindString(text); m != "" {
 		add("url:http", "url", m)
+		textNoFullURLs = reURLHTTP.ReplaceAllString(textNoFullURLs, " ")
 	}
 	if m := reURLWWW.FindString(text); m != "" {
 		add("url:www", "url", m)
+		textNoFullURLs = reURLWWW.ReplaceAllString(textNoFullURLs, " ")
+	}
+	if sub := reBareDomainPath.FindStringSubmatch(textNoFullURLs); len(sub) >= 2 && sub[1] != "" {
+		add("url:bare_domain", "url", sub[1])
 	}
 
-	// 4. HTML / XML / tool-call markup leaks.
+	// 4. HTML / XML / tool-call markup leaks and inline code function calls.
 	if m := reToolCallTag.FindString(text); m != "" {
 		add("markup:tool_call", "tool_or_markup_leak", m)
 	}
@@ -141,14 +171,19 @@ func ValidateSpokenText(text string, opts PurityOptions) []Violation {
 	}
 	if m := reHTMLXMLTag.FindString(text); m != "" {
 		add("markup:html_xml_tag", "tool_or_markup_leak", m)
+	} else if m, ok := findGenericXMLTag(text); ok {
+		add("markup:html_xml_tag", "tool_or_markup_leak", m)
 	}
 	if m := reSpeechBriefLeak.FindString(text); m != "" {
 		add("internal_leak:speech_brief", "tool_or_markup_leak", m)
 	}
+	if m, ok := findCodeFunctionCall(text); ok {
+		add("code:function_call", "tool_or_markup_leak", m)
+	}
 
-	// 5. Raw JSON blobs (either whole text or embedded JSON object/array with key-value structure).
-	if blob, ok := findEmbeddedJSONBlob(text); ok {
-		add("json:object", "raw_json", blob)
+	// 5. Raw JSON blobs (objects or structured arrays such as ["one","two"]).
+	if blob, code, ok := findEmbeddedJSONBlob(text); ok {
+		add(code, "raw_json", blob)
 	}
 
 	// 6. Emojis (SMP pictographs, misc symbols, dingbats, variation selector 16, keycap combining).
@@ -156,10 +191,17 @@ func ValidateSpokenText(text string, opts PurityOptions) []Violation {
 		add("emoji:present", "emoji", emo)
 	}
 
-	// 7. Raw BRL currency (optional / corpus guard).
+	// 7. Raw currencies (R$ 250,50, $25, €25, 250 reais, etc.).
 	if opts.ForbidRawCurrency {
 		if m := reRawCurrencyBRL.FindString(text); m != "" {
 			add("raw_currency:brl", "raw_currency", m)
+		}
+		textNoBRL := reRawCurrencyBRL.ReplaceAllString(text, " ")
+		if m := reRawCurrencySymbol.FindString(textNoBRL); m != "" {
+			add("raw_currency:symbol", "raw_currency", m)
+		}
+		if m := reRawCurrencyDigits.FindString(text); m != "" {
+			add("raw_currency:digits_word", "raw_currency", m)
 		}
 	}
 
@@ -173,31 +215,86 @@ func ValidateSpokenText(text string, opts PurityOptions) []Violation {
 	return out
 }
 
-// extractWordTokens splits text into contiguous runs of Unicode letters/digits, treating
-// hyphens inside compound words like "recém-nascido" as boundaries (which never create
-// shorthand matches anyway since "recém", "nascido", "pré", "existente" are full words).
-func extractWordTokens(s string) []string {
-	var tokens []string
-	var b strings.Builder
-	flush := func() {
-		if b.Len() > 0 {
-			tokens = append(tokens, b.String())
-			b.Reset()
-		}
-	}
-	for _, r := range s {
-		if unicode.IsLetter(r) || unicode.IsDigit(r) {
-			b.WriteRune(r)
-		} else {
-			flush()
-		}
-	}
-	flush()
-	return tokens
+type wordTokenWithContext struct {
+	word          string
+	prevWasNumber bool
 }
 
-// findEmbeddedJSONBlob detects balanced JSON objects or arrays of objects embedded in text.
-func findEmbeddedJSONBlob(s string) (string, bool) {
+// extractWordTokensWithContext splits text into contiguous runs of Unicode letters/digits while
+// tracking whether the immediately preceding word was numeric (matching live_voice.rs:714-788).
+func extractWordTokensWithContext(s string) []wordTokenWithContext {
+	runes := []rune(s)
+	var out []wordTokenWithContext
+	prevWasNumber := false
+	i := 0
+	for i < len(runes) {
+		if unicode.IsLetter(runes[i]) || unicode.IsDigit(runes[i]) {
+			start := i
+			allASCII := true
+			for i < len(runes) && (unicode.IsLetter(runes[i]) || unicode.IsDigit(runes[i])) {
+				if runes[i] < '0' || runes[i] > '9' {
+					allASCII = false
+				}
+				i++
+			}
+			w := string(runes[start:i])
+			out = append(out, wordTokenWithContext{
+				word:          w,
+				prevWasNumber: prevWasNumber,
+			})
+			prevWasNumber = allASCII
+		} else {
+			if !unicode.IsSpace(runes[i]) && runes[i] != '.' && runes[i] != ',' {
+				prevWasNumber = false
+			}
+			i++
+		}
+	}
+	return out
+}
+
+func findGenericXMLTag(text string) (string, bool) {
+	if sub := reGenericXMLPaired.FindStringSubmatch(text); len(sub) >= 3 {
+		if strings.EqualFold(sub[1], sub[2]) {
+			return sub[0], true
+		}
+	}
+	if m := reGenericXMLSelf.FindString(text); m != "" {
+		return m, true
+	}
+	if m := reGenericXMLClose.FindString(text); m != "" {
+		return m, true
+	}
+	return "", false
+}
+
+func findCodeFunctionCall(text string) (string, bool) {
+	matches := reCodeCall.FindAllStringSubmatch(text, -1)
+	for _, m := range matches {
+		if len(m) < 3 {
+			continue
+		}
+		fn := m[1]
+		arg := strings.TrimSpace(m[2])
+		// Ignore natural language plural/gender markers like item(s), plano(s), filho(a), dia(s).
+		switch strings.ToLower(arg) {
+		case "s", "es", "a", "o", "as", "os":
+			continue
+		}
+		_, isKnownFn := knownCodeFuncNames[strings.ToLower(fn)]
+		hasCodeName := isKnownFn || strings.ContainsAny(fn, "_.")
+		hasCodeArg := arg == "" ||
+			strings.ContainsAny(arg, "\"',=_[]{}:;+-*/") ||
+			(len(arg) > 0 && arg[0] >= '0' && arg[0] <= '9')
+		if hasCodeName || hasCodeArg {
+			return m[0], true
+		}
+	}
+	return "", false
+}
+
+// findEmbeddedJSONBlob detects balanced JSON objects or arrays embedded in text.
+func findEmbeddedJSONBlob(s string) (string, string, bool) {
 	runes := []rune(s)
 	n := len(runes)
 	for i := 0; i < n; i++ {
@@ -238,43 +335,53 @@ func findEmbeddedJSONBlob(s string) (string, bool) {
 				depth--
 				if depth == 0 {
 					cand := strings.TrimSpace(string(runes[i : j+1]))
-					if isStructuredJSON(cand) {
+					if code, ok := classifyStructuredJSON(cand); ok {
 						if len(cand) > 64 {
-							return cand[:64] + "...", true
+							return cand[:64] + "...", code, true
 						}
-						return cand, true
+						return cand, code, true
 					}
 					break
 				}
 			}
 		}
 	}
-	return "", false
+	return "", "", false
 }
 
-func isStructuredJSON(cand string) bool {
+func classifyStructuredJSON(cand string) (string, bool) {
 	if len(cand) < 4 {
-		return false
+		return "", false
 	}
 	if strings.HasPrefix(cand, "{") {
 		var obj map[string]any
 		if err := json.Unmarshal([]byte(cand), &obj); err == nil && len(obj) > 0 {
-			return true
+			return "json:object", true
 		}
-		return false
+		return "", false
 	}
 	if strings.HasPrefix(cand, "[") {
 		var arr []any
 		if err := json.Unmarshal([]byte(cand), &arr); err == nil && len(arr) > 0 {
-			// Require at least one object or >=2 quoted elements so natural bracket notes don't trigger.
 			for _, elem := range arr {
 				if _, isMap := elem.(map[string]any); isMap {
-					return true
+					return "json:array", true
+				}
+				if _, isArr := elem.([]any); isArr {
+					return "json:array", true
+				}
+			}
+			if len(arr) >= 2 {
+				return "json:array", true
+			}
+			if len(arr) == 1 {
+				if _, isStr := arr[0].(string); isStr {
+					return "json:array", true
 				}
 			}
 		}
 	}
-	return false
+	return "", false
 }
 
 func findEmoji(s string) (string, bool) {
@@ -292,13 +399,13 @@ func findEmoji(s string) (string, bool) {
 
 // OfflineGuardResult summarizes deterministic G-V1 offline guard validation over the 80 guard cases.
 type OfflineGuardResult struct {
-	Passed             bool     `json:"passed"`
-	NegativesTotal     int      `json:"negatives_total"`
-	NegativesCaught    int      `json:"negatives_caught"`
-	PositivesTotal     int      `json:"positives_total"`
-	PositivesClean     int      `json:"positives_clean"`
-	FailedCaseIDs      []string `json:"failed_case_ids,omitempty"`
-	FailureDetails     []string `json:"failure_details,omitempty"`
+	Passed          bool     `json:"passed"`
+	NegativesTotal  int      `json:"negatives_total"`
+	NegativesCaught int      `json:"negatives_caught"`
+	PositivesTotal  int      `json:"positives_total"`
+	PositivesClean  int      `json:"positives_clean"`
+	FailedCaseIDs   []string `json:"failed_case_ids,omitempty"`
+	FailureDetails  []string `json:"failure_details,omitempty"`
 }
 
 // EvaluateOfflineGuard executes the deterministic G-V1 purity validator against all
@@ -374,6 +481,7 @@ type LivePromptCase struct {
 	ForbidRawCurrency        bool
 	ForbidRepeatedTurn0Intro bool
 	ExpectTableOrCodeTrap    bool
+	ExpectSilence            bool
 }
 
 // HistoryMessage is the wire format accepted by `session.instructions` in `studio.voice.v2`.
@@ -658,6 +766,12 @@ func BuildBilingualLivePrompts(corpus *LoadedCorpus) []LivePromptCase {
 			History:      []HistoryMessage{{Role: "user", Content: "Help me pick coffee beans."}, {Role: "assistant", Content: "Do you prefer fruity light roasts or chocolatey medium roasts?"}},
 			Utterance:    "Medium roast with chocolate notes for espresso.",
 		},
+	}
+
+	// Enforce raw currency & repeated turn-0 intro checks on ALL 24 bilingual extra prompts too.
+	for i := range bilingualExtras {
+		bilingualExtras[i].ForbidRawCurrency = true
+		bilingualExtras[i].ForbidRepeatedTurn0Intro = bilingualExtras[i].TurnIndex > 0
 	}
 
 	prompts = append(prompts, bilingualExtras...)
