@@ -270,6 +270,39 @@ func LoadMonoWAV24k(path string) ([]int16, error) {
 	return out, nil
 }
 
+// TrimSilenceEdges removes leading and trailing silent hops (RMS < minRMS) so
+// concatenated multi-pause probe segments preserve exact inter-segment silence gaps.
+func TrimSilenceEdges(samples []int16, hopSamples int, minRMS float64) []int16 {
+	if hopSamples <= 0 {
+		hopSamples = HopSamples
+	}
+	nHops := len(samples) / hopSamples
+	if nHops == 0 {
+		return nil
+	}
+	first, last := -1, -1
+	for h := 0; h < nHops; h++ {
+		if ComputeRMS(samples[h*hopSamples:(h+1)*hopSamples]) >= minRMS {
+			if first < 0 {
+				first = h
+			}
+			last = h
+		}
+	}
+	if first < 0 {
+		return nil
+	}
+	trimmed := append([]int16(nil), samples[first*hopSamples:(last+1)*hopSamples]...)
+	fade := min(len(trimmed)/4, SampleRateHz/200) // up to 5 ms smooth edge taper
+	for i := 0; i < fade; i++ {
+		w := 0.5 * (1.0 - math.Cos(math.Pi*float64(i)/float64(fade)))
+		trimmed[i] = clampInt16(float64(trimmed[i]) * w)
+		j := len(trimmed) - 1 - i
+		trimmed[j] = clampInt16(float64(trimmed[j]) * w)
+	}
+	return trimmed
+}
+
 // SynthesizeWordBoundaryProbePCM generates a realistic two-word spoken utterance separated by
 // a brief natural inter-word micro-pause (~130 ms, well below studio.rs's 467 ms VAD hang time)
 // to verify word-boundary VAD continuity without mid-word splitting.
@@ -529,19 +562,42 @@ func normCorr(a, b []int16, step int) float64 {
 	return math.Abs(dot) / math.Sqrt(ea*eb)
 }
 
-// WaveformsCorrelated reports whether a's active voiced window matches any lag in b with
-// normalized cross-correlation >= threshold (invariant to offset, padding, and scaling).
-func WaveformsCorrelated(a, b []int16, threshold float64) bool {
-	if len(a) < HopSamples*4 || len(b) < HopSamples*4 {
+func trimLeadingQuiet(samples []int16, maxSkip int) int {
+	limit := min(len(samples), maxSkip)
+	for i := 0; i < limit; i++ {
+		if samples[i] >= 50 || samples[i] <= -50 {
+			return i
+		}
+	}
+	return 0
+}
+
+func waveformsCorrelatedOneWay(a, b []int16, threshold float64) bool {
+	winLen := HopSamples * 4
+	if len(a) < winLen || len(b) < winLen {
 		return false
 	}
 	startA := max(0, FindActiveVoiceWindow(a, 0, 4, HopSamples, 150.0, 90.0))
-	winLen := min(len(a)-startA, min(len(b), HopSamples*4))
-	segB := b[:min(len(b), SampleRateHz*3)]
-	if winLen < HopSamples*4 || len(segB) < winLen {
+	if skip := trimLeadingQuiet(a[startA:], HopSamples); startA+skip+winLen <= len(a) {
+		startA += skip
+	}
+	if len(a)-startA < winLen {
 		return false
 	}
 	segA := a[startA : startA+winLen]
+
+	startB := max(0, FindActiveVoiceWindow(b, 0, 4, HopSamples, 150.0, 90.0))
+	loB := max(0, startB-SampleRateHz)
+	hiB := min(len(b), startB+SampleRateHz*3)
+	if hiB-loB < winLen {
+		loB = 0
+		hiB = min(len(b), SampleRateHz*3)
+	}
+	segB := b[loB:hiB]
+	if len(segB) < winLen {
+		return false
+	}
+
 	bestLag, bestC := 0, -1.0
 	for lag := 0; lag+winLen <= len(segB); lag += 6 {
 		if c := normCorr(segA, segB[lag:lag+winLen], 6); c > bestC {
@@ -556,6 +612,35 @@ func WaveformsCorrelated(a, b []int16, threshold float64) bool {
 	return false
 }
 
+// WaveformsCorrelated reports whether a and b share correlated active voiced speech at any
+// positive or negative lag with normalized cross-correlation >= threshold (symmetric and
+// invariant to leading silence, padding, offset, and scaling).
+func WaveformsCorrelated(a, b []int16, threshold float64) bool {
+	if len(a) < HopSamples*4 || len(b) < HopSamples*4 {
+		return false
+	}
+	return waveformsCorrelatedOneWay(a, b, threshold) || waveformsCorrelatedOneWay(b, a, threshold)
+}
+
+// IsSustainedVoicedHop reports whether a playback hop carries genuine sustained voiced energy
+// (rejecting isolated impulse spikes in otherwise silent audio).
+func IsSustainedVoicedHop(hop []int16) bool {
+	if len(hop) < HopSamples/2 || ComputeRMS(hop) < 150.0 {
+		return false
+	}
+	active := 0
+	zeroCrossings := 0
+	for i, s := range hop {
+		if s >= 50 || s <= -50 {
+			active++
+		}
+		if i > 0 && ((hop[i-1] >= 0 && s < 0) || (hop[i-1] < 0 && s >= 0)) {
+			zeroCrossings++
+		}
+	}
+	return active*2 >= len(hop) && zeroCrossings >= 2
+}
+
 // LocalPlaybackSink models a real paced audio output sink playing current-cue PCM16 frames
 // hop-by-hop and halting immediately with observed cessation timestamps on barge-in.
 type LocalPlaybackSink struct {
@@ -565,6 +650,7 @@ type LocalPlaybackSink struct {
 	stopped         bool
 	wasActiveOnStop bool
 	voicedPlayed    bool
+	voicedHopsRun   int
 	stopReqCh       chan struct{}
 	stoppedCh       chan time.Time
 	voicedPlayedCh  chan struct{}
@@ -633,9 +719,16 @@ func (p *LocalPlaybackSink) run() {
 				hop = p.queue
 				p.queue = nil
 			}
-			if len(hop) > 0 && ComputeRMS(hop) >= 150.0 {
-				p.voicedPlayed = true
-				p.voicedOnce.Do(func() { close(p.voicedPlayedCh) })
+			if len(hop) > 0 {
+				if IsSustainedVoicedHop(hop) {
+					p.voicedHopsRun++
+					if p.voicedHopsRun >= 3 {
+						p.voicedPlayed = true
+						p.voicedOnce.Do(func() { close(p.voicedPlayedCh) })
+					}
+				} else {
+					p.voicedHopsRun = 0
+				}
 			}
 			p.mu.Unlock()
 		}
@@ -1142,22 +1235,26 @@ func DetectMidWordClip(samples []int16, sampleRate int) (bool, string) {
 	if rms < 50.0 {
 		return true, "silent_pcm_buffer"
 	}
-	// Require >= 80 ms of sustained voiced sub-frames (rejects impulse clicks padded with zeros).
-	if subLen := sampleRate / 200; subLen >= 20 {
-		voicedSubs := 0
-		for off := 0; off+subLen <= len(samples); off += subLen {
-			sub := samples[off : off+subLen]
+	// Require >= 80 ms of genuinely voiced 1 ms frames AND >= 70 ms of actual active samples
+	// (|s| >= 50) within those frames so quarter-active blocks padded with zeros cannot spoof duration.
+	if msLen := sampleRate / 1000; msLen >= 8 {
+		voicedMs := 0
+		voicedActiveSamples := 0
+		for off := 0; off+msLen <= len(samples); off += msLen {
+			sub := samples[off : off+msLen]
 			active := 0
 			for _, s := range sub {
 				if s >= 50 || s <= -50 {
 					active++
 				}
 			}
-			if active*4 >= subLen && ComputeRMS(sub) >= 100.0 {
-				voicedSubs++
+			if active*2 >= msLen && ComputeRMS(sub) >= 100.0 {
+				voicedMs++
+				voicedActiveSamples += active
 			}
 		}
-		if voicedSubs < 16 {
+		minActiveSamples := (sampleRate * 70) / 1000
+		if voicedMs < 80 || voicedActiveSamples < minActiveSamples {
 			return true, "insufficient_voiced_speech_duration"
 		}
 	}

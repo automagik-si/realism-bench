@@ -49,9 +49,13 @@ func TestComputeHistogram(t *testing.T) {
 }
 
 func validTestReceipt() *Receipt {
-	cells := make(map[string]BargeInCellResult, len(requiredGV2Cells))
-	for _, key := range requiredGV2Cells {
-		cells[key] = BargeInCellResult{Locale: strings.Split(key, "/")[0], PassedUnder300: 20, Measured: 20, Total: 20, Ratio: "20/20", P50StopMs: 25, P95StopMs: 60, MaxStopMs: 80, Passed: true}
+	cells := make(map[string]BargeInCellResult, len(requiredGV2CellSpecs))
+	for _, spec := range requiredGV2CellSpecs {
+		cells[spec.key] = BargeInCellResult{
+			Locale: spec.locale, SNRdB: spec.snrDB,
+			PassedUnder300: 20, Measured: 20, Total: 20, Ratio: "20/20",
+			P50StopMs: 25, P95StopMs: 60, MaxStopMs: 80, Passed: true,
+		}
 	}
 	return &Receipt{
 		GeneratedAtUTC: "2026-12-14T20:00:00Z", AlexGitSHA: "a6779ac3b768b14baf296b809be38450b821c06e",
@@ -63,7 +67,7 @@ func validTestReceipt() *Receipt {
 			GV1: GV1SuiteResult{Executed: true, Passed: true, CorpusSHA256Verified: true, OfflineGuardPassed: true, OfflineNegativesRatio: "40/40", OfflinePositivesRatio: "40/40", LivePromptsTarget: 64, LivePromptsExecuted: 64, TTSDispatchesInspected: 64},
 			GV2: GV2SuiteResult{Executed: true, Passed: true, EchoOnlyTotal: 20, EchoOnlyRatio: "0/20", PositiveMicSpeechVerified: true, NearEndCells: cells, DelegatedBrainSurvivedOnBargeIn: true, DelegatedBrainCancelledOnStopWork: true},
 			GV3: GV3SuiteResult{Executed: true, Passed: true, SmallTalkTurns: 6, SmallTalkWarmP95TTFAMs: 210, DeepToolTurns: 2, DeepToolBrainAdmittedCount: 2, DeepToolAckMaxTTFAMs: 240, DeepToolSummariesExactOne: 2, SupersessionVerified: true, DuplicateUtteranceRejected: true},
-			GV4: GV4SuiteResult{Executed: true, Passed: true, NegotiatedSampleRateHz: SampleRateHz, TotalAudioFramesVerified: 120, TTSDispatchCount: 10, TTSCompleteCount: 10, MuteUnmuteCycles: 6, PostMuteMicRecoveryVerified: true, WordBoundaryVADVerified: true},
+			GV4: GV4SuiteResult{Executed: true, Passed: true, NegotiatedSampleRateHz: SampleRateHz, TotalAudioFramesVerified: 300, TTSDispatchCount: 150, TTSCompleteCount: 150, MuteUnmuteCycles: 6, PostMuteMicRecoveryVerified: true, WordBoundaryVADVerified: true, MidListPrematureInterruptions: 0, MultiPauseEnumerationVerified: true},
 		},
 		LatencyMs: LatencySummary{
 			MouthTTFAMs:     LatencyHistogram{Count: 72, MinMs: 180, P50Ms: 210, P95Ms: 240, MaxMs: 260},
@@ -245,6 +249,35 @@ func TestSignReceiptProvenancePreservesGV5FailureAndRedactsLeaks(t *testing.T) {
 			{"gv2_empty_hist", func(r *Receipt) { r.LatencyMs.BargeInStopMs = LatencyHistogram{} }},
 			{"gv3_empty_brain_hist", func(r *Receipt) { r.LatencyMs.BrainAdmittedMs = LatencyHistogram{} }},
 			{"gv4_one_frame", func(r *Receipt) { r.Suites.GV4.TotalAudioFramesVerified = 1 }},
+			// Astra R4 #8 independent mutations:
+			{"r4_gv2_wrong_cell_identity", func(r *Receipt) {
+				c := r.Suites.GV2.NearEndCells["pt-BR/-3dB"]
+				c.SNRdB = 6
+				r.Suites.GV2.NearEndCells["pt-BR/-3dB"] = c
+			}},
+			{"r4_gv2_20_of_20_with_max_900", func(r *Receipt) {
+				c := r.Suites.GV2.NearEndCells["pt-BR/0dB"]
+				c.MaxStopMs = 900
+				r.Suites.GV2.NearEndCells["pt-BR/0dB"] = c
+				r.LatencyMs.BargeInStopMs.MaxMs = 900
+			}},
+			{"r4_gv2_global_max_exceeds_every_cell", func(r *Receipt) {
+				r.LatencyMs.BargeInStopMs.MaxMs = 250
+			}},
+			{"r4_gv3_all_ttfa_samples_2000ms", func(r *Receipt) {
+				r.LatencyMs.MouthTTFAMs = LatencyHistogram{Count: 72, MinMs: 2000, P50Ms: 2000, P95Ms: 2000, MaxMs: 2000}
+			}},
+			{"r4_gv4_one_dispatch_despite_65_inspected", func(r *Receipt) {
+				r.Suites.GV1.TTSDispatchesInspected = 65
+				r.Suites.GV4.TTSDispatchCount = 1
+				r.Suites.GV4.TTSCompleteCount = 1
+			}},
+			{"r4_gv4_mid_list_premature_interruption", func(r *Receipt) {
+				r.Suites.GV4.MidListPrematureInterruptions = 1
+			}},
+			{"r4_gv4_multi_pause_unverified", func(r *Receipt) {
+				r.Suites.GV4.MultiPauseEnumerationVerified = false
+			}},
 		}
 		for _, tc := range contradictions {
 			r := validTestReceipt()

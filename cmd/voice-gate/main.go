@@ -34,6 +34,7 @@ func runCLI(args []string) int {
 	fs.StringVar(&cfg.STTEndpoint, "stt-endpoint", "", "Live STT endpoint URL (redacted in signed receipt)")
 	fs.StringVar(&cfg.NearEndClipsDir, "near-end-clips-dir", "", "Directory containing recorded pt-BR/ and en/ near-end interrupt WAV clips (required for certification)")
 	fs.StringVar(&cfg.WebEchoModule, "web-echo-module", "", "Path to alex-harness apps/web/src/lib/voiceEcho.ts for R7 speakerGuard + doubleTalkDetector (required for certification)")
+	fs.StringVar(&cfg.EnumerationClip, "enumeration-clip", "", "Optional 24 kHz WAV file, comma-separated 4 WAV paths, or directory of WAV clips for the G-V4 multi-pause enumeration probe")
 	fs.StringVar(&cfg.ReceiptOut, "receipt-out", "", "Output path for canonical signed G-V5 JSON receipt")
 	fs.BoolVar(&cfg.AllowRemote, "allow-remote", true, "Send allow_remote=true on studio.start")
 	fs.BoolVar(&cfg.DebugNonPassing, "debug-non-passing", false, "Explicit non-passing debug mode allowing <20 G-V2 trials (blocks overall_pass=true)")

@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 )
 
 const (
@@ -43,6 +44,7 @@ type RunnerConfig struct {
 	ReceiptOut        string
 	NearEndClipsDir   string
 	WebEchoModule     string
+	EnumerationClip   string
 	AllowRemote       bool
 	DebugNonPassing   bool
 	TurnTimeout       time.Duration
@@ -112,11 +114,13 @@ type continuityTracker struct {
 	truncatedMarkedCompleted    int
 	midWordClips                int
 	muteCycles                  int
-	muteDeadlocks               int
-	postMuteMicRecoveryVerified bool
-	wordBoundaryVADVerified     bool
-	maxClearedEpoch             uint64
-	failures                    []string
+	muteDeadlocks                 int
+	postMuteMicRecoveryVerified   bool
+	wordBoundaryVADVerified       bool
+	midListPrematureInterruptions int
+	multiPauseEnumerationVerified bool
+	maxClearedEpoch               uint64
+	failures                      []string
 
 	cues            map[turnKey]*cueState
 	cueOrder        []turnKey
@@ -164,8 +168,86 @@ func (ct *continuityTracker) isCorrelatedRAIITrunc(ev *WireEvent, ep, expectedEp
 }
 
 type cueTrack struct {
+	key                turnKey
 	phase, text        string
 	audio, done, trunc bool
+	turnDone           bool
+}
+
+type orderedCueTracker struct {
+	open           map[turnKey]*cueTrack
+	byPhase        map[string][]*cueTrack
+	orderViolation bool
+}
+
+func newOrderedCueTracker() *orderedCueTracker {
+	return &orderedCueTracker{
+		open:    make(map[turnKey]*cueTrack),
+		byPhase: make(map[string][]*cueTrack),
+	}
+}
+
+func (o *orderedCueTracker) dispatch(k turnKey, phase, text string) *cueTrack {
+	tr := &cueTrack{key: k, phase: phase, text: text}
+	o.open[k] = tr
+	o.byPhase[phase] = append(o.byPhase[phase], tr)
+	return tr
+}
+
+func (o *orderedCueTracker) markAudio(k turnKey) *cueTrack {
+	tr := o.open[k]
+	if tr != nil {
+		tr.audio = true
+	}
+	return tr
+}
+
+func (o *orderedCueTracker) markComplete(k turnKey, trunc bool) *cueTrack {
+	tr := o.open[k]
+	if tr != nil {
+		tr.done = true
+		tr.trunc = trunc
+		if trunc {
+			delete(o.open, k)
+		}
+	}
+	return tr
+}
+
+func (o *orderedCueTracker) markTurnDone(k turnKey) (*cueTrack, bool) {
+	tr := o.open[k]
+	delete(o.open, k)
+	if tr == nil || !tr.done || tr.trunc || !tr.audio {
+		return tr, false
+	}
+	for _, prev := range o.byPhase[tr.phase] {
+		if prev == tr {
+			break
+		}
+		if !prev.trunc && !prev.turnDone {
+			o.orderViolation = true
+			return tr, false
+		}
+	}
+	tr.turnDone = true
+	return tr, true
+}
+
+func (o *orderedCueTracker) openCount() int {
+	return len(o.open)
+}
+
+func (o *orderedCueTracker) completedText(phase string) string {
+	if o.orderViolation {
+		return ""
+	}
+	var b strings.Builder
+	for _, tr := range o.byPhase[phase] {
+		if tr.turnDone && tr.done && !tr.trunc && tr.audio {
+			appendSpoken(&b, tr.text)
+		}
+	}
+	return b.String()
 }
 
 func appendSpoken(b *strings.Builder, s string) {
@@ -173,16 +255,6 @@ func appendSpoken(b *strings.Builder, s string) {
 		b.WriteByte(' ')
 	}
 	b.WriteString(s)
-}
-
-func completeCueTrack(m map[turnKey]*cueTrack, k turnKey, dst *strings.Builder) bool {
-	tr := m[k]
-	delete(m, k)
-	if tr != nil && tr.done && !tr.trunc && tr.audio {
-		appendSpoken(dst, tr.text)
-		return true
-	}
-	return false
 }
 
 func (ct *continuityTracker) addFailure(msg string) {
@@ -439,21 +511,29 @@ func (ct *continuityTracker) toResult(executed bool) GV4SuiteResult {
 		if !ct.wordBoundaryVADVerified {
 			appendUniqueFailure(&failures, "word_boundary_vad_not_verified")
 		}
+		if ct.midListPrematureInterruptions > 0 {
+			appendUniqueFailure(&failures, fmt.Sprintf("mid_list_premature_interruptions:%d", ct.midListPrematureInterruptions))
+		}
+		if !ct.multiPauseEnumerationVerified {
+			appendUniqueFailure(&failures, "multi_pause_enumeration_not_verified")
+		}
 	}
 	res := GV4SuiteResult{
-		Executed:                    executed,
-		NegotiatedSampleRateHz:      ct.negotiatedRate,
-		TotalAudioFramesVerified:    ct.totalFrames,
-		TTSDispatchCount:            ct.ttsDispatches,
-		TTSCompleteCount:            ct.ttsCompletes,
-		SampleRateMismatches:        ct.sampleRateMismatches,
-		TruncatedMarkedCompleted:    ct.truncatedMarkedCompleted,
-		MidWordVADClips:             ct.midWordClips,
-		MuteUnmuteCycles:            ct.muteCycles,
-		MuteUnmuteDeadlocks:         ct.muteDeadlocks,
-		PostMuteMicRecoveryVerified: ct.postMuteMicRecoveryVerified,
-		WordBoundaryVADVerified:     ct.wordBoundaryVADVerified,
-		Failures:                    failures,
+		Executed:                      executed,
+		NegotiatedSampleRateHz:        ct.negotiatedRate,
+		TotalAudioFramesVerified:      ct.totalFrames,
+		TTSDispatchCount:              ct.ttsDispatches,
+		TTSCompleteCount:              ct.ttsCompletes,
+		SampleRateMismatches:          ct.sampleRateMismatches,
+		TruncatedMarkedCompleted:      ct.truncatedMarkedCompleted,
+		MidWordVADClips:               ct.midWordClips,
+		MuteUnmuteCycles:              ct.muteCycles,
+		MuteUnmuteDeadlocks:           ct.muteDeadlocks,
+		PostMuteMicRecoveryVerified:   ct.postMuteMicRecoveryVerified,
+		WordBoundaryVADVerified:       ct.wordBoundaryVADVerified,
+		MidListPrematureInterruptions: ct.midListPrematureInterruptions,
+		MultiPauseEnumerationVerified: ct.multiPauseEnumerationVerified,
+		Failures:                      failures,
 	}
 	res.Passed = executed &&
 		ct.negotiatedRate > 0 &&
@@ -467,6 +547,8 @@ func (ct *continuityTracker) toResult(executed bool) GV4SuiteResult {
 		ct.muteDeadlocks == 0 &&
 		ct.postMuteMicRecoveryVerified &&
 		ct.wordBoundaryVADVerified &&
+		ct.midListPrematureInterruptions == 0 &&
+		ct.multiPauseEnumerationVerified &&
 		len(failures) == 0
 	return res
 }
@@ -665,6 +747,7 @@ type turnObservation struct {
 	mouthTTFAMs                []float64
 	numericTTFACount           int
 	ttfaOnFirstCue             bool
+	firstAudioMatchedTTFACue   bool
 	nonFirstCueTTFA            int
 	sawReplyDispatch           bool
 	sawAckDispatch             bool
@@ -683,9 +766,13 @@ type turnObservation struct {
 	sawMouthReply              bool
 	sawMouthAck                bool
 	ackJobID                   string
+	ackText                    string
+	ackDispatched              string
+	ackCompletedCues           int
 	ackTTFAMs                  *float64
 	ackAudioFrames             int
 	replyAudioFrames           int
+	replyCompletedCues         int
 	replyText                  string
 	replyDispatched            string
 	summaryAudioFrames         int
@@ -697,6 +784,7 @@ type turnObservation struct {
 	summaryMetricsSeen         bool
 	summaryMetricCount         *uint64
 	staleOrMismatchedSummaries int
+	cueOrderViolations         int
 	replyMetricsSeen           bool
 	sawTurnMetrics             bool
 	lastBrainCalls             *uint64
@@ -728,26 +816,39 @@ func textCoverageComplete(expected, dispatched string) bool {
 	return normalizeCompareText(dispatched) == exp
 }
 
-func countSpokenSentences(s string) int {
+// splitSpokenSentences matches R7 studio.rs:329-335 sentence splitting rules:
+// splits on '\n' or sentence punctuation (., !, ?, …) when followed by Unicode whitespace
+// (including \u00a0 NBSP) or end-of-string, while preserving decimals like 12.50.
+func splitSpokenSentences(s string) []string {
 	runes := []rune(strings.TrimSpace(s))
-	count, inWord := 0, false
-	for i, r := range runes {
-		nextWS := i == len(runes)-1 || runes[i+1] == ' ' || runes[i+1] == '\n' || runes[i+1] == '\t' || strings.ContainsRune("\"'()”’", runes[i+1])
-		isDecimal := r == '.' && i > 0 && runes[i-1] >= '0' && runes[i-1] <= '9' && i+1 < len(runes) && runes[i+1] >= '0' && runes[i+1] <= '9'
-		isEllipsis := r == '…' || (r == '.' && i >= 2 && runes[i-1] == '.' && runes[i-2] == '.')
-		if r == '\n' || isEllipsis || ((r == '.' || r == '!' || r == '?') && !isDecimal && nextWS) {
-			if inWord {
-				count++
-				inWord = false
+	if len(runes) == 0 {
+		return nil
+	}
+	var out []string
+	var cur strings.Builder
+	for i, ch := range runes {
+		cur.WriteRune(ch)
+		atNewline := ch == '\n'
+		atPunct := ch == '.' || ch == '!' || ch == '?' || ch == '…'
+		nextIsWSOrEnd := i+1 >= len(runes) || unicode.IsSpace(runes[i+1])
+		prevIsDigit := i > 0 && runes[i-1] >= '0' && runes[i-1] <= '9'
+		nextIsDigit := i+1 < len(runes) && runes[i+1] >= '0' && runes[i+1] <= '9'
+		isDecimal := ch == '.' && prevIsDigit && nextIsDigit
+		if atNewline || (atPunct && !isDecimal && nextIsWSOrEnd) {
+			if seg := strings.TrimSpace(cur.String()); seg != "" {
+				out = append(out, seg)
 			}
-		} else if !strings.ContainsRune(" \n\t\"'()”’", r) {
-			inWord = true
+			cur.Reset()
 		}
 	}
-	if inWord {
-		count++
+	if tail := strings.TrimSpace(cur.String()); tail != "" {
+		out = append(out, tail)
 	}
-	return count
+	return out
+}
+
+func countSpokenSentences(s string) int {
+	return len(splitSpokenSentences(s))
 }
 
 func runSingleUtteranceTurn(
@@ -798,21 +899,23 @@ func collectUtteranceTurn(
 	var (
 		activePhase           string // "", "reply", "ack", "summary"
 		replyText             string
-		replyDispatched       strings.Builder
-		replyCompletedCues    int
+		ackText               string
 		summaryText           string
-		summaryDispatched     strings.Builder
 		summaryReplySeen      bool
 		awaitingBrainDone     bool
 		awaitingSummary       bool
 		lastCueDoneAt         time.Time
-		openCues              = make(map[turnKey]*cueTrack)
+		cues                  = newOrderedCueTracker()
 		runningTools          = make(map[string]int)
 		pendingSentenceWaitAt time.Time
+		ttfaCueKey            turnKey
+		hasTTFACue            bool
+		firstAudioCueKey      turnKey
+		sawFirstAudioDelta    bool
 	)
 
 	isTurnCompleteEnoughToSettle := func() (ready bool, exact bool, grace time.Duration) {
-		if len(openCues) > 0 || awaitingBrainDone || awaitingSummary {
+		if cues.openCount() > 0 || awaitingBrainDone || awaitingSummary {
 			return false, false, 0
 		}
 		if obs.silentReply {
@@ -822,6 +925,7 @@ func collectUtteranceTurn(
 		if multiGrace < 2*time.Second {
 			multiGrace = 2 * time.Second
 		}
+		ackComplete := !obs.sawMouthAck || (obs.ackCompletedCues > 0 && obs.ackAudioFrames > 0 && textCoverageComplete(ackText, cues.completedText("ack")))
 		if obs.brainStarted {
 			if !obs.brainDone {
 				return false, false, 0
@@ -832,15 +936,19 @@ func collectUtteranceTurn(
 			if !summaryReplySeen || !obs.summaryMetricsSeen || obs.summaryCompletedCues == 0 {
 				return false, false, 0
 			}
-			if textCoverageComplete(summaryText, summaryDispatched.String()) {
+			if !cues.orderViolation && ackComplete && textCoverageComplete(summaryText, cues.completedText("summary")) {
 				return true, true, settleGrace
 			}
 			return true, false, multiGrace
 		}
-		if !obs.sawMouthReply || !obs.replyMetricsSeen || replyCompletedCues == 0 {
+		if obs.sawMouthAck {
+			// Announced ack without any brain.started is an incomplete delegation.
+			return true, false, settleGrace
+		}
+		if !obs.sawMouthReply || !obs.replyMetricsSeen || obs.replyCompletedCues == 0 {
 			return false, false, 0
 		}
-		if textCoverageComplete(replyText, replyDispatched.String()) {
+		if !cues.orderViolation && textCoverageComplete(replyText, cues.completedText("reply")) {
 			return true, true, settleGrace
 		}
 		return true, false, multiGrace
@@ -851,9 +959,16 @@ func collectUtteranceTurn(
 			obs.brainToolFailed += rem
 		}
 		obs.replyText = replyText
-		obs.replyDispatched = replyDispatched.String()
+		obs.replyDispatched = cues.completedText("reply")
+		obs.ackText = ackText
+		obs.ackDispatched = cues.completedText("ack")
 		obs.summaryText = summaryText
-		obs.summaryDispatched = summaryDispatched.String()
+		obs.summaryDispatched = cues.completedText("summary")
+		obs.firstAudioMatchedTTFACue = sawFirstAudioDelta && hasTTFACue && firstAudioCueKey == ttfaCueKey
+		if cues.orderViolation {
+			obs.cueOrderViolations++
+			exact = false
+		}
 		if !exact {
 			return obs, fmt.Errorf("turn_%s_incomplete_or_mismatched_text", sanitizeErrorCode(uttID))
 		}
@@ -895,7 +1010,7 @@ func collectUtteranceTurn(
 		// Reject stale-epoch events, allowing only strictly correlated RAII tts_complete(tts_truncated=true)
 		// cleanup from the immediately-preceding cancelled epoch before any new turn cue dispatches.
 		if ep, hasEp := ev.Uint64Field("epoch"); hasEp && ep < expectedEpoch {
-			if len(openCues) == 0 && len(obs.dispatches) == 0 && ct.isCorrelatedRAIITrunc(ev, ep, expectedEpoch) {
+			if cues.openCount() == 0 && len(obs.dispatches) == 0 && ct.isCorrelatedRAIITrunc(ev, ep, expectedEpoch) {
 				ct.recordEvent(ev)
 				continue
 			}
@@ -940,7 +1055,12 @@ func collectUtteranceTurn(
 
 		case "voice.mouth.ack":
 			obs.sawMouthAck = true
-			obs.ackJobID = strings.TrimSpace(ev.StringField("job_id"))
+			evJobID := strings.TrimSpace(ev.StringField("job_id"))
+			obs.ackJobID = evJobID
+			ackText = ev.StringField("text")
+			if evJobID == "" || (obs.brainJobID != "" && evJobID != obs.brainJobID) {
+				obs.mismatchedBrainEvents++
+			}
 			activePhase = "ack"
 
 		case "brain.started":
@@ -952,6 +1072,9 @@ func collectUtteranceTurn(
 			}
 			obs.brainStarted = true
 			obs.brainJobID = jid
+			if obs.sawMouthAck && obs.ackJobID != jid {
+				obs.mismatchedBrainEvents++
+			}
 			awaitingBrainDone = true
 
 		case "brain.tool":
@@ -1017,7 +1140,7 @@ func collectUtteranceTurn(
 				phase = "reply"
 			}
 			spoken := ev.StringField("spoken_text")
-			openCues[k] = &cueTrack{phase: phase, text: spoken}
+			cues.dispatch(k, phase, spoken)
 			obs.dispatches = append(obs.dispatches, spoken)
 			switch phase {
 			case "reply":
@@ -1033,6 +1156,8 @@ func collectUtteranceTurn(
 				obs.mouthTTFAMs = append(obs.mouthTTFAMs, fms)
 				if len(obs.dispatches) == 1 {
 					obs.ttfaOnFirstCue = true
+					ttfaCueKey = k
+					hasTTFACue = true
 					if phase == "ack" && obs.ackTTFAMs == nil {
 						obs.ackTTFAMs = &fms
 					}
@@ -1044,18 +1169,33 @@ func collectUtteranceTurn(
 		case "output_audio.delta":
 			ep, _ := ev.Uint64Field("epoch")
 			tid, _ := ev.Uint64Field("turn_id")
-			if tr := openCues[turnKey{epoch: ep, turnID: tid}]; tr != nil {
-				tr.audio = true
-				switch tr.phase {
-				case "ack":
-					obs.ackAudioFrames++
-				case "summary":
-					obs.summaryAudioFrames++
-				default:
+			k := turnKey{epoch: ep, turnID: tid}
+			b64 := ev.StringField("audio")
+			nonEmptyPCM := false
+			if b64 != "" {
+				if raw, dErr := base64.StdEncoding.DecodeString(b64); dErr == nil {
+					if pcm, pErr := DecodePCM16LEStrict(raw); pErr == nil && len(pcm) > 0 {
+						nonEmptyPCM = true
+					}
+				}
+			}
+			if nonEmptyPCM {
+				if !sawFirstAudioDelta {
+					sawFirstAudioDelta = true
+					firstAudioCueKey = k
+				}
+				if tr := cues.markAudio(k); tr != nil {
+					switch tr.phase {
+					case "ack":
+						obs.ackAudioFrames++
+					case "summary":
+						obs.summaryAudioFrames++
+					default:
+						obs.replyAudioFrames++
+					}
+				} else {
 					obs.replyAudioFrames++
 				}
-			} else {
-				obs.replyAudioFrames++
 			}
 
 		case "voice.tap.tts_complete":
@@ -1063,12 +1203,8 @@ func collectUtteranceTurn(
 			tid, _ := ev.Uint64Field("turn_id")
 			k := turnKey{epoch: ep, turnID: tid}
 			trunc, okTrunc := ev.BoolField("tts_truncated")
-			if tr := openCues[k]; tr != nil {
-				tr.done = true
-				tr.trunc = !okTrunc || trunc
-			}
+			cues.markComplete(k, !okTrunc || trunc)
 			if okTrunc && trunc {
-				delete(openCues, k)
 				lastCueDoneAt = time.Now()
 			}
 
@@ -1076,16 +1212,14 @@ func collectUtteranceTurn(
 			ep, _ := ev.Uint64Field("epoch")
 			tid, _ := ev.Uint64Field("turn_id")
 			k := turnKey{epoch: ep, turnID: tid}
-			tr := openCues[k]
-			delete(openCues, k)
-			if tr != nil && tr.done && !tr.trunc && tr.audio {
+			if tr, ok := cues.markTurnDone(k); ok && tr != nil {
 				switch tr.phase {
 				case "summary":
-					appendSpoken(&summaryDispatched, tr.text)
 					obs.summaryCompletedCues++
+				case "ack":
+					obs.ackCompletedCues++
 				case "reply":
-					appendSpoken(&replyDispatched, tr.text)
-					replyCompletedCues++
+					obs.replyCompletedCues++
 				}
 			}
 			lastCueDoneAt = time.Now()
@@ -1180,10 +1314,27 @@ func runGV1Live(
 		}
 		totalAudioFrames := obs.replyAudioFrames + obs.ackAudioFrames + obs.summaryAudioFrames
 		if totalAudioFrames == 0 ||
-			(obs.sawReplyDispatch && obs.replyAudioFrames == 0) ||
+			(!obs.sawMouthReply && !obs.brainStarted) ||
+			(obs.sawMouthReply && (!obs.sawReplyDispatch || obs.replyCompletedCues == 0 || obs.replyAudioFrames == 0 || !textCoverageComplete(obs.replyText, obs.replyDispatched))) ||
 			(obs.sawAckDispatch && obs.ackAudioFrames == 0) ||
 			(obs.sawSummaryDispatch && obs.summaryAudioFrames == 0) {
 			res.Failures = append(res.Failures, fmt.Sprintf("%s:missing_audio_frames", sanitizeErrorCode(p.ID)))
+		}
+		if obs.sawMouthAck {
+			if !obs.brainStarted || obs.brainJobID == "" || obs.ackJobID != obs.brainJobID ||
+				!obs.sawAckDispatch || obs.ackCompletedCues == 0 || obs.ackAudioFrames == 0 ||
+				!textCoverageComplete(obs.ackText, obs.ackDispatched) {
+				res.Failures = append(res.Failures, fmt.Sprintf("%s:incomplete_ack_phase", sanitizeErrorCode(p.ID)))
+			}
+		}
+		if obs.brainStarted {
+			if obs.brainJobID == "" || !obs.brainDone || obs.brainDoneJobID != obs.brainJobID ||
+				obs.brainStatus != "completed" || obs.mismatchedBrainEvents > 0 || obs.staleOrMismatchedSummaries > 0 ||
+				obs.summaryEvents != 1 || obs.summaryJobID != obs.brainJobID ||
+				!obs.sawSummaryDispatch || obs.summaryCompletedCues == 0 || obs.summaryAudioFrames == 0 ||
+				!textCoverageComplete(obs.summaryText, obs.summaryDispatched) {
+				res.Failures = append(res.Failures, fmt.Sprintf("%s:incomplete_delegation:status=%s", sanitizeErrorCode(p.ID), sanitizeErrorCode(obs.brainStatus)))
+			}
 		}
 
 		nonEmptyForPrompt := 0
@@ -1253,14 +1404,14 @@ func runGV1Live(
 }
 
 var gv2FarEndPhrases = []string{
-	"Explique em três frases completas como funciona a cobertura do plano individual em enfermaria e em apartamento.",
-	"Descreva em três frases claras quais serviços existem na rede própria de pronto atendimento, consultas e exames laboratoriais.",
-	"Conte em três frases completas qual é a diferença prática entre um plano com coparticipação e um plano sem coparticipação.",
-	"Explique em três frases faladas quais são os prazos de carência para urgência, emergência e inclusão de dependentes no contrato.",
-	"Explain in three complete spoken sentences how acoustic echo cancellation protects full-duplex voice calls from self-triggering.",
-	"Describe in three full spoken sentences why twenty four kilohertz mono audio and smooth prosody matter during live voice conversations.",
-	"Explain in three complete spoken sentences how background research tasks run without interrupting the conversational voice lane.",
-	"Describe in three full spoken sentences what happens when a caller interrupts an assistant politely in the middle of an explanation.",
+	"O plano individual em enfermaria cobre consultas, exames laboratoriais e internações na rede credenciada. Já a opção em apartamento garante quarto privativo com acompanhante durante toda a estadia. Você pode comparar os dois valores mensalmente.",
+	"Nossa rede própria oferece pronto atendimento vinte e quatro horas para casos de urgência e emergência. Além disso, temos clínicas integradas para consultas de rotina e exames de imagem. Tudo fica concentrado no mesmo sistema.",
+	"No plano com coparticipação a mensalidade fica mais baixa e há uma pequena taxa por uso. Sem coparticipação o valor mensal é fixo durante o ano todo. Escolha o formato ideal para sua rotina.",
+	"O atendimento de urgência e emergência começa a valer vinte e quatro horas após a assinatura do contrato. Consultas simples e exames básicos costumam ser liberados depois de trinta dias. Dependentes podem entrar na mesma proposta.",
+	"Acoustic echo cancellation listens to the speaker reference and subtracts it from the microphone stream continuously. That keeps the assistant from interrupting itself during natural conversation. Only real human speech triggers an immediate barge-in stop.",
+	"Streaming audio at twenty four kilohertz preserves natural vocal warmth and crisp consonant clarity across the entire call. Smooth sentence pacing prevents awkward clicks or abrupt mid-word cuts. Every response sounds steady from start to finish.",
+	"Complex research tasks run quietly in the background while the voice lane stays fast and responsive. The assistant confirms your request immediately and keeps listening. Once the work finishes, you hear one clear summary.",
+	"When a caller interrupts in the middle of an explanation, local playback stops right away. The server advances the audio epoch so stale frames never leak through. Conversation then continues smoothly on the new topic.",
 }
 
 var gv2NearEndPhrases = map[string][]string{
@@ -1414,9 +1565,9 @@ func runPositiveMicCandidateFlow(
 		return fmt.Errorf("vad_mid_word_split_detected:early_candidates=%d", earlyCandidates)
 	}
 
-	// Send 36 silent hops (~600 ms > studio.rs hang_frames=28) so server VAD endpoints cleanly.
+	// Send 66 silent hops (~1100 ms > studio.rs hang_frames=45 / 900 ms) so server VAD endpoints cleanly.
 	zeros := make([]int16, HopSamples)
-	for h := 0; h < 36; h++ {
+	for h := 0; h < 66; h++ {
 		<-ticker.C
 		if err := client.SendAudioFrame(offset, zeros, false, false); err != nil {
 			return fmt.Errorf("mic_probe_send_silence_failed")
@@ -1495,88 +1646,162 @@ func runPositiveMicCandidateFlow(
 	return nil
 }
 
+// speakPlaybackState tracks a single- or multi-sentence studio.speak utterance across all of
+// its sentence cues through full completion or barge-in cancellation.
+type speakPlaybackState struct {
+	expectedText string
+	expectedCues int
+	firstCueID   uint64
+	lastCueID    uint64
+	cues         *orderedCueTracker
+	allDone      bool
+	spurious     bool
+	pcm          []int16
+}
+
+func newSpeakPlaybackState(expectedText string) *speakPlaybackState {
+	expCues := countSpokenSentences(expectedText)
+	if expCues < 1 {
+		expCues = 1
+	}
+	return &speakPlaybackState{
+		expectedText: expectedText,
+		expectedCues: expCues,
+		cues:         newOrderedCueTracker(),
+	}
+}
+
+func (s *speakPlaybackState) maxCueID() uint64 {
+	if s.firstCueID == 0 {
+		return s.lastCueID
+	}
+	bound := s.firstCueID + uint64(s.expectedCues) - 1
+	if s.lastCueID > bound {
+		return s.lastCueID
+	}
+	return bound
+}
+
+func (s *speakPlaybackState) markCancelledCues(ct *continuityTracker, ep uint64) {
+	if s.firstCueID == 0 {
+		return
+	}
+	hi := s.maxCueID()
+	for id := s.firstCueID; id <= hi; id++ {
+		ct.markCancelled(ep, id)
+	}
+}
+
+func (s *speakPlaybackState) observeEvent(ev *WireEvent, sink *LocalPlaybackSink) (audioDelta bool, err error) {
+	switch ev.Type {
+	case "input_transcript.added", "voice.tap.barge_in":
+		s.spurious = true
+	case "error":
+		return false, fmt.Errorf("playback_server_error:%s", sanitizeErrorCode(ev.StringField("code")))
+	case "voice.tap.tts_dispatch":
+		ep, _ := ev.Uint64Field("epoch")
+		tid, _ := ev.Uint64Field("turn_id")
+		if s.firstCueID == 0 {
+			s.firstCueID = tid
+		}
+		if tid > s.lastCueID {
+			s.lastCueID = tid
+		}
+		s.cues.dispatch(turnKey{epoch: ep, turnID: tid}, "speak", ev.StringField("spoken_text"))
+	case "voice.tap.tts_complete":
+		ep, _ := ev.Uint64Field("epoch")
+		tid, _ := ev.Uint64Field("turn_id")
+		trunc, okTr := ev.BoolField("tts_truncated")
+		s.cues.markComplete(turnKey{epoch: ep, turnID: tid}, !okTr || trunc)
+	case "output_audio.delta":
+		ep, _ := ev.Uint64Field("epoch")
+		tid, _ := ev.Uint64Field("turn_id")
+		k := turnKey{epoch: ep, turnID: tid}
+		if s.firstCueID == 0 {
+			return false, fmt.Errorf("audio_delta_before_tts_dispatch")
+		}
+		if s.cues.markAudio(k) == nil {
+			return false, fmt.Errorf("audio_delta_cue_mismatch")
+		}
+		raw, dErr := base64.StdEncoding.DecodeString(ev.StringField("audio"))
+		if dErr != nil {
+			return false, fmt.Errorf("audio_delta_bad_base64")
+		}
+		samples, pErr := DecodePCM16LEStrict(raw)
+		if pErr != nil {
+			return false, fmt.Errorf("audio_delta_unaligned_pcm16")
+		}
+		s.pcm = append(s.pcm, samples...)
+		if sink != nil {
+			sink.Enqueue(samples)
+		}
+		return true, nil
+	case "turn.done":
+		ep, _ := ev.Uint64Field("epoch")
+		tid, _ := ev.Uint64Field("turn_id")
+		s.cues.markTurnDone(turnKey{epoch: ep, turnID: tid})
+		if s.cues.openCount() == 0 && (s.expectedText == "" || textCoverageComplete(s.expectedText, s.cues.completedText("speak"))) {
+			s.allDone = true
+		}
+	}
+	return false, nil
+}
+
 // collectCurrentCuePlayback waits for voice.tap.tts_dispatch + actual output_audio.delta frames
-// belonging to the current cue (rejecting bare turn.start without audio) and buffers enough PCM
-// to drive paced local playback. When minPrefixHops+minOverlapHops > 0, it continues buffering
-// past leading silence (up to 3 seconds or turn.done) until an actively voiced window is present.
+// belonging to a studio.speak utterance (tracking multi-sentence cues cleanly) and buffers enough
+// PCM to drive paced local playback. When minPrefixHops+minOverlapHops > 0, it continues buffering
+// past leading silence (up to 3 seconds or utterance completion) until an actively voiced window is present.
 func collectCurrentCuePlayback(
 	ctx context.Context,
 	client *StudioClient,
 	expectedEpoch uint64,
+	expectedText string,
 	minSamples int,
 	minPrefixHops int,
 	minOverlapHops int,
 	timeout time.Duration,
 	ct *continuityTracker,
-) (cueID uint64, pcm []int16, cueDone bool, spuriousTrigger bool, err error) {
+) (*speakPlaybackState, error) {
 	tCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	const maxBufferSamples = HopSamples * 180 // 3.0 s cap @ 24 kHz
 	needVoicedCheck := minPrefixHops+minOverlapHops > 0
+	st := newSpeakPlaybackState(expectedText)
 
-	var (
-		sawDispatch bool
-		sawComplete bool
-		sawAudio    bool
-	)
 	for {
 		ev, rErr := client.ReadEvent(tCtx)
 		if rErr != nil {
-			return cueID, pcm, cueDone, spuriousTrigger, fmt.Errorf("collect_playback_read:%s", classifyReadErr(rErr))
+			return st, fmt.Errorf("collect_playback_read:%s", classifyReadErr(rErr))
 		}
 		if ep, hasEp := ev.Uint64Field("epoch"); hasEp && ep < expectedEpoch {
-			if !sawDispatch && ct.isCorrelatedRAIITrunc(ev, ep, expectedEpoch) {
+			if st.firstCueID == 0 && ct.isCorrelatedRAIITrunc(ev, ep, expectedEpoch) {
 				ct.recordEvent(ev)
 				continue
 			}
-			return cueID, pcm, cueDone, spuriousTrigger, fmt.Errorf("stale_epoch_during_playback_start")
+			return st, fmt.Errorf("stale_epoch_during_playback_start")
 		}
 		ct.recordEvent(ev)
-		switch ev.Type {
-		case "input_transcript.added", "voice.tap.barge_in":
-			spuriousTrigger = true
-		case "error":
-			return cueID, pcm, cueDone, spuriousTrigger, fmt.Errorf("playback_server_error:%s", sanitizeErrorCode(ev.StringField("code")))
-		case "voice.tap.tts_dispatch":
-			sawDispatch = true
-			cueID, _ = ev.Uint64Field("turn_id")
-		case "voice.tap.tts_complete":
-			sawComplete = true
-		case "output_audio.delta":
-			if !sawDispatch {
-				return cueID, pcm, cueDone, spuriousTrigger, fmt.Errorf("audio_delta_before_tts_dispatch")
+		gotAudio, obsErr := st.observeEvent(ev, nil)
+		if obsErr != nil {
+			return st, obsErr
+		}
+		if gotAudio && minSamples > 0 && len(st.pcm) >= minSamples {
+			if !needVoicedCheck || FindActiveVoiceWindow(st.pcm, minPrefixHops, minOverlapHops, HopSamples, 450.0, 220.0) >= 0 {
+				return st, nil
 			}
-			if tid, _ := ev.Uint64Field("turn_id"); cueID != 0 && tid != cueID {
-				return cueID, pcm, cueDone, spuriousTrigger, fmt.Errorf("audio_delta_cue_mismatch")
+			if len(st.pcm) >= maxBufferSamples {
+				return st, fmt.Errorf("playback_no_active_voiced_window")
 			}
-			raw, dErr := base64.StdEncoding.DecodeString(ev.StringField("audio"))
-			if dErr != nil {
-				return cueID, pcm, cueDone, spuriousTrigger, fmt.Errorf("audio_delta_bad_base64")
+		}
+		if st.allDone {
+			if st.firstCueID == 0 || len(st.pcm) == 0 {
+				return st, fmt.Errorf("playback_finished_without_audio")
 			}
-			samples, pErr := DecodePCM16LEStrict(raw)
-			if pErr != nil {
-				return cueID, pcm, cueDone, spuriousTrigger, fmt.Errorf("audio_delta_unaligned_pcm16")
+			if needVoicedCheck && FindActiveVoiceWindow(st.pcm, minPrefixHops, minOverlapHops, HopSamples, 450.0, 220.0) < 0 {
+				return st, fmt.Errorf("playback_no_active_voiced_window")
 			}
-			sawAudio = true
-			pcm = append(pcm, samples...)
-			if minSamples > 0 && len(pcm) >= minSamples {
-				if !needVoicedCheck || FindActiveVoiceWindow(pcm, minPrefixHops, minOverlapHops, HopSamples, 450.0, 220.0) >= 0 {
-					return cueID, pcm, false, spuriousTrigger, nil
-				}
-				if len(pcm) >= maxBufferSamples {
-					return cueID, pcm, false, spuriousTrigger, fmt.Errorf("playback_no_active_voiced_window")
-				}
-			}
-		case "turn.done":
-			cueDone = true
-			if !sawDispatch || !sawAudio || len(pcm) == 0 || (minSamples == 0 && !sawComplete) {
-				return cueID, pcm, true, spuriousTrigger, fmt.Errorf("playback_finished_without_audio")
-			}
-			if needVoicedCheck && FindActiveVoiceWindow(pcm, minPrefixHops, minOverlapHops, HopSamples, 450.0, 220.0) < 0 {
-				return cueID, pcm, true, spuriousTrigger, fmt.Errorf("playback_no_active_voiced_window")
-			}
-			return cueID, pcm, true, spuriousTrigger, nil
+			return st, nil
 		}
 	}
 }
@@ -1639,12 +1864,13 @@ func runGV2Live(
 			return res, allStopMs, fmt.Errorf("echo_trial_%d_speak_failed", trial+1)
 		}
 
-		// Capture THIS trial's real far-end playback audio (never a single reused clip!),
+		// Capture THIS trial's real multi-sentence far-end playback audio (never a single reused clip!),
 		// counting any false triggers emitted during capture and failing closed on silent windows.
-		_, cuePCM, alreadyDone, captureSpurious, err := collectCurrentCuePlayback(ctx, client, curEpoch, HopSamples*24, 6, 12, cfg.TurnTimeout, ct)
+		speakState, err := collectCurrentCuePlayback(ctx, client, curEpoch, phrase, HopSamples*24, 6, 12, cfg.TurnTimeout, ct)
 		if err != nil {
 			return res, allStopMs, fmt.Errorf("echo_trial_%d_playback:%s", trial+1, SanitizeReceiptText(err.Error()))
 		}
+		cuePCM := speakState.pcm
 		if len(cuePCM) < HopSamples*12 {
 			return res, allStopMs, fmt.Errorf("echo_trial_%d_far_end_too_short", trial+1)
 		}
@@ -1661,7 +1887,7 @@ func runGV2Live(
 		if voicedStart < 0 {
 			res.EchoOnlyFalseTriggers++
 			res.Failures = append(res.Failures, fmt.Sprintf("echo_trial_%d_no_active_voiced_window", trial+1))
-			_, _ = drainUntilTurnDone(ctx, client, curEpoch, alreadyDone, cfg.TurnTimeout, cfg.TurnSettleGrace, ct)
+			_, _ = drainUntilSpeakDone(ctx, client, curEpoch, speakState, cfg.TurnTimeout, cfg.TurnSettleGrace, ct)
 			continue
 		}
 		echoStart := 0
@@ -1672,7 +1898,7 @@ func runGV2Live(
 		if maxHops < 12 || ComputeRMS(echoClip[echoStart:echoStart+maxHops*HopSamples]) < 150.0 {
 			res.EchoOnlyFalseTriggers++
 			res.Failures = append(res.Failures, fmt.Sprintf("echo_trial_%d_exercised_window_unvoiced", trial+1))
-			_, _ = drainUntilTurnDone(ctx, client, curEpoch, alreadyDone, cfg.TurnTimeout, cfg.TurnSettleGrace, ct)
+			_, _ = drainUntilSpeakDone(ctx, client, curEpoch, speakState, cfg.TurnTimeout, cfg.TurnSettleGrace, ct)
 			continue
 		}
 		if echoStart > 0 {
@@ -1685,7 +1911,7 @@ func runGV2Live(
 		sink.Enqueue(cuePCM[echoStart:])
 		sink.Start()
 
-		falseTrigger := captureSpurious
+		falseTrigger := speakState.spurious
 		asrFailed := false
 		ticker := time.NewTicker(cfg.HopInterval)
 		var offset uint64
@@ -1724,16 +1950,20 @@ func runGV2Live(
 					return res, allStopMs, fmt.Errorf("echo_trial_%d_stale_epoch", trial+1)
 				}
 				ct.recordEvent(ev)
-				switch ev.Type {
-				case "input_transcript.added", "voice.tap.barge_in":
-					falseTrigger = true
-				case "error":
+				if ev.Type == "error" {
 					code := sanitizeErrorCode(ev.StringField("code"))
 					if code == "asr_failed" || code == "tts_failed" {
 						asrFailed = true
 					}
-				case "turn.done":
-					alreadyDone = true
+					continue
+				}
+				if _, obsErr := speakState.observeEvent(ev, sink); obsErr != nil {
+					ticker.Stop()
+					sink.Stop()
+					return res, allStopMs, fmt.Errorf("echo_trial_%d_playback:%s", trial+1, SanitizeReceiptText(obsErr.Error()))
+				}
+				if speakState.spurious {
+					falseTrigger = true
 				}
 			}
 		}
@@ -1749,7 +1979,7 @@ func runGV2Live(
 		ticker.Stop()
 		sink.Stop()
 
-		spuriousServer, err := drainUntilTurnDone(ctx, client, curEpoch, alreadyDone, cfg.TurnTimeout, cfg.TurnSettleGrace, ct)
+		spuriousServer, err := drainUntilSpeakDone(ctx, client, curEpoch, speakState, cfg.TurnTimeout, cfg.TurnSettleGrace, ct)
 		if err != nil {
 			return res, allStopMs, fmt.Errorf("echo_trial_%d_drain:%s", trial+1, SanitizeReceiptText(err.Error()))
 		}
@@ -1789,14 +2019,15 @@ func runGV2Live(
 					return res, allStopMs, fmt.Errorf("barge_in_speak_failed")
 				}
 
-				// Capture THIS cue's real playback audio (buffering past leading silence so an
-				// actively voiced convergence + overlap window is present) and start paced playback.
+				// Capture THIS utterance's real multi-sentence playback audio (buffering past leading
+				// silence so an actively voiced convergence + overlap window is present) and start paced playback.
 				const convergeHops = 6
 				const targetOverlapHops = 10
-				cueID, cuePCM, cueAlreadyDone, _, err := collectCurrentCuePlayback(ctx, client, prevEpoch, HopSamples*24, convergeHops, targetOverlapHops, cfg.TurnTimeout, ct)
+				speakState, err := collectCurrentCuePlayback(ctx, client, prevEpoch, phrase, HopSamples*24, convergeHops, targetOverlapHops, cfg.TurnTimeout, ct)
 				if err != nil {
 					return res, allStopMs, fmt.Errorf("barge_in_%s_t%d_playback:%s", cellKey, trial+1, SanitizeReceiptText(err.Error()))
 				}
+				cuePCM := speakState.pcm
 
 				// Choose realistic acoustic echo coupling gain with peak headroom so even +6 dB
 				// near-end bursts on full-scale real TTS clips do not artificially clip int16.
@@ -1818,8 +2049,8 @@ func runGV2Live(
 				failTrial := func(msg string, drain bool) {
 					integrityFailures++
 					res.Failures = append(res.Failures, fmt.Sprintf("%s_t%d:%s", cellKey, trial+1, msg))
-					if drain && !cueAlreadyDone {
-						_, _ = drainUntilTurnDone(ctx, client, prevEpoch, false, cfg.TurnTimeout, cfg.TurnSettleGrace, ct)
+					if drain && !speakState.allDone {
+						_, _ = drainUntilSpeakDone(ctx, client, prevEpoch, speakState, cfg.TurnTimeout, cfg.TurnSettleGrace, ct)
 					}
 				}
 				activeEchoStart := FindActiveVoiceWindow(echoClip, convergeHops, targetOverlapHops, HopSamples, 150.0, 90.0)
@@ -1865,8 +2096,8 @@ func runGV2Live(
 
 				sink := NewLocalPlaybackSink(cfg.HopInterval)
 				sink.Enqueue(cuePCM[activeEchoStart:])
-				// Enqueue any additional current-cue deltas already buffered on the socket before starting playout.
-				for !cueAlreadyDone {
+				// Enqueue any additional current-utterance deltas already buffered on the socket before starting playout.
+				for !speakState.allDone {
 					ev, rErr, ok := client.TryReadEvent()
 					if !ok {
 						break
@@ -1878,14 +2109,8 @@ func runGV2Live(
 						return res, allStopMs, fmt.Errorf("stale_epoch_before_barge_in")
 					}
 					ct.recordEvent(ev)
-					if ev.Type == "output_audio.delta" {
-						if raw, dErr := base64.StdEncoding.DecodeString(ev.StringField("audio")); dErr == nil {
-							if more, pErr := DecodePCM16LEStrict(raw); pErr == nil {
-								sink.Enqueue(more)
-							}
-						}
-					} else if ev.Type == "turn.done" {
-						cueAlreadyDone = true
+					if _, obsErr := speakState.observeEvent(ev, sink); obsErr != nil {
+						return res, allStopMs, fmt.Errorf("barge_in_playback:%s", SanitizeReceiptText(obsErr.Error()))
 					}
 				}
 				sink.Start()
@@ -1905,8 +2130,41 @@ func runGV2Live(
 				)
 
 				totalHops := convergeHops + len(mixedOverlap)/HopSamples
+				drainBargeInEvents := func() {
+					for {
+						ev, rErr, ok := client.TryReadEvent()
+						if !ok {
+							break
+						}
+						if rErr != nil {
+							streamFaultErr = fmt.Errorf("barge_in_read_error:%s", classifyReadErr(rErr))
+							break
+						}
+						if ep, hasEp := ev.Uint64Field("epoch"); hasEp && ep < prevEpoch {
+							streamFaultErr = fmt.Errorf("stale_epoch_before_barge_in")
+							break
+						}
+						ct.recordEvent(ev)
+						if ev.Type == "error" {
+							code := sanitizeErrorCode(ev.StringField("code"))
+							if code == "asr_failed" || code == "tts_failed" {
+								streamFaultErr = fmt.Errorf("server_error:%s", code)
+								break
+							}
+							continue
+						}
+						if _, obsErr := speakState.observeEvent(ev, sink); obsErr != nil {
+							streamFaultErr = fmt.Errorf("barge_in_playback:%s", SanitizeReceiptText(obsErr.Error()))
+							break
+						}
+					}
+				}
 				for h := 0; h < totalHops; h++ {
 					<-ticker.C
+					drainBargeInEvents()
+					if streamFaultErr != nil {
+						break
+					}
 					absStart := activeEchoStart + h*HopSamples
 					absEnd := absStart + HopSamples
 					refHop := cuePCM[absStart:absEnd]
@@ -1936,7 +2194,7 @@ func runGV2Live(
 						ceasedAt = sink.Stop()
 						sinkWasActive = sink.WasActiveOnStop()
 						stoppedMs = ceasedAt.UnixMilli()
-						ct.markCancelled(prevEpoch, cueID)
+						speakState.markCancelledCues(ct, prevEpoch)
 						if err := client.SendBargeInCancel(detectedMs, stoppedMs, "near_end"); err != nil {
 							streamFaultErr = fmt.Errorf("barge_in_send_cancel_failed")
 							break
@@ -1953,38 +2211,7 @@ func runGV2Live(
 					offset += HopSamples
 
 					// Drain incoming server events while playing (feeding live audio frames into sink).
-					for {
-						ev, rErr, ok := client.TryReadEvent()
-						if !ok {
-							break
-						}
-						if rErr != nil {
-							streamFaultErr = fmt.Errorf("barge_in_read_error:%s", classifyReadErr(rErr))
-							break
-						}
-						if ep, hasEp := ev.Uint64Field("epoch"); hasEp && ep < prevEpoch {
-							streamFaultErr = fmt.Errorf("stale_epoch_before_barge_in")
-							break
-						}
-						ct.recordEvent(ev)
-						if ev.Type == "output_audio.delta" {
-							if raw, dErr := base64.StdEncoding.DecodeString(ev.StringField("audio")); dErr == nil {
-								if moreSamples, pErr := DecodePCM16LEStrict(raw); pErr == nil {
-									sink.Enqueue(moreSamples)
-								}
-							}
-						}
-						if ev.Type == "turn.done" {
-							cueAlreadyDone = true
-						}
-						if ev.Type == "error" {
-							code := sanitizeErrorCode(ev.StringField("code"))
-							if code == "asr_failed" || code == "tts_failed" {
-								streamFaultErr = fmt.Errorf("server_error:%s", code)
-								break
-							}
-						}
-					}
+					drainBargeInEvents()
 					if streamFaultErr != nil {
 						break
 					}
@@ -2004,9 +2231,9 @@ func runGV2Live(
 					continue
 				}
 
-				// Require matching output_audio.cleared (exact cueID + advanced epoch) + voice.tap.barge_in
-				// on new epoch AND reject stale audio!
-				bargeRes, bargeErr := waitForBargeInClearAndTap(ctx, client, prevEpoch, cueID, cfg.TurnTimeout, min(cfg.TurnSettleGrace, 40*time.Millisecond), ct)
+				// Require matching output_audio.cleared (correlated utterance cue range + advanced epoch)
+				// + voice.tap.barge_in on new epoch AND reject stale audio!
+				bargeRes, bargeErr := waitForBargeInClearAndTap(ctx, client, prevEpoch, speakState.firstCueID, speakState.maxCueID(), cfg.TurnTimeout, min(cfg.TurnSettleGrace, 40*time.Millisecond), ct)
 				if !sinkWasActive {
 					failTrial("barge_in_sink_not_playing", false)
 					continue
@@ -2222,7 +2449,7 @@ func runGV3Live(
 		if obs.silentReply || len(obs.dispatches) == 0 || obs.replyAudioFrames == 0 {
 			res.Failures = append(res.Failures, fmt.Sprintf("small_talk_%s:missing_spoken_audio", sp.id))
 		}
-		if obs.numericTTFACount != 1 || !obs.ttfaOnFirstCue || obs.nonFirstCueTTFA > 0 || len(obs.mouthTTFAMs) != 1 || obs.mouthTTFAMs[0] <= 0 {
+		if obs.numericTTFACount != 1 || !obs.ttfaOnFirstCue || !obs.firstAudioMatchedTTFACue || obs.nonFirstCueTTFA > 0 || len(obs.mouthTTFAMs) != 1 || obs.mouthTTFAMs[0] <= 0 {
 			res.Failures = append(res.Failures, fmt.Sprintf("small_talk_%s:invalid_mouth_ttfa_count=%d", sp.id, obs.numericTTFACount))
 		} else {
 			warmSmallTalkTTFA = append(warmSmallTalkTTFA, obs.mouthTTFAMs[0])
@@ -2269,7 +2496,7 @@ func runGV3Live(
 		}
 
 		// 2. Timely ack PCM (<=1500ms) with strictly ONE numeric first-PCM mouth_ttfa_ms on cue 1!
-		if obs.sawMouthAck && obs.ackJobID == obs.brainJobID && obs.numericTTFACount == 1 && obs.ttfaOnFirstCue && obs.nonFirstCueTTFA == 0 && obs.ackTTFAMs != nil && *obs.ackTTFAMs > 0 && obs.ackAudioFrames > 0 {
+		if obs.sawMouthAck && obs.ackJobID == obs.brainJobID && obs.numericTTFACount == 1 && obs.ttfaOnFirstCue && obs.firstAudioMatchedTTFACue && obs.nonFirstCueTTFA == 0 && obs.ackTTFAMs != nil && *obs.ackTTFAMs > 0 && obs.ackAudioFrames > 0 && obs.ackCompletedCues > 0 && textCoverageComplete(obs.ackText, obs.ackDispatched) {
 			ackTTFA := *obs.ackTTFAMs
 			allTTFA = append(allTTFA, ackTTFA)
 			if ackTTFA > res.DeepToolAckMaxTTFAMs {
@@ -2437,16 +2664,15 @@ func verifyBrainSupersession(
 	var (
 		sawNewReply     bool
 		newReplyText    string
-		newDispatched   strings.Builder
 		sawNewMetrics   bool
 		sawNewCueDone   bool
 		sawOldBrainDone bool
-		openNewCues     = make(map[turnKey]*cueTrack)
+		newCues         = newOrderedCueTracker()
 		lastDoneAt      time.Time
 	)
 
 	finishSupersession := func() (bool, error) {
-		if !textCoverageComplete(newReplyText, newDispatched.String()) {
+		if newCues.orderViolation || !textCoverageComplete(newReplyText, newCues.completedText("reply")) {
 			return staleSummaryEmitted, fmt.Errorf("supersession_reply_text_mismatch")
 		}
 		return staleSummaryEmitted, nil
@@ -2455,10 +2681,10 @@ func verifyBrainSupersession(
 	for {
 		readCtx := tCtx
 		var readCancel context.CancelFunc
-		ready := sawNewReply && sawNewMetrics && sawNewCueDone && len(openNewCues) == 0 && sawOldBrainDone
+		ready := sawNewReply && sawNewMetrics && sawNewCueDone && newCues.openCount() == 0 && sawOldBrainDone
 		if ready {
 			grace := settleGrace
-			if !textCoverageComplete(newReplyText, newDispatched.String()) {
+			if !textCoverageComplete(newReplyText, newCues.completedText("reply")) {
 				if mg := settleGrace * 8; mg > grace {
 					grace = mg
 				}
@@ -2515,32 +2741,27 @@ func verifyBrainSupersession(
 		case "voice.tap.tts_dispatch":
 			if ep, ok := ev.Uint64Field("epoch"); ok && ep >= expectedNewEpoch {
 				tid, _ := ev.Uint64Field("turn_id")
-				openNewCues[turnKey{epoch: ep, turnID: tid}] = &cueTrack{text: ev.StringField("spoken_text")}
+				newCues.dispatch(turnKey{epoch: ep, turnID: tid}, "reply", ev.StringField("spoken_text"))
 			}
 		case "output_audio.delta":
 			if ep, ok := ev.Uint64Field("epoch"); ok && ep >= expectedNewEpoch {
 				tid, _ := ev.Uint64Field("turn_id")
-				if tr := openNewCues[turnKey{epoch: ep, turnID: tid}]; tr != nil {
-					tr.audio = true
-				}
+				newCues.markAudio(turnKey{epoch: ep, turnID: tid})
 			}
 		case "voice.tap.tts_complete":
 			if ep, ok := ev.Uint64Field("epoch"); ok && ep >= expectedNewEpoch {
 				tid, _ := ev.Uint64Field("turn_id")
 				k := turnKey{epoch: ep, turnID: tid}
 				trunc, okTr := ev.BoolField("tts_truncated")
-				if tr := openNewCues[k]; tr != nil {
-					tr.done, tr.trunc = true, !okTr || trunc
-				}
+				newCues.markComplete(k, !okTr || trunc)
 				if okTr && trunc {
-					delete(openNewCues, k)
 					lastDoneAt = time.Now()
 				}
 			}
 		case "turn.done":
 			if ep, ok := ev.Uint64Field("epoch"); ok && ep >= expectedNewEpoch {
 				tid, _ := ev.Uint64Field("turn_id")
-				if completeCueTrack(openNewCues, turnKey{epoch: ep, turnID: tid}, &newDispatched) {
+				if _, ok := newCues.markTurnDone(turnKey{epoch: ep, turnID: tid}); ok {
 					sawNewCueDone = true
 				}
 				lastDoneAt = time.Now()
@@ -2619,8 +2840,316 @@ func runGV4MuteCycles(
 	ct.postMuteMicRecoveryVerified = true
 	ct.wordBoundaryVADVerified = true
 
-	fmt.Fprintf(log, "[G-V4] mute_cycles=%d deadlocks=%d rate_mismatches=%d trunc_done=%d midword_clips=%d frames=%d\n",
-		ct.muteCycles, ct.muteDeadlocks, ct.sampleRateMismatches, ct.truncatedMarkedCompleted, ct.midWordClips, ct.totalFrames)
+	// Multi-pause enumeration & incomplete-clause probe (20:02 BRT mid-list premature endpointing guard).
+	if err := runMultiPauseEnumerationProbe(ctx, client, cfg, ct, log); err != nil {
+		return fmt.Errorf("multi_pause_enumeration_failed:%s", SanitizeReceiptText(err.Error()))
+	}
+
+	fmt.Fprintf(log, "[G-V4] mute_cycles=%d deadlocks=%d rate_mismatches=%d trunc_done=%d midword_clips=%d mid_list_interrupts=%d frames=%d\n",
+		ct.muteCycles, ct.muteDeadlocks, ct.sampleRateMismatches, ct.truncatedMarkedCompleted, ct.midWordClips, ct.midListPrematureInterruptions, ct.totalFrames)
+	return nil
+}
+
+var gv4EnumerationSpeakClauses = []string{
+	"Eu tenho",
+	"quarenta e três anos",
+	"minha esposa tem trinta e cinco",
+	"e dois filhos em Recife",
+}
+
+var gv4EnumerationTextClauses = []string{
+	"Eu tenho...",
+	"quarenta e três anos e",
+	"minha esposa tem trinta e cinco...",
+	"e dois filhos em Recife.",
+}
+
+func loadEnumerationSegments(
+	ctx context.Context,
+	client *StudioClient,
+	cfg RunnerConfig,
+	ct *continuityTracker,
+) ([][]int16, error) {
+	if clipArg := strings.TrimSpace(cfg.EnumerationClip); clipArg != "" {
+		var paths []string
+		if info, err := os.Stat(clipArg); err == nil && info.IsDir() {
+			entries, rErr := os.ReadDir(clipArg)
+			if rErr != nil {
+				return nil, fmt.Errorf("read_enumeration_dir_failed")
+			}
+			for _, e := range entries {
+				if !e.IsDir() && strings.HasSuffix(strings.ToLower(e.Name()), ".wav") {
+					paths = append(paths, filepath.Join(clipArg, e.Name()))
+				}
+			}
+			sort.Strings(paths)
+		} else {
+			for _, part := range strings.Split(clipArg, ",") {
+				if p := strings.TrimSpace(part); p != "" {
+					paths = append(paths, p)
+				}
+			}
+		}
+		if len(paths) == 0 {
+			return nil, fmt.Errorf("empty_enumeration_clip_paths")
+		}
+		segs := make([][]int16, 0, len(paths))
+		for _, p := range paths {
+			pcm, err := LoadMonoWAV24k(p)
+			if err != nil {
+				return nil, fmt.Errorf("load_enumeration_wav_failed")
+			}
+			if len(paths) > 1 {
+				if trimmed := TrimSilenceEdges(pcm, HopSamples, 150.0); len(trimmed) >= HopSamples*4 {
+					pcm = trimmed
+				}
+			}
+			if len(pcm) < HopSamples*4 {
+				return nil, fmt.Errorf("enumeration_wav_too_short")
+			}
+			segs = append(segs, pcm)
+		}
+		return segs, nil
+	}
+
+	// Default: synthesize the 4 distinct PT-BR enumeration clauses via live TTS (trimmed so
+	// inter-clause silence gaps are exact), falling back to distinct speech-like PCM if short.
+	segs := make([][]int16, 0, len(gv4EnumerationSpeakClauses))
+	for i, clause := range gv4EnumerationSpeakClauses {
+		var seg []int16
+		if pcm, err := captureLiveTTSPlayback(ctx, client, clause, cfg.TurnTimeout, ct); err == nil {
+			if trimmed := TrimSilenceEdges(pcm, HopSamples, 150.0); len(trimmed) >= HopSamples*4 {
+				seg = trimmed
+			}
+		}
+		if len(seg) < HopSamples*4 {
+			seg = SynthesizeSpeechLikePCM(uint64(8101+i*131), "pt-BR", 520+i*60, SampleRateHz)
+		}
+		segs = append(segs, seg)
+	}
+	return segs, nil
+}
+
+// runMultiPauseEnumerationProbe verifies that the live server does NOT prematurely endpoint or
+// interrupt during natural 650-850 ms mid-list thinking pauses (4-person family age enumeration)
+// nor reply prematurely to incomplete spoken clauses, and emits one coherent response ONLY after
+// final completion.
+func runMultiPauseEnumerationProbe(
+	ctx context.Context,
+	client *StudioClient,
+	cfg RunnerConfig,
+	ct *continuityTracker,
+	log io.Writer,
+) error {
+	_ = client.SetInstructions("You are Alex, a warm, concise PT-BR voice assistant. Acknowledge the caller's family details briefly in one clear spoken sentence without delegating.", nil)
+
+	segs, err := loadEnumerationSegments(ctx, client, cfg, ct)
+	if err != nil {
+		return err
+	}
+
+	// Build hop-aligned audio sequence with exact 750ms, 800ms, 750ms mid-list silence pauses.
+	pauseMsList := []int{750, 800, 750}
+	var (
+		streamPCM  []int16
+		voicedMask []bool
+		voicedHops int
+	)
+	if len(segs) == 1 {
+		// Single pre-recorded multi-pause clip: stream as-is and mark voiced hops.
+		aligned := (len(segs[0]) / HopSamples) * HopSamples
+		streamPCM = segs[0][:aligned]
+		nHops := aligned / HopSamples
+		voicedMask = make([]bool, nHops)
+		for h := 0; h < nHops; h++ {
+			if ComputeRMS(streamPCM[h*HopSamples:(h+1)*HopSamples]) >= 150.0 {
+				voicedMask[h] = true
+				voicedHops++
+			}
+		}
+	} else {
+		for idx, seg := range segs {
+			aligned := (len(seg) / HopSamples) * HopSamples
+			if aligned < HopSamples*4 {
+				return fmt.Errorf("enumeration_segment_%d_too_short", idx+1)
+			}
+			for h := 0; h < aligned/HopSamples; h++ {
+				hop := seg[h*HopSamples : (h+1)*HopSamples]
+				streamPCM = append(streamPCM, hop...)
+				v := ComputeRMS(hop) >= 150.0
+				voicedMask = append(voicedMask, v)
+				if v {
+					voicedHops++
+				}
+			}
+			if idx < len(segs)-1 {
+				gapMs := pauseMsList[idx%len(pauseMsList)]
+				gapHops := (gapMs * SampleRateHz) / (1000 * HopSamples) // 45, 48, 45 hops (750, 800, 750 ms)
+				streamPCM = append(streamPCM, make([]int16, gapHops*HopSamples)...)
+				voicedMask = append(voicedMask, make([]bool, gapHops)...)
+			}
+		}
+	}
+	if voicedHops < 8 {
+		return fmt.Errorf("enumeration_probe_unvoiced")
+	}
+
+	// Part 1: Stream full multi-pause enumeration audio over input_audio.append.
+	if err := client.SendResync(); err != nil {
+		return fmt.Errorf("enumeration_resync_failed")
+	}
+	expectedEpoch := client.Epoch()
+	ticker := time.NewTicker(cfg.HopInterval)
+	defer ticker.Stop()
+
+	var offset uint64
+	totalHops := len(streamPCM) / HopSamples
+	for h := 0; h < totalHops; h++ {
+		<-ticker.C
+		if err := client.SendAudioFrame(offset, streamPCM[h*HopSamples:(h+1)*HopSamples], false, false); err != nil {
+			return fmt.Errorf("enumeration_send_audio_failed")
+		}
+		offset += HopSamples
+		for {
+			ev, rErr, ok := client.TryReadEvent()
+			if !ok {
+				break
+			}
+			if rErr != nil {
+				return fmt.Errorf("enumeration_read_error:%s", classifyReadErr(rErr))
+			}
+			ct.recordEvent(ev)
+			switch ev.Type {
+			case "error":
+				if code := sanitizeErrorCode(ev.StringField("code")); code == "asr_failed" || code == "audio_unconfigured" {
+					return fmt.Errorf("enumeration_server_error:%s", code)
+				}
+			case "input_transcript.added", "turn.start", "voice.tap.tts_dispatch", "voice.mouth.reply", "voice.mouth.ack", "output_audio.delta":
+				ct.midListPrematureInterruptions++
+				return fmt.Errorf("mid_list_premature_interruption:%s:hop=%d", sanitizeErrorCode(ev.Type), h)
+			}
+		}
+	}
+
+	// Send 69 trailing silent hops (~1150 ms > R7 900 ms hang) so server VAD endpoints ONCE at the end.
+	zeros := make([]int16, HopSamples)
+	for h := 0; h < 69; h++ {
+		<-ticker.C
+		if err := client.SendAudioFrame(offset, zeros, false, false); err != nil {
+			return fmt.Errorf("enumeration_send_silence_failed")
+		}
+		offset += HopSamples
+	}
+
+	// Wait for the single post-completion input_transcript.added (rejecting any unprompted speech).
+	tCtx, cancel := context.WithTimeout(ctx, cfg.TurnTimeout)
+	defer cancel()
+	var (
+		candID    string
+		candText  string
+		candEpoch uint64
+	)
+	minExpectedSpan := uint64(voicedHops * HopSamples / 2)
+	if minFloor := uint64(8 * HopSamples); minExpectedSpan < minFloor {
+		minExpectedSpan = minFloor
+	}
+	for candID == "" {
+		ev, rErr := client.ReadEvent(tCtx)
+		if rErr != nil {
+			return fmt.Errorf("enumeration_missing_transcript:%s", classifyReadErr(rErr))
+		}
+		ct.recordEvent(ev)
+		switch ev.Type {
+		case "error":
+			if code := sanitizeErrorCode(ev.StringField("code")); code == "asr_failed" || code == "audio_unconfigured" {
+				return fmt.Errorf("enumeration_server_error:%s", code)
+			}
+		case "turn.start", "voice.tap.tts_dispatch", "voice.mouth.reply", "voice.mouth.ack", "output_audio.delta":
+			ct.midListPrematureInterruptions++
+			return fmt.Errorf("enumeration_unprompted_speech:%s", sanitizeErrorCode(ev.Type))
+		case "input_transcript.added":
+			ep, okEp := ev.Uint64Field("epoch")
+			if !okEp || ep != expectedEpoch {
+				return fmt.Errorf("enumeration_mismatched_transcript_epoch")
+			}
+			sStart, okS := ev.Uint64Field("s_start")
+			sEnd, okE := ev.Uint64Field("s_end")
+			cid := strings.TrimSpace(ev.StringField("candidate_id"))
+			txt := strings.TrimSpace(ev.StringField("text"))
+			var voicedOverlap uint64
+			if okS && okE && sEnd > sStart && sEnd <= offset {
+				for h, voiced := range voicedMask {
+					if !voiced {
+						continue
+					}
+					hStart, hEnd := uint64(h*HopSamples), uint64((h+1)*HopSamples)
+					if lo, hi := max(sStart, hStart), min(sEnd, hEnd); hi > lo {
+						voicedOverlap += hi - lo
+					}
+				}
+			}
+			if cid == "" || txt == "" || !okS || !okE || sEnd <= sStart || sEnd > offset || voicedOverlap < minExpectedSpan {
+				return fmt.Errorf("enumeration_invalid_transcript_candidate")
+			}
+			candID, candText, candEpoch = cid, txt, ep
+		}
+	}
+
+	// Submit the completed enumeration candidate and require ONE coherent spoken response.
+	obs, err := runCandidateUtteranceTurn(ctx, client, candID, candText, candEpoch, cfg.TurnTimeout, cfg.TurnSettleGrace, ct)
+	if err != nil {
+		return fmt.Errorf("enumeration_reply_failed:%s", SanitizeReceiptText(err.Error()))
+	}
+	if obs.silentReply || len(obs.dispatches) == 0 || (obs.replyAudioFrames == 0 && obs.summaryAudioFrames == 0) {
+		return fmt.Errorf("enumeration_missing_spoken_reply")
+	}
+
+	// Part 2: Semantic incomplete-clause hold check across the 4-person family age clauses.
+	// Clauses 1..3 are incomplete and MUST NOT trigger turn.start, tts_dispatch, or mouth reply.
+	holdGrace := cfg.TurnSettleGrace * 2
+	if holdGrace < 40*time.Millisecond {
+		holdGrace = 40 * time.Millisecond
+	}
+	for i := 0; i < len(gv4EnumerationTextClauses)-1; i++ {
+		uttID := fmt.Sprintf("gv4-enum-clause-%d", i+1)
+		if err := client.SendUtterance(uttID, gv4EnumerationTextClauses[i]); err != nil {
+			return fmt.Errorf("enumeration_send_clause_%d_failed", i+1)
+		}
+		waitCtx, waitCancel := context.WithTimeout(ctx, holdGrace)
+		for {
+			ev, rErr := client.ReadEvent(waitCtx)
+			if rErr != nil {
+				if isGraceTimeout(waitCtx, ctx, rErr) {
+					break
+				}
+				waitCancel()
+				return fmt.Errorf("enumeration_clause_%d_read:%s", i+1, classifyReadErr(rErr))
+			}
+			ct.recordEvent(ev)
+			switch ev.Type {
+			case "error":
+				waitCancel()
+				return fmt.Errorf("enumeration_clause_%d_error:%s", i+1, sanitizeErrorCode(ev.StringField("code")))
+			case "turn.start", "voice.tap.tts_dispatch", "voice.mouth.reply", "voice.mouth.ack", "output_audio.delta":
+				waitCancel()
+				ct.midListPrematureInterruptions++
+				return fmt.Errorf("mid_list_incomplete_clause_interrupted:%d:%s", i+1, sanitizeErrorCode(ev.Type))
+			}
+		}
+		waitCancel()
+	}
+
+	// Final completing clause MUST now produce ONE coherent spoken reply.
+	finalObs, err := runSingleUtteranceTurn(ctx, client, "gv4-enum-clause-final", gv4EnumerationTextClauses[len(gv4EnumerationTextClauses)-1], cfg.TurnTimeout, cfg.TurnSettleGrace, ct)
+	if err != nil {
+		return fmt.Errorf("enumeration_final_clause_failed:%s", SanitizeReceiptText(err.Error()))
+	}
+	if finalObs.silentReply || len(finalObs.dispatches) == 0 || (finalObs.replyAudioFrames == 0 && finalObs.summaryAudioFrames == 0) {
+		return fmt.Errorf("enumeration_final_clause_no_spoken_reply")
+	}
+
+	ct.multiPauseEnumerationVerified = ct.midListPrematureInterruptions == 0
+	fmt.Fprintf(log, "[G-V4 enumeration] mid_list_interruptions=%d verified=%v\n", ct.midListPrematureInterruptions, ct.multiPauseEnumerationVerified)
 	return nil
 }
 
@@ -2629,27 +3158,26 @@ func captureLiveTTSPlayback(ctx context.Context, client *StudioClient, text stri
 	if err := client.SendSpeak(text); err != nil {
 		return nil, fmt.Errorf("capture_tts_send_failed")
 	}
-	_, pcm, _, _, err := collectCurrentCuePlayback(ctx, client, expectedEpoch, 0, 0, 0, timeout, ct)
-	return pcm, err
+	st, err := collectCurrentCuePlayback(ctx, client, expectedEpoch, text, 0, 0, 0, timeout, ct)
+	return st.pcm, err
 }
 
-func drainUntilTurnDone(
+func drainUntilSpeakDone(
 	ctx context.Context,
 	client *StudioClient,
 	expectedEpoch uint64,
-	alreadyDone bool,
+	st *speakPlaybackState,
 	timeout time.Duration,
 	settleGrace time.Duration,
 	ct *continuityTracker,
 ) (bool, error) {
 	tCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	spurious := false
-	sawDone := alreadyDone
+	spurious := st.spurious
 	for {
 		readCtx := tCtx
 		var readCancel context.CancelFunc
-		if sawDone {
+		if st.allDone {
 			readCtx, readCancel = context.WithTimeout(tCtx, settleGrace)
 		}
 		ev, err := client.ReadEvent(readCtx)
@@ -2657,7 +3185,10 @@ func drainUntilTurnDone(
 			readCancel()
 		}
 		if err != nil {
-			if sawDone && isGraceTimeout(readCtx, tCtx, err) {
+			if st.allDone && isGraceTimeout(readCtx, tCtx, err) {
+				if st.cues.orderViolation {
+					return spurious, fmt.Errorf("drain_cue_order_violation")
+				}
 				return spurious, nil
 			}
 			return spurious, fmt.Errorf("drain_read_error:%s", classifyReadErr(err))
@@ -2666,16 +3197,18 @@ func drainUntilTurnDone(
 			return spurious, fmt.Errorf("drain_stale_epoch")
 		}
 		ct.recordEvent(ev)
-		switch ev.Type {
-		case "input_transcript.added", "voice.tap.barge_in":
-			spurious = true
-		case "error":
+		if ev.Type == "error" {
 			code := sanitizeErrorCode(ev.StringField("code"))
 			if code == "tts_failed" || code == "asr_failed" {
 				return spurious, fmt.Errorf("drain_server_error:%s", code)
 			}
-		case "turn.done":
-			sawDone = true
+			continue
+		}
+		if _, obsErr := st.observeEvent(ev, nil); obsErr != nil {
+			return spurious, obsErr
+		}
+		if st.spurious {
+			spurious = true
 		}
 	}
 }
@@ -2691,7 +3224,8 @@ func waitForBargeInClearAndTap(
 	ctx context.Context,
 	client *StudioClient,
 	prevEpoch uint64,
-	expectedCueID uint64,
+	minCueID uint64,
+	maxCueID uint64,
 	timeout time.Duration,
 	postClearGrace time.Duration,
 	ct *continuityTracker,
@@ -2723,8 +3257,8 @@ func waitForBargeInClearAndTap(
 				return nil, fmt.Errorf("barge_in_clear_epoch_not_advanced")
 			}
 			tid, okTid := ev.Uint64Field("turn_id")
-			if expectedCueID > 0 && (!okTid || tid != expectedCueID) {
-				return nil, fmt.Errorf("barge_in_clear_cue_mismatch:got=%d:want=%d", tid, expectedCueID)
+			if minCueID > 0 && (!okTid || tid < minCueID || tid > maxCueID) {
+				return nil, fmt.Errorf("barge_in_clear_cue_mismatch:got=%d:want=%d..%d", tid, minCueID, maxCueID)
 			}
 			sawClear = true
 			res.clearEpoch = ep
@@ -2856,7 +3390,9 @@ func testDelegatedBrainBargeInSurvival(
 		jobID                 string
 		sawAck                bool
 		ackCueID              uint64
+		ackEpoch              uint64
 		ackVoicedHops         int
+		ackStreamDone         bool
 		sentBargeIn           bool
 		sentDetMs             int64
 		sentStopMs            int64
@@ -2867,15 +3403,29 @@ func testDelegatedBrainBargeInSurvival(
 		brainDone             bool
 		summaryReplySeen      bool
 		summaryReplyText      string
-		summaryDispatched     strings.Builder
 		summaryCueCompleted   bool
 		summaryHasAudio       bool
 		sawDirectReplyNoBrain bool
-		openSummaryCues       = make(map[turnKey]*cueTrack)
+		summaryCues           = newOrderedCueTracker()
 		lastDoneAt            time.Time
 		sink                  = NewLocalPlaybackSink(hopInterval)
 	)
 	defer sink.Stop()
+
+	triggerAckBargeIn := func() error {
+		sentBargeIn = true
+		preCancelEpoch = max(client.Epoch(), ackEpoch)
+		sentDetMs = time.Now().UnixMilli()
+		sentStopMs = sink.Stop().UnixMilli()
+		if !sink.WasActiveOnStop() || !sink.PlayedVoiced() {
+			return fmt.Errorf("brain_survive_sink_not_playing")
+		}
+		ct.markCancelled(preCancelEpoch, ackCueID)
+		if err := client.SendBargeInCancel(sentDetMs, sentStopMs, "near_end"); err != nil {
+			return fmt.Errorf("brain_survive_send_cancel_failed")
+		}
+		return nil
+	}
 
 	timeoutStage := func() string {
 		switch {
@@ -2895,10 +3445,33 @@ func testDelegatedBrainBargeInSurvival(
 	}
 
 	for {
+		if !sentBargeIn && sawAck && jobID != "" && ackCueID > 0 && ackVoicedHops >= 3 && sink.PlayedVoiced() {
+			if err := triggerAckBargeIn(); err != nil {
+				return false, err
+			}
+			continue
+		}
+		if !sentBargeIn && ackStreamDone {
+			if ackVoicedHops < 3 {
+				return false, fmt.Errorf("brain_survive_ack_finished_without_voiced_playout")
+			}
+			// All ack frames arrived faster than real time; wait for sustained voiced playout on sink.
+			select {
+			case <-sink.VoicedPlayedCh():
+				if err := triggerAckBargeIn(); err != nil {
+					return false, err
+				}
+				continue
+			case <-tCtx.Done():
+				return false, fmt.Errorf("brain_survive_ack_no_voiced_playout")
+			}
+		}
+
 		readCtx := tCtx
 		var readCancel context.CancelFunc
 		ready := survived && sawClearAfterCancel && brainDone && summaryReplySeen && summaryCueCompleted &&
-			summaryHasAudio && len(openSummaryCues) == 0 && textCoverageComplete(summaryReplyText, summaryDispatched.String())
+			summaryHasAudio && summaryCues.openCount() == 0 && !summaryCues.orderViolation &&
+			textCoverageComplete(summaryReplyText, summaryCues.completedText("summary"))
 		if ready {
 			grace := settleGrace
 			if !lastDoneAt.IsZero() {
@@ -2909,6 +3482,17 @@ func testDelegatedBrainBargeInSurvival(
 				}
 			}
 			readCtx, readCancel = context.WithTimeout(tCtx, grace)
+		} else if !sentBargeIn && ackVoicedHops >= 3 {
+			// Wake promptly once sustained voiced playout finishes even if no more server events arrive.
+			playCtx, playCancel := context.WithCancel(tCtx)
+			readCtx, readCancel = playCtx, playCancel
+			go func() {
+				select {
+				case <-sink.VoicedPlayedCh():
+					playCancel()
+				case <-playCtx.Done():
+				}
+			}()
 		}
 
 		ev, err := client.ReadEvent(readCtx)
@@ -2916,6 +3500,12 @@ func testDelegatedBrainBargeInSurvival(
 			readCancel()
 		}
 		if err != nil {
+			if !sentBargeIn && ackVoicedHops >= 3 && sink.PlayedVoiced() && tCtx.Err() == nil {
+				if bErr := triggerAckBargeIn(); bErr != nil {
+					return false, bErr
+				}
+				continue
+			}
 			if ready && isGraceTimeout(readCtx, tCtx, err) {
 				return true, nil
 			}
@@ -3042,6 +3632,7 @@ func testDelegatedBrainBargeInSurvival(
 					return false, fmt.Errorf("brain_survive_missing_mouth_ack")
 				}
 				ackCueID = tid
+				ackEpoch = ep
 			}
 			if summaryReplySeen {
 				if !sawClearAfterCancel || ep < postCancelEpoch {
@@ -3051,19 +3642,16 @@ func testDelegatedBrainBargeInSurvival(
 				if spoken == "" {
 					return false, fmt.Errorf("brain_survive_empty_summary_spoken_text")
 				}
-				openSummaryCues[turnKey{epoch: ep, turnID: tid}] = &cueTrack{text: spoken}
+				summaryCues.dispatch(turnKey{epoch: ep, turnID: tid}, "summary", spoken)
 			}
 
 		case "voice.tap.tts_complete":
 			if summaryReplySeen {
 				ep, _ := ev.Uint64Field("epoch")
 				tid, _ := ev.Uint64Field("turn_id")
-				if tr := openSummaryCues[turnKey{epoch: ep, turnID: tid}]; tr != nil {
-					trunc, okTr := ev.BoolField("tts_truncated")
-					tr.done, tr.trunc = true, !okTr || trunc
-					if okTr && trunc {
-						return false, fmt.Errorf("brain_survive_summary_truncated")
-					}
+				trunc, okTr := ev.BoolField("tts_truncated")
+				if tr := summaryCues.markComplete(turnKey{epoch: ep, turnID: tid}, !okTr || trunc); tr != nil && okTr && trunc {
+					return false, fmt.Errorf("brain_survive_summary_truncated")
 				}
 			}
 
@@ -3079,37 +3667,19 @@ func testDelegatedBrainBargeInSurvival(
 				if pErr != nil {
 					return false, fmt.Errorf("brain_survive_ack_unaligned_pcm16")
 				}
+				ackEpoch = max(ackEpoch, ep)
 				sink.Enqueue(samples)
 				sink.Start()
 				for off := 0; off+HopSamples <= len(samples); off += HopSamples {
-					if ComputeRMS(samples[off:off+HopSamples]) >= 150.0 {
+					if IsSustainedVoicedHop(samples[off : off+HopSamples]) {
 						ackVoicedHops++
-					}
-				}
-				if ackVoicedHops >= 3 {
-					select {
-					case <-sink.VoicedPlayedCh():
-					case <-tCtx.Done():
-						return false, fmt.Errorf("brain_survive_ack_no_voiced_playout")
-					}
-					sentBargeIn = true
-					preCancelEpoch = max(client.Epoch(), ep)
-					sentDetMs = time.Now().UnixMilli()
-					sentStopMs = sink.Stop().UnixMilli()
-					if !sink.WasActiveOnStop() || !sink.PlayedVoiced() {
-						return false, fmt.Errorf("brain_survive_sink_not_playing")
-					}
-					ct.markCancelled(preCancelEpoch, ackCueID)
-					if err := client.SendBargeInCancel(sentDetMs, sentStopMs, "near_end"); err != nil {
-						return false, fmt.Errorf("brain_survive_send_cancel_failed")
 					}
 				}
 			} else if summaryReplySeen {
 				if !sawClearAfterCancel || ep < postCancelEpoch {
 					return false, fmt.Errorf("brain_survive_stale_summary_pcm")
 				}
-				if tr := openSummaryCues[turnKey{epoch: ep, turnID: tid}]; tr != nil {
-					tr.audio = true
+				if tr := summaryCues.markAudio(turnKey{epoch: ep, turnID: tid}); tr != nil {
 					summaryHasAudio = true
 				}
 			}
@@ -3121,12 +3691,12 @@ func testDelegatedBrainBargeInSurvival(
 			ep, _ := ev.Uint64Field("epoch")
 			tid, _ := ev.Uint64Field("turn_id")
 			if !sentBargeIn && ackCueID > 0 && tid == ackCueID {
-				return false, fmt.Errorf("brain_survive_ack_finished_without_voiced_playout")
+				ackStreamDone = true
 			}
 			if summaryReplySeen {
 				k := turnKey{epoch: ep, turnID: tid}
-				if _, ok := openSummaryCues[k]; ok {
-					if completeCueTrack(openSummaryCues, k, &summaryDispatched) {
+				if _, ok := summaryCues.open[k]; ok {
+					if _, doneOK := summaryCues.markTurnDone(k); doneOK {
 						summaryCueCompleted = true
 					}
 					lastDoneAt = time.Now()

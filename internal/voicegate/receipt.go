@@ -165,9 +165,11 @@ type GV4SuiteResult struct {
 	MidWordVADClips             int      `json:"mid_word_vad_clips"`
 	MuteUnmuteCycles            int      `json:"mute_unmute_cycles"`
 	MuteUnmuteDeadlocks         int      `json:"mute_unmute_deadlocks"`
-	PostMuteMicRecoveryVerified bool     `json:"post_mute_mic_recovery_verified"`
-	WordBoundaryVADVerified     bool     `json:"word_boundary_vad_verified"`
-	Failures                    []string `json:"failures,omitempty"`
+	PostMuteMicRecoveryVerified   bool     `json:"post_mute_mic_recovery_verified"`
+	WordBoundaryVADVerified       bool     `json:"word_boundary_vad_verified"`
+	MidListPrematureInterruptions int      `json:"mid_list_premature_interruptions"`
+	MultiPauseEnumerationVerified bool     `json:"multi_pause_enumeration_verified"`
+	Failures                      []string `json:"failures,omitempty"`
 }
 
 // GV5SuiteResult records G-V5 Signed Receipt self-verification status.
@@ -437,6 +439,19 @@ func validateReceiptProvenance(r *Receipt) []string {
 
 var requiredGV2Cells = []string{"pt-BR/0dB", "pt-BR/-3dB", "pt-BR/+6dB", "en/0dB", "en/-3dB", "en/+6dB"}
 
+var requiredGV2CellSpecs = []struct {
+	key    string
+	locale string
+	snrDB  int
+}{
+	{"pt-BR/0dB", "pt-BR", 0},
+	{"pt-BR/-3dB", "pt-BR", -3},
+	{"pt-BR/+6dB", "pt-BR", 6},
+	{"en/0dB", "en", 0},
+	{"en/-3dB", "en", -3},
+	{"en/+6dB", "en", 6},
+}
+
 func histogramValid(h LatencyHistogram) bool {
 	return h.Count > 0 && h.MinMs >= 0 && h.P50Ms >= h.MinMs && h.P95Ms >= h.P50Ms && h.MaxMs >= h.P95Ms && h.MaxMs > 0
 }
@@ -455,18 +470,27 @@ func gv1EvidenceOK(g GV1SuiteResult) bool {
 func gv2EvidenceOK(g GV2SuiteResult, lat LatencySummary) bool {
 	if !g.Executed || g.EchoOnlyTotal < MinEchoControlTrials || g.EchoOnlyFalseTriggers != 0 ||
 		g.EchoOnlyRatio != fmt.Sprintf("0/%d", g.EchoOnlyTotal) || !g.PositiveMicSpeechVerified ||
-		len(g.NearEndCells) != len(requiredGV2Cells) || !g.DelegatedBrainSurvivedOnBargeIn ||
+		len(g.NearEndCells) != len(requiredGV2CellSpecs) || !g.DelegatedBrainSurvivedOnBargeIn ||
 		!g.DelegatedBrainCancelledOnStopWork || len(g.Failures) > 0 {
 		return false
 	}
 	totalMeasured := 0
-	for _, key := range requiredGV2Cells {
-		c, ok := g.NearEndCells[key]
+	totalMisses := 0
+	maxCellMax := 0.0
+	minCellP50 := math.Inf(1)
+	maxCellP50 := 0.0
+	maxCellP95 := 0.0
+	for _, spec := range requiredGV2CellSpecs {
+		c, ok := g.NearEndCells[spec.key]
+		if !ok {
+			return false
+		}
 		minReq := int(math.Ceil(0.95 * float64(c.Total)))
 		if c.Total == 20 {
 			minReq = 19
 		}
-		if !ok || !c.Passed || c.Total < MinBargeInTrialsCell || c.IntegrityFailures != 0 ||
+		if !c.Passed || c.Locale != spec.locale || c.SNRdB != spec.snrDB ||
+			c.Total < MinBargeInTrialsCell || c.IntegrityFailures != 0 ||
 			c.LatencyMisses < 0 || c.PassedUnder300 < minReq || c.PassedUnder300 > c.Measured ||
 			c.Measured != c.Total || c.PassedUnder300+c.LatencyMisses+c.IntegrityFailures != c.Total ||
 			c.Ratio != fmt.Sprintf("%d/%d", c.PassedUnder300, c.Total) ||
@@ -474,30 +498,101 @@ func gv2EvidenceOK(g GV2SuiteResult, lat LatencySummary) bool {
 			c.MaxStopMs <= 0 || c.P95StopMs >= MaxBargeInStopMs {
 			return false
 		}
+		// Reconcile misses vs per-cell max_stop_ms against the 300 ms SLA boundary.
+		if c.LatencyMisses == 0 && c.MaxStopMs >= MaxBargeInStopMs {
+			return false
+		}
+		if c.LatencyMisses > 0 && c.MaxStopMs < MaxBargeInStopMs {
+			return false
+		}
 		totalMeasured += c.Measured
+		totalMisses += c.LatencyMisses
+		if c.MaxStopMs > maxCellMax {
+			maxCellMax = c.MaxStopMs
+		}
+		if c.P50StopMs < minCellP50 {
+			minCellP50 = c.P50StopMs
+		}
+		if c.P50StopMs > maxCellP50 {
+			maxCellP50 = c.P50StopMs
+		}
+		if c.P95StopMs > maxCellP95 {
+			maxCellP95 = c.P95StopMs
+		}
 	}
-	return histogramValid(lat.BargeInStopMs) && lat.BargeInStopMs.Count == totalMeasured && lat.BargeInStopMs.P95Ms < MaxBargeInStopMs
+	h := lat.BargeInStopMs
+	if !histogramValid(h) || h.Count != totalMeasured || h.P95Ms >= MaxBargeInStopMs {
+		return false
+	}
+	// Reconcile global barge-in histogram extrema & quantiles against per-cell stats and misses.
+	if math.Abs(h.MaxMs-maxCellMax) > 0.01 {
+		return false
+	}
+	if h.MinMs > minCellP50+0.01 {
+		return false
+	}
+	if h.P50Ms < minCellP50-0.01 || h.P50Ms > maxCellP50+0.01 {
+		return false
+	}
+	if h.P95Ms > maxCellP95+0.01 {
+		return false
+	}
+	if totalMisses == 0 && h.MaxMs >= MaxBargeInStopMs {
+		return false
+	}
+	if totalMisses > 0 && h.MaxMs < MaxBargeInStopMs {
+		return false
+	}
+	return true
 }
 
 func gv3EvidenceOK(g GV3SuiteResult, lat LatencySummary) bool {
-	return g.Executed && g.SmallTalkTurns >= 6 && g.SmallTalkBrainCalls == 0 && g.SmallTalkWorkspaceTools == 0 &&
-		g.SmallTalkWarmP95TTFAMs > 0 && g.SmallTalkWarmP95TTFAMs <= MaxMouthTTFAMs &&
-		g.DeepToolTurns >= 2 && g.DeepToolBrainAdmittedCount == g.DeepToolTurns &&
-		g.DeepToolAckMaxTTFAMs > 0 && g.DeepToolAckMaxTTFAMs <= MaxMouthTTFAMs &&
-		g.DeepToolSummariesExactOne == g.DeepToolTurns && g.DeepToolLostOrDupOrStaleSummaries == 0 &&
-		g.SupersessionVerified && g.DuplicateUtteranceRejected && len(g.Failures) == 0 &&
-		histogramValid(lat.MouthTTFAMs) && lat.MouthTTFAMs.Count >= g.SmallTalkTurns+g.DeepToolTurns &&
-		histogramValid(lat.BrainAdmittedMs) && lat.BrainAdmittedMs.Count >= g.DeepToolTurns &&
-		lat.BrainAdmittedMs.MaxMs <= MaxBrainAdmittedMs
+	if !g.Executed || g.SmallTalkTurns < 6 || g.SmallTalkBrainCalls != 0 || g.SmallTalkWorkspaceTools != 0 ||
+		g.SmallTalkWarmP95TTFAMs <= 0 || g.SmallTalkWarmP95TTFAMs > MaxMouthTTFAMs ||
+		g.DeepToolTurns < 2 || g.DeepToolBrainAdmittedCount != g.DeepToolTurns ||
+		g.DeepToolAckMaxTTFAMs <= 0 || g.DeepToolAckMaxTTFAMs > MaxMouthTTFAMs ||
+		g.DeepToolSummariesExactOne != g.DeepToolTurns || g.DeepToolLostOrDupOrStaleSummaries != 0 ||
+		!g.SupersessionVerified || !g.DuplicateUtteranceRejected || len(g.Failures) > 0 {
+		return false
+	}
+	ttfa := lat.MouthTTFAMs
+	brain := lat.BrainAdmittedMs
+	if !histogramValid(ttfa) || ttfa.Count < g.SmallTalkTurns+g.DeepToolTurns ||
+		ttfa.MinMs <= 0 || ttfa.MinMs > g.SmallTalkWarmP95TTFAMs+0.01 || ttfa.MinMs > g.DeepToolAckMaxTTFAMs+0.01 ||
+		ttfa.MaxMs < g.SmallTalkWarmP95TTFAMs-0.01 || ttfa.MaxMs < g.DeepToolAckMaxTTFAMs-0.01 {
+		return false
+	}
+	if ttfa.Count == g.SmallTalkTurns+g.DeepToolTurns {
+		bound := math.Max(g.SmallTalkWarmP95TTFAMs, g.DeepToolAckMaxTTFAMs)
+		if ttfa.MaxMs > bound+0.01 || ttfa.P95Ms > MaxMouthTTFAMs {
+			return false
+		}
+	}
+	return histogramValid(brain) && brain.Count >= g.DeepToolTurns &&
+		brain.MinMs > 0 && brain.MaxMs <= MaxBrainAdmittedMs
 }
 
-func gv4EvidenceOK(g GV4SuiteResult) bool {
-	return g.Executed && g.NegotiatedSampleRateHz == SampleRateHz &&
-		g.TTSDispatchCount > 0 && g.TTSDispatchCount == g.TTSCompleteCount &&
-		g.TotalAudioFramesVerified >= g.TTSCompleteCount && g.TotalAudioFramesVerified >= 64 &&
-		g.SampleRateMismatches == 0 && g.TruncatedMarkedCompleted == 0 && g.MidWordVADClips == 0 &&
-		g.MuteUnmuteCycles >= 6 && g.MuteUnmuteDeadlocks == 0 &&
-		g.PostMuteMicRecoveryVerified && g.WordBoundaryVADVerified && len(g.Failures) == 0
+func gv4EvidenceOK(r *Receipt) bool {
+	g := r.Suites.GV4
+	if !g.Executed || g.NegotiatedSampleRateHz != SampleRateHz ||
+		g.TTSDispatchCount <= 0 || g.TTSDispatchCount != g.TTSCompleteCount ||
+		g.TotalAudioFramesVerified < g.TTSCompleteCount || g.TotalAudioFramesVerified < 64 ||
+		g.SampleRateMismatches != 0 || g.TruncatedMarkedCompleted != 0 || g.MidWordVADClips != 0 ||
+		g.MuteUnmuteCycles < 6 || g.MuteUnmuteDeadlocks != 0 ||
+		!g.PostMuteMicRecoveryVerified || !g.WordBoundaryVADVerified ||
+		g.MidListPrematureInterruptions != 0 || !g.MultiPauseEnumerationVerified ||
+		len(g.Failures) > 0 {
+		return false
+	}
+	// Cross-suite reconciliation: total tracked dispatches must cover all suites' observed dispatches.
+	minDispatches := r.Suites.GV1.TTSDispatchesInspected
+	if r.Suites.GV2.Passed {
+		minDispatches += r.Suites.GV2.EchoOnlyTotal
+	}
+	if r.Suites.GV3.Passed {
+		minDispatches += r.Suites.GV3.SmallTalkTurns + r.Suites.GV3.DeepToolTurns*2
+	}
+	return g.TTSDispatchCount >= minDispatches
 }
 
 func sanitizeEndpointField(raw string, schemes ...string) string {
@@ -617,7 +712,7 @@ func SignReceiptWithKey(r *Receipt, hmacKey []byte) ([]byte, error) {
 		{&r.Suites.GV1.Passed, gv1EvidenceOK(r.Suites.GV1), "gv1_evidence_insufficient"},
 		{&r.Suites.GV2.Passed, gv2EvidenceOK(r.Suites.GV2, r.LatencyMs), "gv2_evidence_insufficient"},
 		{&r.Suites.GV3.Passed, gv3EvidenceOK(r.Suites.GV3, r.LatencyMs), "gv3_evidence_insufficient"},
-		{&r.Suites.GV4.Passed, gv4EvidenceOK(r.Suites.GV4), "gv4_evidence_insufficient"},
+		{&r.Suites.GV4.Passed, gv4EvidenceOK(r), "gv4_evidence_insufficient"},
 	} {
 		if *chk.passed && !chk.ok {
 			*chk.passed = false
@@ -731,7 +826,7 @@ func VerifyReceiptWithKey(raw []byte, hmacKey []byte) error {
 
 	// Verify any suite claiming passed=true is backed by actual recorded measurements.
 	if (r.Suites.GV1.Passed && !gv1EvidenceOK(r.Suites.GV1)) || (r.Suites.GV2.Passed && !gv2EvidenceOK(r.Suites.GV2, r.LatencyMs)) ||
-		(r.Suites.GV3.Passed && !gv3EvidenceOK(r.Suites.GV3, r.LatencyMs)) || (r.Suites.GV4.Passed && !gv4EvidenceOK(r.Suites.GV4)) {
+		(r.Suites.GV3.Passed && !gv3EvidenceOK(r.Suites.GV3, r.LatencyMs)) || (r.Suites.GV4.Passed && !gv4EvidenceOK(&r)) {
 		return fmt.Errorf("suite_passed_without_evidence")
 	}
 

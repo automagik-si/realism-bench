@@ -187,9 +187,29 @@ func TestPCM16StrictAndContinuityChecks(t *testing.T) {
 	if clipped, reason := DetectMidWordClip(clickPadded, SampleRateHz); !clipped || reason != "insufficient_voiced_speech_duration" {
 		t.Fatalf("click+zeros PCM should fail DetectMidWordClip, got clipped=%v reason=%q", clipped, reason)
 	}
-	// Aligned waveform correlation catches offset/padded reuse (#1) without false-flagging distinct speech.
+	// Astra R4 #7: 16 x 5ms blocks with 15x+1000, 15x-1000, 90x0 (only 20ms active) padded to 2400 samples MUST fail!
+	quarterActive := make([]int16, 2400)
+	for blk := 0; blk < 16; blk++ {
+		base := blk * 120
+		for i := 0; i < 15; i++ {
+			quarterActive[base+i] = 1000
+			quarterActive[base+15+i] = -1000
+		}
+	}
+	if clipped, reason := DetectMidWordClip(quarterActive, SampleRateHz); !clipped || reason != "insufficient_voiced_speech_duration" {
+		t.Fatalf("quarter-active 5ms blocks (20ms active) should fail DetectMidWordClip, got clipped=%v reason=%q", clipped, reason)
+	}
+	// Aligned waveform correlation catches offset/padded reuse symmetrically (#1) without false-flagging distinct speech.
 	if !WaveformsCorrelated(pcm, append(make([]int16, 2400), pcm...), 0.80) {
-		t.Fatal("expected WaveformsCorrelated to catch offset/padded copy")
+		t.Fatal("expected WaveformsCorrelated to catch offset/padded copy on B")
+	}
+	seed9102 := SynthesizeSpeechLikePCM(9102, "en", 700, SampleRateHz)
+	seed9102Lead250 := append(make([]int16, 250), seed9102...)
+	if !WaveformsCorrelated(seed9102Lead250, seed9102, 0.80) {
+		t.Fatal("expected WaveformsCorrelated to catch 250 leading zeros on A (negative lag)")
+	}
+	if !WaveformsCorrelated(seed9102, seed9102Lead250, 0.80) {
+		t.Fatal("expected WaveformsCorrelated to catch 250 leading zeros on B (positive lag)")
 	}
 	if WaveformsCorrelated(pcm, SynthesizeSpeechLikePCM(99, "en", 300, SampleRateHz), 0.80) {
 		t.Fatal("distinct speech clips must not be flagged as correlated")
@@ -242,6 +262,40 @@ func TestPCM16StrictAndContinuityChecks(t *testing.T) {
 	silentSink.Stop()
 	if silentSink.PlayedVoiced() {
 		t.Fatal("expected PlayedVoiced()=false when only silence was played")
+	}
+	// Astra R4 #3: three isolated 5000-valued spikes at offsets 0, 400, 800 in silent PCM MUST NOT unlock voiced playout!
+	spikes := make([]int16, 2400)
+	spikes[0], spikes[400], spikes[800] = 5000, 5000, 5000
+	if IsSustainedVoicedHop(spikes[:400]) {
+		t.Fatal("single isolated 5000-valued spike must fail IsSustainedVoicedHop")
+	}
+	spikeSink := NewLocalPlaybackSink(time.Millisecond)
+	spikeSink.Enqueue(spikes)
+	spikeSink.Start()
+	time.Sleep(10 * time.Millisecond)
+	spikeSink.Stop()
+	if spikeSink.PlayedVoiced() {
+		t.Fatal("expected PlayedVoiced()=false when only isolated spikes were played")
+	}
+	// Clean speech unlocks sustained voiced playout after 3 sustained hops.
+	voicedSink := NewLocalPlaybackSink(time.Millisecond)
+	voicedSink.Enqueue(pcm)
+	voicedSink.Start()
+	select {
+	case <-voicedSink.VoicedPlayedCh():
+	case <-time.After(100 * time.Millisecond):
+		t.Fatal("expected sustained voiced speech to unlock VoicedPlayedCh")
+	}
+	voicedSink.Stop()
+	if !voicedSink.PlayedVoiced() {
+		t.Fatal("expected PlayedVoiced()=true after sustained voiced playout")
+	}
+	// TrimSilenceEdges preserves active speech and removes leading/trailing silent hops.
+	padded := append(make([]int16, HopSamples*5), pcm...)
+	padded = append(padded, make([]int16, HopSamples*5)...)
+	trimmed := TrimSilenceEdges(padded, HopSamples, 150.0)
+	if len(trimmed) >= len(padded) || ComputeRMS(trimmed[:HopSamples]) < 150.0 {
+		t.Fatalf("expected TrimSilenceEdges to trim leading/trailing silence, got len=%d (was %d)", len(trimmed), len(padded))
 	}
 }
 
