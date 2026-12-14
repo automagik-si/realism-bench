@@ -586,12 +586,55 @@ func SanitizeRoleModelForPublic(raw string) string {
 	return "local/" + leaf
 }
 
-// SanitizeOrchestrationForPublic returns a copy of orch with role model fields sanitized.
+var (
+	allowedOrchestrationSources = map[string]bool{
+		"alex":      true,
+		"omp":       true,
+		"claude":    true,
+		"codex":     true,
+		"agy":       true,
+		"qwen":      true,
+		"workspace": true,
+	}
+	suiteVersionPattern = regexp.MustCompile(`^v?[0-9]+(\.[0-9]+){1,2}$`)
+	suiteSlugPattern    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`)
+)
+
+// SanitizeOrchestrationSourceForPublic allowlists known harness/workspace telemetry sources
+// and drops unknown or path/host-bearing values.
+func SanitizeOrchestrationSourceForPublic(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if allowedOrchestrationSources[s] {
+		return s
+	}
+	return ""
+}
+
+// SanitizeSuiteIDForPublic retains only public-safe suite identifiers (a strict slug or
+// version identifier without path separators, drive prefixes, colons/ports, IP literals,
+// or private hostnames) and drops unsafe values.
+func SanitizeSuiteIDForPublic(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || len(s) > 128 || strings.ContainsAny(s, "/\\:@?# \t\r\n") || strings.Contains(s, "..") || isDrivePrefix(s) {
+		return ""
+	}
+	if suiteVersionPattern.MatchString(s) {
+		return s
+	}
+	if suiteSlugPattern.MatchString(s) && !isPrivateRoleHost(s) {
+		return s
+	}
+	return ""
+}
+
+// SanitizeOrchestrationForPublic returns a copy of orch with role model, source, and suite_id fields sanitized.
 func SanitizeOrchestrationForPublic(orch *OrchestrationInfo) *OrchestrationInfo {
 	if orch == nil {
 		return nil
 	}
 	cp := *orch
+	cp.Source = SanitizeOrchestrationSourceForPublic(cp.Source)
+	cp.SuiteID = SanitizeSuiteIDForPublic(cp.SuiteID)
 	cp.OrchestratorModel = SanitizeRoleModelForPublic(cp.OrchestratorModel)
 	cp.OrchestratorModelSource = ""
 	cp.WorkerModel = SanitizeRoleModelForPublic(cp.WorkerModel)

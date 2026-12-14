@@ -337,3 +337,76 @@ func TestPatchOrchestration(t *testing.T) {
 		t.Fatalf("expected error for nil orchestration")
 	}
 }
+
+func TestPatchOrchestrationSanitizesWireAndRejectsUnrepresentableRole(t *testing.T) {
+	var hits int
+	var wireRaw string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		b, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		wireRaw = string(b)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer ts.Close()
+
+	localOrch := &runstore.OrchestrationInfo{
+		SuiteID:                 "/home/synth-user/private-suite",
+		SubagentsSpawned:        4,
+		MaxParallelSubagents:    4,
+		ParallelToolBatches:     8,
+		ToolCallsTotal:          81,
+		ModularFilesCreated:     4,
+		OrchestratorModel:       "gpu-box.home.arpa:8000/anthropic/claude-opus-4-6",
+		OrchestratorModelSource: "parsed",
+		WorkerModel:             "/home/synth-user/models/qwen4-35b",
+		VerifierModel:           "10.0.0.5:8080/openai/gpt-5.1-codex",
+		Source:                  "/home/synth-user/private-source",
+	}
+	if err := PatchOrchestration(context.Background(), ts.URL, "tok", "r-rain-window/run-1", localOrch); err != nil {
+		t.Fatalf("PatchOrchestration failed: %v", err)
+	}
+	if hits != 1 {
+		t.Fatalf("expected 1 HTTP request, got %d", hits)
+	}
+	for _, secret := range []string{"synth-user", "home.arpa", "gpu-box", "10.0.0.5", "8000", "8080", "private-suite", "private-source", "orchestrator_model_source"} {
+		if strings.Contains(wireRaw, secret) {
+			t.Fatalf("wire PATCH payload leaked %q: %s", secret, wireRaw)
+		}
+	}
+	var got runstore.OrchestrationInfo
+	if err := json.Unmarshal([]byte(wireRaw), &got); err != nil {
+		t.Fatalf("decode wire JSON: %v", err)
+	}
+	if got.OrchestratorModel != "local/claude-opus-4-6" || got.WorkerModel != "local/qwen4-35b" || got.VerifierModel != "local/gpt-5.1-codex" {
+		t.Fatalf("unexpected projected wire role models: %+v", got)
+	}
+	if got.Source != "" || got.SuiteID != "" {
+		t.Fatalf("expected unsafe source/suite_id stripped on wire, got %+v", got)
+	}
+	if localOrch.WorkerModel != "/home/synth-user/models/qwen4-35b" ||
+		localOrch.OrchestratorModel != "gpu-box.home.arpa:8000/anthropic/claude-opus-4-6" ||
+		localOrch.OrchestratorModelSource != "parsed" ||
+		localOrch.Source != "/home/synth-user/private-source" ||
+		localOrch.SuiteID != "/home/synth-user/private-suite" {
+		t.Fatalf("PatchOrchestration mutated caller struct: %+v", localOrch)
+	}
+
+	hits = 0
+	for _, bad := range []*runstore.OrchestrationInfo{
+		{SubagentsSpawned: 4, WorkerModel: "http://localhost:8000/v1/models", Source: "alex"},
+		{SubagentsSpawned: 4, OrchestratorModel: `C:\Users\synth\secret.gguf`, Source: "alex"},
+		{SubagentsSpawned: 4, VerifierModel: "/opt/private/verifier-bin", Source: "alex"},
+	} {
+		if err := PatchOrchestration(context.Background(), ts.URL, "tok", "r-rain-window/run-1", bad); err == nil {
+			t.Fatalf("expected error for unrepresentable role in %+v", bad)
+		}
+	}
+	if hits != 0 {
+		t.Fatalf("expected 0 HTTP requests on unrepresentable roles, got %d", hits)
+	}
+}

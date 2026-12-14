@@ -153,13 +153,41 @@ func AttachJudge(cloudURL, token, runID string, jr *runstore.JudgeReport) error 
 	return patchSubmissionJSON(context.Background(), cloudURL, token, runID, "judge", "attach judge", jr)
 }
 
+// sanitizeOrchestrationForWire builds a public-safe copy of orch without mutating the caller's
+// struct, rejecting any nonempty role identity that cannot be safely represented so
+// judge-independence evidence is never silently stripped before upload.
+func sanitizeOrchestrationForWire(orch *runstore.OrchestrationInfo) (*runstore.OrchestrationInfo, error) {
+	if orch == nil {
+		return nil, fmt.Errorf("cloud URL, run ID, and orchestration are required")
+	}
+	sanitized := runstore.SanitizeOrchestrationForPublic(orch)
+	for _, role := range []struct {
+		name string
+		raw  string
+		safe string
+	}{
+		{"orchestrator_model", orch.OrchestratorModel, sanitized.OrchestratorModel},
+		{"worker_model", orch.WorkerModel, sanitized.WorkerModel},
+		{"verifier_model", orch.VerifierModel, sanitized.VerifierModel},
+	} {
+		if strings.TrimSpace(role.raw) != "" && role.safe == "" {
+			return nil, fmt.Errorf("cannot safely publish orchestration %s: unrepresentable private model identity", role.name)
+		}
+	}
+	return sanitized, nil
+}
+
 // PatchOrchestration retroactively updates a run's OrchestrationInfo on an already-submitted
 // cloud run via PATCH /api/v1/submissions/<runID>/orchestration without re-uploading media.
 func PatchOrchestration(ctx context.Context, cloudURL, token, runID string, orch *runstore.OrchestrationInfo) error {
 	if orch == nil {
 		return fmt.Errorf("cloud URL, run ID, and orchestration are required")
 	}
-	return patchSubmissionJSON(ctx, cloudURL, token, runID, "orchestration", "patch orchestration", orch)
+	wireOrch, err := sanitizeOrchestrationForWire(orch)
+	if err != nil {
+		return err
+	}
+	return patchSubmissionJSON(ctx, cloudURL, token, runID, "orchestration", "patch orchestration", wireOrch)
 }
 
 func patchSubmissionJSON(ctx context.Context, cloudURL, token, runID, suffix, label string, payload any) error {

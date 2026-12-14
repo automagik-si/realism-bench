@@ -3628,16 +3628,53 @@ func parseAlexTerminalOutcome(recType, outcome, status string) string {
 	return ""
 }
 
+type alexTaskBenchObject struct {
+	SubagentsSpawned     *int                 `json:"subagents_spawned"`
+	MaxParallelSubagents *int                 `json:"max_parallel_subagents"`
+	SubagentsSucceeded   *int                 `json:"subagents_succeeded"`
+	SubagentsFailed      *int                 `json:"subagents_failed"`
+	Entries              []alexTaskBenchEntry `json:"entries"`
+	Tasks                []alexTaskBenchEntry `json:"tasks"`
+}
+
 func parseAlexOrchestrationFiles(topFiles, subFiles []string) *runstore.OrchestrationInfo {
-	out := parseOmpOrchestrationFiles(topFiles, subFiles)
-	if out == nil {
+	if len(topFiles) == 0 && len(subFiles) == 0 {
 		return nil
 	}
-	out.Source = "alex"
+	out := parseOmpOrchestrationFiles(topFiles, subFiles)
+	hasMetrics := out != nil
+	if out == nil {
+		out = &runstore.OrchestrationInfo{}
+	}
 
-	outcomes := map[string]string{}
+	type taskBenchKey struct {
+		taskID    string
+		attemptID string
+	}
+	taskBenchKeys := map[taskBenchKey]bool{}
+	detailedTaskBenchTasks := map[string]bool{}
+	detailedOutcomes := map[taskBenchKey]string{}
+	detailedTasks := map[string]bool{}
+	taskOnlyOutcomes := map[string]string{}
+	anonTaskBenchSeq := 0
 	var handoffs, escalations, verifierRounds, verifierRescues int
 	summaryOverrides := map[*int]int{}
+	taskBenchOverrides := map[*int]int{}
+
+	recordOutcome := func(tk, ak, term string) {
+		if term == "" {
+			return
+		}
+		hasMetrics = true
+		if ak != "" {
+			detailedOutcomes[taskBenchKey{taskID: tk, attemptID: ak}] = term
+			if tk != "" {
+				detailedTasks[tk] = true
+			}
+		} else if tk != "" {
+			taskOnlyOutcomes[tk] = term
+		}
+	}
 
 	applyRoles := func(src *alexSummaryFields) {
 		if src == nil {
@@ -3674,7 +3711,27 @@ func parseAlexOrchestrationFiles(topFiles, subFiles []string) *runstore.Orchestr
 			{&out.VerifierRescues, src.VerifierRescues},
 		} {
 			if pair.ptr != nil {
+				hasMetrics = true
 				summaryOverrides[pair.dst] = *pair.ptr
+			}
+		}
+	}
+	applyTaskBenchObjectCounters := func(obj *alexTaskBenchObject) {
+		if obj == nil {
+			return
+		}
+		for _, pair := range []struct {
+			dst *int
+			ptr *int
+		}{
+			{&out.SubagentsSpawned, obj.SubagentsSpawned},
+			{&out.MaxParallelSubagents, obj.MaxParallelSubagents},
+			{&out.SubagentsSucceeded, obj.SubagentsSucceeded},
+			{&out.SubagentsFailed, obj.SubagentsFailed},
+		} {
+			if pair.ptr != nil {
+				hasMetrics = true
+				taskBenchOverrides[pair.dst] = *pair.ptr
 			}
 		}
 	}
@@ -3688,23 +3745,23 @@ func parseAlexOrchestrationFiles(topFiles, subFiles []string) *runstore.Orchestr
 		if len(entries) == 0 {
 			return
 		}
-		for idx, e := range entries {
+		for _, e := range entries {
+			hasMetrics = true
 			tk := strings.TrimSpace(e.TaskID)
 			if tk == "" {
 				tk = strings.TrimSpace(e.ID)
 			}
 			ak := strings.TrimSpace(e.AttemptID)
 			if tk == "" && ak == "" {
-				tk = fmt.Sprintf("__task_bench_%d", idx)
+				anonTaskBenchSeq++
+				tk = fmt.Sprintf("__task_bench_anon_%d", anonTaskBenchSeq)
+			}
+			taskBenchKeys[taskBenchKey{taskID: tk, attemptID: ak}] = true
+			if tk != "" && ak != "" {
+				detailedTaskBenchTasks[tk] = true
 			}
 			if term := parseAlexTerminalOutcome("", e.Outcome, e.Status); term != "" {
-				outcomes[tk+"\x00"+ak] = term
-			}
-		}
-		if len(entries) > out.SubagentsSpawned {
-			out.SubagentsSpawned = len(entries)
-			if out.MaxParallelSubagents == 0 {
-				out.MaxParallelSubagents = 1
+				recordOutcome(tk, ak, term)
 			}
 		}
 	}
@@ -3720,13 +3777,9 @@ func parseAlexOrchestrationFiles(topFiles, subFiles []string) *runstore.Orchestr
 				applyTaskBenchEntries(entries)
 			}
 		case '{':
-			var obj struct {
-				alexSummaryFields
-				Entries []alexTaskBenchEntry `json:"entries"`
-				Tasks   []alexTaskBenchEntry `json:"tasks"`
-			}
+			var obj alexTaskBenchObject
 			if json.Unmarshal(trimmed, &obj) == nil {
-				applySummary(&obj.alexSummaryFields)
+				applyTaskBenchObjectCounters(&obj)
 				applyTaskBenchEntries(obj.Entries)
 				applyTaskBenchEntries(obj.Tasks)
 			}
@@ -3787,17 +3840,20 @@ func parseAlexOrchestrationFiles(topFiles, subFiles []string) *runstore.Orchestr
 							tk, ak := strings.TrimSpace(rec.TaskID), strings.TrimSpace(rec.AttemptID)
 							if tk != "" || ak != "" {
 								if term := parseAlexTerminalOutcome(recType, rec.Outcome, rec.Status); term != "" {
-									outcomes[tk+"\x00"+ak] = term
+									recordOutcome(tk, ak, term)
 								}
 							}
 						case "worker_handoff", "subagent_handoff", "handoff":
 							isRoleEvent = true
+							hasMetrics = true
 							handoffs += incCount(rec.Count)
 						case "escalation", "worker_escalation", "subagent_escalation":
 							isRoleEvent = true
+							hasMetrics = true
 							escalations += incCount(rec.Count)
 						case "verifier_round", "verification_round", "verify_round", "verifier_result":
 							isRoleEvent = true
+							hasMetrics = true
 							verifierRounds += incCount(rec.Count)
 							if rec.Rescued || strings.EqualFold(strings.TrimSpace(rec.Outcome), "rescued") ||
 								strings.EqualFold(strings.TrimSpace(rec.Status), "rescued") {
@@ -3805,6 +3861,7 @@ func parseAlexOrchestrationFiles(topFiles, subFiles []string) *runstore.Orchestr
 							}
 						case "verifier_rescue":
 							isRoleEvent = true
+							hasMetrics = true
 							verifierRescues += incCount(rec.Count)
 						}
 						if isRoleEvent && (batch.isTop || !isSummaryEvent) {
@@ -3851,7 +3908,40 @@ func parseAlexOrchestrationFiles(topFiles, subFiles []string) *runstore.Orchestr
 		}
 	}
 
-	for _, term := range outcomes {
+	hasRoles := out.OrchestratorModel != "" || out.WorkerModel != "" || out.VerifierModel != ""
+	if !hasMetrics && !hasRoles {
+		return nil
+	}
+	if hasMetrics {
+		out.Source = "alex"
+	} else {
+		out.Source = ""
+	}
+
+	uniqueTaskBenchCount := 0
+	for k := range taskBenchKeys {
+		if k.attemptID == "" && detailedTaskBenchTasks[k.taskID] {
+			continue
+		}
+		uniqueTaskBenchCount++
+	}
+	if uniqueTaskBenchCount > out.SubagentsSpawned {
+		out.SubagentsSpawned = uniqueTaskBenchCount
+		if out.MaxParallelSubagents == 0 {
+			out.MaxParallelSubagents = 1
+		}
+	}
+	for _, term := range detailedOutcomes {
+		if term == "succeeded" {
+			out.SubagentsSucceeded++
+		} else if term == "failed" {
+			out.SubagentsFailed++
+		}
+	}
+	for tk, term := range taskOnlyOutcomes {
+		if detailedTasks[tk] {
+			continue
+		}
 		if term == "succeeded" {
 			out.SubagentsSucceeded++
 		} else if term == "failed" {
@@ -3862,6 +3952,11 @@ func parseAlexOrchestrationFiles(topFiles, subFiles []string) *runstore.Orchestr
 	out.Escalations = escalations
 	out.VerifierRounds = verifierRounds
 	out.VerifierRescues = verifierRescues
+	for dst, val := range taskBenchOverrides {
+		if _, explicitOnParent := summaryOverrides[dst]; !explicitOnParent {
+			*dst = val
+		}
+	}
 	for dst, val := range summaryOverrides {
 		*dst = val
 	}
@@ -3986,6 +4081,9 @@ func parseOmpOrchestrationFiles(topFiles, subFiles []string) *runstore.Orchestra
 		if out.MaxParallelSubagents == 0 {
 			out.MaxParallelSubagents = 1
 		}
+	}
+	if out.ToolCallsTotal == 0 && out.SubagentsSpawned == 0 && out.ParallelToolBatches == 0 && len(subFiles) == 0 {
+		return nil
 	}
 	return &out
 }
@@ -4134,6 +4232,9 @@ func parseQwenOrchestrationWithRuntimeDirs(workDir string, runtimeDirs []string,
 		if out.MaxParallelSubagents == 0 {
 			out.MaxParallelSubagents = 1
 		}
+	}
+	if out.ToolCallsTotal == 0 && out.SubagentsSpawned == 0 && out.ParallelToolBatches == 0 && validSubFiles == 0 {
+		return nil
 	}
 	return &out
 }
@@ -4441,14 +4542,23 @@ func parseAgyOrchestrationFiles(files []string, workDir string) *runstore.Orches
 	return best
 }
 
+// HasModularSourceTree reports whether workDir/src exists as a directory so callers can
+// distinguish an unavailable/unarchived workspace source tree from an explicit zero count.
+func HasModularSourceTree(workDir string) bool {
+	if strings.TrimSpace(workDir) == "" {
+		return false
+	}
+	st, err := os.Stat(filepath.Join(workDir, "src"))
+	return err == nil && st.IsDir()
+}
+
 // countModularFiles counts distinct first-party scene source modules created under workDir/src/
 // excluding starter boilerplate files (main.js and realism/* harness helpers).
 func countModularFiles(workDir string) int {
-	srcDir := filepath.Join(workDir, "src")
-	st, err := os.Stat(srcDir)
-	if err != nil || !st.IsDir() {
+	if !HasModularSourceTree(workDir) {
 		return 0
 	}
+	srcDir := filepath.Join(workDir, "src")
 	exts := map[string]bool{
 		".js": true, ".mjs": true, ".ts": true, ".glsl": true, ".wgsl": true,
 	}

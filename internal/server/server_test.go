@@ -3,6 +3,8 @@ package server_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/xml"
 	"io"
@@ -4971,7 +4973,220 @@ func TestGEODiscoveryEndpointsAndMetadata(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read LICENSE: %v", err)
 	}
-	if !strings.Contains(string(licBytes), "Apache License") || !strings.Contains(string(licBytes), "Version 2.0") {
-		t.Fatalf("LICENSE does not appear to be Apache-2.0")
+	normalizedLic := bytes.ReplaceAll(licBytes, []byte("\r\n"), []byte("\n"))
+	sum := sha256.Sum256(normalizedLic)
+	const wantApache20SHA256 = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+	if got := hex.EncodeToString(sum[:]); got != wantApache20SHA256 {
+		t.Fatalf("LICENSE SHA-256 = %s, want official Apache-2.0 %s", got, wantApache20SHA256)
+	}
+}
+
+func TestPatchOrchestrationSanitizationStrictValidationAndPathFreeErrors(t *testing.T) {
+	const rootMarker = "SYNTHETIC_STORE_ROOT_MARKER_9482"
+	storeRoot := filepath.Join(t.TempDir(), rootMarker)
+	dst, err := runstore.Open(storeRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := server.New(server.Options{
+		Store:         dst,
+		AllowSubmit:   true,
+		SubmitToken:   "orch-tok",
+		ValidRunsOnly: true,
+	})
+	defer srv.Close()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	src, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, dir, err := src.NewRunDir("r-rain-window", "alex", "Qwen/Qwen4-35B-A3B")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "showcase.mp4"), []byte("MP4-BYTES"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	rt := true
+	bundle := runstore.RunBundle{
+		Dir: dir,
+		Meta: runstore.RunMeta{
+			ID:           id,
+			Task:         "r-rain-window",
+			SuiteVersion: tasks.SuiteVersionV2,
+			User:         "tester",
+			Harness:      "alex",
+			Model:        "Qwen/Qwen4-35B-A3B",
+			StartedAt:    now.Add(-time.Minute),
+			EndedAt:      now,
+			WallSeconds:  120,
+			Orchestration: &runstore.OrchestrationInfo{
+				SubagentsSpawned:     4,
+				MaxParallelSubagents: 4,
+				ParallelToolBatches:  8,
+				ToolCallsTotal:       81,
+				ModularFilesCreated:  4,
+				Source:               "alex",
+			},
+		},
+		Eval: &runstore.EvalReport{
+			RunID:     id,
+			Passed:    true,
+			AvgFPS:    60,
+			Realtime:  &rt,
+			VideoFile: "showcase.mp4",
+		},
+	}
+	res, err := client.Submit(ts.URL, "orch-tok", bundle)
+	if err != nil || !res.OK {
+		t.Fatalf("Submit failed: err=%v res=%+v", err, res)
+	}
+
+	readScoreOrch := func() int {
+		t.Helper()
+		resp, err := http.Get(ts.URL + "/api/v1/runs/" + res.RunID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var out struct {
+			Score struct {
+				Orch int `json:"orch"`
+			} `json:"score"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			t.Fatal(err)
+		}
+		return out.Score.Orch
+	}
+
+	rawPatch := func(runID, payload string) (int, string) {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodPatch, ts.URL+"/api/v1/submissions/"+runID+"/orchestration", strings.NewReader(payload))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer orch-tok")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(b)
+	}
+
+	if got := readScoreOrch(); got != 600 {
+		t.Fatalf("initial score_orch = %d, want 600", got)
+	}
+
+	// Finding 4: Empty {}, miswrapped {"orchestration": ...}, and all-null bodies MUST return 400
+	// and leave stored metadata & score_orch=600 untouched.
+	for _, badBody := range []string{
+		`{}`,
+		`{"orchestration":{"subagents_spawned":4}}`,
+		`{"subagents_spawned":null}`,
+	} {
+		code, body := rawPatch(res.RunID, badBody)
+		if code != http.StatusBadRequest {
+			t.Fatalf("PATCH %s status = %d, want 400 (body=%s)", badBody, code, body)
+		}
+		if got := readScoreOrch(); got != 600 {
+			t.Fatalf("PATCH %s mutated score_orch to %d, want 600", badBody, got)
+		}
+		stored, err := dst.Load(res.RunID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if stored.Meta.Orchestration == nil || stored.Meta.Orchestration.SubagentsSpawned != 4 {
+			t.Fatalf("PATCH %s mutated stored metadata: %+v", badBody, stored.Meta.Orchestration)
+		}
+	}
+
+	// Finding 1: Synthetic private path markers in source & suite_id must appear in NONE of:
+	// PATCH response, persisted metadata, GET /api/v1/runs/<id>, GET /api/v1/runs.
+	const srcMarker = "/synthetic/private/source-marker-771"
+	const suiteMarker = "/synthetic/private/suite-marker-882"
+	patchPayload := `{"source":"` + srcMarker + `","suite_id":"` + suiteMarker + `","subagents_spawned":4,"max_parallel_subagents":4,"parallel_tool_batches":8,"tool_calls_total":81,"modular_files_created":4}`
+	code, patchRespBody := rawPatch(res.RunID, patchPayload)
+	if code != http.StatusOK {
+		t.Fatalf("PATCH valid payload with unsafe source/suite_id status = %d, want 200 (body=%s)", code, patchRespBody)
+	}
+	for _, marker := range []string{srcMarker, suiteMarker, "source-marker-771", "suite-marker-882"} {
+		if strings.Contains(patchRespBody, marker) {
+			t.Fatalf("PATCH response leaked %q: %s", marker, patchRespBody)
+		}
+	}
+	stored, err := dst.Load(res.RunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	metaDiskBytes, err := os.ReadFile(filepath.Join(stored.Dir, "meta.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, marker := range []string{srcMarker, suiteMarker, "source-marker-771", "suite-marker-882"} {
+		if strings.Contains(string(metaDiskBytes), marker) {
+			t.Fatalf("persisted meta.json leaked %q: %s", marker, string(metaDiskBytes))
+		}
+	}
+	for _, endpoint := range []string{"/api/v1/runs/" + res.RunID, "/api/v1/runs"} {
+		resp, err := http.Get(ts.URL + endpoint)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		for _, marker := range []string{srcMarker, suiteMarker, "source-marker-771", "suite-marker-882"} {
+			if strings.Contains(string(raw), marker) {
+				t.Fatalf("GET %s leaked %q: %s", endpoint, marker, string(raw))
+			}
+		}
+	}
+
+	// Finding 4 control: Explicit zero measurement {"subagents_spawned": 0} is accepted when valid.
+	code, body := rawPatch(res.RunID, `{"subagents_spawned":0}`)
+	if code != http.StatusOK {
+		t.Fatalf("PATCH explicit zero status = %d, want 200 (body=%s)", code, body)
+	}
+	storedAfterZero, err := dst.Load(res.RunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if storedAfterZero.Meta.Orchestration == nil || storedAfterZero.Meta.Orchestration.SubagentsSpawned != 0 {
+		t.Fatalf("expected explicit zero stored, got %+v", storedAfterZero.Meta.Orchestration)
+	}
+
+	// Finding 8: Path-free load & save errors on PATCH /orchestration (never leak rootMarker).
+	metaPath := filepath.Join(stored.Dir, "meta.json")
+	movedAside := filepath.Join(stored.Dir, "meta.json.bak")
+	if err := os.Rename(metaPath, movedAside); err != nil {
+		t.Fatal(err)
+	}
+	code, loadErrBody := rawPatch(res.RunID, `{"subagents_spawned":1}`)
+	if code != http.StatusNotFound {
+		t.Fatalf("missing meta.json status = %d, want 404 (body=%s)", code, loadErrBody)
+	}
+	if strings.Contains(loadErrBody, rootMarker) || strings.Contains(loadErrBody, storeRoot) {
+		t.Fatalf("load error leaked store path: %s", loadErrBody)
+	}
+	if err := os.Rename(movedAside, metaPath); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Chmod(stored.Dir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(stored.Dir, 0o755) })
+	code, saveErrBody := rawPatch(res.RunID, `{"subagents_spawned":2}`)
+	if code != http.StatusInternalServerError {
+		t.Fatalf("read-only dir save error status = %d, want 500 (body=%s)", code, saveErrBody)
+	}
+	if strings.Contains(saveErrBody, rootMarker) || strings.Contains(saveErrBody, storeRoot) {
+		t.Fatalf("save error leaked store path: %s", saveErrBody)
 	}
 }

@@ -3004,3 +3004,127 @@ func TestCollectOrchestrationAlexChildSummaryDoesNotClobberParent(t *testing.T) 
 		t.Fatalf("child handoff/escalation events missed: %+v", orch)
 	}
 }
+
+func TestAlexTaskBenchObjectPrecedence(t *testing.T) {
+	writeTemp := func(t *testing.T, lines ...string) string {
+		t.Helper()
+		fp := filepath.Join(t.TempDir(), "parent.jsonl")
+		if err := os.WriteFile(fp, []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return fp
+	}
+
+	// (a) Conflicting parent orchestration {4, 4, 81} + sibling task_bench {0, 0, 0, evil role/tools}
+	// -> keeps authoritative parent 4, 4, 81 and never touches tool batches or roles.
+	t.Run("parent_authoritative_beats_zero_task_bench_object", func(t *testing.T) {
+		p := writeTemp(t,
+			`{"type":"role_config","worker_model":"Qwen/Qwen4-35B-A3B"}`,
+			`{"type":"run_summary","orchestration":{"subagents_spawned":4,"max_parallel_subagents":4,"parallel_tool_batches":8,"tool_calls_total":81},"task_bench":{"subagents_spawned":0,"max_parallel_subagents":0,"parallel_tool_batches":0,"tool_calls_total":0,"worker_model":"evil/override","verifier_rounds":99}}`,
+		)
+		o := parseAlexOrchestrationFiles([]string{p}, nil)
+		if o == nil || o.SubagentsSpawned != 4 || o.MaxParallelSubagents != 4 ||
+			o.ParallelToolBatches != 8 || o.ToolCallsTotal != 81 ||
+			o.WorkerModel != "Qwen/Qwen4-35B-A3B" || o.VerifierRounds != 0 {
+			t.Fatalf("task_bench object clobbered parent summary: %+v", o)
+		}
+	})
+
+	// (b) Explicit parent 0 + task_bench {4} -> preserves explicit parent 0.
+	t.Run("explicit_parent_zero_preserved_over_task_bench_object", func(t *testing.T) {
+		p := writeTemp(t,
+			`{"type":"run_summary","orchestration":{"subagents_spawned":0,"max_parallel_subagents":0},"task_bench":{"subagents_spawned":4,"max_parallel_subagents":3,"subagents_succeeded":3,"subagents_failed":1}}`,
+		)
+		o := parseAlexOrchestrationFiles([]string{p}, nil)
+		if o == nil || o.SubagentsSpawned != 0 || o.MaxParallelSubagents != 0 ||
+			o.SubagentsSucceeded != 3 || o.SubagentsFailed != 1 {
+			t.Fatalf("explicit parent 0 not preserved: %+v", o)
+		}
+	})
+
+	// (c) Parent missing counts + task_bench {4, 3, 3, 1} -> fills from task_bench without touching unrelated fields.
+	t.Run("missing_parent_counts_filled_from_task_bench_object", func(t *testing.T) {
+		p := writeTemp(t,
+			`{"type":"run_summary","orchestration":{"parallel_tool_batches":6,"tool_calls_total":42},"task_bench":{"subagents_spawned":4,"max_parallel_subagents":3,"subagents_succeeded":3,"subagents_failed":1,"tool_calls_total":999,"worker_model":"evil/should-ignore"}}`,
+		)
+		o := parseAlexOrchestrationFiles([]string{p}, nil)
+		if o == nil || o.SubagentsSpawned != 4 || o.MaxParallelSubagents != 3 ||
+			o.SubagentsSucceeded != 3 || o.SubagentsFailed != 1 ||
+			o.ParallelToolBatches != 6 || o.ToolCallsTotal != 42 || o.WorkerModel != "" {
+			t.Fatalf("unexpected task_bench fallback merge: %+v", o)
+		}
+	})
+}
+
+func TestAlexTaskBenchArrayAndOutcomeReconciliation(t *testing.T) {
+	writeFile := func(t *testing.T, dir, name string, lines ...string) string {
+		t.Helper()
+		fp := filepath.Join(dir, name)
+		if err := os.WriteFile(fp, []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return fp
+	}
+
+	// Case 1: Same (task, attempt) repeated twice in one array -> 1 spawned, 1 success.
+	t.Run("duplicate_task_attempt_in_one_array", func(t *testing.T) {
+		dir := t.TempDir()
+		p := writeFile(t, dir, "p.jsonl",
+			`{"type":"run_summary","task_bench":[{"task_id":"t1","attempt_id":"a1","status":"succeeded"},{"task_id":"t1","attempt_id":"a1","status":"succeeded"}]}`,
+		)
+		o := parseAlexOrchestrationFiles([]string{p}, nil)
+		if o == nil || o.SubagentsSpawned != 1 || o.SubagentsSucceeded != 1 || o.SubagentsFailed != 0 {
+			t.Fatalf("duplicate (task,attempt) = %+v, want spawned=1 succ=1 fail=0", o)
+		}
+	})
+
+	// Case 2: Two parent files each listing a different single task -> 2 spawned, 2 terminal outcomes.
+	t.Run("two_parent_files_union_spawn_floor", func(t *testing.T) {
+		dir := t.TempDir()
+		p1 := writeFile(t, dir, "p1.jsonl", `{"type":"run_summary","task_bench":[{"task_id":"t1","status":"succeeded"}]}`)
+		p2 := writeFile(t, dir, "p2.jsonl", `{"type":"run_summary","task_bench":[{"task_id":"t2","status":"failed"}]}`)
+		o := parseAlexOrchestrationFiles([]string{p1, p2}, nil)
+		if o == nil || o.SubagentsSpawned != 2 || o.SubagentsSucceeded != 1 || o.SubagentsFailed != 1 {
+			t.Fatalf("two parent files = %+v, want spawned=2 succ=1 fail=1", o)
+		}
+	})
+
+	// Case 3: One successful task-only array entry plus its single successful child event with attempt ID -> 1 spawned, 1 success.
+	t.Run("task_only_array_entry_reconciles_with_detailed_child_attempt", func(t *testing.T) {
+		dir := t.TempDir()
+		p := writeFile(t, dir, "p.jsonl", `{"type":"run_summary","task_bench":[{"task_id":"t1","status":"succeeded"}]}`)
+		c := writeFile(t, dir, "c.jsonl", `{"type":"worker_outcome","task_id":"t1","attempt_id":"a1","status":"succeeded"}`)
+		o := parseAlexOrchestrationFiles([]string{p}, []string{c})
+		if o == nil || o.SubagentsSpawned != 1 || o.SubagentsSucceeded != 1 || o.SubagentsFailed != 0 {
+			t.Fatalf("task-only + detailed child = %+v, want spawned=1 succ=1 fail=0", o)
+		}
+	})
+
+	// Case 4: Genuine retry (same task with attempt=1 failed + attempt=2 succeeded) -> 2 attempts/outcomes properly tracked.
+	t.Run("genuine_retry_tracks_both_attempts_and_outcomes", func(t *testing.T) {
+		dir := t.TempDir()
+		p := writeFile(t, dir, "p.jsonl",
+			`{"type":"run_summary","task_bench":[{"task_id":"t1","attempt_id":"a1","status":"failed"},{"task_id":"t1","attempt_id":"a2","status":"succeeded"}]}`,
+		)
+		c := writeFile(t, dir, "c.jsonl",
+			`{"type":"worker_outcome","task_id":"t1","attempt_id":"a1","status":"failed"}`,
+			`{"type":"worker_outcome","task_id":"t1","attempt_id":"a2","status":"succeeded"}`,
+		)
+		o := parseAlexOrchestrationFiles([]string{p}, []string{c})
+		if o == nil || o.SubagentsSpawned != 2 || o.SubagentsFailed != 1 || o.SubagentsSucceeded != 1 {
+			t.Fatalf("genuine retry = %+v, want spawned=2 fail=1 succ=1", o)
+		}
+	})
+
+	// Header-only log returns nil (no usable telemetry events).
+	t.Run("header_only_log_returns_nil", func(t *testing.T) {
+		dir := t.TempDir()
+		p := writeFile(t, dir, "p.jsonl", `{"type":"session","id":"s1","cwd":"/tmp/work"}`)
+		if o := parseAlexOrchestrationFiles([]string{p}, nil); o != nil {
+			t.Fatalf("expected nil for header-only alex log, got %+v", o)
+		}
+		if o := parseOmpOrchestrationFiles([]string{p}, nil); o != nil {
+			t.Fatalf("expected nil for header-only omp log, got %+v", o)
+		}
+	})
+}

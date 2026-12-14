@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"automagik.si/lmark/internal/runstore"
+	"automagik.si/lmark/internal/server"
 )
 
 func envFrom(m map[string]string) func(string) string {
@@ -1062,5 +1064,319 @@ func TestCmdSubmitPatchOrchestrationBackfillsClobberedAlexRun(t *testing.T) {
 	}
 	if reloaded.Meta.Orchestration == nil || reloaded.Meta.Orchestration.SubagentsSpawned != 4 || reloaded.Meta.Orchestration.SuiteID != "suite-dec12" {
 		t.Fatalf("local meta orchestration not repaired cleanly: %+v", reloaded.Meta.Orchestration)
+	}
+}
+
+func TestCmdSubmitPatchOrchestrationSanitizesWireAndKeepsLocalIntact(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("ALEX_SESSIONS_DIR", filepath.Join(home, "empty-sessions"))
+	t.Setenv("ALEX_HOME", "")
+	storeRoot := filepath.Join(home, ".realism-bench")
+	t.Setenv("REALISM_BENCH_HOME", storeRoot)
+	t.Setenv("LMARK_HOME", "")
+
+	store, err := runstore.Open(storeRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	runID, runDir, err := store.NewRunDir("r-rain-window", "alex", "Qwen/Qwen4-35B-A3B")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveMeta(runDir, runstore.RunMeta{
+		ID:           runID,
+		Task:         "r-rain-window",
+		SuiteVersion: "2.0",
+		User:         "demo",
+		Harness:      "alex",
+		Model:        "Qwen/Qwen4-35B-A3B",
+		StartedAt:    now.Add(-time.Minute),
+		EndedAt:      now,
+		WallSeconds:  60,
+		Orchestration: &runstore.OrchestrationInfo{
+			SubagentsSpawned:        4,
+			MaxParallelSubagents:    4,
+			ParallelToolBatches:     8,
+			ToolCallsTotal:          81,
+			ModularFilesCreated:     4,
+			OrchestratorModel:       "anthropic/claude-opus-4-6",
+			OrchestratorModelSource: "parsed",
+			WorkerModel:             "/home/synth-worker/models/qwen4-35b",
+			Source:                  "alex",
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var wireRaw string
+	var hits int
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		b, _ := io.ReadAll(r.Body)
+		wireRaw = string(b)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer ts.Close()
+
+	if err := cmdSubmit([]string{runID, "--patch", "--orchestration", "--cloud", ts.URL, "--token", "tok"}); err != nil {
+		t.Fatalf("cmdSubmit --patch --orchestration failed: %v", err)
+	}
+	if hits != 1 {
+		t.Fatalf("expected 1 PATCH request, got %d", hits)
+	}
+	for _, secret := range []string{"synth-worker", "/home/", "orchestrator_model_source"} {
+		if strings.Contains(wireRaw, secret) {
+			t.Fatalf("wire PATCH body leaked %q: %s", secret, wireRaw)
+		}
+	}
+	var got runstore.OrchestrationInfo
+	if err := json.Unmarshal([]byte(wireRaw), &got); err != nil {
+		t.Fatalf("decode wire JSON: %v", err)
+	}
+	if got.WorkerModel != "local/qwen4-35b" {
+		t.Fatalf("wire WorkerModel = %q, want local/qwen4-35b", got.WorkerModel)
+	}
+	// Local meta.json must stay completely intact.
+	reloaded, err := store.Load(runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.Meta.Orchestration == nil || reloaded.Meta.Orchestration.WorkerModel != "/home/synth-worker/models/qwen4-35b" {
+		t.Fatalf("local meta WorkerModel was mutated: %+v", reloaded.Meta.Orchestration)
+	}
+
+	// Unrepresentable nonempty private role must fail before upload.
+	badID, badDir, err := store.NewRunDir("r-rain-window", "alex", "Qwen/Qwen4-35B-A3B")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveMeta(badDir, runstore.RunMeta{
+		ID:           badID,
+		Task:         "r-rain-window",
+		SuiteVersion: "2.0",
+		User:         "demo",
+		Harness:      "alex",
+		Model:        "Qwen/Qwen4-35B-A3B",
+		StartedAt:    now.Add(-time.Minute),
+		EndedAt:      now,
+		WallSeconds:  60,
+		Orchestration: &runstore.OrchestrationInfo{
+			SubagentsSpawned: 4,
+			WorkerModel:      "/opt/private-bin/secret",
+			Source:           "alex",
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	hits = 0
+	if err := cmdSubmit([]string{badID, "--patch", "--orchestration", "--cloud", ts.URL, "--token", "tok"}); err == nil {
+		t.Fatal("expected error for unrepresentable private role model")
+	}
+	if hits != 0 {
+		t.Fatalf("expected 0 HTTP requests on unrepresentable role, got %d", hits)
+	}
+}
+
+func TestForcedRecollectionPreservesHistoricalMeasurementsAndSkipsHeaderOnlyLogs(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("ALEX_SESSIONS_DIR", "")
+	t.Setenv("ALEX_HOME", "")
+	storeRoot := filepath.Join(home, ".realism-bench")
+	t.Setenv("REALISM_BENCH_HOME", storeRoot)
+	t.Setenv("LMARK_HOME", "")
+
+	store, err := runstore.Open(storeRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+
+	// (a) 4 modular files + parsed orchestrator distinct from public model + missing workspace/src
+	// + counts-only Alex summary (4 workers, 4 parallel, 8 batches, 81 calls)
+	// -> preserves ModularFiles=4, preserves parsed orchestrator, yields score_orch=600 in reloaded record & PATCH.
+	runID, runDir, err := store.NewRunDir("r-rain-window", "alex", "Qwen/Qwen4-35B-A3B")
+	if err != nil {
+		t.Fatal(err)
+	}
+	slug := filepath.Base(runDir)
+	sessDir := filepath.Join(home, ".alex", "sessions", "--realism-bench--staging-r-rain-window-"+slug+"-workspace")
+	if err := os.MkdirAll(sessDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sessDir, "counts-only.jsonl"), []byte(
+		`{"type":"run_summary","orchestration":{"subagents_spawned":4,"max_parallel_subagents":4,"parallel_tool_batches":8,"tool_calls_total":81}}`+"\n",
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Notice: no workspace/src directory exists under runDir!
+	if err := store.SaveMeta(runDir, runstore.RunMeta{
+		ID:           runID,
+		Task:         "r-rain-window",
+		SuiteVersion: "2.0",
+		User:         "demo",
+		Harness:      "alex",
+		Model:        "Qwen/Qwen4-35B-A3B",
+		StartedAt:    now.Add(-time.Minute),
+		EndedAt:      now,
+		WallSeconds:  60,
+		Orchestration: &runstore.OrchestrationInfo{
+			SuiteID:                 "suite-hist",
+			SubagentsSpawned:        0,
+			MaxParallelSubagents:    0,
+			ParallelToolBatches:     3,
+			ToolCallsTotal:          11,
+			ModularFilesCreated:     4,
+			OrchestratorModel:       "anthropic/claude-opus-4-6",
+			OrchestratorModelSource: "parsed",
+			WorkerModel:             "Qwen/Qwen4-35B-A3B",
+			Source:                  "alex",
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Capture PATCH on a real Realism-Bench server so we verify actual score_orch == 600 too.
+	cloudStore, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt := true
+	cloudRunID, cloudRunDir, err := cloudStore.NewRunDir("r-rain-window", "alex", "Qwen/Qwen4-35B-A3B")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cloudStore.SaveMeta(cloudRunDir, runstore.RunMeta{
+		ID:           cloudRunID,
+		Task:         "r-rain-window",
+		SuiteVersion: "2.0",
+		User:         "demo",
+		Harness:      "alex",
+		Model:        "Qwen/Qwen4-35B-A3B",
+		StartedAt:    now.Add(-time.Minute),
+		EndedAt:      now,
+		WallSeconds:  60,
+		Orchestration: &runstore.OrchestrationInfo{
+			ModularFilesCreated: 4,
+			ParallelToolBatches: 3,
+			Source:              "alex",
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := cloudStore.SaveEval(cloudRunDir, runstore.EvalReport{
+		RunID:    cloudRunID,
+		Passed:   true,
+		AvgFPS:   60,
+		Realtime: &rt,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	srv := server.New(server.Options{Store: cloudStore, AllowSubmit: true, SubmitToken: "tok"})
+	defer srv.Close()
+
+	var capturedPatch runstore.OrchestrationInfo
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPatch && strings.HasSuffix(r.URL.Path, "/orchestration") {
+			raw, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(raw, &capturedPatch)
+			r.Body = io.NopCloser(strings.NewReader(string(raw)))
+		}
+		srv.Handler().ServeHTTP(w, r)
+	}))
+	defer ts.Close()
+
+	if err := cmdSubmit([]string{runID, "--patch", "--orchestration", "--cloud-run", cloudRunID, "--cloud", ts.URL, "--token", "tok"}); err != nil {
+		t.Fatalf("cmdSubmit --patch --orchestration failed: %v", err)
+	}
+
+	reloaded, err := store.Load(runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := reloaded.Meta.Orchestration
+	if o == nil || o.SubagentsSpawned != 4 || o.MaxParallelSubagents != 4 ||
+		o.ParallelToolBatches != 8 || o.ToolCallsTotal != 81 ||
+		o.ModularFilesCreated != 4 ||
+		o.OrchestratorModel != "anthropic/claude-opus-4-6" ||
+		o.OrchestratorModelSource != "parsed" ||
+		o.WorkerModel != "Qwen/Qwen4-35B-A3B" {
+		t.Fatalf("reloaded local orchestration lost historical data: %+v", o)
+	}
+	if capturedPatch.ModularFilesCreated != 4 || capturedPatch.SubagentsSpawned != 4 ||
+		capturedPatch.MaxParallelSubagents != 4 || capturedPatch.ParallelToolBatches != 8 ||
+		capturedPatch.OrchestratorModel != "anthropic/claude-opus-4-6" {
+		t.Fatalf("captured PATCH lost historical data: %+v", capturedPatch)
+	}
+	detailResp, err := http.Get(ts.URL + "/api/v1/runs/" + cloudRunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer detailResp.Body.Close()
+	var detail struct {
+		Score struct {
+			Orch int `json:"orch"`
+		} `json:"score"`
+	}
+	if err := json.NewDecoder(detailResp.Body).Decode(&detail); err != nil {
+		t.Fatal(err)
+	}
+	if detail.Score.Orch != 600 {
+		t.Fatalf("server score_orch = %d, want 600", detail.Score.Orch)
+	}
+
+	// (b) Header-only session log + existing saved SubagentsSpawned=2 & worker model
+	// -> preserves SubagentsSpawned=2 and worker model without zeroing.
+	hdrID, hdrDir, err := store.NewRunDir("r-rain-window", "alex", "Qwen/Qwen4-35B-A3B")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hdrSlug := filepath.Base(hdrDir)
+	hdrSessDir := filepath.Join(home, ".alex", "sessions", "--realism-bench--staging-r-rain-window-"+hdrSlug+"-workspace")
+	if err := os.MkdirAll(hdrSessDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(hdrSessDir, "header-only.jsonl"), []byte(
+		`{"type":"session","id":"sess-hdr","cwd":"/tmp/work"}`+"\n",
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveMeta(hdrDir, runstore.RunMeta{
+		ID:           hdrID,
+		Task:         "r-rain-window",
+		SuiteVersion: "2.0",
+		User:         "demo",
+		Harness:      "alex",
+		Model:        "Qwen/Qwen4-35B-A3B",
+		StartedAt:    now.Add(-time.Minute),
+		EndedAt:      now,
+		WallSeconds:  60,
+		Orchestration: &runstore.OrchestrationInfo{
+			SubagentsSpawned:     2,
+			MaxParallelSubagents: 2,
+			WorkerModel:          "Qwen/Qwen4-35B-A3B",
+			Source:               "alex",
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	hdrBundle, err := store.Load(hdrID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if recomputeOrchestrationWithPublic(store, &hdrBundle, hdrBundle.Meta.PublicModel(), true) {
+		t.Fatalf("expected header-only session log NOT to overwrite existing orchestration: %+v", hdrBundle.Meta.Orchestration)
+	}
+	hdrReloaded, err := store.Load(hdrID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hdrReloaded.Meta.Orchestration == nil || hdrReloaded.Meta.Orchestration.SubagentsSpawned != 2 ||
+		hdrReloaded.Meta.Orchestration.MaxParallelSubagents != 2 ||
+		hdrReloaded.Meta.Orchestration.WorkerModel != "Qwen/Qwen4-35B-A3B" {
+		t.Fatalf("header-only log clobbered existing orchestration: %+v", hdrReloaded.Meta.Orchestration)
 	}
 }

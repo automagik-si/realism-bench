@@ -1639,3 +1639,77 @@ func TestSanitizeMetaForPublicSanitizesOrchestration(t *testing.T) {
 		t.Fatalf("SanitizeMetaForPublic not idempotent:\nonce=%+v\ntwice=%+v", once.Orchestration, twice.Orchestration)
 	}
 }
+
+func TestSanitizeOrchestrationSourceAndSuiteID(t *testing.T) {
+	for _, tc := range []struct {
+		raw  string
+		want string
+	}{
+		{"alex", "alex"},
+		{"  ALEX ", "alex"},
+		{"omp", "omp"},
+		{"claude", "claude"},
+		{"codex", "codex"},
+		{"agy", "agy"},
+		{"qwen", "qwen"},
+		{"workspace", "workspace"},
+		{"/private/source/marker", ""},
+		{"box.home.arpa/alex", ""},
+		{"10.0.0.1:8000", ""},
+		{"unknown-harness", ""},
+		{"", ""},
+	} {
+		if got := SanitizeOrchestrationSourceForPublic(tc.raw); got != tc.want {
+			t.Errorf("SanitizeOrchestrationSourceForPublic(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+
+	for _, tc := range []struct {
+		raw  string
+		want string
+	}{
+		{"suite-20261214-120000-qwen", "suite-20261214-120000-qwen"},
+		{"suite-dec12", "suite-dec12"},
+		{"suite_1", "suite_1"},
+		{"2.0", "2.0"},
+		{"v2.0", "v2.0"},
+		{"2.1.0", "2.1.0"},
+		{"/home/alice/private-suite", ""},
+		{`C:\Users\alice\suite`, ""},
+		{"box.home.arpa", ""},
+		{"node.ts.net", ""},
+		{"10.0.0.1", ""},
+		{"192.168.1.5:8000", ""},
+		{"localhost", ""},
+		{"http://localhost:8000/suite", ""},
+		{"../escape", ""},
+		{"user@host", ""},
+		{"", ""},
+	} {
+		if got := SanitizeSuiteIDForPublic(tc.raw); got != tc.want {
+			t.Errorf("SanitizeSuiteIDForPublic(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+
+	raw := &OrchestrationInfo{
+		Source:                  "/private/source/path-marker",
+		SuiteID:                 "/private/suite/path-marker",
+		OrchestratorModel:       "node.home.arpa:8000/anthropic/claude-opus-4-6",
+		OrchestratorModelSource: "parsed",
+		WorkerModel:             "Qwen/Qwen4-35B-A3B",
+		SubagentsSpawned:        4,
+	}
+	san := SanitizeOrchestrationForPublic(raw)
+	if san.Source != "" || san.SuiteID != "" || san.OrchestratorModelSource != "" {
+		t.Fatalf("expected unsafe source/suite_id/provenance cleared, got %+v", san)
+	}
+	if san.OrchestratorModel != "local/claude-opus-4-6" || san.WorkerModel != "Qwen/Qwen4-35B-A3B" || san.SubagentsSpawned != 4 {
+		t.Fatalf("unexpected sanitized orchestration: %+v", san)
+	}
+	if raw.Source != "/private/source/path-marker" || raw.SuiteID != "/private/suite/path-marker" {
+		t.Fatal("SanitizeOrchestrationForPublic mutated caller struct")
+	}
+	if again := SanitizeOrchestrationForPublic(san); !reflect.DeepEqual(san, again) {
+		t.Fatalf("SanitizeOrchestrationForPublic not idempotent: %+v vs %+v", san, again)
+	}
+}

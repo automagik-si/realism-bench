@@ -605,6 +605,7 @@ func recomputeOrchestrationWithPublic(store *runstore.Store, bundle *runstore.Ru
 	}
 	suiteID := ""
 	suiteConc := 0
+	var prevModularFiles int
 	var prevSuiteWall, prevTokPerSec float64
 	var prevOrchModel, prevOrchSource, prevWorkerModel, prevVerifierModel string
 	if prev := bundle.Meta.Orchestration; prev != nil {
@@ -612,6 +613,7 @@ func recomputeOrchestrationWithPublic(store *runstore.Store, bundle *runstore.Ru
 			suiteID = prev.SuiteID
 		}
 		suiteConc = prev.SuiteConcurrency
+		prevModularFiles = prev.ModularFilesCreated
 		prevSuiteWall = prev.SuiteWallSeconds
 		prevTokPerSec = prev.EffectiveTokPerSec
 		prevOrchModel = strings.TrimSpace(prev.OrchestratorModel)
@@ -623,6 +625,7 @@ func recomputeOrchestrationWithPublic(store *runstore.Store, bundle *runstore.Ru
 	if prevOrchModel != "" && (prevOrchSource == "explicit" || (prevOrchSource == "" && !strings.EqualFold(prevOrchModel, strings.TrimSpace(prePatchPublicModel)))) {
 		explicitOrchModel = prevOrchModel
 	}
+	workDir := filepath.Join(bundle.Dir, "workspace")
 	orch := runner.CollectOrchestration(
 		runner.TelemetryOpts{
 			Harness:           bundle.Meta.Harness,
@@ -630,7 +633,7 @@ func recomputeOrchestrationWithPublic(store *runstore.Store, bundle *runstore.Ru
 			OrchestratorModel: explicitOrchModel,
 			WorkerModel:       prevWorkerModel,
 			VerifierModel:     prevVerifierModel,
-			WorkDir:           filepath.Join(bundle.Dir, "workspace"),
+			WorkDir:           workDir,
 		},
 		bundle.Meta.StartedAt,
 		bundle.Meta.EndedAt,
@@ -642,8 +645,14 @@ func recomputeOrchestrationWithPublic(store *runstore.Store, bundle *runstore.Ru
 	if orch == nil || orch.Source == "" || orch.Source == "workspace" {
 		return false
 	}
+	if !runner.HasModularSourceTree(workDir) && prevModularFiles > 0 {
+		orch.ModularFilesCreated = prevModularFiles
+	}
 	if strings.TrimSpace(orch.OrchestratorModel) == "" {
-		if pub := bundle.Meta.PublicModel(); pub != "" && !runstore.IsPlaceholderModel(pub) {
+		if prevOrchModel != "" && prevOrchSource == "parsed" {
+			orch.OrchestratorModel = prevOrchModel
+			orch.OrchestratorModelSource = "parsed"
+		} else if pub := bundle.Meta.PublicModel(); pub != "" && !runstore.IsPlaceholderModel(pub) {
 			orch.OrchestratorModel = pub
 			orch.OrchestratorModelSource = "fallback"
 		}

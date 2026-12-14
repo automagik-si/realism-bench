@@ -3508,6 +3508,20 @@ func decodeSingleJSON(raw string, dst any) error {
 	return nil
 }
 
+// decodeStrictSingleJSON decodes exactly one JSON value from raw into dst, rejecting both
+// unknown object fields and any trailing non-whitespace tokens.
+func decodeStrictSingleJSON(raw string, dst any) error {
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return errors.New("trailing data after JSON value")
+	}
+	return nil
+}
+
 // isPublishableModel reports whether a submission's model identifies a concrete, non-placeholder
 // model both after sanitization and in its authoritative raw source (Recipe.Model when declared,
 // otherwise rawMeta.Model).
@@ -3819,7 +3833,7 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 		// The body is read before the PATCH lock is taken, so a slow client never holds it.
 		body, err := io.ReadAll(io.LimitReader(r.Body, 256<<10))
 		if err != nil {
-			writeErr(w, http.StatusBadRequest, "invalid orchestration JSON: "+err.Error())
+			writeErr(w, http.StatusBadRequest, "invalid orchestration JSON: failed to read request body")
 			return
 		}
 		trimmed := bytes.TrimSpace(body)
@@ -3827,9 +3841,30 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, "invalid orchestration JSON: empty payload")
 			return
 		}
+		var rawFields map[string]json.RawMessage
+		if err := decodeSingleJSON(string(trimmed), &rawFields); err != nil || rawFields == nil {
+			writeErr(w, http.StatusBadRequest, "invalid orchestration JSON: expected JSON object")
+			return
+		}
 		var orch runstore.OrchestrationInfo
-		if err := decodeSingleJSON(string(trimmed), &orch); err != nil {
+		if err := decodeStrictSingleJSON(string(trimmed), &orch); err != nil {
 			writeErr(w, http.StatusBadRequest, "invalid orchestration JSON: "+err.Error())
+			return
+		}
+		hasTelemetryField := false
+		for k, v := range rawFields {
+			if strings.EqualFold(k, "orchestrator_model_source") {
+				continue
+			}
+			tv := bytes.TrimSpace(v)
+			if len(tv) == 0 || bytes.Equal(tv, []byte("null")) {
+				continue
+			}
+			hasTelemetryField = true
+			break
+		}
+		if !hasTelemetryField {
+			writeErr(w, http.StatusBadRequest, "invalid orchestration payload: at least one recognized non-null telemetry field is required")
 			return
 		}
 		if orch.SuiteConcurrency < 0 || orch.SubagentsSpawned < 0 || orch.MaxParallelSubagents < 0 ||
@@ -3846,7 +3881,10 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 			defer s.patchMu.Unlock()
 			b, err := s.loadRun(runID)
 			if err != nil {
-				return runstore.RunMeta{}, http.StatusNotFound, err.Error()
+				if errors.Is(err, os.ErrNotExist) {
+					return runstore.RunMeta{}, http.StatusNotFound, "run not found"
+				}
+				return runstore.RunMeta{}, http.StatusNotFound, "failed to load run metadata"
 			}
 			// Pin the public alias before updating orchestration metadata.
 			if prevPub := runstore.PublicRunID(b.Meta); prevPub != b.Meta.ID && strings.TrimSpace(b.Meta.PublicID) == "" {
@@ -3867,7 +3905,7 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			if err := s.opts.Store.SaveMeta(b.Dir, b.Meta); err != nil {
-				return runstore.RunMeta{}, http.StatusInternalServerError, err.Error()
+				return runstore.RunMeta{}, http.StatusInternalServerError, "failed to persist run metadata"
 			}
 			return b.Meta, http.StatusOK, ""
 		}()
