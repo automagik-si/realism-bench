@@ -40,13 +40,16 @@ type UsageInfo struct {
 	ReasoningTokens   int64   `json:"reasoning_tokens,omitempty"`
 	TotalTokens       int64   `json:"total_tokens,omitempty"`
 	CostUSD           float64 `json:"cost_usd,omitempty"`
-	CostSource        string  `json:"cost_source,omitempty"` // "harness" | "pricing_table" | "electricity" | "manual"
+	CostSource        string  `json:"cost_source,omitempty"`   // "harness" | "pricing_table" | "electricity" | "manual" | "hybrid"
+	CostCoverage      string  `json:"cost_coverage,omitempty"` // "" | "complete" | "partial" | "incomplete"
 	IsLocal           bool    `json:"is_local,omitempty"`
 }
 
 // EnergyInfo records electrical power and energy spent during a run (primarily for local models).
 type EnergyInfo struct {
 	EnergyWh       float64 `json:"energy_wh,omitempty"`
+	SuiteEnergyWh  float64 `json:"suite_energy_wh,omitempty"`
+	SharedBatch    bool    `json:"shared_batch,omitempty"`
 	AvgWatts       float64 `json:"avg_watts,omitempty"`
 	PeakWatts      float64 `json:"peak_watts,omitempty"`
 	Samples        int     `json:"samples,omitempty"`
@@ -88,6 +91,7 @@ type RecipeInfo struct {
 	Status          string   `json:"status,omitempty"`
 	Model           string   `json:"model,omitempty"`
 	WeightsRepo     string   `json:"weights_repo,omitempty"`
+	WeightsLicense  string   `json:"weights_license,omitempty"`
 	WeightsQuant    string   `json:"weights_quant,omitempty"`
 	PLETable        string   `json:"ple_table,omitempty"`
 	Engine          string   `json:"engine,omitempty"`
@@ -892,15 +896,63 @@ type CriterionScore struct {
 }
 
 type JudgeReport struct {
-	RunID        string           `json:"run_id"`
-	JudgeHarness string           `json:"judge_harness"`
-	JudgeModel   string           `json:"judge_model"`
-	JudgedAt     time.Time        `json:"judged_at"`
-	Overall      float64          `json:"overall"` // 0..100
-	Summary      string           `json:"summary"`
-	Strengths    []string         `json:"strengths,omitempty"`
-	Issues       []string         `json:"issues,omitempty"`
-	Criteria     []CriterionScore `json:"criteria"`
+	RunID          string           `json:"run_id"`
+	JudgeHarness   string           `json:"judge_harness"`
+	JudgeModel     string           `json:"judge_model"`
+	JudgedAt       time.Time        `json:"judged_at"`
+	Overall        float64          `json:"overall"` // 0..100
+	OverallMissing bool             `json:"-"`       // true iff decoded JSON omitted "overall" or set it to null
+	Summary        string           `json:"summary"`
+	Strengths      []string         `json:"strengths,omitempty"`
+	Issues         []string         `json:"issues,omitempty"`
+	Criteria       []CriterionScore `json:"criteria"`
+}
+
+// UnmarshalJSON decodes JudgeReport while recording whether "overall" was explicitly present
+// as a JSON number so a missing or null field is never mistaken for a genuine measured zero.
+func (j *JudgeReport) UnmarshalJSON(data []byte) error {
+	type judgeReportAlias JudgeReport
+	var alias judgeReportAlias
+	if err := json.Unmarshal(data, &alias); err != nil {
+		return err
+	}
+	var presence struct {
+		Overall *float64 `json:"overall"`
+	}
+	if err := json.Unmarshal(data, &presence); err != nil {
+		return err
+	}
+	*j = JudgeReport(alias)
+	j.OverallMissing = presence.Overall == nil
+	return nil
+}
+
+// SuiteBatchResult records one canonical scene's outcome inside a trusted suite.json batch record.
+type SuiteBatchResult struct {
+	Scene        string  `json:"scene"`
+	RunID        string  `json:"run_id,omitempty"`
+	SuiteVersion string  `json:"suite_version,omitempty"`
+	Passed       bool    `json:"passed"`
+	WallS        float64 `json:"wall_s,omitempty"`
+	EnergyWh     float64 `json:"energy_wh,omitempty"`
+}
+
+// SuiteBatchRecord mirrors the trusted <store>/suites/<suite_id>/suite.json batch manifest
+// written by the parallel suite runner.
+type SuiteBatchRecord struct {
+	SuiteID           string             `json:"suite_id"`
+	SuiteVersion      string             `json:"suite_version"`
+	Harness           string             `json:"harness,omitempty"`
+	Model             string             `json:"model,omitempty"`
+	Concurrency       int                `json:"concurrency,omitempty"`
+	StartedAt         time.Time          `json:"started_at,omitempty"`
+	EndedAt           time.Time          `json:"ended_at,omitempty"`
+	CodingWallSeconds float64            `json:"coding_wall_s"`
+	TotalWallSeconds  float64            `json:"total_wall_s,omitempty"`
+	SumSceneWallS     float64            `json:"sum_scene_wall_s,omitempty"`
+	TotalEnergyWh     float64            `json:"total_energy_wh,omitempty"`
+	EnergySource      string             `json:"energy_source,omitempty"`
+	Results           []SuiteBatchResult `json:"results"`
 }
 
 // Voter tiers recorded on human votes. A vote with an empty VoterTier predates verified judging
@@ -1004,6 +1056,40 @@ func (s *Store) RunsDir() string {
 
 func (s *Store) RealTakesDir() string {
 	return filepath.Join(s.Root, "real_takes")
+}
+
+func (s *Store) SuitesDir() string {
+	return filepath.Join(s.Root, "suites")
+}
+
+// SaveSuiteBatch writes a trusted suite batch manifest under suites/<suite_id>/suite.json.
+func (s *Store) SaveSuiteBatch(rec SuiteBatchRecord) error {
+	sid := strings.TrimSpace(rec.SuiteID)
+	if !isStoreEntryName(sid) || strings.ContainsAny(sid, `/\`) {
+		return fmt.Errorf("invalid suite_id %q", rec.SuiteID)
+	}
+	dir := filepath.Join(s.SuitesDir(), sid)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	return writeJSONAtomic(dir, "suite.json", rec)
+}
+
+// LoadSuiteBatch loads the trusted suite batch manifest for suiteID if present and safe.
+func (s *Store) LoadSuiteBatch(suiteID string) (*SuiteBatchRecord, error) {
+	sid := strings.TrimSpace(suiteID)
+	if !isStoreEntryName(sid) || strings.ContainsAny(sid, `/\`) {
+		return nil, os.ErrNotExist
+	}
+	dir := filepath.Join(s.SuitesDir(), sid)
+	if !isValidStoreDir(dir) {
+		return nil, os.ErrNotExist
+	}
+	var rec SuiteBatchRecord
+	if err := readJSON(filepath.Join(dir, "suite.json"), &rec); err != nil {
+		return nil, err
+	}
+	return &rec, nil
 }
 
 func (s *Store) VotesPath() string {

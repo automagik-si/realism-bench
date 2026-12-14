@@ -87,8 +87,10 @@ test("craftSourceLabel and formatBadgeLabel cover all RFC v2.2 labels", () => {
   assert.equal(craftSourceLabel("human_lower_bound"), "human lower bound");
   assert.equal(craftSourceLabel("pending"), "pending judge");
   assert.equal(craftSourceLabel("mixed"), "mixed");
+  assert.equal(craftSourceLabel("missing"), "missing");
   assert.equal(formatBadgeLabel("overall"), "Overall");
   assert.equal(formatBadgeLabel("value_55"), "Value ≥55");
+  assert.equal(formatBadgeLabel("lowest_spend_hybrid"), "Lowest Hybrid");
   assert.equal(formatBadgeLabel("fastest_suite"), "Fastest Suite");
   assert.equal(formatBadgeLabel("pareto_frontier"), "Pareto");
 });

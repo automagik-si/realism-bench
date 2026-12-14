@@ -1,10 +1,10 @@
 package server
 
 import (
-	"fmt"
 	"math"
 	"sort"
 	"strings"
+	"time"
 
 	"automagik.si/lmark/internal/runstore"
 	"automagik.si/lmark/internal/tasks"
@@ -30,45 +30,56 @@ const (
 	v22CostMax   = 10.0
 
 	v22BadgeScopeAllConfigs = "all_configurations"
+
+	v22SelectionEarliestPinned = "earliest_pinned"
+	v22SelectionBestOfHistory  = "best_of_history"
 )
 
 // OutlierCategoryWinner captures a configuration winning (or tying for) a pinned outlier category.
 type OutlierCategoryWinner struct {
-	SystemKey         string  `json:"system_key"`
-	Model             string  `json:"model"`
-	Effort            string  `json:"effort,omitempty"`
-	Harness           string  `json:"harness"`
-	Provider          string  `json:"provider,omitempty"`
-	RecipeBadge       string  `json:"recipe_badge,omitempty"`
-	LatestRunID       string  `json:"latest_run_id,omitempty"`
-	Score             int     `json:"score"`
-	ScoreCraft        int     `json:"score_craft"`
-	MeanCraftQ        float64 `json:"mean_craft_q,omitempty"`
-	AvgJudgeScore     float64 `json:"avg_judge_score,omitempty"`
-	AvgWallS          float64 `json:"avg_wall_s,omitempty"`
-	MaxWallS          float64 `json:"max_wall_s,omitempty"`
-	SuiteWallS        float64 `json:"suite_wall_s,omitempty"`
-	ThroughputPerHour float64 `json:"throughput_per_hour,omitempty"`
-	AmortizedS        float64 `json:"amortized_s,omitempty"`
-	Overlap           float64 `json:"overlap,omitempty"`
-	TotalCostUSD      float64 `json:"total_cost_usd,omitempty"`
-	AvgCostUSD        float64 `json:"avg_cost_usd,omitempty"`
-	TotalEnergyWh     float64 `json:"total_energy_wh,omitempty"`
-	CostBasis         string  `json:"cost_basis,omitempty"`
-	IsLocal           bool    `json:"is_local,omitempty"`
-	IsOpenWeights     bool    `json:"is_open_weights,omitempty"`
+	SystemKey         string   `json:"system_key"`
+	Model             string   `json:"model"`
+	Effort            string   `json:"effort,omitempty"`
+	Harness           string   `json:"harness"`
+	Provider          string   `json:"provider,omitempty"`
+	RecipeBadge       string   `json:"recipe_badge,omitempty"`
+	HardwareGPU       string   `json:"hardware_gpu,omitempty"`
+	ParallelSlots     int      `json:"parallel_slots,omitempty"`
+	ContextWindow     int      `json:"context_window,omitempty"`
+	LatestRunID       string   `json:"latest_run_id,omitempty"`
+	SelectedRunIDs    []string `json:"selected_run_ids"`
+	Score             int      `json:"score"`
+	ScoreCraft        int      `json:"score_craft"`
+	ScoreCraftCold    int      `json:"score_craft_cold"`
+	ScoreAutomation   int      `json:"score_automation"`
+	MeanCraftQ        float64  `json:"mean_craft_q,omitempty"`
+	AvgJudgeScore     *float64 `json:"avg_judge_score"`
+	AvgWallS          float64  `json:"avg_wall_s,omitempty"`
+	MaxWallS          float64  `json:"max_wall_s,omitempty"`
+	SuiteWallS        float64  `json:"suite_wall_s,omitempty"`
+	ThroughputPerHour float64  `json:"throughput_per_hour,omitempty"`
+	AmortizedS        float64  `json:"amortized_s,omitempty"`
+	Overlap           float64  `json:"overlap,omitempty"`
+	TotalCostUSD      float64  `json:"total_cost_usd,omitempty"`
+	AvgCostUSD        float64  `json:"avg_cost_usd,omitempty"`
+	TotalEnergyWh     float64  `json:"total_energy_wh,omitempty"`
+	CostBasis         string   `json:"cost_basis,omitempty"`
+	CostSourceRaw     string   `json:"cost_source_raw,omitempty"`
+	IsLocal           bool     `json:"is_local,omitempty"`
+	IsOpenWeights     bool     `json:"is_open_weights,omitempty"`
 }
 
 // OutlierCategory represents a pinned outlier leaderboard category (zero extra index points).
 type OutlierCategory struct {
-	ID          string                  `json:"id"`
-	Label       string                  `json:"label"`
-	Metric      string                  `json:"metric"`
-	QualityMin  float64                 `json:"quality_min,omitempty"`
-	Provisional bool                    `json:"provisional"`
-	Scope       string                  `json:"scope"`
-	Winners     []OutlierCategoryWinner `json:"winners"`
-	ParetoCount int                     `json:"pareto_count,omitempty"`
+	ID           string                  `json:"id"`
+	Label        string                  `json:"label"`
+	Metric       string                  `json:"metric"`
+	QualityMin   float64                 `json:"quality_min,omitempty"`
+	Provisional  bool                    `json:"provisional"`
+	Scope        string                  `json:"scope"`
+	VoteCutoffAt string                  `json:"vote_cutoff_at,omitempty"`
+	Winners      []OutlierCategoryWinner `json:"winners"`
+	ParetoCount  int                     `json:"pareto_count,omitempty"`
 }
 
 // --- Math primitives (RFC v2.2 Section 2) ---
@@ -116,6 +127,55 @@ func roundToDecimals(x float64, decimals int) float64 {
 	return math.Round(x*pow) / pow
 }
 
+// --- Hardware partitioning & configuration keys (Suite 2.0) ---
+
+func normalizeHardwareToken(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	if s == "" {
+		return ""
+	}
+	fields := strings.Fields(s)
+	return strings.Join(fields, "-")
+}
+
+// v22DisplayHardwareGPU returns the public human-readable GPU identity for a Suite 2.0 run.
+func v22DisplayHardwareGPU(meta runstore.RunMeta) string {
+	if meta.Recipe != nil && strings.TrimSpace(meta.Recipe.HardwareGPUs) != "" {
+		return strings.TrimSpace(meta.Recipe.HardwareGPUs)
+	}
+	return strings.TrimSpace(meta.Hardware.GPU)
+}
+
+// v22HardwareIdentity produces a stable normalized hardware fingerprint so distinct GPUs
+// sharing a recipe ID never merge into one Suite 2.0 configuration.
+func v22HardwareIdentity(meta runstore.RunMeta) string {
+	var recipeGPU, hostGPU string
+	if meta.Recipe != nil {
+		recipeGPU = normalizeHardwareToken(meta.Recipe.HardwareGPUs)
+	}
+	hostGPU = normalizeHardwareToken(meta.Hardware.GPU)
+	switch {
+	case recipeGPU != "" && hostGPU != "" && recipeGPU != hostGPU:
+		return recipeGPU + "@" + hostGPU
+	case recipeGPU != "":
+		return recipeGPU
+	case hostGPU != "":
+		return hostGPU
+	default:
+		return ""
+	}
+}
+
+// v22ConfigKey uniquely identifies a Suite 2.0 evaluated configuration, partitioning by
+// hardware/GPU identity in addition to user, harness, model, effort, and recipe ID.
+func v22ConfigKey(meta runstore.RunMeta) string {
+	base := meta.SystemKey()
+	if hw := v22HardwareIdentity(meta); hw != "" {
+		return base + " / hw:" + hw
+	}
+	return base
+}
+
 // --- Deduplicated run-specific Reality vote ledger (Suite 2.0) ---
 
 type v22RunVotes struct {
@@ -133,6 +193,7 @@ type v22RealityLedger struct {
 	realControlTotal   int
 	realControlReal    int
 	verifiedInputTotal int
+	cutoffAt           time.Time
 }
 
 type v22RunIdentity struct {
@@ -141,31 +202,45 @@ type v22RunIdentity struct {
 	SuiteVersion string
 }
 
+func registerV22RunAliases(clipToRun map[string]v22RunIdentity, b runstore.RunBundle) {
+	sv := effectiveSuiteVersion(b.Meta.SuiteVersion)
+	if sv != tasks.SuiteVersionV2 {
+		return
+	}
+	ident := v22RunIdentity{
+		CanonicalID:  b.Meta.ID,
+		Task:         strings.TrimSpace(b.Meta.Task),
+		SuiteVersion: sv,
+	}
+	if ident.CanonicalID == "" || ident.Task == "" {
+		return
+	}
+	clipToRun[ident.CanonicalID] = ident
+	if pubID := strings.TrimSpace(runstore.PublicRunID(b.Meta)); pubID != "" && pubID != ident.CanonicalID {
+		if _, exists := clipToRun[pubID]; !exists {
+			clipToRun[pubID] = ident
+		}
+	}
+	if pinnedPub := strings.TrimSpace(b.Meta.PublicID); pinnedPub != "" && pinnedPub != ident.CanonicalID {
+		if _, exists := clipToRun[pinnedPub]; !exists {
+			clipToRun[pinnedPub] = ident
+		}
+	}
+}
+
 // buildV22RealityLedger constructs one shared, deterministic, run-specific verified single-clip
-// Reality vote ledger across all segments (ordered by created_at ASC, vote ID ASC).
-// Only verified single-clip Reality votes matching canonical run ID, task, and suite enter;
-// Arena votes and real reference clips are strictly excluded from AI run tallies.
-func buildV22RealityLedger(runs []runstore.RunBundle, realityVotes []runstore.RealityVote) *v22RealityLedger {
+// Reality vote ledger across all segments (ordered by created_at ASC, vote ID ASC), frozen at cutoff.
+// Only verified single-clip Reality votes with non-empty matching task, non-empty matching suite ("2.0"),
+// and matching canonical run ID (or public alias) enter; Arena votes and real reference clips are strictly
+// excluded from AI run tallies.
+func buildV22RealityLedger(runs []runstore.RunBundle, realityVotes []runstore.RealityVote, cutoff time.Time) *v22RealityLedger {
 	ledger := &v22RealityLedger{
-		byRunID: map[string]*v22RunVotes{},
+		byRunID:  map[string]*v22RunVotes{},
+		cutoffAt: cutoff.UTC(),
 	}
 	clipToRun := make(map[string]v22RunIdentity, len(runs)*2)
 	for _, b := range runs {
-		sv := effectiveSuiteVersion(b.Meta.SuiteVersion)
-		if sv != tasks.SuiteVersionV2 {
-			continue
-		}
-		ident := v22RunIdentity{
-			CanonicalID:  b.Meta.ID,
-			Task:         b.Meta.Task,
-			SuiteVersion: sv,
-		}
-		clipToRun[b.Meta.ID] = ident
-		if pubID := runstore.PublicRunID(b.Meta); pubID != "" && pubID != b.Meta.ID {
-			if _, exists := clipToRun[pubID]; !exists {
-				clipToRun[pubID] = ident
-			}
-		}
+		registerV22RunAliases(clipToRun, b)
 	}
 
 	sorted := make([]runstore.RealityVote, len(realityVotes))
@@ -185,11 +260,19 @@ func buildV22RealityLedger(runs []runstore.RunBundle, realityVotes []runstore.Re
 	seenReal := map[dedupKey]bool{}
 
 	for _, rv := range sorted {
+		if !cutoff.IsZero() && !rv.CreatedAt.IsZero() && rv.CreatedAt.After(cutoff) {
+			continue
+		}
 		if !runstore.IsVerifiedVoterTier(rv.VoterTier) {
 			continue
 		}
 		voter := strings.TrimSpace(rv.Voter)
 		if voter == "" {
+			continue
+		}
+		rvTask := strings.TrimSpace(rv.Task)
+		rvSuite := strings.TrimSpace(rv.SuiteVersion)
+		if rvTask == "" || rvSuite != tasks.SuiteVersionV2 {
 			continue
 		}
 		hasTier := rv.RealismTier >= 1 && rv.RealismTier <= 5
@@ -200,9 +283,6 @@ func buildV22RealityLedger(runs []runstore.RunBundle, realityVotes []runstore.Re
 		isFooled := rv.RealismTier == 5 || (rv.RealismTier == 0 && rv.Guess == "real")
 
 		if rv.IsReal {
-			if rv.SuiteVersion != "" && rv.SuiteVersion != tasks.SuiteVersionV2 {
-				continue
-			}
 			rk := dedupKey{voter: voter, runID: rv.ClipID}
 			if seenReal[rk] {
 				continue
@@ -219,10 +299,7 @@ func buildV22RealityLedger(runs []runstore.RunBundle, realityVotes []runstore.Re
 		if !ok {
 			continue
 		}
-		if rv.Task != "" && rv.Task != ident.Task {
-			continue
-		}
-		if rv.SuiteVersion != "" && rv.SuiteVersion != ident.SuiteVersion {
+		if rvTask != ident.Task || rvSuite != ident.SuiteVersion {
 			continue
 		}
 
@@ -269,18 +346,28 @@ func (l *v22RealityLedger) forRun(canonicalRunID string) *v22RunVotes {
 	return l.byRunID[canonicalRunID]
 }
 
-// --- Cost resolution & tariff normalization (RFC v2.2 Section 2.5) ---
+// --- Cost resolution & tariff normalization (RFC v2.2 Section 3.5) ---
 
 type v22CostResolution struct {
-	USD      float64
-	Valid    bool
-	Basis    string // "billed" | "electricity" | "hybrid" | "provisional_proxy" | "unverified" | "missing"
-	EnergyWh float64
+	USD             float64
+	Valid           bool   // whether E may be scored (false for partial/unverified/missing)
+	Documented      bool   // whether cost provenance is documented for official awards (false for provisional_proxy)
+	Basis           string // "billed" | "electricity" | "hybrid" | "provisional_proxy" | "partial" | "unverified" | "missing"
+	SourceRaw       string
+	KWhRateOriginal float64
+	EnergyWh        float64
+	SharedBatch     bool
+	SuiteEnergyWh   float64
 }
 
-func isExplicitLocalInference(meta runstore.RunMeta) bool {
+// isVerifiedLocalInference reports whether meta carries explicit structured local-only evidence.
+// Explicit remote locality always returns false, and model-name substrings alone are never accepted.
+func isVerifiedLocalInference(meta runstore.RunMeta) bool {
 	if strings.EqualFold(strings.TrimSpace(meta.EndpointLocality), "remote") {
 		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(meta.EndpointLocality), "local") {
+		return true
 	}
 	if meta.IsLocal {
 		return true
@@ -291,16 +378,23 @@ func isExplicitLocalInference(meta runstore.RunMeta) bool {
 	if meta.Recipe != nil && strings.TrimSpace(meta.Recipe.HardwareGPUs) != "" {
 		return true
 	}
-	if strings.EqualFold(strings.TrimSpace(meta.EndpointLocality), "local") {
+	return false
+}
+
+// hasExplicitLocalRoutePrefix reports whether meta carries an explicit "local/" route prefix
+// without being marked remote (used only for legacy host-alias display/sanitization, NEVER for
+// Wh electricity cost acceptance or Best Local award eligibility).
+func hasExplicitLocalRoutePrefix(meta runstore.RunMeta) bool {
+	if strings.EqualFold(strings.TrimSpace(meta.EndpointLocality), "remote") {
+		return false
+	}
+	hasPrefix := func(s string) bool {
+		return strings.HasPrefix(strings.ToLower(strings.TrimSpace(s)), "local/")
+	}
+	if hasPrefix(meta.Model) || hasPrefix(meta.ProducingRoute) {
 		return true
 	}
-	if runstore.ModelHintsLocal(meta.Model) {
-		return true
-	}
-	if meta.Recipe != nil && runstore.ModelHintsLocal(meta.Recipe.Model) {
-		return true
-	}
-	if runstore.ModelHintsLocal(meta.ProducingRoute) {
+	if meta.Recipe != nil && hasPrefix(meta.Recipe.Model) {
 		return true
 	}
 	return false
@@ -310,28 +404,55 @@ func resolveSceneCostV22(meta runstore.RunMeta) v22CostResolution {
 	res := v22CostResolution{Basis: "missing"}
 	usage := meta.Usage
 	energy := meta.Energy
-	if energy != nil && isFinitePos(energy.EnergyWh) {
-		res.EnergyWh = energy.EnergyWh
+	if energy != nil {
+		if isFinitePos(energy.EnergyWh) {
+			res.EnergyWh = energy.EnergyWh
+		}
+		if isFinitePos(energy.KWhRateUSD) {
+			res.KWhRateOriginal = energy.KWhRateUSD
+		}
+		res.SharedBatch = energy.SharedBatch
+		if isFinitePos(energy.SuiteEnergyWh) {
+			res.SuiteEnergyWh = energy.SuiteEnergyWh
+		}
 	}
 
 	costSource := ""
+	costCoverage := ""
 	hasPosUsageCost := false
 	usageCost := 0.0
 	if usage != nil {
 		costSource = strings.ToLower(strings.TrimSpace(usage.CostSource))
+		costCoverage = strings.ToLower(strings.TrimSpace(usage.CostCoverage))
+		res.SourceRaw = strings.TrimSpace(usage.CostSource)
 		if isFinitePos(usage.CostUSD) {
 			hasPosUsageCost = true
 			usageCost = usage.CostUSD
 		}
 	}
+	if res.SourceRaw == "" && energy != nil && strings.TrimSpace(energy.Source) != "" {
+		res.SourceRaw = strings.TrimSpace(energy.Source)
+	}
 
-	isLocal := isExplicitLocalInference(meta)
+	// 0. Reject partial / incomplete charges unconditionally -> E = 0, ineligible for awards.
+	if (costCoverage != "" && costCoverage != "complete") || costSource == "partial" || costSource == "incomplete" {
+		res.Basis = "partial"
+		return res
+	}
 
-	// 1. Electricity-sourced local bill: always prioritize measured Wh * 0.15 / 1000 before stored amount.
+	isLocal := isVerifiedLocalInference(meta)
+
+	// 1. Electricity-sourced local bill: REQUIRE verified local-only evidence before using measured Wh
+	// or electricity amounts. Remote/cloud runs with electricity source or client Wh get E = 0!
 	if costSource == "electricity" {
+		if !isLocal {
+			res.Basis = "unverified"
+			return res
+		}
 		if energy != nil && isFinitePos(energy.EnergyWh) {
 			res.USD = energy.EnergyWh * referenceKWhRateUSD / 1000.0
 			res.Valid = true
+			res.Documented = true
 			res.Basis = "electricity"
 			return res
 		}
@@ -339,12 +460,14 @@ func resolveSceneCostV22(meta runstore.RunMeta) v22CostResolution {
 			if isFinitePos(energy.ElectricityUSD) {
 				res.USD = energy.ElectricityUSD * (referenceKWhRateUSD / energy.KWhRateUSD)
 				res.Valid = true
+				res.Documented = true
 				res.Basis = "electricity"
 				return res
 			}
 			if hasPosUsageCost {
 				res.USD = usageCost * (referenceKWhRateUSD / energy.KWhRateUSD)
 				res.Valid = true
+				res.Documented = true
 				res.Basis = "electricity"
 				return res
 			}
@@ -353,29 +476,42 @@ func resolveSceneCostV22(meta runstore.RunMeta) v22CostResolution {
 		return res
 	}
 
-	// 2. Documented positive non-electricity bill (billed, hybrid, or historical provisional proxy).
+	// 2. Positive non-electricity bill: strict allowlist separates documented bills/hybrid totals
+	// from source-less provisional proxies and rejects unknown/unverified sources.
 	if hasPosUsageCost {
-		res.USD = usageCost
-		res.Valid = true
 		switch costSource {
 		case "hybrid":
+			res.USD = usageCost
+			res.Valid = true
+			res.Documented = true
 			res.Basis = "hybrid"
+			return res
 		case "harness", "pricing_table", "manual", "billed", "api":
+			res.USD = usageCost
+			res.Valid = true
+			res.Documented = true
 			res.Basis = "billed"
+			return res
 		case "":
+			// Historical source-less proxy: scored provisionally, NEVER eligible for documented awards.
+			res.USD = usageCost
+			res.Valid = true
+			res.Documented = false
 			res.Basis = "provisional_proxy"
+			return res
 		default:
-			res.Basis = "billed"
+			res.Basis = "unverified"
+			return res
 		}
-		return res
 	}
 
-	// 3. Local-only run lacking a bill: use measured Wh * 0.15 / 1000, or normalize positive ElectricityUSD
-	// with known positive original tariff. Never substitute client Wh for a missing cloud/remote API bill.
+	// 3. Verified local-only run lacking a bill: use measured Wh * 0.15 / 1000, or normalize positive
+	// ElectricityUSD with known positive original tariff. Never substitute client Wh for remote API runs.
 	if isLocal {
 		if energy != nil && isFinitePos(energy.EnergyWh) {
 			res.USD = energy.EnergyWh * referenceKWhRateUSD / 1000.0
 			res.Valid = true
+			res.Documented = true
 			res.Basis = "electricity"
 			return res
 		}
@@ -383,6 +519,7 @@ func resolveSceneCostV22(meta runstore.RunMeta) v22CostResolution {
 			if isFinitePos(energy.KWhRateUSD) {
 				res.USD = energy.ElectricityUSD * (referenceKWhRateUSD / energy.KWhRateUSD)
 				res.Valid = true
+				res.Documented = true
 				res.Basis = "electricity"
 				return res
 			}
@@ -398,17 +535,19 @@ func resolveSceneCostV22(meta runstore.RunMeta) v22CostResolution {
 	return res
 }
 
-// --- Judge report validation on read ---
+// --- Judge report validation on read (HIGH #4) ---
 
 func validateStoredJudgeForV22(b *runstore.RunBundle) (valid bool, score float64, model string) {
 	if b == nil || b.Judge == nil {
 		return false, 0, ""
 	}
 	jr := *b.Judge
-	if rid := strings.TrimSpace(jr.RunID); rid != "" {
-		if rid != b.Meta.ID && rid != runstore.PublicRunID(b.Meta) {
-			return false, 0, ""
-		}
+	if jr.OverallMissing {
+		return false, 0, ""
+	}
+	rid := strings.TrimSpace(jr.RunID)
+	if rid == "" || (rid != b.Meta.ID && rid != runstore.PublicRunID(b.Meta)) {
+		return false, 0, ""
 	}
 	if err := validateJudgeReport(jr, b.Meta); err != nil {
 		return false, 0, ""
@@ -427,38 +566,41 @@ func canonicalJudgeCohortKey(model string) string {
 // --- Per-scene audited v2.2 scoring ---
 
 type v22SceneResult struct {
-	Completed    bool
-	Evaluated    bool
-	Passed       bool
-	Gate         int
-	Perf         int
-	Craft        int
-	CraftHigh    int
-	Turing       int
-	Human        int
-	Speed        int
-	Efficiency   int
-	Orch         int
-	Total        int
-	TotalLow     int
-	TotalHigh    int
-	CraftQ       float64
-	CraftQHigh   float64
-	CraftSource  string
-	Realtime     bool
-	RTSource     string
-	AvgFPS       float64
-	JudgeValid   bool
-	JudgeScore   float64
-	JudgeModel   string
-	WallValid    bool
-	WallS        float64
-	Cost         v22CostResolution
-	TierVotes    int
-	AvgTier      float64
-	RealityVotes int
-	FooledCount  int
-	DistinctVot  int
+	Completed        bool
+	Evaluated        bool
+	Passed           bool
+	MissingStartedAt bool
+	Gate             int
+	Perf             int
+	Craft            int
+	CraftCold        int
+	CraftHigh        int
+	Turing           int
+	Human            int
+	Speed            int
+	Efficiency       int
+	Orch             int
+	Total            int
+	AutomationTotal  int
+	TotalLow         int
+	TotalHigh        int
+	CraftQ           float64
+	CraftQHigh       float64
+	CraftSource      string
+	Realtime         bool
+	RTSource         string
+	AvgFPS           float64
+	JudgeValid       bool
+	JudgeScore       float64
+	JudgeModel       string
+	WallValid        bool
+	WallS            float64
+	Cost             v22CostResolution
+	TierVotes        int
+	AvgTier          float64
+	RealityVotes     int
+	FooledCount      int
+	DistinctVot      int
 }
 
 func scoreSceneV22(b *runstore.RunBundle, votes *v22RunVotes) v22SceneResult {
@@ -467,6 +609,7 @@ func scoreSceneV22(b *runstore.RunBundle, votes *v22RunVotes) v22SceneResult {
 		return res
 	}
 	res.Completed = true
+	res.MissingStartedAt = b.Meta.StartedAt.IsZero()
 	if isFinitePos(b.Meta.WallSeconds) {
 		res.WallValid = true
 		res.WallS = b.Meta.WallSeconds
@@ -548,13 +691,20 @@ func scoreSceneV22(b *runstore.RunBundle, votes *v22RunVotes) v22SceneResult {
 	if jValid {
 		jVal = clip01(jScore / 100.0)
 	}
+	res.CraftCold = roundHalfUp(float64(v22MaxCraft) * jVal)
+
 	n := 0
 	sumH := 0.0
 	if votes != nil {
 		n = votes.TierCount
 		sumH = votes.CraftHSum
 	}
-	qLow := (8.0*jVal + sumH) / (8.0 + float64(n))
+	var qLow float64
+	if n == 0 {
+		qLow = jVal
+	} else {
+		qLow = (8.0*jVal + sumH) / (8.0 + float64(n))
+	}
 	res.CraftQ = clip01(qLow)
 	res.Craft = roundHalfUp(float64(v22MaxCraft) * res.CraftQ)
 
@@ -567,7 +717,10 @@ func scoreSceneV22(b *runstore.RunBundle, votes *v22RunVotes) v22SceneResult {
 			res.CraftSource = "blended"
 		}
 	} else {
-		qHigh := (8.0*1.0 + sumH) / (8.0 + float64(n))
+		qHigh := 1.0
+		if n > 0 {
+			qHigh = (8.0*1.0 + sumH) / (8.0 + float64(n))
+		}
 		res.CraftQHigh = clip01(qHigh)
 		res.CraftHigh = roundHalfUp(float64(v22MaxCraft) * res.CraftQHigh)
 		if n > 0 {
@@ -597,13 +750,32 @@ func scoreSceneV22(b *runstore.RunBundle, votes *v22RunVotes) v22SceneResult {
 	res.Orch = 0
 	res.Human = res.Craft + res.Turing
 	res.Total = res.Gate + res.Perf + res.Craft + res.Turing + res.Speed + res.Efficiency
+	res.AutomationTotal = res.Gate + res.Perf + res.CraftCold + res.Speed + res.Efficiency
 	res.TotalLow = res.Total
 	res.TotalHigh = res.Gate + res.Perf + res.CraftHigh + res.Turing + res.Speed + res.Efficiency
 	return res
 }
 
-// isBetterSceneRunV22 orders Suite 2.0 candidate attempts strictly by each candidate's own
-// scored evidence: passed DESC, total DESC, then stable canonical run ID ASC (no raw FPS / recency tie-break).
+// isEarlierPinnedAttemptV22 pins the official Suite 2.0 attempt per (configuration, scene)
+// strictly BEFORE UI filters and judging: valid StartedAt beats missing timestamp, then
+// earliest StartedAt, then canonical run ID ASC.
+func isEarlierPinnedAttemptV22(cur *runstore.RunBundle, cand runstore.RunBundle) bool {
+	if cur == nil {
+		return true
+	}
+	candHasTS := !cand.Meta.StartedAt.IsZero()
+	curHasTS := !cur.Meta.StartedAt.IsZero()
+	if candHasTS != curHasTS {
+		return candHasTS
+	}
+	if candHasTS && !cand.Meta.StartedAt.Equal(cur.Meta.StartedAt) {
+		return cand.Meta.StartedAt.Before(cur.Meta.StartedAt)
+	}
+	return cand.Meta.ID < cur.Meta.ID
+}
+
+// isBetterSceneRunV22 orders Suite 2.0 candidate attempts strictly for explicit exploratory
+// best-of-history mode: passed DESC, total DESC, then stable canonical run ID ASC.
 func isBetterSceneRunV22(cur *runstore.RunBundle, curRes v22SceneResult, cand runstore.RunBundle, candRes v22SceneResult) bool {
 	if cur == nil {
 		return true
@@ -617,7 +789,7 @@ func isBetterSceneRunV22(cur *runstore.RunBundle, curRes v22SceneResult, cand ru
 	return cand.Meta.ID < cur.Meta.ID
 }
 
-// --- Verified batch suite_wall_s (RFC v2.2 Section 2.4) ---
+// --- Verified batch suite_wall_s (RFC v2.2 Section 3.4 + HIGH #7) ---
 
 type v22SuiteWallResult struct {
 	Verified          bool
@@ -627,13 +799,14 @@ type v22SuiteWallResult struct {
 	Overlap           float64
 }
 
-func verifySuiteWallV22(selectedByTask map[string]*runstore.RunBundle) v22SuiteWallResult {
-	if len(canonicalV1Scenes) != 5 {
+func verifySuiteWallV22(store *runstore.Store, selectedByTask map[string]*runstore.RunBundle) v22SuiteWallResult {
+	if len(canonicalV1Scenes) != 5 || store == nil {
 		return v22SuiteWallResult{}
 	}
-	var commonSuiteID, commonSysKey, commonVer string
+	var commonSuiteID, commonCfgKey, commonHW, commonVer string
 	var commonW float64
 	var maxW, sumW float64
+	var minStart, maxCodingEnd time.Time
 
 	for i, sm := range canonicalV1Scenes {
 		b := selectedByTask[sm.ID]
@@ -641,6 +814,9 @@ func verifySuiteWallV22(selectedByTask map[string]*runstore.RunBundle) v22SuiteW
 			return v22SuiteWallResult{}
 		}
 		if !isFinitePos(b.Meta.WallSeconds) {
+			return v22SuiteWallResult{}
+		}
+		if b.Meta.StartedAt.IsZero() || b.Meta.EndedAt.IsZero() || b.Meta.EndedAt.Before(b.Meta.StartedAt) {
 			return v22SuiteWallResult{}
 		}
 		sid := strings.TrimSpace(b.Meta.Orchestration.SuiteID)
@@ -651,18 +827,20 @@ func verifySuiteWallV22(selectedByTask map[string]*runstore.RunBundle) v22SuiteW
 		if !isFinitePos(wBatch) {
 			return v22SuiteWallResult{}
 		}
-		sk := b.Meta.SystemKey()
+		ck := v22ConfigKey(b.Meta)
+		hw := v22HardwareIdentity(b.Meta)
 		sv := effectiveSuiteVersion(b.Meta.SuiteVersion)
 		if sv != tasks.SuiteVersionV2 {
 			return v22SuiteWallResult{}
 		}
 		if i == 0 {
 			commonSuiteID = sid
-			commonSysKey = sk
+			commonCfgKey = ck
+			commonHW = hw
 			commonVer = sv
 			commonW = wBatch
 		} else {
-			if sid != commonSuiteID || sk != commonSysKey || sv != commonVer {
+			if sid != commonSuiteID || ck != commonCfgKey || hw != commonHW || sv != commonVer {
 				return v22SuiteWallResult{}
 			}
 			// Must match recorded W at stored precision
@@ -675,16 +853,63 @@ func verifySuiteWallV22(selectedByTask map[string]*runstore.RunBundle) v22SuiteW
 			maxW = w
 		}
 		sumW += w
+		codingEnd := b.Meta.StartedAt.Add(time.Duration(w * float64(time.Second)))
+		if minStart.IsZero() || b.Meta.StartedAt.Before(minStart) {
+			minStart = b.Meta.StartedAt
+		}
+		if maxCodingEnd.IsZero() || codingEnd.After(maxCodingEnd) {
+			maxCodingEnd = codingEnd
+		}
 	}
 
-	// Consistency checks: W >= max(w) and sum(w) <= 5*W up to duration rounding (0.5s/slot).
-	// Do NOT require W <= sum(w) since start gaps exist.
+	// Consistency checks: W >= max(w) and sum(w) <= 5*W up to duration rounding (0.5s/slot),
+	// and W must be consistent with the actual wall-clock span across the 5 runs.
 	const singleSlotRoundingTol = 0.5
 	if commonW+singleSlotRoundingTol < maxW {
 		return v22SuiteWallResult{}
 	}
 	if sumW > 5.0*commonW+5.0*singleSlotRoundingTol {
 		return v22SuiteWallResult{}
+	}
+	if codingSpan := maxCodingEnd.Sub(minStart).Seconds(); codingSpan > commonW+2.0 {
+		return v22SuiteWallResult{}
+	}
+
+	// Require a trusted suite.json batch record matching the SuiteID, timing, and all 5 pinned runs.
+	batch, err := store.LoadSuiteBatch(commonSuiteID)
+	if err != nil || batch == nil {
+		return v22SuiteWallResult{}
+	}
+	if strings.TrimSpace(batch.SuiteID) != commonSuiteID || effectiveSuiteVersion(batch.SuiteVersion) != tasks.SuiteVersionV2 {
+		return v22SuiteWallResult{}
+	}
+	if !isFinitePos(batch.CodingWallSeconds) || math.Abs(batch.CodingWallSeconds-commonW) > 0.5 {
+		return v22SuiteWallResult{}
+	}
+	if !batch.StartedAt.IsZero() && !batch.EndedAt.IsZero() {
+		if batch.EndedAt.Before(batch.StartedAt) || batch.EndedAt.Sub(batch.StartedAt).Seconds()+1.0 < commonW {
+			return v22SuiteWallResult{}
+		}
+	}
+	batchByScene := make(map[string]runstore.SuiteBatchResult, len(batch.Results))
+	for _, res := range batch.Results {
+		if res.Scene != "" {
+			batchByScene[res.Scene] = res
+		}
+	}
+	for _, sm := range canonicalV1Scenes {
+		b := selectedByTask[sm.ID]
+		br, ok := batchByScene[sm.ID]
+		if !ok {
+			return v22SuiteWallResult{}
+		}
+		brID := strings.TrimSpace(br.RunID)
+		if brID == "" || (brID != b.Meta.ID && brID != runstore.PublicRunID(b.Meta)) {
+			return v22SuiteWallResult{}
+		}
+		if isFinitePos(br.WallS) && math.Abs(br.WallS-b.Meta.WallSeconds) > 0.5 {
+			return v22SuiteWallResult{}
+		}
 	}
 
 	return v22SuiteWallResult{
@@ -713,39 +938,101 @@ func isCanonicalSceneID(id string) bool {
 	return false
 }
 
-// isOpenWeightsConfig determines whether a configuration uses independently verified open weights.
-// Local execution alone does NOT establish an open license!
-func isOpenWeightsConfig(r LeaderboardRow) bool {
-	if r.IsReality {
+// allowlistedOpenWeightsLicenses lists normalized license identifiers accepted as independently
+// verified open weights. Exact match only (never substring).
+var allowlistedOpenWeightsLicenses = map[string]bool{
+	"apache-2.0":              true,
+	"apache 2.0":              true,
+	"mit":                     true,
+	"bsd-2-clause":            true,
+	"bsd-3-clause":            true,
+	"cc-by-4.0":               true,
+	"cc0-1.0":                 true,
+	"mpl-2.0":                 true,
+	"gpl-3.0":                 true,
+	"lgpl-3.0":                true,
+	"agpl-3.0":                true,
+	"isc":                     true,
+	"zlib":                    true,
+	"unlicense":               true,
+	"openrail":                true,
+	"openrail++":              true,
+	"open-weights":            true,
+	"osi-approved":            true,
+	"llama-3":                 true,
+	"llama-3.1":               true,
+	"llama-3.2":               true,
+	"llama-3.3":               true,
+	"llama-4":                 true,
+	"llama3":                  true,
+	"llama3.1":                true,
+	"llama3.2":                true,
+	"llama3.3":                true,
+	"gemma":                   true,
+	"qwen":                    true,
+	"qwen-research":           true,
+	"deepseek":                true,
+	"mistral-non-production":  true,
+	"mistral-research":        true,
+}
+
+func isVerifiedOpenWeightsLicense(lic string) bool {
+	norm := strings.ToLower(strings.TrimSpace(lic))
+	if norm == "" {
 		return false
 	}
-	if r.Recipe != nil && strings.TrimSpace(r.Recipe.WeightsRepo) != "" {
-		return true
+	return allowlistedOpenWeightsLicenses[norm]
+}
+
+func isVerifiedOpenWeightsRepo(repo string) bool {
+	repo = strings.TrimSpace(repo)
+	if repo == "" || strings.ContainsAny(repo, " \t\r\n") {
+		return false
 	}
-	m := strings.ToLower(strings.TrimSpace(r.Model))
-	if r.Recipe != nil && strings.TrimSpace(r.Recipe.Model) != "" {
-		m = strings.ToLower(strings.TrimSpace(r.Recipe.Model))
+	parts := strings.Split(repo, "/")
+	if len(parts) != 2 {
+		return false
 	}
-	openMarkers := []string{
-		"qwen", "llama", "deepseek", "mistral", "mixtral", "devstral", "ministral",
-		"gemma", "phi-", "nemotron", "kimi", "glm-", "olmo", "starcoder",
-		"codellama", "command-r", "gpt-oss", "yi-", "falcon", "internlm",
+	org := strings.ToLower(strings.TrimSpace(parts[0]))
+	name := strings.ToLower(strings.TrimSpace(parts[1]))
+	if org == "" || name == "" || org == "unknown" || org == "proprietary" || org == "closed" || name == "unknown" {
+		return false
 	}
-	for _, tok := range openMarkers {
-		if strings.Contains(m, tok) {
-			return true
-		}
+	return true
+}
+
+// isOpenWeightsConfig determines whether a configuration uses independently verified open weights
+// from explicit structured recipe metadata (allowlisted license or verified weights_repo).
+// Local execution alone does NOT establish an open license, and naive model-name substring matching
+// (e.g. "llama" in "not-llama") is strictly forbidden.
+func isOpenWeightsConfig(r LeaderboardRow) bool {
+	if r.IsReality || r.Recipe == nil {
+		return false
 	}
-	return false
+	if lic := strings.TrimSpace(r.Recipe.WeightsLicense); lic != "" {
+		return isVerifiedOpenWeightsLicense(lic)
+	}
+	return isVerifiedOpenWeightsRepo(r.Recipe.WeightsRepo)
 }
 
 func makeCategoryWinner(r LeaderboardRow) OutlierCategoryWinner {
 	recipeBadge := ""
+	parallelSlots := 0
+	contextWindow := 0
 	if r.Recipe != nil {
 		recipeBadge = strings.TrimSpace(r.Recipe.Badge)
 		if recipeBadge == "" {
 			recipeBadge = strings.TrimSpace(r.Recipe.ID)
 		}
+		parallelSlots = r.Recipe.ParallelSlots
+		contextWindow = r.Recipe.ContextWindow
+	}
+	selIDs := make([]string, len(r.SelectedRunIDs))
+	copy(selIDs, r.SelectedRunIDs)
+	var avgJudgePtr *float64
+	if r.avgJudgeScoreSet {
+		v := r.AvgJudgeScore
+		avgJudgePtr = &v
 	}
 	return OutlierCategoryWinner{
 		SystemKey:         r.SystemKey,
@@ -754,11 +1041,17 @@ func makeCategoryWinner(r LeaderboardRow) OutlierCategoryWinner {
 		Harness:           r.Harness,
 		Provider:          r.Provider,
 		RecipeBadge:       recipeBadge,
+		HardwareGPU:       r.HardwareGPU,
+		ParallelSlots:     parallelSlots,
+		ContextWindow:     contextWindow,
 		LatestRunID:       r.LatestRunID,
+		SelectedRunIDs:    selIDs,
 		Score:             r.Score,
 		ScoreCraft:        r.ScoreCraft,
+		ScoreCraftCold:    r.ScoreCraftCold,
+		ScoreAutomation:   r.ScoreAutomation,
 		MeanCraftQ:        r.MeanCraftQ,
-		AvgJudgeScore:     r.AvgJudgeScore,
+		AvgJudgeScore:     avgJudgePtr,
 		AvgWallS:          r.AvgWallS,
 		MaxWallS:          r.MaxWallS,
 		SuiteWallS:        r.SuiteWallS,
@@ -769,6 +1062,7 @@ func makeCategoryWinner(r LeaderboardRow) OutlierCategoryWinner {
 		AvgCostUSD:        r.AvgCostUSD,
 		TotalEnergyWh:     r.TotalEnergyWh,
 		CostBasis:         r.CostBasis,
+		CostSourceRaw:     r.CostSourceRaw,
 		IsLocal:           r.IsLocal,
 		IsOpenWeights:     r.IsOpenWeights,
 	}
@@ -783,16 +1077,26 @@ func appendUniqueBadge(badges []string, id string) []string {
 	return append(badges, id)
 }
 
-// computeV22OutlierCategoriesAndBadges computes pinned Outlier Category winners and Cost-Craft
-// Pareto frontier on the FULL configuration set BEFORE collapsing to best_per_model.
-// It annotates matching rows in-place with Badges, BadgeScope, and ParetoFrontier, and returns
-// the structured OutlierCategory list for the leaderboard response.
+func isDocumentedCostBasis(basis string) bool {
+	return basis == "billed" || basis == "electricity" || basis == "hybrid"
+}
+
+// computeV22OutlierCategoriesAndBadges computes pinned Outlier Category winners and the full
+// Cost-Craft Pareto frontier on the FULL Suite 2.0 configuration set BEFORE collapsing to
+// best_per_model. Suite awards strictly require 5/5 canonical passes (scoreMode == "suite_index")
+// and documented cost provenance where spend is involved.
 func computeV22OutlierCategoriesAndBadges(
 	rows []LeaderboardRow,
 	scoreMode string,
-	boardProvisional bool,
-) []OutlierCategory {
-	// Collect indices of Suite 2.0 competitive (non-reality) rows
+	crossJudgeHeterogeneous bool,
+	voteCutoffAt string,
+) ([]OutlierCategory, []OutlierCategoryWinner) {
+	// Suite awards require all 5 canonical scenes — a filtered single-scene or partial tier view
+	// never awards suite-level badges (so 1 filtered pass can never win Overall!).
+	if scoreMode != "suite_index" {
+		return []OutlierCategory{}, []OutlierCategoryWinner{}
+	}
+
 	var v2Idx []int
 	for i := range rows {
 		if rows[i].IsReality || rows[i].ScoringVersion != scoringVersionV22 {
@@ -802,41 +1106,38 @@ func computeV22OutlierCategoriesAndBadges(
 		v2Idx = append(v2Idx, i)
 	}
 	if len(v2Idx) == 0 {
-		return nil
+		return []OutlierCategory{}, []OutlierCategoryWinner{}
 	}
 
-	// Helper: canonical full-pass check (5/5 for suite_index, or all active canonical scenes)
 	hasFullCanonicalPasses := func(r LeaderboardRow) bool {
-		if r.ScenesTotal <= 0 || r.ScenesPassed < r.ScenesTotal {
+		if r.ScenesTotal != 5 || r.ScenesPassed != 5 || len(r.SceneScores) != 5 {
 			return false
 		}
 		for _, sc := range r.SceneScores {
-			if !isCanonicalSceneID(sc.ID) {
+			if !isCanonicalSceneID(sc.ID) || !sc.Passed {
 				return false
 			}
 		}
-		if scoreMode == "suite_index" && r.ScenesTotal != 5 {
-			return false
-		}
 		return true
 	}
-	hasCompleteVerifiedCost := func(r LeaderboardRow) bool {
+	hasCompleteDocumentedCost := func(r LeaderboardRow) bool {
 		return hasFullCanonicalPasses(r) &&
-			r.CostCoverage == fmt.Sprintf("%d/%d", r.ScenesTotal, r.ScenesTotal) &&
-			isFinitePos(r.TotalCostUSD)
+			r.CostCoverage == "5/5" &&
+			isFinitePos(r.TotalCostUSD) &&
+			isDocumentedCostBasis(r.CostBasis)
 	}
 	hasCompleteWall := func(r LeaderboardRow) bool {
 		return hasFullCanonicalPasses(r) &&
-			r.WallCoverage == fmt.Sprintf("%d/%d", r.ScenesTotal, r.ScenesTotal) &&
+			r.WallCoverage == "5/5" &&
 			isFinitePos(r.AvgWallS)
 	}
 	hasComparableVisual := func(r LeaderboardRow) bool {
 		return hasFullCanonicalPasses(r) &&
-			r.JudgeCount == r.ScenesTotal &&
+			r.JudgeCount == 5 &&
 			len(r.JudgeModels) == 1
 	}
 
-	categories := make([]OutlierCategory, 0, 12)
+	categories := make([]OutlierCategory, 0, 13)
 	addMaxIntCategory := func(id, label, metric string, provisional bool, eligibleFn func(LeaderboardRow) bool, valFn func(LeaderboardRow) int) {
 		best := -1
 		var winIdx []int
@@ -860,12 +1161,13 @@ func computeV22OutlierCategoriesAndBadges(
 			winners = append(winners, makeCategoryWinner(rows[i]))
 		}
 		categories = append(categories, OutlierCategory{
-			ID:          id,
-			Label:       label,
-			Metric:      metric,
-			Provisional: provisional,
-			Scope:       v22BadgeScopeAllConfigs,
-			Winners:     winners,
+			ID:           id,
+			Label:        label,
+			Metric:       metric,
+			Provisional:  provisional,
+			Scope:        v22BadgeScopeAllConfigs,
+			VoteCutoffAt: voteCutoffAt,
+			Winners:      winners,
 		})
 	}
 	addMinFloatCategory := func(id, label, metric string, qualityMin float64, provisional bool, eligibleFn func(LeaderboardRow) bool, valFn func(LeaderboardRow) float64) {
@@ -895,37 +1197,38 @@ func computeV22OutlierCategoriesAndBadges(
 			winners = append(winners, makeCategoryWinner(rows[i]))
 		}
 		categories = append(categories, OutlierCategory{
-			ID:          id,
-			Label:       label,
-			Metric:      metric,
-			QualityMin:  qualityMin,
-			Provisional: provisional,
-			Scope:       v22BadgeScopeAllConfigs,
-			Winners:     winners,
+			ID:           id,
+			Label:        label,
+			Metric:       metric,
+			QualityMin:   qualityMin,
+			Provisional:  provisional,
+			Scope:        v22BadgeScopeAllConfigs,
+			VoteCutoffAt: voteCutoffAt,
+			Winners:      winners,
 		})
 	}
 
-	// 1. Overall (eligible: 5/5 passes + 5 valid comparable judgments + complete time & cost)
-	addMaxIntCategory("overall", "Overall", "score", boardProvisional,
-		func(r LeaderboardRow) bool { return r.Eligible },
+	// 1. Overall (eligible: 5/5 canonical passes + 5 valid single-judge reports + complete wall & documented cost)
+	addMaxIntCategory("overall", "Overall", "score", crossJudgeHeterogeneous,
+		func(r LeaderboardRow) bool { return r.Eligible && hasFullCanonicalPasses(r) },
 		func(r LeaderboardRow) int { return r.Score },
 	)
 
 	// 2. Visual Craft (highest C only, excluding T, FPS, cost, time)
-	addMaxIntCategory("visual_craft", "Visual Craft", "score_craft", boardProvisional,
+	addMaxIntCategory("visual_craft", "Visual Craft", "score_craft", crossJudgeHeterogeneous,
 		func(r LeaderboardRow) bool { return hasComparableVisual(r) },
 		func(r LeaderboardRow) int { return r.ScoreCraft },
 	)
 
-	// 3. Value presets (cheapest verified 5-pass suite meeting min mean Craft quality 40, 55 [default], 75)
-	// Plus Cost-Craft Pareto frontier (A dominates B iff cost_A <= cost_B && craft_A >= craft_B with >=1 strict)
+	// 3. Value presets (cheapest verified 5-pass suite meeting RAW unrounded min mean Craft quality 40, 55, 75)
+	// Plus full Cost-Craft Pareto frontier (A dominates B iff cost_A <= cost_B && craft_A >= craft_B with >=1 strict)
 	var valuePool []int
 	for _, i := range v2Idx {
-		if hasCompleteVerifiedCost(rows[i]) && hasComparableVisual(rows[i]) {
+		if hasCompleteDocumentedCost(rows[i]) && hasComparableVisual(rows[i]) {
 			valuePool = append(valuePool, i)
 		}
 	}
-	paretoCount := 0
+	paretoConfigs := make([]OutlierCategoryWinner, 0)
 	const paretoEps = 1e-9
 	for _, i := range valuePool {
 		dominated := false
@@ -945,63 +1248,78 @@ func computeV22OutlierCategoriesAndBadges(
 		if !dominated {
 			rows[i].ParetoFrontier = true
 			rows[i].Badges = appendUniqueBadge(rows[i].Badges, "pareto_frontier")
-			paretoCount++
+			paretoConfigs = append(paretoConfigs, makeCategoryWinner(rows[i]))
 		}
 	}
+	sort.Slice(paretoConfigs, func(a, b int) bool {
+		if math.Abs(paretoConfigs[a].TotalCostUSD-paretoConfigs[b].TotalCostUSD) > 1e-9 {
+			return paretoConfigs[a].TotalCostUSD < paretoConfigs[b].TotalCostUSD
+		}
+		if paretoConfigs[a].ScoreCraft != paretoConfigs[b].ScoreCraft {
+			return paretoConfigs[a].ScoreCraft > paretoConfigs[b].ScoreCraft
+		}
+		return paretoConfigs[a].SystemKey < paretoConfigs[b].SystemKey
+	})
+
 	for _, preset := range []struct {
-		id     string
-		label  string
-		minQ   float64
+		id    string
+		label string
+		minQ  float64
 	}{
 		{"value_55", "Best Value (Craft ≥ 55)", 55.0},
 		{"value_40", "Best Value (Craft ≥ 40)", 40.0},
 		{"value_75", "Best Value (Craft ≥ 75)", 75.0},
 	} {
 		minQ := preset.minQ
-		addMinFloatCategory(preset.id, preset.label, "total_cost_usd", minQ, boardProvisional,
+		addMinFloatCategory(preset.id, preset.label, "total_cost_usd", minQ, crossJudgeHeterogeneous,
 			func(r LeaderboardRow) bool {
-				return hasCompleteVerifiedCost(r) && hasComparableVisual(r) && r.MeanCraftQ+1e-9 >= minQ
+				// Compare RAW unrounded meanCraftQRaw (so 54.999% does NOT qualify for >= 55!)
+				return hasCompleteDocumentedCost(r) && hasComparableVisual(r) && r.meanCraftQRaw >= minQ
 			},
 			func(r LeaderboardRow) float64 { return r.TotalCostUSD },
 		)
-		categories[len(categories)-1].ParetoCount = paretoCount
+		categories[len(categories)-1].ParetoCount = len(paretoConfigs)
 	}
 
-	// 4. Lowest Spend (overall, electricity-only, and billed/hybrid — measured-only, not judge-provisional)
+	// 4. Lowest Spend (overall, electricity-only, billed-only, and hybrid-only — documented spend only)
 	addMinFloatCategory("lowest_spend", "Lowest Spend", "total_cost_usd", 0, false,
-		func(r LeaderboardRow) bool { return hasCompleteVerifiedCost(r) },
+		func(r LeaderboardRow) bool { return hasCompleteDocumentedCost(r) },
 		func(r LeaderboardRow) float64 { return r.TotalCostUSD },
 	)
 	addMinFloatCategory("lowest_spend_electricity", "Lowest Spend (Electricity)", "total_cost_usd", 0, false,
-		func(r LeaderboardRow) bool { return hasCompleteVerifiedCost(r) && r.CostBasis == "electricity" },
+		func(r LeaderboardRow) bool { return hasCompleteDocumentedCost(r) && r.CostBasis == "electricity" },
 		func(r LeaderboardRow) float64 { return r.TotalCostUSD },
 	)
-	addMinFloatCategory("lowest_spend_billed", "Lowest Spend (Billed / Hybrid)", "total_cost_usd", 0, false,
-		func(r LeaderboardRow) bool {
-			return hasCompleteVerifiedCost(r) && (r.CostBasis == "billed" || r.CostBasis == "hybrid" || r.CostBasis == "provisional_proxy")
-		},
+	addMinFloatCategory("lowest_spend_billed", "Lowest Spend (Billed API)", "total_cost_usd", 0, false,
+		func(r LeaderboardRow) bool { return hasCompleteDocumentedCost(r) && r.CostBasis == "billed" },
+		func(r LeaderboardRow) float64 { return r.TotalCostUSD },
+	)
+	addMinFloatCategory("lowest_spend_hybrid", "Lowest Spend (Hybrid)", "total_cost_usd", 0, false,
+		func(r LeaderboardRow) bool { return hasCompleteDocumentedCost(r) && r.CostBasis == "hybrid" },
 		func(r LeaderboardRow) float64 { return r.TotalCostUSD },
 	)
 
-	// 5. Fastest Scene (lowest mean per-scene coding wall) & Fastest Suite (lowest verified 5-scene coding wall)
+	// 5. Fastest Scene (lowest mean per-scene coding wall) & Fastest Suite (lowest trusted batch wall)
 	addMinFloatCategory("fastest_scene", "Fastest Scene", "avg_wall_s", 0, false,
 		func(r LeaderboardRow) bool { return hasCompleteWall(r) },
 		func(r LeaderboardRow) float64 { return r.AvgWallS },
 	)
 	addMinFloatCategory("fastest_suite", "Fastest Suite (Batch)", "suite_wall_s", 0, false,
-		func(r LeaderboardRow) bool { return hasFullCanonicalPasses(r) && r.SuiteWallVerified && isFinitePos(r.SuiteWallS) },
+		func(r LeaderboardRow) bool {
+			return hasFullCanonicalPasses(r) && r.SuiteWallVerified && isFinitePos(r.SuiteWallS)
+		},
 		func(r LeaderboardRow) float64 { return r.SuiteWallS },
 	)
 
-	// 6. Best Local & Best Open Weights (independently verified categories; local != open license)
-	addMaxIntCategory("best_local", "Best Local", "score", boardProvisional,
-		func(r LeaderboardRow) bool { return r.Eligible && r.IsLocal },
+	// 6. Best Local & Best Open Weights (independently verified; local != open license)
+	addMaxIntCategory("best_local", "Best Local", "score", crossJudgeHeterogeneous,
+		func(r LeaderboardRow) bool { return r.Eligible && hasFullCanonicalPasses(r) && r.verifiedLocal },
 		func(r LeaderboardRow) int { return r.Score },
 	)
-	addMaxIntCategory("best_open_weights", "Best Open Weights", "score", boardProvisional,
-		func(r LeaderboardRow) bool { return r.Eligible && r.IsOpenWeights },
+	addMaxIntCategory("best_open_weights", "Best Open Weights", "score", crossJudgeHeterogeneous,
+		func(r LeaderboardRow) bool { return r.Eligible && hasFullCanonicalPasses(r) && r.IsOpenWeights },
 		func(r LeaderboardRow) int { return r.Score },
 	)
 
-	return categories
+	return categories, paretoConfigs
 }

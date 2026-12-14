@@ -69,6 +69,7 @@ export interface RecipeInfo {
   status?: string;
   model?: string;
   weights_repo?: string;
+  weights_license?: string;
   weights_quant?: string;
   ple_table?: string;
   engine?: string;
@@ -242,11 +243,13 @@ export interface RunScoreSummary {
   score_gate?: number;
   score_perf?: number;
   score_craft?: number;
+  score_craft_cold?: number;
   score_turing?: number;
   score_speed?: number;
   score_efficiency?: number;
   score_orch?: number;
   score_human?: number;
+  score_automation?: number;
   score_low?: number;
   score_high?: number;
   orch?: number;
@@ -254,6 +257,14 @@ export interface RunScoreSummary {
   judge_count?: number;
   judge_models?: string[];
   judge_status?: string;
+  judge_valid?: boolean;
+  judge_score?: number | null;
+  wall_valid?: boolean;
+  cost_valid?: boolean;
+  cost_documented?: boolean;
+  cost_effective_usd?: number | null;
+  cost_source_raw?: string;
+  missing_started_at?: boolean;
   provisional?: boolean;
   eligible?: boolean;
   exclusion_reasons?: string[];
@@ -270,6 +281,7 @@ export interface RunScoreSummary {
   fooling_ci_low: number;
   fooling_ci_high: number;
   reality_votes: number;
+  vote_cutoff_at?: string;
 }
 
 export interface RunBundle {
@@ -328,27 +340,33 @@ export interface SceneScore {
   score: number;
   score_human: number;
   score_craft?: number;
+  score_craft_cold?: number;
   score_turing?: number;
   score_gate: number;
   score_perf: number;
   score_speed?: number;
   score_efficiency?: number;
   score_orch?: number;
+  score_automation?: number;
   score_low?: number;
   score_high?: number;
   craft_source?: string;
   rt_source?: string;
   cost_basis?: string;
-  cost_effective_usd?: number;
+  cost_source_raw?: string;
+  cost_effective_usd?: number | null;
   wall_valid?: boolean;
   cost_valid?: boolean;
+  cost_documented?: boolean;
   judge_valid?: boolean;
+  missing_started_at?: boolean;
+  missing_reasons?: string[];
   passed: boolean;
-  avg_fps?: number;
+  avg_fps?: number | null;
   realtime: boolean;
-  wall_s?: number;
+  wall_s?: number | null;
   cost_usd?: number;
-  energy_wh?: number;
+  energy_wh?: number | null;
   subagents_spawned?: number;
   max_parallel_subagents?: number;
   modular_files?: number;
@@ -358,7 +376,7 @@ export interface SceneScore {
   reality_votes?: number;
   fooled_count?: number;
   distinct_voters?: number;
-  judge_score?: number;
+  judge_score?: number | null;
   judge_model?: string;
   runs: number;
   run_id?: string;
@@ -373,11 +391,17 @@ export interface OutlierCategoryWinner {
   harness: string;
   provider?: string;
   recipe_badge?: string;
+  hardware_gpu?: string;
+  parallel_slots?: number;
+  context_window?: number;
   latest_run_id?: string;
+  selected_run_ids?: string[];
   score: number;
   score_craft: number;
+  score_craft_cold?: number;
+  score_automation?: number;
   mean_craft_q?: number;
-  avg_judge_score?: number;
+  avg_judge_score?: number | null;
   avg_wall_s?: number;
   max_wall_s?: number;
   suite_wall_s?: number;
@@ -388,6 +412,7 @@ export interface OutlierCategoryWinner {
   avg_cost_usd?: number;
   total_energy_wh?: number;
   cost_basis?: string;
+  cost_source_raw?: string;
   is_local?: boolean;
   is_open_weights?: boolean;
 }
@@ -399,6 +424,7 @@ export interface OutlierCategory {
   quality_min?: number;
   provisional: boolean;
   scope: string;
+  vote_cutoff_at?: string;
   winners: OutlierCategoryWinner[];
   pareto_count?: number;
 }
@@ -407,6 +433,7 @@ export interface LeaderboardRow {
   rank: number;
   rank_best: number;
   rank_worst: number;
+  competitive?: boolean;
   is_reality?: boolean;
   system_key: string;
   suite_version?: string;
@@ -418,17 +445,20 @@ export interface LeaderboardRow {
   effort?: string;
   provider?: string;
   is_local?: boolean;
+  hardware_gpu?: string;
 
   scoring_version?: string;
   score: number;
   score_human: number;
   score_craft?: number;
+  score_craft_cold?: number;
   score_turing?: number;
   score_gate: number;
   score_perf: number;
   score_speed?: number;
   score_efficiency?: number;
   score_orch?: number;
+  score_automation?: number;
   score_low?: number;
   score_high?: number;
   craft_source?: string;
@@ -440,6 +470,7 @@ export interface LeaderboardRow {
   eligible?: boolean;
   exclusion_reasons?: string[];
   cost_basis?: string;
+  cost_source_raw?: string;
   cost_coverage?: string;
   wall_coverage?: string;
   suite_wall_verified?: boolean;
@@ -454,6 +485,11 @@ export interface LeaderboardRow {
   pareto_frontier?: boolean;
   badge_scope?: string;
   badges?: string[];
+  selected_run_ids?: string[];
+  missing_started_at?: boolean;
+  total_attempted_cost_usd?: number;
+  total_attempted_energy_wh?: number;
+  retry_runs_count?: number;
 
   scenes_completed: number;
   scenes_passed?: number;
@@ -477,6 +513,9 @@ export interface LeaderboardRow {
 
   rating: number;
   ci_half_width: number;
+  arena_rank_best?: number;
+  arena_rank_worst?: number;
+  arena_opponents?: number;
   votes: number;
   wins: number;
   losses: number;
@@ -516,7 +555,7 @@ export interface LeaderboardRow {
   avg_fps?: number;
   p95_frame_ms?: number;
   is_realtime: boolean;
-  avg_judge_score?: number;
+  avg_judge_score?: number | null;
   judge_model?: string;
   latest_run_id: string;
   has_video: boolean;
@@ -532,6 +571,10 @@ export interface LeaderboardResponse {
   judge_models?: string[];
   badge_scope?: string;
   categories?: OutlierCategory[];
+  pareto_frontier_configs?: OutlierCategoryWinner[];
+  vote_cutoff_at?: string;
+  attempt_selection?: string;
+  exploratory?: boolean;
   real_control_votes?: number;
   real_control_rate?: number;
   task: string;
@@ -707,6 +750,8 @@ export function craftSourceLabel(src?: string): string {
       return "pending judge";
     case "mixed":
       return "mixed";
+    case "missing":
+      return "missing";
     case "human":
       return "human";
     default:
@@ -732,6 +777,8 @@ export function formatBadgeLabel(badge: string): string {
       return "Lowest Elec";
     case "lowest_spend_billed":
       return "Lowest Billed";
+    case "lowest_spend_hybrid":
+      return "Lowest Hybrid";
     case "fastest_scene":
       return "Fastest Scene";
     case "fastest_suite":

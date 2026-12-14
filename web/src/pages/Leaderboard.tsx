@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { AnalyticsCharts } from "../components/AnalyticsCharts";
-import type { LeaderboardResponse, LeaderboardRow, OutlierCategory, TaskItem } from "../types";
+import type { LeaderboardResponse, LeaderboardRow, OutlierCategory, OutlierCategoryWinner, TaskItem } from "../types";
 import {
   buildAgentCopyText,
   craftSourceLabel,
@@ -22,22 +22,37 @@ interface Props {
   onOpenArena: (task: string) => void;
 }
 
-type SortKey = "score" | "craft" | "rubric" | "speed" | "fps" | "efficiency";
+type SortKey = "score" | "automation" | "arena" | "craft" | "rubric" | "speed" | "fps" | "efficiency" | "energy";
 
-function sortRows(rows: LeaderboardRow[], sortBy: SortKey): LeaderboardRow[] {
-  if (sortBy === "score") return rows;
+function sortRows(rows: LeaderboardRow[], sortBy: SortKey, automationOnly: boolean): LeaderboardRow[] {
+  const effectiveSort: SortKey = automationOnly && sortBy === "score" ? "automation" : sortBy;
+  if (effectiveSort === "score") return rows;
   return [...rows].sort((a, b) => {
     if (Boolean(a.is_reality) !== Boolean(b.is_reality)) return a.is_reality ? -1 : 1;
-    switch (sortBy) {
+    switch (effectiveSort) {
+      case "automation": {
+        const av = a.score_automation ?? a.score;
+        const bv = b.score_automation ?? b.score;
+        if (bv !== av) return bv - av;
+        return a.system_key.localeCompare(b.system_key);
+      }
+      case "arena": {
+        const aHas = (a.votes ?? 0) > 0;
+        const bHas = (b.votes ?? 0) > 0;
+        if (aHas !== bHas) return aHas ? -1 : 1;
+        if (b.rating !== a.rating) return b.rating - a.rating;
+        if ((b.votes ?? 0) !== (a.votes ?? 0)) return (b.votes ?? 0) - (a.votes ?? 0);
+        return a.system_key.localeCompare(b.system_key);
+      }
       case "craft": {
-        const av = a.score_craft ?? -1;
-        const bv = b.score_craft ?? -1;
+        const av = automationOnly ? (a.score_craft_cold ?? a.score_craft ?? -1) : (a.score_craft ?? -1);
+        const bv = automationOnly ? (b.score_craft_cold ?? b.score_craft ?? -1) : (b.score_craft ?? -1);
         if (bv !== av) return bv - av;
         return b.score - a.score;
       }
       case "rubric": {
-        const av = a.avg_judge_score ?? -1;
-        const bv = b.avg_judge_score ?? -1;
+        const av = a.avg_judge_score !== null && a.avg_judge_score !== undefined ? a.avg_judge_score : -1;
+        const bv = b.avg_judge_score !== null && b.avg_judge_score !== undefined ? b.avg_judge_score : -1;
         if (bv !== av) return bv - av;
         return b.score - a.score;
       }
@@ -54,8 +69,16 @@ function sortRows(rows: LeaderboardRow[], sortBy: SortKey): LeaderboardRow[] {
         return b.score - a.score;
       }
       case "efficiency": {
-        const av = a.avg_cost_usd && a.avg_cost_usd > 0 ? a.avg_cost_usd : a.avg_energy_wh || Number.POSITIVE_INFINITY;
-        const bv = b.avg_cost_usd && b.avg_cost_usd > 0 ? b.avg_cost_usd : b.avg_energy_wh || Number.POSITIVE_INFINITY;
+        // Strictly USD spend — NEVER mix USD with Wh!
+        const av = a.has_cost && a.avg_cost_usd && a.avg_cost_usd > 0 ? a.avg_cost_usd : Number.POSITIVE_INFINITY;
+        const bv = b.has_cost && b.avg_cost_usd && b.avg_cost_usd > 0 ? b.avg_cost_usd : Number.POSITIVE_INFINITY;
+        if (av !== bv) return av - bv;
+        return b.score - a.score;
+      }
+      case "energy": {
+        // Strictly Wh electrical energy — separate from USD spend!
+        const av = a.has_energy && a.avg_energy_wh && a.avg_energy_wh > 0 ? a.avg_energy_wh : Number.POSITIVE_INFINITY;
+        const bv = b.has_energy && b.avg_energy_wh && b.avg_energy_wh > 0 ? b.avg_energy_wh : Number.POSITIVE_INFINITY;
         if (av !== bv) return av - bv;
         return b.score - a.score;
       }
@@ -63,6 +86,15 @@ function sortRows(rows: LeaderboardRow[], sortBy: SortKey): LeaderboardRow[] {
         return b.score - a.score;
     }
   });
+}
+
+function formatWinnerHardwareMeta(w: OutlierCategoryWinner): string {
+  const parts: string[] = [];
+  if (w.recipe_badge) parts.push(w.recipe_badge);
+  if (w.hardware_gpu) parts.push(w.hardware_gpu);
+  const ctxSlots = formatContextSlots(w.context_window, w.parallel_slots);
+  if (ctxSlots !== "—") parts.push(ctxSlots);
+  return parts.join(" · ");
 }
 
 function SceneThumbImg({
@@ -94,9 +126,14 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
   const [engineFilter, setEngineFilter] = useState("");
   const [sortBy, setSortBy] = useState<SortKey>("score");
   const [valuePreset, setValuePreset] = useState<40 | 55 | 75>(55);
-  const [spendBasis, setSpendBasis] = useState<"all" | "electricity" | "billed">("all");
+  const [spendBasis, setSpendBasis] = useState<"all" | "electricity" | "billed" | "hybrid">("all");
   const [allStacks, setAllStacks] = useState(false);
   const [includeIncomplete, setIncludeIncomplete] = useState(false);
+  const [realtimeOnly, setRealtimeOnly] = useState(false);
+  const [batchOnly, setBatchOnly] = useState(false);
+  const [automationOnly, setAutomationOnly] = useState(false);
+  const [showPareto, setShowPareto] = useState(false);
+  const [hwRateUSDPerHr, setHwRateUSDPerHr] = useState<number>(0);
   const [search, setSearch] = useState("");
   const [data, setData] = useState<LeaderboardResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -132,6 +169,8 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
     if (task) params.set("task", task);
     if (!allStacks) params.set("best_per_model", "1");
     if (!includeIncomplete) params.set("complete", "1");
+    if (realtimeOnly) params.set("realtime", "1");
+    if (batchOnly) params.set("batch_only", "1");
     fetch(`/api/v1/leaderboard?${params.toString()}`, { signal: controller.signal })
       .then((r) => r.json())
       .then((d: LeaderboardResponse) => {
@@ -164,7 +203,7 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
       cancelled = true;
       controller.abort();
     };
-  }, [task, allStacks, includeIncomplete]);
+  }, [task, allStacks, includeIncomplete, realtimeOnly, batchOnly]);
 
   const rawRows = data?.rows || [];
 
@@ -204,6 +243,7 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
         r.model.toLowerCase().includes(q) ||
         (r.provider || "").toLowerCase().includes(q) ||
         (r.harness || "").toLowerCase().includes(q) ||
+        (r.hardware_gpu || "").toLowerCase().includes(q) ||
         (r.recipe?.badge || "").toLowerCase().includes(q) ||
         (r.recipe?.engine || "").toLowerCase().includes(q) ||
         (r.recipe?.weights_quant || "").toLowerCase().includes(q) ||
@@ -211,13 +251,15 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
         (r.recipe?.hardware_gpus || "").toLowerCase().includes(q)
       );
     });
-    return sortRows(filtered, sortBy);
-  }, [rawRows, effectiveEngineFilter, search, sortBy]);
+    return sortRows(filtered, sortBy, automationOnly);
+  }, [rawRows, effectiveEngineFilter, search, sortBy, automationOnly]);
 
   const isMultiScene = task === "";
   const scenesDenom = data?.scenes_total ?? 5;
-  const hasAnyRecipe = rows.some((r) => Boolean(r.recipe));
-  const hasAnyJudge = rows.some((r) => (r.avg_judge_score ?? 0) > 0 || (r.judge_count ?? 0) > 0);
+  const hasAnyRecipe = rows.some((r) => Boolean(r.recipe) || Boolean(r.hardware_gpu));
+  const hasAnyJudge = rows.some(
+    (r) => (r.avg_judge_score !== null && r.avg_judge_score !== undefined) || (r.judge_count ?? 0) > 0,
+  );
   const hasAnyScreenshots = rows.some(
     (r) => !r.is_reality && (r.scene_scores || []).some((sc) => Boolean(sc.screenshot_url)),
   );
@@ -231,7 +273,20 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
     return m;
   }, [data?.categories]);
 
-  const hasCategories = (data?.categories || []).some((c) => (c.winners || []).length > 0);
+  const paretoConfigs = data?.pareto_frontier_configs || [];
+  const hasCategories = (data?.categories || []).some((c) => (c.winners || []).length > 0) || paretoConfigs.length > 0;
+
+  // Alternate-sort rank map strictly excluding Reality reference row so AI rows start at #1!
+  const altRankByRowKey = useMemo(() => {
+    const map = new Map<string, number>();
+    let seq = 0;
+    for (const r of rows) {
+      if (r.is_reality) continue;
+      seq += 1;
+      map.set(`${r.system_key}:${r.suite_version || ""}:${r.task}`, seq);
+    }
+    return map;
+  }, [rows]);
 
   return (
     <div>
@@ -247,29 +302,105 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
         </button>
       </div>
 
-      {!loading && data?.provisional && (
-        <div className="provisional-banner" role="status">
+      {!loading && (data?.provisional || (data?.real_control_votes ?? 0) > 0 || data?.vote_cutoff_at) && (
+        <div className={data?.provisional ? "provisional-banner" : "evidence-meta-bar"} role="status">
           <div>
-            <strong>Provisional Leaderboard</strong>
-            {" — "}
-            {data.provisional_reason || "Scores reflect partial judging or uncalibrated cross-judge cohorts."}
+            {data?.provisional ? (
+              <>
+                <strong>Provisional Leaderboard</strong>
+                {" — "}
+                {data.provisional_reason || "Scores reflect partial judging or uncalibrated cross-judge cohorts."}
+              </>
+            ) : (
+              <strong>Audited Suite 2.0 Snapshot</strong>
+            )}
           </div>
-          {data.judge_models && data.judge_models.length > 0 && (
-            <div className="muted mono" style={{ fontSize: 11.5 }}>
-              Judges: {data.judge_models.map((jm) => friendlyModelName(jm)).join(" · ")}
-            </div>
-          )}
+          <div className="muted mono" style={{ fontSize: 11.5, display: "flex", gap: 12, flexWrap: "wrap" }}>
+            {data?.judge_models && data.judge_models.length > 0 && (
+              <span>Judges: {data.judge_models.map((jm) => friendlyModelName(jm)).join(" · ")}</span>
+            )}
+            {(data?.real_control_votes ?? 0) > 0 && (
+              <span>
+                Real controls: {(data?.real_control_rate ?? 0).toFixed(0)}% called real ({data?.real_control_votes} verified)
+              </span>
+            )}
+            {data?.vote_cutoff_at && <span>Vote cutoff: {data.vote_cutoff_at}</span>}
+          </div>
         </div>
       )}
 
       {!loading && hasCategories && (
         <div className="outlier-strip-wrap">
           <div className="outlier-strip-head">
-            <strong style={{ fontSize: 13 }}>Outlier Category Winners</strong>
-            <span className="muted" style={{ fontSize: 11.5 }}>
-              Zero extra index points · computed across all configurations before best-per-model collapse
-            </span>
+            <div>
+              <strong style={{ fontSize: 13 }}>Outlier Category Winners</strong>
+              <span className="muted" style={{ fontSize: 11.5, marginLeft: 8 }}>
+                Zero extra index points · computed across all configurations before best-per-model collapse · requires 5/5 canonical passes
+              </span>
+            </div>
+            {paretoConfigs.length > 0 && (
+              <button
+                type="button"
+                className={`toggle-pill ${showPareto ? "active" : ""}`}
+                onClick={() => setShowPareto((v) => !v)}
+              >
+                <span>{showPareto ? "▾" : "▸"}</span>
+                <span>Full Pareto Frontier ({paretoConfigs.length})</span>
+              </button>
+            )}
           </div>
+
+          {showPareto && paretoConfigs.length > 0 && (
+            <div className="pareto-drawer">
+              <div className="pareto-drawer-head">
+                <strong>Non-Dominated Cost–Craft Pareto Frontier (All Stacks, Including Collapsed)</strong>
+                <span className="muted" style={{ fontSize: 11.5 }}>
+                  Sorted by documented 5-scene spend ASC · cold Craft shown alongside blended Craft
+                </span>
+              </div>
+              <div className="pareto-list">
+                {paretoConfigs.map((w) => {
+                  const hwMeta = formatWinnerHardwareMeta(w);
+                  const hwEstPerScene =
+                    w.is_local && hwRateUSDPerHr > 0 && w.avg_wall_s
+                      ? (w.avg_cost_usd || 0) + (w.avg_wall_s / 3600) * hwRateUSDPerHr
+                      : 0;
+                  return (
+                    <button
+                      key={w.system_key}
+                      type="button"
+                      className="pareto-item-btn"
+                      onClick={() => w.latest_run_id && onOpenRun(w.latest_run_id)}
+                    >
+                      <div className="outlier-winner-name">
+                        {friendlyModelName(w.model, w.effort)}
+                        {w.cost_basis && <span className="badge" style={{ marginLeft: 6 }}>{w.cost_basis}</span>}
+                      </div>
+                      <div className="outlier-winner-metric">
+                        {formatUSD(w.total_cost_usd)} suite ({formatUSD(w.avg_cost_usd)}/sc) · Craft {w.score_craft.toLocaleString()}
+                        {w.score_craft_cold !== undefined && w.score_craft_cold !== w.score_craft
+                          ? ` (cold ${w.score_craft_cold.toLocaleString()})`
+                          : ""}
+                      </div>
+                      <div className="outlier-winner-sub">
+                        {[
+                          w.mean_craft_q !== undefined ? `q ${w.mean_craft_q.toFixed(1)}%` : "",
+                          w.avg_judge_score !== null && w.avg_judge_score !== undefined
+                            ? `Rubric ${w.avg_judge_score.toFixed(1)}/100`
+                            : "",
+                          hwMeta,
+                          hwEstPerScene > 0 ? `est. ${formatUSD(hwEstPerScene)}/sc @ $${hwRateUSDPerHr}/hr` : "",
+                        ]
+                          .filter(Boolean)
+                          .join(" · ")}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           <div className="outlier-strip">
             {(() => {
               const overall = categoryById.get("overall");
@@ -280,34 +411,45 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
                   ? "lowest_spend_electricity"
                   : spendBasis === "billed"
                     ? "lowest_spend_billed"
-                    : "lowest_spend";
+                    : spendBasis === "hybrid"
+                      ? "lowest_spend_hybrid"
+                      : "lowest_spend";
               const spendCat = categoryById.get(spendId);
               const fastScene = categoryById.get("fastest_scene");
               const fastSuite = categoryById.get("fastest_suite");
               const bestLocal = categoryById.get("best_local");
               const bestOpen = categoryById.get("best_open_weights");
 
-              const renderWinner = (
+              // Render ALL tied winners (never hide ties behind "+N tied"!)
+              const renderWinners = (
                 cat: OutlierCategory | undefined,
-                fmtMetric: (w: OutlierCategory["winners"][number]) => string,
-                fmtSub: (w: OutlierCategory["winners"][number]) => string,
+                fmtMetric: (w: OutlierCategoryWinner) => string,
+                fmtSub: (w: OutlierCategoryWinner) => string,
               ) => {
-                const w = cat?.winners?.[0];
-                if (!w) return <span className="muted">No eligible winner yet</span>;
-                const extraTies = (cat?.winners?.length || 0) - 1;
+                const winners = cat?.winners || [];
+                if (winners.length === 0) return <span className="muted">No eligible 5/5 winner yet</span>;
                 return (
-                  <button
-                    type="button"
-                    className="outlier-winner-btn"
-                    onClick={() => w.latest_run_id && onOpenRun(w.latest_run_id)}
-                  >
-                    <div className="outlier-winner-name">
-                      {friendlyModelName(w.model, w.effort)}
-                      {extraTies > 0 && <span className="muted"> +{extraTies} tied</span>}
-                    </div>
-                    <div className="outlier-winner-metric">{fmtMetric(w)}</div>
-                    <div className="outlier-winner-sub">{fmtSub(w)}</div>
-                  </button>
+                  <div className="outlier-winner-list">
+                    {winners.map((w, idx) => {
+                      const hwMeta = formatWinnerHardwareMeta(w);
+                      const sub = [fmtSub(w), hwMeta].filter(Boolean).join(" · ");
+                      return (
+                        <button
+                          key={`${w.system_key}-${idx}`}
+                          type="button"
+                          className="outlier-winner-btn"
+                          onClick={() => w.latest_run_id && onOpenRun(w.latest_run_id)}
+                        >
+                          <div className="outlier-winner-name">
+                            {winners.length > 1 && <span className="badge" style={{ marginRight: 5 }}>TIE</span>}
+                            {friendlyModelName(w.model, w.effort)}
+                          </div>
+                          <div className="outlier-winner-metric">{fmtMetric(w)}</div>
+                          {sub && <div className="outlier-winner-sub">{sub}</div>}
+                        </button>
+                      );
+                    })}
+                  </div>
                 );
               };
 
@@ -318,10 +460,17 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
                       <span>Overall</span>
                       {overall?.provisional && <span className="badge warn">Provisional</span>}
                     </div>
-                    {renderWinner(
+                    {renderWinners(
                       overall,
                       (w) => `${w.score.toLocaleString()} / 10,000`,
-                      (w) => [w.harness, w.avg_cost_usd ? `${formatUSD(w.avg_cost_usd)}/scene` : ""].filter(Boolean).join(" · "),
+                      (w) =>
+                        [
+                          w.harness,
+                          w.score_craft_cold !== undefined ? `Cold Craft ${w.score_craft_cold.toLocaleString()}` : "",
+                          w.avg_cost_usd ? `${formatUSD(w.avg_cost_usd)}/sc` : "",
+                        ]
+                          .filter(Boolean)
+                          .join(" · "),
                     )}
                   </div>
 
@@ -330,10 +479,23 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
                       <span>Visual Craft</span>
                       {craft?.provisional && <span className="badge warn">Provisional</span>}
                     </div>
-                    {renderWinner(
+                    {renderWinners(
                       craft,
-                      (w) => `${w.score_craft.toLocaleString()} / 6,200`,
-                      (w) => (w.avg_judge_score !== undefined ? `Rubric ${w.avg_judge_score.toFixed(1)}/100 · ${w.harness}` : w.harness),
+                      (w) =>
+                        `${w.score_craft.toLocaleString()} / 6,200` +
+                        (w.score_craft_cold !== undefined && w.score_craft_cold !== w.score_craft
+                          ? ` (cold ${w.score_craft_cold.toLocaleString()})`
+                          : ""),
+                      (w) =>
+                        [
+                          w.mean_craft_q !== undefined ? `q ${w.mean_craft_q.toFixed(1)}%` : "",
+                          w.avg_judge_score !== null && w.avg_judge_score !== undefined
+                            ? `Rubric ${w.avg_judge_score.toFixed(1)}/100`
+                            : "",
+                          w.harness,
+                        ]
+                          .filter(Boolean)
+                          .join(" · "),
                     )}
                   </div>
 
@@ -353,11 +515,17 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
                         ))}
                       </div>
                     </div>
-                    {renderWinner(
+                    {renderWinners(
                       valueCat,
-                      (w) => `${formatUSD(w.avg_cost_usd)}/scene (${formatUSD(w.total_cost_usd)} suite)`,
+                      (w) => `${formatUSD(w.avg_cost_usd)}/sc (${formatUSD(w.total_cost_usd)} suite)`,
                       (w) =>
-                        `Craft ${(w.mean_craft_q ?? w.avg_judge_score ?? 0).toFixed(1)} · ${valueCat?.pareto_count ?? 0} on Pareto`,
+                        [
+                          w.mean_craft_q !== undefined ? `q ${w.mean_craft_q.toFixed(1)}%` : "",
+                          w.score_craft_cold !== undefined ? `Cold ${w.score_craft_cold.toLocaleString()}` : "",
+                          `${valueCat?.pareto_count ?? paretoConfigs.length} on Pareto`,
+                        ]
+                          .filter(Boolean)
+                          .join(" · "),
                     )}
                   </div>
 
@@ -369,7 +537,8 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
                           [
                             ["all", "All"],
                             ["electricity", "Elec"],
-                            ["billed", "API"],
+                            ["billed", "Billed"],
+                            ["hybrid", "Hybrid"],
                           ] as const
                         ).map(([k, lbl]) => (
                           <button
@@ -383,16 +552,23 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
                         ))}
                       </div>
                     </div>
-                    {renderWinner(
+                    {renderWinners(
                       spendCat,
-                      (w) => `${formatUSD(w.avg_cost_usd)}/scene (${formatUSD(w.total_cost_usd)} total)`,
-                      (w) =>
-                        [
-                          w.total_energy_wh ? `⚡ ${formatWh(w.total_energy_wh)}` : w.cost_basis || "",
-                          w.mean_craft_q ? `Craft ${w.mean_craft_q.toFixed(1)}` : "",
+                      (w) => `${formatUSD(w.avg_cost_usd)}/sc (${formatUSD(w.total_cost_usd)} suite)`,
+                      (w) => {
+                        const estRate =
+                          w.is_local && hwRateUSDPerHr > 0 && w.avg_wall_s
+                            ? (w.avg_cost_usd || 0) + (w.avg_wall_s / 3600) * hwRateUSDPerHr
+                            : 0;
+                        return [
+                          w.cost_basis || "",
+                          w.total_energy_wh ? `⚡ ${formatWh(w.total_energy_wh)}` : "",
+                          w.mean_craft_q !== undefined ? `q ${w.mean_craft_q.toFixed(1)}%` : "",
+                          estRate > 0 ? `est. ${formatUSD(estRate)}/sc @ $${hwRateUSDPerHr}/hr` : "",
                         ]
                           .filter(Boolean)
-                          .join(" · "),
+                          .join(" · ");
+                      },
                     )}
                   </div>
 
@@ -400,15 +576,35 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
                     <div className="outlier-card-head">
                       <span>Fastest Scene / Suite</span>
                     </div>
-                    {renderWinner(
+                    {renderWinners(
                       fastScene,
                       (w) => `${formatMinutes(w.avg_wall_s || 0)}/scene`,
                       (w) =>
-                        fastSuite?.winners?.[0]
-                          ? `Suite: ${friendlyModelName(fastSuite.winners[0].model)} (${formatMinutes(fastSuite.winners[0].suite_wall_s || 0)} · ${fastSuite.winners[0].throughput_per_hour?.toFixed(1)}/hr)`
-                          : [w.max_wall_s ? `slowest ${formatMinutes(w.max_wall_s)}` : "", w.mean_craft_q ? `Craft ${w.mean_craft_q.toFixed(1)}` : ""]
+                        [
+                          w.max_wall_s ? `slowest ${formatMinutes(w.max_wall_s)}` : "",
+                          w.mean_craft_q !== undefined ? `q ${w.mean_craft_q.toFixed(1)}%` : "",
+                        ]
+                          .filter(Boolean)
+                          .join(" · "),
+                    )}
+                    {fastSuite && fastSuite.winners.length > 0 && (
+                      <div style={{ marginTop: 6, paddingTop: 6, borderTop: "1px solid var(--border)" }}>
+                        <div className="muted" style={{ fontSize: 10.5, marginBottom: 3 }}>
+                          Verified Batch Suite
+                        </div>
+                        {renderWinners(
+                          fastSuite,
+                          (w) =>
+                            `${formatMinutes(w.suite_wall_s || 0)} batch · ${w.throughput_per_hour?.toFixed(1) ?? "—"} sc/hr`,
+                          (w) =>
+                            [
+                              w.overlap ? `${w.overlap.toFixed(2)}× overlap` : "",
+                              w.amortized_s ? `${formatMinutes(w.amortized_s)}/sc amort` : "",
+                            ]
                               .filter(Boolean)
                               .join(" · "),
+                        )}
+                      </div>
                     )}
                   </div>
 
@@ -416,31 +612,47 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
                     <div className="outlier-card-head">
                       <span>Best Local / Open Weights</span>
                     </div>
-                    {bestLocal?.winners?.[0] || bestOpen?.winners?.[0] ? (
+                    {bestLocal?.winners?.length || bestOpen?.winners?.length ? (
                       <div>
-                        {bestLocal?.winners?.[0] && (
-                          <button
-                            type="button"
-                            className="outlier-winner-btn"
-                            onClick={() => bestLocal.winners[0].latest_run_id && onOpenRun(bestLocal.winners[0].latest_run_id)}
-                          >
-                            <div className="outlier-winner-name">
-                              Local: {friendlyModelName(bestLocal.winners[0].model, bestLocal.winners[0].effort)}
+                        {bestLocal && bestLocal.winners.length > 0 && (
+                          <div>
+                            <div className="muted" style={{ fontSize: 10.5, marginBottom: 2 }}>
+                              Verified Local
                             </div>
-                            <div className="outlier-winner-metric">
-                              {bestLocal.winners[0].score.toLocaleString()} pts · {formatUSD(bestLocal.winners[0].avg_cost_usd)}/scene
-                            </div>
-                          </button>
+                            {renderWinners(
+                              bestLocal,
+                              (w) => `${w.score.toLocaleString()} pts · ${formatUSD(w.avg_cost_usd)}/sc`,
+                              (w) =>
+                                [
+                                  w.score_craft_cold !== undefined ? `Cold Craft ${w.score_craft_cold.toLocaleString()}` : "",
+                                  w.total_energy_wh ? `⚡ ${formatWh(w.total_energy_wh)}` : "",
+                                ]
+                                  .filter(Boolean)
+                                  .join(" · "),
+                            )}
+                          </div>
                         )}
-                        {bestOpen?.winners?.[0] && (
-                          <div className="outlier-winner-sub" style={{ marginTop: bestLocal?.winners?.[0] ? 4 : 0 }}>
-                            Open: {friendlyModelName(bestOpen.winners[0].model, bestOpen.winners[0].effort)} (
-                            {bestOpen.winners[0].score.toLocaleString()} pts)
+                        {bestOpen && bestOpen.winners.length > 0 && (
+                          <div
+                            style={{
+                              marginTop: bestLocal?.winners?.length ? 6 : 0,
+                              paddingTop: bestLocal?.winners?.length ? 6 : 0,
+                              borderTop: bestLocal?.winners?.length ? "1px solid var(--border)" : undefined,
+                            }}
+                          >
+                            <div className="muted" style={{ fontSize: 10.5, marginBottom: 2 }}>
+                              Verified Open Weights
+                            </div>
+                            {renderWinners(
+                              bestOpen,
+                              (w) => `${w.score.toLocaleString()} pts`,
+                              (w) => (w.mean_craft_q !== undefined ? `q ${w.mean_craft_q.toFixed(1)}%` : w.harness),
+                            )}
                           </div>
                         )}
                       </div>
                     ) : (
-                      <span className="muted">No eligible winner yet</span>
+                      <span className="muted">No eligible 5/5 winner yet</span>
                     )}
                   </div>
                 </>
@@ -474,12 +686,15 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
         )}
 
         <select className="select" value={sortBy} onChange={(e) => setSortBy(e.target.value as SortKey)}>
-          <option value="score">Rank: Overall Score</option>
+          <option value="score">Rank: Official v2.2 Index</option>
+          <option value="automation">Sort: Automation-Only (Cold)</option>
+          <option value="arena">Sort: Arena Rating (A/B)</option>
           <option value="craft">Sort: Visual Craft (/6,200)</option>
           <option value="rubric">Sort: Visual Rubric (/100)</option>
           <option value="speed">Sort: Fastest Scene</option>
           <option value="fps">Sort: Highest FPS</option>
-          <option value="efficiency">Sort: Lowest Spend / Power</option>
+          <option value="efficiency">Sort: Lowest Spend (USD)</option>
+          <option value="energy">Sort: Lowest Energy (Wh)</option>
         </select>
 
         <input
@@ -488,6 +703,36 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
           value={search}
           onChange={(e) => setSearch(e.target.value)}
         />
+
+        <button
+          type="button"
+          className={`toggle-pill ${automationOnly ? "active" : ""}`}
+          onClick={() => setAutomationOnly((v) => !v)}
+          title="View pure cold-start automation scores (judge + gate + perf + speed + cost, excluding human votes)"
+        >
+          <span>{automationOnly ? "✓" : "○"}</span>
+          <span>Automation-only</span>
+        </button>
+
+        <button
+          type="button"
+          className={`toggle-pill ${realtimeOnly ? "active" : ""}`}
+          onClick={() => setRealtimeOnly((v) => !v)}
+          title="Filter to configurations whose pinned attempts are real-time (never swaps selected attempts)"
+        >
+          <span>{realtimeOnly ? "✓" : "○"}</span>
+          <span>RT only</span>
+        </button>
+
+        <button
+          type="button"
+          className={`toggle-pill ${batchOnly ? "active" : ""}`}
+          onClick={() => setBatchOnly((v) => !v)}
+          title="Filter to configurations with a verified 5-scene parallel batch manifest"
+        >
+          <span>{batchOnly ? "✓" : "○"}</span>
+          <span>Verified batch</span>
+        </button>
 
         <button
           type="button"
@@ -503,11 +748,23 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
           type="button"
           className={`toggle-pill ${includeIncomplete ? "active" : ""}`}
           onClick={() => setIncludeIncomplete((v) => !v)}
-          title="Include partial (<5/5) or non-passing runs"
+          title="Include partial (<5/5), pending, or non-passing preview configurations"
         >
           <span>{includeIncomplete ? "✓" : "○"}</span>
           <span>Include incomplete</span>
         </button>
+
+        <select
+          className="select"
+          value={hwRateUSDPerHr}
+          onChange={(e) => setHwRateUSDPerHr(Number(e.target.value))}
+          title="Optional client-side local GPU $/hr comparison (illustrative only; never alters frozen v2.2 score)"
+        >
+          <option value={0}>Local cost: Electricity only ($0.15/kWh)</option>
+          <option value={0.5}>+ Local HW compare: $0.50/hr</option>
+          <option value={1.5}>+ Local HW compare: $1.50/hr</option>
+          <option value={3}>+ Local HW compare: $3.00/hr</option>
+        </select>
       </div>
 
       {!loading && rows.length > 0 && (
@@ -538,14 +795,14 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
                 <tr>
                   <th>#</th>
                   <th>Model</th>
-                  {hasAnyRecipe && <th>Inference Stack</th>}
-                  <th>Score</th>
+                  {hasAnyRecipe && <th>Inference Stack · HW</th>}
+                  <th>{automationOnly ? "Automation Score" : "Score"}</th>
                   {hasAnyJudge && <th>Visual Rubric</th>}
                   {isMultiScene && <th>{hasAnyScreenshots ? "Scenes & Previews" : "Scenes"}</th>}
                   {!isMultiScene && hasAnyScreenshots && <th>Preview</th>}
-                  <th>Human Rating</th>
-                  <th>Time · Power</th>
-                  <th>Teamwork</th>
+                  <th>Human & Arena</th>
+                  <th>Time · Spend · Power</th>
+                  <th>Batch · Concurrency</th>
                   <th>Smoothness</th>
                   <th></th>
                 </tr>
@@ -553,19 +810,19 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
               <tbody>
                 {rows.map((r, idx) => {
                   const isV22 = r.scoring_version === "v2.2";
-                  const score = r.score ?? 0;
-                  const sHuman = r.score_human ?? 0;
-                  const sCraft = r.score_craft ?? 0;
-                  const sTuring = r.score_turing ?? 0;
+                  const score = automationOnly && isV22 ? (r.score_automation ?? r.score) : (r.score ?? 0);
+                  const sHuman = automationOnly ? 0 : (r.score_human ?? 0);
+                  const sCraft = automationOnly && isV22 ? (r.score_craft_cold ?? r.score_craft ?? 0) : (r.score_craft ?? 0);
+                  const sTuring = automationOnly ? 0 : (r.score_turing ?? 0);
                   const sGate = r.score_gate ?? 0;
                   const sPerf = r.score_perf ?? 0;
                   const sSpeed = r.score_speed ?? 0;
                   const sEff = r.score_efficiency ?? 0;
-                  const craftSrcText = craftSourceLabel(r.craft_source);
+                  const craftSrcText = automationOnly ? "cold judge" : craftSourceLabel(r.craft_source);
                   const craftLabel = craftSrcText ? `Craft (${craftSrcText})` : "Craft";
                   const scoreTip = isV22
                     ? [
-                        "scoring v2.2",
+                        automationOnly ? "scoring v2.2 (automation-only cold)" : "scoring v2.2",
                         `Gate ${sGate.toLocaleString()}/1,600`,
                         `Perf ${sPerf.toLocaleString()}/400`,
                         `${craftLabel} ${sCraft.toLocaleString()}/6,200`,
@@ -582,34 +839,61 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
                       ].join(" · ");
                   const foolRate = r.fooling_rate ?? 0;
                   const foolN = r.fooling_total ?? r.reality_votes ?? 0;
+                  const fooledN = r.fooled_count ?? 0;
                   const scDone = r.scenes_completed ?? 0;
                   const scTotal = r.scenes_total ?? scenesDenom;
                   const scPassed = r.scenes_passed ?? (r.scene_scores || []).filter((sc) => sc.completed && sc.passed).length;
-                  const timePowerParts: string[] = [];
-                  if (r.has_cost && r.avg_cost_usd) {
-                    timePowerParts.push(`${formatUSD(r.avg_cost_usd)}/scene`);
-                  }
-                  if (r.has_energy && r.avg_energy_wh) timePowerParts.push(`⚡ ${formatWh(r.avg_energy_wh)}`);
-                  if (r.suite_wall_verified && r.throughput_per_hour) {
-                    timePowerParts.push(`${r.throughput_per_hour.toFixed(1)}/hr batch`);
-                  }
+                  const scPendingEval = (r.scene_scores || []).filter((sc) => sc.completed && !sc.evaluated).length;
+                  const scJudged = r.judge_count ?? 0;
+                  const rowKey = `${r.system_key}:${r.suite_version || ""}:${r.task}`;
                   const dotColor = inferenceColor(r, colorByStack, idx);
-                  const displayRank = sortBy === "score" ? r.rank : idx + 1;
-                  const isTiedRank = sortBy === "score" && (r.rank_worst ?? r.rank) > (r.rank_best ?? r.rank);
-                  const hasBounds = isV22 && r.score_high !== undefined && r.score_low !== undefined && r.score_high > r.score_low;
+                  const isOfficialRankSort = sortBy === "score" && !automationOnly;
+                  const altRank = altRankByRowKey.get(rowKey) ?? 0;
+                  const isPreviewRow = isOfficialRankSort && !r.is_reality && r.rank === 0;
+                  const isTiedRank = isOfficialRankSort && r.rank > 0 && (r.rank_worst ?? r.rank) > (r.rank_best ?? r.rank);
+                  const hasBounds =
+                    !automationOnly &&
+                    isV22 &&
+                    r.score_high !== undefined &&
+                    r.score_low !== undefined &&
+                    r.score_high > r.score_low;
                   const visibleBadges = (r.badges || []).filter(
-                    (b) => b === "overall" || b === "visual_craft" || b === "value_55" || b === "lowest_spend" || b === "fastest_scene" || b === "fastest_suite" || b === "best_local" || b === "pareto_frontier",
+                    (b) =>
+                      b === "overall" ||
+                      b === "visual_craft" ||
+                      b === "value_55" ||
+                      b === "lowest_spend" ||
+                      b === "fastest_scene" ||
+                      b === "fastest_suite" ||
+                      b === "best_local" ||
+                      b === "best_open_weights" ||
+                      b === "pareto_frontier",
                   );
+                  const hasMeasuredJudge =
+                    r.avg_judge_score !== null && r.avg_judge_score !== undefined;
+                  const localHwCompareUSD =
+                    r.is_local && hwRateUSDPerHr > 0 && r.avg_wall_s > 0
+                      ? (r.has_cost && r.avg_cost_usd ? r.avg_cost_usd : 0) + (r.avg_wall_s / 3600) * hwRateUSDPerHr
+                      : 0;
 
                   return (
-                    <tr key={`${r.system_key}:${r.suite_version || ""}:${r.task}`} className={r.is_reality ? "reality-row" : ""}>
+                    <tr key={rowKey} className={r.is_reality ? "reality-row" : ""}>
                       <td className="mono">
                         {r.is_reality ? (
                           <span className="badge accent">REAL</span>
-                        ) : (
+                        ) : isPreviewRow ? (
+                          <span
+                            className="badge"
+                            title={(r.exclusion_reasons || []).join(", ") || "Non-competitive preview row"}
+                          >
+                            Preview
+                          </span>
+                        ) : isOfficialRankSort ? (
                           <strong title={isTiedRank ? `Tied rank #${r.rank_best}–#${r.rank_worst}` : undefined}>
-                            {isTiedRank ? `T#${displayRank}` : `#${displayRank}`}
+                            {isTiedRank ? `T#${r.rank}` : `#${r.rank}`}
                           </strong>
+                        ) : (
+                          <strong>#{altRank}</strong>
                         )}
                       </td>
 
@@ -624,7 +908,7 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
                             {r.is_reality ? "Real Camera Video" : friendlyModelName(r.model, r.effort, r.recipe?.model)}
                           </strong>
                           {r.is_local && <span className="badge good">Local</span>}
-                          {!r.is_reality && r.is_open_weights && !r.is_local && <span className="badge cyan">Open Weights</span>}
+                          {!r.is_reality && r.is_open_weights && <span className="badge cyan">Open Weights</span>}
                           {!r.is_reality && isV22 && r.provisional && (
                             <span
                               className="badge warn"
@@ -641,11 +925,13 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
                         <div className="muted">
                           {r.is_reality
                             ? "Ground truth (outside competition)"
-                            : [r.provider || "AI", r.harness].filter(Boolean).join(" · ")}
+                            : [r.provider || "AI", r.harness, r.hardware_gpu && !r.recipe ? r.hardware_gpu : ""]
+                                .filter(Boolean)
+                                .join(" · ")}
                         </div>
                         {!r.is_reality && visibleBadges.length > 0 && (
                           <div className="row-badges">
-                            {visibleBadges.slice(0, 4).map((b) => (
+                            {visibleBadges.slice(0, 5).map((b) => (
                               <span key={b} className={`row-badge-pill ${b === "pareto_frontier" ? "pareto" : ""}`}>
                                 {formatBadgeLabel(b)}
                               </span>
@@ -660,17 +946,22 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
                             <div>
                               <div className="recipe-badge-line" title={r.recipe.id}>
                                 {r.recipe.badge ||
-                                  [r.recipe.engine, r.recipe.weights_quant, r.recipe.kv_quant ? `${r.recipe.kv_quant.toUpperCase()} KV` : ""]
+                                  [
+                                    r.recipe.engine,
+                                    r.recipe.weights_quant,
+                                    r.recipe.kv_quant ? `${r.recipe.kv_quant.toUpperCase()} KV` : "",
+                                  ]
                                     .filter(Boolean)
                                     .join(" · ") ||
                                   r.recipe.id}
                               </div>
                               <div className="muted" style={{ fontSize: 11.5 }}>
                                 {[
-                                  r.recipe.hardware_gpus,
+                                  r.hardware_gpu || r.recipe.hardware_gpus,
                                   formatContextSlots(r.recipe.context_window, r.recipe.parallel_slots) !== "—"
                                     ? formatContextSlots(r.recipe.context_window, r.recipe.parallel_slots)
                                     : "",
+                                  r.recipe.weights_license || "",
                                 ]
                                   .filter(Boolean)
                                   .join(" · ")}
@@ -696,6 +987,8 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
                                 )}
                               </div>
                             </div>
+                          ) : r.hardware_gpu ? (
+                            <span className="muted">{r.hardware_gpu}</span>
                           ) : (
                             <span className="muted">—</span>
                           )}
@@ -707,12 +1000,9 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
                           <span className="score-num" style={r.is_reality ? { color: "var(--accent)" } : undefined}>
                             {score.toLocaleString()}
                           </span>
-                          <span className="score-max">/ 10,000</span>
+                          <span className="score-max">/ {automationOnly ? "9,600" : "10,000"}</span>
                         </div>
-                        <div
-                          className="score-bar"
-                          title={scoreTip}
-                        >
+                        <div className="score-bar" title={scoreTip}>
                           {isV22 ? (
                             <>
                               <div className="seg-gate" style={{ width: `${(sGate / 10000) * 100}%` }} />
@@ -742,6 +1032,9 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
                               `G ${sGate}`,
                               `P ${sPerf}`,
                               `C ${sCraft}${craftSrcText ? ` (${craftSrcText})` : ""}`,
+                              !automationOnly && r.score_craft_cold !== undefined && r.score_craft_cold !== sCraft
+                                ? `cold ${r.score_craft_cold}`
+                                : "",
                               sTuring > 0 ? `T ${sTuring}` : "",
                               `S ${sSpeed}`,
                               `E ${sEff}`,
@@ -761,10 +1054,10 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
                         <td>
                           {r.is_reality ? (
                             <span className="badge accent">100 / 100</span>
-                          ) : (r.judge_count ?? 0) > 0 || (r.avg_judge_score ?? 0) > 0 ? (
+                          ) : hasMeasuredJudge ? (
                             <div>
                               <strong className="mono" style={{ fontSize: 15 }}>
-                                {(r.avg_judge_score ?? 0).toFixed(1)}
+                                {r.avg_judge_score!.toFixed(1)}
                               </strong>
                               <span className="muted"> / 100</span>
                               <div className="muted" style={{ fontSize: 11 }}>
@@ -773,7 +1066,7 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
                                   : r.judge_model
                                     ? friendlyModelName(r.judge_model)
                                     : "AI Rubric"}
-                                {isV22 && r.judge_count !== undefined && scTotal > 0 ? ` · ${r.judge_count}/${scTotal}` : ""}
+                                {isV22 && scTotal > 0 ? ` · ${scJudged}/${scTotal}` : ""}
                               </div>
                             </div>
                           ) : (
@@ -794,6 +1087,7 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
                                     : sc.passed
                                       ? "done"
                                       : "fail";
+                                const hasSceneJudge = sc.judge_score !== null && sc.judge_score !== undefined;
                                 const tipParts = [sceneFriendlyName(sc.id)];
                                 if (sc.completed) {
                                   tipParts.push(`${sc.score.toLocaleString()} pts`);
@@ -804,7 +1098,7 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
                                   if ((sc.score_speed ?? 0) > 0 || (sc.score_efficiency ?? 0) > 0) {
                                     tipParts.push(`Speed ${(sc.score_speed ?? 0).toLocaleString()} · Cost ${(sc.score_efficiency ?? 0).toLocaleString()}`);
                                   }
-                                  if ((sc.judge_score ?? 0) > 0) tipParts.push(`Rubric ${sc.judge_score!.toFixed(1)}/100`);
+                                  if (hasSceneJudge) tipParts.push(`Rubric ${sc.judge_score!.toFixed(1)}/100`);
                                   if (sc.avg_fps) tipParts.push(`${Math.round(sc.avg_fps)} fps`);
                                   if (sc.wall_s) tipParts.push(formatMinutes(sc.wall_s));
                                   if (!sc.evaluated) tipParts.push("Pending evaluation");
@@ -814,7 +1108,7 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
                                 }
                                 const fallback = (
                                   <span className="scene-thumb-placeholder">
-                                    {sc.completed ? (sc.passed ? "✓" : "✕") : "—"}
+                                    {sc.completed ? (!sc.evaluated ? "…" : sc.passed ? "✓" : "✕") : "—"}
                                   </span>
                                 );
                                 return (
@@ -844,7 +1138,7 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
                                     </span>
                                     <span className="scene-thumb-foot">
                                       <span>{sceneFriendlyShort(sc.id, sc.label)}</span>
-                                      {(sc.judge_score ?? 0) > 0 && (
+                                      {hasSceneJudge && (
                                         <span className="scene-chip-pts">{Math.round(sc.judge_score!)}</span>
                                       )}
                                     </span>
@@ -864,6 +1158,7 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
                                       : sc.passed
                                         ? "done"
                                         : "fail";
+                                const hasSceneJudge = sc.judge_score !== null && sc.judge_score !== undefined;
                                 const tipParts = [sceneFriendlyName(sc.id)];
                                 if (sc.completed) {
                                   tipParts.push(`${sc.score.toLocaleString()} pts`);
@@ -874,7 +1169,7 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
                                   if (!r.is_reality && ((sc.score_speed ?? 0) > 0 || (sc.score_efficiency ?? 0) > 0)) {
                                     tipParts.push(`Speed ${(sc.score_speed ?? 0).toLocaleString()} · Cost ${(sc.score_efficiency ?? 0).toLocaleString()}`);
                                   }
-                                  if ((sc.judge_score ?? 0) > 0) tipParts.push(`Rubric ${sc.judge_score!.toFixed(1)}/100`);
+                                  if (hasSceneJudge) tipParts.push(`Rubric ${sc.judge_score!.toFixed(1)}/100`);
                                   if (sc.avg_fps) tipParts.push(`${Math.round(sc.avg_fps)} fps`);
                                   if (sc.wall_s) tipParts.push(formatMinutes(sc.wall_s));
                                   if (!r.is_reality) {
@@ -900,7 +1195,7 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
                                     }}
                                   >
                                     <span>{sceneFriendlyShort(sc.id, sc.label)}</span>
-                                    {!r.is_reality && (sc.judge_score ?? 0) > 0 && (
+                                    {!r.is_reality && hasSceneJudge && (
                                       <span className="scene-chip-pts">{Math.round(sc.judge_score!)}</span>
                                     )}
                                   </button>
@@ -909,8 +1204,9 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
                             </div>
                           )}
                           {!r.is_reality && scTotal > 0 && (
-                            <div className="muted" style={{ marginTop: 4 }}>
-                              {scPassed} passed · {scDone}/{scTotal} completed
+                            <div className="muted" style={{ marginTop: 4, fontSize: 11.5 }}>
+                              {scDone}/{scTotal} attempted · {scPassed} passed · {scJudged}/{scTotal} judged
+                              {scPendingEval > 0 ? ` · ${scPendingEval} pending eval` : ""}
                             </div>
                           )}
                         </td>
@@ -943,18 +1239,40 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
 
                       <td>
                         {r.is_reality ? (
-                          <span className="badge accent">5.0 / 5</span>
-                        ) : (r.tier_votes ?? 0) > 0 ? (
                           <div>
-                            <strong>{(r.avg_realism_tier ?? 0).toFixed(1)} / 5</strong>
-                            <div className="muted">
-                              {foolN > 0 ? `${foolRate.toFixed(0)}% real` : `${r.tier_votes} ratings`}
-                            </div>
+                            <span className="badge accent">5.0 / 5</span>
+                            {r.reality_votes > 0 && (
+                              <div className="muted" style={{ fontSize: 11 }}>
+                                {r.fooling_rate.toFixed(0)}% [{r.fooling_ci_low.toFixed(0)}–{r.fooling_ci_high.toFixed(0)}%] real ({r.reality_votes})
+                              </div>
+                            )}
                           </div>
-                        ) : r.votes > 0 ? (
+                        ) : (r.tier_votes ?? 0) > 0 || foolN > 0 || r.votes > 0 ? (
                           <div>
-                            <strong>{r.wins}W–{r.losses}L</strong>
-                            <div className="muted">head-to-head</div>
+                            {(r.tier_votes ?? 0) > 0 ? (
+                              <strong>{(r.avg_realism_tier ?? 0).toFixed(1)} / 5</strong>
+                            ) : foolN > 0 ? (
+                              <strong>
+                                {fooledN}/{foolN} fooled
+                              </strong>
+                            ) : (
+                              <strong>
+                                Elo {Math.round(r.rating)}
+                                {r.ci_half_width > 0 ? ` ±${Math.round(r.ci_half_width)}` : ""}
+                              </strong>
+                            )}
+                            {foolN > 0 && (
+                              <div className="muted" style={{ fontSize: 11 }}>
+                                {fooledN}/{foolN} ({foolRate.toFixed(0)}% [{r.fooling_ci_low.toFixed(0)}–{r.fooling_ci_high.toFixed(0)}%])
+                                {(r.distinct_voters ?? 0) > 0 ? ` · ${r.distinct_voters}v` : ""}
+                              </div>
+                            )}
+                            {r.votes > 0 && (
+                              <div className="muted" style={{ fontSize: 11 }}>
+                                Arena {Math.round(r.rating)} ({r.wins}W–{r.losses}L · {r.votes} A/B
+                                {(r.arena_opponents ?? 0) > 0 ? ` · ${r.arena_opponents} opp` : ""})
+                              </div>
+                            )}
                           </div>
                         ) : (
                           <span className="muted">Not rated yet</span>
@@ -967,11 +1285,36 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
                         ) : (
                           <div>
                             <div>
-                              <strong>{formatMinutes(r.avg_wall_s)}</strong>
+                              <strong>{r.avg_wall_s > 0 ? formatMinutes(r.avg_wall_s) : "—"}</strong>
+                              {r.wall_coverage && isV22 && (
+                                <span className="muted" style={{ fontSize: 10.5, marginLeft: 4 }}>
+                                  ({r.wall_coverage})
+                                </span>
+                              )}
                             </div>
-                            <div className="muted">
-                              {timePowerParts.length > 0 ? timePowerParts.join(" · ") : "—"}
+                            <div className="muted" style={{ fontSize: 11.5 }}>
+                              {r.has_cost && r.avg_cost_usd
+                                ? `${formatUSD(r.avg_cost_usd)}/sc${r.cost_basis ? ` (${r.cost_basis})` : ""}`
+                                : r.cost_basis && r.cost_basis !== "missing"
+                                  ? `Spend: ${r.cost_basis}`
+                                  : "Spend: —"}
                             </div>
+                            {r.has_energy && r.avg_energy_wh ? (
+                              <div className="muted" style={{ fontSize: 11 }}>
+                                ⚡ {formatWh(r.avg_energy_wh)}/sc
+                                {r.total_energy_wh ? ` (${formatWh(r.total_energy_wh)} total)` : ""}
+                              </div>
+                            ) : null}
+                            {localHwCompareUSD > 0 && (
+                              <div className="muted" style={{ fontSize: 10.5 }}>
+                                est. {formatUSD(localHwCompareUSD)}/sc @ ${hwRateUSDPerHr}/hr
+                              </div>
+                            )}
+                            {(r.retry_runs_count ?? 0) > 0 && r.total_attempted_cost_usd ? (
+                              <div className="muted" style={{ fontSize: 10.5 }}>
+                                +{r.retry_runs_count} retries ({formatUSD(r.total_attempted_cost_usd)} total att.)
+                              </div>
+                            ) : null}
                           </div>
                         )}
                       </td>
@@ -979,15 +1322,19 @@ export function Leaderboard({ onOpenRun, onOpenArena }: Props) {
                       <td>
                         {r.is_reality ? (
                           <span className="muted">—</span>
+                        ) : isV22 && r.suite_wall_verified && r.overlap ? (
+                          <div>
+                            <strong>{r.overlap.toFixed(2)}× overlap</strong>
+                            <div className="muted" style={{ fontSize: 11 }}>
+                              {r.throughput_per_hour ? `${r.throughput_per_hour.toFixed(1)} sc/hr` : ""}
+                              {r.amortized_s ? ` · ${formatMinutes(r.amortized_s)}/sc` : ""}
+                            </div>
+                          </div>
                         ) : (r.max_parallel_subagents ?? 0) > 0 ? (
                           <div>
                             <strong>{r.max_parallel_subagents} helpers</strong>
-                            <div className="muted">
-                              {r.parallel_speedup && r.parallel_speedup > 1.15
-                                ? `${r.parallel_speedup.toFixed(1)}× speedup`
-                                : r.avg_modular_files
-                                  ? `${Math.round(r.avg_modular_files)} modules`
-                                  : "modular"}
+                            <div className="muted" style={{ fontSize: 11 }}>
+                              {r.avg_modular_files ? `${Math.round(r.avg_modular_files)} modules` : "modular"}
                             </div>
                           </div>
                         ) : (

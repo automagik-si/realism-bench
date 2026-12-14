@@ -4014,6 +4014,7 @@ func TestLeaderboardBestPerModelCompleteAndScreenshots(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		now := time.Now().UTC()
 		if err := st.SaveMeta(dir, runstore.RunMeta{
 			ID:           id,
 			Task:         task,
@@ -4022,7 +4023,10 @@ func TestLeaderboardBestPerModelCompleteAndScreenshots(t *testing.T) {
 			Harness:      "alex",
 			Model:        model,
 			Effort:       effort,
+			StartedAt:    now.Add(-time.Duration(wallS) * time.Second),
+			EndedAt:      now,
 			WallSeconds:  wallS,
+			Usage:        &runstore.UsageInfo{CostUSD: 0.10, CostSource: "harness"},
 			Recipe:       rec,
 		}); err != nil {
 			t.Fatal(err)
@@ -4046,6 +4050,16 @@ func TestLeaderboardBestPerModelCompleteAndScreenshots(t *testing.T) {
 			}
 		}
 		if err := st.SaveEval(dir, ev); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.SaveJudge(dir, runstore.JudgeReport{
+			RunID:        id,
+			JudgeHarness: "judge-h",
+			JudgeModel:   "third-party/neutral-judge",
+			JudgedAt:     now,
+			Overall:      80.0,
+			Summary:      "complete 5/5 fixture",
+		}); err != nil {
 			t.Fatal(err)
 		}
 		return id
