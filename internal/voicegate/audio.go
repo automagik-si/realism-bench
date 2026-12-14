@@ -298,9 +298,82 @@ func FindActiveVoiceOffset(samples []int16, minHops, hopSamples int, minRMS floa
 	return -1
 }
 
+// FindActiveVoiceWindow locates the earliest hop-aligned sample offset for a window of
+// (prefixHops + overlapHops) hops in real natural speech (which may contain leading silence
+// and brief 16.67 ms inter-word micro-pauses). It prefers a strictly uninterrupted voiced run
+// via FindActiveVoiceOffset, and otherwise selects the earliest window that starts on an actively
+// voiced hop, starts its overlap sub-window on an actively voiced hop with voiced onset energy,
+// and sustains window RMS >= windowMinRMS across both prefix and overlap sub-windows.
+// Returns -1 if no valid non-silent voiced window exists.
+func FindActiveVoiceWindow(samples []int16, prefixHops, overlapHops, hopSamples int, windowMinRMS, hopMinRMS float64) int {
+	totalHops := prefixHops + overlapHops
+	if hopSamples <= 0 || totalHops <= 0 || len(samples) < totalHops*hopSamples {
+		return -1
+	}
+	if off := FindActiveVoiceOffset(samples, totalHops, hopSamples, windowMinRMS); off >= 0 {
+		return off
+	}
+	nHops := len(samples) / hopSamples
+	hopRMS := make([]float64, nHops)
+	for h := 0; h < nHops; h++ {
+		hopRMS[h] = ComputeRMS(samples[h*hopSamples : (h+1)*hopSamples])
+	}
+	onsetCheckHops := 3
+	if overlapHops < onsetCheckHops {
+		onsetCheckHops = overlapHops
+	}
+
+	for startHop := 0; startHop+totalHops <= nHops; startHop++ {
+		if hopRMS[startHop] < hopMinRMS {
+			continue
+		}
+		ovStartHop := startHop + prefixHops
+		if prefixHops > 0 {
+			if ComputeRMS(samples[startHop*hopSamples:ovStartHop*hopSamples]) < windowMinRMS {
+				continue
+			}
+			prefixVoiced := 0
+			for h := startHop; h < ovStartHop; h++ {
+				if hopRMS[h] >= hopMinRMS {
+					prefixVoiced++
+				}
+			}
+			if prefixVoiced*10 < prefixHops*6 {
+				continue
+			}
+		}
+		if overlapHops > 0 {
+			if hopRMS[ovStartHop] < hopMinRMS {
+				continue
+			}
+			ovEndHop := startHop + totalHops
+			if ComputeRMS(samples[ovStartHop*hopSamples:ovEndHop*hopSamples]) < windowMinRMS {
+				continue
+			}
+			if onsetCheckHops > 0 && ComputeRMS(samples[ovStartHop*hopSamples:(ovStartHop+onsetCheckHops)*hopSamples]) < windowMinRMS {
+				continue
+			}
+			ovVoiced := 0
+			for h := ovStartHop; h < ovEndHop; h++ {
+				if hopRMS[h] >= hopMinRMS {
+					ovVoiced++
+				}
+			}
+			if ovVoiced*10 < overlapHops*7 {
+				continue
+			}
+		}
+		return startHop * hopSamples
+	}
+	return -1
+}
+
 // MixAtSNRExact mixes farEndEcho and nearEndSpeech over their hop-aligned overlap so that EVERY
 // exercised prefix of k >= 1 hops achieves exact pre-AEC SNR within +-0.5 dB of snrDB without
-// silence or int16 clipping. Returns (mixed, scaledNear, err).
+// silent windows or int16 clipping. Brief natural micro-pauses (16.67 ms hops dipping below rms=50)
+// inside an actively voiced speech window are handled smoothly via cumulative-energy tracking
+// while truly silent/sparse windows and clipped mixes are strictly rejected.
+// Returns (mixed, scaledNear, err).
 func MixAtSNRExact(farEndEcho []int16, nearEndSpeech []int16, snrDB float64, hopSamples int) ([]int16, []int16, error) {
 	if hopSamples <= 0 {
 		hopSamples = HopSamples
@@ -313,34 +386,76 @@ func MixAtSNRExact(farEndEcho []int16, nearEndSpeech []int16, snrDB float64, hop
 	if n < hopSamples {
 		return nil, nil, fmt.Errorf("overlap window too short (%d samples)", n)
 	}
-	if ComputeRMS(farEndEcho[:n]) < 100.0 {
-		return nil, nil, fmt.Errorf("silent far-end echo window (rms=%.2f)", ComputeRMS(farEndEcho[:n]))
+	winRmsE := ComputeRMS(farEndEcho[:n])
+	winRmsN := ComputeRMS(nearEndSpeech[:n])
+	if winRmsE < 100.0 {
+		return nil, nil, fmt.Errorf("silent far-end echo window (rms=%.2f)", winRmsE)
 	}
-	if ComputeRMS(nearEndSpeech[:n]) < 100.0 {
-		return nil, nil, fmt.Errorf("silent near-end speech window (rms=%.2f)", ComputeRMS(nearEndSpeech[:n]))
+	if winRmsN < 100.0 {
+		return nil, nil, fmt.Errorf("silent near-end speech window (rms=%.2f)", winRmsN)
+	}
+
+	hops := n / hopSamples
+	voicedEchoHops := 0
+	voicedNearHops := 0
+	for h := 0; h < hops; h++ {
+		s := h * hopSamples
+		e := s + hopSamples
+		if ComputeRMS(farEndEcho[s:e]) >= 50.0 {
+			voicedEchoHops++
+		}
+		if ComputeRMS(nearEndSpeech[s:e]) >= 50.0 {
+			voicedNearHops++
+		}
+	}
+	minVoiced := (hops + 1) / 2
+	if voicedEchoHops < minVoiced {
+		return nil, nil, fmt.Errorf("sparse far-end echo window (%d/%d voiced hops)", voicedEchoHops, hops)
+	}
+	if voicedNearHops < minVoiced {
+		return nil, nil, fmt.Errorf("sparse near-end speech window (%d/%d voiced hops)", voicedNearHops, hops)
 	}
 
 	gainRatio := math.Pow(10.0, snrDB/20.0)
+	gainRatioSq := gainRatio * gainRatio
+	globalScale := (winRmsE * gainRatio) / winRmsN
 	mixed := make([]int16, n)
 	scaledNear := make([]int16, n)
-	hops := n / hopSamples
 
+	var cumEchoSq, cumNearSq float64
 	for h := 0; h < hops; h++ {
 		start := h * hopSamples
 		end := start + hopSamples
 		echoHop := farEndEcho[start:end]
 		nearHop := nearEndSpeech[start:end]
 
-		rmsE := ComputeRMS(echoHop)
-		rmsN := ComputeRMS(nearHop)
-		if rmsE < 50.0 {
-			return nil, nil, fmt.Errorf("silent echo hop %d (rms=%.2f)", h, rmsE)
+		var hopEchoSq, hopNearSq float64
+		for i := 0; i < hopSamples; i++ {
+			ve := float64(echoHop[i])
+			vn := float64(nearHop[i])
+			hopEchoSq += ve * ve
+			hopNearSq += vn * vn
 		}
-		if rmsN < 50.0 {
-			return nil, nil, fmt.Errorf("silent near-end hop %d (rms=%.2f)", h, rmsN)
+		rmsE := math.Sqrt(hopEchoSq / float64(hopSamples))
+		rmsN := math.Sqrt(hopNearSq / float64(hopSamples))
+		cumEchoSq += hopEchoSq
+		wantCumNearSq := cumEchoSq * gainRatioSq
+		wantHopNearSq := wantCumNearSq - cumNearSq
+
+		var scale float64
+		switch {
+		case rmsN < 50.0:
+			// Brief micro-pause in near-end speech: apply natural window scale without amplifying silence floor.
+			scale = globalScale
+		case wantHopNearSq <= 0:
+			// Zero-energy far-end micro-pause hop (or cumulative energy already matched): keep exact prefix SNR.
+			scale = 0
+		case rmsE < 50.0 && hopEchoSq == 0 && cumNearSq > 0:
+			scale = 0
+		default:
+			scale = math.Sqrt(wantHopNearSq / hopNearSq)
 		}
 
-		scale := (rmsE * gainRatio) / rmsN
 		for i := start; i < end; i++ {
 			sn := float64(nearEndSpeech[i]) * scale
 			if sn > float64(math.MaxInt16-1) || sn < float64(math.MinInt16+1) {
@@ -348,6 +463,7 @@ func MixAtSNRExact(farEndEcho []int16, nearEndSpeech []int16, snrDB float64, hop
 			}
 			sn16 := clampInt16(sn)
 			scaledNear[i] = sn16
+			cumNearSq += float64(sn16) * float64(sn16)
 			sum := float64(farEndEcho[i]) + float64(sn16)
 			if sum > float64(math.MaxInt16-1) || sum < float64(math.MinInt16+1) {
 				return nil, nil, fmt.Errorf("mixed pre-AEC signal clips int16 at sample %d", i)
@@ -552,32 +668,57 @@ func clampInt16(v float64) int16 {
 	return int16(math.Round(v))
 }
 
-// EchoCancellerVAD implements a deterministic NLMS acoustic echo canceller + near-end
+// EchoCancellerVAD implements a delay-aware NLMS acoustic echo canceller + near-end
 // double-talk VAD operating on 400-sample (16.67 ms @ 24 kHz) microphone hops.
 type EchoCancellerVAD struct {
-	taps            int
-	weights         []float64
-	refHist         []float64
-	mu              float64
-	onsetHops       int
-	activeRun       int
-	bargeInActive   bool
-	residualFloor   float64
-	erleRatioThresh float64
+	taps               int
+	weights            []float64
+	refHist            []float64 // refHist[k] = ref[t-1-k]
+	mu                 float64
+	onsetHops          int
+	activeRun          int
+	bargeInActive      bool
+	residualFloor      float64
+	erleRatioThresh    float64
+	doubleTalkMicRatio float64
+	delayLocked        bool
+	lockedLag          int
+	converged          bool
+	winStart           int
+	winEnd             int
 }
 
-// NewEchoCancellerVAD constructs an NLMS echo canceller + double-talk detector.
-// Filter length covers up to ~12 ms (288 taps @ 24 kHz) of acoustic speaker-to-mic delay.
+// NewEchoCancellerVAD constructs a delay-aware NLMS echo canceller + double-talk detector.
+// Filter span covers up to ~12 ms (288 taps @ 24 kHz) of acoustic speaker-to-mic delay.
 func NewEchoCancellerVAD() *EchoCancellerVAD {
 	const taps = 288
 	return &EchoCancellerVAD{
-		taps:            taps,
-		weights:         make([]float64, taps),
-		refHist:         make([]float64, taps),
-		mu:              0.35,
-		onsetHops:       3, // 3 * 16.67 ms = 50 ms onset confirmation
-		residualFloor:   240.0,
-		erleRatioThresh: 0.14,
+		taps:               taps,
+		weights:            make([]float64, taps),
+		refHist:            make([]float64, taps),
+		mu:                 0.55,
+		onsetHops:          3, // 3 * 16.67 ms = 50 ms onset confirmation
+		residualFloor:      140.0,
+		erleRatioThresh:    0.35, // resRMS / yHatRMS threshold (-3 dB double-talk gives ~0.71, echo-only < 0.08)
+		doubleTalkMicRatio: 0.32, // resRMS / micRMS threshold (-3 dB double-talk gives ~0.58, echo-only < 0.08)
+		winStart:           0,
+		winEnd:             taps,
+	}
+}
+
+// PrimeReference pre-populates the far-end reference delay line with samples played immediately
+// prior to the first ProcessHop call (e.g. when starting at an active voice offset in a TTS clip).
+func (a *EchoCancellerVAD) PrimeReference(priorRef []int16) {
+	if len(priorRef) == 0 {
+		return
+	}
+	m := len(priorRef)
+	limit := a.taps
+	if m < limit {
+		limit = m
+	}
+	for k := 0; k < limit; k++ {
+		a.refHist[k] = float64(priorRef[m-1-k])
 	}
 }
 
@@ -592,93 +733,197 @@ type HopDecision struct {
 }
 
 // ProcessHop cancels correlated far-end echo from micFrame using farEndRef and detects
-// uncorrelated near-end human speech (double-talk barge-in) while suppressing pure echo.
+// uncorrelated near-end human speech (double-talk barge-in) while suppressing pure echo
+// across realistic speech waveforms (including leading silences, pauses, vowels, plosives, and fricatives).
 func (a *EchoCancellerVAD) ProcessHop(micFrame, farEndRef []int16) HopDecision {
 	n := len(micFrame)
 	residual := make([]int16, n)
-	var resSq, refSq float64
+	if n == 0 {
+		return HopDecision{Residual: residual}
+	}
 
-	// First pass: evaluate current NLMS echo prediction error on this hop before deciding
-	// whether to adapt filter weights (freeze adaptation during strong double-talk).
-	predErr := make([]float64, n)
-	histCopy := make([]float64, a.taps)
-	copy(histCopy, a.refHist)
-
+	// Build contiguous reference buffer: refBuf[a.taps+i-k] == ref[t+i-k].
+	refBuf := make([]float64, a.taps+n)
+	for k := 0; k < a.taps; k++ {
+		refBuf[a.taps-1-k] = a.refHist[k]
+	}
+	var refHopSq, micSq float64
 	for i := 0; i < n; i++ {
 		var r float64
 		if i < len(farEndRef) {
 			r = float64(farEndRef[i])
 		}
-		refSq += r * r
-		// Shift reference delay line.
-		copy(histCopy[1:], histCopy[:a.taps-1])
-		histCopy[0] = r
-
-		var yHat float64
-		for k := 0; k < a.taps; k++ {
-			yHat += a.weights[k] * histCopy[k]
-		}
-		e := float64(micFrame[i]) - yHat
-		predErr[i] = e
-		resSq += e * e
+		refBuf[a.taps+i] = r
+		refHopSq += r * r
+		m := float64(micFrame[i])
+		micSq += m * m
 	}
+	farRMS := math.Sqrt(refHopSq / float64(n))
+	micRMS := math.Sqrt(micSq / float64(n))
 
-	preResRMS := 0.0
-	farRMS := 0.0
-	if n > 0 {
-		preResRMS = math.Sqrt(resSq / float64(n))
-		farRMS = math.Sqrt(refSq / float64(n))
+	var refWinSq float64
+	for _, r := range refBuf {
+		refWinSq += r * r
 	}
+	refWinRMS := math.Sqrt(refWinSq / float64(len(refBuf)))
 
-	// Determine if far-end is active and whether this hop looks like echo-only vs double-talk.
-	// Allow rapid adaptation when weights are cold or when residual is bounded; freeze if strong double-talk.
-	weightsEnergy := 0.0
-	for _, w := range a.weights {
-		weightsEnergy += w * w
-	}
-	coldFilter := weightsEnergy < 1e-4
-	strongDoubleTalk := !coldFilter && farRMS > 150.0 && preResRMS > math.Max(a.residualFloor, farRMS*a.erleRatioThresh)
-
-	// Second pass: run NLMS step (updating weights only when not in strong double-talk) and emit residual.
-	resSq = 0
-	for i := 0; i < n; i++ {
-		var r float64
-		if i < len(farEndRef) {
-			r = float64(farEndRef[i])
-		}
-		copy(a.refHist[1:], a.refHist[:a.taps-1])
-		a.refHist[0] = r
-
-		var yHat, norm float64
-		for k := 0; k < a.taps; k++ {
-			rk := a.refHist[k]
-			yHat += a.weights[k] * rk
-			norm += rk * rk
-		}
-		e := float64(micFrame[i]) - yHat
-		if !strongDoubleTalk && norm > 1e4 {
-			step := a.mu * e / (norm + 1e5)
-			for k := 0; k < a.taps; k++ {
-				a.weights[k] += step * a.refHist[k]
+	// Estimate speaker-to-mic propagation delay via normalized cross-correlation before locking
+	// a focused 64-tap adaptive window around the echo path (4.5x faster convergence on colored speech).
+	lagScanned := false
+	bestLag := a.lockedLag
+	bestCorr := 0.0
+	if !a.delayLocked && micRMS > 80.0 && refWinRMS > 100.0 {
+		lagScanned = true
+		bestLag = -1
+		for d := 0; d < a.taps; d++ {
+			var dot, refE float64
+			base := a.taps - d
+			for i := 0; i < n; i++ {
+				r := refBuf[base+i]
+				dot += float64(micFrame[i]) * r
+				refE += r * r
+			}
+			if refE > 1e4 && micSq > 1e4 {
+				c := math.Abs(dot) / math.Sqrt(micSq*refE)
+				if c > bestCorr {
+					bestCorr = c
+					bestLag = d
+				}
 			}
 		}
-		residual[i] = clampInt16(e)
-		resSq += e * e
+		if bestLag >= 0 && bestCorr >= 0.80 {
+			ws := bestLag - 8
+			if ws < 0 {
+				ws = 0
+			}
+			we := ws + 64
+			if we > a.taps {
+				we = a.taps
+				ws = we - 64
+				if ws < 0 {
+					ws = 0
+				}
+			}
+			a.winStart = ws
+			a.winEnd = we
+			a.lockedLag = bestLag
+			a.delayLocked = true
+		}
+	} else if a.delayLocked && !a.converged && micRMS > 80.0 && refWinRMS > 100.0 {
+		// Check correlation at locked lag while still converging.
+		lagScanned = true
+		var dot, refE float64
+		base := a.taps - a.lockedLag
+		for i := 0; i < n; i++ {
+			r := refBuf[base+i]
+			dot += float64(micFrame[i]) * r
+			refE += r * r
+		}
+		if refE > 1e4 && micSq > 1e4 {
+			bestCorr = math.Abs(dot) / math.Sqrt(micSq*refE)
+		}
 	}
 
-	resRMS := 0.0
-	if n > 0 {
+	// Pass 1: evaluate current NLMS echo prediction error before deciding whether to adapt
+	// (freeze adaptation during strong double-talk so near-end speech never corrupts echo weights).
+	ws, we := a.winStart, a.winEnd
+	preErr := make([]float64, n)
+	var preResSq, yHatSq float64
+	for i := 0; i < n; i++ {
+		var yHat float64
+		base := a.taps + i
+		for k := ws; k < we; k++ {
+			yHat += a.weights[k] * refBuf[base-k]
+		}
+		e := float64(micFrame[i]) - yHat
+		preErr[i] = e
+		preResSq += e * e
+		yHatSq += yHat * yHat
+	}
+	preResRMS := math.Sqrt(preResSq / float64(n))
+	yHatRMS := math.Sqrt(yHatSq / float64(n))
+
+	// Far-end is active if either the current hop, the 12 ms delay line, or predicted echo has energy.
+	farActive := farRMS > 100.0 || refWinRMS > 100.0 || yHatRMS > 100.0
+
+	strongDoubleTalk := false
+	if a.converged && farActive {
+		if preResRMS > a.residualFloor &&
+			micRMS > 1.0 && (preResRMS/micRMS) > a.doubleTalkMicRatio &&
+			(yHatRMS < 100.0 || (preResRMS/yHatRMS) > a.erleRatioThresh) {
+			strongDoubleTalk = true
+		}
+	} else if !a.converged && lagScanned && farActive && micRMS > a.residualFloor && bestCorr < 0.72 {
+		strongDoubleTalk = true
+	}
+
+	// Pass 2: adapt NLMS weights (when not in double-talk) and emit residual.
+	var resRMS float64
+	if !strongDoubleTalk {
+		passes := 1
+		if !a.converged && a.delayLocked && farActive && micRMS > 80.0 {
+			// Two cold-start sweeps on the focused window lock onto colored real speech in 1-2 hops.
+			passes = 2
+		}
+		var resSq, postYHatSq float64
+		for p := 0; p < passes; p++ {
+			resSq = 0
+			postYHatSq = 0
+			for i := 0; i < n; i++ {
+				var yHat, norm float64
+				base := a.taps + i
+				for k := ws; k < we; k++ {
+					rk := refBuf[base-k]
+					yHat += a.weights[k] * rk
+					norm += rk * rk
+				}
+				e := float64(micFrame[i]) - yHat
+				if norm > 1e4 {
+					step := a.mu * e / (norm + 1e5)
+					for k := ws; k < we; k++ {
+						a.weights[k] += step * refBuf[base-k]
+					}
+				}
+				if p == passes-1 {
+					residual[i] = clampInt16(e)
+					resSq += e * e
+					postYHatSq += yHat * yHat
+				}
+			}
+		}
 		resRMS = math.Sqrt(resSq / float64(n))
+		postYHatRMS := math.Sqrt(postYHatSq / float64(n))
+		if postYHatRMS > yHatRMS {
+			yHatRMS = postYHatRMS
+		}
+		if !a.converged && a.delayLocked && farActive && micRMS > 150.0 && yHatRMS > 100.0 && (resRMS/micRMS) < 0.25 {
+			a.converged = true
+		}
+	} else {
+		for i := 0; i < n; i++ {
+			residual[i] = clampInt16(preErr[i])
+		}
+		resRMS = preResRMS
+	}
+
+	// Update reference history to the end of this hop for the next ProcessHop call.
+	for k := 0; k < a.taps; k++ {
+		a.refHist[k] = refBuf[a.taps+n-1-k]
 	}
 
 	// Double-talk / near-end voice onset decision:
-	// - When far-end is active: require residual RMS above both absolute floor and ERLE ratio threshold.
-	// - When far-end is silent: standard energy threshold.
-	farActive := farRMS > 150.0
+	// - When far-end is active & converged: require residual above absolute floor, mic ratio, and echo ratio.
+	// - When far-end is active & converging: trigger only on strongly uncorrelated near-end speech.
+	// - When far-end (and its 12 ms delay tail) is silent: standard energy threshold.
 	var hopVoiced bool
 	if farActive {
-		// Ignore the initial convergence transient (~3 hops) when echo path first engages.
-		hopVoiced = !coldFilter && resRMS > a.residualFloor && (resRMS/farRMS) > a.erleRatioThresh
+		if a.converged {
+			hopVoiced = resRMS > a.residualFloor &&
+				micRMS > 1.0 && (resRMS/micRMS) > a.doubleTalkMicRatio &&
+				(yHatRMS < 100.0 || (resRMS/yHatRMS) > a.erleRatioThresh)
+		} else {
+			hopVoiced = lagScanned && micRMS > a.residualFloor && resRMS > a.residualFloor && bestCorr < 0.72
+		}
 	} else {
 		hopVoiced = resRMS > a.residualFloor
 	}

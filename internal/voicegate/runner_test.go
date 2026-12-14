@@ -31,6 +31,8 @@ type protocolTestFaults struct {
 	silentPostMuteRecovery       bool
 	nonMonotonicMuteTs           bool
 	silentBrainSurvival          bool
+	brainSurviveNotDelegated     bool
+	realisticBurstyTTS           bool
 	prematureEmptyStopWorkCancel bool
 	staleEpochEvent              bool
 	multiSentenceSecondLeak      bool
@@ -134,7 +136,24 @@ func startTestStudioV2Server(t *testing.T, faults protocolTestFaults) *httptest.
 			dispatchesSent++
 			curCue := cue
 			cue++
-			pcm := pcmForPhrase(text, 700)
+			var pcm []int16
+			if faults.realisticBurstyTTS {
+				h := fnv.New64a()
+				_, _ = h.Write([]byte(text))
+				seed := h.Sum64()
+				locale := "pt-BR"
+				if strings.Contains(strings.ToLower(text), "hold") ||
+					strings.Contains(strings.ToLower(text), "excuse") ||
+					strings.Contains(strings.ToLower(text), "wait") ||
+					strings.Contains(strings.ToLower(text), "sorry") ||
+					strings.Contains(strings.ToLower(text), "voice") {
+					locale = "en"
+				}
+				// Realistic TTS: 140-220ms leading silence + breath + bursty speech + micro-pause + tapered tail!
+				pcm = synthesizeRealisticBurstySpeechPCM(seed, locale, 140+int(seed%3)*40, 8+int(seed%4))
+			} else {
+				pcm = pcmForPhrase(text, 700)
+			}
 			pcmBytes := EncodePCM16LE(pcm)
 
 			spokenOut := text
@@ -481,6 +500,9 @@ func startTestStudioV2Server(t *testing.T, faults protocolTestFaults) *httptest.
 				}
 
 				isDeep := strings.Contains(uttID, "deep-") || strings.Contains(uttID, "gv2-brain-")
+				if faults.brainSurviveNotDelegated && uttID == "gv2-brain-survive" {
+					isDeep = false
+				}
 				if isDeep {
 					brainCalls++
 					jid := "job-" + uttID
@@ -633,6 +655,38 @@ func TestRunnerFullProtocolPassPathWith20x6Matrix(t *testing.T) {
 	}
 	if !receipt.Suites.GV4.Passed || !receipt.Suites.GV4.PostMuteMicRecoveryVerified || !receipt.Suites.GV4.WordBoundaryVADVerified {
 		t.Fatalf("unexpected G-V4 result: %+v", receipt.Suites.GV4)
+	}
+	if err := VerifyReceipt(signed); err != nil {
+		t.Fatalf("VerifyReceipt failed: %v", err)
+	}
+}
+
+func TestRunnerGV2PassesWithRealisticBurstyLeadingSilenceTTS(t *testing.T) {
+	corpusPath, sha, _ := getCorpusForTest(t)
+	srv := startTestStudioV2Server(t, protocolTestFaults{realisticBurstyTTS: true})
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/v1/live"
+	cfg := testRunnerConfig(t, wsURL, corpusPath, sha)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+
+	receipt, signed, _ := Run(ctx, cfg)
+	if !receipt.Suites.GV2.Passed ||
+		receipt.Suites.GV2.EchoOnlyFalseTriggers != 0 ||
+		!receipt.Suites.GV2.PositiveMicSpeechVerified ||
+		!receipt.Suites.GV2.DelegatedBrainSurvivedOnBargeIn ||
+		!receipt.Suites.GV2.DelegatedBrainCancelledOnStopWork {
+		t.Fatalf("expected G-V2 to PASS completely on realistic bursty/paused TTS with leading silence, got %+v", receipt.Suites.GV2)
+	}
+	for cellKey, cell := range receipt.Suites.GV2.NearEndCells {
+		if !cell.Passed || cell.IntegrityFailures != 0 || cell.PassedUnder300 != 20 {
+			t.Fatalf("cell %s failed on realistic bursty/paused TTS: %+v", cellKey, cell)
+		}
+	}
+	if receipt.LatencyMs.BargeInStopMs.MaxMs <= 0 {
+		t.Fatalf("expected non-zero observed wall-clock barge_in_stop_ms, got %+v", receipt.LatencyMs.BargeInStopMs)
 	}
 	if err := VerifyReceipt(signed); err != nil {
 		t.Fatalf("VerifyReceipt failed: %v", err)
@@ -847,6 +901,25 @@ func TestRunnerAdversarialBypassesAllFailClosed(t *testing.T) {
 			check: func(t *testing.T, r *Receipt, _ []byte, err error) {
 				if err == nil || r.OverallPass || r.Suites.GV2.Passed || r.Suites.GV2.DelegatedBrainSurvivedOnBargeIn {
 					t.Fatalf("expected silent brain survival to fail G-V2, got err=%v gv2=%+v", err, r.Suites.GV2)
+				}
+			},
+		},
+		{
+			name:   "gv2_brain_survive_not_delegated_fails_fast",
+			faults: protocolTestFaults{brainSurviveNotDelegated: true},
+			check: func(t *testing.T, r *Receipt, _ []byte, err error) {
+				if err == nil || r.OverallPass || r.Suites.GV2.Passed || r.Suites.GV2.DelegatedBrainSurvivedOnBargeIn {
+					t.Fatalf("expected non-delegated brain survival to fail G-V2, got err=%v gv2=%+v", err, r.Suites.GV2)
+				}
+				found := false
+				for _, f := range r.Suites.GV2.Failures {
+					if strings.Contains(f, "brain_survive_not_delegated") {
+						found = true
+						break
+					}
+				}
+				if !found {
+					t.Fatalf("expected brain_survive_not_delegated failure diagnostic, got %+v", r.Suites.GV2.Failures)
 				}
 			},
 		},

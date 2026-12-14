@@ -210,3 +210,269 @@ func TestPCM16StrictAndContinuityChecks(t *testing.T) {
 		t.Fatalf("expected buffered audio flushed on Stop, got %d samples", sink.BufferedSamples())
 	}
 }
+
+// synthesizeRealisticBurstySpeechPCM builds a deterministic 24 kHz speech-like clip exhibiting
+// real VoxCPM2 acoustic features: leading silence, quiet breath onset, voiced formants,
+// broadband high-frequency fricative/plosive bursts, and brief 16.67 ms stop-consonant micro-pauses.
+func synthesizeRealisticBurstySpeechPCM(seed uint64, locale string, leadSilenceMs int, pauseHopIdx int) []int16 {
+	state := seed ^ 0xA5A5A5A55A5A5A5A
+	nextRand := func() float64 {
+		state = state*6364136223846793005 + 1442695040888963407
+		return (float64(state>>32)/float64(1<<32))*2.0 - 1.0
+	}
+
+	leadSamples := (leadSilenceMs * SampleRateHz) / 1000
+	breathSamples := HopSamples // 16.67 ms low-energy breath (~40 RMS) that previously froze cold NLMS
+	body := SynthesizeSpeechLikePCM(seed+17, locale, 1100, SampleRateHz)
+
+	// Inject realistic broadband fricatives / plosive bursts (high-freq transients) and dynamic swings.
+	var prevNoise float64
+	for h := 0; h < len(body)/HopSamples; h++ {
+		s := h * HopSamples
+		e := s + HopSamples
+		switch h % 9 {
+		case 2:
+			// High-frequency fricative (/s/, /sh/) burst: high-pass filtered broadband noise + voice.
+			for i := s; i < e; i++ {
+				n := nextRand()
+				hp := n - 0.85*prevNoise
+				prevNoise = n
+				body[i] = clampInt16(float64(body[i])*0.4 + hp*5200.0)
+			}
+		case 5:
+			// Plosive consonant burst (/p/, /t/, /k/) with sharp attack.
+			for i := s; i < e; i++ {
+				env := math.Exp(-float64(i-s) / 90.0)
+				body[i] = clampInt16(float64(body[i])*0.8 + nextRand()*9500.0*env)
+			}
+		case 7:
+			// Brief natural 16.67 ms dip (rms ~25-35) between words/consonants.
+			for i := s; i < e; i++ {
+				body[i] = clampInt16(float64(body[i]) * 0.008)
+			}
+		}
+	}
+	// Optionally inject an explicit micro-pause hop (rms ~0 or ~25) inside the voiced body.
+	if pauseHopIdx >= 0 && (pauseHopIdx+1)*HopSamples <= len(body) {
+		ps := pauseHopIdx * HopSamples
+		for i := ps; i < ps+HopSamples; i++ {
+			if seed%2 == 0 {
+				body[i] = 0
+			} else {
+				body[i] = clampInt16(nextRand() * 35.0)
+			}
+		}
+	}
+
+	out := make([]int16, 0, leadSamples+breathSamples+len(body))
+	out = append(out, make([]int16, leadSamples)...)
+	for i := 0; i < breathSamples; i++ {
+		out = append(out, clampInt16(nextRand()*65.0))
+	}
+	out = append(out, body...)
+	return out
+}
+
+func TestRealSpeechEchoCancellerZeroFalseTriggersAndFastDoubleTalk(t *testing.T) {
+	// (a) 20/20 echo-only control trials on realistic bursty/voiced+paused speech clips
+	// MUST produce 0/20 client false triggers across varying delays, gains, leading silences,
+	// quiet breaths, fricatives, plosives, and inter-word pauses.
+	falseTriggers := 0
+	for trial := 0; trial < 20; trial++ {
+		locale := "pt-BR"
+		if trial%2 == 1 {
+			locale = "en"
+		}
+		leadMs := 80 + (trial%5)*45 // 80 ms .. 260 ms leading silence
+		farEnd := synthesizeRealisticBurstySpeechPCM(uint64(900+trial*31), locale, leadMs, 8+(trial%6))
+		delay := 48 + (trial%5)*24 // 2 ms .. 6 ms speaker-to-mic delay
+		gain := 0.24 + float64(trial%5)*0.04
+		echo := SimulateEchoPath(farEnd, delay, gain)
+
+		aec := NewEchoCancellerVAD()
+		maxHops := len(echo) / HopSamples
+		if maxHops > 50 {
+			maxHops = 50
+		}
+		for h := 0; h < maxHops; h++ {
+			s := h * HopSamples
+			e := s + HopSamples
+			dec := aec.ProcessHop(echo[s:e], farEnd[s:e])
+			if dec.BargeInDetected {
+				falseTriggers++
+				t.Errorf("echo-only trial %d (locale=%s delay=%d gain=%.2f leadMs=%d) false-triggered at hop %d (resRMS=%.1f farRMS=%.1f)",
+					trial+1, locale, delay, gain, leadMs, h, dec.ResidualRMS, dec.FarEndRMS)
+				break
+			}
+		}
+	}
+	if falseTriggers != 0 {
+		t.Fatalf("expected 0/20 echo-only false triggers on realistic bursty speech, got %d/20", falseTriggers)
+	}
+
+	// Also test multi-clause speech with a long 250ms silence gap followed by a sudden loud
+	// plosive/fricative restart so AEC must stay converged across silence without false triggering.
+	clause1 := synthesizeRealisticBurstySpeechPCM(12345, "pt-BR", 140, 6)
+	longPause := make([]int16, (250*SampleRateHz)/1000)
+	clause2 := synthesizeRealisticBurstySpeechPCM(67890, "en", 0, 4)
+	multiClause := make([]int16, 0, len(clause1)+len(longPause)+len(clause2))
+	multiClause = append(multiClause, clause1...)
+	multiClause = append(multiClause, longPause...)
+	multiClause = append(multiClause, clause2...)
+	multiEcho := SimulateEchoPath(multiClause, 120, 0.36)
+	aecMulti := NewEchoCancellerVAD()
+	for h := 0; h < len(multiEcho)/HopSamples; h++ {
+		s := h * HopSamples
+		dec := aecMulti.ProcessHop(multiEcho[s:s+HopSamples], multiClause[s:s+HopSamples])
+		if dec.BargeInDetected {
+			t.Fatalf("multi-clause speech with 250ms silence gap false-triggered at hop %d (resRMS=%.1f farRMS=%.1f)",
+				h, dec.ResidualRMS, dec.FarEndRMS)
+		}
+	}
+
+	// (b) 20/20 exact exercised-window SNR (0/-3/+6 dB within +-0.5 dB) AND <300 ms detection
+	// on realistic far-end clips containing leading silence & interior micro-pauses.
+	const convergeHops = 6
+	const targetOverlapHops = 10
+	for _, locale := range []string{"pt-BR", "en"} {
+		for _, snr := range []float64{-3, 0, 6} {
+			passed := 0
+			for trial := 0; trial < 20; trial++ {
+				leadMs := 100 + (trial%4)*50 // 100..250 ms leading silence
+				farEnd := synthesizeRealisticBurstySpeechPCM(uint64(3000+trial*29+int(snr+10)*7), locale, leadMs, 10+(trial%4))
+				nearRaw := synthesizeRealisticBurstySpeechPCM(uint64(7000+trial*43+int(snr+10)*13), locale, 60+(trial%3)*40, -1)
+				delay := 48 + (trial%4)*24
+				gain := 0.24 + float64(trial%3)*0.03
+				echo := SimulateEchoPath(farEnd, delay, gain)
+
+				startE := FindActiveVoiceWindow(echo, convergeHops, targetOverlapHops, HopSamples, 150.0, 90.0)
+				startN := FindActiveVoiceWindow(nearRaw, 0, targetOverlapHops, HopSamples, 150.0, 90.0)
+				if startE < 0 || startN < 0 {
+					t.Fatalf("locale=%s snr=%.0fdB trial=%d: failed finding active voice window (startE=%d startN=%d)",
+						locale, snr, trial+1, startE, startN)
+				}
+				ovStart := startE + convergeHops*HopSamples
+				ovLen := targetOverlapHops * HopSamples
+				mixedOv, scaledNear, err := MixAtSNRExact(echo[ovStart:ovStart+ovLen], nearRaw[startN:startN+ovLen], snr, HopSamples)
+				if err != nil {
+					t.Fatalf("locale=%s snr=%.0fdB trial=%d: MixAtSNRExact failed: %v", locale, snr, trial+1, err)
+				}
+
+				aec := NewEchoCancellerVAD()
+				if startE > 0 {
+					aec.PrimeReference(farEnd[:startE])
+				}
+				detected := false
+				for h := 0; h < convergeHops+targetOverlapHops; h++ {
+					absS := startE + h*HopSamples
+					absE := absS + HopSamples
+					var micHop []int16
+					if h < convergeHops {
+						micHop = echo[absS:absE]
+					} else {
+						ovI := (h - convergeHops) * HopSamples
+						micHop = mixedOv[ovI : ovI+HopSamples]
+					}
+					dec := aec.ProcessHop(micHop, farEnd[absS:absE])
+					if h < convergeHops && dec.BargeInDetected {
+						t.Fatalf("locale=%s snr=%.0fdB trial=%d: premature trigger during convergence hop %d",
+							locale, snr, trial+1, h)
+					}
+					if h >= convergeHops && dec.BargeInDetected {
+						exN := (h - convergeHops + 1) * HopSamples
+						gotSNR, err := VerifyExercisedMixSNR(echo[ovStart:ovStart+exN], scaledNear[:exN], mixedOv[:exN], snr, 0.5)
+						if err != nil {
+							t.Fatalf("locale=%s snr=%.0fdB trial=%d: VerifyExercisedMixSNR failed: %v (got=%.2fdB)",
+								locale, snr, trial+1, err, gotSNR)
+						}
+						detectDelayMs := float64((h-convergeHops)*HopSamples) * 1000.0 / float64(SampleRateHz)
+						if detectDelayMs < 300.0 {
+							detected = true
+							passed++
+						}
+						break
+					}
+				}
+				if !detected {
+					t.Errorf("locale=%s snr=%.0fdB trial=%d: barge-in not detected under 300ms", locale, snr, trial+1)
+				}
+			}
+			if passed != 20 {
+				t.Fatalf("locale=%s snr=%.0fdB: expected 20/20 passed with exact SNR, got %d/20", locale, snr, passed)
+			}
+		}
+	}
+}
+
+func TestMixAtSNRExactNaturalMicroPausesAndStrictRejections(t *testing.T) {
+	// Natural voiced clip with 160ms leading silence + 2 interior 16.67ms micro-pauses (rms=0 & rms=25).
+	farEnd := SynthesizeSpeechLikePCM(555, "pt-BR", 900, SampleRateHz)
+	echo := SimulateEchoPath(farEnd, 72, 0.26)
+	lead := make([]int16, (160*SampleRateHz)/1000)
+	echoWithLead := append(lead, echo...)
+	// Inject a zero micro-pause hop and a low-RMS micro-pause hop inside the overlap region.
+	base := FindActiveVoiceWindow(echoWithLead, 6, 10, HopSamples, 150.0, 90.0)
+	if base <= 0 {
+		t.Fatalf("expected FindActiveVoiceWindow to skip 160ms leading silence, got %d", base)
+	}
+	ovStart := base + 6*HopSamples
+	ovEcho := append([]int16(nil), echoWithLead[ovStart:ovStart+10*HopSamples]...)
+	for i := 4 * HopSamples; i < 5*HopSamples; i++ {
+		ovEcho[i] = 0 // 16.67ms zero micro-pause at hop 4
+	}
+	for i := 8 * HopSamples; i < 9*HopSamples; i++ {
+		ovEcho[i] = 25 // 16.67ms quiet micro-pause at hop 8
+	}
+
+	near := SynthesizeSpeechLikePCM(888, "pt-BR", 500, SampleRateHz)
+	startN := FindActiveVoiceOffset(near, 10, HopSamples, 180.0)
+	ovNear := near[startN : startN+10*HopSamples]
+
+	for _, targetSNR := range []float64{-3, 0, 6} {
+		mixed, scaledNear, err := MixAtSNRExact(ovEcho, ovNear, targetSNR, HopSamples)
+		if err != nil {
+			t.Fatalf("MixAtSNRExact(%.0fdB) failed on speech with micro-pauses: %v", targetSNR, err)
+		}
+		for hops := 1; hops <= 10; hops++ {
+			n := hops * HopSamples
+			gotSNR, err := VerifyExercisedMixSNR(ovEcho[:n], scaledNear[:n], mixed[:n], targetSNR, 0.5)
+			if err != nil {
+				t.Fatalf("target %.0fdB prefix %d hops failed: %v (got=%.2fdB)", targetSNR, hops, err, gotSNR)
+			}
+		}
+	}
+
+	// (c) Silent, sparse, and clipped mixes MUST still be strictly rejected!
+	silent := make([]int16, 10*HopSamples)
+	if _, _, err := MixAtSNRExact(silent, ovNear, 0, HopSamples); err == nil {
+		t.Fatal("expected MixAtSNRExact to reject all-silent echo")
+	}
+	if _, _, err := MixAtSNRExact(ovEcho, silent, 0, HopSamples); err == nil {
+		t.Fatal("expected MixAtSNRExact to reject all-silent near-end")
+	}
+	// Sparse window: 8/10 hops silent, only 2/10 loud -> MUST be rejected!
+	sparseEcho := make([]int16, 10*HopSamples)
+	copy(sparseEcho[0:2*HopSamples], ovEcho[0:2*HopSamples])
+	if _, _, err := MixAtSNRExact(sparseEcho, ovNear, 0, HopSamples); err == nil {
+		t.Fatal("expected MixAtSNRExact to reject sparse mostly-silent echo window")
+	}
+	// Clipped mix -> MUST be rejected!
+	loudEcho := make([]int16, 4*HopSamples)
+	for i := range loudEcho {
+		loudEcho[i] = 26000
+	}
+	if _, _, err := MixAtSNRExact(loudEcho, ovNear[:4*HopSamples], 6, HopSamples); err == nil {
+		t.Fatal("expected MixAtSNRExact to reject clipped int16 mix")
+	}
+	// VerifyExercisedMixSNR MUST reject silent windows and clipped buffers.
+	if _, err := VerifyExercisedMixSNR(silent[:4*HopSamples], ovNear[:4*HopSamples], ovNear[:4*HopSamples], 0, 0.5); err == nil {
+		t.Fatal("expected VerifyExercisedMixSNR to reject silent echo window")
+	}
+	clipped := make([]int16, 4*HopSamples)
+	for i := range clipped {
+		clipped[i] = math.MaxInt16
+	}
+	if _, err := VerifyExercisedMixSNR(ovEcho[:4*HopSamples], ovNear[:4*HopSamples], clipped, 0, 0.5); err == nil {
+		t.Fatal("expected VerifyExercisedMixSNR to reject clipped mixed window")
+	}
+}
