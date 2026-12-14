@@ -1,10 +1,16 @@
 package voicegate
 
 import (
+	"bufio"
+	"encoding/base64"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"sync"
 	"time"
 )
@@ -22,6 +28,8 @@ const (
 	OutputChunkSamples = 2400
 	// OutputChunkBytes is the 100 ms output_audio.delta byte size (4800 bytes).
 	OutputChunkBytes = OutputChunkSamples * 2
+	// MinAnalyzableSpeechMs is the minimum non-truncated cue duration required for G-V4 continuity checks.
+	MinAnalyzableSpeechMs = 100
 )
 
 // EncodePCM16LE converts mono int16 samples into little-endian PCM16 bytes.
@@ -510,16 +518,16 @@ func VerifyExercisedMixSNR(echoWin, scaledNearWin, mixedWin []int16, targetSNRdB
 // LocalPlaybackSink models a real paced audio output sink playing current-cue PCM16 frames
 // hop-by-hop and halting immediately with observed cessation timestamps on barge-in.
 type LocalPlaybackSink struct {
-	mu          sync.Mutex
-	queue       []int16
-	played      []int16
-	playing     bool
-	stopped     bool
-	stopReqCh   chan struct{}
-	stoppedCh   chan time.Time
-	hopInterval time.Duration
-	startedOnce sync.Once
-	stopOnce    sync.Once
+	mu              sync.Mutex
+	queue           []int16
+	playing         bool
+	stopped         bool
+	wasActiveOnStop bool
+	stopReqCh       chan struct{}
+	stoppedCh       chan time.Time
+	hopInterval     time.Duration
+	startedOnce     sync.Once
+	stopOnce        sync.Once
 }
 
 // NewLocalPlaybackSink creates a paced local audio playback sink.
@@ -563,6 +571,7 @@ func (p *LocalPlaybackSink) run() {
 		select {
 		case <-p.stopReqCh:
 			p.mu.Lock()
+			p.wasActiveOnStop = p.playing && len(p.queue) > 0
 			p.playing = false
 			p.stopped = true
 			p.queue = nil // flush unplayed audio on barge-in cessation
@@ -572,10 +581,8 @@ func (p *LocalPlaybackSink) run() {
 		case <-ticker.C:
 			p.mu.Lock()
 			if len(p.queue) >= HopSamples {
-				p.played = append(p.played, p.queue[:HopSamples]...)
 				p.queue = p.queue[HopSamples:]
-			} else if len(p.queue) > 0 {
-				p.played = append(p.played, p.queue...)
+			} else {
 				p.queue = nil
 			}
 			p.mu.Unlock()
@@ -598,64 +605,18 @@ func (p *LocalPlaybackSink) Stop() time.Time {
 	return ceased
 }
 
+// WasActiveOnStop reports whether the sink was actively playing queued audio when Stop() halted it.
+func (p *LocalPlaybackSink) WasActiveOnStop() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.wasActiveOnStop
+}
+
 // BufferedSamples returns how many unplayed samples remain queued for output.
 func (p *LocalPlaybackSink) BufferedSamples() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return len(p.queue)
-}
-
-// NextPlayHop consumes one paced hop from the queued current-cue audio (for synchronized
-// playback+mic loop when driving acoustic echo in lockstep with real playback pacing).
-func (p *LocalPlaybackSink) NextPlayHop() ([]int16, bool) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.stopped || len(p.queue) < HopSamples {
-		return nil, false
-	}
-	hop := make([]int16, HopSamples)
-	copy(hop, p.queue[:HopSamples])
-	p.queue = p.queue[HopSamples:]
-	p.played = append(p.played, hop...)
-	return hop, true
-}
-
-// MixAtSNR mixes farEndEcho (interference) and nearEndSpeech (desired signal) so that
-// the near-end speech RMS relative to farEndEcho RMS equals snrDB (e.g., 0, -3, +6 dB).
-// If nearEndSpeech is empty, returns a copy of farEndEcho (echo-only control clip).
-func MixAtSNR(farEndEcho []int16, nearEndSpeech []int16, snrDB float64) []int16 {
-	n := len(farEndEcho)
-	if len(nearEndSpeech) > n {
-		n = len(nearEndSpeech)
-	}
-	if n == 0 {
-		return nil
-	}
-	out := make([]int16, n)
-	if len(nearEndSpeech) == 0 {
-		copy(out, farEndEcho)
-		return out
-	}
-
-	rmsEcho := ComputeRMS(farEndEcho)
-	rmsNear := ComputeRMS(nearEndSpeech)
-	scale := 1.0
-	if rmsEcho > 0 && rmsNear > 0 {
-		targetNearRMS := rmsEcho * math.Pow(10.0, snrDB/20.0)
-		scale = targetNearRMS / rmsNear
-	}
-
-	for i := 0; i < n; i++ {
-		var e, s float64
-		if i < len(farEndEcho) {
-			e = float64(farEndEcho[i])
-		}
-		if i < len(nearEndSpeech) {
-			s = float64(nearEndSpeech[i]) * scale
-		}
-		out[i] = clampInt16(e + s)
-	}
-	return out
 }
 
 func clampInt16(v float64) int16 {
@@ -704,6 +665,148 @@ func NewEchoCancellerVAD() *EchoCancellerVAD {
 		winStart:           0,
 		winEnd:             taps,
 	}
+}
+
+type hopDetector interface {
+	Reset() error
+	PrimeReference([]int16) error
+	Step([]int16, []int16) (HopDecision, error)
+	Close() error
+}
+
+func (a *EchoCancellerVAD) Reset() error {
+	clear(a.weights)
+	clear(a.refHist)
+	a.activeRun, a.bargeInActive, a.delayLocked, a.lockedLag, a.converged = 0, false, false, 0, false
+	a.winStart, a.winEnd = 0, a.taps
+	return nil
+}
+func (a *EchoCancellerVAD) Step(mic, ref []int16) (HopDecision, error) { return a.ProcessHop(mic, ref), nil }
+func (a *EchoCancellerVAD) Close() error                               { return nil }
+
+type goHopDetector struct{ *EchoCancellerVAD }
+func (g goHopDetector) PrimeReference(p []int16) error { g.EchoCancellerVAD.PrimeReference(p); return nil }
+
+const webEchoBridgeScript = `import { pathToFileURL } from "node:url";
+import readline from "node:readline";
+const mod = await import(pathToFileURL(process.argv[1]).href);
+let g = mod.speakerGuard(), dt = mod.doubleTalkDetector(), n = 0;
+const dec = (s) => { const b = Buffer.from(s, "base64"); return new Int16Array(b.buffer, b.byteOffset, b.byteLength >> 1); };
+for await (const line of readline.createInterface({ input: process.stdin, crlfDelay: Infinity })) {
+  if (!line) continue;
+  const r = JSON.parse(line);
+  if (r.op === "reset") { g = mod.speakerGuard(); dt = mod.doubleTalkDetector(); n = 0; process.stdout.write('{"ok":true}\n'); }
+  else if (r.op === "prime") { const ref = dec(r.ref), z = new Int16Array(400); for (let i = 0; i + 400 <= ref.length; i += 400) g(z, ref.subarray(i, i + 400)); process.stdout.write('{"ok":true}\n'); }
+  else if (r.op === "step") {
+    const res = Int16Array.from(dec(r.mic)), ref = dec(r.ref);
+    const d = dt.step({ residual: res, rendered: ref, estimate: g(res, ref), playbackActive: true, nowMs: (n++) * (1000 / 60) });
+    process.stdout.write(JSON.stringify({ bargeIn: !!d.bargeIn, suppressed: !!d.suppressed, residual: Buffer.from(res.buffer, res.byteOffset, res.byteLength).toString("base64") }) + "\n");
+  }
+}`
+
+type webEchoDetector struct {
+	cmd     *exec.Cmd
+	stdin   io.WriteCloser
+	stdout  *bufio.Scanner
+	latched bool
+}
+
+func newWebEchoDetector(modulePath string) (*webEchoDetector, error) {
+	absPath, err := filepath.Abs(modulePath)
+	if err != nil {
+		return nil, fmt.Errorf("web_echo_module_path:%w", err)
+	}
+	if _, err := os.Stat(absPath); err != nil {
+		return nil, fmt.Errorf("web_echo_module_missing")
+	}
+	var cmd *exec.Cmd
+	if bin, err := exec.LookPath("node"); err == nil {
+		cmd = exec.Command(bin, "--experimental-strip-types", "-e", webEchoBridgeScript, absPath)
+	} else if bin, err := exec.LookPath("bun"); err == nil {
+		cmd = exec.Command(bin, "-e", webEchoBridgeScript, absPath)
+	} else {
+		return nil, fmt.Errorf("web_echo_runtime_missing:need_node_or_bun")
+	}
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, err
+	}
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("web_echo_start:%w", err)
+	}
+	sc := bufio.NewScanner(stdoutPipe)
+	sc.Buffer(make([]byte, 0, 16*1024), 256*1024)
+	d := &webEchoDetector{cmd: cmd, stdin: stdin, stdout: sc}
+	if err := d.Reset(); err != nil {
+		_ = d.Close()
+		return nil, fmt.Errorf("web_echo_init:%w", err)
+	}
+	return d, nil
+}
+
+func (w *webEchoDetector) call(req map[string]any, resp any) error {
+	b, err := json.Marshal(req)
+	if err != nil {
+		return err
+	}
+	if _, err := w.stdin.Write(append(b, '\n')); err != nil {
+		return err
+	}
+	if !w.stdout.Scan() {
+		if w.stdout.Err() != nil {
+			return w.stdout.Err()
+		}
+		return io.EOF
+	}
+	return json.Unmarshal(w.stdout.Bytes(), resp)
+}
+
+func (w *webEchoDetector) Reset() error {
+	w.latched = false
+	return w.call(map[string]any{"op": "reset"}, &struct{}{})
+}
+
+func (w *webEchoDetector) PrimeReference(priorRef []int16) error {
+	if len(priorRef) > 12000 {
+		priorRef = priorRef[len(priorRef)-12000:]
+	}
+	aligned := (len(priorRef) / HopSamples) * HopSamples
+	if aligned == 0 {
+		return nil
+	}
+	return w.call(map[string]any{"op": "prime", "ref": base64.StdEncoding.EncodeToString(EncodePCM16LE(priorRef[len(priorRef)-aligned:]))}, &struct{}{})
+}
+
+func (w *webEchoDetector) Step(mic, ref []int16) (HopDecision, error) {
+	var resp struct {
+		BargeIn    bool   `json:"bargeIn"`
+		Suppressed bool   `json:"suppressed"`
+		Residual   string `json:"residual"`
+	}
+	if err := w.call(map[string]any{"op": "step", "mic": base64.StdEncoding.EncodeToString(EncodePCM16LE(mic)), "ref": base64.StdEncoding.EncodeToString(EncodePCM16LE(ref))}, &resp); err != nil {
+		return HopDecision{}, err
+	}
+	raw, err := base64.StdEncoding.DecodeString(resp.Residual)
+	if err != nil {
+		return HopDecision{}, err
+	}
+	res := DecodePCM16LE(raw)
+	w.latched = w.latched || resp.BargeIn
+	return HopDecision{Residual: res, ResidualRMS: ComputeRMS(res), FarEndRMS: ComputeRMS(ref), Suppressed: resp.Suppressed, BargeInDetected: w.latched, DoubleTalk: !resp.Suppressed}, nil
+}
+
+func (w *webEchoDetector) Close() error {
+	if w.stdin != nil {
+		_ = w.stdin.Close()
+	}
+	if w.cmd != nil && w.cmd.Process != nil {
+		_ = w.cmd.Wait()
+	}
+	return nil
 }
 
 // PrimeReference pre-populates the far-end reference delay line with samples played immediately
@@ -960,6 +1063,10 @@ func DetectMidWordClip(samples []int16, sampleRate int) (bool, string) {
 	}
 	if sampleRate <= 0 {
 		return true, "invalid_sample_rate"
+	}
+	minSamples := (sampleRate * MinAnalyzableSpeechMs) / 1000
+	if len(samples) < minSamples {
+		return true, "insufficient_analyzable_speech_duration"
 	}
 	rms := ComputeRMS(samples)
 	if rms < 50.0 {

@@ -445,6 +445,15 @@ func (c *StudioClient) SendStopWorkCancel(jobID string) error {
 	})
 }
 
+// SendMuteCancel sends R5's mute cancellation/reset sequence (matching liveVoice.ts:709-730).
+func (c *StudioClient) SendMuteCancel() error {
+	return c.SendJSON(map[string]any{
+		"type":         "response.cancel",
+		"reset_input":  true,
+		"cancel_brain": false,
+	})
+}
+
 // SendMuteState sends a voice.mute_state transition event (G-V4).
 func (c *StudioClient) SendMuteState(muted bool, tsMs int64) error {
 	return c.SendJSON(map[string]any{

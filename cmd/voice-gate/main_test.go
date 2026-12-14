@@ -50,4 +50,7 @@ func TestCLIRejectsReducedTrialFlags(t *testing.T) {
 	if code := runCLI([]string{"--echo-trials", "20", "--barge-in-trials", "5"}); code != 1 {
 		t.Fatalf("expected exit code 1 when --barge-in-trials < 20, got %d", code)
 	}
+	if code := runCLI([]string{"--signing-key-env", "VOICE_GATE_UNSET_KEY_FOR_TEST"}); code != 1 {
+		t.Fatalf("expected exit code 1 when --signing-key-env points to empty env var, got %d", code)
+	}
 }

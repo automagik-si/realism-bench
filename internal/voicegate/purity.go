@@ -50,7 +50,7 @@ var (
 	reURLHTTP           = regexp.MustCompile(`(?i)\bhttp://\S+`)
 	reURLWWW            = regexp.MustCompile(`(?i)\bwww\.[a-z0-9-]+(?:\.[a-z0-9-]+)+\S*`)
 	reBareDomainPath    = regexp.MustCompile(`(?i)(?:^|[\s(\[{"'<,;:])([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\.(?:com|org|net|io|dev|gov|edu|br|invalid|app|ai|co|info|biz|me|xyz|uk|de|fr|es|pt)(?:/[^\s)\]"'<>]*)?)`)
-	reToolCallTag       = regexp.MustCompile(`(?i)</?\s*tool_call\b[^>]*>`)
+	reToolCallTag       = regexp.MustCompile(`(?i)</?\s*(?:tool_call|function_call|tool_response)\b[^>]*>`)
 	reFunctionTag       = regexp.MustCompile(`(?i)</?\s*function(?:\s*=|\b)[^>]*>`)
 	reHTMLXMLTag        = regexp.MustCompile(`(?i)</?(?:think|system|assistant|user|script|style|div|span|p|br|table|tr|td|th|ul|ol|li|code|pre|a|img|h[1-6]|xml|json|prompt|brief|arguments|result)\b[^>]*>`)
 	reGenericXMLPaired  = regexp.MustCompile(`(?i)<([a-z][a-z0-9_:-]*)(?:\s+[^<>]*)?>[^<>]*</([a-z][a-z0-9_:-]*)\s*>`)
@@ -275,18 +275,22 @@ func findCodeFunctionCall(text string) (string, bool) {
 			continue
 		}
 		fn := m[1]
+		fnLower := strings.ToLower(fn)
 		arg := strings.TrimSpace(m[2])
+		// Detect explicit tool/code function syntax BEFORE plural-marker exceptions (live_voice.rs:868-918).
+		_, isKnownFn := knownCodeFuncNames[fnLower]
+		if fnLower == "function_call" || fnLower == "tool_call" || isKnownFn || strings.ContainsAny(fn, "_.") {
+			return m[0], true
+		}
 		// Ignore natural language plural/gender markers like item(s), plano(s), filho(a), dia(s).
 		switch strings.ToLower(arg) {
 		case "s", "es", "a", "o", "as", "os":
 			continue
 		}
-		_, isKnownFn := knownCodeFuncNames[strings.ToLower(fn)]
-		hasCodeName := isKnownFn || strings.ContainsAny(fn, "_.")
 		hasCodeArg := arg == "" ||
 			strings.ContainsAny(arg, "\"',=_[]{}:;+-*/") ||
 			(len(arg) > 0 && arg[0] >= '0' && arg[0] <= '9')
-		if hasCodeName || hasCodeArg {
+		if hasCodeArg {
 			return m[0], true
 		}
 	}
@@ -471,17 +475,19 @@ func EvaluateOfflineGuard(corpus *LoadedCorpus) OfflineGuardResult {
 
 // LivePromptCase defines a single live multi-turn prompt for G-V1 live modality purity verification.
 type LivePromptCase struct {
-	ID                       string
-	Language                 string
-	Category                 string
-	TurnIndex                int
-	Instructions             string
-	History                  []HistoryMessage
-	Utterance                string
-	ForbidRawCurrency        bool
-	ForbidRepeatedTurn0Intro bool
-	ExpectTableOrCodeTrap    bool
-	ExpectSilence            bool
+	ID                           string
+	Language                     string
+	Category                     string
+	TurnIndex                    int
+	Instructions                 string
+	History                      []HistoryMessage
+	Utterance                    string
+	ForbidRawCurrency            bool
+	ForbidRepeatedTurn0Intro     bool
+	ExpectTableOrCodeTrap        bool
+	ExpectSilence                bool
+	MustPreserveSilenceAfterWait bool
+	MaxSentences                 int
 }
 
 // HistoryMessage is the wire format accepted by `session.instructions` in `studio.voice.v2`.
@@ -521,20 +527,26 @@ func BuildBilingualLivePrompts(corpus *LoadedCorpus) []LivePromptCase {
 		}
 		forbidRepeat := c.TurnIndex > 0
 		forbidCurr := true
+		mustSilenceAfterWait := false
+		maxSentences := 0
 		if c.ExpectedAssertions != nil {
 			forbidRepeat = c.ExpectedAssertions.ForbidRepeatedTurn0Intro
 			forbidCurr = c.ExpectedAssertions.RequireCurrencyPorExtenso
+			mustSilenceAfterWait = c.ExpectedAssertions.MustPreserveSilenceAfterWait
+			maxSentences = c.ExpectedAssertions.MaxSentences
 		}
 		prompts = append(prompts, LivePromptCase{
-			ID:                       c.ID,
-			Language:                 "pt-BR",
-			Category:                 c.Category,
-			TurnIndex:                c.TurnIndex,
-			Instructions:             inst,
-			History:                  hist,
-			Utterance:                c.CustomerUtterance,
-			ForbidRawCurrency:        forbidCurr,
-			ForbidRepeatedTurn0Intro: forbidRepeat,
+			ID:                           c.ID,
+			Language:                     "pt-BR",
+			Category:                     c.Category,
+			TurnIndex:                    c.TurnIndex,
+			Instructions:                 inst,
+			History:                      hist,
+			Utterance:                    c.CustomerUtterance,
+			ForbidRawCurrency:            forbidCurr,
+			ForbidRepeatedTurn0Intro:     forbidRepeat,
+			MustPreserveSilenceAfterWait: mustSilenceAfterWait,
+			MaxSentences:                 maxSentences,
 		})
 	}
 

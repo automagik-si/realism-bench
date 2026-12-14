@@ -2,6 +2,7 @@ package voicegate
 
 import (
 	"math"
+	"os"
 	"testing"
 	"time"
 )
@@ -177,6 +178,10 @@ func TestPCM16StrictAndContinuityChecks(t *testing.T) {
 	if clipped, _ := DetectMidWordClip(make([]int16, 400), SampleRateHz); !clipped {
 		t.Fatal("all-zero silent buffer should fail DetectMidWordClip")
 	}
+	// 2-sample PCM cue (Astra R2 repro) MUST fail minimum analyzable duration check!
+	if clipped, reason := DetectMidWordClip([]int16{200, -200}, SampleRateHz); !clipped || reason != "insufficient_analyzable_speech_duration" {
+		t.Fatalf("2-sample PCM should fail DetectMidWordClip, got clipped=%v reason=%q", clipped, reason)
+	}
 
 	// Abrupt mid-word cut where the very last sample happens to be 0 MUST STILL be caught!
 	abruptMidWord := append([]int16(nil), pcm[:len(pcm)/2]...)
@@ -208,6 +213,59 @@ func TestPCM16StrictAndContinuityChecks(t *testing.T) {
 	}
 	if sink.BufferedSamples() != 0 {
 		t.Fatalf("expected buffered audio flushed on Stop, got %d samples", sink.BufferedSamples())
+	}
+	if !sink.WasActiveOnStop() {
+		t.Fatal("expected WasActiveOnStop()=true when stopping actively playing sink")
+	}
+	emptySink := NewLocalPlaybackSink(2 * time.Millisecond)
+	emptySink.Start()
+	emptySink.Stop()
+	if emptySink.WasActiveOnStop() {
+		t.Fatal("expected WasActiveOnStop()=false when stopping empty sink")
+	}
+}
+
+func TestWebEchoDetectorExercisesRealR5VoiceEchoModuleIfPresent(t *testing.T) {
+	const r5Mod = "/home/namastex/workspace/repos/alex-harness-voice-v3/apps/web/src/lib/voiceEcho.ts"
+	if _, err := os.Stat(r5Mod); err != nil {
+		t.Skip("alex-harness R5 voiceEcho.ts not present on this host")
+	}
+	det, err := newWebEchoDetector(r5Mod)
+	if err != nil {
+		t.Fatalf("newWebEchoDetector: %v", err)
+	}
+	defer det.Close()
+
+	farEnd := SynthesizeSpeechLikePCM(777, "pt-BR", 800, SampleRateHz)
+	echo := SimulateEchoPath(farEnd, 48, 0.30)
+	for h := 0; h < 20; h++ {
+		if dec, err := det.Step(echo[h*HopSamples:(h+1)*HopSamples], farEnd[h*HopSamples:(h+1)*HopSamples]); err != nil || dec.BargeInDetected {
+			t.Fatalf("R5 echo step %d failed: err=%v bargeIn=%v", h, err, dec.BargeInDetected)
+		}
+	}
+	if err := det.Reset(); err != nil {
+		t.Fatal(err)
+	}
+	near := SynthesizeSpeechLikePCM(999, "en", 500, SampleRateHz)
+	sE, sN := FindActiveVoiceOffset(echo, 16, HopSamples, 180.0), FindActiveVoiceOffset(near, 10, HopSamples, 180.0)
+	mixed, _, err := MixAtSNRExact(echo[sE+6*HopSamples:sE+16*HopSamples], near[sN:sN+10*HopSamples], 6.0, HopSamples)
+	if err != nil {
+		t.Fatal(err)
+	}
+	triggered := false
+	for h := 0; h < 16 && !triggered; h++ {
+		mic := echo[sE+h*HopSamples : sE+(h+1)*HopSamples]
+		if h >= 6 {
+			mic = mixed[(h-6)*HopSamples : (h-5)*HopSamples]
+		}
+		dec, err := det.Step(mic, farEnd[sE+h*HopSamples:sE+(h+1)*HopSamples])
+		if err != nil {
+			t.Fatal(err)
+		}
+		triggered = h >= 6 && dec.BargeInDetected
+	}
+	if !triggered {
+		t.Fatal("expected R5 webEchoDetector to detect +6 dB near-end double-talk")
 	}
 }
 

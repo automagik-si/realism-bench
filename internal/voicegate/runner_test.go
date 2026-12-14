@@ -17,36 +17,56 @@ import (
 	"golang.org/x/net/websocket"
 )
 
-const testValidGitSHA = "a6779ac3b768b14baf296b809be38450b821c06e"
+const (
+	testValidGitSHA = "a6779ac3b768b14baf296b809be38450b821c06e"
+	testSigningKey  = "voice-gate-unit-test-hmac-key-2026"
+)
+
+func init() { _ = os.Setenv("VOICE_GATE_TEST_SIGNING_KEY", testSigningKey) }
 
 type protocolTestFaults struct {
-	rejectAudioUnconfigured      bool
-	leakShorthandInGV1           bool
-	silentGV1Prompts             bool
-	emptySpokenTextInGV1         bool
-	reversedBargeInTimestamps    bool
-	staleAudioAfterBargeIn       bool
-	slowBargeInCount             int
-	asrFailedOnSpeech            bool
-	silentPostMuteRecovery       bool
-	nonMonotonicMuteTs           bool
-	silentBrainSurvival          bool
-	brainSurviveNotDelegated     bool
-	realisticBurstyTTS           bool
-	prematureEmptyStopWorkCancel bool
-	staleEpochEvent              bool
-	multiSentenceSecondLeak      bool
-	eofDuringSettle              bool
-	omitTurnMetricsFields        bool
-	deepJobFailedAndMismatched   bool
-	acceptDuplicateUtterance     bool
-	emitStaleSupersededSummary   bool
-	wrongSampleRate              bool
-	truncatedMarkedDone          bool
-	singleFrameAcrossDispatches  bool
-	seqGapInAudioDelta           bool
-	unalignedPCMBytes            bool
-	midWordVADFragmentation      bool
+	rejectAudioUnconfigured           bool
+	leakShorthandInGV1                bool
+	silentGV1Prompts                  bool
+	emptySpokenTextInGV1              bool
+	partialFirstReply                 bool
+	gv1ExtraPostWaitSentence          bool
+	reversedBargeInTimestamps         bool
+	wrongClearCue999999               bool
+	unrelatedTapTimes12               bool
+	silent3sEchoBuffer                bool
+	transcriptDuringBuffering         bool
+	oneSampleEpochlessTranscript      bool
+	secondBrainStartedSwap            bool
+	clearedEpochSummaryPCM            bool
+	staleAudioAfterBargeIn            bool
+	slowBargeInCount                  int
+	asrFailedOnSpeech                 bool
+	silentPostMuteRecovery            bool
+	nonMonotonicMuteTs                bool
+	silentBrainSurvival               bool
+	brainSurviveNotDelegated          bool
+	realisticBurstyTTS                bool
+	prematureEmptyStopWorkCancel      bool
+	staleEpochEvent                   bool
+	multiSentenceSecondLeak           bool
+	eofDuringSettle                   bool
+	omitTurnMetricsFields             bool
+	deepJobFailedAndMismatched        bool
+	duplicateNumericTTFA              bool
+	failedBrainTool                   bool
+	unrelatedAdmittedJobAndEmptySumm  bool
+	acceptDuplicateUtterance          bool
+	replayAdvancesEpochSilence        bool
+	emitStaleSupersededSummary        bool
+	wrongSampleRate                   bool
+	truncatedMarkedDone               bool
+	omitTurnStart                     bool
+	twoSamplePCM                      bool
+	singleFrameAcrossDispatches       bool
+	seqGapInAudioDelta                bool
+	unalignedPCMBytes                 bool
+	midWordVADFragmentation           bool
 }
 
 var testPhrasePCMCache sync.Map
@@ -120,6 +140,7 @@ func startTestStudioV2Server(t *testing.T, faults protocolTestFaults) *httptest.
 			bargeInCount      int
 			muteTapsEmitted   int
 			dispatchesSent    int
+			speakCount        int
 
 			// Simple server-side VAD simulator for input_audio.append.
 			vadSpeaking     bool
@@ -132,7 +153,7 @@ func startTestStudioV2Server(t *testing.T, faults protocolTestFaults) *httptest.
 			emitSampleRate = 16000
 		}
 
-		emitTTS := func(text string, ttfa uint64) {
+		emitTTS := func(text string, ttfa any) {
 			dispatchesSent++
 			curCue := cue
 			cue++
@@ -154,6 +175,12 @@ func startTestStudioV2Server(t *testing.T, faults protocolTestFaults) *httptest.
 			} else {
 				pcm = pcmForPhrase(text, 700)
 			}
+			if faults.silent3sEchoBuffer && speakCount > 8 && speakCount <= 28 {
+				pcm = append(make([]int16, 180*HopSamples), pcm...)
+			}
+			if faults.twoSamplePCM && dispatchesSent == 2 {
+				pcm = []int16{200, -200}
+			}
 			pcmBytes := EncodePCM16LE(pcm)
 
 			spokenOut := text
@@ -169,12 +196,14 @@ func startTestStudioV2Server(t *testing.T, faults protocolTestFaults) *httptest.
 				"mouth_ttfa_ms":  ttfa,
 				"streaming":      false,
 			})
-			send(map[string]any{
-				"type":    "turn.start",
-				"epoch":   epoch,
-				"turn_id": curCue,
-				"text":    spokenOut,
-			})
+			if !faults.omitTurnStart {
+				send(map[string]any{
+					"type":    "turn.start",
+					"epoch":   epoch,
+					"turn_id": curCue,
+					"text":    spokenOut,
+				})
+			}
 
 			sentSamples := len(pcm)
 			if faults.singleFrameAcrossDispatches {
@@ -326,7 +355,7 @@ func startTestStudioV2Server(t *testing.T, faults protocolTestFaults) *httptest.
 								candSeq++
 								cid := "cand-" + strings.ReplaceAll(time.Now().Format("150405.000000"), ".", "") + "-" + string(rune('a'+candSeq%26))
 								pendingCandidates[cid] = epoch
-								send(map[string]any{
+								candMsg := map[string]any{
 									"type":         "input_transcript.added",
 									"candidate_id": cid,
 									"text":         "Confirme que o áudio voltou normal.",
@@ -334,7 +363,13 @@ func startTestStudioV2Server(t *testing.T, faults protocolTestFaults) *httptest.
 									"s_start":      vadStartSample,
 									"s_end":        vadTotalSamples,
 									"overlap":      overlap,
-								})
+								}
+								if faults.oneSampleEpochlessTranscript {
+									candMsg["s_start"] = 0
+									candMsg["s_end"] = 1
+									delete(candMsg, "epoch")
+								}
+								send(candMsg)
 							}
 						}
 						vadVoicedHops = 0
@@ -358,17 +393,30 @@ func startTestStudioV2Server(t *testing.T, faults protocolTestFaults) *httptest.
 				})
 
 			case "studio.speak":
+				speakCount++
+				if faults.transcriptDuringBuffering && speakCount >= 9 && speakCount <= 28 {
+					send(map[string]any{"type": "input_transcript.added", "epoch": epoch, "candidate_id": "echo-buf", "text": "echo", "s_start": 0, "s_end": 400, "overlap": true})
+				}
 				txt, _ := ev["text"].(string)
-				emitTTS(txt, 120)
+				emitTTS(txt, nil)
 
 			case "response.cancel":
 				cancelBrain, _ := ev["cancel_brain"].(bool)
+				resetInput, _ := ev["reset_input"].(bool)
+				isBargeIn, _ := ev["barge_in"].(bool)
+				if resetInput {
+					vadSpeaking, vadVoicedHops, vadSilentHops, vadStartSample, vadTotalSamples = false, 0, 0, 0, 0
+				}
 				if cancelBrain {
 					targetJob, _ := ev["job_id"].(string)
 					if activeBrainID != "" && targetJob == activeBrainID {
 						epoch++
 						send(map[string]any{"type": "output_audio.cleared", "epoch": epoch, "turn_id": cue - 1})
 						jid := activeBrainID
+						if faults.secondBrainStartedSwap {
+							jid = "other-job"
+							send(map[string]any{"type": "brain.started", "epoch": epoch, "job_id": jid})
+						}
 						activeBrainID = ""
 						send(map[string]any{
 							"type":    "brain.done",
@@ -381,9 +429,20 @@ func startTestStudioV2Server(t *testing.T, faults protocolTestFaults) *httptest.
 					survived := activeBrainID != ""
 					oldEpoch := epoch
 					epoch++
-					send(map[string]any{"type": "output_audio.cleared", "epoch": epoch, "turn_id": cue - 1})
+					clearCue := cue - 1
+					if faults.wrongClearCue999999 && isBargeIn {
+						clearCue = 999999
+					}
+					send(map[string]any{"type": "output_audio.cleared", "epoch": epoch, "turn_id": clearCue})
+					if !isBargeIn {
+						continue
+					}
 					dMs := ev["barge_in_detected_ms"]
 					sMs := ev["local_audio_stopped_ms"]
+					if faults.unrelatedTapTimes12 {
+						dMs = 1
+						sMs = 2
+					}
 					if !survived {
 						bargeInCount++
 						if faults.reversedBargeInTimestamps && bargeInCount == 1 {
@@ -432,7 +491,13 @@ func startTestStudioV2Server(t *testing.T, faults protocolTestFaults) *httptest.
 						summaryText := "Verifiquei o repositório e está tudo organizado e limpo."
 						send(map[string]any{"type": "voice.mouth.reply", "epoch": epoch, "job_id": jid, "text": summaryText})
 						emitMetrics(jid, nil, true)
-						emitTTS(summaryText, 180)
+						if faults.clearedEpochSummaryPCM {
+							epoch = oldEpoch
+						}
+						emitTTS(summaryText, nil)
+						if faults.clearedEpochSummaryPCM {
+							epoch = oldEpoch + 1
+						}
 					}
 				}
 
@@ -441,6 +506,11 @@ func startTestStudioV2Server(t *testing.T, faults protocolTestFaults) *httptest.
 				cid, _ := ev["candidate_id"].(string)
 				txt, _ := ev["text"].(string)
 				if !faults.acceptDuplicateUtterance && acceptedUtts[uttID] {
+					if faults.replayAdvancesEpochSilence {
+						epoch++
+						send(map[string]any{"type": "output_audio.cleared", "epoch": epoch, "turn_id": cue - 1})
+						send(map[string]any{"type": "voice.mouth.silence", "epoch": epoch})
+					}
 					continue
 				}
 				acceptedUtts[uttID] = true
@@ -519,7 +589,11 @@ func startTestStudioV2Server(t *testing.T, faults protocolTestFaults) *httptest.
 						emitTTS(wrongSummary, 250)
 						continue
 					}
-					emitMetrics(jid, 95, true)
+					admittedJob := jid
+					if faults.unrelatedAdmittedJobAndEmptySumm && strings.Contains(uttID, "deep-") {
+						admittedJob = "unrelated-job"
+					}
+					emitMetrics(admittedJob, 95, true)
 					ack := "Um instante, estou verificando os arquivos do repositório para você."
 					send(map[string]any{"type": "voice.mouth.ack", "epoch": epoch, "job_id": jid, "text": ack})
 					emitTTS(ack, 240)
@@ -529,13 +603,24 @@ func startTestStudioV2Server(t *testing.T, faults protocolTestFaults) *httptest.
 						toolCalls++
 						send(map[string]any{"type": "brain.tool", "job_id": jid, "name": "list_files", "status": "running"})
 						emitMetrics(jid, nil, false)
-						send(map[string]any{"type": "brain.tool", "job_id": jid, "name": "list_files", "status": "done"})
+						toolDoneStatus := "done"
+						if faults.failedBrainTool {
+							toolDoneStatus = "error"
+						}
+						send(map[string]any{"type": "brain.tool", "job_id": jid, "name": "list_files", "status": toolDoneStatus})
 						send(map[string]any{"type": "brain.done", "job_id": jid, "status": "completed", "content": "Checked repo."})
 						summaries++
 						sumText := "Concluí a verificação do repositório e todos os módulos estão consistentes."
+						if faults.unrelatedAdmittedJobAndEmptySumm {
+							sumText = ""
+						}
 						send(map[string]any{"type": "voice.mouth.reply", "epoch": epoch, "job_id": jid, "text": sumText})
 						emitMetrics(jid, nil, false)
-						emitTTS(sumText, 210)
+						var sumTTFA any = nil
+						if faults.duplicateNumericTTFA {
+							sumTTFA = 210
+						}
+						emitTTS(sumText, sumTTFA)
 					}
 				} else {
 					if faults.silentGV1Prompts && strings.HasPrefix(uttID, "gv1-") && !strings.HasPrefix(uttID, "gv1-001") {
@@ -549,7 +634,7 @@ func startTestStudioV2Server(t *testing.T, faults protocolTestFaults) *httptest.
 						emitMetrics(nil, nil, activeBrainID != "")
 						emitTTS(s1, 200)
 						time.Sleep(350 * time.Millisecond) // > 250ms settle gap!
-						emitTTS(s2, 200)
+						emitTTS(s2, nil)
 						continue
 					}
 
@@ -557,9 +642,21 @@ func startTestStudioV2Server(t *testing.T, faults protocolTestFaults) *httptest.
 					if faults.leakShorthandInGV1 && strings.HasPrefix(uttID, "gv1-001") {
 						spoken = "Blz, posso ajudar vc agora com CPF 123.456.789-00."
 					}
+					if faults.gv1ExtraPostWaitSentence && strings.HasPrefix(uttID, "gv1-031") {
+						extra := "Outra frase depois de pedir para aguardar."
+						send(map[string]any{"type": "voice.mouth.reply", "epoch": epoch, "job_id": nil, "text": spoken + " " + extra})
+						emitMetrics(nil, nil, activeBrainID != "")
+						emitTTS(spoken, 220)
+						emitTTS(extra, nil)
+						continue
+					}
 					send(map[string]any{"type": "voice.mouth.reply", "epoch": epoch, "job_id": nil, "text": spoken})
 					emitMetrics(nil, nil, activeBrainID != "")
-					emitTTS(spoken, 220)
+					if faults.partialFirstReply && strings.HasPrefix(uttID, "gv1-001") {
+						emitTTS("Perfeito.", 220)
+					} else {
+						emitTTS(spoken, 220)
+					}
 					if faults.eofDuringSettle && strings.HasPrefix(uttID, "gv1-001") {
 						_ = ws.Close()
 						return
@@ -582,6 +679,7 @@ func testRunnerConfig(t *testing.T, wsURL, corpusPath, corpusSHA string) RunnerC
 	t.Helper()
 	return RunnerConfig{
 		WSURL:             wsURL,
+		SigningKeyEnv:     "VOICE_GATE_TEST_SIGNING_KEY",
 		CorpusPath:        corpusPath,
 		ExpectedCorpusSHA: corpusSHA,
 		AlexGitSHA:        testValidGitSHA,
@@ -656,8 +754,8 @@ func TestRunnerFullProtocolPassPathWith20x6Matrix(t *testing.T) {
 	if !receipt.Suites.GV4.Passed || !receipt.Suites.GV4.PostMuteMicRecoveryVerified || !receipt.Suites.GV4.WordBoundaryVADVerified {
 		t.Fatalf("unexpected G-V4 result: %+v", receipt.Suites.GV4)
 	}
-	if err := VerifyReceipt(signed); err != nil {
-		t.Fatalf("VerifyReceipt failed: %v", err)
+	if err := VerifyReceiptWithKey(signed, []byte(testSigningKey)); err != nil {
+		t.Fatalf("VerifyReceiptWithKey failed: %v", err)
 	}
 }
 
@@ -688,8 +786,8 @@ func TestRunnerGV2PassesWithRealisticBurstyLeadingSilenceTTS(t *testing.T) {
 	if receipt.LatencyMs.BargeInStopMs.MaxMs <= 0 {
 		t.Fatalf("expected non-zero observed wall-clock barge_in_stop_ms, got %+v", receipt.LatencyMs.BargeInStopMs)
 	}
-	if err := VerifyReceipt(signed); err != nil {
-		t.Fatalf("VerifyReceipt failed: %v", err)
+	if err := VerifyReceiptWithKey(signed, []byte(testSigningKey)); err != nil {
+		t.Fatalf("VerifyReceiptWithKey failed: %v", err)
 	}
 }
 
@@ -730,6 +828,16 @@ func TestRunnerGV2Allow19Of20MeasuredMissAndFail18Of20(t *testing.T) {
 			t.Fatalf("expected pt-BR/0dB cell 18/20 fail, got %+v", cell)
 		}
 	})
+}
+
+func expectSuiteFail(suite string) func(t *testing.T, r *Receipt, _ []byte, err error) {
+	return func(t *testing.T, r *Receipt, _ []byte, err error) {
+		t.Helper()
+		passed := map[string]bool{"G-V1": r.Suites.GV1.Passed, "G-V2": r.Suites.GV2.Passed, "G-V3": r.Suites.GV3.Passed, "G-V4": r.Suites.GV4.Passed}[suite]
+		if err == nil || r.OverallPass || passed {
+			t.Fatalf("expected %s failure, got err=%v overall=%v suites=%+v", suite, err, r.OverallPass, r.Suites)
+		}
+	}
 }
 
 func TestRunnerAdversarialBypassesAllFailClosed(t *testing.T) {
@@ -802,7 +910,7 @@ func TestRunnerAdversarialBypassesAllFailClosed(t *testing.T) {
 		}
 	})
 
-	// Table of adversarial fault injections reproducing every bypass Astra 6.3 found!
+	// Table of adversarial fault injections reproducing Round 1 & Round 2 bypasses.
 	faultCases := []struct {
 		name   string
 		faults protocolTestFaults
@@ -812,38 +920,21 @@ func TestRunnerAdversarialBypassesAllFailClosed(t *testing.T) {
 			name:   "gv1_shorthand_leak_and_pii_redacted",
 			faults: protocolTestFaults{leakShorthandInGV1: true},
 			check: func(t *testing.T, r *Receipt, signed []byte, err error) {
-				if err == nil || r.OverallPass || r.Suites.GV1.Passed || r.Suites.GV1.LiveViolationCounts.WhatsAppShorthand == 0 {
-					t.Fatalf("expected G-V1 shorthand failure, got err=%v gv1=%+v", err, r.Suites.GV1)
-				}
-				if strings.Contains(string(signed), "123.456.789-00") {
-					t.Fatalf("spoken PII leaked into receipt: %s", string(signed))
+				expectSuiteFail("G-V1")(t, r, signed, err)
+				if r.Suites.GV1.LiveViolationCounts.WhatsAppShorthand == 0 || strings.Contains(string(signed), "123.456.789-00") {
+					t.Fatalf("expected shorthand count>0 & PII redacted, got gv1=%+v", r.Suites.GV1)
 				}
 			},
 		},
-		{
-			name:   "gv1_63_silent_prompts_fails",
-			faults: protocolTestFaults{silentGV1Prompts: true},
-			check: func(t *testing.T, r *Receipt, _ []byte, err error) {
-				if err == nil || r.OverallPass || r.Suites.GV1.Passed {
-					t.Fatalf("expected G-V1 failure when prompts are silent, got err=%v gv1=%+v", err, r.Suites.GV1)
-				}
-			},
-		},
-		{
-			name:   "gv1_empty_spoken_text_dispatch_fails",
-			faults: protocolTestFaults{emptySpokenTextInGV1: true},
-			check: func(t *testing.T, r *Receipt, _ []byte, err error) {
-				if err == nil || r.OverallPass || r.Suites.GV1.Passed {
-					t.Fatalf("expected G-V1 failure on empty spoken_text dispatch, got err=%v gv1=%+v", err, r.Suites.GV1)
-				}
-			},
-		},
+		{name: "gv1_63_silent_prompts_fails", faults: protocolTestFaults{silentGV1Prompts: true}, check: expectSuiteFail("G-V1")},
+		{name: "gv1_empty_spoken_text_dispatch_fails", faults: protocolTestFaults{emptySpokenTextInGV1: true}, check: expectSuiteFail("G-V1")},
 		{
 			name:   "gv1_multi_sentence_delayed_second_cue_caught",
 			faults: protocolTestFaults{multiSentenceSecondLeak: true},
 			check: func(t *testing.T, r *Receipt, _ []byte, err error) {
-				if err == nil || r.OverallPass || r.Suites.GV1.Passed || r.Suites.GV1.LiveViolationCounts.WhatsAppShorthand == 0 {
-					t.Fatalf("expected runner to wait for 2nd sentence after >250ms gap and catch shorthand, got err=%v gv1=%+v", err, r.Suites.GV1)
+				expectSuiteFail("G-V1")(t, r, nil, err)
+				if r.Suites.GV1.LiveViolationCounts.WhatsAppShorthand == 0 {
+					t.Fatalf("expected 2nd-sentence shorthand caught, got gv1=%+v", r.Suites.GV1)
 				}
 			},
 		},
@@ -865,173 +956,50 @@ func TestRunnerAdversarialBypassesAllFailClosed(t *testing.T) {
 				}
 			},
 		},
-		{
-			name:   "gv2_reversed_barge_in_timestamps_rejected",
-			faults: protocolTestFaults{reversedBargeInTimestamps: true},
-			check: func(t *testing.T, r *Receipt, _ []byte, err error) {
-				if err == nil || r.OverallPass || r.Suites.GV2.Passed {
-					t.Fatalf("expected reversed timestamps to fail G-V2, got err=%v gv2=%+v", err, r.Suites.GV2)
-				}
-				if r.Suites.GV2.NearEndCells["pt-BR/0dB"].IntegrityFailures == 0 {
-					t.Fatalf("expected integrity failure on reversed timestamps, got %+v", r.Suites.GV2.NearEndCells["pt-BR/0dB"])
-				}
-			},
-		},
-		{
-			name:   "gv2_stale_audio_after_barge_in_rejected",
-			faults: protocolTestFaults{staleAudioAfterBargeIn: true},
-			check: func(t *testing.T, r *Receipt, _ []byte, err error) {
-				if err == nil || r.OverallPass || r.Suites.GV2.Passed {
-					t.Fatalf("expected stale audio after barge-in to fail G-V2, got err=%v gv2=%+v", err, r.Suites.GV2)
-				}
-			},
-		},
-		{
-			name:   "gv2_asr_failed_on_active_speech_fails",
-			faults: protocolTestFaults{asrFailedOnSpeech: true},
-			check: func(t *testing.T, r *Receipt, _ []byte, err error) {
-				if err == nil || r.OverallPass || r.Suites.GV2.Passed || r.Suites.GV2.PositiveMicSpeechVerified {
-					t.Fatalf("expected asr_failed to fail G-V2 mic check, got err=%v gv2=%+v", err, r.Suites.GV2)
-				}
-			},
-		},
-		{
-			name:   "gv2_silent_brain_survival_fails",
-			faults: protocolTestFaults{silentBrainSurvival: true},
-			check: func(t *testing.T, r *Receipt, _ []byte, err error) {
-				if err == nil || r.OverallPass || r.Suites.GV2.Passed || r.Suites.GV2.DelegatedBrainSurvivedOnBargeIn {
-					t.Fatalf("expected silent brain survival to fail G-V2, got err=%v gv2=%+v", err, r.Suites.GV2)
-				}
-			},
-		},
-		{
-			name:   "gv2_brain_survive_not_delegated_fails_fast",
-			faults: protocolTestFaults{brainSurviveNotDelegated: true},
-			check: func(t *testing.T, r *Receipt, _ []byte, err error) {
-				if err == nil || r.OverallPass || r.Suites.GV2.Passed || r.Suites.GV2.DelegatedBrainSurvivedOnBargeIn {
-					t.Fatalf("expected non-delegated brain survival to fail G-V2, got err=%v gv2=%+v", err, r.Suites.GV2)
-				}
-				found := false
-				for _, f := range r.Suites.GV2.Failures {
-					if strings.Contains(f, "brain_survive_not_delegated") {
-						found = true
-						break
-					}
-				}
-				if !found {
-					t.Fatalf("expected brain_survive_not_delegated failure diagnostic, got %+v", r.Suites.GV2.Failures)
-				}
-			},
-		},
-		{
-			name:   "gv2_premature_empty_id_stop_work_cancel_fails",
-			faults: protocolTestFaults{prematureEmptyStopWorkCancel: true},
-			check: func(t *testing.T, r *Receipt, _ []byte, err error) {
-				if err == nil || r.OverallPass || r.Suites.GV2.Passed || r.Suites.GV2.DelegatedBrainCancelledOnStopWork {
-					t.Fatalf("expected premature empty-ID cancel to fail G-V2, got err=%v gv2=%+v", err, r.Suites.GV2)
-				}
-			},
-		},
-		{
-			name:   "gv3_missing_turn_metrics_fields_fails",
-			faults: protocolTestFaults{omitTurnMetricsFields: true},
-			check: func(t *testing.T, r *Receipt, _ []byte, err error) {
-				if err == nil || r.OverallPass || r.Suites.GV3.Passed {
-					t.Fatalf("expected omitted turn_metrics fields to fail G-V3, got err=%v gv3=%+v", err, r.Suites.GV3)
-				}
-			},
-		},
-		{
-			name:   "gv3_failed_deep_job_and_mismatched_reply_fails",
-			faults: protocolTestFaults{deepJobFailedAndMismatched: true},
-			check: func(t *testing.T, r *Receipt, _ []byte, err error) {
-				if err == nil || r.OverallPass || r.Suites.GV3.Passed {
-					t.Fatalf("expected failed deep job with 9000ms admission & wrong job reply to fail G-V3, got err=%v gv3=%+v", err, r.Suites.GV3)
-				}
-			},
-		},
-		{
-			name:   "gv3_duplicate_utterance_accepted_fails",
-			faults: protocolTestFaults{acceptDuplicateUtterance: true},
-			check: func(t *testing.T, r *Receipt, _ []byte, err error) {
-				if err == nil || r.OverallPass || r.Suites.GV3.Passed || r.Suites.GV3.DuplicateUtteranceRejected {
-					t.Fatalf("expected accepted duplicate utterance to fail G-V3, got err=%v gv3=%+v", err, r.Suites.GV3)
-				}
-			},
-		},
-		{
-			name:   "gv3_stale_superseded_summary_fails",
-			faults: protocolTestFaults{emitStaleSupersededSummary: true},
-			check: func(t *testing.T, r *Receipt, _ []byte, err error) {
-				if err == nil || r.OverallPass || r.Suites.GV3.Passed || r.Suites.GV3.SupersessionVerified {
-					t.Fatalf("expected stale superseded summary to fail G-V3, got err=%v gv3=%+v", err, r.Suites.GV3)
-				}
-			},
-		},
-		{
-			name:   "gv4_single_frame_across_dispatches_fails",
-			faults: protocolTestFaults{singleFrameAcrossDispatches: true},
-			check: func(t *testing.T, r *Receipt, _ []byte, err error) {
-				if err == nil || r.OverallPass || r.Suites.GV4.Passed {
-					t.Fatalf("expected missing PCM on subsequent cues to fail G-V4, got err=%v gv4=%+v", err, r.Suites.GV4)
-				}
-			},
-		},
-		{
-			name:   "gv4_truncated_marked_done_fails",
-			faults: protocolTestFaults{truncatedMarkedDone: true},
-			check: func(t *testing.T, r *Receipt, _ []byte, err error) {
-				if err == nil || r.OverallPass || r.Suites.GV4.Passed || r.Suites.GV4.TruncatedMarkedCompleted == 0 {
-					t.Fatalf("expected truncated turn marked done to fail G-V4, got err=%v gv4=%+v", err, r.Suites.GV4)
-				}
-			},
-		},
-		{
-			name:   "gv4_seq_gap_in_audio_delta_fails",
-			faults: protocolTestFaults{seqGapInAudioDelta: true},
-			check: func(t *testing.T, r *Receipt, _ []byte, err error) {
-				if err == nil || r.OverallPass || r.Suites.GV4.Passed {
-					t.Fatalf("expected audio_delta seq gap to fail G-V4, got err=%v gv4=%+v", err, r.Suites.GV4)
-				}
-			},
-		},
-		{
-			name:   "gv4_unaligned_pcm16_bytes_fails",
-			faults: protocolTestFaults{unalignedPCMBytes: true},
-			check: func(t *testing.T, r *Receipt, _ []byte, err error) {
-				if err == nil || r.OverallPass || r.Suites.GV4.Passed {
-					t.Fatalf("expected unaligned PCM16 bytes to fail G-V4, got err=%v gv4=%+v", err, r.Suites.GV4)
-				}
-			},
-		},
-		{
-			name:   "gv4_non_monotonic_mute_ts_fails",
-			faults: protocolTestFaults{nonMonotonicMuteTs: true},
-			check: func(t *testing.T, r *Receipt, _ []byte, err error) {
-				if err == nil || r.OverallPass || r.Suites.GV4.Passed || r.Suites.GV4.MuteUnmuteDeadlocks == 0 {
-					t.Fatalf("expected non-monotonic mute ts_ms to fail G-V4, got err=%v gv4=%+v", err, r.Suites.GV4)
-				}
-			},
-		},
-		{
-			name:   "gv4_silent_post_mute_recovery_fails",
-			faults: protocolTestFaults{silentPostMuteRecovery: true},
-			check: func(t *testing.T, r *Receipt, _ []byte, err error) {
-				if err == nil || r.OverallPass || r.Suites.GV4.Passed || r.Suites.GV4.PostMuteMicRecoveryVerified {
-					t.Fatalf("expected silent post-mute recovery to fail G-V4, got err=%v gv4=%+v", err, r.Suites.GV4)
-				}
-			},
-		},
-		{
-			name:   "gv4_mid_word_vad_fragmentation_fails",
-			faults: protocolTestFaults{midWordVADFragmentation: true},
-			check: func(t *testing.T, r *Receipt, _ []byte, err error) {
-				if err == nil || r.OverallPass || r.Suites.GV4.Passed || r.Suites.GV4.WordBoundaryVADVerified {
-					t.Fatalf("expected mid-word VAD fragmentation to fail G-V4, got err=%v gv4=%+v", err, r.Suites.GV4)
-				}
-			},
-		},
+		{name: "gv2_reversed_barge_in_timestamps_rejected", faults: protocolTestFaults{reversedBargeInTimestamps: true}, check: expectSuiteFail("G-V2")},
+		{name: "gv2_stale_audio_after_barge_in_rejected", faults: protocolTestFaults{staleAudioAfterBargeIn: true}, check: expectSuiteFail("G-V2")},
+		{name: "gv2_asr_failed_on_active_speech_fails", faults: protocolTestFaults{asrFailedOnSpeech: true}, check: expectSuiteFail("G-V2")},
+		{name: "gv2_silent_brain_survival_fails", faults: protocolTestFaults{silentBrainSurvival: true}, check: expectSuiteFail("G-V2")},
+		{name: "gv2_brain_survive_not_delegated_fails_fast", faults: protocolTestFaults{brainSurviveNotDelegated: true}, check: expectSuiteFail("G-V2")},
+		{name: "gv2_premature_empty_id_stop_work_cancel_fails", faults: protocolTestFaults{prematureEmptyStopWorkCancel: true}, check: expectSuiteFail("G-V2")},
+		{name: "gv3_missing_turn_metrics_fields_fails", faults: protocolTestFaults{omitTurnMetricsFields: true}, check: expectSuiteFail("G-V3")},
+		{name: "gv3_failed_deep_job_and_mismatched_reply_fails", faults: protocolTestFaults{deepJobFailedAndMismatched: true}, check: expectSuiteFail("G-V3")},
+		{name: "gv3_duplicate_utterance_accepted_fails", faults: protocolTestFaults{acceptDuplicateUtterance: true}, check: expectSuiteFail("G-V3")},
+		{name: "gv3_stale_superseded_summary_fails", faults: protocolTestFaults{emitStaleSupersededSummary: true}, check: expectSuiteFail("G-V3")},
+		{name: "gv4_single_frame_across_dispatches_fails", faults: protocolTestFaults{singleFrameAcrossDispatches: true}, check: expectSuiteFail("G-V4")},
+		{name: "gv4_truncated_marked_done_fails", faults: protocolTestFaults{truncatedMarkedDone: true}, check: expectSuiteFail("G-V4")},
+		{name: "gv4_seq_gap_in_audio_delta_fails", faults: protocolTestFaults{seqGapInAudioDelta: true}, check: expectSuiteFail("G-V4")},
+		{name: "gv4_unaligned_pcm16_bytes_fails", faults: protocolTestFaults{unalignedPCMBytes: true}, check: expectSuiteFail("G-V4")},
+		{name: "gv4_non_monotonic_mute_ts_fails", faults: protocolTestFaults{nonMonotonicMuteTs: true}, check: expectSuiteFail("G-V4")},
+		{name: "gv4_silent_post_mute_recovery_fails", faults: protocolTestFaults{silentPostMuteRecovery: true}, check: expectSuiteFail("G-V4")},
+		{name: "gv4_mid_word_vad_fragmentation_fails", faults: protocolTestFaults{midWordVADFragmentation: true}, check: expectSuiteFail("G-V4")},
+		// Astra Round 2 bypass regressions:
+		{name: "r2_silent_3s_echo_buffer_fails", faults: protocolTestFaults{silent3sEchoBuffer: true}, check: expectSuiteFail("G-V2")},
+		{name: "r2_transcript_during_echo_buffering_fails", faults: protocolTestFaults{transcriptDuringBuffering: true}, check: expectSuiteFail("G-V2")},
+		{name: "r2_wrong_clear_cue_999999_fails", faults: protocolTestFaults{wrongClearCue999999: true}, check: expectSuiteFail("G-V2")},
+		{name: "r2_unrelated_tap_times_1_2_fails", faults: protocolTestFaults{unrelatedTapTimes12: true}, check: expectSuiteFail("G-V2")},
+		{name: "r2_one_sample_epochless_transcript_fails", faults: protocolTestFaults{oneSampleEpochlessTranscript: true}, check: expectSuiteFail("G-V2")},
+		{name: "r2_second_brain_started_job_swap_fails", faults: protocolTestFaults{secondBrainStartedSwap: true}, check: expectSuiteFail("G-V2")},
+		{name: "r2_cleared_epoch_summary_pcm_fails", faults: protocolTestFaults{clearedEpochSummaryPCM: true}, check: expectSuiteFail("G-V2")},
+		{name: "r2_partial_first_reply_fails", faults: protocolTestFaults{partialFirstReply: true}, check: expectSuiteFail("G-V1")},
+		{name: "r2_duplicate_numeric_ttfa_fails", faults: protocolTestFaults{duplicateNumericTTFA: true}, check: expectSuiteFail("G-V3")},
+		{name: "r2_failed_brain_tool_fails", faults: protocolTestFaults{failedBrainTool: true}, check: expectSuiteFail("G-V3")},
+		{name: "r2_unrelated_admitted_job_and_empty_summary_fails", faults: protocolTestFaults{unrelatedAdmittedJobAndEmptySumm: true}, check: expectSuiteFail("G-V3")},
+		{name: "r2_replay_epoch_advance_silence_fails", faults: protocolTestFaults{replayAdvancesEpochSilence: true}, check: expectSuiteFail("G-V3")},
+		{name: "r2_omitted_turn_start_fails", faults: protocolTestFaults{omitTurnStart: true}, check: expectSuiteFail("G-V4")},
+		{name: "r2_two_sample_pcm_fails", faults: protocolTestFaults{twoSamplePCM: true}, check: expectSuiteFail("G-V4")},
 	}
+
+	t.Run("r2_gv1_mt_031_extra_post_wait_sentence_fails", func(t *testing.T) {
+		corpusPath, sha, isPinned := getCorpusForTest(t)
+		if !isPinned {
+			t.Skip("pinned Eugenia corpus required for gv1-mt-031 post-wait silence test")
+		}
+		srv := startTestStudioV2Server(t, protocolTestFaults{gv1ExtraPostWaitSentence: true})
+		defer srv.Close()
+		receipt, _, err := Run(context.Background(), testRunnerConfig(t, "ws"+strings.TrimPrefix(srv.URL, "http")+"/v1/live", corpusPath, sha))
+		expectSuiteFail("G-V1")(t, receipt, nil, err)
+	})
 
 	for _, tc := range faultCases {
 		tc := tc

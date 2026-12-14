@@ -1,6 +1,7 @@
 package voicegate
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"strings"
@@ -44,20 +45,21 @@ func TestComputeHistogram(t *testing.T) {
 }
 
 func validTestReceipt() *Receipt {
+	cells := make(map[string]BargeInCellResult, len(requiredGV2Cells))
+	for _, key := range requiredGV2Cells {
+		cells[key] = BargeInCellResult{Locale: strings.Split(key, "/")[0], PassedUnder300: 20, Measured: 20, Total: 20, Ratio: "20/20", P50StopMs: 25, P95StopMs: 60, MaxStopMs: 80, Passed: true}
+	}
 	return &Receipt{
-		GeneratedAtUTC:      "2026-12-14T20:00:00Z",
-		AlexGitSHA:          "a6779ac3b768b14baf296b809be38450b821c06e",
-		CorpusSHA256:        ExpectedCorpusSHA256,
-		ModelID:             "Qwen/Qwen4-35B-A3B",
+		GeneratedAtUTC: "2026-12-14T20:00:00Z", AlexGitSHA: "a6779ac3b768b14baf296b809be38450b821c06e",
+		CorpusSHA256: ExpectedCorpusSHA256, ModelID: "Qwen/Qwen4-35B-A3B", LiveExecution: true,
 		TTSEndpointRedacted: RedactEndpoint("http://127.0.0.1:8000/v1/audio/speech"),
 		STTEndpointRedacted: RedactEndpoint("http://127.0.0.1:8001/v1/audio/transcriptions"),
 		WSEndpointRedacted:  RedactEndpoint("ws://127.0.0.1:7700/v1/live"),
-		LiveExecution:       true,
 		Suites: SuitesSummary{
-			GV1: GV1SuiteResult{Executed: true, Passed: true},
-			GV2: GV2SuiteResult{Executed: true, Passed: true, NearEndCells: map[string]BargeInCellResult{}},
-			GV3: GV3SuiteResult{Executed: true, Passed: true},
-			GV4: GV4SuiteResult{Executed: true, Passed: true},
+			GV1: GV1SuiteResult{Executed: true, Passed: true, CorpusSHA256Verified: true, OfflineGuardPassed: true, OfflineNegativesRatio: "40/40", OfflinePositivesRatio: "40/40", LivePromptsTarget: 64, LivePromptsExecuted: 64, TTSDispatchesInspected: 64},
+			GV2: GV2SuiteResult{Executed: true, Passed: true, EchoOnlyTotal: 20, EchoOnlyRatio: "0/20", PositiveMicSpeechVerified: true, NearEndCells: cells, DelegatedBrainSurvivedOnBargeIn: true, DelegatedBrainCancelledOnStopWork: true},
+			GV3: GV3SuiteResult{Executed: true, Passed: true, SmallTalkTurns: 6, SmallTalkWarmP95TTFAMs: 210, DeepToolTurns: 2, DeepToolBrainAdmittedCount: 2, DeepToolAckMaxTTFAMs: 240, DeepToolSummariesExactOne: 2, SupersessionVerified: true, DuplicateUtteranceRejected: true},
+			GV4: GV4SuiteResult{Executed: true, Passed: true, NegotiatedSampleRateHz: SampleRateHz, TotalAudioFramesVerified: 120, TTSDispatchCount: 10, TTSCompleteCount: 10, MuteUnmuteCycles: 6, PostMuteMicRecoveryVerified: true, WordBoundaryVADVerified: true},
 		},
 	}
 }
@@ -88,8 +90,32 @@ func TestSignAndVerifyReceiptTamperUnknownFieldsAndHMAC(t *testing.T) {
 
 	// Add an unknown/extra JSON field -> VerifyReceipt MUST fail (DisallowUnknownFields).
 	withExtra := strings.Replace(string(signed), `"overall_pass": true,`, `"overall_pass": true, "injected_field": "evil",`, 1)
-	if err := VerifyReceipt([]byte(withExtra)); err == nil {
-		t.Fatal("expected VerifyReceipt to reject unknown/extra JSON field")
+	if err := VerifyReceiptWithKey([]byte(withExtra), key); err == nil {
+		t.Fatal("expected VerifyReceiptWithKey to reject unknown/extra JSON field")
+	}
+
+	// Duplicate JSON key (Astra R2 repro) -> VerifyReceiptWithKey MUST fail!
+	dupKey := bytes.Replace(signed, []byte("{"), []byte(`{"overall_pass":false,`), 1)
+	if err := VerifyReceiptWithKey(dupKey, key); err == nil {
+		t.Fatal("expected VerifyReceiptWithKey to reject duplicate overall_pass JSON key")
+	}
+
+	// Unkeyed VerifyReceipt MUST refuse to certify an overall_pass=true receipt without HMAC key.
+	if err := VerifyReceipt(signed); err == nil {
+		t.Fatal("expected unkeyed VerifyReceipt to reject overall_pass=true without HMAC key")
+	}
+
+	// Unkeyed SignReceipt emits receipt_authenticated=false and overall_pass=false.
+	unkeyed := validTestReceipt()
+	unkeyedBytes, err := SignReceipt(unkeyed)
+	if err != nil {
+		t.Fatalf("unkeyed SignReceipt failed: %v", err)
+	}
+	if unkeyed.OverallPass || unkeyed.ReceiptAuthenticated || unkeyed.Suites.GV5.Passed {
+		t.Fatalf("unkeyed receipt must not pass overall: overall=%v auth=%v gv5=%+v", unkeyed.OverallPass, unkeyed.ReceiptAuthenticated, unkeyed.Suites.GV5)
+	}
+	if err := VerifyReceipt(unkeyedBytes); err != nil {
+		t.Fatalf("unkeyed honest failing receipt must still verify: %v", err)
 	}
 
 	// WriteReceiptFile atomic write round-trip.
@@ -162,6 +188,37 @@ func TestSignReceiptProvenancePreservesGV5FailureAndRedactsLeaks(t *testing.T) {
 			if strings.Contains(text, leak) {
 				t.Fatalf("signed receipt leaked sensitive substring %q in:\n%s", leak, text)
 			}
+		}
+	})
+
+	t.Run("rejects_email_in_model_id_and_zero_evidence_passing_receipt", func(t *testing.T) {
+		key := []byte("review-example-key")
+		r := validTestReceipt()
+		r.ModelID = "person@example.invalid"
+		signed, err := SignReceiptWithKey(r, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.OverallPass || r.Suites.GV5.Passed {
+			t.Fatalf("email in model_id must fail G-V5/overall_pass: %+v", r.Suites.GV5)
+		}
+		if bytes.Contains(signed, []byte("person@example.invalid")) {
+			t.Fatalf("email in model_id survived serialization:\n%s", string(signed))
+		}
+
+		// Zero-evidence receipt claiming passed=true on all suites MUST be rejected!
+		zeroEv := validTestReceipt()
+		zeroEv.Suites = SuitesSummary{
+			GV1: GV1SuiteResult{Executed: true, Passed: true},
+			GV2: GV2SuiteResult{Executed: true, Passed: true, NearEndCells: map[string]BargeInCellResult{}},
+			GV3: GV3SuiteResult{Executed: true, Passed: true},
+			GV4: GV4SuiteResult{Executed: true, Passed: true},
+		}
+		if _, err := SignReceiptWithKey(zeroEv, key); err != nil {
+			t.Fatal(err)
+		}
+		if zeroEv.OverallPass || zeroEv.Suites.GV1.Passed || zeroEv.Suites.GV2.Passed || zeroEv.Suites.GV3.Passed || zeroEv.Suites.GV4.Passed {
+			t.Fatalf("zero-evidence receipt must fail all suite flags & overall_pass: %+v", zeroEv.Suites)
 		}
 	})
 }

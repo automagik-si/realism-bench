@@ -201,11 +201,12 @@ type Receipt struct {
 	WSEndpointRedacted  string         `json:"ws_endpoint_redacted"`
 	LiveExecution       bool           `json:"live_execution"`
 	Blocker             string         `json:"blocker,omitempty"`
-	Suites              SuitesSummary  `json:"suites"`
-	LatencyMs           LatencySummary `json:"latency_ms"`
-	OverallPass         bool           `json:"overall_pass"`
-	ReceiptSHA256       string         `json:"receipt_sha256"`
-	ReceiptHMACSHA256   string         `json:"receipt_hmac_sha256,omitempty"`
+	Suites               SuitesSummary  `json:"suites"`
+	LatencyMs            LatencySummary `json:"latency_ms"`
+	ReceiptAuthenticated bool           `json:"receipt_authenticated"`
+	OverallPass          bool           `json:"overall_pass"`
+	ReceiptSHA256        string         `json:"receipt_sha256"`
+	ReceiptHMACSHA256    string         `json:"receipt_hmac_sha256,omitempty"`
 }
 
 var (
@@ -216,6 +217,7 @@ var (
 		"/v1/audio/transcriptions": true,
 		"/v1/chat/completions":     true,
 	}
+	reAllowedModelID  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}(?:/[A-Za-z0-9][A-Za-z0-9._-]{0,63})?$`)
 	reHex40           = regexp.MustCompile(`^[0-9a-fA-F]{40}$`)
 	reHex64           = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
 	reSafeRedactIP    = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b`)
@@ -283,22 +285,17 @@ func IsValidGitSHA40(sha string) bool {
 	return !allSame
 }
 
-// IsValidModelID validates that modelID is a non-trivial model identifier.
+// IsValidModelID strictly allowlists safe model identifiers (rejecting emails, URLs, paths, IPs, and PII).
 func IsValidModelID(modelID string) bool {
 	s := strings.TrimSpace(modelID)
-	if len(s) < 3 || len(s) > 128 {
+	if len(s) < 3 || len(s) > 128 || strings.Contains(s, "..") || net.ParseIP(s) != nil {
 		return false
 	}
 	switch strings.ToLower(s) {
-	case "unknown", "unconfigured", "none", "null", "n/a", "placeholder":
+	case "unknown", "unconfigured", "none", "null", "n/a", "placeholder", "redacted-invalid-model-id":
 		return false
 	}
-	for _, r := range s {
-		if r <= 0x20 || r > 0x7e {
-			return false
-		}
-	}
-	return true
+	return reAllowedModelID.MatchString(s)
 }
 
 // IsValidRedactedEndpoint verifies a redacted endpoint is configured (not unconfigured/invalid)
@@ -438,6 +435,110 @@ func validateReceiptProvenance(r *Receipt) []string {
 	return errs
 }
 
+var requiredGV2Cells = []string{"pt-BR/0dB", "pt-BR/-3dB", "pt-BR/+6dB", "en/0dB", "en/-3dB", "en/+6dB"}
+
+func gv1EvidenceOK(g GV1SuiteResult) bool {
+	return g.Executed && g.CorpusSHA256Verified && g.OfflineGuardPassed &&
+		g.LivePromptsTarget >= 64 && g.LivePromptsExecuted == g.LivePromptsTarget &&
+		g.TTSDispatchesInspected >= g.LivePromptsExecuted && g.LiveViolationCounts.Total == 0 && len(g.Failures) == 0
+}
+
+func gv2EvidenceOK(g GV2SuiteResult) bool {
+	if !g.Executed || g.EchoOnlyTotal < MinEchoControlTrials || g.EchoOnlyFalseTriggers != 0 ||
+		g.EchoOnlyRatio != fmt.Sprintf("0/%d", g.EchoOnlyTotal) || !g.PositiveMicSpeechVerified ||
+		len(g.NearEndCells) != len(requiredGV2Cells) || !g.DelegatedBrainSurvivedOnBargeIn ||
+		!g.DelegatedBrainCancelledOnStopWork || len(g.Failures) > 0 {
+		return false
+	}
+	for _, key := range requiredGV2Cells {
+		c, ok := g.NearEndCells[key]
+		minReq := int(math.Ceil(0.95 * float64(c.Total)))
+		if c.Total == 20 {
+			minReq = 19
+		}
+		if !ok || !c.Passed || c.Total < MinBargeInTrialsCell || c.Measured != c.Total || c.IntegrityFailures != 0 || c.PassedUnder300 < minReq {
+			return false
+		}
+	}
+	return true
+}
+
+func gv3EvidenceOK(g GV3SuiteResult) bool {
+	return g.Executed && g.SmallTalkTurns >= 6 && g.SmallTalkBrainCalls == 0 && g.SmallTalkWorkspaceTools == 0 &&
+		g.SmallTalkWarmP95TTFAMs > 0 && g.SmallTalkWarmP95TTFAMs <= MaxMouthTTFAMs &&
+		g.DeepToolTurns >= 2 && g.DeepToolBrainAdmittedCount == g.DeepToolTurns &&
+		g.DeepToolAckMaxTTFAMs > 0 && g.DeepToolAckMaxTTFAMs <= MaxMouthTTFAMs &&
+		g.DeepToolSummariesExactOne == g.DeepToolTurns && g.DeepToolLostOrDupOrStaleSummaries == 0 &&
+		g.SupersessionVerified && g.DuplicateUtteranceRejected && len(g.Failures) == 0
+}
+
+func gv4EvidenceOK(g GV4SuiteResult) bool {
+	return g.Executed && g.NegotiatedSampleRateHz == SampleRateHz && g.TotalAudioFramesVerified > 0 &&
+		g.TTSDispatchCount > 0 && g.TTSDispatchCount == g.TTSCompleteCount &&
+		g.SampleRateMismatches == 0 && g.TruncatedMarkedCompleted == 0 && g.MidWordVADClips == 0 &&
+		g.MuteUnmuteCycles >= 1 && g.MuteUnmuteDeadlocks == 0 &&
+		g.PostMuteMicRecoveryVerified && g.WordBoundaryVADVerified && len(g.Failures) == 0
+}
+
+func sanitizeEndpointField(raw string, schemes ...string) string {
+	if s := strings.TrimSpace(raw); s == "" {
+		return "unconfigured"
+	} else if s == "unconfigured" || s == "invalid-endpoint" || IsValidRedactedEndpoint(s, schemes...) {
+		return s
+	}
+	return RedactEndpoint(raw)
+}
+
+func rejectDuplicateJSONKeys(raw []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	var walk func() error
+	walk = func() error {
+		tok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		switch tok {
+		case json.Delim('{'):
+			seen := make(map[string]struct{})
+			for dec.More() {
+				kTok, err := dec.Token()
+				if err != nil {
+					return err
+				}
+				key, ok := kTok.(string)
+				if !ok {
+					return fmt.Errorf("non_string_json_key")
+				}
+				if _, dup := seen[key]; dup {
+					return fmt.Errorf("duplicate_json_key:%s", key)
+				}
+				seen[key] = struct{}{}
+				if err := walk(); err != nil {
+					return err
+				}
+			}
+			_, err := dec.Token()
+			return err
+		case json.Delim('['):
+			for dec.More() {
+				if err := walk(); err != nil {
+					return err
+				}
+			}
+			_, err := dec.Token()
+			return err
+		}
+		return nil
+	}
+	if err := walk(); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return fmt.Errorf("unexpected trailing token")
+	}
+	return nil
+}
+
 // SignReceipt computes the deterministic canonical payload digest (`receipt_sha256`), validates
 // provenance without overwriting pre-existing G-V5 failures, sanitizes all free-form fields,
 // computes `overall_pass`, and returns canonical pretty-printed JSON bytes.
@@ -447,6 +548,7 @@ func SignReceipt(r *Receipt) ([]byte, error) {
 
 // SignReceiptWithKey signs a receipt with canonical `receipt_sha256` and, when hmacKey is
 // non-empty, additionally binds an authenticated `receipt_hmac_sha256`.
+// Unkeyed receipts emit `receipt_authenticated=false` and can NEVER claim `overall_pass=true`.
 func SignReceiptWithKey(r *Receipt, hmacKey []byte) ([]byte, error) {
 	if r == nil {
 		return nil, fmt.Errorf("receipt is nil")
@@ -459,33 +561,67 @@ func SignReceiptWithKey(r *Receipt, hmacKey []byte) ([]byte, error) {
 	r.Suites.GV4.Failures = sanitizeFailureSlice(r.Suites.GV4.Failures)
 	r.Suites.GV5.Failures = sanitizeFailureSlice(r.Suites.GV5.Failures)
 
+	// Strictly allowlist serialized identifiers before marshaling so emails/URLs/PII never leak.
+	r.TTSEndpointRedacted = sanitizeEndpointField(r.TTSEndpointRedacted, "http", "https")
+	r.STTEndpointRedacted = sanitizeEndpointField(r.STTEndpointRedacted, "http", "https")
+	r.WSEndpointRedacted = sanitizeEndpointField(r.WSEndpointRedacted, "ws", "wss")
+	if !IsValidModelID(r.ModelID) {
+		appendUniqueFailure(&r.Suites.GV5.Failures, "invalid_model_id")
+		r.ModelID = "redacted-invalid-model-id"
+	} else {
+		r.ModelID = strings.TrimSpace(r.ModelID)
+	}
+	if !IsValidGitSHA40(r.AlexGitSHA) {
+		appendUniqueFailure(&r.Suites.GV5.Failures, "invalid_alex_git_sha:require_40_hex")
+		r.AlexGitSHA = "redacted-invalid-sha"
+	} else {
+		r.AlexGitSHA = strings.ToLower(strings.TrimSpace(r.AlexGitSHA))
+	}
+	if cs := strings.TrimSpace(r.CorpusSHA256); cs != "" && !reHex64.MatchString(cs) {
+		appendUniqueFailure(&r.Suites.GV5.Failures, "invalid_corpus_sha256")
+		r.CorpusSHA256 = "redacted-invalid-sha"
+	} else {
+		r.CorpusSHA256 = strings.ToLower(cs)
+	}
+
 	// Never overwrite a pre-existing explicit G-V5 failure state.
 	if r.Suites.GV5.Executed && !r.Suites.GV5.Passed && len(r.Suites.GV5.Failures) == 0 {
 		appendUniqueFailure(&r.Suites.GV5.Failures, "gv5_preexisting_failure")
 	}
 
-	// Enforce live_execution truthfulness: cannot be true unless G-V1..G-V4 all executed.
+	for _, chk := range []struct {
+		passed *bool
+		ok     bool
+		code   string
+	}{
+		{&r.Suites.GV1.Passed, gv1EvidenceOK(r.Suites.GV1), "gv1_evidence_insufficient"},
+		{&r.Suites.GV2.Passed, gv2EvidenceOK(r.Suites.GV2), "gv2_evidence_insufficient"},
+		{&r.Suites.GV3.Passed, gv3EvidenceOK(r.Suites.GV3), "gv3_evidence_insufficient"},
+		{&r.Suites.GV4.Passed, gv4EvidenceOK(r.Suites.GV4), "gv4_evidence_insufficient"},
+	} {
+		if *chk.passed && !chk.ok {
+			*chk.passed = false
+			appendUniqueFailure(&r.Suites.GV5.Failures, chk.code)
+		}
+	}
+
 	if r.LiveExecution && !(r.Suites.GV1.Executed && r.Suites.GV2.Executed && r.Suites.GV3.Executed && r.Suites.GV4.Executed) {
 		r.LiveExecution = false
 		appendUniqueFailure(&r.Suites.GV5.Failures, "live_execution_claimed_without_all_suites")
 	}
-
 	for _, pe := range validateReceiptProvenance(r) {
 		appendUniqueFailure(&r.Suites.GV5.Failures, pe)
 	}
-
-	r.Suites.GV5.Executed = true
-	r.Suites.GV5.CanonicalSigned = true
-	r.Suites.GV5.SignatureVerified = true
-	r.Suites.GV5.KeyedHMACVerified = len(hmacKey) > 0
-	r.Suites.GV5.Passed = len(r.Suites.GV5.Failures) == 0 && r.LiveExecution
-
-	r.OverallPass = r.LiveExecution &&
-		strings.ToLower(strings.TrimSpace(r.CorpusSHA256)) == ExpectedCorpusSHA256 &&
-		r.Suites.GV1.Executed && r.Suites.GV1.Passed &&
-		r.Suites.GV2.Executed && r.Suites.GV2.Passed &&
-		r.Suites.GV3.Executed && r.Suites.GV3.Passed &&
-		r.Suites.GV4.Executed && r.Suites.GV4.Passed &&
+	authenticated := len(hmacKey) > 0
+	if !authenticated {
+		appendUniqueFailure(&r.Suites.GV5.Failures, "unauthenticated_receipt:require_signing_key_env")
+	}
+	r.ReceiptAuthenticated = authenticated
+	r.Suites.GV5.Executed, r.Suites.GV5.CanonicalSigned, r.Suites.GV5.SignatureVerified, r.Suites.GV5.KeyedHMACVerified = true, true, true, authenticated
+	r.Suites.GV5.Passed = len(r.Suites.GV5.Failures) == 0 && r.LiveExecution && authenticated
+	r.OverallPass = authenticated && r.LiveExecution && strings.ToLower(strings.TrimSpace(r.CorpusSHA256)) == ExpectedCorpusSHA256 &&
+		r.Suites.GV1.Executed && r.Suites.GV1.Passed && r.Suites.GV2.Executed && r.Suites.GV2.Passed &&
+		r.Suites.GV3.Executed && r.Suites.GV3.Passed && r.Suites.GV4.Executed && r.Suites.GV4.Passed &&
 		r.Suites.GV5.Executed && r.Suites.GV5.Passed
 
 	// Compute SHA-256 (and optional HMAC-SHA256) over canonical compact JSON with digest fields cleared.
@@ -520,9 +656,13 @@ func VerifyReceipt(raw []byte) error {
 	return VerifyReceiptWithKey(raw, nil)
 }
 
-// VerifyReceiptWithKey performs strict schema + canonical digest verification, and when hmacKey
-// is non-empty also authenticates `receipt_hmac_sha256` using constant-time HMAC comparison.
+// VerifyReceiptWithKey performs strict schema + duplicate-key + canonical digest verification,
+// enforces measurement-derived suite pass evidence, and authenticates `receipt_hmac_sha256`
+// (strictly required for `overall_pass=true` receipts).
 func VerifyReceiptWithKey(raw []byte, hmacKey []byte) error {
+	if err := rejectDuplicateJSONKeys(raw); err != nil {
+		return fmt.Errorf("invalid receipt json: %w", err)
+	}
 	var r Receipt
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
@@ -569,8 +709,17 @@ func VerifyReceiptWithKey(raw []byte, hmacKey []byte) error {
 		}
 	}
 
-	// Enforce semantic fail-closed consistency if overall_pass claims true.
+	// Verify any suite claiming passed=true is backed by actual recorded measurements.
+	if (r.Suites.GV1.Passed && !gv1EvidenceOK(r.Suites.GV1)) || (r.Suites.GV2.Passed && !gv2EvidenceOK(r.Suites.GV2)) ||
+		(r.Suites.GV3.Passed && !gv3EvidenceOK(r.Suites.GV3)) || (r.Suites.GV4.Passed && !gv4EvidenceOK(r.Suites.GV4)) {
+		return fmt.Errorf("suite_passed_without_evidence")
+	}
+
+	// Enforce authenticated signing key + provenance + full evidence if overall_pass claims true.
 	if r.OverallPass {
+		if len(hmacKey) == 0 || !r.ReceiptAuthenticated || !r.Suites.GV5.KeyedHMACVerified || !reHex64.MatchString(claimedHMAC) {
+			return fmt.Errorf("overall_pass=true requires authenticated HMAC-SHA256 signing key")
+		}
 		if provErrs := validateReceiptProvenance(&r); len(provErrs) > 0 {
 			return fmt.Errorf("overall_pass=true violates provenance: %s", strings.Join(provErrs, ","))
 		}

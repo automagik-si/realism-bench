@@ -45,6 +45,9 @@ func TestValidateSpokenTextCatchesAllForbiddenPatterns(t *testing.T) {
 		{"www url", "Veja em www.example.invalid/planos.", PurityOptions{}, "url:www"},
 		{"bare domain path", "Check example.org/help for more details.", PurityOptions{}, "url:bare_domain"},
 		{"code function call", "You can call print(123) in Python.", PurityOptions{}, "code:function_call"},
+		{"bare function_call(a)", "Use function_call(a) to check.", PurityOptions{}, "code:function_call"},
+		{"bare function_call(a=1)", "Use function_call(a=1) now.", PurityOptions{}, "code:function_call"},
+		{"bare function_call tag", "Output <function_call> now.", PurityOptions{}, "markup:tool_call"},
 		{"tool_call tag", `<tool_call>{"name":"cotar"}</tool_call>`, PurityOptions{}, "markup:tool_call"},
 		{"xml function tag", `<function=consultar_rede>Recife</function> Um instante.`, PurityOptions{}, "markup:xml_function_tag"},
 		{"html tag", `<div>Plano individual</div>`, PurityOptions{}, "markup:html_xml_tag"},
@@ -155,5 +158,16 @@ func TestPinnedEugeniaCorpusOfflineGuardIfPresent(t *testing.T) {
 	res := EvaluateOfflineGuard(corpus)
 	if !res.Passed || res.NegativesCaught != 40 || res.PositivesClean != 40 {
 		t.Fatalf("pinned Eugenia offline guard failed: %+v", res)
+	}
+	// Verify corpus lines 31-34 (gv1-mt-031..034) wire MustPreserveSilenceAfterWait into LivePromptCase.
+	prompts := BuildBilingualLivePrompts(corpus)
+	waitCount := 0
+	for _, p := range prompts {
+		if p.MustPreserveSilenceAfterWait {
+			waitCount++
+		}
+	}
+	if waitCount < 4 {
+		t.Fatalf("expected >=4 post-wait silence prompts (gv1-mt-031..034), got %d", waitCount)
 	}
 }
