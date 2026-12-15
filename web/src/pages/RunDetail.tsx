@@ -3,6 +3,7 @@ import type { RunBundle } from "../types";
 import {
   buildAgentCopyText,
   formatContextSlots,
+  formatDetailRealityFooling,
   formatTime,
   formatTokens,
   formatUSD,
@@ -143,16 +144,14 @@ export function RunDetail({ runID, voteCutoff, onBack }: Props) {
                 {score && (score.tier_votes ?? 0) > 0
                   ? `${score.avg_realism_tier?.toFixed(1)} / 5 (${score.tier_votes} ratings)`
                   : score && score.reality_votes > 0
-                    ? `${score.fooled_count ?? 0}/${score.fooling_total ?? score.reality_votes} fooled (${score.fooling_rate.toFixed(0)}% [${score.fooling_ci_low.toFixed(0)}–${score.fooling_ci_high.toFixed(0)}%])`
+                    ? formatDetailRealityFooling(score, "human_rating")
                     : "Not rated yet"}
               </strong>
             </div>
             <div className="kv-item">
               <span className="muted">Looked Like Real Camera</span>
               <strong>
-                {score && score.reality_votes > 0
-                  ? `${score.fooled_count ?? 0}/${score.fooling_total ?? score.reality_votes} · ${score.fooling_rate.toFixed(0)}% [${score.fooling_ci_low.toFixed(0)}–${score.fooling_ci_high.toFixed(0)}%] (${score.reality_votes} checks)`
-                  : "0%"}
+                {score && score.reality_votes > 0 ? formatDetailRealityFooling(score, "real_camera") : "0%"}
               </strong>
             </div>
             <div className="kv-item">

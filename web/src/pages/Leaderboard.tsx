@@ -13,6 +13,7 @@ import {
   friendlyModelName,
   inferenceColor,
   localHardwareComparePerSceneUSD,
+  resolveEffectiveVoteCutoff,
   resolveEngineFilter,
   sceneFriendlyName,
   sceneFriendlyShort,
@@ -140,7 +141,21 @@ export function Leaderboard({ voteCutoff, onOpenRun, onOpenArena }: Props) {
   const [data, setData] = useState<LeaderboardResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [copiedKey, setCopiedKey] = useState("");
+  const [pinnedVoteCutoff, setPinnedVoteCutoff] = useState<string>(() =>
+    resolveEffectiveVoteCutoff(voteCutoff, window.location.search, ""),
+  );
+  const [refreshNonce, setRefreshNonce] = useState(0);
+  const pinnedVoteCutoffRef = useRef(pinnedVoteCutoff);
+  pinnedVoteCutoffRef.current = pinnedVoteCutoff;
   const leaderboardReqSeqRef = useRef(0);
+
+  useEffect(() => {
+    const explicit = resolveEffectiveVoteCutoff(voteCutoff, window.location.search, "");
+    if (explicit && explicit !== pinnedVoteCutoffRef.current) {
+      pinnedVoteCutoffRef.current = explicit;
+      setPinnedVoteCutoff(explicit);
+    }
+  }, [voteCutoff]);
 
   function copyRecipeForAgent(key: string, text: string) {
     if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -173,13 +188,20 @@ export function Leaderboard({ voteCutoff, onOpenRun, onOpenArena }: Props) {
     if (!includeIncomplete) params.set("complete", "1");
     if (realtimeOnly) params.set("realtime", "1");
     if (batchOnly) params.set("batch_only", "1");
-    const effectiveCutoff =
-      voteCutoff || new URLSearchParams(window.location.search).get("vote_cutoff")?.trim() || "";
+    const effectiveCutoff = resolveEffectiveVoteCutoff(
+      voteCutoff,
+      window.location.search,
+      pinnedVoteCutoffRef.current,
+    );
     if (effectiveCutoff) params.set("vote_cutoff", effectiveCutoff);
     fetch(`/api/v1/leaderboard?${params.toString()}`, { signal: controller.signal })
       .then((r) => r.json())
       .then((d: LeaderboardResponse) => {
         if (isCurrent()) {
+          if (!effectiveCutoff && d?.vote_cutoff_at) {
+            pinnedVoteCutoffRef.current = d.vote_cutoff_at;
+            setPinnedVoteCutoff(d.vote_cutoff_at);
+          }
           const nextEngines = new Set(
             (d?.rows || [])
               .filter((r) => !r.is_reality)
@@ -208,10 +230,13 @@ export function Leaderboard({ voteCutoff, onOpenRun, onOpenArena }: Props) {
       cancelled = true;
       controller.abort();
     };
-  }, [task, allStacks, includeIncomplete, realtimeOnly, batchOnly, voteCutoff]);
+  }, [task, allStacks, includeIncomplete, realtimeOnly, batchOnly, voteCutoff, refreshNonce]);
 
-  const activeVoteCutoff =
-    voteCutoff || data?.vote_cutoff_at || new URLSearchParams(window.location.search).get("vote_cutoff")?.trim() || "";
+  const activeVoteCutoff = resolveEffectiveVoteCutoff(
+    voteCutoff,
+    window.location.search,
+    pinnedVoteCutoff || data?.vote_cutoff_at || "",
+  );
 
   const rawRows = data?.rows || [];
 
@@ -332,7 +357,26 @@ export function Leaderboard({ voteCutoff, onOpenRun, onOpenArena }: Props) {
                 Real controls: {(data?.real_control_rate ?? 0).toFixed(0)}% called real ({data?.real_control_votes} verified)
               </span>
             )}
-            {data?.vote_cutoff_at && <span>Vote cutoff: {data.vote_cutoff_at}</span>}
+            {data?.vote_cutoff_at && (
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                <span>Vote cutoff: {data.vote_cutoff_at}</span>
+                {!voteCutoff && (
+                  <button
+                    type="button"
+                    className="btn-link"
+                    style={{ fontSize: 11, padding: "1px 6px" }}
+                    onClick={() => {
+                      pinnedVoteCutoffRef.current = "";
+                      setPinnedVoteCutoff("");
+                      setRefreshNonce((n) => n + 1);
+                    }}
+                    title="Fetch a fresh live vote cutoff snapshot"
+                  >
+                    Refresh
+                  </button>
+                )}
+              </span>
+            )}
           </div>
         </div>
       )}

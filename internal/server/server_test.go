@@ -2332,7 +2332,9 @@ func TestDirectAndClientSubmitStoreIdenticalLocality(t *testing.T) {
 				}
 				return m.Recipe.Model
 			}
-			if !d.Meta.IsLocal || !c.Meta.IsLocal || d.Meta.Model != tc.wantModel || c.Meta.Model != tc.wantModel ||
+			// Under RFC v2.2 Suite 2.0, route prefixes (local/, ollama/) strip private host aliases
+			// without promoting meta.IsLocal to true; direct POST and client.Submit must agree identically.
+			if d.Meta.IsLocal != c.Meta.IsLocal || d.Meta.IsLocal || d.Meta.Model != tc.wantModel || c.Meta.Model != tc.wantModel ||
 				recModel(d.Meta) != recModel(c.Meta) || d.Meta.SystemKey() != c.Meta.SystemKey() {
 				t.Fatalf("stored identity differs:\n direct is_local=%v model=%q recipe=%q key=%q\n client is_local=%v model=%q recipe=%q key=%q",
 					d.Meta.IsLocal, d.Meta.Model, recModel(d.Meta), d.Meta.SystemKey(),
@@ -3226,6 +3228,7 @@ func TestSubmitValidatesJudgeBeforeCreatingRun(t *testing.T) {
 	defer ts.Close()
 
 	meta := runstore.RunMeta{
+		ID:           "local-src-run-1",
 		Task:         "r-rain-window",
 		SuiteVersion: "2.0",
 		User:         "demo",
@@ -3269,7 +3272,7 @@ func TestSubmitValidatesJudgeBeforeCreatingRun(t *testing.T) {
 		}
 	}
 
-	code, body := post(`{"judge_harness":"claude","judge_model":"claude-opus-5-5","overall":72,"summary":"independent"}`)
+	code, body := post(`{"run_id":"local-src-run-1","judge_harness":"claude","judge_model":"claude-opus-5-5","overall":72,"summary":"independent"}`)
 	if code != http.StatusCreated {
 		t.Fatalf("independent judge submit: status=%d body=%s", code, body)
 	}
@@ -3532,7 +3535,7 @@ func TestRunnerToClientSubmitPreservesProducingRoute(t *testing.T) {
 	// The reference: a direct multipart POST of the raw route plus recipe.
 	dst, ts := judgeTestServer(t)
 	rawMeta := runstore.RunMeta{Task: "r-rain-window", SuiteVersion: "2.0", User: "tester", Harness: "custom",
-		Model: "local/alex-swarm", Recipe: recipe, StartedAt: time.Now().UTC()}
+		Model: "local/alex-swarm", IsLocal: true, Recipe: recipe, StartedAt: time.Now().UTC()}
 	code, body := postSubmission(t, ts, rawMeta, false, "")
 	if code != http.StatusCreated {
 		t.Fatalf("direct submit: status=%d body=%s", code, body)

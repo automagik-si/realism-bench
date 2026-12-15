@@ -3,9 +3,11 @@ import assert from "node:assert/strict";
 import {
   craftSourceLabel,
   formatBadgeLabel,
+  formatDetailRealityFooling,
   formatUSD,
   friendlyModelName,
   localHardwareComparePerSceneUSD,
+  resolveEffectiveVoteCutoff,
   resolveEngineFilter,
   rowChartLabel,
   shortModelLabel,
@@ -112,4 +114,41 @@ test("localHardwareComparePerSceneUSD charges verified batch W/5 (amortized_s) i
 
   // Cloud / remote run returns 0
   assert.equal(localHardwareComparePerSceneUSD(false, 3.6, 0.25, 500, true, 600, 120), 0);
+});
+
+test("resolveEffectiveVoteCutoff pins first published cutoff across filter toggles until cleared", () => {
+  const t1 = "2026-12-14T12:00:00.123456789Z";
+  const tProp = "2026-12-14T11:00:00Z";
+  const tURL = "2026-12-14T10:00:00Z";
+  assert.equal(resolveEffectiveVoteCutoff("", "", ""), "");
+  assert.equal(resolveEffectiveVoteCutoff("", "", t1), t1);
+  assert.equal(resolveEffectiveVoteCutoff(tProp, `?vote_cutoff=${tURL}`, t1), tProp);
+  assert.equal(resolveEffectiveVoteCutoff("", `?vote_cutoff=${tURL}`, t1), tURL);
+});
+
+test("formatDetailRealityFooling omits numerator when fooled_count is absent (Suite 1.0) and shows ratio when present (Suite 2.0)", () => {
+  const legacyScore = {
+    fooling_rate: 100,
+    fooling_ci_low: 21,
+    fooling_ci_high: 100,
+    reality_votes: 1,
+  };
+  assert.equal(formatDetailRealityFooling(legacyScore, "human_rating"), "100% fooled [21–100%] (1 checks)");
+  assert.equal(formatDetailRealityFooling(legacyScore, "real_camera"), "100% [21–100%] (1 checks)");
+  assert.ok(!formatDetailRealityFooling(legacyScore, "human_rating").includes("0/1"));
+  assert.ok(!formatDetailRealityFooling(legacyScore, "real_camera").includes("0/1"));
+
+  const v2Score = { ...legacyScore, fooled_count: 1, fooling_total: 1 };
+  assert.equal(formatDetailRealityFooling(v2Score, "human_rating"), "1/1 fooled (100% [21–100%])");
+  assert.equal(formatDetailRealityFooling(v2Score, "real_camera"), "1/1 · 100% [21–100%] (1 checks)");
+
+  const v2ZeroFooled = {
+    fooled_count: 0,
+    fooling_total: 1,
+    fooling_rate: 0,
+    fooling_ci_low: 0,
+    fooling_ci_high: 79,
+    reality_votes: 1,
+  };
+  assert.equal(formatDetailRealityFooling(v2ZeroFooled, "human_rating"), "0/1 fooled (0% [0–79%])");
 });

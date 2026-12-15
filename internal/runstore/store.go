@@ -340,12 +340,29 @@ func modelHintsLocal(model string) bool {
 	return IsLocalModelHint(model) || IsLocalModelHint(CanonicalModel(model, nil, false))
 }
 
+// hasLocalModelHint reports whether meta carries a local-runtime route prefix (local/, ollama/,
+// vllm/, mlx/, lmstudio/) without being explicitly marked remote. Used ONLY for host-alias
+// stripping and display hints, NEVER to set IsLocal or grant verified local provenance on Suite 2.0.
+func (m RunMeta) hasLocalModelHint() bool {
+	if strings.EqualFold(strings.TrimSpace(m.EndpointLocality), "remote") {
+		return false
+	}
+	if modelHintsLocal(m.Model) {
+		return true
+	}
+	if m.Recipe != nil && modelHintsLocal(m.Recipe.Model) {
+		return true
+	}
+	if modelHintsLocal(m.ProducingRoute) {
+		return true
+	}
+	return false
+}
+
 // isLocalMeta resolves locality from every signal that SanitizeMetaForPublic preserves or
-// rewrites: explicit flags, telemetry, and local runtime hints in both the run's model and the
-// recipe's declared model (as written and canonicalized). Because each model-derived hint is
-// also evaluated on its canonical form, sanitizing never reveals a hint the first pass missed.
-// For Suite 2.0, bare energy_wh or recipe.hardware_gpus strings alone never promote a run to
-// local — independent explicit local provenance is required (RFC v2.2 HIGH #6 & #7).
+// rewrites. For Suite 2.0, bare energy_wh, recipe.hardware_gpus strings, and model-name prefixes
+// (such as local/ or ollama/) NEVER promote a run to is_local=true — independent explicit
+// structured local provenance is required (RFC v2.2 HIGH #6 & #7).
 func (m RunMeta) isLocalMeta() bool {
 	if strings.TrimSpace(m.SuiteVersion) == "2.0" {
 		if strings.EqualFold(strings.TrimSpace(m.EndpointLocality), "remote") {
@@ -358,15 +375,6 @@ func (m RunMeta) isLocalMeta() bool {
 			return true
 		}
 		if m.Usage != nil && m.Usage.IsLocal {
-			return true
-		}
-		if modelHintsLocal(m.Model) {
-			return true
-		}
-		if m.Recipe != nil && modelHintsLocal(m.Recipe.Model) {
-			return true
-		}
-		if modelHintsLocal(m.ProducingRoute) {
 			return true
 		}
 		return false
@@ -408,7 +416,7 @@ func (m RunMeta) EffectiveIsLocal() bool {
 
 // PublicModel returns the host-neutral public model identifier for this run.
 func (m RunMeta) PublicModel() string {
-	return CanonicalModel(m.Model, m.Recipe, m.isLocalMeta())
+	return CanonicalModel(m.Model, m.Recipe, m.isLocalMeta() || m.hasLocalModelHint())
 }
 
 // SanitizeMetaForPublic returns a copy of RunMeta safe for public storage and HTTP APIs:
@@ -417,9 +425,8 @@ func (m RunMeta) PublicModel() string {
 // submitted route, the route's host-neutral form is kept in ModelAliases (sorted, without
 // duplicates) so judge-independence checks still see it; so is ProducingRoute (canonicalized in
 // place) when it differs from the final model. It is idempotent on the whole struct:
-// SanitizeMetaForPublic(SanitizeMetaForPublic(m)) == SanitizeMetaForPublic(m). Locality is
-// resolved once from every signal (including hints the rewrite would reveal) and persisted, and
-// CanonicalModel is idempotent for a fixed locality.
+// SanitizeMetaForPublic(SanitizeMetaForPublic(m)) == SanitizeMetaForPublic(m). On Suite 2.0,
+// display/route hints strip host aliases without promoting m.IsLocal to true.
 func SanitizeMetaForPublic(m RunMeta) RunMeta {
 	switch strings.ToLower(strings.TrimSpace(m.EndpointLocality)) {
 	case "local":
@@ -431,14 +438,15 @@ func SanitizeMetaForPublic(m RunMeta) RunMeta {
 	}
 	isLocal := m.isLocalMeta()
 	m.IsLocal = isLocal
-	final := CanonicalModel(m.Model, m.Recipe, isLocal)
+	sanitizeLocal := isLocal || m.hasLocalModelHint()
+	final := CanonicalModel(m.Model, m.Recipe, sanitizeLocal)
 	if strings.TrimSpace(m.ProducingRoute) == "" {
 		m.ProducingRoute = ""
-	} else if m.ProducingRoute = CanonicalModel(m.ProducingRoute, nil, isLocal); m.ProducingRoute == "default" {
+	} else if m.ProducingRoute = CanonicalModel(m.ProducingRoute, nil, sanitizeLocal); m.ProducingRoute == "default" {
 		m.ProducingRoute = ""
 	}
 	var extra []string
-	if orig := CanonicalModel(m.Model, nil, isLocal); orig != "" && orig != "default" && orig != final {
+	if orig := CanonicalModel(m.Model, nil, sanitizeLocal); orig != "" && orig != "default" && orig != final {
 		extra = append(extra, orig)
 	}
 	if m.ProducingRoute != "" && m.ProducingRoute != final {
@@ -448,7 +456,7 @@ func SanitizeMetaForPublic(m RunMeta) RunMeta {
 		m.ModelAliases = AddModelAliases(m.ModelAliases, extra...)
 	}
 	m.Model = final
-	m.Recipe = SanitizeRecipeForPublic(m.Recipe, isLocal)
+	m.Recipe = SanitizeRecipeForPublic(m.Recipe, sanitizeLocal)
 	m.Orchestration = SanitizeOrchestrationForPublic(m.Orchestration)
 	m.Command = ""
 	return m
@@ -1635,12 +1643,11 @@ func (s *Store) AppendVote(v VoteRecord) error {
 }
 
 func (s *Store) ListVotes(taskFilter string) ([]VoteRecord, error) {
-	tf := strings.TrimSpace(taskFilter)
 	var out []VoteRecord
 	err := readJSONL(s.VotesPath(), func(line []byte) {
 		var v VoteRecord
 		if json.Unmarshal(line, &v) == nil {
-			if tf == "" || strings.TrimSpace(v.Task) == tf {
+			if taskFilter == "" || v.Task == taskFilter {
 				out = append(out, v)
 			}
 		}
@@ -1653,12 +1660,11 @@ func (s *Store) AppendRealityVote(v RealityVote) error {
 }
 
 func (s *Store) ListRealityVotes(taskFilter string) ([]RealityVote, error) {
-	tf := strings.TrimSpace(taskFilter)
 	var out []RealityVote
 	err := readJSONL(s.RealityVotesPath(), func(line []byte) {
 		var v RealityVote
 		if json.Unmarshal(line, &v) == nil {
-			if tf == "" || strings.TrimSpace(v.Task) == tf {
+			if taskFilter == "" || v.Task == taskFilter {
 				out = append(out, v)
 			}
 		}

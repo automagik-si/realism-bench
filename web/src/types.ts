@@ -936,3 +936,45 @@ export function localHardwareComparePerSceneUSD(
   if (effectiveWallS <= 0) return 0;
   return baseCostPerScene + (effectiveWallS / 3600) * hwRateUSDPerHr;
 }
+
+// resolveEffectiveVoteCutoff returns the explicit prop/URL cutoff when present, or falls back to
+// the first published snapshot cutoff pinned in UI state so toggling filters never silently drifts.
+export function resolveEffectiveVoteCutoff(
+  propCutoff: string | undefined,
+  windowSearch: string,
+  pinnedCutoff: string,
+): string {
+  const fromProp = (propCutoff || "").trim();
+  if (fromProp) return fromProp;
+  const fromURL = new URLSearchParams(windowSearch).get("vote_cutoff")?.trim() || "";
+  if (fromURL) return fromURL;
+  return (pinnedCutoff || "").trim();
+}
+
+// formatDetailRealityFooling formats the run detail fooling summary. When fooled_count is absent
+// (such as legacy Suite 1.0 detail payloads), it renders only the rate and CI — never "0/1 fooled (100%)".
+export function formatDetailRealityFooling(
+  score: {
+    fooled_count?: number | null;
+    fooling_total?: number | null;
+    fooling_rate: number;
+    fooling_ci_low: number;
+    fooling_ci_high: number;
+    reality_votes: number;
+  },
+  mode: "human_rating" | "real_camera",
+): string {
+  const rate = `${score.fooling_rate.toFixed(0)}%`;
+  const ci = `[${score.fooling_ci_low.toFixed(0)}–${score.fooling_ci_high.toFixed(0)}%]`;
+  const hasCount = score.fooled_count !== undefined && score.fooled_count !== null;
+  if (mode === "human_rating") {
+    if (hasCount) {
+      return `${score.fooled_count}/${score.fooling_total ?? score.reality_votes} fooled (${rate} ${ci})`;
+    }
+    return `${rate} fooled ${ci} (${score.reality_votes} checks)`;
+  }
+  if (hasCount) {
+    return `${score.fooled_count}/${score.fooling_total ?? score.reality_votes} · ${rate} ${ci} (${score.reality_votes} checks)`;
+  }
+  return `${rate} ${ci} (${score.reality_votes} checks)`;
+}
