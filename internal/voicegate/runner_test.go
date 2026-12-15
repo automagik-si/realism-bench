@@ -117,6 +117,11 @@ type protocolTestFaults struct {
 	gv4HoldSkippedEpochNPlus2  bool
 	gv4AudioReplyWeather35To43 bool
 	gv4FinalReplyWeather35To43 bool
+	// Round 9 polish regressions (swapped ages + G-V2 playback abort cell telemetry):
+	gv4AudioReplySwappedAges bool
+	gv4FinalReplySwappedAges bool
+	gv2PartBSilentCue        bool
+	gv2PartBUnalignedPCM     bool
 }
 
 func testIsIncompleteSpokenClause(raw string) bool {
@@ -139,10 +144,15 @@ func testIsIncompleteSpokenClause(raw string) bool {
 	return false
 }
 
+type pcmCacheKey struct {
+	phrase     string
+	durationMs int
+}
+
 var testPhrasePCMCache sync.Map
 
 func pcmForPhrase(phrase string, durationMs int) []int16 {
-	key := phrase
+	key := pcmCacheKey{phrase: phrase, durationMs: durationMs}
 	if cached, ok := testPhrasePCMCache.Load(key); ok {
 		return cached.([]int16)
 	}
@@ -246,8 +256,13 @@ func startTestStudioV2Server(t *testing.T, faults protocolTestFaults) *httptest.
 				}
 				// Realistic TTS: 140-220ms leading silence + breath + bursty speech + micro-pause + tapered tail!
 				pcm = synthesizeRealisticBurstySpeechPCM(seed, locale, 140+int(seed%3)*40, 8+int(seed%4))
+			} else if speakCount > 20 || activeBrainID == "job-gv2-brain-survive" {
+				pcm = pcmForPhrase(text, 1400)
 			} else {
 				pcm = pcmForPhrase(text, 700)
+			}
+			if faults.gv2PartBSilentCue && speakCount == 21 {
+				pcm = make([]int16, 40*HopSamples)
 			}
 			if faults.silent3sEchoBuffer && speakCount >= 1 && speakCount <= 20 {
 				pcm = append(make([]int16, 180*HopSamples), pcm...)
@@ -359,7 +374,7 @@ func startTestStudioV2Server(t *testing.T, faults protocolTestFaults) *httptest.
 						end = len(pcmBytes)
 					}
 					chunk := pcmBytes[off:end]
-					if faults.unalignedPCMBytes && seq == 0 && len(chunk) > 1 {
+					if (faults.unalignedPCMBytes || (faults.gv2PartBUnalignedPCM && speakCount == 21)) && seq == 0 && len(chunk) > 1 {
 						chunk = chunk[:len(chunk)-1]
 					}
 					sendSeq := seq
@@ -995,6 +1010,12 @@ func startTestStudioV2Server(t *testing.T, faults protocolTestFaults) *httptest.
 					if faults.gv4FinalReplyWeather35To43 && uttID == "gv4-enum-clause-final" {
 						spoken = "Hoje em Recife a temperatura varia de 35 a 43 graus."
 					}
+					if faults.gv4AudioReplySwappedAges && cid != "" && strings.Contains(strings.ToLower(txt), "recife") {
+						spoken = "Anotei que você tem 35 anos, sua esposa tem 43 e vocês têm dois filhos em Recife."
+					}
+					if faults.gv4FinalReplySwappedAges && uttID == "gv4-enum-clause-final" {
+						spoken = "Anotei que você tem 35 anos, sua esposa tem 43 e vocês têm dois filhos em Recife."
+					}
 					if faults.gv4AudioReplyOrphanJobSummary && cid != "" && strings.Contains(strings.ToLower(txt), "recife") {
 						// Astra R6 #3: unspoken orphan job reply alongside the direct reply MUST fail!
 						send(map[string]any{"type": "voice.mouth.reply", "epoch": epoch, "job_id": "orphan-job-42", "text": "Resumo órfão nunca falado."})
@@ -1343,6 +1364,10 @@ func TestFamilyContextGroups(t *testing.T) {
 		"Que legal saber sobre seus dois filhos em Recife.",
 		"Você tem 43 anos e sua esposa 35 anos em Recife.",
 		"Você tem 43 graus, sua esposa 35 graus e dois filhos em Recife.",
+		"Anotei que você tem 35 anos, sua esposa tem 43 e vocês têm dois filhos em Recife.",
+		"Anotei que você tem trinta e cinco anos, sua esposa tem quarenta e três e vocês têm dois filhos em Recife.",
+		"Sua esposa tem 43 anos e você tem 35 anos, com dois filhos em Recife.",
+		"43 anos para sua esposa, 35 anos para você e dois filhos em Recife.",
 	}
 	for _, s := range mustFail {
 		if got := familyContextGroups(s); got >= 3 {
@@ -1351,9 +1376,12 @@ func TestFamilyContextGroups(t *testing.T) {
 	}
 	mustPass := []string{
 		"Perfeito, confirmei você com 43 anos, sua esposa com 35 anos e seus dois filhos em Recife.",
+		"Confirmei você com 43 anos, sua esposa com 35 anos e dois filhos em Recife.",
 		"Que legal, anotei que você tem quarenta e três anos, sua esposa tem trinta e cinco e vocês têm dois filhos em Recife.",
 		"Confirmado: titular com 43 anos, cônjuge com 35 anos e dois dependentes em Recife.",
 		"Anotei: você tem 43 anos, sua companheira tem 35 e vocês têm duas crianças em Recife.",
+		"Sua esposa tem 35 anos, você tem 43 anos e vocês têm dois filhos em Recife.",
+		"43 anos para você, 35 anos para sua esposa e dois filhos em Recife.",
 	}
 	for _, s := range mustPass {
 		if got := familyContextGroups(s); got != 3 {
@@ -1725,9 +1753,35 @@ func TestRunnerAdversarialBypassesAllFailClosed(t *testing.T) {
 		{name: "r7_gv4_hold_skipped_epoch_n_plus_2_fails", faults: protocolTestFaults{gv4HoldSkippedEpochNPlus2: true}, check: expectSuiteFail("G-V4")},
 		{name: "r7_gv4_weather_35_43_recife_synth_audio_reply_fails", faults: protocolTestFaults{gv4AudioReplyWeather35To43: true}, check: expectSuiteFail("G-V4")},
 		{name: "r7_gv4_weather_35_43_recife_final_reply_fails", faults: protocolTestFaults{gv4FinalReplyWeather35To43: true}, check: expectSuiteFail("G-V4")},
+		// Round 9 polish regressions (swapped ages + G-V2 playback abort preserves partial cell & integrity_failures):
+		{name: "r9_gv4_swapped_ages_audio_reply_fails", faults: protocolTestFaults{gv4AudioReplySwappedAges: true}, check: expectSuiteFail("G-V4")},
+		{name: "r9_gv4_swapped_ages_final_reply_fails", faults: protocolTestFaults{gv4FinalReplySwappedAges: true}, check: expectSuiteFail("G-V4")},
+		{
+			name:   "r9_gv2_silent_playback_abort_records_integrity_and_partial_cell",
+			faults: protocolTestFaults{gv2PartBSilentCue: true},
+			check: func(t *testing.T, r *Receipt, _ []byte, err error) {
+				expectSuiteFail("G-V2")(t, r, nil, err)
+				cell, ok := r.Suites.GV2.NearEndCells["pt-BR/0dB"]
+				if !ok || cell.Passed || cell.IntegrityFailures != 1 {
+					t.Fatalf("expected pt-BR/0dB partial cell with integrity_failures=1 on silent playback abort, got ok=%v cell=%+v", ok, cell)
+				}
+			},
+		},
+		{
+			name:   "r9_gv2_unaligned_pcm_abort_records_integrity_and_partial_cell",
+			faults: protocolTestFaults{gv2PartBUnalignedPCM: true},
+			check: func(t *testing.T, r *Receipt, _ []byte, err error) {
+				expectSuiteFail("G-V2")(t, r, nil, err)
+				cell, ok := r.Suites.GV2.NearEndCells["pt-BR/0dB"]
+				if !ok || cell.Passed || cell.IntegrityFailures != 1 {
+					t.Fatalf("expected pt-BR/0dB partial cell with integrity_failures=1 on unaligned PCM abort, got ok=%v cell=%+v", ok, cell)
+				}
+			},
+		},
 	}
 
 	t.Run("r4_250_leading_zeros_same_seed_across_locales_fails", func(t *testing.T) {
+		t.Parallel()
 		srv := startTestStudioV2Server(t, protocolTestFaults{})
 		defer srv.Close()
 		dir := t.TempDir()
@@ -1741,6 +1795,7 @@ func TestRunnerAdversarialBypassesAllFailClosed(t *testing.T) {
 	})
 
 	t.Run("gv4_enumeration_clip_dir_passes", func(t *testing.T) {
+		t.Parallel()
 		corpusPath, sha, isPinned := getCorpusForTest(t)
 		srv := startTestStudioV2Server(t, protocolTestFaults{})
 		defer srv.Close()
@@ -1757,6 +1812,7 @@ func TestRunnerAdversarialBypassesAllFailClosed(t *testing.T) {
 	})
 
 	t.Run("r5_gv4_continuous_700ms_wav_rejected_and_4seg_paused_wav_passes", func(t *testing.T) {
+		t.Parallel()
 		if gv4EnumerationSpeakClauses[1] != "quarenta e três anos e" {
 			t.Fatalf("expected gv4EnumerationSpeakClauses[1] to keep trailing 'e', got %q", gv4EnumerationSpeakClauses[1])
 		}
@@ -1842,6 +1898,7 @@ func TestRunnerAdversarialBypassesAllFailClosed(t *testing.T) {
 	})
 
 	t.Run("part_a_multi_cue_first_quiet_then_strong_passes", func(t *testing.T) {
+		t.Parallel()
 		corpusPath, sha, isPinned := getCorpusForTest(t)
 		srv := startTestStudioV2Server(t, protocolTestFaults{multiCueFirstQuietThenStrong: true})
 		defer srv.Close()
@@ -1853,6 +1910,7 @@ func TestRunnerAdversarialBypassesAllFailClosed(t *testing.T) {
 	})
 
 	t.Run("r3_omitted_certification_flags_block_gv2_and_overall", func(t *testing.T) {
+		t.Parallel()
 		srv := startTestStudioV2Server(t, protocolTestFaults{})
 		defer srv.Close()
 		wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/v1/live"
@@ -1863,6 +1921,7 @@ func TestRunnerAdversarialBypassesAllFailClosed(t *testing.T) {
 	})
 
 	t.Run("live_run4_delegated_gv1_and_inter_trial_raii_cleanup_pass", func(t *testing.T) {
+		t.Parallel()
 		corpusPath, sha, isPinned := getCorpusForTest(t)
 		srv := startTestStudioV2Server(t, protocolTestFaults{delegatedGV1Turn: true, raiiTruncAfterBargeIn: true})
 		defer srv.Close()
@@ -1874,6 +1933,7 @@ func TestRunnerAdversarialBypassesAllFailClosed(t *testing.T) {
 	})
 
 	t.Run("r2_gv1_mt_031_extra_post_wait_sentence_fails", func(t *testing.T) {
+		t.Parallel()
 		corpusPath, sha, isPinned := getCorpusForTest(t)
 		if !isPinned {
 			t.Skip("pinned Eugenia corpus required for gv1-mt-031 post-wait silence test")

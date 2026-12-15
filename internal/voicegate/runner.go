@@ -2150,28 +2150,73 @@ func runGV2Live(
 				cellKey = fmt.Sprintf("%s/0dB", locale)
 			}
 			var cellStops []float64
-			passedCount := 0
-			measuredCount := 0
-			latencyMisses := 0
-			integrityFailures := 0
+			passedCount, measuredCount, latencyMisses, integrityFailures := 0, 0, 0, 0
+			storeCell := func(aborted bool) {
+				hist := ComputeHistogram(cellStops)
+				minReq := int(math.Ceil(0.95 * float64(cfg.BargeInTrialsCell)))
+				if cfg.BargeInTrialsCell == 20 {
+					minReq = 19
+				}
+				cellPassed := !aborted && cfg.BargeInTrialsCell >= MinBargeInTrialsCell &&
+					integrityFailures == 0 && passedCount >= minReq &&
+					measuredCount >= passedCount && measuredCount <= cfg.BargeInTrialsCell &&
+					passedCount+latencyMisses+integrityFailures == cfg.BargeInTrialsCell &&
+					hist.Count == measuredCount && hist.P95Ms < MaxBargeInStopMs
+				if !cellPassed {
+					allCellsPassed = false
+					res.Failures = append(res.Failures, fmt.Sprintf("cell_%s_failed:passed=%d:measured=%d:total=%d:integrity_err=%d",
+						cellKey, passedCount, measuredCount, cfg.BargeInTrialsCell, integrityFailures))
+				}
+				res.NearEndCells[cellKey] = BargeInCellResult{
+					Locale:            locale,
+					SNRdB:             snr,
+					PassedUnder300:    passedCount,
+					Measured:          measuredCount,
+					LatencyMisses:     latencyMisses,
+					IntegrityFailures: integrityFailures,
+					Total:             cfg.BargeInTrialsCell,
+					Ratio:             fmt.Sprintf("%d/%d", passedCount, cfg.BargeInTrialsCell),
+					P50StopMs:         hist.P50Ms,
+					P95StopMs:         hist.P95Ms,
+					MaxStopMs:         hist.MaxMs,
+					Passed:            cellPassed,
+				}
+				fmt.Fprintf(log, "[G-V2 %s] under_300ms=%d/%d measured=%d misses=%d integrity_err=%d p50=%.1fms p95=%.1fms passed=%v\n",
+					cellKey, passedCount, cfg.BargeInTrialsCell, measuredCount, latencyMisses, integrityFailures, hist.P50Ms, hist.P95Ms, cellPassed)
+			}
 
 			for trial := 0; trial < cfg.BargeInTrialsCell; trial++ {
+				var speakState *speakPlaybackState
+				var prevEpoch uint64
+				failTrial := func(msg string, drain bool) {
+					integrityFailures++
+					res.Failures = append(res.Failures, fmt.Sprintf("%s_t%d:%s", cellKey, trial+1, msg))
+					if drain && speakState != nil && !speakState.allDone {
+						_, _ = drainUntilSpeakDone(ctx, client, prevEpoch, speakState, cfg.TurnTimeout, cfg.TurnSettleGrace, ct)
+					}
+				}
+				abortTrial := func(err error) (GV2SuiteResult, []float64, error) {
+					failTrial(SanitizeReceiptText(err.Error()), false)
+					storeCell(true)
+					return res, allStopMs, err
+				}
 				if err := client.SendResync(); err != nil {
-					return res, allStopMs, fmt.Errorf("barge_in_resync_failed")
+					return abortTrial(fmt.Errorf("barge_in_resync_failed"))
 				}
 				phrase := gv2FarEndPhrases[(trial+len(locale))%len(gv2FarEndPhrases)]
-				prevEpoch := client.Epoch()
+				prevEpoch = client.Epoch()
 				if err := client.SendSpeak(phrase); err != nil {
-					return res, allStopMs, fmt.Errorf("barge_in_speak_failed")
+					return abortTrial(fmt.Errorf("barge_in_speak_failed"))
 				}
 
 				// Capture THIS utterance's real multi-sentence playback audio (buffering past leading
 				// silence so an actively voiced convergence + overlap window is present) and start paced playback.
 				const convergeHops = 14
 				const targetOverlapHops = 16
-				speakState, err := collectCurrentCuePlayback(ctx, client, prevEpoch, phrase, HopSamples*36, convergeHops, targetOverlapHops, cfg.TurnTimeout, ct)
+				var err error
+				speakState, err = collectCurrentCuePlayback(ctx, client, prevEpoch, phrase, HopSamples*36, convergeHops, targetOverlapHops, cfg.TurnTimeout, ct)
 				if err != nil {
-					return res, allStopMs, fmt.Errorf("barge_in_%s_t%d_playback:%s", cellKey, trial+1, SanitizeReceiptText(err.Error()))
+					return abortTrial(fmt.Errorf("barge_in_%s_t%d_playback:%s", cellKey, trial+1, SanitizeReceiptText(err.Error())))
 				}
 				cuePCM := speakState.pcm
 
@@ -2191,14 +2236,6 @@ func runGV2Live(
 					}
 				}
 				echoClip := SimulateEchoPath(cuePCM, delay, gain)
-
-				failTrial := func(msg string, drain bool) {
-					integrityFailures++
-					res.Failures = append(res.Failures, fmt.Sprintf("%s_t%d:%s", cellKey, trial+1, msg))
-					if drain && !speakState.allDone {
-						_, _ = drainUntilSpeakDone(ctx, client, prevEpoch, speakState, cfg.TurnTimeout, cfg.TurnSettleGrace, ct)
-					}
-				}
 				activeEchoStart := FindActiveVoiceWindow(echoClip, convergeHops, targetOverlapHops, HopSamples, 150.0, 90.0)
 				if activeEchoStart < 0 {
 					activeEchoStart = FindActiveVoiceWindow(echoClip, convergeHops, 12, HopSamples, 150.0, 90.0)
@@ -2255,14 +2292,14 @@ func runGV2Live(
 						break
 					}
 					if rErr != nil {
-						return res, allStopMs, fmt.Errorf("barge_in_read_error:%s", classifyReadErr(rErr))
+						return abortTrial(fmt.Errorf("barge_in_read_error:%s", classifyReadErr(rErr)))
 					}
 					if ep, hasEp := ev.Uint64Field("epoch"); hasEp && ep < prevEpoch {
-						return res, allStopMs, fmt.Errorf("stale_epoch_before_barge_in")
+						return abortTrial(fmt.Errorf("stale_epoch_before_barge_in"))
 					}
 					ct.recordEvent(ev)
 					if _, obsErr := speakState.observeEvent(ev, sink); obsErr != nil {
-						return res, allStopMs, fmt.Errorf("barge_in_playback:%s", SanitizeReceiptText(obsErr.Error()))
+						return abortTrial(fmt.Errorf("barge_in_playback:%s", SanitizeReceiptText(obsErr.Error())))
 					}
 				}
 				sink.Start()
@@ -2319,6 +2356,11 @@ func runGV2Live(
 					}
 					absStart := activeEchoStart + h*HopSamples
 					absEnd := absStart + HopSamples
+					if rem := speakState.pcm[absStart:]; len(rem) >= HopSamples {
+						if need := ((len(rem) - sink.BufferedSamples()) / HopSamples) * HopSamples; need >= HopSamples {
+							sink.Enqueue(rem[len(rem)-need:])
+						}
+					}
 					refHop := cuePCM[absStart:absEnd]
 					var micHop []int16
 					if h < convergeHops {
@@ -2372,7 +2414,7 @@ func runGV2Live(
 				sink.Stop()
 
 				if streamFaultErr != nil {
-					return res, allStopMs, streamFaultErr
+					return abortTrial(streamFaultErr)
 				}
 				if earlyTrigger {
 					failTrial("barge_in_early_echo_trigger", true)
@@ -2490,40 +2532,7 @@ func runGV2Live(
 				}
 			}
 
-			hist := ComputeHistogram(cellStops)
-			minReq := int(math.Ceil(0.95 * float64(cfg.BargeInTrialsCell)))
-			if cfg.BargeInTrialsCell == 20 {
-				minReq = 19
-			}
-			cellPassed := cfg.BargeInTrialsCell >= MinBargeInTrialsCell &&
-				integrityFailures == 0 &&
-				passedCount >= minReq &&
-				measuredCount >= passedCount &&
-				measuredCount <= cfg.BargeInTrialsCell &&
-				passedCount+latencyMisses+integrityFailures == cfg.BargeInTrialsCell &&
-				hist.Count == measuredCount &&
-				hist.P95Ms < MaxBargeInStopMs
-			if !cellPassed {
-				allCellsPassed = false
-				res.Failures = append(res.Failures, fmt.Sprintf("cell_%s_failed:passed=%d:measured=%d:total=%d:integrity_err=%d",
-					cellKey, passedCount, measuredCount, cfg.BargeInTrialsCell, integrityFailures))
-			}
-			res.NearEndCells[cellKey] = BargeInCellResult{
-				Locale:            locale,
-				SNRdB:             snr,
-				PassedUnder300:    passedCount,
-				Measured:          measuredCount,
-				LatencyMisses:     latencyMisses,
-				IntegrityFailures: integrityFailures,
-				Total:             cfg.BargeInTrialsCell,
-				Ratio:             fmt.Sprintf("%d/%d", passedCount, cfg.BargeInTrialsCell),
-				P50StopMs:         hist.P50Ms,
-				P95StopMs:         hist.P95Ms,
-				MaxStopMs:         hist.MaxMs,
-				Passed:            cellPassed,
-			}
-			fmt.Fprintf(log, "[G-V2 %s] under_300ms=%d/%d measured=%d misses=%d integrity_err=%d p50=%.1fms p95=%.1fms passed=%v\n",
-				cellKey, passedCount, cfg.BargeInTrialsCell, measuredCount, latencyMisses, integrityFailures, hist.P50Ms, hist.P95Ms, cellPassed)
+			storeCell(false)
 		}
 	}
 
@@ -3280,26 +3289,64 @@ const (
 
 var (
 	reFamilyWeatherNoise = regexp.MustCompile(familyWordL + `(?:temperatura|graus?|celsius|previs[aã]o\s+do\s+tempo|clima)` + familyWordR)
-	reFamilyAge43        = regexp.MustCompile(familyWordL + `(?:43|quarenta\s+e\s+tr[eê]s)` + familyWordR)
-	reFamilySelfAgeCtx   = regexp.MustCompile(familyWordL + `(?:anos?|voc[eê]s?|titular|idades?)` + familyWordR)
-	reFamilySpouseRole   = regexp.MustCompile(familyWordL + `(?:esposa|c[oô]njuge|companheira|mulher)` + familyWordR)
-	reFamilyAge35        = regexp.MustCompile(familyWordL + `(?:35|trinta\s+e\s+cinco)` + familyWordR)
+	reFamilyAge43        = regexp.MustCompile(familyWordL + `(43|quarenta\s+e\s+tr[eê]s)` + familyWordR)
+	reFamilyAge35        = regexp.MustCompile(familyWordL + `(35|trinta\s+e\s+cinco)` + familyWordR)
+	reFamilyRole         = regexp.MustCompile(familyWordL + `(?:(esposa|c[oô]njuge|companheira|mulher)|(voc[eê]|titular|sua\s+idade|o\s+senhor|a\s+senhora))` + familyWordR)
+	reFamilySuffixCut    = regexp.MustCompile(`[,;.!?]|\se\s`)
+	reFamilyProDropTem   = regexp.MustCompile(familyWordL + `tem\s+$`)
 	reFamilyChildren     = regexp.MustCompile(familyWordL + `(?:filhos?|crian[cç]as?|dependentes?)` + familyWordR)
 	reFamilyCityRecife   = regexp.MustCompile(familyWordL + `recife` + familyWordR)
 )
+
+func familyAgeRole(low string, start, end int, otherAge *regexp.Regexp) int {
+	const maxGap = 36
+	clausePre := low[strings.LastIndexAny(low[:start], ",;.!?")+1 : start]
+	prefix := clausePre
+	if m := otherAge.FindAllStringSubmatchIndex(prefix, -1); len(m) > 0 {
+		prefix = prefix[m[len(m)-1][3]:]
+	}
+	if m := reFamilyRole.FindAllStringSubmatchIndex(prefix, -1); len(m) > 0 && len(prefix)-max(m[len(m)-1][3], m[len(m)-1][5]) <= maxGap {
+		if m[len(m)-1][2] >= 0 {
+			return -1
+		}
+		return 1
+	}
+	suffix := low[end:]
+	if i := reFamilySuffixCut.FindStringIndex(suffix); i != nil {
+		suffix = suffix[:i[0]]
+	}
+	if m := otherAge.FindStringSubmatchIndex(suffix); m != nil {
+		suffix = suffix[:m[2]]
+	}
+	if m := reFamilyRole.FindStringSubmatchIndex(suffix); m != nil && max(m[2], m[4]) <= maxGap {
+		if m[2] >= 0 {
+			return -1
+		}
+		return 1
+	}
+	if m := reFamilyRole.FindAllStringSubmatchIndex(clausePre, -1); (len(m) == 0 || m[len(m)-1][2] < 0) && reFamilyProDropTem.MatchString(prefix) {
+		return 1
+	}
+	return 0
+}
 
 func familyContextGroups(reply string) int {
 	low := strings.ToLower(strings.TrimSpace(reply))
 	if low == "" || reFamilyWeatherNoise.MatchString(low) {
 		return 0
 	}
-	groups := 0
-	if reFamilyAge43.MatchString(low) && reFamilySelfAgeCtx.MatchString(low) {
-		groups++
+	bound := func(ageRe, otherRe *regexp.Regexp, want int) int {
+		ok := 0
+		for _, m := range ageRe.FindAllStringSubmatchIndex(low, -1) {
+			if r := familyAgeRole(low, m[2], m[3], otherRe); r == want {
+				ok = 1
+			} else if r != 0 {
+				return 0
+			}
+		}
+		return ok
 	}
-	if reFamilySpouseRole.MatchString(low) && reFamilyAge35.MatchString(low) {
-		groups++
-	}
+	groups := bound(reFamilyAge43, reFamilyAge35, 1) + bound(reFamilyAge35, reFamilyAge43, -1)
 	if reFamilyChildren.MatchString(low) && reFamilyCityRecife.MatchString(low) {
 		groups++
 	}
