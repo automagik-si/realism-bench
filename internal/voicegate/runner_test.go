@@ -1374,6 +1374,10 @@ func TestFamilyContextGroups(t *testing.T) {
 		"Sua esposa tem 43 anos e você, 35 anos. Vocês têm dois filhos em Recife.",
 		"43 anos para você, 35 anos e dois filhos em Recife.",
 		"Quarenta e três anos para você, 35 anos e dois filhos em Recife.",
+		"Sua esposa mora em Recife e tem 43 anos. Você tem 35 anos e dois filhos.",
+		"Você mora em Recife e tem 35 anos. Sua esposa tem 43 anos e dois filhos.",
+		"Você tem 35 anos e sua esposa mora em Recife e tem 43 anos, com dois filhos.",
+		"Você tem dois filhos em Recife e 43 anos para sua esposa. Você tem 35 anos.",
 	}
 	for _, s := range mustFail {
 		if got := familyContextGroups(s); got >= 3 {
@@ -1394,6 +1398,10 @@ func TestFamilyContextGroups(t *testing.T) {
 		"Sua esposa tem 35 anos e você, 43 anos. Vocês têm dois filhos em Recife.",
 		"Tem 43 anos, sua esposa tem 35 anos e dois filhos em Recife.",
 		"Tem 43 anos e sua esposa, 35 anos. Vocês têm dois filhos em Recife.",
+		"Sua esposa mora em Recife e tem 35 anos. Você tem 43 anos e dois filhos.",
+		"Você mora em Recife e tem 43 anos. Sua esposa tem 35 anos e dois filhos.",
+		"Você tem 43 anos e sua esposa mora em Recife e tem 35 anos, com dois filhos.",
+		"Você tem dois filhos em Recife e 35 anos para sua esposa. Você tem 43 anos.",
 	}
 	for _, s := range mustPass {
 		if got := familyContextGroups(s); got != 3 {

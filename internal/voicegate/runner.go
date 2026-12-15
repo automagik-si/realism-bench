@@ -3311,12 +3311,9 @@ func familyAgeRole(low string, start, end int, otherAge *regexp.Regexp) int {
 	prefix := clausePre
 	if m := otherAge.FindAllStringSubmatchIndex(prefix, -1); len(m) > 0 {
 		prefix = prefix[m[len(m)-1][3]:]
-	}
-	if m := reFamilyCoordSep.FindAllStringIndex(prefix, -1); len(m) > 0 {
-		prefix = prefix[m[len(m)-1][1]:]
-	}
-	if m := reFamilyRole.FindAllStringSubmatchIndex(prefix, -1); len(m) > 0 && len(prefix)-max(m[len(m)-1][3], m[len(m)-1][5]) <= maxGap {
-		return roleMatch(m[len(m)-1])
+		if c := reFamilyCoordSep.FindStringIndex(prefix); c != nil {
+			prefix = prefix[c[1]:]
+		}
 	}
 	suffix := low[end:]
 	if i := reFamilySuffixCut.FindStringIndex(suffix); i != nil {
@@ -3325,8 +3322,21 @@ func familyAgeRole(low string, start, end int, otherAge *regexp.Regexp) int {
 	if m := otherAge.FindStringSubmatchIndex(suffix); m != nil {
 		suffix = suffix[:m[2]]
 	}
+	suffixRole := 0
 	if m := reFamilyRole.FindStringSubmatchIndex(suffix); m != nil && max(m[2], m[4]) <= maxGap {
-		return roleMatch(m)
+		suffixRole = roleMatch(m)
+	}
+	if m := reFamilyCoordSep.FindAllStringIndex(prefix, -1); len(m) > 0 {
+		after := prefix[m[len(m)-1][1]:]
+		if reFamilyRole.MatchString(after) || suffixRole != 0 {
+			prefix = after
+		}
+	}
+	if m := reFamilyRole.FindAllStringSubmatchIndex(prefix, -1); len(m) > 0 && len(prefix)-max(m[len(m)-1][3], m[len(m)-1][5]) <= maxGap {
+		return roleMatch(m[len(m)-1])
+	}
+	if suffixRole != 0 {
+		return suffixRole
 	}
 	if punctIdx >= 0 && low[punctIdx] == ',' && strings.TrimSpace(clausePre) == "" {
 		ellip := low[:punctIdx]
