@@ -2498,6 +2498,52 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 		return sa
 	}
 
+	var allStoreRunsForSharedEnergy []runstore.RunBundle
+	loadedFullStoreForSharedEnergy := false
+	ensureSharedEnergyPool := func() []runstore.RunBundle {
+		if taskFilter == "" {
+			return rawAllRuns
+		}
+		if !loadedFullStoreForSharedEnergy {
+			loadedFullStoreForSharedEnergy = true
+			if list, lerr := s.opts.Store.List(""); lerr == nil {
+				allStoreRunsForSharedEnergy = list
+			}
+		}
+		return allStoreRunsForSharedEnergy
+	}
+	suiteBatchCache := map[string]*runstore.SuiteBatchRecord{}
+	suiteEnergyCache := map[string]v22SuiteEnergyResolution{}
+	resolveSuiteEnergyForCfg := func(cfgKey, sid string) v22SuiteEnergyResolution {
+		sid = strings.TrimSpace(sid)
+		if sid == "" {
+			return v22SuiteEnergyResolution{}
+		}
+		cacheKey := cfgKey + "\x00" + sid
+		if cached, ok := suiteEnergyCache[cacheKey]; ok {
+			return cached
+		}
+		res := resolveSuiteEnergyV22(s.opts.Store, suiteBatchCache, cfgKey, sid, ensureSharedEnergyPool())
+		suiteEnergyCache[cacheKey] = res
+		return res
+	}
+	reconcileV22SceneResult := func(cfgKey string, run *runstore.RunBundle, res *v22SceneResult) {
+		if run == nil || run.Meta.Energy == nil || res.Cost.Basis != "electricity" {
+			return
+		}
+		sid := runSuiteIDV22(run.Meta)
+		if sid == "" {
+			if run.Meta.Energy.SharedBatch || isFinitePos(run.Meta.Energy.SuiteEnergyWh) {
+				applyUnreconciledSharedEnergyV22(res)
+			}
+			return
+		}
+		sres := resolveSuiteEnergyForCfg(cfgKey, sid)
+		if sres.NeedsRecon && !sres.Reconciled {
+			applyUnreconciledSharedEnergyV22(res)
+		}
+	}
+
 	bySys := map[string]*sysAgg{}
 	var v1RosterSystems []string
 	v1RosterSeen := map[string]bool{}
@@ -2623,6 +2669,7 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 			if exploratory {
 				if vis {
 					candRes := scoreSceneV22(&b, v22Ledger.forRun(b.Meta.ID))
+					reconcileV22SceneResult(agg.key, &b, &candRes)
 					if isBetterSceneRunV22(sa.bestRun, sa.bestV22, b, candRes) {
 						bCopy := b
 						sa.bestRun = &bCopy
@@ -2656,67 +2703,6 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 
 	// Score pinned Suite 2.0 attempts AFTER pinning is complete (so judging never alters attempt pinning),
 	// and reconcile shared_batch energy allocations against metered suite_energy_wh BEFORE awarding (HIGH #6).
-	var allStoreRunsForSharedEnergy []runstore.RunBundle
-	loadedFullStoreForSharedEnergy := false
-	ensureSharedEnergyPool := func() []runstore.RunBundle {
-		if taskFilter == "" {
-			return rawAllRuns
-		}
-		if !loadedFullStoreForSharedEnergy {
-			loadedFullStoreForSharedEnergy = true
-			if list, lerr := s.opts.Store.List(""); lerr == nil {
-				allStoreRunsForSharedEnergy = list
-			}
-		}
-		return allStoreRunsForSharedEnergy
-	}
-	suiteBatchCache := map[string]*runstore.SuiteBatchRecord{}
-	suiteEnergyCache := map[string]v22SuiteEnergyResolution{}
-	resolveSuiteEnergyForCfg := func(cfgKey, sid string, canonicalPinned []*runstore.RunBundle) v22SuiteEnergyResolution {
-		sid = strings.TrimSpace(sid)
-		if sid == "" {
-			return v22SuiteEnergyResolution{}
-		}
-		cacheKey := cfgKey + "\x00" + sid
-		if cached, ok := suiteEnergyCache[cacheKey]; ok {
-			return cached
-		}
-		res := resolveSuiteEnergyV22(s.opts.Store, suiteBatchCache, cfgKey, sid, ensureSharedEnergyPool(), canonicalPinned)
-		suiteEnergyCache[cacheKey] = res
-		return res
-	}
-	reconcileV22SharedEnergyForAgg := func(agg *sysAgg) {
-		var canonicalPinned []*runstore.RunBundle
-		if exploratory && taskFilter == "" && tierFilter == "" {
-			for tid, sa := range agg.byScene {
-				if sa.bestRun != nil && isCanonicalSceneID(tid) {
-					canonicalPinned = append(canonicalPinned, sa.bestRun)
-				}
-			}
-		}
-		for _, sa := range agg.byScene {
-			if sa.bestRun == nil || sa.bestRun.Meta.Energy == nil {
-				continue
-			}
-			if sa.bestV22.Cost.Basis != "electricity" {
-				continue
-			}
-			sid := runSuiteIDV22(sa.bestRun.Meta)
-			if sid == "" {
-				if sa.bestRun.Meta.Energy.SharedBatch || isFinitePos(sa.bestRun.Meta.Energy.SuiteEnergyWh) {
-					applyUnreconciledSharedEnergyV22(&sa.bestV22)
-					sa.bestTech = sa.bestV22.Total
-				}
-				continue
-			}
-			sres := resolveSuiteEnergyForCfg(agg.key, sid, canonicalPinned)
-			if sres.NeedsRecon && !sres.Reconciled {
-				applyUnreconciledSharedEnergyV22(&sa.bestV22)
-				sa.bestTech = sa.bestV22.Total
-			}
-		}
-	}
-
 	if !exploratory {
 		for _, agg := range bySys {
 			if agg.suiteVersion != tasks.SuiteVersionV2 {
@@ -2743,19 +2729,14 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 						res.Cost = v22CostResolution{Basis: "missing"}
 						res.UnreconciledSharedEnergy = false
 						res.TierVotes, res.AvgTier, res.RealityVotes, res.FooledCount, res.DistinctVot = 0, 0, 0, 0, 0
+					} else {
+						reconcileV22SceneResult(agg.key, sa.bestRun, &res)
 					}
 					sa.bestV22 = res
 					sa.bestPassed = res.Passed
 					sa.bestTech = res.Total
 					sa.bestFPS = res.AvgFPS
 				}
-			}
-			reconcileV22SharedEnergyForAgg(agg)
-		}
-	} else {
-		for _, agg := range bySys {
-			if agg.suiteVersion == tasks.SuiteVersionV2 {
-				reconcileV22SharedEnergyForAgg(agg)
 			}
 		}
 	}
@@ -3478,7 +3459,7 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 							sid := runSuiteIDV22(sa.bestRun.Meta)
 							var sres v22SuiteEnergyResolution
 							if isV2Row && sid != "" {
-								sres = resolveSuiteEnergyForCfg(agg.key, sid, nil)
+								sres = resolveSuiteEnergyForCfg(agg.key, sid)
 							}
 							if isV2Row && sid != "" && sres.NeedsRecon && sres.HasMeter {
 								if !seenSharedEnergySuites[sid] {
@@ -3881,7 +3862,7 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 				sid := runSuiteIDV22(run.Meta)
 				var sres v22SuiteEnergyResolution
 				if sid != "" {
-					sres = resolveSuiteEnergyForCfg(agg.key, sid, nil)
+					sres = resolveSuiteEnergyForCfg(agg.key, sid)
 				}
 				if sid != "" && sres.NeedsRecon && sres.HasMeter {
 					if !attemptedSharedEnergySuites[sid] {
@@ -4573,7 +4554,7 @@ func (s *Server) handleRunDetail(w http.ResponseWriter, r *http.Request) {
 				}
 			} else {
 				list, _ := s.opts.Store.List("")
-				sres := resolveSuiteEnergyV22(s.opts.Store, nil, v22ConfigKey(b.Meta), sid, list, nil)
+				sres := resolveSuiteEnergyV22(s.opts.Store, nil, v22ConfigKey(b.Meta), sid, list)
 				if sres.NeedsRecon && !sres.Reconciled {
 					applyUnreconciledSharedEnergyV22(&res)
 				}

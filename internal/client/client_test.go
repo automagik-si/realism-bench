@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -507,4 +508,126 @@ func TestSubmitCarriesSuiteJSONMeterIntoUploadedMeta(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSubmitConflictingSuiteMeterRejectedAndNilEnergyCarriesMeter(t *testing.T) {
+	setupBundle := func(t *testing.T, suiteWh float64, energy *runstore.EnergyInfo) runstore.RunBundle {
+		t.Helper()
+		st, err := runstore.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		const suiteID = "suite-r5-6a"
+		suiteDir := filepath.Join(st.SuitesDir(), suiteID)
+		if err := os.MkdirAll(suiteDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		suiteJSON := fmt.Sprintf(`{"suite_id":%q,"suite_version":"2.0","total_energy_wh":%.2f}`, suiteID, suiteWh)
+		if err := os.WriteFile(filepath.Join(suiteDir, "suite.json"), []byte(suiteJSON), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runID, dir, err := st.NewRunDir("r-rain-window", "qwen", "org/model")
+		if err != nil {
+			t.Fatal(err)
+		}
+		meta := runstore.RunMeta{
+			ID:               runID,
+			Task:             "r-rain-window",
+			SuiteVersion:     "2.0",
+			User:             "demo",
+			Harness:          "qwen",
+			Model:            "org/model",
+			IsLocal:          true,
+			EndpointLocality: "local",
+			Energy:           energy,
+			Orchestration:    &runstore.OrchestrationInfo{SuiteID: suiteID},
+		}
+		if err := st.SaveMeta(dir, meta); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.SaveEval(dir, runstore.EvalReport{RunID: runID, Task: "r-rain-window", SuiteVersion: "2.0", Passed: true}); err != nil {
+			t.Fatal(err)
+		}
+		bundle, err := st.Load(runID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return bundle
+	}
+
+	var hits int
+	var gotMeta runstore.RunMeta
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/health":
+			_ = json.NewEncoder(w).Encode(map[string]any{"chunked_upload": false})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/submissions":
+			if err := r.ParseMultipartForm(8 << 20); err != nil {
+				http.Error(w, "bad form", http.StatusBadRequest)
+				return
+			}
+			if err := json.Unmarshal([]byte(r.FormValue("meta")), &gotMeta); err != nil {
+				http.Error(w, "bad meta", http.StatusBadRequest)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(SubmitResult{OK: true, RunID: "cloud-1", URL: "/runs/cloud-1"})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	// 1. Conflicting 5 Wh meta against 100 Wh suite.json must be rejected BEFORE any HTTP call.
+	t.Run("reject_downgraded_5wh_vs_100wh_manifest", func(t *testing.T) {
+		hits = 0
+		b := setupBundle(t, 100.0, &runstore.EnergyInfo{EnergyWh: 1.0, SuiteEnergyWh: 5.0, SharedBatch: true, Source: "nvidia-smi"})
+		if _, err := Submit(ts.URL, "tok", b); err == nil {
+			t.Fatalf("expected Submit to reject conflicting 5 Wh meta vs 100 Wh manifest")
+		}
+		if hits != 0 {
+			t.Fatalf("expected zero HTTP requests on conflicting manifest, got %d", hits)
+		}
+	})
+
+	// 2. Reverse conflict (100 Wh meta against 5 Wh suite.json) must also be rejected.
+	t.Run("reject_reverse_100wh_vs_5wh_manifest", func(t *testing.T) {
+		hits = 0
+		b := setupBundle(t, 5.0, &runstore.EnergyInfo{EnergyWh: 20.0, SuiteEnergyWh: 100.0, SharedBatch: true, Source: "nvidia-smi"})
+		if _, err := Submit(ts.URL, "tok", b); err == nil {
+			t.Fatalf("expected Submit to reject conflicting 100 Wh meta vs 5 Wh manifest")
+		}
+		if hits != 0 {
+			t.Fatalf("expected zero HTTP requests on reverse conflict, got %d", hits)
+		}
+	})
+
+	// 3. nil Energy against 100 Wh suite.json must carry meter-only evidence without inventing EnergyWh.
+	t.Run("nil_energy_carries_meter_only_evidence", func(t *testing.T) {
+		hits = 0
+		gotMeta = runstore.RunMeta{}
+		b := setupBundle(t, 100.0, nil)
+		if _, err := Submit(ts.URL, "tok", b); err != nil {
+			t.Fatalf("Submit with nil Energy failed: %v", err)
+		}
+		if gotMeta.Energy == nil || !gotMeta.Energy.SharedBatch || gotMeta.Energy.SuiteEnergyWh != 100.0 || gotMeta.Energy.EnergyWh != 0 {
+			t.Fatalf("uploaded meta.Energy = %+v, want SharedBatch=true SuiteEnergyWh=100 EnergyWh=0", gotMeta.Energy)
+		}
+		if b.Meta.Energy != nil {
+			t.Fatalf("Submit mutated caller bundle.Meta.Energy: %+v", b.Meta.Energy)
+		}
+	})
+
+	// 4. Matching 100 Wh meta against 100 Wh suite.json succeeds and enforces SharedBatch=true.
+	t.Run("matching_suite_energy_succeeds", func(t *testing.T) {
+		hits = 0
+		gotMeta = runstore.RunMeta{}
+		b := setupBundle(t, 100.0, &runstore.EnergyInfo{EnergyWh: 20.0, SuiteEnergyWh: 100.0, Source: "nvidia-smi"})
+		if _, err := Submit(ts.URL, "tok", b); err != nil {
+			t.Fatalf("Submit with matching suite_energy_wh failed: %v", err)
+		}
+		if gotMeta.Energy == nil || !gotMeta.Energy.SharedBatch || gotMeta.Energy.SuiteEnergyWh != 100.0 || gotMeta.Energy.EnergyWh != 20.0 {
+			t.Fatalf("uploaded meta.Energy = %+v, want SharedBatch=true SuiteEnergyWh=100 EnergyWh=20", gotMeta.Energy)
+		}
+	})
 }

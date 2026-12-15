@@ -4034,3 +4034,323 @@ func TestV22Round4VerifiedLocalityReferenceRosterAndCutoffCounts(t *testing.T) {
 		t.Fatalf("MEDIUM #2: expected Reality row with runs_count=1 (2.0 take only), got %+v", lbWithV2Take.Rows)
 	}
 }
+
+// TestV22Round5RegressionFixtures reproduces the 3 Round 5 findings end-to-end:
+//  1. HIGH #6a: conflicting 5 Wh meta vs 100 Wh suite.json is rejected on upload (never downgraded),
+//     and nil Energy against a 100 Wh suite.json carries 100 Wh attempted on fresh server with E=0.
+//  2. HIGH #7: local raw model "org/model" with no producing route MUST NOT verify against
+//     manifest model "otherorg/model" (or "local/model"); only direct raw match verifies.
+//  3. MEDIUM #6b: exploratory board, exploratory task board, and run detail MUST agree 100% on
+//     shared-batch reconciliation using earliest canonical pins, and reconcile BEFORE comparing
+//     exploratory candidates.
+func TestV22Round5RegressionFixtures(t *testing.T) {
+	t0 := time.Date(2026, 12, 14, 19, 0, 0, 0, time.UTC)
+	rtTrue := true
+	passEval := &runstore.EvalReport{Passed: true, AvgFPS: 60, Realtime: &rtTrue}
+	failEval := &runstore.EvalReport{Passed: false, AvgFPS: 0}
+
+	// 1. HIGH #6a — conflicting 5 Wh vs 100 Wh upload rejected + nil Energy carries 100 Wh attempted
+	t.Run("high_6a_conflicting_upload_and_nil_energy", func(t *testing.T) {
+		srcConflict, err := runstore.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		const sidConflict = "r5-conflict-suite"
+		var conflictBundles []runstore.RunBundle
+		var conflictRes []runstore.SuiteBatchResult
+		for i, sc := range canonicalV2Scenes {
+			id := seedV22Run(t, srcConflict, v22FixtureOpts{
+				Task: sc, Model: "org/conflict-local", IsLocal: true, EndpointLocality: "local", WallS: 200,
+				StartedAt:     t0.Add(time.Duration(i) * time.Second),
+				EndedAt:       t0.Add(time.Duration(i)*time.Second + 200*time.Second),
+				Usage:         &runstore.UsageInfo{CostUSD: 0.00015, CostSource: "electricity", IsLocal: true},
+				Energy:        &runstore.EnergyInfo{EnergyWh: 1.0, SuiteEnergyWh: 5.0, SharedBatch: true, Source: "nvidia-smi"},
+				Orchestration: &runstore.OrchestrationInfo{SuiteID: sidConflict, SuiteConcurrency: 5, SuiteWallSeconds: 210},
+				Eval:          passEval,
+				Judge:         &runstore.JudgeReport{JudgeModel: "judge/neutral", Overall: 90},
+			})
+			b, err := srcConflict.Load(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			conflictBundles = append(conflictBundles, b)
+			conflictRes = append(conflictRes, runstore.SuiteBatchResult{
+				Scene: sc, RunID: id, SuiteVersion: "2.0", Passed: true, WallS: 200, EnergyWh: 1.0,
+			})
+		}
+		if err := srcConflict.SaveSuiteBatch(runstore.SuiteBatchRecord{
+			SuiteID: sidConflict, SuiteVersion: "2.0", Harness: "harness-a", Model: "org/conflict-local",
+			StartedAt: t0, EndedAt: t0.Add(220 * time.Second), CodingWallSeconds: 210, TotalEnergyWh: 100.0,
+			Results: conflictRes,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Local server baseline: E=0, 100 Wh, $0.015 attempted.
+		localSrv := server.New(server.Options{Store: srcConflict})
+		defer localSrv.Close()
+		localTS := httptest.NewServer(localSrv.Handler())
+		defer localTS.Close()
+		localLB, _ := fetchV22LB(t, localTS.URL, "?suite=2.0")
+		if len(localLB.Rows) != 1 || localLB.Rows[0].ScoreEfficiency != 0 ||
+			math.Abs(localLB.Rows[0].TotalAttemptedEnergyWh-100.0) > 0.05 ||
+			math.Abs(localLB.Rows[0].TotalAttemptedCostUSD-0.015) > 0.0005 {
+			t.Fatalf("local baseline unexpected: %+v", localLB.Rows)
+		}
+
+		// Fresh remote server: submitting unchanged conflicting bundles MUST fail (never yield E=772 / 5 Wh).
+		dstStore, err := runstore.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		dstSrv := server.New(server.Options{Store: dstStore, AllowSubmit: true, SubmitToken: "tok"})
+		defer dstSrv.Close()
+		dstTS := httptest.NewServer(dstSrv.Handler())
+		defer dstTS.Close()
+		for _, b := range conflictBundles {
+			if _, err := client.Submit(dstTS.URL, "tok", b); err == nil {
+				t.Fatalf("HIGH #6a: conflicting 5 Wh meta vs 100 Wh suite.json was NOT rejected on upload for %s", b.Meta.Task)
+			}
+		}
+
+		// nil Energy on all five with 100 Wh manifest: upload carries 100 Wh attempted without inventing allocations.
+		srcNil, err := runstore.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		const sidNil = "r5-nil-energy-suite"
+		var nilBundles []runstore.RunBundle
+		var nilRes []runstore.SuiteBatchResult
+		for i, sc := range canonicalV2Scenes {
+			id := seedV22Run(t, srcNil, v22FixtureOpts{
+				Task: sc, Model: "org/nil-energy-local", IsLocal: true, EndpointLocality: "local", WallS: 200,
+				StartedAt:     t0.Add(time.Duration(i) * time.Second),
+				EndedAt:       t0.Add(time.Duration(i)*time.Second + 200*time.Second),
+				Orchestration: &runstore.OrchestrationInfo{SuiteID: sidNil, SuiteConcurrency: 5, SuiteWallSeconds: 210},
+				Eval:          passEval,
+				Judge:         &runstore.JudgeReport{JudgeModel: "judge/neutral", Overall: 90},
+			})
+			b, err := srcNil.Load(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			nilBundles = append(nilBundles, b)
+			nilRes = append(nilRes, runstore.SuiteBatchResult{
+				Scene: sc, RunID: id, SuiteVersion: "2.0", Passed: true, WallS: 200,
+			})
+		}
+		if err := srcNil.SaveSuiteBatch(runstore.SuiteBatchRecord{
+			SuiteID: sidNil, SuiteVersion: "2.0", Harness: "harness-a", Model: "org/nil-energy-local",
+			StartedAt: t0, EndedAt: t0.Add(220 * time.Second), CodingWallSeconds: 210, TotalEnergyWh: 100.0,
+			Results: nilRes,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		for _, b := range nilBundles {
+			if _, err := client.Submit(dstTS.URL, "tok", b); err != nil {
+				t.Fatalf("HIGH #6a: nil Energy upload failed for %s: %v", b.Meta.Task, err)
+			}
+		}
+		dstLB, _ := fetchV22LB(t, dstTS.URL, "?suite=2.0")
+		if len(dstLB.Rows) != 1 {
+			t.Fatalf("expected 1 uploaded nil-energy row, got %d", len(dstLB.Rows))
+		}
+		r := dstLB.Rows[0]
+		if r.ScoreEfficiency != 0 || math.Abs(r.TotalAttemptedEnergyWh-100.0) > 0.05 {
+			t.Fatalf("HIGH #6a: uploaded nil-energy suite got E=%d attemptedWh=%.2f, want E=0 attemptedWh=100",
+				r.ScoreEfficiency, r.TotalAttemptedEnergyWh)
+		}
+		for _, ss := range r.SceneScores {
+			if ss.EnergyWh != 0 {
+				t.Fatalf("HIGH #6a: nil-energy upload invented per-scene EnergyWh=%.2f for %s", ss.EnergyWh, ss.ID)
+			}
+		}
+	})
+
+	// 2. HIGH #7 — local raw model "org/model" MUST NOT match manifest "otherorg/model" or "local/model"
+	t.Run("high_7_org_namespace_preserved_on_local_batch_manifest", func(t *testing.T) {
+		st, err := runstore.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		const sid = "r5-namespace-suite"
+		var batchResults []runstore.SuiteBatchResult
+		for i, sc := range canonicalV2Scenes {
+			start := t0.Add(time.Duration(i) * time.Second)
+			id := seedV22Run(t, st, v22FixtureOpts{
+				Task: sc, Model: "org/model", IsLocal: true, EndpointLocality: "local", WallS: 100,
+				StartedAt:     start,
+				EndedAt:       start.Add(100 * time.Second),
+				Usage:         &runstore.UsageInfo{CostUSD: 0.003, CostSource: "electricity", IsLocal: true},
+				Energy:        &runstore.EnergyInfo{EnergyWh: 20.0, SuiteEnergyWh: 100.0, SharedBatch: true, Source: "nvidia-smi"},
+				Orchestration: &runstore.OrchestrationInfo{SuiteID: sid, SuiteConcurrency: 5, SuiteWallSeconds: 110},
+				Eval:          passEval,
+				Judge:         &runstore.JudgeReport{JudgeModel: "judge/neutral", Overall: 90},
+			})
+			batchResults = append(batchResults, runstore.SuiteBatchResult{
+				Scene: sc, RunID: id, SuiteVersion: "2.0", Passed: true, WallS: 100,
+			})
+		}
+
+		srv := server.New(server.Options{Store: st})
+		defer srv.Close()
+		ts := httptest.NewServer(srv.Handler())
+		defer ts.Close()
+
+		for _, wrongModel := range []string{"otherorg/model", "local/model"} {
+			if err := st.SaveSuiteBatch(runstore.SuiteBatchRecord{
+				SuiteID: sid, SuiteVersion: "2.0", Harness: "harness-a", Model: wrongModel,
+				StartedAt: t0, EndedAt: t0.Add(110 * time.Second), CodingWallSeconds: 110, TotalEnergyWh: 100.0,
+				Results: batchResults,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			lb, _ := fetchV22LB(t, ts.URL, "?suite=2.0")
+			if len(lb.Rows) != 1 || lb.Rows[0].SuiteWallVerified || slices.Contains(lb.Rows[0].Badges, "fastest_suite") {
+				t.Fatalf("HIGH #7: manifest %q falsely verified raw local model org/model: %+v", wrongModel, lb.Rows)
+			}
+		}
+
+		// Positive control: exact raw model "org/model" verifies and earns fastest_suite.
+		if err := st.SaveSuiteBatch(runstore.SuiteBatchRecord{
+			SuiteID: sid, SuiteVersion: "2.0", Harness: "harness-a", Model: "org/model",
+			StartedAt: t0, EndedAt: t0.Add(110 * time.Second), CodingWallSeconds: 110, TotalEnergyWh: 100.0,
+			Results: batchResults,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		lbOK, _ := fetchV22LB(t, ts.URL, "?suite=2.0")
+		if len(lbOK.Rows) != 1 || !lbOK.Rows[0].SuiteWallVerified || !slices.Contains(lbOK.Rows[0].Badges, "fastest_suite") {
+			t.Fatalf("HIGH #7 positive control failed for exact raw model org/model: %+v", lbOK.Rows)
+		}
+	})
+
+	// 3. MEDIUM #6b — exploratory board, exploratory task board, and run detail shared energy parity
+	t.Run("medium_6b_exploratory_board_task_detail_shared_energy_parity", func(t *testing.T) {
+		st, err := runstore.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		const sid = "r5-exploratory-5wh"
+		// Scene 1: failed 96 Wh first attempt (t0), plus passing 1 Wh retry (t0+5m) in same 5 Wh suite.
+		seedV22Run(t, st, v22FixtureOpts{
+			Task: "r-rain-window", Model: "org/exp-parity", IsLocal: true, EndpointLocality: "local", WallS: 200,
+			StartedAt:     t0,
+			EndedAt:       t0.Add(200 * time.Second),
+			Usage:         &runstore.UsageInfo{CostUSD: 0.0144, CostSource: "electricity", IsLocal: true},
+			Energy:        &runstore.EnergyInfo{EnergyWh: 96.0, SuiteEnergyWh: 5.0, SharedBatch: true, Source: "nvidia-smi"},
+			Orchestration: &runstore.OrchestrationInfo{SuiteID: sid},
+			Eval:          failEval,
+		})
+		seedV22Run(t, st, v22FixtureOpts{
+			Task: "r-rain-window", Model: "org/exp-parity", IsLocal: true, EndpointLocality: "local", WallS: 200,
+			StartedAt:     t0.Add(5 * time.Minute),
+			EndedAt:       t0.Add(5*time.Minute + 200*time.Second),
+			Usage:         &runstore.UsageInfo{CostUSD: 0.00015, CostSource: "electricity", IsLocal: true},
+			Energy:        &runstore.EnergyInfo{EnergyWh: 1.0, SuiteEnergyWh: 5.0, SharedBatch: true, Source: "nvidia-smi"},
+			Orchestration: &runstore.OrchestrationInfo{SuiteID: sid},
+			Eval:          passEval,
+			Judge:         &runstore.JudgeReport{JudgeModel: "judge/neutral", Overall: 90},
+		})
+		var glassID string
+		for i, sc := range canonicalV2Scenes[1:] {
+			id := seedV22Run(t, st, v22FixtureOpts{
+				Task: sc, Model: "org/exp-parity", IsLocal: true, EndpointLocality: "local", WallS: 200,
+				StartedAt:     t0.Add(time.Duration(i+1) * time.Second),
+				EndedAt:       t0.Add(time.Duration(i+1)*time.Second + 200*time.Second),
+				Usage:         &runstore.UsageInfo{CostUSD: 0.00015, CostSource: "electricity", IsLocal: true},
+				Energy:        &runstore.EnergyInfo{EnergyWh: 1.0, SuiteEnergyWh: 5.0, SharedBatch: true, Source: "nvidia-smi"},
+				Orchestration: &runstore.OrchestrationInfo{SuiteID: sid},
+				Eval:          passEval,
+				Judge:         &runstore.JudgeReport{JudgeModel: "judge/neutral", Overall: 90},
+			})
+			if sc == "r-glass-counter" {
+				glassID = id
+			}
+		}
+		if err := st.SaveSuiteBatch(runstore.SuiteBatchRecord{
+			SuiteID: sid, SuiteVersion: "2.0", Harness: "harness-a", Model: "org/exp-parity",
+			StartedAt: t0, EndedAt: t0.Add(10 * time.Minute), CodingWallSeconds: 200, TotalEnergyWh: 5.0,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		srv := server.New(server.Options{Store: st})
+		defer srv.Close()
+		ts := httptest.NewServer(srv.Handler())
+		defer ts.Close()
+
+		lbExpFull, _ := fetchV22LB(t, ts.URL, "?suite=2.0&selection=best_of_history")
+		lbExpTask, _ := fetchV22LB(t, ts.URL, "?suite=2.0&selection=best_of_history&task=r-glass-counter")
+		if len(lbExpFull.Rows) != 1 || len(lbExpTask.Rows) != 1 {
+			t.Fatalf("expected 1 row in exploratory full & task boards, got %d / %d", len(lbExpFull.Rows), len(lbExpTask.Rows))
+		}
+		findScene := func(row server.LeaderboardRow, id string) server.SceneScore {
+			for _, ss := range row.SceneScores {
+				if ss.ID == id {
+					return ss
+				}
+			}
+			t.Fatalf("scene %s not found in row %+v", id, row.SceneScores)
+			return server.SceneScore{}
+		}
+		fullGlass := findScene(lbExpFull.Rows[0], "r-glass-counter")
+		taskGlass := findScene(lbExpTask.Rows[0], "r-glass-counter")
+
+		resp, err := http.Get(ts.URL + "/api/v1/runs/" + glassID)
+		if err != nil {
+			t.Fatalf("GET detail: %v", err)
+		}
+		defer resp.Body.Close()
+		var detail struct {
+			Score struct {
+				Efficiency int    `json:"efficiency"`
+				Total      int    `json:"total"`
+				CostValid  bool   `json:"cost_valid"`
+				CostBasis  string `json:"cost_basis"`
+			} `json:"score"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&detail); err != nil {
+			t.Fatalf("decode detail: %v", err)
+		}
+
+		if fullGlass.ScoreEfficiency != 0 || taskGlass.ScoreEfficiency != 0 || detail.Score.Efficiency != 0 {
+			t.Fatalf("MEDIUM #6b: exploratory views disagreed on r-glass-counter efficiency: full=%d task=%d detail=%d (want all 0)",
+				fullGlass.ScoreEfficiency, taskGlass.ScoreEfficiency, detail.Score.Efficiency)
+		}
+		if fullGlass.Score != taskGlass.Score || fullGlass.Score != detail.Score.Total {
+			t.Fatalf("MEDIUM #6b: exploratory views disagreed on r-glass-counter total: full=%d task=%d detail=%d",
+				fullGlass.Score, taskGlass.Score, detail.Score.Total)
+		}
+
+		// Also verify reconciliation occurs BEFORE comparing exploratory candidates:
+		// a later standalone passing run with valid electricity cost (50 Wh -> E > 0) MUST beat
+		// the unreconciled 1 Wh shared-batch candidate (E = 0) on both full and task exploratory boards!
+		validGlassID := seedV22Run(t, st, v22FixtureOpts{
+			Task: "r-glass-counter", Model: "org/exp-parity", IsLocal: true, EndpointLocality: "local", WallS: 200,
+			StartedAt:     t0.Add(15 * time.Minute),
+			EndedAt:       t0.Add(15*time.Minute + 200*time.Second),
+			Usage:         &runstore.UsageInfo{CostUSD: 0.0075, CostSource: "electricity", IsLocal: true},
+			Energy:        &runstore.EnergyInfo{EnergyWh: 50.0, Source: "nvidia-smi"},
+			Eval:          passEval,
+			Judge:         &runstore.JudgeReport{JudgeModel: "judge/neutral", Overall: 90},
+		})
+		validGlassBundle, err := st.Load(validGlassID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantGlassPubID := runstore.PublicRunID(validGlassBundle.Meta)
+		lbExpFull2, _ := fetchV22LB(t, ts.URL, "?suite=2.0&selection=best_of_history")
+		lbExpTask2, _ := fetchV22LB(t, ts.URL, "?suite=2.0&selection=best_of_history&task=r-glass-counter")
+		fullGlass2 := findScene(lbExpFull2.Rows[0], "r-glass-counter")
+		taskGlass2 := findScene(lbExpTask2.Rows[0], "r-glass-counter")
+		if fullGlass2.RunID != wantGlassPubID || taskGlass2.RunID != wantGlassPubID {
+			t.Fatalf("MEDIUM #6b: exploratory candidate selection failed to reconcile before comparing: full=%s task=%s want=%s",
+				fullGlass2.RunID, taskGlass2.RunID, wantGlassPubID)
+		}
+		if fullGlass2.ScoreEfficiency <= 0 || fullGlass2.ScoreEfficiency != taskGlass2.ScoreEfficiency {
+			t.Fatalf("MEDIUM #6b: expected positive equal efficiency on selected standalone candidate, got full=%d task=%d",
+				fullGlass2.ScoreEfficiency, taskGlass2.ScoreEfficiency)
+		}
+	})
+}

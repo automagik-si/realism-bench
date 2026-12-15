@@ -802,7 +802,6 @@ func resolveSuiteEnergyV22(
 	cfgKey string,
 	suiteID string,
 	allStoreRuns []runstore.RunBundle,
-	canonicalPinned []*runstore.RunBundle,
 ) v22SuiteEnergyResolution {
 	suiteID = strings.TrimSpace(suiteID)
 	if suiteID == "" {
@@ -884,29 +883,23 @@ func resolveSuiteEnergyV22(
 		return res
 	}
 
-	if canonicalPinned == nil {
-		fullByTask := map[string]*runstore.RunBundle{}
-		for i := range allStoreRuns {
-			cand := allStoreRuns[i]
-			if effectiveSuiteVersion(cand.Meta.SuiteVersion) != tasks.SuiteVersionV2 {
-				continue
-			}
-			if !isCanonicalSceneID(cand.Meta.Task) || v22ConfigKey(cand.Meta) != cfgKey {
-				continue
-			}
-			if isEarlierPinnedAttemptV22(fullByTask[cand.Meta.Task], cand) {
-				cCopy := cand
-				fullByTask[cand.Meta.Task] = &cCopy
-			}
+	fullByTask := map[string]*runstore.RunBundle{}
+	for i := range allStoreRuns {
+		cand := allStoreRuns[i]
+		if effectiveSuiteVersion(cand.Meta.SuiteVersion) != tasks.SuiteVersionV2 {
+			continue
 		}
-		canonicalPinned = make([]*runstore.RunBundle, 0, len(fullByTask))
-		for _, pb := range fullByTask {
-			canonicalPinned = append(canonicalPinned, pb)
+		if !isCanonicalSceneID(cand.Meta.Task) || v22ConfigKey(cand.Meta) != cfgKey {
+			continue
+		}
+		if isEarlierPinnedAttemptV22(fullByTask[cand.Meta.Task], cand) {
+			cCopy := cand
+			fullByTask[cand.Meta.Task] = &cCopy
 		}
 	}
 
 	groupByScene := map[string]*runstore.RunBundle{}
-	for _, b := range canonicalPinned {
+	for _, b := range fullByTask {
 		if b == nil || !isCanonicalSceneID(b.Meta.Task) {
 			continue
 		}
@@ -1220,37 +1213,18 @@ func isVerifiedOpenWeightsLicense(lic string) bool {
 	return allowlistedOpenWeightsLicenses[norm]
 }
 
-// batchModelMatchesRun compares a suite.json manifest model independently against a run's
-// raw model identity (meta.Model or meta.ProducingRoute), NEVER letting meta.Recipe or
-// historical judge-independence meta.ModelAliases certify a different model (RFC v2.2 HIGH #7).
+// batchModelMatchesRun compares a suite.json manifest model directly against a run's raw model
+// identity (meta.Model or meta.ProducingRoute), preserving full org/model namespaces and NEVER
+// letting CanonicalModel, meta.Recipe, or meta.ModelAliases certify a different model (RFC v2.2 HIGH #7).
 func batchModelMatchesRun(batchModel string, meta runstore.RunMeta) bool {
-	bm := strings.TrimSpace(batchModel)
+	bm := strings.ToLower(strings.TrimSpace(batchModel))
 	if bm == "" {
 		return false
 	}
-	isLocal := meta.EffectiveIsLocal()
-	bmPlain := runstore.CanonicalModel(bm, nil, false)
-	bmLocal := runstore.CanonicalModel(bm, nil, true)
-	matchesRaw := func(cand string) bool {
-		cand = strings.TrimSpace(cand)
-		if cand == "" {
-			return false
-		}
-		if strings.EqualFold(bm, cand) {
-			return true
-		}
-		if strings.EqualFold(bmPlain, runstore.CanonicalModel(cand, nil, false)) {
-			return true
-		}
-		if isLocal && strings.EqualFold(bmLocal, runstore.CanonicalModel(cand, nil, true)) {
-			return true
-		}
-		return false
-	}
-	if matchesRaw(meta.Model) {
+	if m := strings.ToLower(strings.TrimSpace(meta.Model)); m != "" && bm == m {
 		return true
 	}
-	if strings.TrimSpace(meta.ProducingRoute) != "" && matchesRaw(meta.ProducingRoute) {
+	if pr := strings.ToLower(strings.TrimSpace(meta.ProducingRoute)); pr != "" && bm == pr {
 		return true
 	}
 	return false

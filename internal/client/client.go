@@ -102,11 +102,26 @@ func Submit(cloudURL, token string, bundle runstore.RunBundle) (SubmitResult, er
 		}
 		bundleRoot = r
 	}
-	if bundle.Meta.Energy != nil && !(bundle.Meta.Energy.SuiteEnergyWh > 0 && !math.IsNaN(bundle.Meta.Energy.SuiteEnergyWh) && !math.IsInf(bundle.Meta.Energy.SuiteEnergyWh, 0)) {
-		if suiteTotalWh := localSuiteMeteredEnergyWh(bundle); suiteTotalWh > 0 {
+	if suiteTotalWh := localSuiteMeteredEnergyWh(bundle); suiteTotalWh > 0 {
+		if bundle.Meta.Energy == nil {
+			bundle.Meta.Energy = &runstore.EnergyInfo{
+				SharedBatch:   true,
+				SuiteEnergyWh: suiteTotalWh,
+			}
+		} else {
 			en := *bundle.Meta.Energy
+			if en.SuiteEnergyWh > 0 && !math.IsNaN(en.SuiteEnergyWh) && !math.IsInf(en.SuiteEnergyWh, 0) {
+				batchTol := math.Max(0.05, 0.01*suiteTotalWh)
+				if math.Abs(en.SuiteEnergyWh-suiteTotalWh) > batchTol {
+					return SubmitResult{}, fmt.Errorf("cannot publish run: energy.suite_energy_wh (%.2f Wh) conflicts with local suite manifest total (%.2f Wh)", en.SuiteEnergyWh, suiteTotalWh)
+				}
+				if suiteTotalWh > en.SuiteEnergyWh {
+					en.SuiteEnergyWh = suiteTotalWh
+				}
+			} else {
+				en.SuiteEnergyWh = suiteTotalWh
+			}
 			en.SharedBatch = true
-			en.SuiteEnergyWh = suiteTotalWh
 			bundle.Meta.Energy = &en
 		}
 	}
