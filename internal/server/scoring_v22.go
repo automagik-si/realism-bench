@@ -381,8 +381,8 @@ func isVerifiedLocalInference(meta runstore.RunMeta) bool {
 }
 
 // hasExplicitLocalRoutePrefix reports whether meta carries an explicit "local/" route prefix
-// without being marked remote (used only for legacy host-alias display/sanitization, NEVER for
-// Wh electricity cost acceptance or Best Local award eligibility).
+// without being marked remote (used ONLY for host-alias recipe sanitization, NEVER for
+// row.IsLocal, deployment=local filtering, Wh electricity cost acceptance, or Best Local).
 func hasExplicitLocalRoutePrefix(meta runstore.RunMeta) bool {
 	if strings.EqualFold(strings.TrimSpace(meta.EndpointLocality), "remote") {
 		return false
@@ -776,32 +776,76 @@ func applyUnreconciledSharedEnergyV22(res *v22SceneResult) {
 	}
 }
 
-// meteredSuiteEnergyWhV22 resolves any suite-level metered energy total (from either
-// run.Meta.Energy.SuiteEnergyWh or trusted suites/<suite_id>/suite.json TotalEnergyWh)
-// and reports whether shared-batch reconciliation is required (including runner-format
-// batches that omit shared_batch=true and record TotalEnergyWh only in suite.json).
-func meteredSuiteEnergyWhV22(
+type v22SuiteEnergyResolution struct {
+	NeedsRecon  bool
+	HasMeter    bool
+	MeteredWh   float64
+	Conflicting bool
+	Reconciled  bool
+}
+
+func runSuiteIDV22(meta runstore.RunMeta) string {
+	if meta.Orchestration == nil {
+		return ""
+	}
+	return strings.TrimSpace(meta.Orchestration.SuiteID)
+}
+
+// resolveSuiteEnergyV22 resolves the single suite-wide energy meter and reconciliation verdict
+// for (cfgKey, suiteID) across ALL Suite 2.0 runs sharing (cfgKey, suiteID) in allStoreRuns
+// (including non-canonical custom tasks that may carry suite_energy_wh) plus suites/<suite_id>/suite.json.
+// Only canonical 5-scene pinned allocations are summed against the resolved meter so every
+// affected slot across board, task view, and detail gets one uniform verdict (RFC v2.2 HIGH #6).
+func resolveSuiteEnergyV22(
 	store *runstore.Store,
 	batchCache map[string]*runstore.SuiteBatchRecord,
-	b *runstore.RunBundle,
-) (suiteID string, meteredWh float64, needsRecon bool) {
-	if b == nil {
-		return "", 0, false
+	cfgKey string,
+	suiteID string,
+	allStoreRuns []runstore.RunBundle,
+	canonicalPinned []*runstore.RunBundle,
+) v22SuiteEnergyResolution {
+	suiteID = strings.TrimSpace(suiteID)
+	if suiteID == "" {
+		return v22SuiteEnergyResolution{}
 	}
-	if b.Meta.Orchestration != nil {
-		suiteID = strings.TrimSpace(b.Meta.Orchestration.SuiteID)
-	}
-	if b.Meta.Energy != nil {
-		if b.Meta.Energy.SharedBatch {
-			needsRecon = true
+
+	var res v22SuiteEnergyResolution
+	hasRunSuiteWh := false
+	baseRunSuiteWh := 0.0
+	for i := range allStoreRuns {
+		b := &allStoreRuns[i]
+		if effectiveSuiteVersion(b.Meta.SuiteVersion) != tasks.SuiteVersionV2 {
+			continue
 		}
-		if isFinitePos(b.Meta.Energy.SuiteEnergyWh) {
-			meteredWh = b.Meta.Energy.SuiteEnergyWh
-			needsRecon = true
+		if runSuiteIDV22(b.Meta) != suiteID || v22ConfigKey(b.Meta) != cfgKey {
+			continue
+		}
+		en := b.Meta.Energy
+		if en == nil {
+			continue
+		}
+		if en.SharedBatch {
+			res.NeedsRecon = true
+		}
+		if isFinitePos(en.SuiteEnergyWh) {
+			res.NeedsRecon = true
+			if !hasRunSuiteWh {
+				hasRunSuiteWh = true
+				baseRunSuiteWh = en.SuiteEnergyWh
+			} else {
+				suiteTol := math.Max(1e-3, 1e-4*baseRunSuiteWh)
+				if math.Abs(en.SuiteEnergyWh-baseRunSuiteWh) > suiteTol {
+					res.Conflicting = true
+				}
+				if en.SuiteEnergyWh > baseRunSuiteWh {
+					baseRunSuiteWh = en.SuiteEnergyWh
+				}
+			}
 		}
 	}
-	if suiteID != "" && store != nil {
-		var batch *runstore.SuiteBatchRecord
+
+	var batch *runstore.SuiteBatchRecord
+	if store != nil {
 		if batchCache != nil {
 			var ok bool
 			if batch, ok = batchCache[suiteID]; !ok {
@@ -813,110 +857,87 @@ func meteredSuiteEnergyWhV22(
 		} else if loaded, err := store.LoadSuiteBatch(suiteID); err == nil {
 			batch = loaded
 		}
-		if batch != nil && isFinitePos(batch.TotalEnergyWh) {
-			needsRecon = true
-			if batch.TotalEnergyWh > meteredWh {
-				meteredWh = batch.TotalEnergyWh
+	}
+	hasBatchTotal := batch != nil && isFinitePos(batch.TotalEnergyWh)
+	if hasBatchTotal {
+		res.NeedsRecon = true
+		if hasRunSuiteWh {
+			batchTol := math.Max(0.05, 0.01*batch.TotalEnergyWh)
+			if math.Abs(batch.TotalEnergyWh-baseRunSuiteWh) > batchTol {
+				res.Conflicting = true
 			}
 		}
 	}
-	return suiteID, meteredWh, needsRecon
-}
 
-// isSharedBatchEnergyReconciledV22 checks whether the canonical 5-scene pinned runs sharing
-// (configKey, suiteID) have positive finite per-scene energy_wh allocations that sum to the
-// trusted metered suite total (both energy.suite_energy_wh and suites/<suite_id>/suite.json
-// total_energy_wh, even when shared_batch is omitted). Non-canonical custom tasks NEVER
-// contribute energy toward reconciling a canonical batch meter (RFC v2.2 HIGH #6).
-func isSharedBatchEnergyReconciledV22(
-	store *runstore.Store,
-	cfgKey string,
-	suiteID string,
-	pinnedRuns []*runstore.RunBundle,
-) bool {
-	suiteID = strings.TrimSpace(suiteID)
-	if suiteID == "" {
-		return false
+	if !res.NeedsRecon {
+		return res
 	}
-	var batch *runstore.SuiteBatchRecord
-	if store != nil {
-		if loaded, err := store.LoadSuiteBatch(suiteID); err == nil {
-			batch = loaded
+	if hasBatchTotal && hasRunSuiteWh {
+		res.MeteredWh = math.Max(batch.TotalEnergyWh, baseRunSuiteWh)
+	} else if hasBatchTotal {
+		res.MeteredWh = batch.TotalEnergyWh
+	} else if hasRunSuiteWh {
+		res.MeteredWh = baseRunSuiteWh
+	}
+	res.HasMeter = isFinitePos(res.MeteredWh)
+	if !res.HasMeter || res.Conflicting {
+		return res
+	}
+
+	if canonicalPinned == nil {
+		fullByTask := map[string]*runstore.RunBundle{}
+		for i := range allStoreRuns {
+			cand := allStoreRuns[i]
+			if effectiveSuiteVersion(cand.Meta.SuiteVersion) != tasks.SuiteVersionV2 {
+				continue
+			}
+			if !isCanonicalSceneID(cand.Meta.Task) || v22ConfigKey(cand.Meta) != cfgKey {
+				continue
+			}
+			if isEarlierPinnedAttemptV22(fullByTask[cand.Meta.Task], cand) {
+				cCopy := cand
+				fullByTask[cand.Meta.Task] = &cCopy
+			}
+		}
+		canonicalPinned = make([]*runstore.RunBundle, 0, len(fullByTask))
+		for _, pb := range fullByTask {
+			canonicalPinned = append(canonicalPinned, pb)
 		}
 	}
-	hasBatchTotal := batch != nil && isFinitePos(batch.TotalEnergyWh)
 
 	groupByScene := map[string]*runstore.RunBundle{}
-	for _, b := range pinnedRuns {
+	for _, b := range canonicalPinned {
 		if b == nil || !isCanonicalSceneID(b.Meta.Task) {
 			continue
 		}
-		if b.Meta.Orchestration == nil || strings.TrimSpace(b.Meta.Orchestration.SuiteID) != suiteID {
-			continue
-		}
-		if v22ConfigKey(b.Meta) != cfgKey {
+		if runSuiteIDV22(b.Meta) != suiteID || v22ConfigKey(b.Meta) != cfgKey {
 			continue
 		}
 		if b.Meta.Energy == nil {
 			continue
 		}
-		if !b.Meta.Energy.SharedBatch && !isFinitePos(b.Meta.Energy.SuiteEnergyWh) && !hasBatchTotal {
-			continue
-		}
 		groupByScene[b.Meta.Task] = b
 	}
 	if len(groupByScene) == 0 {
-		return false
+		return res
 	}
 
-	hasRunSuiteWh := false
-	baseSuiteWh := 0.0
 	allocSum := 0.0
 	for _, sm := range canonicalV1Scenes {
 		b := groupByScene[sm.ID]
 		if b == nil {
 			continue
 		}
-		en := b.Meta.Energy
-		if en.SharedBatch && !isFinitePos(en.SuiteEnergyWh) {
-			return false
+		if !isFinitePos(b.Meta.Energy.EnergyWh) {
+			return res
 		}
-		if isFinitePos(en.SuiteEnergyWh) {
-			if !hasRunSuiteWh {
-				hasRunSuiteWh = true
-				baseSuiteWh = en.SuiteEnergyWh
-			} else {
-				suiteTol := math.Max(1e-3, 1e-4*baseSuiteWh)
-				if math.Abs(en.SuiteEnergyWh-baseSuiteWh) > suiteTol {
-					return false
-				}
-			}
-		}
-		if !isFinitePos(en.EnergyWh) {
-			return false
-		}
-		allocSum += en.EnergyWh
+		allocSum += b.Meta.Energy.EnergyWh
 	}
-
-	if !hasRunSuiteWh && !hasBatchTotal {
-		return false
+	reconTol := math.Max(0.05, 0.01*res.MeteredWh)
+	if math.Abs(allocSum-res.MeteredWh) <= reconTol {
+		res.Reconciled = true
 	}
-	if hasRunSuiteWh {
-		reconTol := math.Max(0.05, 0.01*baseSuiteWh)
-		if math.Abs(allocSum-baseSuiteWh) > reconTol {
-			return false
-		}
-	}
-	if hasBatchTotal {
-		batchTol := math.Max(0.05, 0.01*batch.TotalEnergyWh)
-		if hasRunSuiteWh && math.Abs(batch.TotalEnergyWh-baseSuiteWh) > batchTol {
-			return false
-		}
-		if math.Abs(allocSum-batch.TotalEnergyWh) > batchTol {
-			return false
-		}
-	}
-	return true
+	return res
 }
 
 // isEarlierPinnedAttemptV22 pins the official Suite 2.0 attempt per (configuration, scene)
@@ -1200,8 +1221,8 @@ func isVerifiedOpenWeightsLicense(lic string) bool {
 }
 
 // batchModelMatchesRun compares a suite.json manifest model independently against a run's
-// raw model identity (meta.Model, ProducingRoute, and ModelAliases), NEVER letting meta.Recipe
-// overwrite the manifest model during comparison (RFC v2.2 HIGH #7).
+// raw model identity (meta.Model or meta.ProducingRoute), NEVER letting meta.Recipe or
+// historical judge-independence meta.ModelAliases certify a different model (RFC v2.2 HIGH #7).
 func batchModelMatchesRun(batchModel string, meta runstore.RunMeta) bool {
 	bm := strings.TrimSpace(batchModel)
 	if bm == "" {
@@ -1231,11 +1252,6 @@ func batchModelMatchesRun(batchModel string, meta runstore.RunMeta) bool {
 	}
 	if strings.TrimSpace(meta.ProducingRoute) != "" && matchesRaw(meta.ProducingRoute) {
 		return true
-	}
-	for _, alias := range meta.ModelAliases {
-		if matchesRaw(alias) {
-			return true
-		}
 	}
 	return false
 }

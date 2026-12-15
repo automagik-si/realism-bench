@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"mime/multipart"
 	"net/http"
 	"net/url"
@@ -101,6 +102,14 @@ func Submit(cloudURL, token string, bundle runstore.RunBundle) (SubmitResult, er
 		}
 		bundleRoot = r
 	}
+	if bundle.Meta.Energy != nil && !(bundle.Meta.Energy.SuiteEnergyWh > 0 && !math.IsNaN(bundle.Meta.Energy.SuiteEnergyWh) && !math.IsInf(bundle.Meta.Energy.SuiteEnergyWh, 0)) {
+		if suiteTotalWh := localSuiteMeteredEnergyWh(bundle); suiteTotalWh > 0 {
+			en := *bundle.Meta.Energy
+			en.SharedBatch = true
+			en.SuiteEnergyWh = suiteTotalWh
+			bundle.Meta.Energy = &en
+		}
+	}
 	bundle.Meta = wireMeta(bundle.Meta)
 	httpClient := &http.Client{Timeout: 5 * time.Minute}
 
@@ -133,6 +142,47 @@ func wireMeta(meta runstore.RunMeta) runstore.RunMeta {
 		m.Model = m.ProducingRoute
 	}
 	return m
+}
+
+// localSuiteMeteredEnergyWh reads any positive rig_energy_wh / total_energy_wh from a local
+// <store>/suites/<suite_id>/suite.json manifest alongside bundle.Dir so existing and new
+// parallel-suite bundles always carry their trusted rig meter when uploaded.
+func localSuiteMeteredEnergyWh(bundle runstore.RunBundle) float64 {
+	if bundle.Dir == "" || bundle.Meta.Orchestration == nil {
+		return 0
+	}
+	suiteID := strings.TrimSpace(bundle.Meta.Orchestration.SuiteID)
+	if suiteID == "" || suiteID == "." || suiteID == ".." || strings.ContainsAny(suiteID, `/\`) {
+		return 0
+	}
+	runsDir := filepath.Dir(filepath.Dir(filepath.Clean(bundle.Dir)))
+	if filepath.Base(runsDir) != "runs" {
+		return 0
+	}
+	suitePath := filepath.Join(filepath.Dir(runsDir), "suites", suiteID, "suite.json")
+	info, err := os.Lstat(suitePath)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return 0
+	}
+	data, err := os.ReadFile(suitePath)
+	if err != nil {
+		return 0
+	}
+	var rec struct {
+		TotalEnergyWh float64 `json:"total_energy_wh"`
+		RigEnergyWh   float64 `json:"rig_energy_wh"`
+	}
+	if err := json.Unmarshal(data, &rec); err != nil {
+		return 0
+	}
+	best := 0.0
+	if rec.TotalEnergyWh > 0 && !math.IsNaN(rec.TotalEnergyWh) && !math.IsInf(rec.TotalEnergyWh, 0) {
+		best = rec.TotalEnergyWh
+	}
+	if rec.RigEnergyWh > best && !math.IsNaN(rec.RigEnergyWh) && !math.IsInf(rec.RigEnergyWh, 0) {
+		best = rec.RigEnergyWh
+	}
+	return best
 }
 
 // AttachRecipe retroactively stamps or updates a run's RecipeInfo on an already-submitted

@@ -410,3 +410,101 @@ func TestPatchOrchestrationSanitizesWireAndRejectsUnrepresentableRole(t *testing
 		t.Fatalf("expected 0 HTTP requests on unrepresentable roles, got %d", hits)
 	}
 }
+
+func TestSubmitCarriesSuiteJSONMeterIntoUploadedMeta(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		suiteJSON string
+		wantWh    float64
+	}{
+		{
+			name:      "total_energy_wh",
+			suiteJSON: `{"suite_id":"suite-meter-1","suite_version":"2.0","total_energy_wh":100.0}`,
+			wantWh:    100.0,
+		},
+		{
+			name:      "rig_energy_wh",
+			suiteJSON: `{"suite_id":"suite-meter-2","suite_version":"2.0","rig_energy_wh":85.5}`,
+			wantWh:    85.5,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st, err := runstore.Open(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			suiteID := "suite-meter-1"
+			if tc.name == "rig_energy_wh" {
+				suiteID = "suite-meter-2"
+			}
+			suiteDir := filepath.Join(st.SuitesDir(), suiteID)
+			if err := os.MkdirAll(suiteDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(suiteDir, "suite.json"), []byte(tc.suiteJSON), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			runID, dir, err := st.NewRunDir("r-rain-window", "qwen", "org/model")
+			if err != nil {
+				t.Fatal(err)
+			}
+			meta := runstore.RunMeta{
+				ID:               runID,
+				Task:             "r-rain-window",
+				SuiteVersion:     "2.0",
+				User:             "demo",
+				Harness:          "qwen",
+				Model:            "org/model",
+				IsLocal:          true,
+				EndpointLocality: "local",
+				Energy:           &runstore.EnergyInfo{EnergyWh: 1.0, Source: "nvidia-smi"},
+				Orchestration:    &runstore.OrchestrationInfo{SuiteID: suiteID},
+			}
+			if err := st.SaveMeta(dir, meta); err != nil {
+				t.Fatal(err)
+			}
+			if err := st.SaveEval(dir, runstore.EvalReport{RunID: runID, Task: "r-rain-window", SuiteVersion: "2.0", Passed: true}); err != nil {
+				t.Fatal(err)
+			}
+			bundle, err := st.Load(runID)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var gotMeta runstore.RunMeta
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/api/v1/health":
+					_ = json.NewEncoder(w).Encode(map[string]any{"chunked_upload": false})
+				case r.Method == http.MethodPost && r.URL.Path == "/api/v1/submissions":
+					if err := r.ParseMultipartForm(8 << 20); err != nil {
+						t.Errorf("parse multipart: %v", err)
+						http.Error(w, "bad form", http.StatusBadRequest)
+						return
+					}
+					if err := json.Unmarshal([]byte(r.FormValue("meta")), &gotMeta); err != nil {
+						t.Errorf("decode uploaded meta: %v", err)
+						http.Error(w, "bad meta", http.StatusBadRequest)
+						return
+					}
+					_ = json.NewEncoder(w).Encode(SubmitResult{OK: true, RunID: "cloud-1", URL: "/runs/cloud-1"})
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer ts.Close()
+
+			if _, err := Submit(ts.URL, "tok", bundle); err != nil {
+				t.Fatalf("Submit failed: %v", err)
+			}
+			if gotMeta.Energy == nil || !gotMeta.Energy.SharedBatch || gotMeta.Energy.SuiteEnergyWh != tc.wantWh {
+				t.Fatalf("uploaded meta.Energy = %+v, want SharedBatch=true SuiteEnergyWh=%.1f", gotMeta.Energy, tc.wantWh)
+			}
+			// Must not mutate caller's bundle.Meta.Energy in place.
+			if bundle.Meta.Energy.SharedBatch || bundle.Meta.Energy.SuiteEnergyWh != 0 {
+				t.Fatalf("Submit mutated caller bundle.Meta.Energy: %+v", bundle.Meta.Energy)
+			}
+		})
+	}
+}

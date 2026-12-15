@@ -1308,6 +1308,10 @@ func backfillParallelSuiteBundle(meta *runstore.RunMeta, r *paneResultSummary, s
 			ElectricityUSD: sceneElec,
 			Source:         suiteEnergy.Source,
 		}
+		if suiteEnergy.EnergyWh > 0 && !math.IsNaN(suiteEnergy.EnergyWh) && !math.IsInf(suiteEnergy.EnergyWh, 0) {
+			meta.Energy.SharedBatch = true
+			meta.Energy.SuiteEnergyWh = suiteEnergy.EnergyWh
+		}
 		r.EnergyWh = sceneWh
 		if meta.Usage == nil {
 			meta.Usage = &runstore.UsageInfo{IsLocal: true}

@@ -683,6 +683,9 @@ func TestRunHeadlessParallelSuiteLocalityAndBackfill(t *testing.T) {
 		if explicitMeta.Energy == nil || explicitMeta.Energy.EnergyWh != 25.0 {
 			t.Fatalf("expected 25.0 Wh backfilled, got %+v", explicitMeta.Energy)
 		}
+		if !explicitMeta.Energy.SharedBatch || explicitMeta.Energy.SuiteEnergyWh != 50.0 {
+			t.Fatalf("expected shared_batch=true and suite_energy_wh=50.0, got %+v", explicitMeta.Energy)
+		}
 		if explicitMeta.Usage == nil || !explicitMeta.Usage.IsLocal || explicitMeta.Usage.CostSource != "electricity" || explicitMeta.Usage.CostUSD <= 0 {
 			t.Fatalf("expected local usage with electricity cost, got %+v", explicitMeta.Usage)
 		}

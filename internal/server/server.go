@@ -244,7 +244,8 @@ func publicBundle(b *runstore.RunBundle) *runstore.RunBundle {
 	cp.Meta.PublicID = ""
 	cp.Meta.ModelAliases = nil  // internal comparison identities only
 	cp.Meta.ProducingRoute = "" // internal routing metadata only
-	if effectiveSuiteVersion(cp.Meta.SuiteVersion) != tasks.SuiteVersionV2 {
+	isV2 := effectiveSuiteVersion(cp.Meta.SuiteVersion) == tasks.SuiteVersionV2
+	if !isV2 {
 		cp.Meta = stripV22FieldsForLegacyMeta(cp.Meta)
 	}
 	if cp.Eval != nil {
@@ -256,9 +257,16 @@ func publicBundle(b *runstore.RunBundle) *runstore.RunBundle {
 		cp.Eval = &ev
 	}
 	if cp.Judge != nil {
-		jr := *cp.Judge
-		jr.RunID = pubID
-		cp.Judge = &jr
+		if isV2 {
+			if jValid, _, _ := validateStoredJudgeForV22(b); !jValid {
+				cp.Judge = nil
+			}
+		}
+		if cp.Judge != nil {
+			jr := *cp.Judge
+			jr.RunID = pubID
+			cp.Judge = &jr
+		}
 	}
 	return &cp
 }
@@ -2384,6 +2392,10 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 		if tierFilter != "" && strings.ToLower(taskTiers[strings.TrimSpace(rv.Task)]) != tierFilter {
 			continue
 		}
+		if (suiteFilter == tasks.SuiteVersionV2 || rvSuite == tasks.SuiteVersionV2) &&
+			!voteCutoff.IsZero() && !rv.CreatedAt.IsZero() && rv.CreatedAt.After(voteCutoff) {
+			continue
+		}
 		verified := runstore.IsVerifiedVoterTier(rv.VoterTier)
 		if verified {
 			verifiedRealityVotes++
@@ -2395,7 +2407,17 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 		}
 		realityVotes = append(realityVotes, rv)
 	}
-	realTakes, _ := s.opts.Store.ListRealTakes(taskFilter)
+	rawRealTakes, _ := s.opts.Store.ListRealTakes(taskFilter)
+	realTakes := rawRealTakes
+	if suiteFilter != "all" {
+		filtered := make([]runstore.RealTake, 0, len(rawRealTakes))
+		for _, rt := range rawRealTakes {
+			if effectiveSuiteVersion(rt.SuiteVersion) == suiteFilter {
+				filtered = append(filtered, rt)
+			}
+		}
+		realTakes = filtered
+	}
 
 	type sceneAgg struct {
 		runs          int
@@ -2637,7 +2659,7 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 	var allStoreRunsForSharedEnergy []runstore.RunBundle
 	loadedFullStoreForSharedEnergy := false
 	ensureSharedEnergyPool := func() []runstore.RunBundle {
-		if taskFilter == "" && tierFilter == "" {
+		if taskFilter == "" {
 			return rawAllRuns
 		}
 		if !loadedFullStoreForSharedEnergy {
@@ -2649,52 +2671,29 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 		return allStoreRunsForSharedEnergy
 	}
 	suiteBatchCache := map[string]*runstore.SuiteBatchRecord{}
+	suiteEnergyCache := map[string]v22SuiteEnergyResolution{}
+	resolveSuiteEnergyForCfg := func(cfgKey, sid string, canonicalPinned []*runstore.RunBundle) v22SuiteEnergyResolution {
+		sid = strings.TrimSpace(sid)
+		if sid == "" {
+			return v22SuiteEnergyResolution{}
+		}
+		cacheKey := cfgKey + "\x00" + sid
+		if cached, ok := suiteEnergyCache[cacheKey]; ok {
+			return cached
+		}
+		res := resolveSuiteEnergyV22(s.opts.Store, suiteBatchCache, cfgKey, sid, ensureSharedEnergyPool(), canonicalPinned)
+		suiteEnergyCache[cacheKey] = res
+		return res
+	}
 	reconcileV22SharedEnergyForAgg := func(agg *sysAgg) {
-		var pinned []*runstore.RunBundle
-		needsSharedCheck := false
-		for tid, sa := range agg.byScene {
-			if sa.bestRun == nil {
-				continue
-			}
-			if isCanonicalSceneID(tid) {
-				pinned = append(pinned, sa.bestRun)
-			}
-			if sa.bestRun.Meta.Energy != nil {
-				if _, _, needs := meteredSuiteEnergyWhV22(s.opts.Store, suiteBatchCache, sa.bestRun); needs {
-					needsSharedCheck = true
+		var canonicalPinned []*runstore.RunBundle
+		if exploratory && taskFilter == "" && tierFilter == "" {
+			for tid, sa := range agg.byScene {
+				if sa.bestRun != nil && isCanonicalSceneID(tid) {
+					canonicalPinned = append(canonicalPinned, sa.bestRun)
 				}
 			}
 		}
-		if !needsSharedCheck {
-			return
-		}
-		// When viewing a filtered task/tier slice, reconcile against the config's full canonical
-		// pinned runs so single-task/detail views agree identically with the full 5-scene board.
-		// Non-canonical custom tasks NEVER contribute energy toward reconciling a canonical batch.
-		reconPool := pinned
-		if taskFilter != "" || tierFilter != "" {
-			fullByTask := map[string]*runstore.RunBundle{}
-			for _, b := range ensureSharedEnergyPool() {
-				if effectiveSuiteVersion(b.Meta.SuiteVersion) != tasks.SuiteVersionV2 {
-					continue
-				}
-				if !isCanonicalSceneID(b.Meta.Task) {
-					continue
-				}
-				if v22ConfigKey(b.Meta) != agg.key {
-					continue
-				}
-				if isEarlierPinnedAttemptV22(fullByTask[b.Meta.Task], b) {
-					bCopy := b
-					fullByTask[b.Meta.Task] = &bCopy
-				}
-			}
-			reconPool = make([]*runstore.RunBundle, 0, len(fullByTask))
-			for _, pb := range fullByTask {
-				reconPool = append(reconPool, pb)
-			}
-		}
-		suiteReconCache := map[string]bool{}
 		for _, sa := range agg.byScene {
 			if sa.bestRun == nil || sa.bestRun.Meta.Energy == nil {
 				continue
@@ -2702,19 +2701,16 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 			if sa.bestV22.Cost.Basis != "electricity" {
 				continue
 			}
-			sid, _, needs := meteredSuiteEnergyWhV22(s.opts.Store, suiteBatchCache, sa.bestRun)
-			if !needs {
+			sid := runSuiteIDV22(sa.bestRun.Meta)
+			if sid == "" {
+				if sa.bestRun.Meta.Energy.SharedBatch || isFinitePos(sa.bestRun.Meta.Energy.SuiteEnergyWh) {
+					applyUnreconciledSharedEnergyV22(&sa.bestV22)
+					sa.bestTech = sa.bestV22.Total
+				}
 				continue
 			}
-			reconciled := false
-			if sid != "" {
-				var ok bool
-				if reconciled, ok = suiteReconCache[sid]; !ok {
-					reconciled = isSharedBatchEnergyReconciledV22(s.opts.Store, agg.key, sid, reconPool)
-					suiteReconCache[sid] = reconciled
-				}
-			}
-			if !reconciled {
+			sres := resolveSuiteEnergyForCfg(agg.key, sid, canonicalPinned)
+			if sres.NeedsRecon && !sres.Reconciled {
 				applyUnreconciledSharedEnergyV22(&sa.bestV22)
 				sa.bestTech = sa.bestV22.Total
 			}
@@ -2935,6 +2931,10 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 		if hasReality {
 			fitSystems = append(fitSystems, realitySysKey)
 			for _, rt := range realTakes {
+				rtIsV2 := effectiveSuiteVersion(rt.SuiteVersion) == tasks.SuiteVersionV2
+				if rtIsV2 != isV2 {
+					continue
+				}
 				fitBuilds = append(fitBuilds, rating.Build{Run: "real:" + rt.ID, System: realitySysKey})
 			}
 		}
@@ -3164,21 +3164,21 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 		selectedHardwareGPU := ""
 		selectedLatestRunID := ""
 		v2AllSelectedVerifiedLocal := false
-		v2AllSelectedDisplayLocal := false
+		v2AllSelectedSanitizeLocal := false
 		v2AllSelectedOpenWeights := false
 		v2HasVisibleVideo := false
 		if isV2Row {
 			pinnedCount := 0
 			verifiedLocalCount := 0
-			displayLocalCount := 0
+			sanitizeLocalCount := 0
 			openWeightsCount := 0
 			collectSelected := func(b *runstore.RunBundle) {
 				pinnedCount++
 				if isVerifiedLocalInference(b.Meta) {
 					verifiedLocalCount++
-					displayLocalCount++
+					sanitizeLocalCount++
 				} else if hasExplicitLocalRoutePrefix(b.Meta) {
-					displayLocalCount++
+					sanitizeLocalCount++
 				}
 				if isVerifiedOpenWeightsRun(b.Meta) {
 					openWeightsCount++
@@ -3217,7 +3217,7 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			v2AllSelectedVerifiedLocal = pinnedCount > 0 && verifiedLocalCount == pinnedCount
-			v2AllSelectedDisplayLocal = pinnedCount > 0 && displayLocalCount == pinnedCount
+			v2AllSelectedSanitizeLocal = pinnedCount > 0 && sanitizeLocalCount == pinnedCount
 			v2AllSelectedOpenWeights = pinnedCount > 0 && openWeightsCount == pinnedCount
 		}
 
@@ -3226,7 +3226,7 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 		rowLatestID := agg.latestID
 		rowHasVideo := agg.hasVideo
 		if isV2Row {
-			rowIsLocal = v2AllSelectedDisplayLocal
+			rowIsLocal = v2AllSelectedVerifiedLocal
 			rowRecipe = selectedMetaRecipe
 			rowLatestID = selectedLatestRunID
 			rowHasVideo = v2HasVisibleVideo
@@ -3260,7 +3260,7 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 			IsRealtime:     agg.realtimePass > 0,
 			LatestRunID:    rowLatestID,
 			HasVideo:       rowHasVideo,
-			Recipe:         runstore.SanitizeRecipeForPublic(rowRecipe, rowIsLocal || (!isV2Row && agg.isLocal)),
+			Recipe:         runstore.SanitizeRecipeForPublic(rowRecipe, rowIsLocal || (isV2Row && v2AllSelectedSanitizeLocal) || (!isV2Row && agg.isLocal)),
 			RealityVotes:   agg.rvTotal,
 			TierVotes:      agg.tierN,
 			FooledCount:    agg.fooledCount,
@@ -3475,11 +3475,15 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 								bestElecUSDSum += en.ElectricityUSD
 								bestElecUSDN++
 							}
-							sid, meteredWh, needsMeter := meteredSuiteEnergyWhV22(s.opts.Store, suiteBatchCache, sa.bestRun)
-							if isV2Row && needsMeter && isFinitePos(meteredWh) && sid != "" {
+							sid := runSuiteIDV22(sa.bestRun.Meta)
+							var sres v22SuiteEnergyResolution
+							if isV2Row && sid != "" {
+								sres = resolveSuiteEnergyForCfg(agg.key, sid, nil)
+							}
+							if isV2Row && sid != "" && sres.NeedsRecon && sres.HasMeter {
 								if !seenSharedEnergySuites[sid] {
 									seenSharedEnergySuites[sid] = true
-									bestEnergySum += meteredWh
+									bestEnergySum += sres.MeteredWh
 								}
 								if isFinitePos(en.EnergyWh) {
 									ss.EnergyWh = en.EnergyWh
@@ -3874,16 +3878,20 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 			for i := range agg.runs {
 				run := &agg.runs[i]
 				c := resolveSceneCostV22(run.Meta)
-				sid, meteredWh, needsMeter := meteredSuiteEnergyWhV22(s.opts.Store, suiteBatchCache, run)
-				if needsMeter && isFinitePos(meteredWh) && sid != "" {
+				sid := runSuiteIDV22(run.Meta)
+				var sres v22SuiteEnergyResolution
+				if sid != "" {
+					sres = resolveSuiteEnergyForCfg(agg.key, sid, nil)
+				}
+				if sid != "" && sres.NeedsRecon && sres.HasMeter {
 					if !attemptedSharedEnergySuites[sid] {
 						attemptedSharedEnergySuites[sid] = true
-						attemptedEnergySum += meteredWh
+						attemptedEnergySum += sres.MeteredWh
 					}
 					if c.Basis == "electricity" {
 						if !attemptedSharedCostSuites[sid] {
 							attemptedSharedCostSuites[sid] = true
-							attemptedCostSum += meteredWh * referenceKWhRateUSD / 1000.0
+							attemptedCostSum += sres.MeteredWh * referenceKWhRateUSD / 1000.0
 						}
 					} else if c.Valid && isFinitePos(c.USD) {
 						attemptedCostSum += c.USD
@@ -4558,36 +4566,15 @@ func (s *Server) handleRunDetail(w http.ResponseWriter, r *http.Request) {
 		ledger := buildV22RealityLedger([]runstore.RunBundle{b}, rvs, voteCutoff)
 		res := scoreSceneV22(&b, ledger.forRun(b.Meta.ID))
 		if b.Meta.Energy != nil && res.Cost.Basis == "electricity" {
-			sid, _, needs := meteredSuiteEnergyWhV22(s.opts.Store, nil, &b)
-			if needs {
-				reconciled := false
-				if sid != "" {
-					cfgKey := v22ConfigKey(b.Meta)
-					fullByTask := map[string]*runstore.RunBundle{}
-					if list, lerr := s.opts.Store.List(""); lerr == nil {
-						for _, cand := range list {
-							if effectiveSuiteVersion(cand.Meta.SuiteVersion) != tasks.SuiteVersionV2 {
-								continue
-							}
-							if !isCanonicalSceneID(cand.Meta.Task) {
-								continue
-							}
-							if v22ConfigKey(cand.Meta) != cfgKey {
-								continue
-							}
-							if isEarlierPinnedAttemptV22(fullByTask[cand.Meta.Task], cand) {
-								cCopy := cand
-								fullByTask[cand.Meta.Task] = &cCopy
-							}
-						}
-					}
-					pool := make([]*runstore.RunBundle, 0, len(fullByTask))
-					for _, pb := range fullByTask {
-						pool = append(pool, pb)
-					}
-					reconciled = isSharedBatchEnergyReconciledV22(s.opts.Store, cfgKey, sid, pool)
+			sid := runSuiteIDV22(b.Meta)
+			if sid == "" {
+				if b.Meta.Energy.SharedBatch || isFinitePos(b.Meta.Energy.SuiteEnergyWh) {
+					applyUnreconciledSharedEnergyV22(&res)
 				}
-				if !reconciled {
+			} else {
+				list, _ := s.opts.Store.List("")
+				sres := resolveSuiteEnergyV22(s.opts.Store, nil, v22ConfigKey(b.Meta), sid, list, nil)
+				if sres.NeedsRecon && !sres.Reconciled {
 					applyUnreconciledSharedEnergyV22(&res)
 				}
 			}

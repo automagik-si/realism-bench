@@ -2036,11 +2036,14 @@ func TestLeaderboardRecipeModelSanitizedForStoredPatchedAndHintRuns(t *testing.T
 		t.Fatalf("stored patched recipe = %+v, err=%v", stored.Meta.Recipe, err)
 	}
 
-	want := map[string]string{
-		"rack/two":     "local/Weights",
-		"rack/three":   "local/acme/Weights",
-		"rack/hint":    "local/hintorg/Weights",
-		"rack/patched": "local/patchorg/Weights",
+	want := map[string]struct {
+		model   string
+		isLocal bool
+	}{
+		"rack/two":     {"local/Weights", true},
+		"rack/three":   {"local/acme/Weights", true},
+		"rack/hint":    {"local/hintorg/Weights", false},
+		"rack/patched": {"local/patchorg/Weights", false},
 	}
 	got := 0
 	for _, row := range getLeaderboard(t, ts.URL+"/api/v1/leaderboard?suite=2.0") {
@@ -2052,8 +2055,8 @@ func TestLeaderboardRecipeModelSanitizedForStoredPatchedAndHintRuns(t *testing.T
 			continue
 		}
 		got++
-		if row.Recipe.Model != w || row.Model != w || !row.IsLocal {
-			t.Fatalf("%s: model=%q recipe.model=%q is_local=%v, want %q local", row.Recipe.ID, row.Model, row.Recipe.Model, row.IsLocal, w)
+		if row.Recipe.Model != w.model || row.Model != w.model || row.IsLocal != w.isLocal {
+			t.Fatalf("%s: model=%q recipe.model=%q is_local=%v, want %q is_local=%v", row.Recipe.ID, row.Model, row.Recipe.Model, row.IsLocal, w.model, w.isLocal)
 		}
 		if strings.Contains(row.SystemKey, "test-rack") {
 			t.Fatalf("%s: system key leaked private prefix: %q", row.Recipe.ID, row.SystemKey)
@@ -2242,7 +2245,9 @@ func TestRouteOnlyLocalSubmitKeepsLocalityAcrossRecipePatch(t *testing.T) {
 			continue
 		}
 		found = true
-		if !row.IsLocal || row.Model != "local/Weights" || row.Recipe == nil || row.Recipe.Model != "local/Weights" {
+		// Under RFC v2.2 Suite 2.0, route-only "local/" preserves host-neutral display sanitization
+		// ("local/Weights") without certifying verified is_local=true.
+		if row.IsLocal || row.Model != "local/Weights" || row.Recipe == nil || row.Recipe.Model != "local/Weights" {
 			t.Fatalf("row is_local=%v model=%q recipe=%+v", row.IsLocal, row.Model, row.Recipe)
 		}
 		if strings.Contains(row.SystemKey, "test-rack") || strings.Contains(row.SystemKey, "local/route") {
