@@ -313,6 +313,37 @@ func TestSignReceiptProvenancePreservesGV5FailureAndRedactsLeaks(t *testing.T) {
 				}
 				r.LatencyMs.BargeInStopMs = LatencyHistogram{Count: 120, MinMs: 0.2, P50Ms: 0.44, P95Ms: 0.44, MaxMs: 2.0}
 			}},
+			// Round 8 G-V2 19/20 permitted miss accounting contradictions:
+			{"r8_gv2_19_of_20_undetected_mismatched_hist_count_120", func(r *Receipt) {
+				c := r.Suites.GV2.NearEndCells["pt-BR/0dB"]
+				c.PassedUnder300, c.Measured, c.LatencyMisses, c.Ratio = 19, 19, 1, "19/20"
+				r.Suites.GV2.NearEndCells["pt-BR/0dB"] = c
+				// Leaves BargeInStopMs.Count == 120 instead of sum(measured) == 119.
+			}},
+			{"r8_gv2_19_of_20_undetected_max_350_contradicts_zero_measured_misses", func(r *Receipt) {
+				c := r.Suites.GV2.NearEndCells["pt-BR/0dB"]
+				c.PassedUnder300, c.Measured, c.LatencyMisses, c.Ratio, c.MaxStopMs = 19, 19, 1, "19/20", 350
+				r.Suites.GV2.NearEndCells["pt-BR/0dB"] = c
+				r.LatencyMs.BargeInStopMs.Count = 119
+				r.LatencyMs.BargeInStopMs.MaxMs = 350
+			}},
+			{"r8_gv2_19_of_20_measured_miss_max_80_contradicts_slow_miss", func(r *Receipt) {
+				c := r.Suites.GV2.NearEndCells["pt-BR/0dB"]
+				c.PassedUnder300, c.Measured, c.LatencyMisses, c.Ratio, c.MaxStopMs = 19, 20, 1, "19/20", 80
+				r.Suites.GV2.NearEndCells["pt-BR/0dB"] = c
+			}},
+			{"r8_gv2_18_of_20_undetected_fails", func(r *Receipt) {
+				c := r.Suites.GV2.NearEndCells["pt-BR/0dB"]
+				c.PassedUnder300, c.Measured, c.LatencyMisses, c.Ratio = 18, 18, 2, "18/20"
+				r.Suites.GV2.NearEndCells["pt-BR/0dB"] = c
+				r.LatencyMs.BargeInStopMs.Count = 118
+			}},
+			{"r8_gv2_19_of_20_with_1_integrity_failure_fails", func(r *Receipt) {
+				c := r.Suites.GV2.NearEndCells["pt-BR/0dB"]
+				c.PassedUnder300, c.Measured, c.LatencyMisses, c.IntegrityFailures, c.Ratio = 19, 19, 0, 1, "19/20"
+				r.Suites.GV2.NearEndCells["pt-BR/0dB"] = c
+				r.LatencyMs.BargeInStopMs.Count = 119
+			}},
 		}
 		for _, tc := range contradictions {
 			r := validTestReceipt()
@@ -368,6 +399,52 @@ func TestSignReceiptProvenancePreservesGV5FailureAndRedactsLeaks(t *testing.T) {
 		}
 		if err := VerifyReceiptWithKey([]byte(nulledBool), key); err == nil {
 			t.Fatal("VerifyReceiptWithKey MUST reject null multi_pause_enumeration_verified")
+		}
+	})
+}
+
+func TestGV2ReceiptReconciles19Of20PermittedDetectionAndLatencyMisses(t *testing.T) {
+	key := []byte("r8-gv2-19-of-20-key")
+
+	t.Run("19_of_20_clean_undetected_miss_passes_and_verifies", func(t *testing.T) {
+		r := validTestReceipt()
+		c := r.Suites.GV2.NearEndCells["pt-BR/0dB"]
+		c.PassedUnder300, c.Measured, c.LatencyMisses, c.IntegrityFailures, c.Ratio = 19, 19, 1, 0, "19/20"
+		r.Suites.GV2.NearEndCells["pt-BR/0dB"] = c
+		r.LatencyMs.BargeInStopMs.Count = 119
+
+		signed, err := SignReceiptWithKey(r, key)
+		if err != nil {
+			t.Fatalf("SignReceiptWithKey failed: %v", err)
+		}
+		if !r.OverallPass || !r.Suites.GV2.Passed {
+			t.Fatalf("expected 19/20 clean undetected miss to pass overall & G-V2, got overall=%v gv2=%+v gv5=%+v",
+				r.OverallPass, r.Suites.GV2, r.Suites.GV5)
+		}
+		if err := VerifyReceiptWithKey(signed, key); err != nil {
+			t.Fatalf("VerifyReceiptWithKey failed: %v", err)
+		}
+	})
+
+	t.Run("19_of_20_measured_slow_miss_passes_and_verifies", func(t *testing.T) {
+		r := validTestReceipt()
+		c := r.Suites.GV2.NearEndCells["pt-BR/0dB"]
+		c.PassedUnder300, c.Measured, c.LatencyMisses, c.IntegrityFailures, c.Ratio = 19, 20, 1, 0, "19/20"
+		c.MaxStopMs = 340
+		r.Suites.GV2.NearEndCells["pt-BR/0dB"] = c
+		r.LatencyMs.BargeInStopMs.Count = 120
+		r.LatencyMs.BargeInStopMs.MaxMs = 340
+
+		signed, err := SignReceiptWithKey(r, key)
+		if err != nil {
+			t.Fatalf("SignReceiptWithKey failed: %v", err)
+		}
+		if !r.OverallPass || !r.Suites.GV2.Passed {
+			t.Fatalf("expected 19/20 measured slow miss to pass overall & G-V2, got overall=%v gv2=%+v gv5=%+v",
+				r.OverallPass, r.Suites.GV2, r.Suites.GV5)
+		}
+		if err := VerifyReceiptWithKey(signed, key); err != nil {
+			t.Fatalf("VerifyReceiptWithKey failed: %v", err)
 		}
 	})
 }

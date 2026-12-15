@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -1623,9 +1624,9 @@ func runPositiveMicCandidateFlow(
 		return fmt.Errorf("vad_mid_word_split_detected:early_candidates=%d", earlyCandidates)
 	}
 
-	// Send 66 silent hops (~1100 ms > studio.rs hang_frames=45 / 900 ms) so server VAD endpoints cleanly.
+	// Send 84 silent hops (~1400 ms > PR #148 hang_frames=55 / 1100 ms) so server VAD endpoints cleanly.
 	zeros := make([]int16, HopSamples)
-	for h := 0; h < 66; h++ {
+	for h := 0; h < 84; h++ {
 		<-ticker.C
 		if err := client.SendAudioFrame(offset, zeros, false, false); err != nil {
 			return fmt.Errorf("mic_probe_send_silence_failed")
@@ -2378,7 +2379,40 @@ func runGV2Live(
 					continue
 				}
 				if !detected {
-					failTrial("barge_in_not_detected", true)
+					// Drain the remaining far-end utterance cleanly and verify 100% playback/SNR/protocol integrity.
+					var (
+						spurious bool
+						drainErr error
+					)
+					if !speakState.allDone {
+						spurious, drainErr = drainUntilSpeakDone(ctx, client, prevEpoch, speakState, cfg.TurnTimeout, cfg.TurnSettleGrace, ct)
+					} else {
+						spurious = speakState.spurious
+					}
+					if drainErr != nil {
+						failTrial("barge_in_not_detected_drain:"+SanitizeReceiptText(drainErr.Error()), false)
+						continue
+					}
+					if spurious || speakState.spurious {
+						failTrial("barge_in_not_detected_spurious_event", false)
+						continue
+					}
+					if prefErr := speakState.validateDispatchedPrefix(); prefErr != nil {
+						failTrial(SanitizeReceiptText(prefErr.Error()), false)
+						continue
+					}
+					if !sink.PlayedVoiced() {
+						failTrial("barge_in_not_detected_sink_unvoiced", false)
+						continue
+					}
+					if _, snrErr := VerifyExercisedMixSNR(echoClip[overlapStart:overlapStart+len(mixedOverlap)], scaledNear[:len(mixedOverlap)], mixedOverlap, float64(snr), MaxSNRToleranceDB); snrErr != nil {
+						failTrial("exercised_snr_invalid", false)
+						continue
+					}
+					// Clean undetected trial (valid voiced playback, valid exercised-window SNR,
+					// 0 stale audio, 0 protocol errors): record as a permitted detection/latency miss
+					// rather than an integrity failure so genuine 19/20 cells pass while 18/20 fails.
+					latencyMisses++
 					continue
 				}
 
@@ -2463,8 +2497,11 @@ func runGV2Live(
 			}
 			cellPassed := cfg.BargeInTrialsCell >= MinBargeInTrialsCell &&
 				integrityFailures == 0 &&
-				measuredCount == cfg.BargeInTrialsCell &&
 				passedCount >= minReq &&
+				measuredCount >= passedCount &&
+				measuredCount <= cfg.BargeInTrialsCell &&
+				passedCount+latencyMisses+integrityFailures == cfg.BargeInTrialsCell &&
+				hist.Count == measuredCount &&
 				hist.P95Ms < MaxBargeInStopMs
 			if !cellPassed {
 				allCellsPassed = false
@@ -3236,22 +3273,34 @@ func validateEnumerationCandidateEvent(
 	return cid, txt, ep, nil
 }
 
+const (
+	familyWordL = `(?:^|[^\p{L}\p{N}])`
+	familyWordR = `(?:$|[^\p{L}\p{N}])`
+)
+
+var (
+	reFamilyWeatherNoise = regexp.MustCompile(familyWordL + `(?:temperatura|graus?|celsius|previs[aã]o\s+do\s+tempo|clima)` + familyWordR)
+	reFamilyAge43        = regexp.MustCompile(familyWordL + `(?:43|quarenta\s+e\s+tr[eê]s)` + familyWordR)
+	reFamilySelfAgeCtx   = regexp.MustCompile(familyWordL + `(?:anos?|voc[eê]s?|titular|idades?)` + familyWordR)
+	reFamilySpouseRole   = regexp.MustCompile(familyWordL + `(?:esposa|c[oô]njuge|companheira|mulher)` + familyWordR)
+	reFamilyAge35        = regexp.MustCompile(familyWordL + `(?:35|trinta\s+e\s+cinco)` + familyWordR)
+	reFamilyChildren     = regexp.MustCompile(familyWordL + `(?:filhos?|crian[cç]as?|dependentes?)` + familyWordR)
+	reFamilyCityRecife   = regexp.MustCompile(familyWordL + `recife` + familyWordR)
+)
+
 func familyContextGroups(reply string) int {
 	low := strings.ToLower(strings.TrimSpace(reply))
-	if low == "" {
+	if low == "" || reFamilyWeatherNoise.MatchString(low) {
 		return 0
 	}
 	groups := 0
-	if strings.Contains(low, "quarenta e tr") || strings.Contains(low, "43") {
+	if reFamilyAge43.MatchString(low) && reFamilySelfAgeCtx.MatchString(low) {
 		groups++
 	}
-	if strings.Contains(low, "esposa") || strings.Contains(low, "mulher") || strings.Contains(low, "companheira") ||
-		strings.Contains(low, "cônjuge") || strings.Contains(low, "conjuge") ||
-		strings.Contains(low, "trinta e cinco") || strings.Contains(low, "35") {
+	if reFamilySpouseRole.MatchString(low) && reFamilyAge35.MatchString(low) {
 		groups++
 	}
-	if strings.Contains(low, "filho") || strings.Contains(low, "criança") || strings.Contains(low, "crianca") ||
-		strings.Contains(low, "recife") || strings.Contains(low, "dois") {
+	if reFamilyChildren.MatchString(low) && reFamilyCityRecife.MatchString(low) {
 		groups++
 	}
 	return groups
@@ -3383,7 +3432,7 @@ func runMultiPauseEnumerationProbe(
 		}
 	}
 
-	// Send 69 trailing silent hops (~1150 ms > R9 900 ms hang) so server VAD endpoints ONCE at the end.
+	// Send 84 trailing silent hops (~1400 ms > PR #148 hang_frames=55 / 1100 ms) so server VAD endpoints ONCE at the end.
 	// Drain events concurrently to capture the single final candidate and reject unprompted speech or extra fragments.
 	var (
 		candID    string
@@ -3416,7 +3465,7 @@ func runMultiPauseEnumerationProbe(
 	}
 
 	zeros := make([]int16, HopSamples)
-	for h := 0; h < 69; h++ {
+	for h := 0; h < 84; h++ {
 		<-ticker.C
 		if err := client.SendAudioFrame(offset, zeros, false, false); err != nil {
 			return fmt.Errorf("enumeration_send_silence_failed")
@@ -3524,9 +3573,9 @@ func runMultiPauseEnumerationProbe(
 				return fmt.Errorf("enumeration_clause_%d_error:%s", i+1, sanitizeErrorCode(ev.StringField("code")))
 			case "output_audio.cleared":
 				ep, okEp := ev.Uint64Field("epoch")
-				if !okEp || ep <= prevEp || sawClear {
+				if !okEp || ep != prevEp+1 || sawClear {
 					evCancel()
-					return fmt.Errorf("enumeration_clause_%d_clear_epoch_not_advanced", i+1)
+					return fmt.Errorf("enumeration_clause_%d_clear_epoch_not_next", i+1)
 				}
 				sawClear = true
 				holdEp = ep

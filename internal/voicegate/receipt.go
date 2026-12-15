@@ -475,7 +475,7 @@ func gv2EvidenceOK(g GV2SuiteResult, lat LatencySummary) bool {
 		return false
 	}
 	totalMeasured := 0
-	totalMisses := 0
+	totalMeasuredMisses := 0
 	maxCellMax := 0.0
 	minCellP50 := math.Inf(1)
 	maxCellP50 := 0.0
@@ -493,21 +493,24 @@ func gv2EvidenceOK(g GV2SuiteResult, lat LatencySummary) bool {
 		if !c.Passed || c.Locale != spec.locale || c.SNRdB != spec.snrDB ||
 			c.Total < MinBargeInTrialsCell || c.IntegrityFailures != 0 ||
 			c.LatencyMisses < 0 || c.PassedUnder300 < minReq || c.PassedUnder300 > c.Measured ||
-			c.Measured != c.Total || c.PassedUnder300+c.LatencyMisses+c.IntegrityFailures != c.Total ||
+			c.Measured > c.Total || c.PassedUnder300+c.LatencyMisses+c.IntegrityFailures != c.Total ||
 			c.Ratio != fmt.Sprintf("%d/%d", c.PassedUnder300, c.Total) ||
 			c.P50StopMs < 0 || c.P95StopMs < c.P50StopMs || c.MaxStopMs < c.P95StopMs ||
 			c.MaxStopMs <= 0 || c.P95StopMs >= MaxBargeInStopMs {
 			return false
 		}
-		// Reconcile misses vs per-cell max_stop_ms against the 300 ms SLA boundary.
-		if c.LatencyMisses == 0 && c.MaxStopMs >= MaxBargeInStopMs {
+		// Reconcile measured latency misses vs per-cell max_stop_ms against the 300 ms SLA boundary.
+		// Unmeasured detection misses keep measured == passed_under_300ms (measuredMisses == 0)
+		// while still counting toward latency_misses and total == passed_under_300ms + latency_misses + integrity_failures.
+		measuredMisses := c.Measured - c.PassedUnder300
+		if measuredMisses == 0 && c.MaxStopMs >= MaxBargeInStopMs {
 			return false
 		}
-		if c.LatencyMisses > 0 && c.MaxStopMs < MaxBargeInStopMs {
+		if measuredMisses > 0 && c.MaxStopMs < MaxBargeInStopMs {
 			return false
 		}
 		totalMeasured += c.Measured
-		totalMisses += c.LatencyMisses
+		totalMeasuredMisses += measuredMisses
 		if c.MaxStopMs > maxCellMax {
 			maxCellMax = c.MaxStopMs
 		}
@@ -541,10 +544,10 @@ func gv2EvidenceOK(g GV2SuiteResult, lat LatencySummary) bool {
 	if h.P95Ms < minCellP95-0.01 || h.P95Ms > maxCellP95+0.01 {
 		return false
 	}
-	if totalMisses == 0 && h.MaxMs >= MaxBargeInStopMs {
+	if totalMeasuredMisses == 0 && h.MaxMs >= MaxBargeInStopMs {
 		return false
 	}
-	if totalMisses > 0 && h.MaxMs < MaxBargeInStopMs {
+	if totalMeasuredMisses > 0 && h.MaxMs < MaxBargeInStopMs {
 		return false
 	}
 	return true

@@ -113,6 +113,10 @@ type protocolTestFaults struct {
 	gv4AudioReplyOrphanJobSummary    bool
 	gv4FinalReplyOrphanBrainSummary  bool
 	crossPhaseAckSummaryPCMInversion bool
+	// Astra Round 7 / Round 8 polish regressions:
+	gv4HoldSkippedEpochNPlus2  bool
+	gv4AudioReplyWeather35To43 bool
+	gv4FinalReplyWeather35To43 bool
 }
 
 func testIsIncompleteSpokenClause(raw string) bool {
@@ -481,7 +485,7 @@ func startTestStudioV2Server(t *testing.T, faults protocolTestFaults) *httptest.
 					}
 				} else if vadSpeaking {
 					vadSilentHops++
-					hangHops := 54 // ~900 ms (matches R7 studio.rs hang_frames=45 @ 20 ms)
+					hangHops := 66 // ~1100 ms (matches PR #148 studio.rs hang_frames=55 @ 20 ms)
 					if faults.prematureMidListEndpoint {
 						hangHops = 30 // ~500 ms premature endpointing fault
 					}
@@ -615,7 +619,12 @@ func startTestStudioV2Server(t *testing.T, faults protocolTestFaults) *httptest.
 				if cancelBrain {
 					targetJob, _ := ev["job_id"].(string)
 					if activeBrainID != "" && targetJob == activeBrainID {
-						epoch++
+						if faults.gv4HoldSkippedEpochNPlus2 {
+							// Astra R7 #3a: skipped epoch N+2 on output_audio.cleared MUST fail!
+							epoch += 2
+						} else {
+							epoch++
+						}
 						send(map[string]any{"type": "output_audio.cleared", "epoch": epoch, "turn_id": cue - 1})
 						jid := activeBrainID
 						if faults.secondBrainStartedSwap {
@@ -715,7 +724,12 @@ func startTestStudioV2Server(t *testing.T, faults protocolTestFaults) *httptest.
 				txt, _ := ev["text"].(string)
 				if !faults.acceptDuplicateUtterance && acceptedUtts[uttID] {
 					if faults.replayAdvancesEpochSilence {
-						epoch++
+						if faults.gv4HoldSkippedEpochNPlus2 {
+							// Astra R7 #3a: skipped epoch N+2 on output_audio.cleared MUST fail!
+							epoch += 2
+						} else {
+							epoch++
+						}
 						send(map[string]any{"type": "output_audio.cleared", "epoch": epoch, "turn_id": cue - 1})
 						send(map[string]any{"type": "voice.mouth.silence", "epoch": epoch})
 					}
@@ -743,7 +757,12 @@ func startTestStudioV2Server(t *testing.T, faults protocolTestFaults) *httptest.
 							send(map[string]any{"type": "output_audio.cleared", "epoch": epoch, "turn_id": cue - 1})
 							continue
 						}
-						epoch++
+						if faults.gv4HoldSkippedEpochNPlus2 {
+							// Astra R7 #3a: skipped epoch N+2 on output_audio.cleared MUST fail!
+							epoch += 2
+						} else {
+							epoch++
+						}
 						send(map[string]any{"type": "output_audio.cleared", "epoch": epoch, "turn_id": cue - 1})
 						if faults.gv4CandidateDuringHold1 && uttID == "gv4-enum-clause-1" {
 							// Astra R6 #2: second current-epoch candidate during initial hold 1 loop MUST fail!
@@ -969,6 +988,12 @@ func startTestStudioV2Server(t *testing.T, faults protocolTestFaults) *httptest.
 					}
 					if faults.gv4AudioReplyWeatherAnswer && cid != "" && strings.Contains(strings.ToLower(txt), "recife") {
 						spoken = "Hoje o tempo está ensolarado com máxima de vinte e oito graus."
+					}
+					if faults.gv4AudioReplyWeather35To43 && cid != "" && strings.Contains(strings.ToLower(txt), "recife") {
+						spoken = "Hoje em Recife a temperatura varia de 35 a 43 graus."
+					}
+					if faults.gv4FinalReplyWeather35To43 && uttID == "gv4-enum-clause-final" {
+						spoken = "Hoje em Recife a temperatura varia de 35 a 43 graus."
 					}
 					if faults.gv4AudioReplyOrphanJobSummary && cid != "" && strings.Contains(strings.ToLower(txt), "recife") {
 						// Astra R6 #3: unspoken orphan job reply alongside the direct reply MUST fail!
@@ -1286,6 +1311,57 @@ func TestRunnerGV2PassesWithRealisticBurstyLeadingSilenceTTS(t *testing.T) {
 	}
 }
 
+func testWebEchoModuleWithUndetectedMisses(t *testing.T, missTrials int) string {
+	t.Helper()
+	baseMod := testWebEchoModule(t)
+	p := filepath.Join(t.TempDir(), "voiceEchoMiss.mjs")
+	baseJSON, _ := json.Marshal(baseMod)
+	src := `import { pathToFileURL } from "node:url";
+const base = await import(pathToFileURL(` + string(baseJSON) + `).href);
+let calls = 0;
+export function speakerGuard() { return base.speakerGuard(); }
+export function doubleTalkDetector() {
+  const id = calls++;
+  const inner = base.doubleTalkDetector();
+  // id 0 = initial load, id 1 = newWebEchoDetector init Reset(), id 2..21 = 20 echo trials, id 22+ = pt-BR/0dB near-end trials.
+  if (id >= 22 && id < 22 + ` + string(rune('0'+missTrials)) + `) {
+    return { step(arg) { const d = inner.step(arg); return { ...d, bargeIn: false }; } };
+  }
+  return inner;
+}
+`
+	if err := os.WriteFile(p, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestFamilyContextGroups(t *testing.T) {
+	mustFail := []string{
+		"Hoje em Recife a temperatura varia de 35 a 43 graus.",
+		"Hoje em Recife varia de 35 a 43.",
+		"Que legal saber sobre seus dois filhos em Recife.",
+		"Você tem 43 anos e sua esposa 35 anos em Recife.",
+		"Você tem 43 graus, sua esposa 35 graus e dois filhos em Recife.",
+	}
+	for _, s := range mustFail {
+		if got := familyContextGroups(s); got >= 3 {
+			t.Fatalf("expected familyContextGroups(%q) < 3, got %d", s, got)
+		}
+	}
+	mustPass := []string{
+		"Perfeito, confirmei você com 43 anos, sua esposa com 35 anos e seus dois filhos em Recife.",
+		"Que legal, anotei que você tem quarenta e três anos, sua esposa tem trinta e cinco e vocês têm dois filhos em Recife.",
+		"Confirmado: titular com 43 anos, cônjuge com 35 anos e dois dependentes em Recife.",
+		"Anotei: você tem 43 anos, sua companheira tem 35 e vocês têm duas crianças em Recife.",
+	}
+	for _, s := range mustPass {
+		if got := familyContextGroups(s); got != 3 {
+			t.Fatalf("expected familyContextGroups(%q) == 3, got %d", s, got)
+		}
+	}
+}
+
 func TestRunnerGV2Allow19Of20MeasuredMissAndFail18Of20(t *testing.T) {
 	corpusPath, sha, isPinned := getCorpusForTest(t)
 
@@ -1321,6 +1397,66 @@ func TestRunnerGV2Allow19Of20MeasuredMissAndFail18Of20(t *testing.T) {
 		cell := receipt.Suites.GV2.NearEndCells["pt-BR/0dB"]
 		if cell.Passed || cell.PassedUnder300 != 18 || cell.LatencyMisses != 2 {
 			t.Fatalf("expected pt-BR/0dB cell 18/20 fail, got %+v", cell)
+		}
+	})
+
+	t.Run("19_of_20_undetected_valid_trial_passes_cell_and_suite", func(t *testing.T) {
+		t.Parallel()
+		srv := startTestStudioV2Server(t, protocolTestFaults{})
+		defer srv.Close()
+		wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/v1/live"
+		cfg := testRunnerConfig(t, wsURL, corpusPath, sha)
+		cfg.WebEchoModule = testWebEchoModuleWithUndetectedMisses(t, 1)
+		receipt, signed, err := Run(context.Background(), cfg)
+		if isPinned && err != nil {
+			t.Fatalf("19/20 undetected valid trial cell should pass, got err=%v gv2=%+v", err, receipt.Suites.GV2)
+		}
+		if !receipt.Suites.GV2.Passed {
+			t.Fatalf("expected G-V2 to PASS with 19/20 cell (1 clean undetected miss), got %+v", receipt.Suites.GV2)
+		}
+		cell := receipt.Suites.GV2.NearEndCells["pt-BR/0dB"]
+		if !cell.Passed || cell.PassedUnder300 != 19 || cell.Measured != 19 || cell.LatencyMisses != 1 || cell.IntegrityFailures != 0 || cell.Ratio != "19/20" {
+			t.Fatalf("expected pt-BR/0dB cell 19/20 pass with measured=19 misses=1 integrity=0, got %+v", cell)
+		}
+		if receipt.LatencyMs.BargeInStopMs.Count != 119 {
+			t.Fatalf("expected barge_in_stop_ms.count == 119 (sum of measured), got %+v", receipt.LatencyMs.BargeInStopMs)
+		}
+		if vErr := VerifyReceiptWithKey(signed, []byte(testSigningKey)); vErr != nil {
+			t.Fatalf("VerifyReceiptWithKey failed on 19/20 undetected miss receipt: %v", vErr)
+		}
+	})
+
+	t.Run("18_of_20_undetected_valid_trials_fails_cell_and_suite", func(t *testing.T) {
+		t.Parallel()
+		srv := startTestStudioV2Server(t, protocolTestFaults{})
+		defer srv.Close()
+		wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/v1/live"
+		cfg := testRunnerConfig(t, wsURL, corpusPath, sha)
+		cfg.WebEchoModule = testWebEchoModuleWithUndetectedMisses(t, 2)
+		receipt, _, err := Run(context.Background(), cfg)
+		if err == nil || receipt.OverallPass || receipt.Suites.GV2.Passed {
+			t.Fatalf("expected G-V2 FAIL with 18/20 undetected cell, got err=%v pass=%v gv2=%+v", err, receipt.OverallPass, receipt.Suites.GV2)
+		}
+		cell := receipt.Suites.GV2.NearEndCells["pt-BR/0dB"]
+		if cell.Passed || cell.PassedUnder300 != 18 || cell.Measured != 18 || cell.LatencyMisses != 2 || cell.IntegrityFailures != 0 {
+			t.Fatalf("expected pt-BR/0dB cell 18/20 fail, got %+v", cell)
+		}
+	})
+
+	t.Run("19_of_20_undetected_with_integrity_fault_still_fails", func(t *testing.T) {
+		t.Parallel()
+		srv := startTestStudioV2Server(t, protocolTestFaults{staleAudioAfterBargeIn: true})
+		defer srv.Close()
+		wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/v1/live"
+		cfg := testRunnerConfig(t, wsURL, corpusPath, sha)
+		cfg.WebEchoModule = testWebEchoModuleWithUndetectedMisses(t, 1)
+		receipt, _, err := Run(context.Background(), cfg)
+		if err == nil || receipt.OverallPass || receipt.Suites.GV2.Passed {
+			t.Fatalf("expected G-V2 FAIL when integrity fault occurs alongside undetected miss, got err=%v pass=%v gv2=%+v", err, receipt.OverallPass, receipt.Suites.GV2)
+		}
+		cell := receipt.Suites.GV2.NearEndCells["pt-BR/0dB"]
+		if cell.Passed || cell.IntegrityFailures == 0 {
+			t.Fatalf("expected integrity_failures > 0 on stale audio fault, got %+v", cell)
 		}
 	})
 }
@@ -1585,6 +1721,10 @@ func TestRunnerAdversarialBypassesAllFailClosed(t *testing.T) {
 		{name: "r6_gv4_audio_reply_orphan_job_summary_fails", faults: protocolTestFaults{gv4AudioReplyOrphanJobSummary: true}, check: expectSuiteFail("G-V4")},
 		{name: "r6_gv4_final_reply_orphan_brain_summary_fails", faults: protocolTestFaults{gv4FinalReplyOrphanBrainSummary: true}, check: expectSuiteFail("G-V4")},
 		{name: "r6_cross_phase_ack_summary_pcm_inversion_fails", faults: protocolTestFaults{crossPhaseAckSummaryPCMInversion: true}, check: expectSuiteFail("G-V1")},
+		// Astra Round 7 findings regressions (#3a skipped N+2 epoch, #3b 35-43 Recife weather reply):
+		{name: "r7_gv4_hold_skipped_epoch_n_plus_2_fails", faults: protocolTestFaults{gv4HoldSkippedEpochNPlus2: true}, check: expectSuiteFail("G-V4")},
+		{name: "r7_gv4_weather_35_43_recife_synth_audio_reply_fails", faults: protocolTestFaults{gv4AudioReplyWeather35To43: true}, check: expectSuiteFail("G-V4")},
+		{name: "r7_gv4_weather_35_43_recife_final_reply_fails", faults: protocolTestFaults{gv4FinalReplyWeather35To43: true}, check: expectSuiteFail("G-V4")},
 	}
 
 	t.Run("r4_250_leading_zeros_same_seed_across_locales_fails", func(t *testing.T) {
@@ -1680,6 +1820,20 @@ func TestRunnerAdversarialBypassesAllFailClosed(t *testing.T) {
 		goodDir := t.TempDir()
 		for i := 0; i < 4; i++ {
 			writeTestWAV24k(t, filepath.Join(goodDir, "seg"+string(rune('1'+i))+".wav"), SynthesizeSpeechLikePCM(uint64(8850+i*37), "pt-BR", 520, SampleRateHz))
+		}
+		cfgWeather := testRunnerConfig(t, "ws"+strings.TrimPrefix(srvWeather.URL, "http")+"/v1/live", synthPath, synthSHA)
+		cfgWeather.EnumerationClip = goodDir
+		rWeather, _, errWeather := Run(context.Background(), cfgWeather)
+		expectSuiteFail("G-V4")(t, rWeather, nil, errWeather)
+	})
+
+	t.Run("r7_gv4_prerecorded_4wav_weather_35_43_recife_rejected", func(t *testing.T) {
+		t.Parallel()
+		srvWeather := startTestStudioV2Server(t, protocolTestFaults{gv4AudioReplyWeather35To43: true})
+		defer srvWeather.Close()
+		goodDir := t.TempDir()
+		for i := 0; i < 4; i++ {
+			writeTestWAV24k(t, filepath.Join(goodDir, "seg"+string(rune('1'+i))+".wav"), SynthesizeSpeechLikePCM(uint64(8860+i*37), "pt-BR", 520, SampleRateHz))
 		}
 		cfgWeather := testRunnerConfig(t, "ws"+strings.TrimPrefix(srvWeather.URL, "http")+"/v1/live", synthPath, synthSHA)
 		cfgWeather.EnumerationClip = goodDir
