@@ -5,6 +5,7 @@ import {
   formatBadgeLabel,
   formatUSD,
   friendlyModelName,
+  localHardwareComparePerSceneUSD,
   resolveEngineFilter,
   rowChartLabel,
   shortModelLabel,
@@ -93,4 +94,22 @@ test("craftSourceLabel and formatBadgeLabel cover all RFC v2.2 labels", () => {
   assert.equal(formatBadgeLabel("lowest_spend_hybrid"), "Lowest Hybrid");
   assert.equal(formatBadgeLabel("fastest_suite"), "Fastest Suite");
   assert.equal(formatBadgeLabel("pareto_frontier"), "Pareto");
+});
+
+test("localHardwareComparePerSceneUSD charges verified batch W/5 (amortized_s) instead of mean scene wall", () => {
+  // Shared batch device: 5 scenes running in parallel took 600s batch wall (120s amortized), 500s mean scene wall
+  const sharedEst = localHardwareComparePerSceneUSD(true, 3.6, 0.003, 500, true, 600, 120);
+  // Expected: 0.003 + (120 / 3600) * 3.6 = 0.003 + 0.12 = 0.123 (NOT 0.003 + 0.50 = 0.503!)
+  assert.ok(Math.abs(sharedEst - 0.123) < 1e-9, `got ${sharedEst}, want 0.123`);
+
+  // Shared batch device with suite_wall_s only (amortized_s omitted) falls back to suite_wall_s / 5
+  const sharedFallback = localHardwareComparePerSceneUSD(true, 3.6, 0.003, 500, true, 600, undefined);
+  assert.ok(Math.abs(sharedFallback - 0.123) < 1e-9, `got ${sharedFallback}, want 0.123`);
+
+  // Unverified sequential local run charges avg_wall_s
+  const seqEst = localHardwareComparePerSceneUSD(true, 3.6, 0.003, 500, false, 600, 120);
+  assert.ok(Math.abs(seqEst - 0.503) < 1e-9, `got ${seqEst}, want 0.503`);
+
+  // Cloud / remote run returns 0
+  assert.equal(localHardwareComparePerSceneUSD(false, 3.6, 0.25, 500, true, 600, 120), 0);
 });

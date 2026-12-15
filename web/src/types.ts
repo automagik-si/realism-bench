@@ -27,12 +27,15 @@ export interface UsageInfo {
   reasoning_tokens?: number;
   total_tokens?: number;
   cost_usd?: number;
-  cost_source?: string; // "harness" | "pricing_table" | "electricity" | "manual"
+  cost_source?: string; // "harness" | "pricing_table" | "electricity" | "manual" | "hybrid"
+  cost_coverage?: string; // "" | "complete" | "partial" | "incomplete"
   is_local?: boolean;
 }
 
 export interface EnergyInfo {
   energy_wh?: number;
+  suite_energy_wh?: number;
+  shared_batch?: boolean;
   avg_watts?: number;
   peak_watts?: number;
   samples?: number;
@@ -223,7 +226,7 @@ export interface JudgeReport {
   judge_harness: string;
   judge_model: string;
   judged_at: string;
-  overall: number;
+  overall: number | null;
   summary: string;
   strengths?: string[];
   issues?: string[];
@@ -365,7 +368,7 @@ export interface SceneScore {
   avg_fps?: number | null;
   realtime: boolean;
   wall_s?: number | null;
-  cost_usd?: number;
+  cost_usd?: number | null;
   energy_wh?: number | null;
   subagents_spawned?: number;
   max_parallel_subagents?: number;
@@ -404,6 +407,7 @@ export interface OutlierCategoryWinner {
   avg_judge_score?: number | null;
   avg_wall_s?: number;
   max_wall_s?: number;
+  suite_wall_verified?: boolean;
   suite_wall_s?: number;
   throughput_per_hour?: number;
   amortized_s?: number;
@@ -526,8 +530,8 @@ export interface LeaderboardRow {
   pass_rate: number;
   zero_asset_rate: number;
   counterfactual_rate?: number;
-  avg_wall_s: number;
-  total_wall_s?: number;
+  avg_wall_s?: number | null;
+  total_wall_s?: number | null;
   suite_wall_s?: number;
   parallel_speedup?: number;
 
@@ -536,12 +540,12 @@ export interface LeaderboardRow {
   avg_modular_files?: number;
   effective_tok_per_s?: number;
 
-  avg_cost_usd?: number;
-  total_cost_usd?: number;
+  avg_cost_usd?: number | null;
+  total_cost_usd?: number | null;
   cost_source?: string;
   has_cost?: boolean;
-  avg_energy_wh?: number;
-  total_energy_wh?: number;
+  avg_energy_wh?: number | null;
+  total_energy_wh?: number | null;
   avg_watts?: number;
   electricity_usd?: number;
   has_energy?: boolean;
@@ -552,8 +556,8 @@ export interface LeaderboardRow {
   visual_per_mtok?: number;
   subagent_completion_rate?: number;
 
-  avg_fps?: number;
-  p95_frame_ms?: number;
+  avg_fps?: number | null;
+  p95_frame_ms?: number | null;
   is_realtime: boolean;
   avg_judge_score?: number | null;
   judge_model?: string;
@@ -702,8 +706,8 @@ export function resolveEngineFilter(engineFilter: string, availableEngines: stri
   return availableEngines.find((eng) => eng.trim().toLowerCase() === needle) ?? "";
 }
 
-export function formatTime(sec: number): string {
-  if (!Number.isFinite(sec) || sec <= 0) return "—";
+export function formatTime(sec?: number | null): string {
+  if (sec === undefined || sec === null || !Number.isFinite(sec) || sec <= 0) return "—";
   if (sec < 60) return `${Math.round(sec)}s`;
   const m = Math.round(sec / 60);
   if (m < 60) return `${m} min`;
@@ -712,16 +716,16 @@ export function formatTime(sec: number): string {
   return rem > 0 ? `${h}h ${rem}m` : `${h}h`;
 }
 
-export function formatMinutes(sec: number): string {
-  if (!Number.isFinite(sec) || sec <= 0) return "—";
+export function formatMinutes(sec?: number | null): string {
+  if (sec === undefined || sec === null || !Number.isFinite(sec) || sec <= 0) return "—";
   const mins = sec / 60;
   if (mins < 1) return "<1 min";
   if (mins < 10) return `${mins.toFixed(1)} min`;
   return `${Math.round(mins)} min`;
 }
 
-export function formatUSD(usd?: number): string {
-  if (usd === undefined || !Number.isFinite(usd) || usd <= 0) return "—";
+export function formatUSD(usd?: number | null): string {
+  if (usd === undefined || usd === null || !Number.isFinite(usd) || usd <= 0) return "—";
   if (usd < 0.001) {
     return `$${usd.toFixed(6).replace(/0+$/, "").replace(/\.$/, "")}`;
   }
@@ -794,8 +798,8 @@ export function formatBadgeLabel(badge: string): string {
   }
 }
 
-export function formatWh(wh?: number): string {
-  if (wh === undefined || !Number.isFinite(wh) || wh <= 0) return "—";
+export function formatWh(wh?: number | null): string {
+  if (wh === undefined || wh === null || !Number.isFinite(wh) || wh <= 0) return "—";
   if (wh >= 1000) return `${(wh / 1000).toFixed(2)} kWh`;
   if (wh >= 10) return `${Math.round(wh)} Wh`;
   return `${wh.toFixed(1)} Wh`;
@@ -908,4 +912,27 @@ export function formatContextSlots(ctx?: number, slots?: number): string {
   const ctxLabel = ctx && ctx > 0 ? `${Math.round(ctx / 1024)}K` : "";
   if (ctxLabel && slots && slots > 0) return `${slots}×${ctxLabel}`;
   return ctxLabel || (slots && slots > 0 ? `${slots} slots` : "—");
+}
+
+// localHardwareComparePerSceneUSD computes the client-side hardware-rate comparison cost per scene.
+// For a verified shared batch device (suite_wall_verified), charge verified suite_wall_s / 5
+// (amortized_s) instead of mean per-scene duration so a shared device is never double-charged.
+export function localHardwareComparePerSceneUSD(
+  isLocal: boolean | undefined,
+  hwRateUSDPerHr: number,
+  baseCostPerScene: number,
+  avgWallS: number | null | undefined,
+  suiteWallVerified: boolean | undefined,
+  suiteWallS: number | undefined,
+  amortizedS: number | undefined,
+): number {
+  if (!isLocal || hwRateUSDPerHr <= 0) return 0;
+  const effectiveWallS =
+    suiteWallVerified && ((amortizedS ?? 0) > 0 || (suiteWallS ?? 0) > 0)
+      ? (amortizedS ?? 0) > 0
+        ? amortizedS!
+        : suiteWallS! / 5
+      : avgWallS ?? 0;
+  if (effectiveWallS <= 0) return 0;
+  return baseCostPerScene + (effectiveWallS / 3600) * hwRateUSDPerHr;
 }

@@ -13,6 +13,7 @@ import {
 
 interface Props {
   runID: string;
+  voteCutoff?: string;
   onBack: () => void;
 }
 
@@ -27,7 +28,7 @@ function GatePill({ label, ok }: { label: string; ok?: boolean | null }) {
   );
 }
 
-export function RunDetail({ runID, onBack }: Props) {
+export function RunDetail({ runID, voteCutoff, onBack }: Props) {
   const [bundle, setBundle] = useState<RunBundle | null>(null);
   const [err, setErr] = useState("");
   const [copiedWhat, setCopiedWhat] = useState("");
@@ -42,10 +43,14 @@ export function RunDetail({ runID, onBack }: Props) {
     }, 2000);
   }
 
+  const effectiveVoteCutoff =
+    voteCutoff || new URLSearchParams(window.location.search).get("vote_cutoff")?.trim() || "";
+
   useEffect(() => {
     setBundle(null);
     setErr("");
-    fetch(`/api/v1/runs/${runID}`)
+    const qs = effectiveVoteCutoff ? `?vote_cutoff=${encodeURIComponent(effectiveVoteCutoff)}` : "";
+    fetch(`/api/v1/runs/${runID}${qs}`)
       .then(async (r) => {
         const d = await r.json();
         if (!r.ok) throw new Error(d.error || "Not found");
@@ -53,7 +58,7 @@ export function RunDetail({ runID, onBack }: Props) {
       })
       .then(setBundle)
       .catch((e) => setErr(String(e)));
-  }, [runID]);
+  }, [runID, effectiveVoteCutoff]);
 
   if (err && !bundle) {
     return (
@@ -70,6 +75,14 @@ export function RunDetail({ runID, onBack }: Props) {
   }
 
   const { meta, eval: ev, judge, score } = bundle;
+  const validatedJudgeScore =
+    score?.scoring_version === "v2.2"
+      ? score.judge_valid && score.judge_score !== null && score.judge_score !== undefined
+        ? score.judge_score
+        : null
+      : judge && typeof judge.overall === "number" && Number.isFinite(judge.overall)
+        ? judge.overall
+        : null;
   const masterURL = ev?.video_file ? `/media/${meta.id}/${ev.video_file}` : "";
   const violations = [
     ...(ev?.dep_violations || []).map((v) => `Dependency: ${v}`),
@@ -128,15 +141,17 @@ export function RunDetail({ runID, onBack }: Props) {
               <span className="muted">Human Rating</span>
               <strong>
                 {score && (score.tier_votes ?? 0) > 0
-                  ? `${score.avg_realism_tier?.toFixed(1)} / 5`
-                  : "Not rated yet"}
+                  ? `${score.avg_realism_tier?.toFixed(1)} / 5 (${score.tier_votes} ratings)`
+                  : score && score.reality_votes > 0
+                    ? `${score.fooled_count ?? 0}/${score.fooling_total ?? score.reality_votes} fooled (${score.fooling_rate.toFixed(0)}% [${score.fooling_ci_low.toFixed(0)}–${score.fooling_ci_high.toFixed(0)}%])`
+                    : "Not rated yet"}
               </strong>
             </div>
             <div className="kv-item">
               <span className="muted">Looked Like Real Camera</span>
               <strong>
                 {score && score.reality_votes > 0
-                  ? `${score.fooling_rate.toFixed(0)}% (${score.reality_votes} checks)`
+                  ? `${score.fooled_count ?? 0}/${score.fooling_total ?? score.reality_votes} · ${score.fooling_rate.toFixed(0)}% [${score.fooling_ci_low.toFixed(0)}–${score.fooling_ci_high.toFixed(0)}%] (${score.reality_votes} checks)`
                   : "0%"}
               </strong>
             </div>
@@ -275,7 +290,7 @@ export function RunDetail({ runID, onBack }: Props) {
       )}
 
       {/* Automated Visual Rubric Breakdown card (separate from human score — feeds inference quality loop) */}
-      {judge && (
+      {judge && validatedJudgeScore !== null && (
         <div className="card rubric-card">
           <div className="video-head" style={{ flexWrap: "wrap", gap: 10 }}>
             <div>
@@ -287,7 +302,7 @@ export function RunDetail({ runID, onBack }: Props) {
               </div>
             </div>
             <div className="stat-pill" style={{ fontSize: 15 }}>
-              Rubric <strong>{judge.overall.toFixed(1)}</strong> / 100
+              Rubric <strong>{validatedJudgeScore.toFixed(1)}</strong> / 100
             </div>
           </div>
 

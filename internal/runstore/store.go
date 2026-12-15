@@ -344,7 +344,33 @@ func modelHintsLocal(model string) bool {
 // rewrites: explicit flags, telemetry, and local runtime hints in both the run's model and the
 // recipe's declared model (as written and canonicalized). Because each model-derived hint is
 // also evaluated on its canonical form, sanitizing never reveals a hint the first pass missed.
+// For Suite 2.0, bare energy_wh or recipe.hardware_gpus strings alone never promote a run to
+// local — independent explicit local provenance is required (RFC v2.2 HIGH #6 & #7).
 func (m RunMeta) isLocalMeta() bool {
+	if strings.TrimSpace(m.SuiteVersion) == "2.0" {
+		if strings.EqualFold(strings.TrimSpace(m.EndpointLocality), "remote") {
+			return false
+		}
+		if strings.EqualFold(strings.TrimSpace(m.EndpointLocality), "local") {
+			return true
+		}
+		if m.IsLocal {
+			return true
+		}
+		if m.Usage != nil && m.Usage.IsLocal {
+			return true
+		}
+		if modelHintsLocal(m.Model) {
+			return true
+		}
+		if m.Recipe != nil && modelHintsLocal(m.Recipe.Model) {
+			return true
+		}
+		if modelHintsLocal(m.ProducingRoute) {
+			return true
+		}
+		return false
+	}
 	if m.IsLocal {
 		return true
 	}
@@ -906,6 +932,38 @@ type JudgeReport struct {
 	Strengths      []string         `json:"strengths,omitempty"`
 	Issues         []string         `json:"issues,omitempty"`
 	Criteria       []CriterionScore `json:"criteria"`
+}
+
+// MarshalJSON preserves missing/null "overall" across serialization (e.g. client.Submit and
+// SaveJudge) so a missing or null overall is never silently converted into a numeric 0.
+func (j JudgeReport) MarshalJSON() ([]byte, error) {
+	type judgeReportWire struct {
+		RunID        string           `json:"run_id"`
+		JudgeHarness string           `json:"judge_harness"`
+		JudgeModel   string           `json:"judge_model"`
+		JudgedAt     time.Time        `json:"judged_at"`
+		Overall      *float64         `json:"overall"`
+		Summary      string           `json:"summary"`
+		Strengths    []string         `json:"strengths,omitempty"`
+		Issues       []string         `json:"issues,omitempty"`
+		Criteria     []CriterionScore `json:"criteria"`
+	}
+	var overallPtr *float64
+	if !j.OverallMissing {
+		v := j.Overall
+		overallPtr = &v
+	}
+	return json.Marshal(judgeReportWire{
+		RunID:        j.RunID,
+		JudgeHarness: j.JudgeHarness,
+		JudgeModel:   j.JudgeModel,
+		JudgedAt:     j.JudgedAt,
+		Overall:      overallPtr,
+		Summary:      j.Summary,
+		Strengths:    j.Strengths,
+		Issues:       j.Issues,
+		Criteria:     j.Criteria,
+	})
 }
 
 // UnmarshalJSON decodes JudgeReport while recording whether "overall" was explicitly present
@@ -1577,11 +1635,12 @@ func (s *Store) AppendVote(v VoteRecord) error {
 }
 
 func (s *Store) ListVotes(taskFilter string) ([]VoteRecord, error) {
+	tf := strings.TrimSpace(taskFilter)
 	var out []VoteRecord
 	err := readJSONL(s.VotesPath(), func(line []byte) {
 		var v VoteRecord
 		if json.Unmarshal(line, &v) == nil {
-			if taskFilter == "" || v.Task == taskFilter {
+			if tf == "" || strings.TrimSpace(v.Task) == tf {
 				out = append(out, v)
 			}
 		}
@@ -1594,11 +1653,12 @@ func (s *Store) AppendRealityVote(v RealityVote) error {
 }
 
 func (s *Store) ListRealityVotes(taskFilter string) ([]RealityVote, error) {
+	tf := strings.TrimSpace(taskFilter)
 	var out []RealityVote
 	err := readJSONL(s.RealityVotesPath(), func(line []byte) {
 		var v RealityVote
 		if json.Unmarshal(line, &v) == nil {
-			if taskFilter == "" || v.Task == taskFilter {
+			if tf == "" || strings.TrimSpace(v.Task) == tf {
 				out = append(out, v)
 			}
 		}

@@ -12,11 +12,11 @@ const ALEXANDRIA_REPO_URL = "https://github.com/automagik-si/alexandria";
 const ALEXANDRIA_INITIATIVE_URL = "https://weunfold.ai/initiatives/alexandria/";
 
 type Route =
-  | { page: "leaderboard" }
+  | { page: "leaderboard"; voteCutoff?: string }
   | { page: "arena"; task: string }
   | { page: "eval" }
   | { page: "methodology" }
-  | { page: "run"; id: string };
+  | { page: "run"; id: string; voteCutoff?: string };
 
 function isLegacyEconomicsPath(p: string): boolean {
   return p === "/gpu" || p === "/calculator" || p === "/economics";
@@ -24,19 +24,21 @@ function isLegacyEconomicsPath(p: string): boolean {
 
 function parseLocation(): Route {
   const p = window.location.pathname.replace(/\/+$/, "") || "/";
+  const qs = new URLSearchParams(window.location.search);
+  const voteCutoff = qs.get("vote_cutoff")?.trim() || undefined;
   if (p === "/arena" || p === "/compare") return { page: "arena", task: "" };
   if (p === "/eval" || p === "/rate" || p === "/reality") return { page: "eval" };
   if (p === "/methodology" || p === "/about") return { page: "methodology" };
   if (p.startsWith("/runs/")) {
-    return { page: "run", id: decodeURIComponent(p.slice("/runs/".length)) };
+    return { page: "run", id: decodeURIComponent(p.slice("/runs/".length)), voteCutoff };
   }
-  return { page: "leaderboard" };
+  return { page: "leaderboard", voteCutoff };
 }
 
 function routePath(r: Route): string {
   switch (r.page) {
     case "leaderboard":
-      return "/";
+      return r.voteCutoff ? `/?vote_cutoff=${encodeURIComponent(r.voteCutoff)}` : "/";
     case "arena":
       return "/compare";
     case "eval":
@@ -44,7 +46,7 @@ function routePath(r: Route): string {
     case "methodology":
       return "/about";
     case "run":
-      return `/runs/${r.id}`;
+      return r.voteCutoff ? `/runs/${r.id}?vote_cutoff=${encodeURIComponent(r.voteCutoff)}` : `/runs/${r.id}`;
   }
 }
 
@@ -78,7 +80,7 @@ export function App() {
   function navigate(next: Route) {
     setRoute(next);
     const target = routePath(next);
-    if (window.location.pathname !== target) {
+    if (window.location.pathname + window.location.search !== target) {
       window.history.pushState({}, "", target);
     }
     window.scrollTo({ top: 0, behavior: "smooth" });
@@ -172,7 +174,8 @@ export function App() {
         <main className="main">
           {route.page === "leaderboard" && (
             <Leaderboard
-              onOpenRun={(id) => navigate({ page: "run", id })}
+              voteCutoff={route.voteCutoff}
+              onOpenRun={(id, cutoff) => navigate({ page: "run", id, voteCutoff: cutoff || route.voteCutoff })}
               onOpenArena={(task) => navigate({ page: "arena", task })}
             />
           )}
@@ -196,7 +199,8 @@ export function App() {
           {route.page === "run" && (
             <RunDetail
               runID={route.id}
-              onBack={() => navigate({ page: "leaderboard" })}
+              voteCutoff={route.voteCutoff}
+              onBack={() => navigate({ page: "leaderboard", voteCutoff: route.voteCutoff })}
             />
           )}
         </main>

@@ -56,6 +56,7 @@ type OutlierCategoryWinner struct {
 	AvgJudgeScore     *float64 `json:"avg_judge_score"`
 	AvgWallS          float64  `json:"avg_wall_s,omitempty"`
 	MaxWallS          float64  `json:"max_wall_s,omitempty"`
+	SuiteWallVerified bool     `json:"suite_wall_verified,omitempty"`
 	SuiteWallS        float64  `json:"suite_wall_s,omitempty"`
 	ThroughputPerHour float64  `json:"throughput_per_hour,omitempty"`
 	AmortizedS        float64  `json:"amortized_s,omitempty"`
@@ -360,8 +361,9 @@ type v22CostResolution struct {
 	SuiteEnergyWh   float64
 }
 
-// isVerifiedLocalInference reports whether meta carries explicit structured local-only evidence.
-// Explicit remote locality always returns false, and model-name substrings alone are never accepted.
+// isVerifiedLocalInference reports whether meta carries independent explicit structured local-only
+// evidence. Explicit remote locality always returns false; bare energy_wh, recipe hardware_gpus
+// strings, and model-name substrings alone are never accepted (RFC v2.2 HIGH #6 & #7).
 func isVerifiedLocalInference(meta runstore.RunMeta) bool {
 	if strings.EqualFold(strings.TrimSpace(meta.EndpointLocality), "remote") {
 		return false
@@ -373,9 +375,6 @@ func isVerifiedLocalInference(meta runstore.RunMeta) bool {
 		return true
 	}
 	if meta.Usage != nil && meta.Usage.IsLocal {
-		return true
-	}
-	if meta.Recipe != nil && strings.TrimSpace(meta.Recipe.HardwareGPUs) != "" {
 		return true
 	}
 	return false
@@ -593,10 +592,11 @@ type v22SceneResult struct {
 	JudgeValid       bool
 	JudgeScore       float64
 	JudgeModel       string
-	WallValid        bool
-	WallS            float64
-	Cost             v22CostResolution
-	TierVotes        int
+	WallValid                bool
+	WallS                    float64
+	Cost                     v22CostResolution
+	UnreconciledSharedEnergy bool
+	TierVotes                int
 	AvgTier          float64
 	RealityVotes     int
 	FooledCount      int
@@ -756,6 +756,86 @@ func scoreSceneV22(b *runstore.RunBundle, votes *v22RunVotes) v22SceneResult {
 	return res
 }
 
+// applyUnreconciledSharedEnergyV22 invalidates electricity-derived efficiency points when a
+// shared_batch energy allocation fails to reconcile against the metered suite_energy_wh total.
+func applyUnreconciledSharedEnergyV22(res *v22SceneResult) {
+	if res == nil || res.Cost.Basis != "electricity" {
+		return
+	}
+	res.UnreconciledSharedEnergy = true
+	res.Cost.Valid = false
+	res.Cost.Documented = false
+	res.Cost.Basis = "unverified"
+	res.Cost.USD = 0
+	if res.Efficiency != 0 {
+		res.Efficiency = 0
+		res.Total = res.Gate + res.Perf + res.Craft + res.Turing + res.Speed + res.Efficiency
+		res.AutomationTotal = res.Gate + res.Perf + res.CraftCold + res.Speed + res.Efficiency
+		res.TotalLow = res.Total
+		res.TotalHigh = res.Gate + res.Perf + res.CraftHigh + res.Turing + res.Speed + res.Efficiency
+	}
+}
+
+// isSharedBatchEnergyReconciledV22 checks whether all pinned runs sharing (configKey, suiteID)
+// with shared_batch=true have positive finite per-scene energy_wh allocations that sum to the
+// metered suite_energy_wh (and match any trusted suite.json total_energy_wh) within rounding.
+func isSharedBatchEnergyReconciledV22(
+	store *runstore.Store,
+	cfgKey string,
+	suiteID string,
+	pinnedRuns []*runstore.RunBundle,
+) bool {
+	suiteID = strings.TrimSpace(suiteID)
+	if suiteID == "" {
+		return false
+	}
+	var group []*runstore.RunBundle
+	for _, b := range pinnedRuns {
+		if b == nil || b.Meta.Energy == nil || !b.Meta.Energy.SharedBatch {
+			continue
+		}
+		if b.Meta.Orchestration == nil || strings.TrimSpace(b.Meta.Orchestration.SuiteID) != suiteID {
+			continue
+		}
+		if v22ConfigKey(b.Meta) != cfgKey {
+			continue
+		}
+		group = append(group, b)
+	}
+	if len(group) == 0 {
+		return false
+	}
+	baseSuiteWh := group[0].Meta.Energy.SuiteEnergyWh
+	if !isFinitePos(baseSuiteWh) {
+		return false
+	}
+	suiteTol := math.Max(1e-3, 1e-4*baseSuiteWh)
+	allocSum := 0.0
+	for _, b := range group {
+		en := b.Meta.Energy
+		if !isFinitePos(en.SuiteEnergyWh) || math.Abs(en.SuiteEnergyWh-baseSuiteWh) > suiteTol {
+			return false
+		}
+		if !isFinitePos(en.EnergyWh) {
+			return false
+		}
+		allocSum += en.EnergyWh
+	}
+	reconTol := math.Max(0.05, 0.01*baseSuiteWh)
+	if math.Abs(allocSum-baseSuiteWh) > reconTol {
+		return false
+	}
+	if store != nil {
+		if batch, err := store.LoadSuiteBatch(suiteID); err == nil && batch != nil && isFinitePos(batch.TotalEnergyWh) {
+			batchTol := math.Max(0.05, 0.01*batch.TotalEnergyWh)
+			if math.Abs(batch.TotalEnergyWh-baseSuiteWh) > batchTol {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // isEarlierPinnedAttemptV22 pins the official Suite 2.0 attempt per (configuration, scene)
 // strictly BEFORE UI filters and judging: valid StartedAt beats missing timestamp, then
 // earliest StartedAt, then canonical run ID ASC.
@@ -807,10 +887,11 @@ func verifySuiteWallV22(store *runstore.Store, selectedByTask map[string]*runsto
 	var commonW float64
 	var maxW, sumW float64
 	var minStart, maxCodingEnd time.Time
+	var firstRun *runstore.RunBundle
 
 	for i, sm := range canonicalV1Scenes {
 		b := selectedByTask[sm.ID]
-		if b == nil || b.Meta.Orchestration == nil {
+		if b == nil || b.Meta.Orchestration == nil || b.Eval == nil || !b.Eval.Passed {
 			return v22SuiteWallResult{}
 		}
 		if !isFinitePos(b.Meta.WallSeconds) {
@@ -834,6 +915,7 @@ func verifySuiteWallV22(store *runstore.Store, selectedByTask map[string]*runsto
 			return v22SuiteWallResult{}
 		}
 		if i == 0 {
+			firstRun = b
 			commonSuiteID = sid
 			commonCfgKey = ck
 			commonHW = hw
@@ -875,27 +957,51 @@ func verifySuiteWallV22(store *runstore.Store, selectedByTask map[string]*runsto
 		return v22SuiteWallResult{}
 	}
 
-	// Require a trusted suite.json batch record matching the SuiteID, timing, and all 5 pinned runs.
+	// Require a trusted suite.json batch record matching Suite 2.0, harness/model config,
+	// contiguous timestamps covering the 5 runs, and passed=true on all 5 canonical tasks.
 	batch, err := store.LoadSuiteBatch(commonSuiteID)
 	if err != nil || batch == nil {
 		return v22SuiteWallResult{}
 	}
-	if strings.TrimSpace(batch.SuiteID) != commonSuiteID || effectiveSuiteVersion(batch.SuiteVersion) != tasks.SuiteVersionV2 {
+	if strings.TrimSpace(batch.SuiteID) != commonSuiteID || strings.TrimSpace(batch.SuiteVersion) != tasks.SuiteVersionV2 {
 		return v22SuiteWallResult{}
 	}
 	if !isFinitePos(batch.CodingWallSeconds) || math.Abs(batch.CodingWallSeconds-commonW) > 0.5 {
 		return v22SuiteWallResult{}
 	}
-	if !batch.StartedAt.IsZero() && !batch.EndedAt.IsZero() {
-		if batch.EndedAt.Before(batch.StartedAt) || batch.EndedAt.Sub(batch.StartedAt).Seconds()+1.0 < commonW {
-			return v22SuiteWallResult{}
-		}
+	// Verify harness and model match the selected configuration.
+	bh := strings.TrimSpace(batch.Harness)
+	if bh == "" || !strings.EqualFold(bh, strings.TrimSpace(firstRun.Meta.Harness)) {
+		return v22SuiteWallResult{}
+	}
+	bm := strings.TrimSpace(batch.Model)
+	if bm == "" || !batchModelMatchesRun(bm, firstRun.Meta) {
+		return v22SuiteWallResult{}
+	}
+	// Require non-zero contiguous timestamps consistent with the 5 pinned runs' execution window.
+	if batch.StartedAt.IsZero() || batch.EndedAt.IsZero() || batch.EndedAt.Before(batch.StartedAt) {
+		return v22SuiteWallResult{}
+	}
+	if batch.EndedAt.Sub(batch.StartedAt).Seconds()+1.0 < commonW {
+		return v22SuiteWallResult{}
+	}
+	const batchWindowTol = 5 * time.Second
+	if minStart.Before(batch.StartedAt.Add(-batchWindowTol)) || maxCodingEnd.After(batch.EndedAt.Add(batchWindowTol)) {
+		return v22SuiteWallResult{}
+	}
+	if minStart.Sub(batch.StartedAt).Seconds() > commonW+5.0 {
+		return v22SuiteWallResult{}
 	}
 	batchByScene := make(map[string]runstore.SuiteBatchResult, len(batch.Results))
 	for _, res := range batch.Results {
-		if res.Scene != "" {
-			batchByScene[res.Scene] = res
+		sc := strings.TrimSpace(res.Scene)
+		if sc == "" {
+			continue
 		}
+		if _, dup := batchByScene[sc]; dup {
+			return v22SuiteWallResult{}
+		}
+		batchByScene[sc] = res
 	}
 	for _, sm := range canonicalV1Scenes {
 		b := selectedByTask[sm.ID]
@@ -903,12 +1009,20 @@ func verifySuiteWallV22(store *runstore.Store, selectedByTask map[string]*runsto
 		if !ok {
 			return v22SuiteWallResult{}
 		}
+		if !br.Passed {
+			return v22SuiteWallResult{}
+		}
+		if brSV := strings.TrimSpace(br.SuiteVersion); brSV != "" && brSV != tasks.SuiteVersionV2 {
+			return v22SuiteWallResult{}
+		}
 		brID := strings.TrimSpace(br.RunID)
 		if brID == "" || (brID != b.Meta.ID && brID != runstore.PublicRunID(b.Meta)) {
 			return v22SuiteWallResult{}
 		}
-		if isFinitePos(br.WallS) && math.Abs(br.WallS-b.Meta.WallSeconds) > 0.5 {
-			return v22SuiteWallResult{}
+		if br.WallS != 0 {
+			if !isFinitePos(br.WallS) || math.Abs(br.WallS-b.Meta.WallSeconds) > 0.5 {
+				return v22SuiteWallResult{}
+			}
 		}
 	}
 
@@ -984,35 +1098,46 @@ func isVerifiedOpenWeightsLicense(lic string) bool {
 	return allowlistedOpenWeightsLicenses[norm]
 }
 
-func isVerifiedOpenWeightsRepo(repo string) bool {
-	repo = strings.TrimSpace(repo)
-	if repo == "" || strings.ContainsAny(repo, " \t\r\n") {
+func batchModelMatchesRun(batchModel string, meta runstore.RunMeta) bool {
+	bm := strings.TrimSpace(batchModel)
+	if bm == "" {
 		return false
 	}
-	parts := strings.Split(repo, "/")
-	if len(parts) != 2 {
+	pub := meta.PublicModel()
+	if strings.EqualFold(bm, strings.TrimSpace(meta.Model)) || strings.EqualFold(bm, pub) {
+		return true
+	}
+	if strings.TrimSpace(meta.ProducingRoute) != "" && strings.EqualFold(bm, strings.TrimSpace(meta.ProducingRoute)) {
+		return true
+	}
+	for _, alias := range meta.ModelAliases {
+		if strings.EqualFold(bm, strings.TrimSpace(alias)) {
+			return true
+		}
+	}
+	if strings.EqualFold(runstore.CanonicalModel(bm, meta.Recipe, meta.EffectiveIsLocal()), pub) {
+		return true
+	}
+	return false
+}
+
+// isVerifiedOpenWeightsRun reports whether a run carries an explicit allowlisted OSI/open-weights
+// license in recipe.weights_license. An unlicensed weights_repo string (e.g. "private/paid"),
+// local execution, or model-name substring NEVER grants Open Weights (RFC v2.2 HIGH #7).
+func isVerifiedOpenWeightsRun(meta runstore.RunMeta) bool {
+	if meta.Recipe == nil {
 		return false
 	}
-	org := strings.ToLower(strings.TrimSpace(parts[0]))
-	name := strings.ToLower(strings.TrimSpace(parts[1]))
-	if org == "" || name == "" || org == "unknown" || org == "proprietary" || org == "closed" || name == "unknown" {
-		return false
-	}
-	return true
+	return isVerifiedOpenWeightsLicense(meta.Recipe.WeightsLicense)
 }
 
 // isOpenWeightsConfig determines whether a configuration uses independently verified open weights
-// from explicit structured recipe metadata (allowlisted license or verified weights_repo).
-// Local execution alone does NOT establish an open license, and naive model-name substring matching
-// (e.g. "llama" in "not-llama") is strictly forbidden.
+// from an explicit allowlisted license in recipe.weights_license.
 func isOpenWeightsConfig(r LeaderboardRow) bool {
 	if r.IsReality || r.Recipe == nil {
 		return false
 	}
-	if lic := strings.TrimSpace(r.Recipe.WeightsLicense); lic != "" {
-		return isVerifiedOpenWeightsLicense(lic)
-	}
-	return isVerifiedOpenWeightsRepo(r.Recipe.WeightsRepo)
+	return isVerifiedOpenWeightsLicense(r.Recipe.WeightsLicense)
 }
 
 func makeCategoryWinner(r LeaderboardRow) OutlierCategoryWinner {
@@ -1054,6 +1179,7 @@ func makeCategoryWinner(r LeaderboardRow) OutlierCategoryWinner {
 		AvgJudgeScore:     avgJudgePtr,
 		AvgWallS:          r.AvgWallS,
 		MaxWallS:          r.MaxWallS,
+		SuiteWallVerified: r.SuiteWallVerified,
 		SuiteWallS:        r.SuiteWallS,
 		ThroughputPerHour: r.ThroughputPerHour,
 		AmortizedS:        r.AmortizedS,

@@ -1,9 +1,11 @@
 package server_test
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"math"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -14,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"automagik.si/lmark/internal/client"
 	"automagik.si/lmark/internal/runstore"
 	"automagik.si/lmark/internal/server"
 )
@@ -118,14 +121,16 @@ func seedV22Run(t *testing.T, st *runstore.Store, opts v22FixtureOpts) string {
 }
 
 type v22LBResp struct {
-	ActiveSuite       string                   `json:"active_suite"`
-	ScoringVersion    string                   `json:"scoring_version"`
-	Provisional       bool                     `json:"provisional"`
-	ProvisionalReason string                   `json:"provisional_reason"`
-	JudgeModels       []string                 `json:"judge_models"`
-	BadgeScope        string                   `json:"badge_scope"`
-	Categories        []server.OutlierCategory `json:"categories"`
-	Rows              []server.LeaderboardRow  `json:"rows"`
+	ActiveSuite           string                         `json:"active_suite"`
+	ScoringVersion        string                         `json:"scoring_version"`
+	Provisional           bool                           `json:"provisional"`
+	ProvisionalReason     string                         `json:"provisional_reason"`
+	JudgeModels           []string                       `json:"judge_models"`
+	BadgeScope            string                         `json:"badge_scope"`
+	VoteCutoffAt          string                         `json:"vote_cutoff_at"`
+	Categories            []server.OutlierCategory       `json:"categories"`
+	ParetoFrontierConfigs []server.OutlierCategoryWinner `json:"pareto_frontier_configs"`
+	Rows                  []server.LeaderboardRow        `json:"rows"`
 }
 
 func fetchV22LB(t *testing.T, tsURL, query string) (v22LBResp, map[string]any) {
@@ -534,8 +539,8 @@ func TestRFCv22GenuineZeroVsMissingJudgeAndBoundsAndFailedPending(t *testing.T) 
 	}
 
 	gz := byModel["genuine-zero-j"]
-	if gz.JudgeCount != 1 || gz.CraftSource != "judge" || gz.ScoreCraft != 0 || gz.ScoreLow != gz.Score || gz.ScoreHigh != gz.Score || !gz.Eligible {
-		t.Fatalf("genuine J=0 must count as judged & eligible with tight bounds: %+v", gz)
+	if gz.JudgeCount != 1 || gz.CraftSource != "judge" || gz.ScoreCraft != 0 || gz.ScoreLow != gz.Score || gz.ScoreHigh != gz.Score || gz.Eligible || gz.Competitive || gz.Rank != 0 {
+		t.Fatalf("genuine J=0 on single-task view must count as judged with tight bounds, and stay preview (eligible=false competitive=false rank=0): %+v", gz)
 	}
 	mj := byModel["missing-judge-no-votes"]
 	if mj.JudgeCount != 0 || mj.CraftSource != "pending" || mj.ScoreCraft != 0 || mj.ScoreLow != 3400 || mj.ScoreHigh != 9600 || mj.Eligible {
@@ -900,7 +905,7 @@ func TestRFCv22DisjointJudgesProvisionalSuiteWallTieSplitAndPreCollapseBadges(t 
 	seedConfig("openai/shared-alpha", "h-cloud", "judge/panel-one", 80, 500, 1.00, false,
 		&runstore.RecipeInfo{ID: "stack-cloud", Badge: "Cloud", Model: "openai/shared-alpha"}, "batch-valid", 600, true)
 	seedConfig("openai/shared-alpha", "h-local", "judge/panel-one", 60, 1000, 0.001, true,
-		&runstore.RecipeInfo{ID: "stack-local", Badge: "Local", Model: "openai/shared-alpha", WeightsRepo: "org/shared-alpha"}, "batch-local", 1200, false)
+		&runstore.RecipeInfo{ID: "stack-local", Badge: "Local", Model: "openai/shared-alpha", WeightsRepo: "org/shared-alpha", WeightsLicense: "Apache-2.0"}, "batch-local", 1200, false)
 
 	// Config B: exact tie in Score with A1 (identical inputs, different model + different judge -> disjoint judges -> provisional=true!)
 	// Uses inconsistent suite_wall_s (W < max(w)) -> MUST NOT be suite_wall_verified!
@@ -926,18 +931,17 @@ func TestRFCv22DisjointJudgesProvisionalSuiteWallTieSplitAndPreCollapseBadges(t 
 		t.Fatalf("disjoint judges must mark leaderboard provisional with 2 judge_models: prov=%v judges=%v",
 			lbCollapsed.Provisional, lbCollapsed.JudgeModels)
 	}
-	// A1 and B have identical Score -> equal scores split rank ties (both Rank=1, RankBest=1, RankWorst=2; C gets Rank=3)!
+	// Disjoint cross-judge panel is provisional and non-competitive (Rank=0, Competitive=false) while still cleanly sorted!
 	if len(lbCollapsed.Rows) != 3 {
 		t.Fatalf("expected 3 collapsed rows under best_per_model=1, got %d", len(lbCollapsed.Rows))
 	}
 	if lbCollapsed.Rows[0].Score != lbCollapsed.Rows[1].Score ||
-		lbCollapsed.Rows[0].Rank != 1 || lbCollapsed.Rows[1].Rank != 1 ||
-		lbCollapsed.Rows[0].RankWorst != 2 || lbCollapsed.Rows[1].RankWorst != 2 ||
-		lbCollapsed.Rows[2].Rank != 3 {
-		t.Fatalf("equal scores must split rank ties (1, 1, 3): ranks=(%d[%d-%d], %d[%d-%d], %d)",
-			lbCollapsed.Rows[0].Rank, lbCollapsed.Rows[0].RankBest, lbCollapsed.Rows[0].RankWorst,
-			lbCollapsed.Rows[1].Rank, lbCollapsed.Rows[1].RankBest, lbCollapsed.Rows[1].RankWorst,
-			lbCollapsed.Rows[2].Rank)
+		lbCollapsed.Rows[0].Rank != 0 || lbCollapsed.Rows[1].Rank != 0 || lbCollapsed.Rows[2].Rank != 0 ||
+		lbCollapsed.Rows[0].Competitive || lbCollapsed.Rows[1].Competitive || lbCollapsed.Rows[2].Competitive {
+		t.Fatalf("disjoint cross-judge board must stay provisional non-competitive (rank=0): rows=(%d/%v, %d/%v, %d/%v)",
+			lbCollapsed.Rows[0].Rank, lbCollapsed.Rows[0].Competitive,
+			lbCollapsed.Rows[1].Rank, lbCollapsed.Rows[1].Competitive,
+			lbCollapsed.Rows[2].Rank, lbCollapsed.Rows[2].Competitive)
 	}
 	// Verify custom task on A1 was excluded (scenes_completed=5, score <= 10000)
 	if lbCollapsed.Rows[0].ScenesCompleted != 5 || lbCollapsed.Rows[0].Score > 10000 {
@@ -1237,10 +1241,10 @@ func TestFix1High2MixedSuiteAllBoardIsolationAndArenaRoster(t *testing.T) {
 		return ids
 	}
 
-	// Two tied Suite 2.0 models (alpha & beta) + higher-scoring leader (apex) + 8 verified Arena votes between alpha & beta
+	// Two tied Suite 2.0 models (alpha & beta) + higher-scoring leader (apex) on one comparable judge panel + 8 verified Arena votes between alpha & beta
 	_ = seedV2Full("org/apex", "judge/panel-a", 90)
 	alphaIDs := seedV2Full("org/tied-alpha", "judge/panel-a", 75)
-	betaIDs := seedV2Full("org/tied-beta", "judge/panel-b", 75) // second judge -> provisional=true!
+	betaIDs := seedV2Full("org/tied-beta", "judge/panel-a", 75)
 
 	for i := 0; i < 8; i++ {
 		if err := st.AppendVote(runstore.VoteRecord{
@@ -1272,7 +1276,7 @@ func TestFix1High2MixedSuiteAllBoardIsolationAndArenaRoster(t *testing.T) {
 	})
 
 	after, _ := fetchV22LB(t, ts.URL, "?suite=all")
-	if !after.Provisional || len(after.JudgeModels) != 2 || len(after.Categories) == 0 {
+	if after.Provisional || len(after.JudgeModels) != 1 || len(after.Categories) == 0 {
 		t.Fatalf("adding Suite 1.0 run lost Suite 2.0 provenance/categories on suite=all: prov=%v judges=%v cats=%d",
 			after.Provisional, after.JudgeModels, len(after.Categories))
 	}
@@ -1939,6 +1943,884 @@ func TestFix1High8PreviewRankZeroSingleFilteredPassRawValueThresholdAndArenaTieS
 			if badges, ok := rm["badges"].([]any); !ok || badges == nil {
 				t.Fatalf("empty badges must serialize as JSON array [], got %T %v", rm["badges"], rm["badges"])
 			}
+		}
+	}
+}
+
+// =========================================================================
+// Surgical Fix Round 2 Regression Tests (ALL 8 HIGH + ALL 3 MEDIUM Findings)
+// =========================================================================
+
+// HIGH #1: Freeze nested Suite 1.0 serialization (strip recipe.weights_license,
+// usage.cost_coverage, energy.shared_batch, energy.suite_energy_wh on 1.0 responses).
+func TestFix2High1Suite10NestedWireFreeze(t *testing.T) {
+	st, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	rt := true
+	id := seedV22Run(t, st, v22FixtureOpts{
+		Task:         "r-rain-window",
+		SuiteVersion: "1.0",
+		Model:        "legacy/extended-v1",
+		IsLocal:      true,
+		WallS:        120,
+		StartedAt:    now.Add(-3 * time.Minute),
+		EndedAt:      now.Add(-1 * time.Minute),
+		Usage: &runstore.UsageInfo{
+			CostUSD:      0.00087,
+			CostSource:   "electricity",
+			CostCoverage: "complete",
+			IsLocal:      true,
+		},
+		Energy: &runstore.EnergyInfo{
+			EnergyWh:       5.8,
+			SuiteEnergyWh:  29.0,
+			SharedBatch:    true,
+			AvgWatts:       174,
+			KWhRateUSD:     0.15,
+			ElectricityUSD: 0.00087,
+			Source:         "nvidia-smi",
+		},
+		Recipe: &runstore.RecipeInfo{
+			ID:             "legacy-rec",
+			Badge:          "Legacy",
+			Model:          "legacy/extended-v1",
+			WeightsRepo:    "org/legacy",
+			WeightsLicense: "Apache-2.0",
+			HardwareGPUs:   "1x RTX 4090",
+		},
+		Eval: &runstore.EvalReport{Passed: true, AvgFPS: 60, Realtime: &rt},
+	})
+
+	srv := server.New(server.Options{Store: st})
+	defer srv.Close()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 1. Suite 1.0 leaderboard row must NOT emit recipe.weights_license
+	_, rawLB := fetchV22LB(t, ts.URL, "?suite=1.0")
+	rows := rawLB["rows"].([]any)
+	if len(rows) != 1 {
+		t.Fatalf("expected 1 Suite 1.0 row, got %d", len(rows))
+	}
+	rowMap := rows[0].(map[string]any)
+	recMap := rowMap["recipe"].(map[string]any)
+	if _, leaked := recMap["weights_license"]; leaked {
+		t.Fatalf("Suite 1.0 leaderboard row leaked recipe.weights_license: %v", recMap)
+	}
+
+	// 2. Suite 1.0 run detail must NOT emit recipe.weights_license, usage.cost_coverage,
+	//    energy.shared_batch, or energy.suite_energy_wh
+	resp, err := http.Get(ts.URL + "/api/v1/runs/" + id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var detail map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&detail); err != nil {
+		t.Fatal(err)
+	}
+	metaMap := detail["meta"].(map[string]any)
+	if rec, ok := metaMap["recipe"].(map[string]any); ok {
+		if _, leaked := rec["weights_license"]; leaked {
+			t.Fatalf("Suite 1.0 detail leaked recipe.weights_license: %v", rec)
+		}
+	}
+	if usg, ok := metaMap["usage"].(map[string]any); ok {
+		if _, leaked := usg["cost_coverage"]; leaked {
+			t.Fatalf("Suite 1.0 detail leaked usage.cost_coverage: %v", usg)
+		}
+	}
+	if en, ok := metaMap["energy"].(map[string]any); ok {
+		if _, leaked := en["shared_batch"]; leaked {
+			t.Fatalf("Suite 1.0 detail leaked energy.shared_batch: %v", en)
+		}
+		if _, leaked := en["suite_energy_wh"]; leaked {
+			t.Fatalf("Suite 1.0 detail leaked energy.suite_energy_wh: %v", en)
+		}
+	}
+}
+
+// HIGH #2: Symmetric mixed Arena isolation on suite=all&model=old AND strict within-version pairing.
+func TestFix2High2SymmetricMixedArenaAndWithinVersionPairing(t *testing.T) {
+	st, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	rt := true
+	writeFakeMP4 := func(runID string) {
+		t.Helper()
+		b, err := st.Load(runID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(b.Dir, "showcase.mp4"), []byte("ftypmp42fakevideo"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Suite 1.0: "old" vs "opp" with 8 Arena votes won by "old"
+	oldID := seedV22Run(t, st, v22FixtureOpts{
+		Task: "r-rain-window", SuiteVersion: "1.0", Model: "legacy/old", WallS: 100,
+		Eval: &runstore.EvalReport{Passed: true, AvgFPS: 60, Realtime: &rt, VideoFile: "showcase.mp4"},
+	})
+	oppID := seedV22Run(t, st, v22FixtureOpts{
+		Task: "r-rain-window", SuiteVersion: "1.0", Model: "legacy/opp", WallS: 100,
+		Eval: &runstore.EvalReport{Passed: true, AvgFPS: 60, Realtime: &rt, VideoFile: "showcase.mp4"},
+	})
+	for i := 0; i < 8; i++ {
+		if err := st.AppendVote(runstore.VoteRecord{
+			ID:           fmt.Sprintf("v1-vote-%d", i),
+			SuiteVersion: "1.0",
+			Task:         "r-rain-window",
+			RunA:         oldID,
+			RunB:         oppID,
+			Outcome:      "A",
+			Voter:        fmt.Sprintf("v1-voter-%d", i),
+			VoterTier:    runstore.VoterTierPublicPasskey,
+			CreatedAt:    now.Add(-time.Duration(10-i) * time.Second),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Suite 2.0 run on the same task
+	v2ID := seedV22Run(t, st, v22FixtureOpts{
+		Task: "r-rain-window", SuiteVersion: "2.0", Model: "modern/new", WallS: 200,
+		StartedAt: now.Add(-5 * time.Minute), EndedAt: now.Add(-1 * time.Minute),
+		Usage: &runstore.UsageInfo{CostUSD: 0.2, CostSource: "harness"},
+		Eval:  &runstore.EvalReport{Passed: true, AvgFPS: 60, Realtime: &rt, VideoFile: "showcase.mp4"},
+		Judge: &runstore.JudgeReport{JudgeModel: "judge/neutral", Overall: 80},
+	})
+
+	srv := server.New(server.Options{Store: st})
+	defer srv.Close()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 1. On mixed suite=all&model=old, Suite 1.0 MUST preserve all 8/8 Arena votes (never drop to 0)!
+	lbUnfiltered, _ := fetchV22LB(t, ts.URL, "?suite=all")
+	var oldUnf server.LeaderboardRow
+	for _, r := range lbUnfiltered.Rows {
+		if r.Model == "legacy/old" {
+			oldUnf = r
+		}
+	}
+	lbFiltered, _ := fetchV22LB(t, ts.URL, "?suite=all&model=old")
+	if len(lbFiltered.Rows) != 1 {
+		t.Fatalf("expected 1 row for suite=all&model=old, got %d", len(lbFiltered.Rows))
+	}
+	oldFilt := lbFiltered.Rows[0]
+	if oldFilt.Votes != 8 || oldFilt.Score != oldUnf.Score {
+		t.Fatalf("suite=all&model=old dropped Suite 1.0 Arena votes or score: filt=(votes=%d score=%d) unf=(votes=%d score=%d)",
+			oldFilt.Votes, oldFilt.Score, oldUnf.Votes, oldUnf.Score)
+	}
+
+	// 2. Arena pairing with ONLY 1 playable 1.0 clip + 1 playable 2.0 clip MUST NOT offer a cross-version pair!
+	writeFakeMP4(oldID)
+	writeFakeMP4(v2ID)
+	// Do NOT write mp4 for oppID so there is strictly 1 playable 1.0 clip and 1 playable 2.0 clip.
+	pairResp, err := http.Get(ts.URL + "/api/v1/arena/pair?suite=all")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pairResp.Body.Close()
+	var pair struct {
+		Available  bool `json:"available"`
+		TotalPairs int  `json:"total_pairs"`
+	}
+	if err := json.NewDecoder(pairResp.Body).Decode(&pair); err != nil {
+		t.Fatal(err)
+	}
+	if pair.Available || pair.TotalPairs != 0 {
+		t.Fatalf("Arena offered cross-version 1.0-vs-2.0 pair: %+v", pair)
+	}
+}
+
+// HIGH #3: Pin attempts BEFORE public visibility, search, and route-alias filters.
+// Hidden failed earliest attempts must suppress private evidence WITHOUT promoting retries.
+func TestFix2High3PinBeforeVisibilitySearchAndAliasFilters(t *testing.T) {
+	st, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	rt := true
+	rec := &runstore.RecipeInfo{ID: "shared-rec", Model: "org/shared-model"}
+
+	// Scene 1: attempt 1 (earliest, FAILED, $1, route-a) + attempt 2 (later retry, PASSED, $1, route-b)
+	failID := seedV22Run(t, st, v22FixtureOpts{
+		Task: canonicalV2Scenes[0], Model: "route-a", WallS: 300,
+		StartedAt: now.Add(-30 * time.Minute), EndedAt: now.Add(-25 * time.Minute),
+		Usage:  &runstore.UsageInfo{CostUSD: 1.00, CostSource: "harness"},
+		Recipe: rec,
+		Eval:   &runstore.EvalReport{Passed: false, FailureReason: "build failed (exit 2)", VideoFile: "showcase.mp4"},
+	})
+	retryID := seedV22Run(t, st, v22FixtureOpts{
+		Task: canonicalV2Scenes[0], Model: "route-b", WallS: 300,
+		StartedAt: now.Add(-10 * time.Minute), EndedAt: now.Add(-5 * time.Minute),
+		Usage:  &runstore.UsageInfo{CostUSD: 1.00, CostSource: "harness"},
+		Recipe: rec,
+		Eval:   &runstore.EvalReport{Passed: true, AvgFPS: 60, Realtime: &rt, VideoFile: "showcase.mp4"},
+		Judge:  &runstore.JudgeReport{JudgeModel: "judge/neutral", Overall: 92},
+	})
+	// Write playable videos for both attempts on scene 1
+	for _, rid := range []string{failID, retryID} {
+		b, _ := st.Load(rid)
+		_ = os.WriteFile(filepath.Join(b.Dir, "showcase.mp4"), []byte("ftypmp42fakevideo"), 0o644)
+	}
+	// Scenes 2..5: all pass on attempt 1 ($1 each, route-b) -> total attempted = $6
+	for _, sc := range canonicalV2Scenes[1:] {
+		seedV22Run(t, st, v22FixtureOpts{
+			Task: sc, Model: "route-b", WallS: 300,
+			StartedAt: now.Add(-20 * time.Minute), EndedAt: now.Add(-15 * time.Minute),
+			Usage:  &runstore.UsageInfo{CostUSD: 1.00, CostSource: "harness"},
+			Recipe: rec,
+			Eval:   &runstore.EvalReport{Passed: true, AvgFPS: 60, Realtime: &rt},
+			Judge:  &runstore.JudgeReport{JudgeModel: "judge/neutral", Overall: 90},
+		})
+	}
+
+	// Public mode (ValidRunsOnly: true)
+	srv := server.New(server.Options{Store: st, ValidRunsOnly: true})
+	defer srv.Close()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 1. Public leaderboard MUST keep 4/5 passed, rank=0, not eligible, $6 attempted, and suppress hidden failID!
+	lbPub, _ := fetchV22LB(t, ts.URL, "?suite=2.0")
+	if len(lbPub.Rows) != 1 {
+		t.Fatalf("expected 1 row in public mode, got %d", len(lbPub.Rows))
+	}
+	row := lbPub.Rows[0]
+	if row.ScenesPassed != 4 || row.Rank != 0 || row.Competitive || row.Eligible || len(row.Badges) > 0 {
+		t.Fatalf("public mode promoted retry into failed earliest slot: passed=%d rank=%d comp=%v elig=%v badges=%v",
+			row.ScenesPassed, row.Rank, row.Competitive, row.Eligible, row.Badges)
+	}
+	if math.Abs(row.TotalAttemptedCostUSD-6.0) > 1e-6 {
+		t.Fatalf("public mode dropped hidden failed attempt from attempted cost: got $%.4f, want $6.00", row.TotalAttemptedCostUSD)
+	}
+	if slices.Contains(row.SelectedRunIDs, failID) || slices.Contains(row.SelectedRunIDs, retryID) {
+		t.Fatalf("selected_run_ids leaked hidden failID or promoted retryID: %v", row.SelectedRunIDs)
+	}
+	sc0 := row.SceneScores[0]
+	if sc0.Passed || sc0.RunID != "" || sc0.ScreenshotURL != "" || sc0.FailureReason != "" {
+		t.Fatalf("hidden pinned failure leaked evidence or passed: %+v", sc0)
+	}
+
+	// 2. Filtering by later route alias (?model=route-b) MUST NOT replace the failed earliest attempt!
+	lbAlias, _ := fetchV22LB(t, ts.URL, "?suite=2.0&model=route-b")
+	if len(lbAlias.Rows) != 1 || lbAlias.Rows[0].ScenesPassed != 4 || lbAlias.Rows[0].Rank != 0 {
+		t.Fatalf("route-alias filter replaced failed earliest attempt: %+v", lbAlias.Rows)
+	}
+
+	// 3. Blind Reality & Arena in public mode MUST suppress hidden failID WITHOUT offering retryID!
+	rResp, err := http.Get(ts.URL + "/api/v1/reality/next?suite=2.0&task=" + canonicalV2Scenes[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rResp.Body.Close()
+	var rNext struct {
+		Available bool `json:"available"`
+	}
+	_ = json.NewDecoder(rResp.Body).Decode(&rNext)
+	if rNext.Available {
+		t.Fatalf("Reality offered later retry when pinned earliest attempt was hidden/failed")
+	}
+}
+
+// HIGH #4: Preserve null/missing judge overall across JudgeReport serialization & client.Submit,
+// and validate source run_id binding on upload before assigning a new cloud run ID.
+func TestFix2High4NullJudgeSerializationAndSourceRunIDBinding(t *testing.T) {
+	src, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	rt := true
+
+	// Create 5 local passing Suite 2.0 runs with {"overall": null} judge.json
+	var srcIDs []string
+	for _, sc := range canonicalV2Scenes {
+		id := seedV22Run(t, src, v22FixtureOpts{
+			Task: sc, Model: "org/null-judge-upload", WallS: 300,
+			StartedAt: now.Add(-10 * time.Minute), EndedAt: now.Add(-5 * time.Minute),
+			Usage: &runstore.UsageInfo{CostUSD: 0.2, CostSource: "harness"},
+			Eval:  &runstore.EvalReport{Passed: true, AvgFPS: 60, Realtime: &rt},
+		})
+		b, err := src.Load(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rawNullJudge := fmt.Sprintf(`{"run_id":%q,"judge_model":"judge/neutral","overall":null,"summary":"incomplete"}`, id)
+		if err := os.WriteFile(filepath.Join(b.Dir, "judge.json"), []byte(rawNullJudge), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		srcIDs = append(srcIDs, id)
+	}
+
+	// Verify JudgeReport MarshalJSON preserves "overall": null losslessly
+	b0, err := src.Load(srcIDs[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b0.Judge == nil || !b0.Judge.OverallMissing {
+		t.Fatalf("expected OverallMissing=true on loaded null judge, got %+v", b0.Judge)
+	}
+	wireBytes, err := json.Marshal(b0.Judge)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(wireBytes), `"overall":null`) {
+		t.Fatalf("JudgeReport.MarshalJSON lost null overall: %s", string(wireBytes))
+	}
+
+	// Start cloud destination server
+	cloudSrv := server.New(server.Options{Store: dst, AllowSubmit: true})
+	defer cloudSrv.Close()
+	cloudTS := httptest.NewServer(cloudSrv.Handler())
+	defer cloudTS.Close()
+
+	// 1. Submitting a bundle with null judge via client.Submit MUST fail with HTTP 400 (never become 5/5 judged!)
+	if _, err := client.Submit(cloudTS.URL, "", b0); err == nil || !strings.Contains(err.Error(), "400") {
+		t.Fatalf("expected client.Submit of null judge to fail with HTTP 400, got %v", err)
+	}
+
+	// 2. Submitting a bundle with a mismatched judge run_id MUST fail with HTTP 400 before assigning a new ID!
+	bWrong := b0
+	bWrong.Judge = &runstore.JudgeReport{
+		RunID:      "r-rain-window/some-other-run",
+		JudgeModel: "judge/neutral",
+		Overall:    95,
+		Summary:    "stolen report",
+	}
+	if _, err := client.Submit(cloudTS.URL, "", bWrong); err == nil || !strings.Contains(err.Error(), "400") {
+		t.Fatalf("expected client.Submit with mismatched judge run_id to fail with HTTP 400, got %v", err)
+	}
+
+	// 3. Submitting 5 unjudged bundles (Judge: nil) stays 0/5 judged with full bounds (2,677..8,877 or 6,200 wide)!
+	for _, id := range srcIDs {
+		b, err := src.Load(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.Judge = nil
+		if _, err := client.Submit(cloudTS.URL, "", b); err != nil {
+			t.Fatalf("unjudged client.Submit(%s) failed: %v", id, err)
+		}
+	}
+	lbCloud, _ := fetchV22LB(t, cloudTS.URL, "?suite=2.0")
+	if len(lbCloud.Rows) != 1 {
+		t.Fatalf("expected 1 cloud row, got %d", len(lbCloud.Rows))
+	}
+	r := lbCloud.Rows[0]
+	if r.JudgeCount != 0 || r.ScoreHigh-r.ScoreLow != 6200 || r.Eligible ||
+		slices.Contains(r.Badges, "overall") || slices.Contains(r.Badges, "visual_craft") || slices.Contains(r.Badges, "value_55") {
+		t.Fatalf("unjudged cloud row should stay 0/5 judged with full 6200 bounds and no overall/craft/value badges: %+v", r)
+	}
+}
+
+// HIGH #5: RFC3339Nano replayable vote cutoffs & consistent whitespace trimming on task/suite.
+func TestFix2High5RFC3339NanoCutoffReplayAndConsistentTaskTrimming(t *testing.T) {
+	st, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	rt := true
+	id := seedV22Run(t, st, v22FixtureOpts{
+		Task: "r-rain-window", Model: "org/subsec-model", WallS: 300,
+		StartedAt: base.Add(-10 * time.Minute), EndedAt: base.Add(-5 * time.Minute),
+		Usage: &runstore.UsageInfo{CostUSD: 0.2, CostSource: "harness"},
+		Eval:  &runstore.EvalReport{Passed: true, AvgFPS: 60, Realtime: &rt},
+		Judge: &runstore.JudgeReport{JudgeModel: "judge/neutral", Overall: 80},
+	})
+
+	// Vote at +250ms with space-padded task & suite_version
+	if err := st.AppendRealityVote(runstore.RealityVote{
+		ID:           "rv-subsec",
+		SuiteVersion: " 2.0 ",
+		Task:         " r-rain-window ",
+		ClipID:       id,
+		Guess:        "real",
+		Voter:        "v-subsec",
+		VoterTier:    runstore.VoterTierPublicPasskey,
+		CreatedAt:    base.Add(250 * time.Millisecond),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := server.New(server.Options{Store: st})
+	defer srv.Close()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// Query at +500ms -> published vote_cutoff_at MUST include sub-second precision (.5Z)
+	cutoff500 := base.Add(500 * time.Millisecond).Format(time.RFC3339Nano)
+	lbFull, _ := fetchV22LB(t, ts.URL, "?suite=2.0&vote_cutoff="+url.QueryEscape(cutoff500))
+	if !strings.Contains(lbFull.VoteCutoffAt, ".") {
+		t.Fatalf("published vote_cutoff_at truncated sub-second precision: %q", lbFull.VoteCutoffAt)
+	}
+	if len(lbFull.Rows) != 1 || lbFull.Rows[0].SceneScores[0].ScoreTuring != 89 {
+		t.Fatalf("expected T=89 on full board at +500ms, got %+v", lbFull.Rows)
+	}
+
+	// Replay the published vote_cutoff_at on task view (normal + space-padded) and run detail -> MUST stay T=89!
+	for _, q := range []string{
+		"?suite=2.0&task=r-rain-window&vote_cutoff=" + url.QueryEscape(lbFull.VoteCutoffAt),
+		"?suite=2.0&task=" + url.QueryEscape(" r-rain-window ") + "&vote_cutoff=" + url.QueryEscape(lbFull.VoteCutoffAt),
+	} {
+		lbTask, _ := fetchV22LB(t, ts.URL, q)
+		if len(lbTask.Rows) != 1 || lbTask.Rows[0].ScoreTuring != 89 {
+			t.Fatalf("replayed cutoff on %s lost sub-second/padded vote: %+v", q, lbTask.Rows)
+		}
+	}
+
+	resp, err := http.Get(ts.URL + "/api/v1/runs/" + id + "?vote_cutoff=" + url.QueryEscape(lbFull.VoteCutoffAt))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var detail struct {
+		Score struct {
+			Turing       int    `json:"turing"`
+			VoteCutoffAt string `json:"vote_cutoff_at"`
+		} `json:"score"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&detail); err != nil {
+		t.Fatal(err)
+	}
+	if detail.Score.Turing != 89 || !strings.Contains(detail.Score.VoteCutoffAt, ".") {
+		t.Fatalf("detail replay lost T=89 or sub-second cutoff: %+v", detail.Score)
+	}
+}
+
+// HIGH #6: Independent local-only evidence on upload (bare energy_wh never becomes local) AND
+// shared_batch energy reconciliation against suite_energy_wh.
+func TestFix2High6IndependentLocalEvidenceAndSharedEnergyReconciliation(t *testing.T) {
+	st, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := server.New(server.Options{Store: st, AllowSubmit: true})
+	defer srv.Close()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	now := time.Now().UTC()
+	rt := true
+
+	// 1. Upload 5 Suite 2.0 runs via HTTP POST with ONLY energy_wh=10 (no is_local / endpoint_locality!)
+	for _, sc := range canonicalV2Scenes {
+		var body bytes.Buffer
+		mw := multipart.NewWriter(&body)
+		metaJSON, _ := json.Marshal(runstore.RunMeta{
+			Task:         sc,
+			SuiteVersion: "2.0",
+			User:         "u1",
+			Harness:      "h1",
+			Model:        "acme/cloud-with-bare-wh",
+			StartedAt:    now.Add(-10 * time.Minute),
+			EndedAt:      now.Add(-5 * time.Minute),
+			WallSeconds:  300,
+			Energy:       &runstore.EnergyInfo{EnergyWh: 10},
+		})
+		evalJSON, _ := json.Marshal(runstore.EvalReport{Passed: true, AvgFPS: 60, Realtime: &rt})
+		judgeJSON, _ := json.Marshal(runstore.JudgeReport{JudgeModel: "judge/neutral", Overall: 85, Summary: "ok"})
+		_ = mw.WriteField("meta", string(metaJSON))
+		_ = mw.WriteField("eval", string(evalJSON))
+		_ = mw.WriteField("judge", string(judgeJSON))
+		_ = mw.Close()
+		resp, err := http.Post(ts.URL+"/api/v1/submissions", mw.FormDataContentType(), &body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("upload bare-wh scene %s failed: HTTP %d", sc, resp.StatusCode)
+		}
+	}
+
+	// 2. Seed 5 verified-local runs in shared_batch with 5x1 Wh allocations against 100 Wh suite_energy_wh (UNRECONCILED!)
+	var unrecIDs []string
+	for _, sc := range canonicalV2Scenes {
+		id := seedV22Run(t, st, v22FixtureOpts{
+			Task: sc, Model: "org/unreconciled-shared", IsLocal: true, EndpointLocality: "local", WallS: 300,
+			StartedAt:     now.Add(-10 * time.Minute),
+			EndedAt:       now.Add(-5 * time.Minute),
+			Orchestration: &runstore.OrchestrationInfo{SuiteID: "shared-unrec"},
+			Energy:        &runstore.EnergyInfo{EnergyWh: 1.0, SuiteEnergyWh: 100.0, SharedBatch: true, Source: "nvidia-smi"},
+			Eval:          &runstore.EvalReport{Passed: true, AvgFPS: 60, Realtime: &rt},
+			Judge:         &runstore.JudgeReport{JudgeModel: "judge/neutral", Overall: 85},
+		})
+		unrecIDs = append(unrecIDs, id)
+	}
+
+	// 3. Control: 5 verified-local runs in shared_batch with 5x20 Wh allocations against 100 Wh suite_energy_wh (RECONCILED!)
+	for _, sc := range canonicalV2Scenes {
+		seedV22Run(t, st, v22FixtureOpts{
+			Task: sc, Model: "org/reconciled-shared", IsLocal: true, EndpointLocality: "local", WallS: 300,
+			StartedAt:     now.Add(-10 * time.Minute),
+			EndedAt:       now.Add(-5 * time.Minute),
+			Orchestration: &runstore.OrchestrationInfo{SuiteID: "shared-ok"},
+			Energy:        &runstore.EnergyInfo{EnergyWh: 20.0, SuiteEnergyWh: 100.0, SharedBatch: true, Source: "nvidia-smi"},
+			Eval:          &runstore.EvalReport{Passed: true, AvgFPS: 60, Realtime: &rt},
+			Judge:         &runstore.JudgeReport{JudgeModel: "judge/neutral", Overall: 85},
+		})
+	}
+
+	lb, _ := fetchV22LB(t, ts.URL, "?suite=2.0")
+	byModel := map[string]server.LeaderboardRow{}
+	for _, r := range lb.Rows {
+		byModel[r.Model] = r
+	}
+
+	bare := byModel["acme/cloud-with-bare-wh"]
+	if bare.IsLocal || bare.ScoreEfficiency != 0 || bare.Eligible ||
+		slices.Contains(bare.Badges, "overall") || slices.Contains(bare.Badges, "value_55") ||
+		slices.Contains(bare.Badges, "lowest_spend") || slices.Contains(bare.Badges, "best_local") {
+		t.Fatalf("bare energy_wh upload must NOT become local or earn E/Overall/Value/Spend/BestLocal: local=%v E=%d elig=%v badges=%v",
+			bare.IsLocal, bare.ScoreEfficiency, bare.Eligible, bare.Badges)
+	}
+
+	unrec := byModel["local/unreconciled-shared"]
+	if unrec.SystemKey == "" {
+		t.Fatalf("missing local/unreconciled-shared row in %v", byModel)
+	}
+	if unrec.ScoreEfficiency != 0 || unrec.CostBasis != "unverified" || unrec.CostCoverage != "0/5" || unrec.Eligible ||
+		slices.Contains(unrec.Badges, "overall") || slices.Contains(unrec.Badges, "value_55") ||
+		slices.Contains(unrec.Badges, "lowest_spend") || slices.Contains(unrec.Badges, "lowest_spend_electricity") {
+		t.Fatalf("unreconciled 5x1Wh vs 100Wh shared batch must get E=0 unverified & no Spend/Value/Overall awards: E=%d basis=%q cov=%q elig=%v badges=%v",
+			unrec.ScoreEfficiency, unrec.CostBasis, unrec.CostCoverage, unrec.Eligible, unrec.Badges)
+	}
+	if math.Abs(unrec.TotalEnergyWh-100.0) > 1e-6 || math.Abs(unrec.TotalAttemptedEnergyWh-100.0) > 1e-6 || math.Abs(unrec.TotalAttemptedCostUSD-0.015) > 1e-6 {
+		t.Fatalf("unreconciled shared batch must expose true metered 100Wh / $0.015 attempted: totalWh=%v attWh=%v attUSD=%v",
+			unrec.TotalEnergyWh, unrec.TotalAttemptedEnergyWh, unrec.TotalAttemptedCostUSD)
+	}
+
+	// Detail endpoint must also flag unreconciled shared batch as E=0 unverified
+	dResp, err := http.Get(ts.URL + "/api/v1/runs/" + unrecIDs[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dResp.Body.Close()
+	var dOut struct {
+		Score struct {
+			Efficiency int    `json:"efficiency"`
+			CostBasis  string `json:"cost_basis"`
+			CostValid  bool   `json:"cost_valid"`
+		} `json:"score"`
+	}
+	_ = json.NewDecoder(dResp.Body).Decode(&dOut)
+	if dOut.Score.Efficiency != 0 || dOut.Score.CostValid || dOut.Score.CostBasis != "unverified" {
+		t.Fatalf("detail endpoint failed to reject unreconciled shared batch: %+v", dOut.Score)
+	}
+
+	rec := byModel["local/reconciled-shared"]
+	if rec.SystemKey == "" {
+		t.Fatalf("missing local/reconciled-shared row in %v", byModel)
+	}
+	if !rec.Eligible || rec.ScoreEfficiency == 0 || math.Abs(rec.TotalCostUSD-0.015) > 1e-6 {
+		t.Fatalf("reconciled 5x20Wh == 100Wh shared batch should be eligible at $0.015: elig=%v E=%d cost=%v",
+			rec.Eligible, rec.ScoreEfficiency, rec.TotalCostUSD)
+	}
+}
+
+// HIGH #7: Strict Open Weights license (reject unlicensed private/paid repo), verified local across
+// all selected runs (reject GPU string alone), and strict SuiteBatchRecord verification.
+func TestFix2High7StrictOpenWeightsLocalityAndBatchManifestVerification(t *testing.T) {
+	st, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	rt := true
+
+	// 1. Unlicensed private/paid repo + HardwareGPUs string alone (NO WeightsLicense, NO IsLocal/EndpointLocality!)
+	for _, sc := range canonicalV2Scenes {
+		seedV22Run(t, st, v22FixtureOpts{
+			Task: sc, Model: "vendor/paid-model", WallS: 300,
+			StartedAt: now.Add(-10 * time.Minute), EndedAt: now.Add(-5 * time.Minute),
+			Usage:  &runstore.UsageInfo{CostUSD: 0.25, CostSource: "harness"},
+			Recipe: &runstore.RecipeInfo{ID: "paid-rec", WeightsRepo: "private/paid", HardwareGPUs: "1x RTX 4090"},
+			Eval:   &runstore.EvalReport{Passed: true, AvgFPS: 60, Realtime: &rt},
+			Judge:  &runstore.JudgeReport{JudgeModel: "judge/neutral", Overall: 90},
+		})
+	}
+
+	// 2. Partial license: only 4/5 scenes carry Apache-2.0 -> MUST NOT be IsOpenWeights!
+	for i, sc := range canonicalV2Scenes {
+		lic := "Apache-2.0"
+		if i == 4 {
+			lic = ""
+		}
+		seedV22Run(t, st, v22FixtureOpts{
+			Task: sc, Model: "org/partial-lic-model", IsLocal: true, EndpointLocality: "local", WallS: 300,
+			StartedAt: now.Add(-10 * time.Minute), EndedAt: now.Add(-5 * time.Minute),
+			Usage:  &runstore.UsageInfo{CostUSD: 0.25, CostSource: "harness", IsLocal: true},
+			Recipe: &runstore.RecipeInfo{ID: "part-rec", WeightsLicense: lic},
+			Eval:   &runstore.EvalReport{Passed: true, AvgFPS: 60, Realtime: &rt},
+			Judge:  &runstore.JudgeReport{JudgeModel: "judge/neutral", Overall: 85},
+		})
+	}
+
+	// 3. Contradictory SuiteBatchRecord manifests:
+	//    (a) failed 1.0 result, (b) mismatched harness/model, (c) disjoint time window
+	seedBadBatch := func(model, suiteID string, mutate func(*runstore.SuiteBatchRecord)) {
+		batchStart := now.Add(-10 * time.Minute)
+		var results []runstore.SuiteBatchResult
+		for _, sc := range canonicalV2Scenes {
+			id := seedV22Run(t, st, v22FixtureOpts{
+				Task: sc, Harness: "harness-real", Model: model, WallS: 200,
+				StartedAt:     batchStart,
+				EndedAt:       batchStart.Add(200 * time.Second),
+				Usage:         &runstore.UsageInfo{CostUSD: 0.2, CostSource: "harness"},
+				Orchestration: &runstore.OrchestrationInfo{SuiteID: suiteID, SuiteWallSeconds: 210},
+				Eval:          &runstore.EvalReport{Passed: true, AvgFPS: 60, Realtime: &rt},
+				Judge:         &runstore.JudgeReport{JudgeModel: "judge/neutral", Overall: 80},
+			})
+			results = append(results, runstore.SuiteBatchResult{
+				Scene: sc, RunID: id, SuiteVersion: "2.0", Passed: true, WallS: 200,
+			})
+		}
+		rec := runstore.SuiteBatchRecord{
+			SuiteID:           suiteID,
+			SuiteVersion:      "2.0",
+			Harness:           "harness-real",
+			Model:             model,
+			Concurrency:       5,
+			StartedAt:         batchStart,
+			EndedAt:           batchStart.Add(210 * time.Second),
+			CodingWallSeconds: 210,
+			Results:           results,
+		}
+		mutate(&rec)
+		if err := st.SaveSuiteBatch(rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seedBadBatch("org/bad-batch-v1fail", "batch-v1fail", func(r *runstore.SuiteBatchRecord) {
+		r.Results[0].Passed = false
+		r.Results[0].SuiteVersion = "1.0"
+	})
+	seedBadBatch("org/bad-batch-mismatch", "batch-mismatch", func(r *runstore.SuiteBatchRecord) {
+		r.Harness = "other-harness"
+		r.Model = "other/model"
+	})
+	seedBadBatch("org/bad-batch-disjoint", "batch-disjoint", func(r *runstore.SuiteBatchRecord) {
+		r.StartedAt = now.Add(-5 * time.Hour)
+		r.EndedAt = now.Add(-5*time.Hour + 210*time.Second)
+	})
+
+	srv := server.New(server.Options{Store: st})
+	defer srv.Close()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	lb, _ := fetchV22LB(t, ts.URL, "?suite=2.0")
+	byModel := map[string]server.LeaderboardRow{}
+	for _, r := range lb.Rows {
+		byModel[r.Model] = r
+	}
+	catByID := map[string]server.OutlierCategory{}
+	for _, c := range lb.Categories {
+		catByID[c.ID] = c
+	}
+
+	paid := byModel["vendor/paid-model"]
+	if paid.IsOpenWeights || paid.IsLocal {
+		t.Fatalf("unlicensed private/paid repo + GPU string must NOT be OpenWeights or Local: open=%v local=%v",
+			paid.IsOpenWeights, paid.IsLocal)
+	}
+	if len(catByID["best_open_weights"].Winners) != 0 {
+		t.Fatalf("best_open_weights must have 0 winners when no config has allowlisted license across all 5 runs: %+v",
+			catByID["best_open_weights"].Winners)
+	}
+	for _, w := range catByID["best_local"].Winners {
+		if w.Model == "vendor/paid-model" {
+			t.Fatalf("GPU string alone must NOT win best_local: %+v", w)
+		}
+	}
+	if byModel["org/partial-lic-model"].IsOpenWeights {
+		t.Fatalf("4/5 licensed config must NOT be IsOpenWeights")
+	}
+	for _, badM := range []string{"org/bad-batch-v1fail", "org/bad-batch-mismatch", "org/bad-batch-disjoint"} {
+		if byModel[badM].SuiteWallVerified {
+			t.Fatalf("contradictory manifest %s must NOT be suite_wall_verified", badM)
+		}
+	}
+	if len(catByID["fastest_suite"].Winners) != 0 {
+		t.Fatalf("contradictory manifests must NOT win fastest_suite: %+v", catByID["fastest_suite"].Winners)
+	}
+}
+
+// HIGH #8: Official competitive ranks (>=1) strictly require 5/5 canonical passes in a non-provisional
+// comparable cohort (single-task previews and disjoint cross-panel boards stay rank=0, competitive=false).
+func TestFix2High8CompetitiveRanksRequire5CanonicalPassesAndComparableCohort(t *testing.T) {
+	st, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	rt := true
+
+	// 1. Single stored passing run queried via ?task=r-rain-window -> MUST be preview (eligible=false, competitive=false, rank=0)
+	seedV22Run(t, st, v22FixtureOpts{
+		Task: "r-rain-window", Model: "org/single-pass", WallS: 300,
+		StartedAt: now.Add(-10 * time.Minute), EndedAt: now.Add(-5 * time.Minute),
+		Usage: &runstore.UsageInfo{CostUSD: 0.2, CostSource: "harness"},
+		Eval:  &runstore.EvalReport{Passed: true, AvgFPS: 60, Realtime: &rt},
+		Judge: &runstore.JudgeReport{JudgeModel: "judge/panel-a", Overall: 85},
+	})
+
+	srv := server.New(server.Options{Store: st})
+	defer srv.Close()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	lbSingle, _ := fetchV22LB(t, ts.URL, "?suite=2.0&task=r-rain-window")
+	if len(lbSingle.Rows) != 1 {
+		t.Fatalf("expected 1 row on single-task view, got %d", len(lbSingle.Rows))
+	}
+	sr := lbSingle.Rows[0]
+	if sr.Eligible || sr.Competitive || sr.Rank != 0 || sr.RankBest != 0 || sr.RankWorst != 0 {
+		t.Fatalf("single-task preview must NOT receive official rank: elig=%v comp=%v rank=%d[%d-%d]",
+			sr.Eligible, sr.Competitive, sr.Rank, sr.RankBest, sr.RankWorst)
+	}
+
+	// 2. Two full 5/5 configs with DISJOINT judge panels -> provisional=true, competitive=false, rank=0!
+	for _, cfg := range []struct {
+		model, judge string
+		j            float64
+	}{
+		{"org/full-a", "judge/panel-a", 90},
+		{"org/full-b", "judge/panel-b", 80},
+	} {
+		for _, sc := range canonicalV2Scenes {
+			seedV22Run(t, st, v22FixtureOpts{
+				Task: sc, Model: cfg.model, WallS: 300,
+				StartedAt: now.Add(-10 * time.Minute), EndedAt: now.Add(-5 * time.Minute),
+				Usage: &runstore.UsageInfo{CostUSD: 0.2, CostSource: "harness"},
+				Eval:  &runstore.EvalReport{Passed: true, AvgFPS: 60, Realtime: &rt},
+				Judge: &runstore.JudgeReport{JudgeModel: cfg.judge, Overall: cfg.j},
+			})
+		}
+	}
+	lbCross, _ := fetchV22LB(t, ts.URL, "?suite=2.0&complete=1")
+	if !lbCross.Provisional || len(lbCross.Rows) != 2 {
+		t.Fatalf("expected provisional cross-panel board with 2 complete rows, got prov=%v rows=%d", lbCross.Provisional, len(lbCross.Rows))
+	}
+	if lbCross.Rows[0].Score <= lbCross.Rows[1].Score {
+		t.Fatalf("provisional cross-panel rows should still be sorted by score DESC")
+	}
+	for _, r := range lbCross.Rows {
+		if r.Competitive || r.Rank != 0 || r.RankBest != 0 || r.RankWorst != 0 {
+			t.Fatalf("provisional cross-panel row %s must stay rank=0 competitive=false: comp=%v rank=%d[%d-%d]",
+				r.Model, r.Competitive, r.Rank, r.RankBest, r.RankWorst)
+		}
+	}
+}
+
+// MEDIUM #1, #2, #3: Nullable missing row telemetry on Suite 2.0, validated detail judge & binary Reality
+// evidence, and RT / verified-batch filtering applied BEFORE categories and Pareto frontier.
+func TestFix2Medium1To3APIMissingnessDetailEvidenceAndCategoryControls(t *testing.T) {
+	st, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	rtFalse := false
+
+	// 1. Suite 2.0 run missing wall, FPS, energy, and cost -> explicit JSON nulls (NOT 0 or omitted!)
+	idMiss := seedV22Run(t, st, v22FixtureOpts{
+		Task: "r-rain-window", Model: "org/all-missing", WallS: 0,
+		StartedAt: now.Add(-10 * time.Minute), EndedAt: now.Add(-5 * time.Minute),
+		Eval: &runstore.EvalReport{Passed: true, AvgFPS: 0, Realtime: &rtFalse},
+	})
+	// Attach a null-overall judge.json directly on disk + a verified binary Reality vote
+	bMiss, _ := st.Load(idMiss)
+	_ = os.WriteFile(filepath.Join(bMiss.Dir, "judge.json"),
+		[]byte(fmt.Sprintf(`{"run_id":%q,"judge_model":"judge/neutral","overall":null,"summary":"null grade"}`, idMiss)), 0o644)
+	_ = st.AppendRealityVote(runstore.RealityVote{
+		ID: "rv-bin-1", SuiteVersion: "2.0", Task: "r-rain-window", ClipID: idMiss,
+		Guess: "real", Voter: "v-bin", VoterTier: runstore.VoterTierPublicPasskey, CreatedAt: now.Add(-1 * time.Minute),
+	})
+
+	// 2. Full 5/5 non-RT, non-batch config that would win Value & Pareto on unfiltered board
+	for _, sc := range canonicalV2Scenes {
+		seedV22Run(t, st, v22FixtureOpts{
+			Task: sc, Model: "org/slow-non-rt-no-batch", WallS: 300,
+			StartedAt: now.Add(-10 * time.Minute), EndedAt: now.Add(-5 * time.Minute),
+			Usage: &runstore.UsageInfo{CostUSD: 0.25, CostSource: "harness"},
+			Eval:  &runstore.EvalReport{Passed: true, AvgFPS: 20, Realtime: &rtFalse},
+			Judge: &runstore.JudgeReport{JudgeModel: "judge/neutral", Overall: 80},
+		})
+	}
+
+	srv := server.New(server.Options{Store: st})
+	defer srv.Close()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// MEDIUM #1: Check raw JSON for org/all-missing on Suite 2.0
+	_, rawLB := fetchV22LB(t, ts.URL, "?suite=2.0")
+	foundMiss := false
+	for _, item := range rawLB["rows"].([]any) {
+		rm := item.(map[string]any)
+		if rm["model"] != "org/all-missing" {
+			continue
+		}
+		foundMiss = true
+		for _, field := range []string{"avg_wall_s", "total_wall_s", "avg_fps", "p95_frame_ms", "avg_energy_wh", "total_energy_wh", "avg_cost_usd", "total_cost_usd"} {
+			val, exists := rm[field]
+			if !exists {
+				t.Fatalf("MEDIUM #1: Suite 2.0 row omitted missing field %q", field)
+			}
+			if val != nil {
+				t.Fatalf("MEDIUM #1: Suite 2.0 row field %q = %v, want explicit null", field, val)
+			}
+		}
+	}
+	if !foundMiss {
+		t.Fatalf("expected org/all-missing row in leaderboard")
+	}
+
+	// MEDIUM #2: Run detail must return judge=null (not Rubric 0.0) and positive binary Reality evidence (T=89, reality_votes=1)
+	dResp, err := http.Get(ts.URL + "/api/v1/runs/" + idMiss)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dResp.Body.Close()
+	var detail map[string]any
+	if err := json.NewDecoder(dResp.Body).Decode(&detail); err != nil {
+		t.Fatal(err)
+	}
+	if detail["judge"] != nil {
+		t.Fatalf("MEDIUM #2: Suite 2.0 detail must return judge=null for invalid/null judge report, got %v", detail["judge"])
+	}
+	scMap := detail["score"].(map[string]any)
+	if scMap["judge_valid"] != false || scMap["judge_score"] != nil {
+		t.Fatalf("MEDIUM #2: expected judge_valid=false judge_score=null, got %v", scMap)
+	}
+	if scMap["reality_votes"] != float64(1) || scMap["fooled_count"] != float64(1) || scMap["turing"] != float64(89) {
+		t.Fatalf("MEDIUM #2: expected binary Reality vote evidence (reality_votes=1 fooled=1 turing=89), got %v", scMap)
+	}
+
+	// MEDIUM #3: ?realtime=1 and ?batch_only=1 match 0 AI rows -> categories & pareto_frontier_configs MUST be empty!
+	for _, q := range []string{"?suite=2.0&realtime=1", "?suite=2.0&batch_only=1"} {
+		lbEmpty, _ := fetchV22LB(t, ts.URL, q)
+		if len(lbEmpty.Rows) != 0 {
+			t.Fatalf("MEDIUM #3: expected 0 AI rows for %s, got %d", q, len(lbEmpty.Rows))
+		}
+		if len(lbEmpty.Categories) != 0 || len(lbEmpty.ParetoFrontierConfigs) != 0 {
+			t.Fatalf("MEDIUM #3: %s returned 0 AI rows but retained categories=%d pareto=%d",
+				q, len(lbEmpty.Categories), len(lbEmpty.ParetoFrontierConfigs))
 		}
 	}
 }

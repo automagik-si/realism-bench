@@ -218,11 +218,11 @@ export function AnalyticsCharts({ rows, isMultiScene, onOpenRun }: Props) {
 
   const timePoints: BarPoint[] = useMemo(() => {
     return [...aiRows]
-      .filter((r) => r.avg_wall_s > 0)
-      .sort((a, b) => a.avg_wall_s - b.avg_wall_s)
+      .filter((r) => (r.avg_wall_s ?? 0) > 0)
+      .sort((a, b) => (a.avg_wall_s ?? 0) - (b.avg_wall_s ?? 0))
       .map((r) => ({
         row: r,
-        value: r.avg_wall_s / 60,
+        value: (r.avg_wall_s ?? 0) / 60,
         label: rowChartLabel(r, colorByStack),
         displayVal: formatMinutes(r.avg_wall_s),
         color: colorMap.get(r.system_key) || providerColor(r.provider),
@@ -277,7 +277,7 @@ export function AnalyticsCharts({ rows, isMultiScene, onOpenRun }: Props) {
     for (const r of aiRows) {
       let x = 0;
       if (effectiveXAxis === "time") {
-        x = r.avg_wall_s / 60;
+        x = (r.avg_wall_s ?? 0) / 60;
       } else if (effectiveXAxis === "cost") {
         x = r.avg_cost_usd || r.electricity_usd || 0;
       } else {
