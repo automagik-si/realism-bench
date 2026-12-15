@@ -176,6 +176,7 @@ type cueTrack struct {
 
 type orderedCueTracker struct {
 	open           map[turnKey]*cueTrack
+	ordered        []*cueTrack
 	byPhase        map[string][]*cueTrack
 	orderViolation bool
 }
@@ -190,6 +191,7 @@ func newOrderedCueTracker() *orderedCueTracker {
 func (o *orderedCueTracker) dispatch(k turnKey, phase, text string) *cueTrack {
 	tr := &cueTrack{key: k, phase: phase, text: text}
 	o.open[k] = tr
+	o.ordered = append(o.ordered, tr)
 	o.byPhase[phase] = append(o.byPhase[phase], tr)
 	return tr
 }
@@ -200,9 +202,10 @@ func (o *orderedCueTracker) markAudio(k turnKey) *cueTrack {
 		return nil
 	}
 	if !tr.audio {
-		// Enforce cue ordering from FIRST PCM delta: no earlier non-truncated cue in this phase
-		// may still lack audio or completion when a later cue starts delivering PCM.
-		for _, prev := range o.byPhase[tr.phase] {
+		// Enforce global cue ordering ACROSS phases from FIRST PCM delta: no earlier non-truncated
+		// cue (even from an earlier phase such as ack before summary) may still lack audio or
+		// completion when a later cue starts delivering PCM.
+		for _, prev := range o.ordered {
 			if prev == tr {
 				break
 			}
@@ -219,11 +222,11 @@ func (o *orderedCueTracker) markComplete(k turnKey, trunc bool) *cueTrack {
 	tr := o.open[k]
 	if tr != nil {
 		if !trunc {
-			for _, prev := range o.byPhase[tr.phase] {
+			for _, prev := range o.ordered {
 				if prev == tr {
 					break
 				}
-				if !prev.trunc && (!prev.audio || !prev.done) {
+				if !prev.trunc && (!prev.audio || !prev.done || !prev.turnDone) {
 					o.orderViolation = true
 				}
 			}
@@ -243,7 +246,7 @@ func (o *orderedCueTracker) markTurnDone(k turnKey) (*cueTrack, bool) {
 	if tr == nil || !tr.done || tr.trunc || !tr.audio {
 		return tr, false
 	}
-	for _, prev := range o.byPhase[tr.phase] {
+	for _, prev := range o.ordered {
 		if prev == tr {
 			break
 		}
@@ -1067,6 +1070,10 @@ func collectUtteranceTurn(
 				// Enter settle grace to ensure no unexpected frames follow silence.
 			}
 
+		case "voice.brain.summary":
+			obs.brainEventCount++
+			obs.staleOrMismatchedSummaries++
+
 		case "voice.mouth.reply":
 			evJobID := strings.TrimSpace(ev.StringField("job_id"))
 			if evJobID != "" {
@@ -1367,7 +1374,8 @@ func runGV1Live(
 			(obs.sawSummaryDispatch && obs.summaryAudioFrames == 0) {
 			res.Failures = append(res.Failures, fmt.Sprintf("%s:missing_audio_frames", sanitizeErrorCode(p.ID)))
 		}
-		if obs.duplicatePhaseEvents > 0 || obs.cueOrderViolations > 0 || obs.replyEvents > 1 || obs.ackEvents > 1 || (obs.sawMouthReply && obs.brainStarted) {
+		if obs.duplicatePhaseEvents > 0 || obs.cueOrderViolations > 0 || obs.replyEvents > 1 || obs.ackEvents > 1 ||
+			obs.staleOrMismatchedSummaries > 0 || obs.mismatchedBrainEvents > 0 || (obs.sawMouthReply && obs.brainStarted) {
 			res.Failures = append(res.Failures, fmt.Sprintf("%s:invalid_phase_or_cue_ordering", sanitizeErrorCode(p.ID)))
 		}
 		if obs.sawMouthAck {
@@ -1454,10 +1462,10 @@ func runGV1Live(
 }
 
 var gv2FarEndPhrases = []string{
-	"O plano individual em enfermaria cobre consultas, exames laboratoriais e internações na rede credenciada. Já a opção em apartamento garante quarto privativo com acompanhante durante toda a estadia. Você pode comparar os dois valores mensalmente.",
-	"Nossa rede própria oferece pronto atendimento vinte e quatro horas para casos de urgência e emergência. Além disso, temos clínicas integradas para consultas de rotina e exames de imagem. Tudo fica concentrado no mesmo sistema.",
-	"No plano com coparticipação a mensalidade fica mais baixa e há uma pequena taxa por uso. Sem coparticipação o valor mensal é fixo durante o ano todo. Escolha o formato ideal para sua rotina.",
-	"O atendimento de urgência e emergência começa a valer vinte e quatro horas após a assinatura do contrato. Consultas simples e exames básicos costumam ser liberados depois de trinta dias. Dependentes podem entrar na mesma proposta.",
+	"O plano individual em enfermaria cobre consultas médicas e exames laboratoriais em toda a rede credenciada. A opção em apartamento garante quarto privativo com acompanhante durante toda a internação. Você pode comparar os dois valores mensais facilmente.",
+	"Nossa rede própria oferece pronto atendimento durante vinte e quatro horas para casos de urgência e emergência. Temos clínicas integradas para consultas de rotina e exames de imagem modernos. Todo o histórico médico fica reunido no mesmo sistema.",
+	"No plano com coparticipação a mensalidade fica mais econômica com uma pequena taxa apenas quando houver uso. No formato sem coparticipação o valor mensal permanece fixo durante o ano inteiro. Assim você escolhe o modelo ideal para sua rotina.",
+	"O atendimento de urgência e emergência começa a valer vinte e quatro horas após a assinatura do contrato. Consultas de rotina e exames básicos costumam ficar liberados depois de trinta dias. Seus dependentes também podem entrar na mesma proposta.",
 	"Acoustic echo cancellation listens to the speaker reference and subtracts it from the microphone stream continuously. That keeps the assistant from interrupting itself during natural conversation. Only real human speech triggers an immediate barge-in stop.",
 	"Streaming audio at twenty four kilohertz preserves natural vocal warmth and crisp consonant clarity across the entire call. Smooth sentence pacing prevents awkward clicks or abrupt mid-word cuts. Every response sounds steady from start to finish.",
 	"Complex research tasks run quietly in the background while the voice lane stays fast and responsive. The assistant confirms your request immediately and keeps listening. Once the work finishes, you hear one clear summary.",
@@ -1852,9 +1860,13 @@ func (s *speakPlaybackState) observeEvent(ev *WireEvent, sink *LocalPlaybackSink
 }
 
 // hasEchoReadyVoiceWindow reports whether raw far-end PCM already contains a voiced window strong
-// enough to survive realistic acoustic echo coupling attenuation (including peak-headroom capping)
-// in runGV2Live without dropping below echoClip's active voiced window thresholds.
+// enough to survive realistic acoustic echo coupling attenuation (including peak-headroom capping
+// and echo-path low-pass filtering) in runGV2Live without dropping below echoClip's active voiced
+// window thresholds.
 func hasEchoReadyVoiceWindow(pcm []int16, prefixHops, overlapHops int) bool {
+	if FindActiveVoiceWindow(pcm, prefixHops, overlapHops, HopSamples, 400.0, 150.0) < 0 {
+		return false
+	}
 	var peak float64
 	for _, s := range pcm {
 		if v := math.Abs(float64(s)); v > peak {
@@ -1867,17 +1879,16 @@ func hasEchoReadyVoiceWindow(pcm []int16, prefixHops, overlapHops int) bool {
 			estGain = capped
 		}
 	}
-	winMin := math.Max(450.0, 175.0/estGain)
-	hopMin := math.Max(220.0, 105.0/estGain)
-	return FindActiveVoiceWindow(pcm, prefixHops, overlapHops, HopSamples, winMin, hopMin) >= 0
+	simEcho := SimulateEchoPath(pcm, 72, estGain)
+	return FindActiveVoiceWindow(simEcho, prefixHops, overlapHops, HopSamples, 155.0, 95.0) >= 0
 }
 
 // collectCurrentCuePlayback waits for voice.tap.tts_dispatch + actual output_audio.delta frames
 // belonging to a studio.speak utterance (accumulating across consecutive cues of the same
 // multi-sentence turn) and buffers enough PCM to drive paced local playback. When
-// minPrefixHops+minOverlapHops > 0, it continues buffering across cues (up to 4.5 seconds or
-// full utterance completion) until a genuinely strong voiced active window exists, while still
-// rejecting silent 3.0s leading buffers and unvoiced utterances.
+// minPrefixHops+minOverlapHops > 0, it continues buffering across cues (up to 7.0 seconds or
+// full utterance completion) until a genuinely strong echo-ready voiced active window exists,
+// while still rejecting silent 3.0s leading buffers and unvoiced utterances.
 func collectCurrentCuePlayback(
 	ctx context.Context,
 	client *StudioClient,
@@ -1893,7 +1904,7 @@ func collectCurrentCuePlayback(
 	defer cancel()
 
 	const silentLeadCapSamples = HopSamples * 180 // 3.0 s silent-buffer rejection floor @ 24 kHz
-	const maxBufferSamples = HopSamples * 270     // 4.5 s multi-sentence accumulation cap @ 24 kHz
+	const maxBufferSamples = HopSamples * 420     // 7.0 s multi-sentence accumulation cap @ 24 kHz
 	needVoicedCheck := minPrefixHops+minOverlapHops > 0
 	st := newSpeakPlaybackState(expectedText)
 
@@ -2188,6 +2199,9 @@ func runGV2Live(
 					}
 				}
 				activeEchoStart := FindActiveVoiceWindow(echoClip, convergeHops, targetOverlapHops, HopSamples, 150.0, 90.0)
+				if activeEchoStart < 0 {
+					activeEchoStart = FindActiveVoiceWindow(echoClip, convergeHops, 12, HopSamples, 150.0, 90.0)
+				}
 				nearRaw := localeBank[trial%len(localeBank)]
 				activeNearStart := FindActiveVoiceWindow(nearRaw, 0, targetOverlapHops, HopSamples, 150.0, 90.0)
 				if activeNearStart < 0 {
@@ -2582,8 +2596,9 @@ func runGV3Live(
 				res.Failures = append(res.Failures, fmt.Sprintf("small_talk_%s:unexpected_summary_count=%d", sp.id, *obs.lastSummaryCount))
 			}
 		}
-		// Reject any Brain/tool/ack events during small-talk even if counters claimed 0.
-		if obs.brainStarted || obs.brainEventCount > 0 || obs.brainToolEvents > 0 || obs.sawMouthAck {
+		// Reject any Brain/tool/ack/orphan-summary events during small-talk even if counters claimed 0.
+		if obs.brainStarted || obs.brainEventCount > 0 || obs.brainToolEvents > 0 || obs.sawMouthAck ||
+			obs.staleOrMismatchedSummaries > 0 || obs.mismatchedBrainEvents > 0 {
 			res.SmallTalkBrainCalls++
 			res.Failures = append(res.Failures, fmt.Sprintf("small_talk_%s:unexpected_brain_or_tool_event", sp.id))
 		}
@@ -2866,6 +2881,9 @@ func verifyBrainSupersession(
 				sawOldBrainDone = true
 				lastDoneAt = time.Now()
 			}
+		case "voice.brain.summary":
+			staleSummaryEmitted = true
+
 		case "voice.mouth.reply":
 			evJobID := strings.TrimSpace(ev.StringField("job_id"))
 			if evJobID == oldJobID {
@@ -2995,14 +3013,14 @@ var gv4EnumerationSpeakClauses = []string{
 	"Eu tenho",
 	"quarenta e três anos e",
 	"minha esposa tem trinta e cinco",
-	"e dois filhos em Recife",
+	"e dois filhos em Recife, pode confirmar as idades da minha família e a cidade?",
 }
 
 var gv4EnumerationTextClauses = []string{
 	"Eu tenho...",
 	"quarenta e três anos e",
 	"minha esposa tem trinta e cinco...",
-	"e dois filhos em Recife.",
+	"e dois filhos em Recife, pode confirmar as idades da minha família e a cidade?",
 }
 
 type enumSegmentSpan struct {
@@ -3244,6 +3262,7 @@ func validateEnumerationReply(obs *turnObservation, minFamilyGroups int) error {
 		return fmt.Errorf("missing_spoken_reply")
 	}
 	if obs.brainStarted || obs.sawMouthAck || obs.brainEventCount > 0 || obs.summaryEvents > 0 ||
+		obs.staleOrMismatchedSummaries > 0 || obs.mismatchedBrainEvents > 0 ||
 		obs.sawAckDispatch || obs.sawSummaryDispatch || obs.ackAudioFrames > 0 || obs.summaryAudioFrames > 0 {
 		return fmt.Errorf("unexpected_delegation_in_enumeration_reply")
 	}
@@ -3289,57 +3308,38 @@ func runMultiPauseEnumerationProbe(
 		voicedHops int
 	)
 	if len(segs) == 1 {
-		// Single pre-recorded multi-pause clip: verify 4 voiced segments separated by 3 gaps >= 600ms.
 		aligned := (len(segs[0]) / HopSamples) * HopSamples
 		streamPCM = segs[0][:aligned]
-		spans, _, aErr := analyzeEnumerationClipSegments(streamPCM, HopSamples, 150.0, 600)
-		if aErr != nil {
-			return aErr
-		}
-		segSpans = spans
-		nHops := aligned / HopSamples
-		voicedMask = make([]bool, nHops)
-		for h := 0; h < nHops; h++ {
-			if ComputeRMS(streamPCM[h*HopSamples:(h+1)*HopSamples]) >= 150.0 {
-				voicedMask[h] = true
-				voicedHops++
-			}
-		}
 	} else {
 		if len(segs) != 4 {
 			return fmt.Errorf("enumeration_requires_4_segments:got=%d", len(segs))
 		}
 		for idx, seg := range segs {
 			aligned := (len(seg) / HopSamples) * HopSamples
-			if aligned < HopSamples*4 {
+			if aligned < HopSamples*4 || countVoicedHops(seg[:aligned], HopSamples, 150.0) < 4 {
 				return fmt.Errorf("enumeration_segment_%d_too_short", idx+1)
 			}
-			startHop := len(voicedMask)
-			segVoiced := 0
-			for h := 0; h < aligned/HopSamples; h++ {
-				hop := seg[h*HopSamples : (h+1)*HopSamples]
-				streamPCM = append(streamPCM, hop...)
-				v := ComputeRMS(hop) >= 150.0
-				voicedMask = append(voicedMask, v)
-				if v {
-					voicedHops++
-					segVoiced++
-				}
-			}
-			endHop := len(voicedMask)
-			segSpans = append(segSpans, enumSegmentSpan{
-				startHop:    startHop,
-				endHop:      endHop,
-				voicedHops:  segVoiced,
-				startSample: uint64(startHop * HopSamples),
-				endSample:   uint64(endHop * HopSamples),
-			})
+			streamPCM = append(streamPCM, seg[:aligned]...)
 			if idx < len(segs)-1 {
 				gapMs := pauseMsList[idx%len(pauseMsList)]
 				gapHops := (gapMs * SampleRateHz) / (1000 * HopSamples) // 45, 48, 45 hops (750, 800, 750 ms)
 				streamPCM = append(streamPCM, make([]int16, gapHops*HopSamples)...)
-				voicedMask = append(voicedMask, make([]bool, gapHops)...)
 			}
+		}
+	}
+	// Reanalyze the assembled stream using the exact single-WAV 4-voiced-segment + 3-gap rule
+	// so 4-WAV inputs with internal >=600ms pauses (yielding 5+ segments) are strictly rejected.
+	spans, _, aErr := analyzeEnumerationClipSegments(streamPCM, HopSamples, 150.0, 600)
+	if aErr != nil {
+		return aErr
+	}
+	segSpans = spans
+	nHops := len(streamPCM) / HopSamples
+	voicedMask = make([]bool, nHops)
+	for h := 0; h < nHops; h++ {
+		if ComputeRMS(streamPCM[h*HopSamples:(h+1)*HopSamples]) >= 150.0 {
+			voicedMask[h] = true
+			voicedHops++
 		}
 	}
 	if voicedHops < 16 || len(segSpans) != 4 {
@@ -3376,7 +3376,7 @@ func runMultiPauseEnumerationProbe(
 				if code := sanitizeErrorCode(ev.StringField("code")); code == "asr_failed" || code == "audio_unconfigured" {
 					return fmt.Errorf("enumeration_server_error:%s", code)
 				}
-			case "input_transcript.added", "turn.start", "voice.tap.tts_dispatch", "voice.mouth.reply", "voice.mouth.ack", "output_audio.delta":
+			case "input_transcript.added", "turn.start", "voice.tap.tts_dispatch", "voice.mouth.reply", "voice.mouth.ack", "voice.brain.summary", "brain.started", "output_audio.delta":
 				ct.midListPrematureInterruptions++
 				return fmt.Errorf("mid_list_premature_interruption:%s:hop=%d", sanitizeErrorCode(ev.Type), h)
 			}
@@ -3397,7 +3397,7 @@ func runMultiPauseEnumerationProbe(
 			if code := sanitizeErrorCode(ev.StringField("code")); code == "asr_failed" || code == "audio_unconfigured" {
 				return fmt.Errorf("enumeration_server_error:%s", code)
 			}
-		case "turn.start", "voice.tap.tts_dispatch", "voice.mouth.reply", "voice.mouth.ack", "output_audio.delta":
+		case "turn.start", "voice.tap.tts_dispatch", "voice.mouth.reply", "voice.mouth.ack", "voice.brain.summary", "brain.started", "output_audio.delta":
 			ct.midListPrematureInterruptions++
 			return fmt.Errorf("enumeration_unprompted_speech:%s", sanitizeErrorCode(ev.Type))
 		case "input_transcript.added":
@@ -3480,11 +3480,8 @@ func runMultiPauseEnumerationProbe(
 		ct.midListPrematureInterruptions++
 		return fmt.Errorf("enumeration_extra_transcript_fragment_during_reply")
 	}
-	part1FamilyGroups := 2
-	if strings.TrimSpace(cfg.EnumerationClip) != "" {
-		part1FamilyGroups = 0
-	}
-	if rErr := validateEnumerationReply(obs, part1FamilyGroups); rErr != nil {
+	// Enforce whole-family context validation on BOTH prerecorded and synthesized paths.
+	if rErr := validateEnumerationReply(obs, 3); rErr != nil {
 		return fmt.Errorf("enumeration_audio_reply:%s", SanitizeReceiptText(rErr.Error()))
 	}
 
@@ -3527,7 +3524,7 @@ func runMultiPauseEnumerationProbe(
 				return fmt.Errorf("enumeration_clause_%d_error:%s", i+1, sanitizeErrorCode(ev.StringField("code")))
 			case "output_audio.cleared":
 				ep, okEp := ev.Uint64Field("epoch")
-				if !okEp || ep <= prevEp {
+				if !okEp || ep <= prevEp || sawClear {
 					evCancel()
 					return fmt.Errorf("enumeration_clause_%d_clear_epoch_not_advanced", i+1)
 				}
@@ -3536,15 +3533,18 @@ func runMultiPauseEnumerationProbe(
 			case "voice.mouth.silence":
 				ep, okEp := ev.Uint64Field("epoch")
 				reason := strings.TrimSpace(ev.StringField("reason"))
-				if !okEp || ep <= prevEp || (sawClear && ep != holdEp) || reason != "incomplete_clause_hold" {
+				// Match R13 studio.rs:1531-1538: require output_audio.cleared (epoch N+1) FIRST,
+				// then matching voice.mouth.silence(reason="incomplete_clause_hold") at the SAME epoch N+1.
+				if !sawClear || !okEp || ep != holdEp || reason != "incomplete_clause_hold" {
 					evCancel()
 					return fmt.Errorf("enumeration_clause_%d_invalid_hold_silence:reason=%s", i+1, sanitizeErrorCode(reason))
 				}
 				sawHold = true
-				if !sawClear {
-					holdEp = ep
-				}
-			case "turn.start", "voice.tap.tts_dispatch", "voice.mouth.reply", "voice.mouth.ack", "output_audio.delta", "brain.started":
+			case "input_transcript.added":
+				evCancel()
+				ct.midListPrematureInterruptions++
+				return fmt.Errorf("enumeration_extra_transcript_fragment_during_hold:%d", i+1)
+			case "turn.start", "voice.tap.tts_dispatch", "voice.mouth.reply", "voice.mouth.ack", "voice.brain.summary", "output_audio.delta", "brain.started":
 				evCancel()
 				ct.midListPrematureInterruptions++
 				return fmt.Errorf("mid_list_incomplete_clause_interrupted:%d:%s", i+1, sanitizeErrorCode(ev.Type))
@@ -3552,7 +3552,7 @@ func runMultiPauseEnumerationProbe(
 		}
 		evCancel()
 
-		// Confirm quiet hold window after incomplete_clause_hold with zero premature speech or delegation.
+		// Confirm quiet hold window after incomplete_clause_hold with zero premature speech, delegation, or extra fragments.
 		quietCtx, quietCancel := context.WithTimeout(ctx, holdGrace)
 		for {
 			ev, rErr := client.ReadEvent(quietCtx)
@@ -3568,7 +3568,11 @@ func runMultiPauseEnumerationProbe(
 			case "error":
 				quietCancel()
 				return fmt.Errorf("enumeration_clause_%d_error:%s", i+1, sanitizeErrorCode(ev.StringField("code")))
-			case "turn.start", "voice.tap.tts_dispatch", "voice.mouth.reply", "voice.mouth.ack", "output_audio.delta", "brain.started":
+			case "input_transcript.added":
+				quietCancel()
+				ct.midListPrematureInterruptions++
+				return fmt.Errorf("enumeration_extra_transcript_fragment_during_hold:%d", i+1)
+			case "turn.start", "voice.tap.tts_dispatch", "voice.mouth.reply", "voice.mouth.ack", "voice.brain.summary", "output_audio.delta", "brain.started":
 				quietCancel()
 				ct.midListPrematureInterruptions++
 				return fmt.Errorf("mid_list_incomplete_clause_interrupted:%d:%s", i+1, sanitizeErrorCode(ev.Type))
@@ -3578,10 +3582,14 @@ func runMultiPauseEnumerationProbe(
 	}
 
 	// Final completing clause MUST now produce strictly ONE completed, non-delegated spoken reply
-	// reflecting the entire 4-person family enumeration context.
+	// reflecting the entire 4-person family enumeration context with zero stray transcript fragments.
 	finalObs, err := runSingleUtteranceTurn(ctx, client, "gv4-enum-clause-final", gv4EnumerationTextClauses[len(gv4EnumerationTextClauses)-1], cfg.TurnTimeout, cfg.TurnSettleGrace, ct)
 	if err != nil {
 		return fmt.Errorf("enumeration_final_clause_failed:%s", SanitizeReceiptText(err.Error()))
+	}
+	if finalObs.transcriptCandidates > 0 {
+		ct.midListPrematureInterruptions++
+		return fmt.Errorf("enumeration_extra_transcript_fragment_during_final_reply")
 	}
 	if rErr := validateEnumerationReply(finalObs, 3); rErr != nil {
 		return fmt.Errorf("enumeration_final_reply:%s", SanitizeReceiptText(rErr.Error()))

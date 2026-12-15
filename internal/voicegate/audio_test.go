@@ -3,6 +3,8 @@ package voicegate
 import (
 	"math"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -691,5 +693,79 @@ func TestRound6PartAWindowingCorrelationAndFinding5UnderrunReset(t *testing.T) {
 	underrunSink.Stop()
 	if underrunSink.PlayedVoiced() {
 		t.Fatal("isolated voiced hops separated by underrun ticks must NOT unlock PlayedVoiced()")
+	}
+}
+
+func TestRound7AstraR6WaveformsCorrelatedExactLagResidues(t *testing.T) {
+	// Astra R6 #6: WaveformsCorrelated(a, a, 0.72) and padded/shifted copies across ALL lag residues
+	// (including odd-offset leading silence like 2001 samples and paddings 600, 1600, 24000) MUST match,
+	// while distinct realistic voice waveforms remain uncorrelated.
+	baseA := SynthesizeSpeechLikePCM(31415, "en", 2500, SampleRateHz)
+	baseB := SynthesizeSpeechLikePCM(27182, "pt-BR", 2500, SampleRateHz)
+	// Inject 2001 samples of quiet lead (lag residue 1 mod 4) to mimic en/clip_03.wav alignment.
+	clipA := append(make([]int16, 2001), baseA...)
+	if !WaveformsCorrelated(clipA, clipA, 0.72) {
+		t.Fatal("WaveformsCorrelated(clipA, clipA, 0.72) missed exact self-alignment at odd lag 2001")
+	}
+	for _, pad := range []int{0, 1, 2, 3, 250, 600, 1600, 24000} {
+		padded := append(make([]int16, pad), clipA...)
+		if !WaveformsCorrelated(clipA, padded, 0.72) {
+			t.Fatalf("WaveformsCorrelated(clipA, pad=%d, 0.72) missed padded copy", pad)
+		}
+		if !WaveformsCorrelated(padded, clipA, 0.72) {
+			t.Fatalf("WaveformsCorrelated(pad=%d, clipA, 0.72) missed reverse padded copy", pad)
+		}
+	}
+	if WaveformsCorrelated(clipA, baseB, 0.72) {
+		t.Fatal("distinct realistic voice waveforms must not false-correlate at 0.72")
+	}
+
+	// If local real near-end WAVs are present on disk, verify 100% self/padded correlation
+	// (including en/clip_03.wav and 600/1600/24000 paddings) AND zero cross-clip false positives!
+	const localDir = "/var/tmp/gt-voicegate/near-end-clips-24k"
+	if info, err := os.Stat(localDir); err == nil && info.IsDir() {
+		type namedClip struct {
+			name string
+			pcm  []int16
+		}
+		var clips []namedClip
+		for _, loc := range []string{"en", "pt-BR"} {
+			entries, rErr := os.ReadDir(filepath.Join(localDir, loc))
+			if rErr != nil {
+				continue
+			}
+			for _, e := range entries {
+				if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".wav") {
+					continue
+				}
+				p := filepath.Join(localDir, loc, e.Name())
+				pcm, lErr := LoadMonoWAV24k(p)
+				if lErr != nil {
+					t.Fatalf("LoadMonoWAV24k(%s) failed: %v", p, lErr)
+				}
+				clips = append(clips, namedClip{name: loc + "/" + e.Name(), pcm: pcm})
+			}
+		}
+		for _, c := range clips {
+			if !WaveformsCorrelated(c.pcm, c.pcm, 0.72) {
+				t.Fatalf("WaveformsCorrelated(%s, self, 0.72) returned false", c.name)
+			}
+			for _, pad := range []int{1, 2, 3, 600, 1600, 24000} {
+				padded := append(make([]int16, pad), c.pcm...)
+				if !WaveformsCorrelated(c.pcm, padded, 0.72) {
+					t.Fatalf("WaveformsCorrelated(%s, pad=%d, 0.72) returned false", c.name, pad)
+				}
+				if !WaveformsCorrelated(padded, c.pcm, 0.72) {
+					t.Fatalf("WaveformsCorrelated(pad=%d, %s, 0.72) returned false", pad, c.name)
+				}
+			}
+		}
+		for i := range clips {
+			for j := i + 1; j < len(clips); j++ {
+				if WaveformsCorrelated(clips[i].pcm, clips[j].pcm, 0.72) {
+					t.Fatalf("distinct real clips %s and %s falsely correlated at 0.72", clips[i].name, clips[j].name)
+				}
+			}
+		}
 	}
 }

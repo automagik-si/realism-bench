@@ -640,6 +640,52 @@ func trimLeadingQuiet(samples []int16, maxSkip int) int {
 	return 0
 }
 
+func fftRadix2(re, im []float64, inverse bool) {
+	n := len(re)
+	for i, j := 1, 0; i < n; i++ {
+		bit := n >> 1
+		for ; j&bit != 0; bit >>= 1 {
+			j ^= bit
+		}
+		j ^= bit
+		if i < j {
+			re[i], re[j] = re[j], re[i]
+			im[i], im[j] = im[j], im[i]
+		}
+	}
+	sign := -2.0 * math.Pi
+	if inverse {
+		sign = 2.0 * math.Pi
+	}
+	for size := 2; size <= n; size <<= 1 {
+		half := size >> 1
+		angle := sign / float64(size)
+		wStepRe := math.Cos(angle)
+		wStepIm := math.Sin(angle)
+		for start := 0; start < n; start += size {
+			wRe, wIm := 1.0, 0.0
+			for k := 0; k < half; k++ {
+				u := start + k
+				v := u + half
+				tRe := wRe*re[v] - wIm*im[v]
+				tIm := wRe*im[v] + wIm*re[v]
+				re[v] = re[u] - tRe
+				im[v] = im[u] - tIm
+				re[u] += tRe
+				im[u] += tIm
+				wRe, wIm = wRe*wStepRe-wIm*wStepIm, wRe*wStepIm+wIm*wStepRe
+			}
+		}
+	}
+	if inverse {
+		invN := 1.0 / float64(n)
+		for i := 0; i < n; i++ {
+			re[i] *= invN
+			im[i] *= invN
+		}
+	}
+}
+
 func waveformsCorrelatedOneWay(a, b []int16, threshold float64) bool {
 	minHops := min(len(a), len(b)) / HopSamples
 	if minHops < 4 {
@@ -665,27 +711,97 @@ func waveformsCorrelatedOneWay(a, b []int16, threshold float64) bool {
 	}
 	segA := a[startA : startA+winLen]
 
+	var ea float64
+	for _, s := range segA {
+		f := float64(s)
+		ea += f * f
+	}
+	if ea < 1e4 {
+		return false
+	}
+
 	startB := max(0, FindActiveVoiceWindow(b, 0, winHops, HopSamples, 150.0, 90.0))
-	loB := max(0, startB-SampleRateHz)
-	hiB := min(len(b), startB+SampleRateHz*4)
-	if hiB-loB < winLen {
-		loB = 0
-		hiB = min(len(b), SampleRateHz*4)
+	loB := 0
+	hiB := len(b)
+	if len(b) > SampleRateHz*8 {
+		loB = max(0, startB-SampleRateHz*2)
+		hiB = min(len(b), startB+SampleRateHz*6)
+		if hiB-loB < winLen {
+			loB = 0
+			hiB = min(len(b), SampleRateHz*8)
+		}
 	}
 	segB := b[loB:hiB]
 	if len(segB) < winLen {
 		return false
 	}
+	maxLag := len(segB) - winLen
 
-	bestLag, bestC := 0, -1.0
-	for lag := 0; lag+winLen <= len(segB); lag += 4 {
-		if c := normCorr(segA, segB[lag:lag+winLen], 6); c > bestC {
-			bestC, bestLag = c, lag
+	// Fast exact-alignment check for direct/unshifted/same-window matches before full lag sweep.
+	for _, probeLag := range []int{0, startA - loB, startB - loB} {
+		if probeLag >= 0 && probeLag <= maxLag && normCorr(segA, segB[probeLag:probeLag+winLen], 1) >= threshold {
+			return true
 		}
 	}
-	for lag := max(0, bestLag-4); lag <= min(len(segB)-winLen, bestLag+4); lag++ {
-		if normCorr(segA, segB[lag:lag+winLen], 1) >= threshold {
-			return true
+
+	// Exact stride-1 overlap-save FFT cross-correlation across EVERY lag residue (0..maxLag)
+	// so no sample offset (odd/even/padded/shifted) can ever be missed.
+	prefB := make([]float64, len(segB)+1)
+	for i, s := range segB {
+		f := float64(s)
+		prefB[i+1] = prefB[i] + f*f
+	}
+
+	fftN := 16384
+	for fftN < winLen*2 {
+		fftN <<= 1
+	}
+	if len(segB) < fftN {
+		n := 1
+		for n < len(segB) {
+			n <<= 1
+		}
+		if n >= winLen {
+			fftN = n
+		}
+	}
+	blockStep := fftN - winLen + 1
+
+	aRe := make([]float64, fftN)
+	aIm := make([]float64, fftN)
+	for i, s := range segA {
+		aRe[i] = float64(s)
+	}
+	fftRadix2(aRe, aIm, false)
+
+	bRe := make([]float64, fftN)
+	bIm := make([]float64, fftN)
+	for blockStart := 0; blockStart <= maxLag; blockStart += blockStep {
+		clear(bRe)
+		clear(bIm)
+		blockEnd := min(len(segB), blockStart+fftN)
+		for i := blockStart; i < blockEnd; i++ {
+			bRe[i-blockStart] = float64(segB[i])
+		}
+		fftRadix2(bRe, bIm, false)
+		for i := 0; i < fftN; i++ {
+			re := aRe[i]*bRe[i] + aIm[i]*bIm[i]
+			im := aRe[i]*bIm[i] - aIm[i]*bRe[i]
+			bRe[i], bIm[i] = re, im
+		}
+		fftRadix2(bRe, bIm, true)
+		limit := min(blockStep, maxLag-blockStart+1)
+		for k := 0; k < limit; k++ {
+			lag := blockStart + k
+			eb := prefB[lag+winLen] - prefB[lag]
+			if eb < 1e4 {
+				continue
+			}
+			if math.Abs(bRe[k])/math.Sqrt(ea*eb) >= threshold-1e-6 {
+				if normCorr(segA, segB[lag:lag+winLen], 1) >= threshold {
+					return true
+				}
+			}
 		}
 	}
 	return false

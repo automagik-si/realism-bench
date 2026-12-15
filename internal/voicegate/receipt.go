@@ -603,8 +603,8 @@ func gv4EvidenceOK(r *Receipt) bool {
 		for _, c := range r.Suites.GV2.NearEndCells {
 			nearEndTotal += c.Total
 		}
-		// Mandatory G-V2 cues: positive mic probe (1) + echo trials + near-end trials + delegated brain survival (ack+summary=2).
-		minDispatches += r.Suites.GV2.EchoOnlyTotal + nearEndTotal + 3
+		// Mandatory G-V2 cues: positive mic probe (1) + echo trials (3 cues each per R13) + near-end trials (>=1 each) + delegated brain survival (ack+summary=2).
+		minDispatches += r.Suites.GV2.EchoOnlyTotal*3 + nearEndTotal + 3
 	}
 	if r.Suites.GV3.Passed {
 		// Mandatory G-V3 cues: small-talk + deep-tool (ack+summary each) + supersession reply (1).
@@ -818,11 +818,29 @@ func requireExplicitReceiptFields(raw []byte) error {
 	if err := json.Unmarshal(gv4Raw, &gv4); err != nil {
 		return fmt.Errorf("invalid suites.g_v4 object: %w", err)
 	}
-	if _, ok := gv4["mid_list_premature_interruptions"]; !ok {
+	midRaw, ok := gv4["mid_list_premature_interruptions"]
+	if !ok {
 		return fmt.Errorf("missing required field suites.g_v4.mid_list_premature_interruptions")
 	}
-	if _, ok := gv4["multi_pause_enumeration_verified"]; !ok {
+	midTrim := bytes.TrimSpace(midRaw)
+	if len(midTrim) == 0 || bytes.Equal(midTrim, []byte("null")) {
+		return fmt.Errorf("invalid null field suites.g_v4.mid_list_premature_interruptions")
+	}
+	var midVal int
+	if err := json.Unmarshal(midTrim, &midVal); err != nil {
+		return fmt.Errorf("invalid integer field suites.g_v4.mid_list_premature_interruptions: %w", err)
+	}
+	enumRaw, ok := gv4["multi_pause_enumeration_verified"]
+	if !ok {
 		return fmt.Errorf("missing required field suites.g_v4.multi_pause_enumeration_verified")
+	}
+	enumTrim := bytes.TrimSpace(enumRaw)
+	if len(enumTrim) == 0 || bytes.Equal(enumTrim, []byte("null")) {
+		return fmt.Errorf("invalid null field suites.g_v4.multi_pause_enumeration_verified")
+	}
+	var enumVal bool
+	if err := json.Unmarshal(enumTrim, &enumVal); err != nil {
+		return fmt.Errorf("invalid boolean field suites.g_v4.multi_pause_enumeration_verified: %w", err)
 	}
 	return nil
 }

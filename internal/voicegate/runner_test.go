@@ -104,6 +104,15 @@ type protocolTestFaults struct {
 	duplicateAckOverwritesUnspoken    bool
 	gv2UnrelatedFarEndSentence        bool
 	multiCueFirstQuietThenStrong      bool
+	// Astra Round 6 findings regressions:
+	gv4CandidateDuringHold1          bool
+	gv4CandidateDuringQuietHold1     bool
+	gv4CandidateDuringFinalReply     bool
+	gv4HoldBeforeClearEpochOrder     bool
+	gv4AudioReplyWeatherAnswer       bool
+	gv4AudioReplyOrphanJobSummary    bool
+	gv4FinalReplyOrphanBrainSummary  bool
+	crossPhaseAckSummaryPCMInversion bool
 }
 
 func testIsIncompleteSpokenClause(raw string) bool {
@@ -727,9 +736,30 @@ func startTestStudioV2Server(t *testing.T, faults protocolTestFaults) *httptest.
 							// Astra R5 G-V4 holds fault: silently drop without epoch advance or hold event!
 							continue
 						}
+						if faults.gv4HoldBeforeClearEpochOrder {
+							// Astra R6 #3: hold at N followed by clear at N+1 MUST fail!
+							send(map[string]any{"type": "voice.mouth.silence", "epoch": epoch, "reason": "incomplete_clause_hold"})
+							epoch++
+							send(map[string]any{"type": "output_audio.cleared", "epoch": epoch, "turn_id": cue - 1})
+							continue
+						}
 						epoch++
 						send(map[string]any{"type": "output_audio.cleared", "epoch": epoch, "turn_id": cue - 1})
+						if faults.gv4CandidateDuringHold1 && uttID == "gv4-enum-clause-1" {
+							// Astra R6 #2: second current-epoch candidate during initial hold 1 loop MUST fail!
+							send(map[string]any{
+								"type": "input_transcript.added", "candidate_id": "cand-hold1-spurious",
+								"text": "fragmento extra", "epoch": epoch, "s_start": 0, "s_end": 1600, "overlap": false,
+							})
+						}
 						send(map[string]any{"type": "voice.mouth.silence", "epoch": epoch, "reason": "incomplete_clause_hold"})
+						if faults.gv4CandidateDuringQuietHold1 && uttID == "gv4-enum-clause-1" {
+							// Astra R6 #2: spurious candidate during quiet-hold settle loop MUST fail!
+							send(map[string]any{
+								"type": "input_transcript.added", "candidate_id": "cand-quiet-hold1-spurious",
+								"text": "fragmento extra quiet", "epoch": epoch, "s_start": 0, "s_end": 1600, "overlap": false,
+							})
+						}
 						continue
 					}
 					txt = combined
@@ -794,7 +824,7 @@ func startTestStudioV2Server(t *testing.T, faults protocolTestFaults) *httptest.
 				}
 
 				isDeep := strings.Contains(uttID, "deep-") || strings.Contains(uttID, "gv2-brain-") ||
-					((faults.delegatedGV1Turn || faults.delegatedGV1AckNoPCM || faults.delegatedGV1FailedOnlyAck || faults.duplicateAckOverwritesUnspoken) && strings.HasPrefix(uttID, "gv1-002"))
+					((faults.delegatedGV1Turn || faults.delegatedGV1AckNoPCM || faults.delegatedGV1FailedOnlyAck || faults.duplicateAckOverwritesUnspoken || faults.crossPhaseAckSummaryPCMInversion) && strings.HasPrefix(uttID, "gv1-002"))
 				if faults.brainSurviveNotDelegated && uttID == "gv2-brain-survive" {
 					isDeep = false
 				}
@@ -821,6 +851,39 @@ func startTestStudioV2Server(t *testing.T, faults protocolTestFaults) *httptest.
 						emitTTS(ack, 220)
 						activeBrainID = ""
 						send(map[string]any{"type": "brain.done", "job_id": jid, "status": "failed", "content": ""})
+						continue
+					}
+					if faults.crossPhaseAckSummaryPCMInversion && strings.HasPrefix(uttID, "gv1-002") {
+						// Astra R6 #5: Dispatch ack then summary, play and finish summary before first ack PCM, then finish ack!
+						emitMetrics(jid, 95, true)
+						ack := "Um instante, estou verificando os arquivos do repositório."
+						sumText := "Concluí a verificação do repositório e tudo está consistente."
+						send(map[string]any{"type": "voice.mouth.ack", "epoch": epoch, "job_id": jid, "text": ack})
+						ackCue, sumCue := cue, cue+1
+						cue += 2
+						dispatchesSent += 2
+						send(map[string]any{"type": "voice.tap.tts_dispatch", "epoch": epoch, "turn_id": ackCue, "spoken_text": ack, "sample_rate_hz": emitSampleRate, "mouth_ttfa_ms": 220, "streaming": false})
+						send(map[string]any{"type": "turn.start", "epoch": epoch, "turn_id": ackCue, "text": ack})
+						activeBrainID = ""
+						toolCalls++
+						send(map[string]any{"type": "brain.tool", "job_id": jid, "name": "list_files", "status": "running"})
+						send(map[string]any{"type": "brain.tool", "job_id": jid, "name": "list_files", "status": "done"})
+						send(map[string]any{"type": "brain.done", "job_id": jid, "status": "completed", "content": "Checked repo."})
+						summaries++
+						send(map[string]any{"type": "voice.mouth.reply", "epoch": epoch, "job_id": jid, "text": sumText})
+						emitMetrics(jid, nil, false)
+						send(map[string]any{"type": "voice.tap.tts_dispatch", "epoch": epoch, "turn_id": sumCue, "spoken_text": sumText, "sample_rate_hz": emitSampleRate, "mouth_ttfa_ms": nil, "streaming": false})
+						send(map[string]any{"type": "turn.start", "epoch": epoch, "turn_id": sumCue, "text": sumText})
+						pcmSum := EncodePCM16LE(pcmForPhrase(sumText, 300))
+						pcmAck := EncodePCM16LE(pcmForPhrase(ack, 300))
+						// Play and finish summary BEFORE first ack PCM!
+						send(map[string]any{"type": "output_audio.delta", "epoch": epoch, "turn_id": sumCue, "seq": 0, "audio": base64.StdEncoding.EncodeToString(pcmSum), "sample_rate": emitSampleRate})
+						send(map[string]any{"type": "voice.tap.tts_complete", "epoch": epoch, "turn_id": sumCue, "sample_rate_hz": emitSampleRate, "tts_truncated": false, "samples": len(pcmSum) / 2})
+						send(map[string]any{"type": "turn.done", "epoch": epoch, "turn_id": sumCue, "samples": len(pcmSum) / 2})
+						// Then play and finish ack!
+						send(map[string]any{"type": "output_audio.delta", "epoch": epoch, "turn_id": ackCue, "seq": 0, "audio": base64.StdEncoding.EncodeToString(pcmAck), "sample_rate": emitSampleRate})
+						send(map[string]any{"type": "voice.tap.tts_complete", "epoch": epoch, "turn_id": ackCue, "sample_rate_hz": emitSampleRate, "tts_truncated": false, "samples": len(pcmAck) / 2})
+						send(map[string]any{"type": "turn.done", "epoch": epoch, "turn_id": ackCue, "samples": len(pcmAck) / 2})
 						continue
 					}
 					admittedJob := jid
@@ -903,6 +966,24 @@ func startTestStudioV2Server(t *testing.T, faults protocolTestFaults) *httptest.
 					}
 					if faults.gv4GenericReplyMissingFamily && uttID == "gv4-enum-clause-final" {
 						spoken = "Que legal saber sobre seus dois filhos em Recife."
+					}
+					if faults.gv4AudioReplyWeatherAnswer && cid != "" && strings.Contains(strings.ToLower(txt), "recife") {
+						spoken = "Hoje o tempo está ensolarado com máxima de vinte e oito graus."
+					}
+					if faults.gv4AudioReplyOrphanJobSummary && cid != "" && strings.Contains(strings.ToLower(txt), "recife") {
+						// Astra R6 #3: unspoken orphan job reply alongside the direct reply MUST fail!
+						send(map[string]any{"type": "voice.mouth.reply", "epoch": epoch, "job_id": "orphan-job-42", "text": "Resumo órfão nunca falado."})
+					}
+					if faults.gv4FinalReplyOrphanBrainSummary && uttID == "gv4-enum-clause-final" {
+						// Astra R6 #3: orphan voice.brain.summary on final enumeration reply MUST fail!
+						send(map[string]any{"type": "voice.brain.summary", "epoch": epoch, "job_id": "orphan-brain-99", "text": "Resumo de trabalho não iniciado."})
+					}
+					if faults.gv4CandidateDuringFinalReply && uttID == "gv4-enum-clause-final" {
+						// Astra R6 #2: spurious current-epoch candidate during final reply MUST fail!
+						send(map[string]any{
+							"type": "input_transcript.added", "candidate_id": "cand-final-spurious",
+							"text": "fragmento final extra", "epoch": epoch, "s_start": 0, "s_end": 1600, "overlap": false,
+						})
 					}
 					if faults.gv4DuplicateReplyOnFinal && uttID == "gv4-enum-clause-final" {
 						send(map[string]any{"type": "voice.mouth.reply", "epoch": epoch, "job_id": nil, "text": "Primeiro aviso."})
@@ -1469,6 +1550,41 @@ func TestRunnerAdversarialBypassesAllFailClosed(t *testing.T) {
 		{name: "r5_dispatch_ab_pcm_ba_completion_ab_fails", faults: protocolTestFaults{dispatchABPCMbaCompletionAB: true}, check: expectSuiteFail("G-V1")},
 		{name: "r5_duplicate_ack_overwriting_unspoken_first_ack_fails", faults: protocolTestFaults{duplicateAckOverwritesUnspoken: true}, check: expectSuiteFail("G-V1")},
 		{name: "r5_gv2_unrelated_far_end_sentence_before_barge_in_fails", faults: protocolTestFaults{gv2UnrelatedFarEndSentence: true}, check: expectSuiteFail("G-V2")},
+		// Astra Round 6 findings regressions (Findings 2, 3, 5):
+		{
+			name:   "r6_gv4_candidate_during_hold1_fails",
+			faults: protocolTestFaults{gv4CandidateDuringHold1: true},
+			check: func(t *testing.T, r *Receipt, _ []byte, err error) {
+				expectSuiteFail("G-V4")(t, r, nil, err)
+				if r.Suites.GV4.MidListPrematureInterruptions == 0 || r.Suites.GV4.MultiPauseEnumerationVerified {
+					t.Fatalf("expected candidate during hold 1 to increment interruptions & fail G-V4, got %+v", r.Suites.GV4)
+				}
+			},
+		},
+		{
+			name:   "r6_gv4_candidate_during_quiet_hold1_fails",
+			faults: protocolTestFaults{gv4CandidateDuringQuietHold1: true},
+			check: func(t *testing.T, r *Receipt, _ []byte, err error) {
+				expectSuiteFail("G-V4")(t, r, nil, err)
+				if r.Suites.GV4.MidListPrematureInterruptions == 0 || r.Suites.GV4.MultiPauseEnumerationVerified {
+					t.Fatalf("expected candidate during quiet hold 1 to increment interruptions & fail G-V4, got %+v", r.Suites.GV4)
+				}
+			},
+		},
+		{
+			name:   "r6_gv4_candidate_during_final_reply_fails",
+			faults: protocolTestFaults{gv4CandidateDuringFinalReply: true},
+			check: func(t *testing.T, r *Receipt, _ []byte, err error) {
+				expectSuiteFail("G-V4")(t, r, nil, err)
+				if r.Suites.GV4.MidListPrematureInterruptions == 0 || r.Suites.GV4.MultiPauseEnumerationVerified {
+					t.Fatalf("expected candidate during final reply to increment interruptions & fail G-V4, got %+v", r.Suites.GV4)
+				}
+			},
+		},
+		{name: "r6_gv4_hold_before_clear_epoch_order_fails", faults: protocolTestFaults{gv4HoldBeforeClearEpochOrder: true}, check: expectSuiteFail("G-V4")},
+		{name: "r6_gv4_audio_reply_orphan_job_summary_fails", faults: protocolTestFaults{gv4AudioReplyOrphanJobSummary: true}, check: expectSuiteFail("G-V4")},
+		{name: "r6_gv4_final_reply_orphan_brain_summary_fails", faults: protocolTestFaults{gv4FinalReplyOrphanBrainSummary: true}, check: expectSuiteFail("G-V4")},
+		{name: "r6_cross_phase_ack_summary_pcm_inversion_fails", faults: protocolTestFaults{crossPhaseAckSummaryPCMInversion: true}, check: expectSuiteFail("G-V1")},
 	}
 
 	t.Run("r4_250_leading_zeros_same_seed_across_locales_fails", func(t *testing.T) {
@@ -1504,6 +1620,9 @@ func TestRunnerAdversarialBypassesAllFailClosed(t *testing.T) {
 		if gv4EnumerationSpeakClauses[1] != "quarenta e três anos e" {
 			t.Fatalf("expected gv4EnumerationSpeakClauses[1] to keep trailing 'e', got %q", gv4EnumerationSpeakClauses[1])
 		}
+		if gv4EnumerationSpeakClauses[3] != "e dois filhos em Recife, pode confirmar as idades da minha família e a cidade?" {
+			t.Fatalf("expected gv4EnumerationSpeakClauses[3] explicit confirmation request, got %q", gv4EnumerationSpeakClauses[3])
+		}
 		corpusPath, sha, isPinned := getCorpusForTest(t)
 		srv := startTestStudioV2Server(t, protocolTestFaults{})
 		defer srv.Close()
@@ -1534,6 +1653,38 @@ func TestRunnerAdversarialBypassesAllFailClosed(t *testing.T) {
 		if !rGood.Suites.GV4.Passed || rGood.Suites.GV4.MidListPrematureInterruptions != 0 || !rGood.Suites.GV4.MultiPauseEnumerationVerified || (isPinned && (errGood != nil || !rGood.OverallPass)) {
 			t.Fatalf("expected 4-segment paused WAV to pass G-V4, err=%v gv4=%+v", errGood, rGood.Suites.GV4)
 		}
+	})
+
+	t.Run("r6_gv4_5seg_4wav_internal_633ms_pause_rejected", func(t *testing.T) {
+		t.Parallel()
+		srv := startTestStudioV2Server(t, protocolTestFaults{})
+		defer srv.Close()
+		fiveSegDir := t.TempDir()
+		seg1a := SynthesizeSpeechLikePCM(8811, "pt-BR", 300, SampleRateHz)
+		seg1b := SynthesizeSpeechLikePCM(8812, "pt-BR", 300, SampleRateHz)
+		seg1WithPause := append(append(append([]int16(nil), seg1a...), make([]int16, 38*HopSamples)...), seg1b...)
+		writeTestWAV24k(t, filepath.Join(fiveSegDir, "seg1.wav"), seg1WithPause)
+		for i := 1; i < 4; i++ {
+			writeTestWAV24k(t, filepath.Join(fiveSegDir, "seg"+string(rune('1'+i))+".wav"), SynthesizeSpeechLikePCM(uint64(8820+i*37), "pt-BR", 520, SampleRateHz))
+		}
+		cfgFiveSeg := testRunnerConfig(t, "ws"+strings.TrimPrefix(srv.URL, "http")+"/v1/live", synthPath, synthSHA)
+		cfgFiveSeg.EnumerationClip = fiveSegDir
+		rFiveSeg, _, errFiveSeg := Run(context.Background(), cfgFiveSeg)
+		expectSuiteFail("G-V4")(t, rFiveSeg, nil, errFiveSeg)
+	})
+
+	t.Run("r6_gv4_prerecorded_weather_answer_rejected", func(t *testing.T) {
+		t.Parallel()
+		srvWeather := startTestStudioV2Server(t, protocolTestFaults{gv4AudioReplyWeatherAnswer: true})
+		defer srvWeather.Close()
+		goodDir := t.TempDir()
+		for i := 0; i < 4; i++ {
+			writeTestWAV24k(t, filepath.Join(goodDir, "seg"+string(rune('1'+i))+".wav"), SynthesizeSpeechLikePCM(uint64(8850+i*37), "pt-BR", 520, SampleRateHz))
+		}
+		cfgWeather := testRunnerConfig(t, "ws"+strings.TrimPrefix(srvWeather.URL, "http")+"/v1/live", synthPath, synthSHA)
+		cfgWeather.EnumerationClip = goodDir
+		rWeather, _, errWeather := Run(context.Background(), cfgWeather)
+		expectSuiteFail("G-V4")(t, rWeather, nil, errWeather)
 	})
 
 	t.Run("part_a_multi_cue_first_quiet_then_strong_passes", func(t *testing.T) {
@@ -1593,6 +1744,9 @@ func TestRunnerAdversarialBypassesAllFailClosed(t *testing.T) {
 			}
 			if viols := ValidateSpokenText(p, PurityOptions{TurnIndex: 1, ForbidRawCurrency: true}); len(viols) > 0 {
 				t.Fatalf("far-end phrase %d failed spoken purity: %+v", i, viols)
+			}
+			if i < 4 && strings.Contains(p, ",") {
+				t.Fatalf("PT-BR far-end phrase %d should avoid mid-sentence commas for continuous voicing: %q", i, p)
 			}
 		}
 		// Astra R4 #6: match R7 studio.rs:329-335 Unicode whitespace + ellipsis rules.

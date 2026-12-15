@@ -67,7 +67,7 @@ func validTestReceipt() *Receipt {
 			GV1: GV1SuiteResult{Executed: true, Passed: true, CorpusSHA256Verified: true, OfflineGuardPassed: true, OfflineNegativesRatio: "40/40", OfflinePositivesRatio: "40/40", LivePromptsTarget: 64, LivePromptsExecuted: 64, TTSDispatchesInspected: 64},
 			GV2: GV2SuiteResult{Executed: true, Passed: true, EchoOnlyTotal: 20, EchoOnlyRatio: "0/20", PositiveMicSpeechVerified: true, NearEndCells: cells, DelegatedBrainSurvivedOnBargeIn: true, DelegatedBrainCancelledOnStopWork: true},
 			GV3: GV3SuiteResult{Executed: true, Passed: true, SmallTalkTurns: 6, SmallTalkWarmP95TTFAMs: 210, DeepToolTurns: 2, DeepToolBrainAdmittedCount: 2, DeepToolAckMaxTTFAMs: 240, DeepToolSummariesExactOne: 2, SupersessionVerified: true, DuplicateUtteranceRejected: true},
-			GV4: GV4SuiteResult{Executed: true, Passed: true, NegotiatedSampleRateHz: SampleRateHz, TotalAudioFramesVerified: 300, TTSDispatchCount: 240, TTSCompleteCount: 240, MuteUnmuteCycles: 6, PostMuteMicRecoveryVerified: true, WordBoundaryVADVerified: true, MidListPrematureInterruptions: 0, MultiPauseEnumerationVerified: true},
+			GV4: GV4SuiteResult{Executed: true, Passed: true, NegotiatedSampleRateHz: SampleRateHz, TotalAudioFramesVerified: 300, TTSDispatchCount: 271, TTSCompleteCount: 271, MuteUnmuteCycles: 6, PostMuteMicRecoveryVerified: true, WordBoundaryVADVerified: true, MidListPrematureInterruptions: 0, MultiPauseEnumerationVerified: true},
 		},
 		LatencyMs: LatencySummary{
 			MouthTTFAMs:     LatencyHistogram{Count: 72, MinMs: 180, P50Ms: 210, P95Ms: 240, MaxMs: 260},
@@ -283,6 +283,15 @@ func TestSignReceiptProvenancePreservesGV5FailureAndRedactsLeaks(t *testing.T) {
 				r.Suites.GV4.TTSDispatchCount = 96
 				r.Suites.GV4.TTSCompleteCount = 96
 			}},
+			// Astra R6 #4: 221 and 260 dispatches (< 261 floor counting all 60 echo cues) MUST fail!
+			{"r6_gv4_221_dispatches_below_261_floor", func(r *Receipt) {
+				r.Suites.GV4.TTSDispatchCount = 221
+				r.Suites.GV4.TTSCompleteCount = 221
+			}},
+			{"r6_gv4_260_dispatches_below_261_floor", func(r *Receipt) {
+				r.Suites.GV4.TTSDispatchCount = 260
+				r.Suites.GV4.TTSCompleteCount = 260
+			}},
 			{"r5_gv3_10000_ttfa_samples_for_271_dispatches", func(r *Receipt) {
 				r.Suites.GV4.TTSDispatchCount = 271
 				r.Suites.GV4.TTSCompleteCount = 271
@@ -344,6 +353,21 @@ func TestSignReceiptProvenancePreservesGV5FailureAndRedactsLeaks(t *testing.T) {
 		}
 		if err := VerifyReceiptWithKey([]byte(omitted), key); err == nil {
 			t.Fatal("VerifyReceiptWithKey MUST reject signed JSON omitting mid_list_premature_interruptions")
+		}
+		// Astra R6 #4: Replacing mid_list_premature_interruptions zero with JSON null MUST fail VerifyReceiptWithKey!
+		nulled := strings.Replace(string(signedValid), `"mid_list_premature_interruptions": 0,`, `"mid_list_premature_interruptions": null,`, 1)
+		if nulled == string(signedValid) {
+			t.Fatal("failed to replace mid_list_premature_interruptions with null")
+		}
+		if err := VerifyReceiptWithKey([]byte(nulled), key); err == nil {
+			t.Fatal("VerifyReceiptWithKey MUST reject null mid_list_premature_interruptions")
+		}
+		nulledBool := strings.Replace(string(signedValid), `"multi_pause_enumeration_verified": true`, `"multi_pause_enumeration_verified": null`, 1)
+		if nulledBool == string(signedValid) {
+			t.Fatal("failed to replace multi_pause_enumeration_verified with null")
+		}
+		if err := VerifyReceiptWithKey([]byte(nulledBool), key); err == nil {
+			t.Fatal("VerifyReceiptWithKey MUST reject null multi_pause_enumeration_verified")
 		}
 	})
 }
