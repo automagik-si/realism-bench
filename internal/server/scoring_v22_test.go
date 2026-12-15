@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -4164,6 +4165,88 @@ func TestV22Round5RegressionFixtures(t *testing.T) {
 			if ss.EnergyWh != 0 {
 				t.Fatalf("HIGH #6a: nil-energy upload invented per-scene EnergyWh=%.2f for %s", ss.EnergyWh, ss.ID)
 			}
+		}
+
+		// Mixed-total regression (5.00, 4.99, 4.98, 4.97, 4.96 Wh against 5.00 Wh suite.json):
+		// local server flags the inter-run conflict (E=0); upload MUST reject every differing
+		// positive total (4.99..4.96 Wh) before HTTP so the fresh server never awards E=772 / rank 1.
+		srcMixed, err := runstore.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		const sidMixed = "r6-mixed-5wh-suite"
+		mixedTotals := []float64{5.00, 4.99, 4.98, 4.97, 4.96}
+		var mixedBundles []runstore.RunBundle
+		var mixedRes []runstore.SuiteBatchResult
+		for i, sc := range canonicalV2Scenes {
+			id := seedV22Run(t, srcMixed, v22FixtureOpts{
+				Task: sc, Model: "org/mixed-5wh-local", IsLocal: true, EndpointLocality: "local", WallS: 200,
+				StartedAt:     t0.Add(time.Duration(i) * time.Second),
+				EndedAt:       t0.Add(time.Duration(i)*time.Second + 200*time.Second),
+				Usage:         &runstore.UsageInfo{CostUSD: 0.00015, CostSource: "electricity", IsLocal: true},
+				Energy:        &runstore.EnergyInfo{EnergyWh: 1.0, SuiteEnergyWh: mixedTotals[i], SharedBatch: true, Source: "nvidia-smi"},
+				Orchestration: &runstore.OrchestrationInfo{SuiteID: sidMixed, SuiteConcurrency: 5, SuiteWallSeconds: 210},
+				Eval:          passEval,
+				Judge:         &runstore.JudgeReport{JudgeModel: "judge/neutral", Overall: 90},
+			})
+			b, err := srcMixed.Load(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			mixedBundles = append(mixedBundles, b)
+			mixedRes = append(mixedRes, runstore.SuiteBatchResult{
+				Scene: sc, RunID: id, SuiteVersion: "2.0", Passed: true, WallS: 200, EnergyWh: 1.0,
+			})
+		}
+		if err := srcMixed.SaveSuiteBatch(runstore.SuiteBatchRecord{
+			SuiteID: sidMixed, SuiteVersion: "2.0", Harness: "harness-a", Model: "org/mixed-5wh-local",
+			StartedAt: t0, EndedAt: t0.Add(220 * time.Second), CodingWallSeconds: 210, TotalEnergyWh: 5.00,
+			Results: mixedRes,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		localMixedSrv := server.New(server.Options{Store: srcMixed})
+		defer localMixedSrv.Close()
+		localMixedTS := httptest.NewServer(localMixedSrv.Handler())
+		defer localMixedTS.Close()
+		localMixedLB, _ := fetchV22LB(t, localMixedTS.URL, "?suite=2.0")
+		if len(localMixedLB.Rows) != 1 || localMixedLB.Rows[0].ScoreEfficiency != 0 || localMixedLB.Rows[0].Eligible {
+			t.Fatalf("HIGH #6a mixed-total local baseline unexpected (want E=0 ineligible): %+v", localMixedLB.Rows)
+		}
+
+		dstMixedStore, err := runstore.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		dstMixedSrv := server.New(server.Options{Store: dstMixedStore, AllowSubmit: true, SubmitToken: "tok"})
+		defer dstMixedSrv.Close()
+		var mixedHTTPCount atomic.Int32
+		dstMixedTS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mixedHTTPCount.Add(1)
+			dstMixedSrv.Handler().ServeHTTP(w, r)
+		}))
+		defer dstMixedTS.Close()
+
+		for i, b := range mixedBundles {
+			before := mixedHTTPCount.Load()
+			_, err := client.Submit(dstMixedTS.URL, "tok", b)
+			if i == 0 {
+				if err != nil {
+					t.Fatalf("HIGH #6a mixed-total exact 5.00 Wh bundle failed upload: %v", err)
+				}
+				continue
+			}
+			if err == nil {
+				t.Fatalf("HIGH #6a mixed-total differing %.2f Wh bundle (%s) was NOT rejected on upload", mixedTotals[i], b.Meta.Task)
+			}
+			if got := mixedHTTPCount.Load() - before; got != 0 {
+				t.Fatalf("HIGH #6a mixed-total differing %.2f Wh bundle (%s) made %d HTTP requests, want 0", mixedTotals[i], b.Meta.Task, got)
+			}
+		}
+		dstMixedLB, _ := fetchV22LB(t, dstMixedTS.URL, "?suite=2.0")
+		if len(dstMixedLB.Rows) != 1 || dstMixedLB.Rows[0].Eligible || dstMixedLB.Rows[0].Rank != 0 {
+			t.Fatalf("HIGH #6a mixed-total fresh server must not award eligible rank-1 suite: %+v", dstMixedLB.Rows)
 		}
 	})
 

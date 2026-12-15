@@ -111,12 +111,9 @@ func Submit(cloudURL, token string, bundle runstore.RunBundle) (SubmitResult, er
 		} else {
 			en := *bundle.Meta.Energy
 			if en.SuiteEnergyWh > 0 && !math.IsNaN(en.SuiteEnergyWh) && !math.IsInf(en.SuiteEnergyWh, 0) {
-				batchTol := math.Max(0.05, 0.01*suiteTotalWh)
-				if math.Abs(en.SuiteEnergyWh-suiteTotalWh) > batchTol {
-					return SubmitResult{}, fmt.Errorf("cannot publish run: energy.suite_energy_wh (%.2f Wh) conflicts with local suite manifest total (%.2f Wh)", en.SuiteEnergyWh, suiteTotalWh)
-				}
-				if suiteTotalWh > en.SuiteEnergyWh {
-					en.SuiteEnergyWh = suiteTotalWh
+				tol := math.Max(1e-6, 1e-9*math.Max(en.SuiteEnergyWh, suiteTotalWh))
+				if math.Abs(en.SuiteEnergyWh-suiteTotalWh) > tol {
+					return SubmitResult{}, fmt.Errorf("cannot publish run: energy.suite_energy_wh (%g Wh) conflicts with local suite manifest total (%g Wh)", en.SuiteEnergyWh, suiteTotalWh)
 				}
 			} else {
 				en.SuiteEnergyWh = suiteTotalWh

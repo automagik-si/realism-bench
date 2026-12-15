@@ -630,4 +630,36 @@ func TestSubmitConflictingSuiteMeterRejectedAndNilEnergyCarriesMeter(t *testing.
 			t.Fatalf("uploaded meta.Energy = %+v, want SharedBatch=true SuiteEnergyWh=100 EnergyWh=20", gotMeta.Energy)
 		}
 	})
+
+	// 5. Mixed-total regression (5.00, 4.99, 4.98, 4.97, 4.96 Wh against 5.00 Wh suite.json):
+	//    exact 5.00 Wh succeeds, while EVERY differing positive total (4.99..4.96 Wh) is rejected
+	//    BEFORE any HTTP request (never silently raised to 5.00 Wh).
+	t.Run("reject_mixed_positive_totals_against_5wh_manifest", func(t *testing.T) {
+		for _, declaredWh := range []float64{5.00, 4.99, 4.98, 4.97, 4.96} {
+			hits = 0
+			gotMeta = runstore.RunMeta{}
+			b := setupBundle(t, 5.00, &runstore.EnergyInfo{
+				EnergyWh:      1.0,
+				SuiteEnergyWh: declaredWh,
+				SharedBatch:   true,
+				Source:        "nvidia-smi",
+			})
+			_, err := Submit(ts.URL, "tok", b)
+			if declaredWh == 5.00 {
+				if err != nil {
+					t.Fatalf("Submit(%.2f Wh vs 5.00 Wh manifest) unexpected error: %v", declaredWh, err)
+				}
+				if gotMeta.Energy == nil || !gotMeta.Energy.SharedBatch || gotMeta.Energy.SuiteEnergyWh != 5.00 {
+					t.Fatalf("uploaded meta.Energy = %+v, want SharedBatch=true SuiteEnergyWh=5.00", gotMeta.Energy)
+				}
+				continue
+			}
+			if err == nil {
+				t.Fatalf("Submit(%.2f Wh vs 5.00 Wh manifest) succeeded; want pre-HTTP rejection", declaredWh)
+			}
+			if hits != 0 {
+				t.Fatalf("Submit(%.2f Wh vs 5.00 Wh manifest) made %d HTTP requests, want 0", declaredWh, hits)
+			}
+		}
+	})
 }
