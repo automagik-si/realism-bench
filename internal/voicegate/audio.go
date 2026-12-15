@@ -850,6 +850,7 @@ type LocalPlaybackSink struct {
 	stoppedCh       chan time.Time
 	voicedPlayedCh  chan struct{}
 	voicedOnce      sync.Once
+	stepCh          chan chan struct{}
 	hopInterval     time.Duration
 	startedOnce     sync.Once
 	stopOnce        sync.Once
@@ -865,6 +866,18 @@ func NewLocalPlaybackSink(hopInterval time.Duration) *LocalPlaybackSink {
 		stoppedCh:      make(chan time.Time, 1),
 		voicedPlayedCh: make(chan struct{}),
 		hopInterval:    hopInterval,
+	}
+}
+
+// NewLockstepPlaybackSink creates a local audio playback sink whose hop consumption is advanced
+// explicitly in lockstep with an external hop loop via StepHop(), preventing independent ticker
+// drift while never fabricating or re-enqueueing audio when the queue runs out.
+func NewLockstepPlaybackSink() *LocalPlaybackSink {
+	return &LocalPlaybackSink{
+		stopReqCh:      make(chan struct{}),
+		stoppedCh:      make(chan time.Time, 1),
+		voicedPlayedCh: make(chan struct{}),
+		stepCh:         make(chan chan struct{}),
 	}
 }
 
@@ -890,40 +903,84 @@ func (p *LocalPlaybackSink) Start() {
 	})
 }
 
+// StepHop advances a lockstep playback sink by exactly one HopSamples playout tick and waits for
+// that hop to finish consuming (or for Stop() to halt the sink).
+func (p *LocalPlaybackSink) StepHop() {
+	if p.stepCh == nil {
+		return
+	}
+	p.Start()
+	select {
+	case <-p.stopReqCh:
+		return
+	default:
+	}
+	done := make(chan struct{})
+	select {
+	case <-p.stopReqCh:
+		return
+	case p.stepCh <- done:
+	}
+	select {
+	case <-done:
+	case <-p.stopReqCh:
+	}
+}
+
+func (p *LocalPlaybackSink) consumeHop() {
+	p.mu.Lock()
+	if len(p.queue) >= HopSamples {
+		hop := p.queue[:HopSamples]
+		p.queue = p.queue[HopSamples:]
+		if IsSustainedVoicedHop(hop) {
+			p.voicedHopsRun++
+			if p.voicedHopsRun >= 3 {
+				p.voicedPlayed = true
+				p.voicedOnce.Do(func() { close(p.voicedPlayedCh) })
+			}
+		} else {
+			p.voicedHopsRun = 0
+		}
+	} else {
+		// Empty or partial-hop underrun tick: clear partial tail and reset consecutive voiced streak.
+		p.queue = nil
+		p.voicedHopsRun = 0
+	}
+	p.mu.Unlock()
+}
+
+func (p *LocalPlaybackSink) finishStop() {
+	p.mu.Lock()
+	p.wasActiveOnStop = p.playing && len(p.queue) > 0
+	p.playing = false
+	p.stopped = true
+	p.queue = nil // flush unplayed audio on barge-in cessation
+	p.mu.Unlock()
+	p.stoppedCh <- time.Now()
+}
+
 func (p *LocalPlaybackSink) run() {
+	if p.stepCh != nil {
+		for {
+			select {
+			case <-p.stopReqCh:
+				p.finishStop()
+				return
+			case done := <-p.stepCh:
+				p.consumeHop()
+				close(done)
+			}
+		}
+	}
 	ticker := time.NewTicker(p.hopInterval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-p.stopReqCh:
-			p.mu.Lock()
-			p.wasActiveOnStop = p.playing && len(p.queue) > 0
-			p.playing = false
-			p.stopped = true
-			p.queue = nil // flush unplayed audio on barge-in cessation
-			p.mu.Unlock()
-			p.stoppedCh <- time.Now()
+			p.finishStop()
 			return
 		case <-ticker.C:
-			p.mu.Lock()
-			if len(p.queue) >= HopSamples {
-				hop := p.queue[:HopSamples]
-				p.queue = p.queue[HopSamples:]
-				if IsSustainedVoicedHop(hop) {
-					p.voicedHopsRun++
-					if p.voicedHopsRun >= 3 {
-						p.voicedPlayed = true
-						p.voicedOnce.Do(func() { close(p.voicedPlayedCh) })
-					}
-				} else {
-					p.voicedHopsRun = 0
-				}
-			} else {
-				// Empty or partial-hop underrun tick: clear partial tail and reset consecutive voiced streak.
-				p.queue = nil
-				p.voicedHopsRun = 0
-			}
-			p.mu.Unlock()
+			p.consumeHop()
 		}
 	}
 }

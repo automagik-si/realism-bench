@@ -769,3 +769,84 @@ func TestRound7AstraR6WaveformsCorrelatedExactLagResidues(t *testing.T) {
 		}
 	}
 }
+
+func TestLockstepPlaybackSinkExhaustionAndCPULoadPacing(t *testing.T) {
+	speech := SynthesizeSpeechLikePCM(4242, "pt-BR", 1000, SampleRateHz)
+	voiced := TrimSilenceEdges(speech, HopSamples, 150.0)
+	if len(voiced) < 36*HopSamples {
+		t.Fatalf("expected >= 36 voiced hops, got %d samples", len(voiced))
+	}
+	cue := voiced[:36*HopSamples]
+
+	// 1. Exhausted cue MUST stay inactive across additional detector hops (no fabricated/re-enqueued PCM).
+	exhausted := NewLockstepPlaybackSink()
+	exhausted.Enqueue(cue[:8*HopSamples])
+	exhausted.Start()
+	for h := 0; h < 8; h++ {
+		exhausted.StepHop()
+	}
+	if got := exhausted.BufferedSamples(); got != 0 {
+		t.Fatalf("expected 0 buffered samples after exhausting 8-hop cue, got %d", got)
+	}
+	// Extra detector hops past cue exhaustion must keep queue at 0.
+	for h := 0; h < 6; h++ {
+		exhausted.StepHop()
+		if got := exhausted.BufferedSamples(); got != 0 {
+			t.Fatalf("expected exhausted sink to stay at 0 samples on extra hop %d, got %d", h, got)
+		}
+	}
+	exhausted.Stop()
+	if exhausted.WasActiveOnStop() {
+		t.Fatal("expected WasActiveOnStop()=false when cue ran out before Stop()")
+	}
+
+	// 2. Exhausted cue stays inactive until genuinely fresh PCM arrives, then becomes active again.
+	resumed := NewLockstepPlaybackSink()
+	resumed.Enqueue(cue[:6*HopSamples])
+	resumed.Start()
+	for h := 0; h < 8; h++ {
+		resumed.StepHop()
+	}
+	if got := resumed.BufferedSamples(); got != 0 {
+		t.Fatalf("expected 0 buffered samples while exhausted, got %d", got)
+	}
+	freshDelta := cue[6*HopSamples : 10*HopSamples]
+	resumed.Enqueue(freshDelta)
+	if got := resumed.BufferedSamples(); got != len(freshDelta) {
+		t.Fatalf("expected %d buffered samples after fresh delta, got %d", len(freshDelta), got)
+	}
+	resumed.StepHop()
+	if got := resumed.BufferedSamples(); got != len(freshDelta)-HopSamples {
+		t.Fatalf("expected %d buffered samples after 1 hop of fresh delta, got %d", len(freshDelta)-HopSamples, got)
+	}
+	resumed.Stop()
+	if !resumed.WasActiveOnStop() {
+		t.Fatal("expected WasActiveOnStop()=true after genuinely fresh PCM arrived before Stop()")
+	}
+
+	// 3. Multi-hop playout stays in lockstep with detection under simulated CPU stalls without underrun.
+	paced := NewLockstepPlaybackSink()
+	paced.Enqueue(cue) // 36 hops
+	paced.Start()
+	for h := 0; h < 16; h++ {
+		if h == 5 || h == 11 {
+			// Simulate heavy CPU stall far longer than a 16.67ms wall-clock hop interval.
+			time.Sleep(40 * time.Millisecond)
+		}
+		paced.StepHop()
+	}
+	wantRemaining := (36 - 16) * HopSamples
+	if got := paced.BufferedSamples(); got != wantRemaining {
+		t.Fatalf("expected exact lockstep remaining %d samples after 16 hops under CPU stall, got %d", wantRemaining, got)
+	}
+	if !paced.PlayedVoiced() {
+		t.Fatal("expected PlayedVoiced()=true after 16 voiced lockstep hops")
+	}
+	paced.Stop()
+	if !paced.WasActiveOnStop() {
+		t.Fatal("expected WasActiveOnStop()=true on active lockstep sink")
+	}
+	if got := paced.BufferedSamples(); got != 0 {
+		t.Fatalf("expected buffered audio flushed on Stop(), got %d", got)
+	}
+}

@@ -2283,7 +2283,7 @@ func runGV2Live(
 					}
 				}
 
-				sink := NewLocalPlaybackSink(cfg.HopInterval)
+				sink := NewLockstepPlaybackSink()
 				sink.Enqueue(cuePCM[activeEchoStart:])
 				// Enqueue any additional current-utterance deltas already buffered on the socket before starting playout.
 				for !speakState.allDone {
@@ -2356,11 +2356,6 @@ func runGV2Live(
 					}
 					absStart := activeEchoStart + h*HopSamples
 					absEnd := absStart + HopSamples
-					if rem := speakState.pcm[absStart:]; len(rem) >= HopSamples {
-						if need := ((len(rem) - sink.BufferedSamples()) / HopSamples) * HopSamples; need >= HopSamples {
-							sink.Enqueue(rem[len(rem)-need:])
-						}
-					}
 					refHop := cuePCM[absStart:absEnd]
 					var micHop []int16
 					if h < convergeHops {
@@ -2398,6 +2393,7 @@ func runGV2Live(
 						}
 						break
 					}
+					sink.StepHop()
 					if err := client.SendAudioFrame(offset, dec.Residual, dec.Suppressed, true); err != nil {
 						streamFaultErr = fmt.Errorf("barge_in_send_frame_failed")
 						break
@@ -3292,24 +3288,35 @@ var (
 	reFamilyAge43        = regexp.MustCompile(familyWordL + `(43|quarenta\s+e\s+tr[eê]s)` + familyWordR)
 	reFamilyAge35        = regexp.MustCompile(familyWordL + `(35|trinta\s+e\s+cinco)` + familyWordR)
 	reFamilyRole         = regexp.MustCompile(familyWordL + `(?:(esposa|c[oô]njuge|companheira|mulher)|(voc[eê]|titular|sua\s+idade|o\s+senhor|a\s+senhora))` + familyWordR)
-	reFamilySuffixCut    = regexp.MustCompile(`[,;.!?]|\se\s`)
+	reFamilyCoordSep     = regexp.MustCompile(`(?:^|\s)e\s+`)
+	reFamilySuffixCut    = regexp.MustCompile(`[,;.!?]|\s+e\s+`)
 	reFamilyProDropTem   = regexp.MustCompile(familyWordL + `tem\s+$`)
 	reFamilyChildren     = regexp.MustCompile(familyWordL + `(?:filhos?|crian[cç]as?|dependentes?)` + familyWordR)
 	reFamilyCityRecife   = regexp.MustCompile(familyWordL + `recife` + familyWordR)
 )
 
 func familyAgeRole(low string, start, end int, otherAge *regexp.Regexp) int {
-	const maxGap = 36
-	clausePre := low[strings.LastIndexAny(low[:start], ",;.!?")+1 : start]
+	const (
+		maxGap          = 36
+		maxEllipTailGap = 12
+	)
+	roleMatch := func(m []int) int {
+		if m[2] >= 0 {
+			return -1
+		}
+		return 1
+	}
+	punctIdx := strings.LastIndexAny(low[:start], ",;.!?")
+	clausePre := low[punctIdx+1 : start]
 	prefix := clausePre
 	if m := otherAge.FindAllStringSubmatchIndex(prefix, -1); len(m) > 0 {
 		prefix = prefix[m[len(m)-1][3]:]
 	}
+	if m := reFamilyCoordSep.FindAllStringIndex(prefix, -1); len(m) > 0 {
+		prefix = prefix[m[len(m)-1][1]:]
+	}
 	if m := reFamilyRole.FindAllStringSubmatchIndex(prefix, -1); len(m) > 0 && len(prefix)-max(m[len(m)-1][3], m[len(m)-1][5]) <= maxGap {
-		if m[len(m)-1][2] >= 0 {
-			return -1
-		}
-		return 1
+		return roleMatch(m[len(m)-1])
 	}
 	suffix := low[end:]
 	if i := reFamilySuffixCut.FindStringIndex(suffix); i != nil {
@@ -3319,10 +3326,27 @@ func familyAgeRole(low string, start, end int, otherAge *regexp.Regexp) int {
 		suffix = suffix[:m[2]]
 	}
 	if m := reFamilyRole.FindStringSubmatchIndex(suffix); m != nil && max(m[2], m[4]) <= maxGap {
-		if m[2] >= 0 {
-			return -1
+		return roleMatch(m)
+	}
+	if punctIdx >= 0 && low[punctIdx] == ',' && strings.TrimSpace(clausePre) == "" {
+		ellip := low[:punctIdx]
+		if prev := strings.LastIndexAny(ellip, ",;.!?"); prev >= 0 {
+			ellip = ellip[prev+1:]
 		}
-		return 1
+		hasOther := false
+		if m := otherAge.FindAllStringSubmatchIndex(ellip, -1); len(m) > 0 {
+			hasOther = true
+			ellip = ellip[m[len(m)-1][3]:]
+		}
+		if m := reFamilyCoordSep.FindAllStringIndex(ellip, -1); len(m) > 0 {
+			hasOther = false
+			ellip = ellip[m[len(m)-1][1]:]
+		}
+		if !hasOther {
+			if m := reFamilyRole.FindAllStringSubmatchIndex(ellip, -1); len(m) > 0 && len(ellip)-max(m[len(m)-1][3], m[len(m)-1][5]) <= maxEllipTailGap {
+				return roleMatch(m[len(m)-1])
+			}
+		}
 	}
 	if m := reFamilyRole.FindAllStringSubmatchIndex(clausePre, -1); (len(m) == 0 || m[len(m)-1][2] < 0) && reFamilyProDropTem.MatchString(prefix) {
 		return 1
