@@ -196,15 +196,38 @@ func (o *orderedCueTracker) dispatch(k turnKey, phase, text string) *cueTrack {
 
 func (o *orderedCueTracker) markAudio(k turnKey) *cueTrack {
 	tr := o.open[k]
-	if tr != nil {
-		tr.audio = true
+	if tr == nil {
+		return nil
 	}
+	if !tr.audio {
+		// Enforce cue ordering from FIRST PCM delta: no earlier non-truncated cue in this phase
+		// may still lack audio or completion when a later cue starts delivering PCM.
+		for _, prev := range o.byPhase[tr.phase] {
+			if prev == tr {
+				break
+			}
+			if !prev.trunc && (!prev.audio || !prev.done || !prev.turnDone) {
+				o.orderViolation = true
+			}
+		}
+	}
+	tr.audio = true
 	return tr
 }
 
 func (o *orderedCueTracker) markComplete(k turnKey, trunc bool) *cueTrack {
 	tr := o.open[k]
 	if tr != nil {
+		if !trunc {
+			for _, prev := range o.byPhase[tr.phase] {
+				if prev == tr {
+					break
+				}
+				if !prev.trunc && (!prev.audio || !prev.done) {
+					o.orderViolation = true
+				}
+			}
+		}
 		tr.done = true
 		tr.trunc = trunc
 		if trunc {
@@ -764,7 +787,11 @@ type turnObservation struct {
 	brainToolFailed            int
 	mismatchedBrainEvents      int
 	sawMouthReply              bool
+	replyEvents                int
 	sawMouthAck                bool
+	ackEvents                  int
+	duplicatePhaseEvents       int
+	transcriptCandidates       int
 	ackJobID                   string
 	ackText                    string
 	ackDispatched              string
@@ -969,6 +996,9 @@ func collectUtteranceTurn(
 			obs.cueOrderViolations++
 			exact = false
 		}
+		if obs.duplicatePhaseEvents > 0 {
+			exact = false
+		}
 		if !exact {
 			return obs, fmt.Errorf("turn_%s_incomplete_or_mismatched_text", sanitizeErrorCode(uttID))
 		}
@@ -1027,6 +1057,9 @@ func collectUtteranceTurn(
 				return obs, fmt.Errorf("turn_server_error:%s", code)
 			}
 
+		case "input_transcript.added":
+			obs.transcriptCandidates++
+
 		case "voice.mouth.silence":
 			obs.silentReply = true
 			pendingSentenceWaitAt = time.Now()
@@ -1041,6 +1074,10 @@ func collectUtteranceTurn(
 					obs.staleOrMismatchedSummaries++
 				} else {
 					obs.summaryEvents++
+					if obs.summaryEvents > 1 {
+						obs.duplicatePhaseEvents++
+						continue
+					}
 					obs.summaryJobID = evJobID
 					summaryReplySeen = true
 					summaryText = ev.StringField("text")
@@ -1048,12 +1085,22 @@ func collectUtteranceTurn(
 					activePhase = "summary"
 				}
 			} else {
+				obs.replyEvents++
+				if obs.replyEvents > 1 {
+					obs.duplicatePhaseEvents++
+					continue
+				}
 				obs.sawMouthReply = true
 				replyText = ev.StringField("text")
 				activePhase = "reply"
 			}
 
 		case "voice.mouth.ack":
+			obs.ackEvents++
+			if obs.ackEvents > 1 {
+				obs.duplicatePhaseEvents++
+				continue
+			}
 			obs.sawMouthAck = true
 			evJobID := strings.TrimSpace(ev.StringField("job_id"))
 			obs.ackJobID = evJobID
@@ -1320,8 +1367,11 @@ func runGV1Live(
 			(obs.sawSummaryDispatch && obs.summaryAudioFrames == 0) {
 			res.Failures = append(res.Failures, fmt.Sprintf("%s:missing_audio_frames", sanitizeErrorCode(p.ID)))
 		}
+		if obs.duplicatePhaseEvents > 0 || obs.cueOrderViolations > 0 || obs.replyEvents > 1 || obs.ackEvents > 1 || (obs.sawMouthReply && obs.brainStarted) {
+			res.Failures = append(res.Failures, fmt.Sprintf("%s:invalid_phase_or_cue_ordering", sanitizeErrorCode(p.ID)))
+		}
 		if obs.sawMouthAck {
-			if !obs.brainStarted || obs.brainJobID == "" || obs.ackJobID != obs.brainJobID ||
+			if obs.ackEvents != 1 || !obs.brainStarted || obs.brainJobID == "" || obs.ackJobID != obs.brainJobID ||
 				!obs.sawAckDispatch || obs.ackCompletedCues == 0 || obs.ackAudioFrames == 0 ||
 				!textCoverageComplete(obs.ackText, obs.ackDispatched) {
 				res.Failures = append(res.Failures, fmt.Sprintf("%s:incomplete_ack_phase", sanitizeErrorCode(p.ID)))
@@ -1483,7 +1533,7 @@ func loadNearEndBank(
 	}
 	for _, ptClip := range bank["pt-BR"] {
 		for _, enClip := range bank["en"] {
-			if WaveformsCorrelated(ptClip, enClip, 0.80) {
+			if WaveformsCorrelated(ptClip, enClip, 0.72) {
 				return nil, fmt.Errorf("near_end_clips_reused_across_locales")
 			}
 		}
@@ -1649,26 +1699,75 @@ func runPositiveMicCandidateFlow(
 // speakPlaybackState tracks a single- or multi-sentence studio.speak utterance across all of
 // its sentence cues through full completion or barge-in cancellation.
 type speakPlaybackState struct {
-	expectedText string
-	expectedCues int
-	firstCueID   uint64
-	lastCueID    uint64
-	cues         *orderedCueTracker
-	allDone      bool
-	spurious     bool
-	pcm          []int16
+	expectedText      string
+	expectedSentences []string
+	expectedCues      int
+	firstCueID        uint64
+	lastCueID         uint64
+	dispatchedSents   []string
+	cues              *orderedCueTracker
+	allDone           bool
+	spurious          bool
+	pcm               []int16
 }
 
 func newSpeakPlaybackState(expectedText string) *speakPlaybackState {
-	expCues := countSpokenSentences(expectedText)
+	expSents := splitSpokenSentences(expectedText)
+	expCues := len(expSents)
 	if expCues < 1 {
 		expCues = 1
 	}
 	return &speakPlaybackState{
-		expectedText: expectedText,
-		expectedCues: expCues,
-		cues:         newOrderedCueTracker(),
+		expectedText:      expectedText,
+		expectedSentences: expSents,
+		expectedCues:      expCues,
+		cues:              newOrderedCueTracker(),
 	}
+}
+
+func (s *speakPlaybackState) validateDispatchedSentence(spoken string) error {
+	if len(s.expectedSentences) == 0 {
+		return nil
+	}
+	normGot := normalizeCompareText(spoken)
+	if normGot == "" {
+		return fmt.Errorf("speak_empty_dispatched_sentence")
+	}
+	idx := len(s.dispatchedSents)
+	if idx >= len(s.expectedSentences) {
+		return fmt.Errorf("speak_unexpected_extra_sentence_%d", idx+1)
+	}
+	if normGot == normalizeCompareText(s.expectedSentences[idx]) {
+		return nil
+	}
+	if idx == 0 && normGot == normalizeCompareText(s.expectedText) {
+		return nil
+	}
+	return fmt.Errorf("speak_unexpected_sentence_at_%d", idx+1)
+}
+
+func (s *speakPlaybackState) validateDispatchedPrefix() error {
+	if len(s.expectedSentences) == 0 {
+		return nil
+	}
+	if len(s.dispatchedSents) == 0 {
+		return fmt.Errorf("speak_no_dispatched_sentence")
+	}
+	if s.cues.orderViolation {
+		return fmt.Errorf("speak_cue_order_violation")
+	}
+	if len(s.dispatchedSents) == 1 && normalizeCompareText(s.dispatchedSents[0]) == normalizeCompareText(s.expectedText) {
+		return nil
+	}
+	if len(s.dispatchedSents) > len(s.expectedSentences) {
+		return fmt.Errorf("speak_unexpected_extra_sentence")
+	}
+	for i, got := range s.dispatchedSents {
+		if normalizeCompareText(got) != normalizeCompareText(s.expectedSentences[i]) {
+			return fmt.Errorf("speak_unexpected_sentence_at_%d", i+1)
+		}
+	}
+	return nil
 }
 
 func (s *speakPlaybackState) maxCueID() uint64 {
@@ -1701,13 +1800,18 @@ func (s *speakPlaybackState) observeEvent(ev *WireEvent, sink *LocalPlaybackSink
 	case "voice.tap.tts_dispatch":
 		ep, _ := ev.Uint64Field("epoch")
 		tid, _ := ev.Uint64Field("turn_id")
+		spoken := ev.StringField("spoken_text")
+		if vErr := s.validateDispatchedSentence(spoken); vErr != nil {
+			return false, vErr
+		}
 		if s.firstCueID == 0 {
 			s.firstCueID = tid
 		}
 		if tid > s.lastCueID {
 			s.lastCueID = tid
 		}
-		s.cues.dispatch(turnKey{epoch: ep, turnID: tid}, "speak", ev.StringField("spoken_text"))
+		s.dispatchedSents = append(s.dispatchedSents, spoken)
+		s.cues.dispatch(turnKey{epoch: ep, turnID: tid}, "speak", spoken)
 	case "voice.tap.tts_complete":
 		ep, _ := ev.Uint64Field("epoch")
 		tid, _ := ev.Uint64Field("turn_id")
@@ -1747,10 +1851,33 @@ func (s *speakPlaybackState) observeEvent(ev *WireEvent, sink *LocalPlaybackSink
 	return false, nil
 }
 
+// hasEchoReadyVoiceWindow reports whether raw far-end PCM already contains a voiced window strong
+// enough to survive realistic acoustic echo coupling attenuation (including peak-headroom capping)
+// in runGV2Live without dropping below echoClip's active voiced window thresholds.
+func hasEchoReadyVoiceWindow(pcm []int16, prefixHops, overlapHops int) bool {
+	var peak float64
+	for _, s := range pcm {
+		if v := math.Abs(float64(s)); v > peak {
+			peak = v
+		}
+	}
+	estGain := 0.26
+	if peak > 0 && peak*estGain > 6000.0 {
+		if capped := 6000.0 / peak; capped < estGain && capped >= 0.12 {
+			estGain = capped
+		}
+	}
+	winMin := math.Max(450.0, 175.0/estGain)
+	hopMin := math.Max(220.0, 105.0/estGain)
+	return FindActiveVoiceWindow(pcm, prefixHops, overlapHops, HopSamples, winMin, hopMin) >= 0
+}
+
 // collectCurrentCuePlayback waits for voice.tap.tts_dispatch + actual output_audio.delta frames
-// belonging to a studio.speak utterance (tracking multi-sentence cues cleanly) and buffers enough
-// PCM to drive paced local playback. When minPrefixHops+minOverlapHops > 0, it continues buffering
-// past leading silence (up to 3 seconds or utterance completion) until an actively voiced window is present.
+// belonging to a studio.speak utterance (accumulating across consecutive cues of the same
+// multi-sentence turn) and buffers enough PCM to drive paced local playback. When
+// minPrefixHops+minOverlapHops > 0, it continues buffering across cues (up to 4.5 seconds or
+// full utterance completion) until a genuinely strong voiced active window exists, while still
+// rejecting silent 3.0s leading buffers and unvoiced utterances.
 func collectCurrentCuePlayback(
 	ctx context.Context,
 	client *StudioClient,
@@ -1765,7 +1892,8 @@ func collectCurrentCuePlayback(
 	tCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	const maxBufferSamples = HopSamples * 180 // 3.0 s cap @ 24 kHz
+	const silentLeadCapSamples = HopSamples * 180 // 3.0 s silent-buffer rejection floor @ 24 kHz
+	const maxBufferSamples = HopSamples * 270     // 4.5 s multi-sentence accumulation cap @ 24 kHz
 	needVoicedCheck := minPrefixHops+minOverlapHops > 0
 	st := newSpeakPlaybackState(expectedText)
 
@@ -1786,11 +1914,17 @@ func collectCurrentCuePlayback(
 		if obsErr != nil {
 			return st, obsErr
 		}
+		if gotAudio && needVoicedCheck && len(st.pcm) >= silentLeadCapSamples && ComputeRMS(st.pcm[:silentLeadCapSamples]) < 100.0 {
+			return st, fmt.Errorf("playback_no_active_voiced_window")
+		}
 		if gotAudio && minSamples > 0 && len(st.pcm) >= minSamples {
-			if !needVoicedCheck || FindActiveVoiceWindow(st.pcm, minPrefixHops, minOverlapHops, HopSamples, 450.0, 220.0) >= 0 {
+			if !needVoicedCheck || hasEchoReadyVoiceWindow(st.pcm, minPrefixHops, minOverlapHops) {
 				return st, nil
 			}
 			if len(st.pcm) >= maxBufferSamples {
+				if FindActiveVoiceWindow(st.pcm, minPrefixHops, minOverlapHops, HopSamples, 400.0, 150.0) >= 0 {
+					return st, nil
+				}
 				return st, fmt.Errorf("playback_no_active_voiced_window")
 			}
 		}
@@ -1798,7 +1932,7 @@ func collectCurrentCuePlayback(
 			if st.firstCueID == 0 || len(st.pcm) == 0 {
 				return st, fmt.Errorf("playback_finished_without_audio")
 			}
-			if needVoicedCheck && FindActiveVoiceWindow(st.pcm, minPrefixHops, minOverlapHops, HopSamples, 450.0, 220.0) < 0 {
+			if needVoicedCheck && FindActiveVoiceWindow(st.pcm, minPrefixHops, minOverlapHops, HopSamples, 400.0, 150.0) < 0 {
 				return st, fmt.Errorf("playback_no_active_voiced_window")
 			}
 			return st, nil
@@ -2021,9 +2155,9 @@ func runGV2Live(
 
 				// Capture THIS utterance's real multi-sentence playback audio (buffering past leading
 				// silence so an actively voiced convergence + overlap window is present) and start paced playback.
-				const convergeHops = 6
-				const targetOverlapHops = 10
-				speakState, err := collectCurrentCuePlayback(ctx, client, prevEpoch, phrase, HopSamples*24, convergeHops, targetOverlapHops, cfg.TurnTimeout, ct)
+				const convergeHops = 14
+				const targetOverlapHops = 16
+				speakState, err := collectCurrentCuePlayback(ctx, client, prevEpoch, phrase, HopSamples*36, convergeHops, targetOverlapHops, cfg.TurnTimeout, ct)
 				if err != nil {
 					return res, allStopMs, fmt.Errorf("barge_in_%s_t%d_playback:%s", cellKey, trial+1, SanitizeReceiptText(err.Error()))
 				}
@@ -2056,6 +2190,9 @@ func runGV2Live(
 				activeEchoStart := FindActiveVoiceWindow(echoClip, convergeHops, targetOverlapHops, HopSamples, 150.0, 90.0)
 				nearRaw := localeBank[trial%len(localeBank)]
 				activeNearStart := FindActiveVoiceWindow(nearRaw, 0, targetOverlapHops, HopSamples, 150.0, 90.0)
+				if activeNearStart < 0 {
+					activeNearStart = FindActiveVoiceWindow(nearRaw, 0, 10, HopSamples, 150.0, 90.0)
+				}
 				if activeEchoStart < 0 || activeNearStart < 0 {
 					failTrial("no_active_voiced_window", true)
 					continue
@@ -2065,7 +2202,7 @@ func runGV2Live(
 				overlapLen := (min(min(len(echoClip)-overlapStart, len(nearRaw)-activeNearStart), targetOverlapHops*HopSamples) / HopSamples) * HopSamples
 
 				// Compare aligned active speech windows across lags (catches reused/offset/scaled waveforms).
-				if WaveformsCorrelated(nearRaw, cuePCM, 0.80) {
+				if WaveformsCorrelated(nearRaw, cuePCM, 0.72) {
 					failTrial("near_end_identical_to_far_end", true)
 					continue
 				}
@@ -2232,8 +2369,12 @@ func runGV2Live(
 				}
 
 				// Require matching output_audio.cleared (correlated utterance cue range + advanced epoch)
-				// + voice.tap.barge_in on new epoch AND reject stale audio!
-				bargeRes, bargeErr := waitForBargeInClearAndTap(ctx, client, prevEpoch, speakState.firstCueID, speakState.maxCueID(), cfg.TurnTimeout, min(cfg.TurnSettleGrace, 40*time.Millisecond), ct)
+				// + voice.tap.barge_in on new epoch AND reject stale audio + unrelated dispatched sentences!
+				bargeRes, bargeErr := waitForBargeInClearAndTap(ctx, client, prevEpoch, speakState.firstCueID, speakState.maxCueID(), speakState, cfg.TurnTimeout, min(cfg.TurnSettleGrace, 40*time.Millisecond), ct)
+				if prefErr := speakState.validateDispatchedPrefix(); prefErr != nil {
+					failTrial(SanitizeReceiptText(prefErr.Error()), false)
+					continue
+				}
 				if !sinkWasActive {
 					failTrial("barge_in_sink_not_playing", false)
 					continue
@@ -2852,7 +2993,7 @@ func runGV4MuteCycles(
 
 var gv4EnumerationSpeakClauses = []string{
 	"Eu tenho",
-	"quarenta e três anos",
+	"quarenta e três anos e",
 	"minha esposa tem trinta e cinco",
 	"e dois filhos em Recife",
 }
@@ -2862,6 +3003,105 @@ var gv4EnumerationTextClauses = []string{
 	"quarenta e três anos e",
 	"minha esposa tem trinta e cinco...",
 	"e dois filhos em Recife.",
+}
+
+type enumSegmentSpan struct {
+	startHop    int
+	endHop      int // exclusive
+	voicedHops  int
+	startSample uint64
+	endSample   uint64
+}
+
+// analyzeEnumerationClipSegments verifies that a single prerecorded multi-pause WAV clip actually
+// contains 4 distinct voiced segments (each >= 4 voiced hops) separated by 3 measured silence gaps
+// >= minGapMs (rejecting continuous WAVs with no pauses).
+func analyzeEnumerationClipSegments(pcm []int16, hopSamples int, voicedMinRMS float64, minGapMs int) ([]enumSegmentSpan, []int, error) {
+	if hopSamples <= 0 {
+		hopSamples = HopSamples
+	}
+	nHops := len(pcm) / hopSamples
+	if nHops < 16 {
+		return nil, nil, fmt.Errorf("enumeration_wav_too_short")
+	}
+	voiced := make([]bool, nHops)
+	firstVoiced, lastVoiced := -1, -1
+	for h := 0; h < nHops; h++ {
+		if ComputeRMS(pcm[h*hopSamples:(h+1)*hopSamples]) >= voicedMinRMS {
+			voiced[h] = true
+			if firstVoiced < 0 {
+				firstVoiced = h
+			}
+			lastVoiced = h
+		}
+	}
+	if firstVoiced < 0 {
+		return nil, nil, fmt.Errorf("enumeration_wav_unvoiced")
+	}
+
+	minGapHops := int(math.Ceil(float64(minGapMs) * float64(SampleRateHz) / float64(1000*hopSamples)))
+	var (
+		segs      []enumSegmentSpan
+		gapsMs    []int
+		segStart  = firstVoiced
+		segVoiced = 0
+		silentRun = 0
+	)
+	for h := firstVoiced; h <= lastVoiced; h++ {
+		if voiced[h] {
+			if silentRun >= minGapHops {
+				segEnd := h - silentRun
+				segs = append(segs, enumSegmentSpan{
+					startHop:    segStart,
+					endHop:      segEnd,
+					voicedHops:  segVoiced,
+					startSample: uint64(segStart * hopSamples),
+					endSample:   uint64(segEnd * hopSamples),
+				})
+				gapMs := (silentRun * hopSamples * 1000) / SampleRateHz
+				gapsMs = append(gapsMs, gapMs)
+				segStart = h
+				segVoiced = 0
+			}
+			silentRun = 0
+			segVoiced++
+		} else {
+			silentRun++
+		}
+	}
+	segs = append(segs, enumSegmentSpan{
+		startHop:    segStart,
+		endHop:      lastVoiced + 1,
+		voicedHops:  segVoiced,
+		startSample: uint64(segStart * hopSamples),
+		endSample:   uint64((lastVoiced + 1) * hopSamples),
+	})
+
+	if len(segs) != 4 || len(gapsMs) != 3 {
+		return nil, nil, fmt.Errorf("enumeration_wav_invalid_segments:segs=%d:gaps=%d", len(segs), len(gapsMs))
+	}
+	for i, s := range segs {
+		if s.voicedHops < 4 {
+			return nil, nil, fmt.Errorf("enumeration_wav_segment_%d_unvoiced", i+1)
+		}
+	}
+	for i, g := range gapsMs {
+		if g < minGapMs {
+			return nil, nil, fmt.Errorf("enumeration_wav_gap_%d_too_short:%dms", i+1, g)
+		}
+	}
+	return segs, gapsMs, nil
+}
+
+func countVoicedHops(pcm []int16, hopSamples int, minRMS float64) int {
+	nHops := len(pcm) / hopSamples
+	n := 0
+	for h := 0; h < nHops; h++ {
+		if ComputeRMS(pcm[h*hopSamples:(h+1)*hopSamples]) >= minRMS {
+			n++
+		}
+	}
+	return n
 }
 
 func loadEnumerationSegments(
@@ -2893,47 +3133,138 @@ func loadEnumerationSegments(
 		if len(paths) == 0 {
 			return nil, fmt.Errorf("empty_enumeration_clip_paths")
 		}
+		if len(paths) != 1 && len(paths) != 4 {
+			return nil, fmt.Errorf("enumeration_clip_requires_1_or_4_wavs:got=%d", len(paths))
+		}
 		segs := make([][]int16, 0, len(paths))
 		for _, p := range paths {
 			pcm, err := LoadMonoWAV24k(p)
 			if err != nil {
 				return nil, fmt.Errorf("load_enumeration_wav_failed")
 			}
-			if len(paths) > 1 {
+			if len(paths) == 1 {
+				if _, _, aErr := analyzeEnumerationClipSegments(pcm, HopSamples, 150.0, 600); aErr != nil {
+					return nil, aErr
+				}
+			} else {
 				if trimmed := TrimSilenceEdges(pcm, HopSamples, 150.0); len(trimmed) >= HopSamples*4 {
 					pcm = trimmed
 				}
-			}
-			if len(pcm) < HopSamples*4 {
-				return nil, fmt.Errorf("enumeration_wav_too_short")
+				if len(pcm) < HopSamples*4 || countVoicedHops(pcm, HopSamples, 150.0) < 4 {
+					return nil, fmt.Errorf("enumeration_wav_too_short")
+				}
 			}
 			segs = append(segs, pcm)
 		}
 		return segs, nil
 	}
 
-	// Default: synthesize the 4 distinct PT-BR enumeration clauses via live TTS (trimmed so
-	// inter-clause silence gaps are exact), falling back to distinct speech-like PCM if short.
+	// Default: synthesize all 4 distinct PT-BR enumeration clauses via live TTS (trimmed so
+	// inter-clause silence gaps are exact). NEVER silently fall back to synthetic waveforms!
 	segs := make([][]int16, 0, len(gv4EnumerationSpeakClauses))
 	for i, clause := range gv4EnumerationSpeakClauses {
-		var seg []int16
-		if pcm, err := captureLiveTTSPlayback(ctx, client, clause, cfg.TurnTimeout, ct); err == nil {
-			if trimmed := TrimSilenceEdges(pcm, HopSamples, 150.0); len(trimmed) >= HopSamples*4 {
-				seg = trimmed
-			}
+		pcm, err := captureLiveTTSPlayback(ctx, client, clause, cfg.TurnTimeout, ct)
+		if err != nil {
+			return nil, fmt.Errorf("enumeration_tts_clause_%d_failed:%s", i+1, SanitizeReceiptText(err.Error()))
 		}
-		if len(seg) < HopSamples*4 {
-			seg = SynthesizeSpeechLikePCM(uint64(8101+i*131), "pt-BR", 520+i*60, SampleRateHz)
+		trimmed := TrimSilenceEdges(pcm, HopSamples, 150.0)
+		if len(trimmed) < HopSamples*4 || countVoicedHops(trimmed, HopSamples, 150.0) < 4 {
+			return nil, fmt.Errorf("enumeration_tts_clause_%d_unvoiced", i+1)
 		}
-		segs = append(segs, seg)
+		segs = append(segs, trimmed)
 	}
 	return segs, nil
 }
 
+func validateEnumerationCandidateEvent(
+	ev *WireEvent,
+	expectedEpoch uint64,
+	maxOffset uint64,
+	voicedMask []bool,
+	segSpans []enumSegmentSpan,
+) (string, string, uint64, error) {
+	ep, okEp := ev.Uint64Field("epoch")
+	if !okEp || ep != expectedEpoch {
+		return "", "", 0, fmt.Errorf("enumeration_mismatched_transcript_epoch")
+	}
+	sStart, okS := ev.Uint64Field("s_start")
+	sEnd, okE := ev.Uint64Field("s_end")
+	cid := strings.TrimSpace(ev.StringField("candidate_id"))
+	txt := strings.TrimSpace(ev.StringField("text"))
+	if cid == "" || txt == "" || !okS || !okE || sEnd <= sStart || sEnd > maxOffset || len(segSpans) != 4 {
+		return "", "", 0, fmt.Errorf("enumeration_invalid_transcript_candidate")
+	}
+	// Strictly require the single candidate to span from the FIRST voiced segment through the LAST
+	// (fourth) voiced segment, covering >= 75% of the voiced samples in EVERY segment.
+	if sStart >= segSpans[0].endSample || sEnd <= segSpans[3].startSample {
+		return "", "", 0, fmt.Errorf("enumeration_candidate_incomplete_span")
+	}
+	for si, sp := range segSpans {
+		var segTotal, segCovered uint64
+		for h := sp.startHop; h < sp.endHop && h < len(voicedMask); h++ {
+			if !voicedMask[h] {
+				continue
+			}
+			hStart, hEnd := uint64(h*HopSamples), uint64((h+1)*HopSamples)
+			segTotal += hEnd - hStart
+			if lo, hi := max(sStart, hStart), min(sEnd, hEnd); hi > lo {
+				segCovered += hi - lo
+			}
+		}
+		if segTotal == 0 || segCovered*4 < segTotal*3 {
+			return "", "", 0, fmt.Errorf("enumeration_candidate_missing_segment_%d", si+1)
+		}
+	}
+	return cid, txt, ep, nil
+}
+
+func familyContextGroups(reply string) int {
+	low := strings.ToLower(strings.TrimSpace(reply))
+	if low == "" {
+		return 0
+	}
+	groups := 0
+	if strings.Contains(low, "quarenta e tr") || strings.Contains(low, "43") {
+		groups++
+	}
+	if strings.Contains(low, "esposa") || strings.Contains(low, "mulher") || strings.Contains(low, "companheira") ||
+		strings.Contains(low, "cônjuge") || strings.Contains(low, "conjuge") ||
+		strings.Contains(low, "trinta e cinco") || strings.Contains(low, "35") {
+		groups++
+	}
+	if strings.Contains(low, "filho") || strings.Contains(low, "criança") || strings.Contains(low, "crianca") ||
+		strings.Contains(low, "recife") || strings.Contains(low, "dois") {
+		groups++
+	}
+	return groups
+}
+
+func validateEnumerationReply(obs *turnObservation, minFamilyGroups int) error {
+	if obs == nil || obs.silentReply || len(obs.dispatches) == 0 {
+		return fmt.Errorf("missing_spoken_reply")
+	}
+	if obs.brainStarted || obs.sawMouthAck || obs.brainEventCount > 0 || obs.summaryEvents > 0 ||
+		obs.sawAckDispatch || obs.sawSummaryDispatch || obs.ackAudioFrames > 0 || obs.summaryAudioFrames > 0 {
+		return fmt.Errorf("unexpected_delegation_in_enumeration_reply")
+	}
+	if obs.replyEvents != 1 || obs.duplicatePhaseEvents > 0 || obs.cueOrderViolations > 0 {
+		return fmt.Errorf("duplicate_or_misordered_enumeration_reply:replies=%d:dup=%d", obs.replyEvents, obs.duplicatePhaseEvents)
+	}
+	if !obs.sawMouthReply || !obs.sawReplyDispatch || obs.replyCompletedCues == 0 || obs.replyAudioFrames == 0 ||
+		!textCoverageComplete(obs.replyText, obs.replyDispatched) {
+		return fmt.Errorf("incomplete_enumeration_spoken_reply")
+	}
+	if minFamilyGroups > 0 && familyContextGroups(obs.replyText) < minFamilyGroups {
+		return fmt.Errorf("enumeration_reply_missing_family_context:groups=%d:want=%d", familyContextGroups(obs.replyText), minFamilyGroups)
+	}
+	return nil
+}
+
 // runMultiPauseEnumerationProbe verifies that the live server does NOT prematurely endpoint or
 // interrupt during natural 650-850 ms mid-list thinking pauses (4-person family age enumeration)
-// nor reply prematurely to incomplete spoken clauses, and emits one coherent response ONLY after
-// final completion.
+// nor reply prematurely to incomplete spoken clauses, requires R9/R11 epoch advances and
+// incomplete_clause_hold events for all 3 incomplete clauses, and emits strictly ONE completed
+// non-delegated spoken response reflecting the family enumeration context ONLY after completion.
 func runMultiPauseEnumerationProbe(
 	ctx context.Context,
 	client *StudioClient,
@@ -2941,24 +3272,31 @@ func runMultiPauseEnumerationProbe(
 	ct *continuityTracker,
 	log io.Writer,
 ) error {
-	_ = client.SetInstructions("You are Alex, a warm, concise PT-BR voice assistant. Acknowledge the caller's family details briefly in one clear spoken sentence without delegating.", nil)
+	_ = client.SetInstructions("You are Alex, a warm, concise PT-BR voice assistant. In one brief spoken sentence without delegating, confirm all details of the caller's family: their age, their spouse's age, their children, and Recife.", nil)
 
 	segs, err := loadEnumerationSegments(ctx, client, cfg, ct)
 	if err != nil {
 		return err
 	}
 
-	// Build hop-aligned audio sequence with exact 750ms, 800ms, 750ms mid-list silence pauses.
+	// Build hop-aligned audio sequence with exact 750ms, 800ms, 750ms mid-list silence pauses
+	// and record the exact bounds of all 4 voiced segments.
 	pauseMsList := []int{750, 800, 750}
 	var (
 		streamPCM  []int16
 		voicedMask []bool
+		segSpans   []enumSegmentSpan
 		voicedHops int
 	)
 	if len(segs) == 1 {
-		// Single pre-recorded multi-pause clip: stream as-is and mark voiced hops.
+		// Single pre-recorded multi-pause clip: verify 4 voiced segments separated by 3 gaps >= 600ms.
 		aligned := (len(segs[0]) / HopSamples) * HopSamples
 		streamPCM = segs[0][:aligned]
+		spans, _, aErr := analyzeEnumerationClipSegments(streamPCM, HopSamples, 150.0, 600)
+		if aErr != nil {
+			return aErr
+		}
+		segSpans = spans
 		nHops := aligned / HopSamples
 		voicedMask = make([]bool, nHops)
 		for h := 0; h < nHops; h++ {
@@ -2968,11 +3306,16 @@ func runMultiPauseEnumerationProbe(
 			}
 		}
 	} else {
+		if len(segs) != 4 {
+			return fmt.Errorf("enumeration_requires_4_segments:got=%d", len(segs))
+		}
 		for idx, seg := range segs {
 			aligned := (len(seg) / HopSamples) * HopSamples
 			if aligned < HopSamples*4 {
 				return fmt.Errorf("enumeration_segment_%d_too_short", idx+1)
 			}
+			startHop := len(voicedMask)
+			segVoiced := 0
 			for h := 0; h < aligned/HopSamples; h++ {
 				hop := seg[h*HopSamples : (h+1)*HopSamples]
 				streamPCM = append(streamPCM, hop...)
@@ -2980,8 +3323,17 @@ func runMultiPauseEnumerationProbe(
 				voicedMask = append(voicedMask, v)
 				if v {
 					voicedHops++
+					segVoiced++
 				}
 			}
+			endHop := len(voicedMask)
+			segSpans = append(segSpans, enumSegmentSpan{
+				startHop:    startHop,
+				endHop:      endHop,
+				voicedHops:  segVoiced,
+				startSample: uint64(startHop * HopSamples),
+				endSample:   uint64(endHop * HopSamples),
+			})
 			if idx < len(segs)-1 {
 				gapMs := pauseMsList[idx%len(pauseMsList)]
 				gapHops := (gapMs * SampleRateHz) / (1000 * HopSamples) // 45, 48, 45 hops (750, 800, 750 ms)
@@ -2990,7 +3342,7 @@ func runMultiPauseEnumerationProbe(
 			}
 		}
 	}
-	if voicedHops < 8 {
+	if voicedHops < 16 || len(segSpans) != 4 {
 		return fmt.Errorf("enumeration_probe_unvoiced")
 	}
 
@@ -3031,33 +3383,14 @@ func runMultiPauseEnumerationProbe(
 		}
 	}
 
-	// Send 69 trailing silent hops (~1150 ms > R7 900 ms hang) so server VAD endpoints ONCE at the end.
-	zeros := make([]int16, HopSamples)
-	for h := 0; h < 69; h++ {
-		<-ticker.C
-		if err := client.SendAudioFrame(offset, zeros, false, false); err != nil {
-			return fmt.Errorf("enumeration_send_silence_failed")
-		}
-		offset += HopSamples
-	}
-
-	// Wait for the single post-completion input_transcript.added (rejecting any unprompted speech).
-	tCtx, cancel := context.WithTimeout(ctx, cfg.TurnTimeout)
-	defer cancel()
+	// Send 69 trailing silent hops (~1150 ms > R9 900 ms hang) so server VAD endpoints ONCE at the end.
+	// Drain events concurrently to capture the single final candidate and reject unprompted speech or extra fragments.
 	var (
 		candID    string
 		candText  string
 		candEpoch uint64
 	)
-	minExpectedSpan := uint64(voicedHops * HopSamples / 2)
-	if minFloor := uint64(8 * HopSamples); minExpectedSpan < minFloor {
-		minExpectedSpan = minFloor
-	}
-	for candID == "" {
-		ev, rErr := client.ReadEvent(tCtx)
-		if rErr != nil {
-			return fmt.Errorf("enumeration_missing_transcript:%s", classifyReadErr(rErr))
-		}
+	handlePostAudioEvent := func(ev *WireEvent) error {
 		ct.recordEvent(ev)
 		switch ev.Type {
 		case "error":
@@ -3068,84 +3401,190 @@ func runMultiPauseEnumerationProbe(
 			ct.midListPrematureInterruptions++
 			return fmt.Errorf("enumeration_unprompted_speech:%s", sanitizeErrorCode(ev.Type))
 		case "input_transcript.added":
-			ep, okEp := ev.Uint64Field("epoch")
-			if !okEp || ep != expectedEpoch {
-				return fmt.Errorf("enumeration_mismatched_transcript_epoch")
+			if candID != "" {
+				ct.midListPrematureInterruptions++
+				return fmt.Errorf("enumeration_extra_transcript_fragment")
 			}
-			sStart, okS := ev.Uint64Field("s_start")
-			sEnd, okE := ev.Uint64Field("s_end")
-			cid := strings.TrimSpace(ev.StringField("candidate_id"))
-			txt := strings.TrimSpace(ev.StringField("text"))
-			var voicedOverlap uint64
-			if okS && okE && sEnd > sStart && sEnd <= offset {
-				for h, voiced := range voicedMask {
-					if !voiced {
-						continue
-					}
-					hStart, hEnd := uint64(h*HopSamples), uint64((h+1)*HopSamples)
-					if lo, hi := max(sStart, hStart), min(sEnd, hEnd); hi > lo {
-						voicedOverlap += hi - lo
-					}
-				}
-			}
-			if cid == "" || txt == "" || !okS || !okE || sEnd <= sStart || sEnd > offset || voicedOverlap < minExpectedSpan {
-				return fmt.Errorf("enumeration_invalid_transcript_candidate")
+			cid, txt, ep, vErr := validateEnumerationCandidateEvent(ev, expectedEpoch, offset, voicedMask, segSpans)
+			if vErr != nil {
+				ct.midListPrematureInterruptions++
+				return vErr
 			}
 			candID, candText, candEpoch = cid, txt, ep
 		}
+		return nil
 	}
 
-	// Submit the completed enumeration candidate and require ONE coherent spoken response.
+	zeros := make([]int16, HopSamples)
+	for h := 0; h < 69; h++ {
+		<-ticker.C
+		if err := client.SendAudioFrame(offset, zeros, false, false); err != nil {
+			return fmt.Errorf("enumeration_send_silence_failed")
+		}
+		offset += HopSamples
+		for {
+			ev, rErr, ok := client.TryReadEvent()
+			if !ok {
+				break
+			}
+			if rErr != nil {
+				return fmt.Errorf("enumeration_read_error:%s", classifyReadErr(rErr))
+			}
+			if hErr := handlePostAudioEvent(ev); hErr != nil {
+				return hErr
+			}
+		}
+	}
+
+	// Wait for the single post-completion input_transcript.added spanning segments 1..4.
+	tCtx, cancel := context.WithTimeout(ctx, cfg.TurnTimeout)
+	defer cancel()
+	for candID == "" {
+		ev, rErr := client.ReadEvent(tCtx)
+		if rErr != nil {
+			return fmt.Errorf("enumeration_missing_transcript:%s", classifyReadErr(rErr))
+		}
+		if hErr := handlePostAudioEvent(ev); hErr != nil {
+			return hErr
+		}
+	}
+
+	// Brief settle window after the first candidate to catch and reject extra split fragments.
+	fragGrace := cfg.TurnSettleGrace * 2
+	if fragGrace < 40*time.Millisecond {
+		fragGrace = 40 * time.Millisecond
+	}
+	fragCtx, fragCancel := context.WithTimeout(tCtx, fragGrace)
+	for {
+		ev, rErr := client.ReadEvent(fragCtx)
+		if rErr != nil {
+			if isGraceTimeout(fragCtx, tCtx, rErr) {
+				break
+			}
+			fragCancel()
+			return fmt.Errorf("enumeration_frag_settle_read:%s", classifyReadErr(rErr))
+		}
+		if hErr := handlePostAudioEvent(ev); hErr != nil {
+			fragCancel()
+			return hErr
+		}
+	}
+	fragCancel()
+
+	// Submit the completed enumeration candidate and require strictly ONE completed, non-delegated spoken response.
 	obs, err := runCandidateUtteranceTurn(ctx, client, candID, candText, candEpoch, cfg.TurnTimeout, cfg.TurnSettleGrace, ct)
 	if err != nil {
 		return fmt.Errorf("enumeration_reply_failed:%s", SanitizeReceiptText(err.Error()))
 	}
-	if obs.silentReply || len(obs.dispatches) == 0 || (obs.replyAudioFrames == 0 && obs.summaryAudioFrames == 0) {
-		return fmt.Errorf("enumeration_missing_spoken_reply")
+	if obs.transcriptCandidates > 0 {
+		ct.midListPrematureInterruptions++
+		return fmt.Errorf("enumeration_extra_transcript_fragment_during_reply")
+	}
+	part1FamilyGroups := 2
+	if strings.TrimSpace(cfg.EnumerationClip) != "" {
+		part1FamilyGroups = 0
+	}
+	if rErr := validateEnumerationReply(obs, part1FamilyGroups); rErr != nil {
+		return fmt.Errorf("enumeration_audio_reply:%s", SanitizeReceiptText(rErr.Error()))
 	}
 
 	// Part 2: Semantic incomplete-clause hold check across the 4-person family age clauses.
-	// Clauses 1..3 are incomplete and MUST NOT trigger turn.start, tts_dispatch, or mouth reply.
+	// Clauses 1..3 are incomplete and MUST each advance epoch (output_audio.cleared) and emit
+	// voice.mouth.silence(reason="incomplete_clause_hold") with ZERO speech or delegation.
 	holdGrace := cfg.TurnSettleGrace * 2
 	if holdGrace < 40*time.Millisecond {
 		holdGrace = 40 * time.Millisecond
 	}
+	if holdGrace > 400*time.Millisecond {
+		holdGrace = 400 * time.Millisecond
+	}
+	holdEventTimeout := min(cfg.TurnTimeout, 5*time.Second)
 	for i := 0; i < len(gv4EnumerationTextClauses)-1; i++ {
 		uttID := fmt.Sprintf("gv4-enum-clause-%d", i+1)
+		prevEp := client.Epoch()
 		if err := client.SendUtterance(uttID, gv4EnumerationTextClauses[i]); err != nil {
 			return fmt.Errorf("enumeration_send_clause_%d_failed", i+1)
 		}
-		waitCtx, waitCancel := context.WithTimeout(ctx, holdGrace)
-		for {
-			ev, rErr := client.ReadEvent(waitCtx)
+		var (
+			sawClear bool
+			sawHold  bool
+			holdEp   uint64
+		)
+		evCtx, evCancel := context.WithTimeout(ctx, holdEventTimeout)
+		for !(sawClear && sawHold) {
+			ev, rErr := client.ReadEvent(evCtx)
 			if rErr != nil {
-				if isGraceTimeout(waitCtx, ctx, rErr) {
-					break
+				evCancel()
+				if isGraceTimeout(evCtx, ctx, rErr) {
+					return fmt.Errorf("enumeration_clause_%d_missing_hold_event:clear=%v:hold=%v", i+1, sawClear, sawHold)
 				}
-				waitCancel()
 				return fmt.Errorf("enumeration_clause_%d_read:%s", i+1, classifyReadErr(rErr))
 			}
 			ct.recordEvent(ev)
 			switch ev.Type {
 			case "error":
-				waitCancel()
+				evCancel()
 				return fmt.Errorf("enumeration_clause_%d_error:%s", i+1, sanitizeErrorCode(ev.StringField("code")))
-			case "turn.start", "voice.tap.tts_dispatch", "voice.mouth.reply", "voice.mouth.ack", "output_audio.delta":
-				waitCancel()
+			case "output_audio.cleared":
+				ep, okEp := ev.Uint64Field("epoch")
+				if !okEp || ep <= prevEp {
+					evCancel()
+					return fmt.Errorf("enumeration_clause_%d_clear_epoch_not_advanced", i+1)
+				}
+				sawClear = true
+				holdEp = ep
+			case "voice.mouth.silence":
+				ep, okEp := ev.Uint64Field("epoch")
+				reason := strings.TrimSpace(ev.StringField("reason"))
+				if !okEp || ep <= prevEp || (sawClear && ep != holdEp) || reason != "incomplete_clause_hold" {
+					evCancel()
+					return fmt.Errorf("enumeration_clause_%d_invalid_hold_silence:reason=%s", i+1, sanitizeErrorCode(reason))
+				}
+				sawHold = true
+				if !sawClear {
+					holdEp = ep
+				}
+			case "turn.start", "voice.tap.tts_dispatch", "voice.mouth.reply", "voice.mouth.ack", "output_audio.delta", "brain.started":
+				evCancel()
 				ct.midListPrematureInterruptions++
 				return fmt.Errorf("mid_list_incomplete_clause_interrupted:%d:%s", i+1, sanitizeErrorCode(ev.Type))
 			}
 		}
-		waitCancel()
+		evCancel()
+
+		// Confirm quiet hold window after incomplete_clause_hold with zero premature speech or delegation.
+		quietCtx, quietCancel := context.WithTimeout(ctx, holdGrace)
+		for {
+			ev, rErr := client.ReadEvent(quietCtx)
+			if rErr != nil {
+				if isGraceTimeout(quietCtx, ctx, rErr) {
+					break
+				}
+				quietCancel()
+				return fmt.Errorf("enumeration_clause_%d_quiet_read:%s", i+1, classifyReadErr(rErr))
+			}
+			ct.recordEvent(ev)
+			switch ev.Type {
+			case "error":
+				quietCancel()
+				return fmt.Errorf("enumeration_clause_%d_error:%s", i+1, sanitizeErrorCode(ev.StringField("code")))
+			case "turn.start", "voice.tap.tts_dispatch", "voice.mouth.reply", "voice.mouth.ack", "output_audio.delta", "brain.started":
+				quietCancel()
+				ct.midListPrematureInterruptions++
+				return fmt.Errorf("mid_list_incomplete_clause_interrupted:%d:%s", i+1, sanitizeErrorCode(ev.Type))
+			}
+		}
+		quietCancel()
 	}
 
-	// Final completing clause MUST now produce ONE coherent spoken reply.
+	// Final completing clause MUST now produce strictly ONE completed, non-delegated spoken reply
+	// reflecting the entire 4-person family enumeration context.
 	finalObs, err := runSingleUtteranceTurn(ctx, client, "gv4-enum-clause-final", gv4EnumerationTextClauses[len(gv4EnumerationTextClauses)-1], cfg.TurnTimeout, cfg.TurnSettleGrace, ct)
 	if err != nil {
 		return fmt.Errorf("enumeration_final_clause_failed:%s", SanitizeReceiptText(err.Error()))
 	}
-	if finalObs.silentReply || len(finalObs.dispatches) == 0 || (finalObs.replyAudioFrames == 0 && finalObs.summaryAudioFrames == 0) {
-		return fmt.Errorf("enumeration_final_clause_no_spoken_reply")
+	if rErr := validateEnumerationReply(finalObs, 3); rErr != nil {
+		return fmt.Errorf("enumeration_final_reply:%s", SanitizeReceiptText(rErr.Error()))
 	}
 
 	ct.multiPauseEnumerationVerified = ct.midListPrematureInterruptions == 0
@@ -3226,6 +3665,7 @@ func waitForBargeInClearAndTap(
 	prevEpoch uint64,
 	minCueID uint64,
 	maxCueID uint64,
+	speakState *speakPlaybackState,
 	timeout time.Duration,
 	postClearGrace time.Duration,
 	ct *continuityTracker,
@@ -3250,6 +3690,14 @@ func waitForBargeInClearAndTap(
 			code := sanitizeErrorCode(ev.StringField("code"))
 			if code == "asr_failed" || code == "tts_failed" {
 				return nil, fmt.Errorf("barge_in_server_error:%s", code)
+			}
+		case "voice.tap.tts_dispatch":
+			if speakState != nil && !sawClear {
+				if ep, ok := ev.Uint64Field("epoch"); ok && ep == prevEpoch {
+					if _, obsErr := speakState.observeEvent(ev, nil); obsErr != nil {
+						return nil, obsErr
+					}
+				}
 			}
 		case "output_audio.cleared":
 			ep, ok := ev.Uint64Field("epoch")
@@ -3391,7 +3839,8 @@ func testDelegatedBrainBargeInSurvival(
 		sawAck                bool
 		ackCueID              uint64
 		ackEpoch              uint64
-		ackVoicedHops         int
+		ackVoicedRun          int
+		ackMaxVoicedRun       int
 		ackStreamDone         bool
 		sentBargeIn           bool
 		sentDetMs             int64
@@ -3445,24 +3894,31 @@ func testDelegatedBrainBargeInSurvival(
 	}
 
 	for {
-		if !sentBargeIn && sawAck && jobID != "" && ackCueID > 0 && ackVoicedHops >= 3 && sink.PlayedVoiced() {
+		if !sentBargeIn && sawAck && jobID != "" && ackCueID > 0 && ackMaxVoicedRun >= 3 && sink.PlayedVoiced() {
 			if err := triggerAckBargeIn(); err != nil {
 				return false, err
 			}
 			continue
 		}
 		if !sentBargeIn && ackStreamDone {
-			if ackVoicedHops < 3 {
+			if ackMaxVoicedRun < 3 {
 				return false, fmt.Errorf("brain_survive_ack_finished_without_voiced_playout")
 			}
-			// All ack frames arrived faster than real time; wait for sustained voiced playout on sink.
+			// All ack frames arrived faster than real time; wait bounded by remaining buffered
+			// audio playout for 3 consecutive full voiced hops with zero underruns.
+			drainWait := time.Duration(sink.BufferedSamples()/HopSamples+4)*hopInterval + 50*time.Millisecond
+			drainTimer := time.NewTimer(drainWait)
 			select {
 			case <-sink.VoicedPlayedCh():
+				drainTimer.Stop()
 				if err := triggerAckBargeIn(); err != nil {
 					return false, err
 				}
 				continue
+			case <-drainTimer.C:
+				return false, fmt.Errorf("brain_survive_ack_finished_without_voiced_playout")
 			case <-tCtx.Done():
+				drainTimer.Stop()
 				return false, fmt.Errorf("brain_survive_ack_no_voiced_playout")
 			}
 		}
@@ -3482,7 +3938,7 @@ func testDelegatedBrainBargeInSurvival(
 				}
 			}
 			readCtx, readCancel = context.WithTimeout(tCtx, grace)
-		} else if !sentBargeIn && ackVoicedHops >= 3 {
+		} else if !sentBargeIn && ackMaxVoicedRun >= 3 {
 			// Wake promptly once sustained voiced playout finishes even if no more server events arrive.
 			playCtx, playCancel := context.WithCancel(tCtx)
 			readCtx, readCancel = playCtx, playCancel
@@ -3500,7 +3956,7 @@ func testDelegatedBrainBargeInSurvival(
 			readCancel()
 		}
 		if err != nil {
-			if !sentBargeIn && ackVoicedHops >= 3 && sink.PlayedVoiced() && tCtx.Err() == nil {
+			if !sentBargeIn && ackMaxVoicedRun >= 3 && sink.PlayedVoiced() && tCtx.Err() == nil {
 				if bErr := triggerAckBargeIn(); bErr != nil {
 					return false, bErr
 				}
@@ -3581,6 +4037,9 @@ func testDelegatedBrainBargeInSurvival(
 			if jobID == "" || evJobID != jobID {
 				return false, fmt.Errorf("brain_survive_ack_job_mismatch")
 			}
+			if sawAck {
+				return false, fmt.Errorf("brain_survive_duplicate_ack")
+			}
 			sawAck = true
 
 		case "brain.done":
@@ -3613,6 +4072,9 @@ func testDelegatedBrainBargeInSurvival(
 			if brainDone {
 				if evJobID != jobID {
 					return false, fmt.Errorf("brain_survive_wrong_summary_job_id")
+				}
+				if summaryReplySeen {
+					return false, fmt.Errorf("brain_survive_duplicate_summary")
 				}
 				summaryReplyText = strings.TrimSpace(ev.StringField("text"))
 				if summaryReplyText == "" {
@@ -3672,8 +4134,16 @@ func testDelegatedBrainBargeInSurvival(
 				sink.Start()
 				for off := 0; off+HopSamples <= len(samples); off += HopSamples {
 					if IsSustainedVoicedHop(samples[off : off+HopSamples]) {
-						ackVoicedHops++
+						ackVoicedRun++
+						if ackVoicedRun > ackMaxVoicedRun {
+							ackMaxVoicedRun = ackVoicedRun
+						}
+					} else {
+						ackVoicedRun = 0
 					}
+				}
+				if len(samples)%HopSamples != 0 {
+					ackVoicedRun = 0
 				}
 			} else if summaryReplySeen {
 				if !sawClearAfterCancel || ep < postCancelEpoch {

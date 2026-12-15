@@ -479,6 +479,7 @@ func gv2EvidenceOK(g GV2SuiteResult, lat LatencySummary) bool {
 	maxCellMax := 0.0
 	minCellP50 := math.Inf(1)
 	maxCellP50 := 0.0
+	minCellP95 := math.Inf(1)
 	maxCellP95 := 0.0
 	for _, spec := range requiredGV2CellSpecs {
 		c, ok := g.NearEndCells[spec.key]
@@ -516,6 +517,9 @@ func gv2EvidenceOK(g GV2SuiteResult, lat LatencySummary) bool {
 		if c.P50StopMs > maxCellP50 {
 			maxCellP50 = c.P50StopMs
 		}
+		if c.P95StopMs < minCellP95 {
+			minCellP95 = c.P95StopMs
+		}
 		if c.P95StopMs > maxCellP95 {
 			maxCellP95 = c.P95StopMs
 		}
@@ -534,7 +538,7 @@ func gv2EvidenceOK(g GV2SuiteResult, lat LatencySummary) bool {
 	if h.P50Ms < minCellP50-0.01 || h.P50Ms > maxCellP50+0.01 {
 		return false
 	}
-	if h.P95Ms > maxCellP95+0.01 {
+	if h.P95Ms < minCellP95-0.01 || h.P95Ms > maxCellP95+0.01 {
 		return false
 	}
 	if totalMisses == 0 && h.MaxMs >= MaxBargeInStopMs {
@@ -546,7 +550,9 @@ func gv2EvidenceOK(g GV2SuiteResult, lat LatencySummary) bool {
 	return true
 }
 
-func gv3EvidenceOK(g GV3SuiteResult, lat LatencySummary) bool {
+func gv3EvidenceOK(r *Receipt) bool {
+	g := r.Suites.GV3
+	lat := r.LatencyMs
 	if !g.Executed || g.SmallTalkTurns < 6 || g.SmallTalkBrainCalls != 0 || g.SmallTalkWorkspaceTools != 0 ||
 		g.SmallTalkWarmP95TTFAMs <= 0 || g.SmallTalkWarmP95TTFAMs > MaxMouthTTFAMs ||
 		g.DeepToolTurns < 2 || g.DeepToolBrainAdmittedCount != g.DeepToolTurns ||
@@ -560,6 +566,12 @@ func gv3EvidenceOK(g GV3SuiteResult, lat LatencySummary) bool {
 	if !histogramValid(ttfa) || ttfa.Count < g.SmallTalkTurns+g.DeepToolTurns ||
 		ttfa.MinMs <= 0 || ttfa.MinMs > g.SmallTalkWarmP95TTFAMs+0.01 || ttfa.MinMs > g.DeepToolAckMaxTTFAMs+0.01 ||
 		ttfa.MaxMs < g.SmallTalkWarmP95TTFAMs-0.01 || ttfa.MaxMs < g.DeepToolAckMaxTTFAMs-0.01 {
+		return false
+	}
+	if r.Suites.GV4.TTSDispatchCount > 0 && ttfa.Count > r.Suites.GV4.TTSDispatchCount {
+		return false
+	}
+	if r.Suites.GV1.Executed && ttfa.Count > r.Suites.GV1.TTSDispatchesInspected+g.SmallTalkTurns+g.DeepToolTurns {
 		return false
 	}
 	if ttfa.Count == g.SmallTalkTurns+g.DeepToolTurns {
@@ -584,15 +596,29 @@ func gv4EvidenceOK(r *Receipt) bool {
 		len(g.Failures) > 0 {
 		return false
 	}
-	// Cross-suite reconciliation: total tracked dispatches must cover all suites' observed dispatches.
+	// Cross-suite reconciliation: total tracked dispatches must cover all mandatory G-V1/G-V2/G-V3/G-V4 cues.
 	minDispatches := r.Suites.GV1.TTSDispatchesInspected
 	if r.Suites.GV2.Passed {
-		minDispatches += r.Suites.GV2.EchoOnlyTotal
+		nearEndTotal := 0
+		for _, c := range r.Suites.GV2.NearEndCells {
+			nearEndTotal += c.Total
+		}
+		// Mandatory G-V2 cues: positive mic probe (1) + echo trials + near-end trials + delegated brain survival (ack+summary=2).
+		minDispatches += r.Suites.GV2.EchoOnlyTotal + nearEndTotal + 3
 	}
 	if r.Suites.GV3.Passed {
-		minDispatches += r.Suites.GV3.SmallTalkTurns + r.Suites.GV3.DeepToolTurns*2
+		// Mandatory G-V3 cues: small-talk + deep-tool (ack+summary each) + supersession reply (1).
+		minDispatches += r.Suites.GV3.SmallTalkTurns + r.Suites.GV3.DeepToolTurns*2 + 1
 	}
-	return g.TTSDispatchCount >= minDispatches
+	// Mandatory G-V4 cues: post-mute mic recovery (1) + enumeration audio reply (1) + enumeration text reply (1).
+	minDispatches += 3
+	if g.TTSDispatchCount < minDispatches {
+		return false
+	}
+	if r.LatencyMs.MouthTTFAMs.Count > g.TTSDispatchCount {
+		return false
+	}
+	return true
 }
 
 func sanitizeEndpointField(raw string, schemes ...string) string {
@@ -711,7 +737,7 @@ func SignReceiptWithKey(r *Receipt, hmacKey []byte) ([]byte, error) {
 	}{
 		{&r.Suites.GV1.Passed, gv1EvidenceOK(r.Suites.GV1), "gv1_evidence_insufficient"},
 		{&r.Suites.GV2.Passed, gv2EvidenceOK(r.Suites.GV2, r.LatencyMs), "gv2_evidence_insufficient"},
-		{&r.Suites.GV3.Passed, gv3EvidenceOK(r.Suites.GV3, r.LatencyMs), "gv3_evidence_insufficient"},
+		{&r.Suites.GV3.Passed, gv3EvidenceOK(r), "gv3_evidence_insufficient"},
 		{&r.Suites.GV4.Passed, gv4EvidenceOK(r), "gv4_evidence_insufficient"},
 	} {
 		if *chk.passed && !chk.ok {
@@ -771,12 +797,45 @@ func VerifyReceipt(raw []byte) error {
 	return VerifyReceiptWithKey(raw, nil)
 }
 
+func requireExplicitReceiptFields(raw []byte) error {
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &top); err != nil {
+		return fmt.Errorf("invalid receipt json object: %w", err)
+	}
+	suitesRaw, ok := top["suites"]
+	if !ok {
+		return fmt.Errorf("missing required field suites")
+	}
+	var suites map[string]json.RawMessage
+	if err := json.Unmarshal(suitesRaw, &suites); err != nil {
+		return fmt.Errorf("invalid suites object: %w", err)
+	}
+	gv4Raw, ok := suites["g_v4"]
+	if !ok {
+		return fmt.Errorf("missing required field suites.g_v4")
+	}
+	var gv4 map[string]json.RawMessage
+	if err := json.Unmarshal(gv4Raw, &gv4); err != nil {
+		return fmt.Errorf("invalid suites.g_v4 object: %w", err)
+	}
+	if _, ok := gv4["mid_list_premature_interruptions"]; !ok {
+		return fmt.Errorf("missing required field suites.g_v4.mid_list_premature_interruptions")
+	}
+	if _, ok := gv4["multi_pause_enumeration_verified"]; !ok {
+		return fmt.Errorf("missing required field suites.g_v4.multi_pause_enumeration_verified")
+	}
+	return nil
+}
+
 // VerifyReceiptWithKey performs strict schema + duplicate-key + canonical digest verification,
 // enforces measurement-derived suite pass evidence, and authenticates `receipt_hmac_sha256`
 // (strictly required for `overall_pass=true` receipts).
 func VerifyReceiptWithKey(raw []byte, hmacKey []byte) error {
 	if err := rejectDuplicateJSONKeys(raw); err != nil {
 		return fmt.Errorf("invalid receipt json: %w", err)
+	}
+	if err := requireExplicitReceiptFields(raw); err != nil {
+		return err
 	}
 	var r Receipt
 	dec := json.NewDecoder(bytes.NewReader(raw))
@@ -826,7 +885,7 @@ func VerifyReceiptWithKey(raw []byte, hmacKey []byte) error {
 
 	// Verify any suite claiming passed=true is backed by actual recorded measurements.
 	if (r.Suites.GV1.Passed && !gv1EvidenceOK(r.Suites.GV1)) || (r.Suites.GV2.Passed && !gv2EvidenceOK(r.Suites.GV2, r.LatencyMs)) ||
-		(r.Suites.GV3.Passed && !gv3EvidenceOK(r.Suites.GV3, r.LatencyMs)) || (r.Suites.GV4.Passed && !gv4EvidenceOK(&r)) {
+		(r.Suites.GV3.Passed && !gv3EvidenceOK(&r)) || (r.Suites.GV4.Passed && !gv4EvidenceOK(&r)) {
 		return fmt.Errorf("suite_passed_without_evidence")
 	}
 

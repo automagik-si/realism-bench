@@ -341,10 +341,10 @@ func FindActiveVoiceOffset(samples []int16, minHops, hopSamples int, minRMS floa
 
 // FindActiveVoiceWindow locates the earliest hop-aligned sample offset for a window of
 // (prefixHops + overlapHops) hops in real natural speech (which may contain leading silence
-// and brief 16.67 ms inter-word micro-pauses). It prefers a strictly uninterrupted voiced run
-// via FindActiveVoiceOffset, and otherwise selects the earliest window that starts on an actively
-// voiced hop, starts its overlap sub-window on an actively voiced hop with voiced onset energy,
-// and sustains window RMS >= windowMinRMS across both prefix and overlap sub-windows.
+// and brief 16-33 ms consonant/plosive micro-pauses). It prefers a strictly uninterrupted voiced run
+// via FindActiveVoiceOffset, then checks strict sub-window onset/energy, and finally allows strong
+// natural speech windows where >= 75% of hops are actively voiced (RMS >= 150) and overall window
+// RMS is strong speech (>= max(windowMinRMS, 400)) — never accepting silent or sparse windows.
 // Returns -1 if no valid non-silent voiced window exists.
 func FindActiveVoiceWindow(samples []int16, prefixHops, overlapHops, hopSamples int, windowMinRMS, hopMinRMS float64) int {
 	totalHops := prefixHops + overlapHops
@@ -405,6 +405,74 @@ func FindActiveVoiceWindow(samples []int16, prefixHops, overlapHops, hopSamples 
 			}
 		}
 		return startHop * hopSamples
+	}
+
+	// Pass 3: Natural speech with brief 16-33 ms consonant/plosive dips inside sentences.
+	// Strictly require window start on an actively voiced hop, >= 75% actively voiced hops,
+	// and strong overall window RMS (>= 400 for raw speech, >= windowMinRMS for echo-scaled clips)
+	// plus non-silent prefix/overlap sub-windows so MixAtSNRExact and VerifyExercisedMixSNR always hold.
+	strongWinMin := windowMinRMS
+	activeHopMin := hopMinRMS
+	if windowMinRMS >= 300.0 {
+		if strongWinMin < 400.0 {
+			strongWinMin = 400.0
+		}
+		if activeHopMin < 150.0 {
+			activeHopMin = 150.0
+		}
+	}
+	for startHop := 0; startHop+totalHops <= nHops; startHop++ {
+		if hopRMS[startHop] < activeHopMin {
+			continue
+		}
+		winStart := startHop * hopSamples
+		winEnd := (startHop + totalHops) * hopSamples
+		if ComputeRMS(samples[winStart:winEnd]) < strongWinMin {
+			continue
+		}
+		totalVoiced := 0
+		for h := startHop; h < startHop+totalHops; h++ {
+			if hopRMS[h] >= activeHopMin {
+				totalVoiced++
+			}
+		}
+		if totalVoiced*4 < totalHops*3 {
+			continue
+		}
+		ovStartHop := startHop + prefixHops
+		if prefixHops > 0 {
+			if ComputeRMS(samples[winStart:ovStartHop*hopSamples]) < windowMinRMS {
+				continue
+			}
+			prefixVoiced := 0
+			for h := startHop; h < ovStartHop; h++ {
+				if hopRMS[h] >= activeHopMin {
+					prefixVoiced++
+				}
+			}
+			if prefixVoiced*10 < prefixHops*6 {
+				continue
+			}
+		}
+		if overlapHops > 0 {
+			ovEndHop := startHop + totalHops
+			if ComputeRMS(samples[ovStartHop*hopSamples:ovEndHop*hopSamples]) < windowMinRMS {
+				continue
+			}
+			if onsetCheckHops > 0 && ComputeRMS(samples[ovStartHop*hopSamples:(ovStartHop+onsetCheckHops)*hopSamples]) < math.Max(100.0, windowMinRMS*0.75) {
+				continue
+			}
+			ovVoiced := 0
+			for h := ovStartHop; h < ovEndHop; h++ {
+				if hopRMS[h] >= activeHopMin {
+					ovVoiced++
+				}
+			}
+			if ovVoiced*4 < overlapHops*3 {
+				continue
+			}
+		}
+		return winStart
 	}
 	return -1
 }
@@ -573,11 +641,22 @@ func trimLeadingQuiet(samples []int16, maxSkip int) int {
 }
 
 func waveformsCorrelatedOneWay(a, b []int16, threshold float64) bool {
-	winLen := HopSamples * 4
+	minHops := min(len(a), len(b)) / HopSamples
+	if minHops < 4 {
+		return false
+	}
+	// Use a 200 ms (12-hop) multi-syllable correlation window whenever clips allow so two distinct
+	// same-locale speakers sharing a brief 66 ms steady vowel never false-trigger, while identical,
+	// reused, scaled, shifted, or echo-colored waveforms correlate strongly across all lags.
+	winHops := 12
+	if minHops-1 < winHops {
+		winHops = max(4, minHops-1)
+	}
+	winLen := HopSamples * winHops
 	if len(a) < winLen || len(b) < winLen {
 		return false
 	}
-	startA := max(0, FindActiveVoiceWindow(a, 0, 4, HopSamples, 150.0, 90.0))
+	startA := max(0, FindActiveVoiceWindow(a, 0, winHops, HopSamples, 150.0, 90.0))
 	if skip := trimLeadingQuiet(a[startA:], HopSamples); startA+skip+winLen <= len(a) {
 		startA += skip
 	}
@@ -586,12 +665,12 @@ func waveformsCorrelatedOneWay(a, b []int16, threshold float64) bool {
 	}
 	segA := a[startA : startA+winLen]
 
-	startB := max(0, FindActiveVoiceWindow(b, 0, 4, HopSamples, 150.0, 90.0))
+	startB := max(0, FindActiveVoiceWindow(b, 0, winHops, HopSamples, 150.0, 90.0))
 	loB := max(0, startB-SampleRateHz)
-	hiB := min(len(b), startB+SampleRateHz*3)
+	hiB := min(len(b), startB+SampleRateHz*4)
 	if hiB-loB < winLen {
 		loB = 0
-		hiB = min(len(b), SampleRateHz*3)
+		hiB = min(len(b), SampleRateHz*4)
 	}
 	segB := b[loB:hiB]
 	if len(segB) < winLen {
@@ -599,12 +678,12 @@ func waveformsCorrelatedOneWay(a, b []int16, threshold float64) bool {
 	}
 
 	bestLag, bestC := 0, -1.0
-	for lag := 0; lag+winLen <= len(segB); lag += 6 {
+	for lag := 0; lag+winLen <= len(segB); lag += 4 {
 		if c := normCorr(segA, segB[lag:lag+winLen], 6); c > bestC {
 			bestC, bestLag = c, lag
 		}
 	}
-	for lag := max(0, bestLag-6); lag <= min(len(segB)-winLen, bestLag+6); lag++ {
+	for lag := max(0, bestLag-4); lag <= min(len(segB)-winLen, bestLag+4); lag++ {
 		if normCorr(segA, segB[lag:lag+winLen], 1) >= threshold {
 			return true
 		}
@@ -711,15 +790,9 @@ func (p *LocalPlaybackSink) run() {
 			return
 		case <-ticker.C:
 			p.mu.Lock()
-			var hop []int16
 			if len(p.queue) >= HopSamples {
-				hop = p.queue[:HopSamples]
+				hop := p.queue[:HopSamples]
 				p.queue = p.queue[HopSamples:]
-			} else if len(p.queue) > 0 {
-				hop = p.queue
-				p.queue = nil
-			}
-			if len(hop) > 0 {
 				if IsSustainedVoicedHop(hop) {
 					p.voicedHopsRun++
 					if p.voicedHopsRun >= 3 {
@@ -729,6 +802,10 @@ func (p *LocalPlaybackSink) run() {
 				} else {
 					p.voicedHopsRun = 0
 				}
+			} else {
+				// Empty or partial-hop underrun tick: clear partial tail and reset consecutive voiced streak.
+				p.queue = nil
+				p.voicedHopsRun = 0
 			}
 			p.mu.Unlock()
 		}

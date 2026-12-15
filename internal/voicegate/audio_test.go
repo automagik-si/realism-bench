@@ -608,3 +608,88 @@ func TestMixAtSNRExactNaturalMicroPausesAndStrictRejections(t *testing.T) {
 		t.Fatal("expected VerifyExercisedMixSNR to reject clipped mixed window")
 	}
 }
+
+func TestRound6PartAWindowingCorrelationAndFinding5UnderrunReset(t *testing.T) {
+	// Part A: FindActiveVoiceWindow accepts strong natural speech (>= 75% hops RMS >= 150,
+	// overall RMS >= 400) even with brief 16-33ms consonant dips at overlap onset, while
+	// strictly rejecting sparse/silent windows and preserving +-0.5 dB MixAtSNRExact accuracy.
+	speech := SynthesizeSpeechLikePCM(4242, "pt-BR", 700, SampleRateHz)
+	withDips := append([]int16(nil), speech[:20*HopSamples]...)
+	// Inject 33ms dip right at overlap onset (hops 6..7) and 16.67ms dip at hop 13 (17/20 = 85% voiced >= 75%).
+	for _, dipHop := range []int{6, 7, 13} {
+		for i := dipHop * HopSamples; i < (dipHop+1)*HopSamples; i++ {
+			withDips[i] = 10
+		}
+	}
+	off := FindActiveVoiceWindow(withDips, 6, 10, HopSamples, 400.0, 150.0)
+	if off < 0 {
+		t.Fatal("expected FindActiveVoiceWindow to accept strong natural speech with 16-33ms dips (>=75% voiced, RMS>=400)")
+	}
+	echoDips := SimulateEchoPath(withDips, 48, 0.30)
+	near := SynthesizeSpeechLikePCM(7331, "pt-BR", 500, SampleRateHz)
+	startE := FindActiveVoiceWindow(echoDips, 6, 10, HopSamples, 150.0, 90.0)
+	startN := FindActiveVoiceWindow(near, 0, 10, HopSamples, 150.0, 90.0)
+	if startE < 0 || startN < 0 {
+		t.Fatalf("expected active window on echo with natural dips, got startE=%d startN=%d", startE, startN)
+	}
+	ovE := echoDips[startE+6*HopSamples : startE+16*HopSamples]
+	ovN := near[startN : startN+10*HopSamples]
+	mixed, scaled, err := MixAtSNRExact(ovE, ovN, 0.0, HopSamples)
+	if err != nil {
+		t.Fatalf("MixAtSNRExact failed on natural-dip window: %v", err)
+	}
+	if _, err := VerifyExercisedMixSNR(ovE[:4*HopSamples], scaled[:4*HopSamples], mixed[:4*HopSamples], 0.0, 0.5); err != nil {
+		t.Fatalf("VerifyExercisedMixSNR failed on natural-dip window: %v", err)
+	}
+	// Sparse window (< 75% voiced, only 8/16 hops voiced) MUST still return -1.
+	sparse := make([]int16, 16*HopSamples)
+	for _, vh := range []int{0, 2, 4, 6, 8, 10, 12, 14} {
+		copy(sparse[vh*HopSamples:(vh+1)*HopSamples], speech[vh*HopSamples:(vh+1)*HopSamples])
+	}
+	if got := FindActiveVoiceWindow(sparse, 6, 10, HopSamples, 400.0, 150.0); got >= 0 {
+		t.Fatalf("expected FindActiveVoiceWindow to reject sparse 50%% voiced window, got %d", got)
+	}
+
+	// Part A: WaveformsCorrelated(..., 0.72) catches identical/scaled/offset/echo copies
+	// while NOT falsely rejecting two distinct PT-BR speakers with similar pitch sharing a brief 50ms vowel.
+	spkA := SynthesizeSpeechLikePCM(1101, "pt-BR", 800, SampleRateHz)
+	spkB := SynthesizeSpeechLikePCM(2202, "pt-BR", 800, SampleRateHz)
+	// Inject a shared 50ms vowel segment (3 hops) into spkB to mimic two PT-BR voices hitting the same vowel.
+	copy(spkB[8*HopSamples:11*HopSamples], spkA[4*HopSamples:7*HopSamples])
+	if WaveformsCorrelated(spkA, spkB, 0.72) {
+		t.Fatal("distinct PT-BR speakers sharing only a brief 50ms vowel must not fail WaveformsCorrelated at 0.72")
+	}
+	scaledCopy := make([]int16, len(spkA))
+	for i, s := range spkA {
+		scaledCopy[i] = int16(float64(s) * 0.25)
+	}
+	if !WaveformsCorrelated(spkA, append(make([]int16, 600), scaledCopy...), 0.72) {
+		t.Fatal("expected WaveformsCorrelated(0.72) to catch scaled+shifted copy")
+	}
+	if !WaveformsCorrelated(spkA, SimulateEchoPath(spkA, 72, 0.30), 0.72) {
+		t.Fatal("expected WaveformsCorrelated(0.72) to catch echo-filtered copy")
+	}
+
+	// Astra R5 Finding #5 (#3 sustained playout): 3 isolated voiced hops arriving separated by
+	// underrun playback ticks with queued silence after the 3rd MUST NOT unlock PlayedVoiced()!
+	voicedHop := speech[4*HopSamples : 5*HopSamples]
+	if !IsSustainedVoicedHop(voicedHop) {
+		t.Fatal("test fixture hop should be sustained voiced")
+	}
+	underrunSink := NewLocalPlaybackSink(2 * time.Millisecond)
+	underrunSink.Start()
+	for i := 0; i < 3; i++ {
+		underrunSink.Enqueue(voicedHop)
+		if i < 2 {
+			// Let sink consume the hop and hit empty underrun ticks before next hop arrives.
+			time.Sleep(15 * time.Millisecond)
+		} else {
+			underrunSink.Enqueue(make([]int16, 6*HopSamples))
+			time.Sleep(25 * time.Millisecond)
+		}
+	}
+	underrunSink.Stop()
+	if underrunSink.PlayedVoiced() {
+		t.Fatal("isolated voiced hops separated by underrun ticks must NOT unlock PlayedVoiced()")
+	}
+}
