@@ -100,8 +100,10 @@ To keep the diff strictly mechanical, auditable, and zero-risk:
 Following Realism Bench Lead operating rules (no self-coding; independent cross-family audit before merge; no public push without owner approval):
 
 1. **Owner Sign-Off:** Felipe selects Option A (recommended), B, or C and approves this RFC (`go`).
-2. **Delegated Implementation:** Spawn a scoped implementation worker on a dedicated branch (`chore/go-module-realism-bench` from `dev`) to perform the mechanical rewrite in `go.mod` and the 51 `.go` files.
-   - *Operational note:* The new `realism-bench` Herdr Space currently has no registered bot in `.herdr/bots.json` (`am whois t9v0` -> unassigned). Before launching `am worker`, attach/register the Realism Bench Lead seat in this Space (or follow owner direction for worker launch).
+2. **Delegated Implementation:** Spawn a scoped implementation worker on **Claude Opus 5.6 `high`** (per owner directive 2026-12-21: offload work immediately to Opus 5.6 `high`) on a dedicated branch (`chore/go-module-realism-bench` from `dev`) to perform the mechanical rewrite in `go.mod` and the 51 `.go` files.
+   - *Operational notes:*
+     - The new `realism-bench` Herdr Space currently has no registered bot in `.herdr/bots.json` (`am whois t9v0` -> unassigned). Before launching `am worker`, attach/register the Realism Bench Lead seat in this Space (or follow owner direction for worker launch).
+     - `am models --agent claude` on `hx470` currently lists `opus` / `claude-opus-5-5`; verify `claude-opus-5-6` vs `opus` alias resolution before dispatch.
 3. **Mandatory Verification Gates (Go `1.26.9`):**
    - `rg -n 'automagik\.si/lmark'` returns **0 matches** across the repository (excluding historical prose inside this RFC).
    - `git diff go.sum` is **empty**; `git diff go.mod` changes **only line 1** (`module ...`).
@@ -111,9 +113,9 @@ Following Realism Bench Lead operating rules (no self-coding; independent cross-
    - Full cross-compilation parity matrix (matching `scripts/build-npm.sh`) succeeds with `CGO_ENABLED=0` for all 3 binaries (`./cmd/realism-bench`, `./cmd/lmark`, `./cmd/voice-gate`) across:
      - `linux/amd64`, `linux/arm64`, `darwin/arm64`, `darwin/amd64` (12 builds total).
    - Smoke check built `./bin/realism-bench --version` and `./bin/voice-gate --help`.
-4. **Independent Cross-Family Review:**
-   - Independent reviewer from a distinct model family (`codex / gpt-6.3-astra` `--tier standard` after weekly quota reset at `2026-12-21 19:03 BRT`, or `claude / claude-opus-5-5` if executing earlier; never pairing `gemini-4-neon` implementer with `gpt-6.2-sol`).
-   - Reviewer verifies diff minimality (strictly mechanical import rewrite, zero logic drift, zero `go.sum` drift) and issues `# SHIP`.
+4. **Independent Cross-Family & Mandatory Sandbagging Review:**
+   - **Always use Gemini 4 Neon (`gemini-4-neon`) as the mandatory cross-family sandbagging reviewer** (per owner directive 2026-12-21: Opus 5.6 `high` implementer paired with Neon sandbagging reviewer; optionally add `codex / gpt-6.3-astra` `--tier standard` if double-review is requested).
+   - Reviewer verifies diff minimality (strictly mechanical import rewrite, zero logic drift, zero `go.sum` drift, zero skipped/weakened tests or hidden downgrades) and issues `# SHIP`.
 5. **Merge, Rebuild & Rollout:**
    - Merge cleanly onto `dev`, re-run `go test -count=1 ./...` and `go vet ./...` on `dev`.
    - Rebuild local `/home/namastex/workspace/repos/realism-bench/bin/{realism-bench,voice-gate}` and sync `~/.local/bin/` & `~/.realism-bench/bin/` with verified SHA-256 checksums.
