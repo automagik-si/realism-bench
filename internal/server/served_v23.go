@@ -14,9 +14,7 @@ var modelDate = regexp.MustCompile(`-(\d{8}|\d{4}-\d{2}-\d{2})$`)
 // harness logged them, and compared only through this function.
 func comparableModel(name string) string {
 	name = strings.ToLower(strings.TrimSpace(name))
-	if at := strings.Index(name, "@"); at > strings.Index(name, "/") {
-		name = name[:at] // the revision of a weights repository
-	}
+	name, _, _ = strings.Cut(name, "@") // the revision
 	name = name[strings.LastIndex(name, "/")+1:]
 	for before := ""; before != name; {
 		before = name
@@ -38,24 +36,6 @@ func ownModelNames(meta runstore.RunMeta) []string {
 	return names
 }
 
-// ownModels returns the names that count as the run's own model, as comparableModel writes them:
-// its public model, and the other names it declares unless they name another vendor.
-func ownModels(meta runstore.RunMeta) map[string]bool {
-	meta = runstore.SanitizeMetaForPublic(meta)
-	vendors := runstore.ModelFamilies(meta.Model)
-	own := map[string]bool{}
-	for _, name := range ownModelNames(meta) {
-		foreign := false
-		for vendor := range runstore.ModelFamilies(name) {
-			foreign = foreign || !vendors[vendor]
-		}
-		if key := comparableModel(name); key != "" && !foreign {
-			own[key] = true
-		}
-	}
-	return own
-}
-
 // servedModels returns the public names that served tokens of the run, so that a run is judged the
 // same before and after its upload.
 func servedModels(meta runstore.RunMeta) []string {
@@ -71,14 +51,28 @@ func servedModels(meta runstore.RunMeta) []string {
 }
 
 // mixedModels reports whether a model that is not the run's own served any of its tokens. It fails
-// closed: a name that the run does not declare is another model, wherever the run took place.
+// closed. The vendors of the public model decide first: no declared name makes a model of another
+// judge's vendor the run's own. Of the rest, only names that the run declares are its own.
 func mixedModels(meta runstore.RunMeta) bool {
 	served := servedModels(meta)
 	if len(served) == 0 {
 		return false
 	}
-	own := ownModels(meta)
-	return slices.ContainsFunc(served, func(name string) bool {
-		return runstore.IsHiddenModel(name) || !own[comparableModel(name)]
-	})
+	meta = runstore.SanitizeMetaForPublic(meta)
+	vendors := runstore.ModelFamilies(meta.Model)
+	foreign := func(name string) bool {
+		for vendor := range runstore.ModelFamilies(name) {
+			if !vendors[vendor] {
+				return true
+			}
+		}
+		return runstore.IsHiddenModel(name)
+	}
+	own := map[string]bool{}
+	for _, name := range ownModelNames(meta) {
+		if key := comparableModel(name); key != "" && !foreign(name) {
+			own[key] = true
+		}
+	}
+	return slices.ContainsFunc(served, func(name string) bool { return foreign(name) || !own[comparableModel(name)] })
 }

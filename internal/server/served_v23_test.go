@@ -33,6 +33,8 @@ func TestMixedModels(t *testing.T) {
 	weights := func(repo string) runstore.RunMeta {
 		return runstore.RunMeta{Model: "Qwen/Qwen4-35B", IsLocal: true, Recipe: &runstore.RecipeInfo{WeightsRepo: repo}}
 	}
+	viaFlash := opus
+	viaFlash.ProducingRoute = "flash"
 	hiddenRoute := opus
 	hiddenRoute.ProducingRoute = "hidden-anthropic"
 	for _, tc := range []struct {
@@ -60,9 +62,13 @@ func TestMixedModels(t *testing.T) {
 		{"a hidden name as the route", launder("hidden-name"), map[string]int64{"hidden-name": 9}, true},
 		{"a hidden name of the own vendor", hiddenRoute, map[string]int64{"hidden-anthropic": 9}, true},
 		{"the limit: a route that names no judge's vendor", launder("deepseek-v4"), map[string]int64{"deepseek-v4": 9}, false},
+		{"own model with an unusual dot", runstore.RunMeta{Model: "example/Side.Model"}, map[string]int64{"side.model": 9}, false},
 		{"weights at a pull request", weights("example/side-model@refs/pr/1"), map[string]int64{"side-model": 9}, false},
-		{"weights of an owner with an @", weights("ex@mple/side-model"), map[string]int64{"side-model": 9}, false},
-		{"revision of an API model", opus, map[string]int64{"claude-opus-5-6@20260101": 9, "claude-opus-5-6@4e5f06d72b5a": 9, "claude-opus-5-6@latest": 9}, false},
+		{"revision of an API model", opus, map[string]int64{"claude-opus-5-6@20260101": 9, "anthropic/claude-opus-5-6@2026-01-01": 9}, false},
+		{"another vendor behind a plain route", launder("flash"), map[string]int64{"google/flash": 9}, true},
+		{"another vendor behind a plain route of a Claude run", viaFlash, map[string]int64{"google/flash": 9}, true},
+		{"a declared name of another vendor", launder("google/flash"), map[string]int64{"flash": 9}, true},
+		{"a hidden name in capitals", hiddenRoute, map[string]int64{"HIDDEN-ANTHROPIC": 9}, true},
 		{"unrelated route of an API", remote, map[string]int64{"vllm/main": 9}, true},
 		{"a name that says nothing", opus, map[string]int64{"-high": 9}, true},
 		{"two names that say nothing", local, map[string]int64{"/": 1, "swarm": 9}, true},
@@ -74,9 +80,6 @@ func TestMixedModels(t *testing.T) {
 	}
 	if server.MixedModels(opus) {
 		t.Error("a run without usage is unknown, not mixed")
-	}
-	if server.OwnModels(runstore.RunMeta{Model: "Qwen/Qwen4-35B", Recipe: &runstore.RecipeInfo{}})[""] {
-		t.Error("an absent field counts as a name of the run")
 	}
 }
 
@@ -122,9 +125,10 @@ func TestServedModelNames(t *testing.T) {
 	}{
 		{"qwen4-35b-a3b", "", "", false},
 		{"Qwen/Qwen4-35B-A3B", "", "", false},
-		{"openai/qwen4-35b-a3b", "", openai, false}, // the prefix may only name the protocol
+		{"openai/qwen4-35b-a3b", "", openai, true},
 		{"/home/alice/weights/qwen4-35b-a3b", "local/qwen4-35b-a3b", "", false},
 		{"qwen4-35b-a3b@20260101", "", "", false},
+		{"qwen4-35b-a3b@main", "hidden-name", all, true},
 		{"unknown", "", "", false},
 		{"UNKNOWN", "unknown", "", false},
 
@@ -182,6 +186,23 @@ func TestServedModelNames(t *testing.T) {
 		{"hidden-name", "", all, true},
 		{"hidden-anthropic", "", anthropic, true},
 		{"user:password@host", "hidden-name", all, true},
+		{"user:password@20260101", "hidden-name", all, true},
+		{"user:password@deadbeef1234", "hidden-name", all, true},
+		{"user:password@main[1m]", "hidden-name", all, true},
+		{"user:password@v1:0", "hidden-name", all, true},
+		{"%2Fgoogle/claude-opus-5-6", "hidden-name", all, true}, // Google is easy to miss in it
+		{"claude-a:7password@20260101", "hidden-anthropic", anthropic, true},
+		{"claude-a:password@20260101", "hidden-anthropic", anthropic, true},
+		{"alice@20260101", "hidden-name", all, true},
+		{"alice@latest", "hidden-name", all, true},
+		{"claude-opus-5-6@a@20260101", "hidden-anthropic", anthropic, true},
+		{"my-box.example.com@main", "hidden-name", all, true},
+		{"HIDDEN-NAME", "hidden-name", all, true},
+		{"HIDDEN-ANTHROPIC", "hidden-name", all, true},
+		{"local/hidden-anthropic", "hidden-name", all, true},
+		{"hidden-anthropic@20260101", "hidden-name", all, true},
+		{"hidden-name[1m]", "hidden-name", all, true},
+		{"/home/alice/hidden-name", "hidden-name", all, true},
 		{"alice@box", "hidden-name", all, true},
 		{"alice@example.com", "hidden-name", all, true},
 	} {
@@ -205,19 +226,26 @@ func TestServedModelNames(t *testing.T) {
 	}
 }
 
-// The models of the published runs, and names that only contain the letters of an alias.
-func TestModelFamiliesOfOpenWeights(t *testing.T) {
+// publishedModels are the models of the published runs, by judge vendor.
+var publishedModels = map[string][]string{
+	"": {"Qwen/Qwen3.8-27B", "Qwen/Qwen3.8-27B-FP8", "Qwen/Qwen4-35B-A3B", "Qwen/Qwen4-35B-A3B-BF16", "Qwen/Qwen4-35B-A3B-BF16-DFlash2",
+		"Qwen/Qwen4-35B-A3B-FP8", "Qwen/Qwen4-35B-A3B-FP8-DFlash2", "deepseek/deepseek-flash", "local/Inkling-2-Mini-Prime",
+		"local/Inkling-2-Mini-Unbound", "local/Inkling-2-Mini-Uncensored", "local/MiniCPM-V-4.7-35B-A3B", "local/Qwen4-35B-A3B-UD-Q4_K_XL",
+		"local/Qwen4-35B-A3B-UD-Q8_K_XL", "local/Qwen4-35B-A3B-Unbound", "local/Qwen4-35B-A3B-Unbound-NVFP4", "local/Qwen4-35B-A3B-Uncensored",
+		"local/Swift-Qwen4-35B-A3B-FP8", "local/ThinkingCap-Qwen4-35B-A3B", "local/ThinkingCap-Qwen4-35B-A3B-DFlash2",
+		"nvidia/Qwen4-35B-A3B-NVFP4", "thinkingmachines/Inkling-2-Mini"},
+	"google":    {"gemini-4-hydrogen-high", "gemini-4-neon-high", "google/gemma-4-26B-A4B-it", "google/gemma-4-31B-it"},
+	"openai":    {"gpt-6-luna", "gpt-6.2-sol", "gpt-6.3-astra"},
+	"anthropic": {"claude-opus-5-5", "claude-sonnet-5-5"},
+}
+
+// Names of vendors, and names that only contain the letters of one.
+func TestModelFamilies(t *testing.T) {
 	for vendor, names := range map[string][]string{
-		"": {"Qwen/Qwen3.8-27B", "Qwen/Qwen3.8-27B-FP8", "Qwen/Qwen4-35B-A3B", "Qwen/Qwen4-35B-A3B-BF16", "Qwen/Qwen4-35B-A3B-BF16-DFlash2",
-			"Qwen/Qwen4-35B-A3B-FP8", "Qwen/Qwen4-35B-A3B-FP8-DFlash2", "deepseek/deepseek-flash", "local/Inkling-2-Mini-Prime",
-			"local/Inkling-2-Mini-Unbound", "local/Inkling-2-Mini-Uncensored", "local/MiniCPM-V-4.7-35B-A3B", "local/Qwen4-35B-A3B-UD-Q4_K_XL",
-			"local/Qwen4-35B-A3B-UD-Q8_K_XL", "local/Qwen4-35B-A3B-Unbound", "local/Qwen4-35B-A3B-Unbound-NVFP4", "local/Qwen4-35B-A3B-Uncensored",
-			"local/Swift-Qwen4-35B-A3B-FP8", "local/ThinkingCap-Qwen4-35B-A3B", "local/ThinkingCap-Qwen4-35B-A3B-DFlash2",
-			"nvidia/Qwen4-35B-A3B-NVFP4", "thinkingmachines/Inkling-2-Mini",
-			"NexaAI/Octopus-v2", "opusculum-7b", "sonnets-7b", "o365-7b", "foo3-7b", "OpenUncensored/x", "nokeepai/x", "googley-7b", "some-pro", "some-flash"},
-		"google":    {"gemini-4-hydrogen-high", "gemini-4-neon-high", "google/gemma-4-26B-A4B-it", "google/gemma-4-31B-it"},
-		"openai":    {"gpt-6-luna", "gpt-6.2-sol", "gpt-6.3-astra"},
-		"anthropic": {"claude-opus-5-5", "claude-sonnet-5-5"},
+		"":          append([]string{"NexaAI/Octopus-v2", "opusculum-7b", "sonnets-7b", "o365-7b", "foo3-7b", "OpenUncensored/x", "nokeepai/x", "googley-7b", "some-pro", "some-flash"}, publishedModels[""]...),
+		"google":    append([]string{"google/flash", "vertex_google/pro"}, publishedModels["google"]...),
+		"openai":    append([]string{"chatgpt-4o", "O3"}, publishedModels["openai"]...),
+		"anthropic": append([]string{"sonnet4", "opus5.6", "Haiku"}, publishedModels["anthropic"]...),
 	} {
 		for _, name := range names {
 			got := strings.Join(slices.Sorted(maps.Keys(runstore.ModelFamilies(name))), " ")

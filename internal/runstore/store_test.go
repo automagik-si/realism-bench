@@ -1737,7 +1737,16 @@ func TestSanitizeMetaForPublicWhatReallyRan(t *testing.T) {
 func TestPublicServedName(t *testing.T) {
 	for name, want := range map[string][2]string{ // on a remote and on a local run
 		"claude-opus-5-6[1m]":                  {"claude-opus-5-6[1m]", "claude-opus-5-6[1m]"},
-		"Qwen/Qwen4-35B@4e5f06d72b5a":          {"Qwen/Qwen4-35B@4e5f06d72b5a", "Qwen/Qwen4-35B@4e5f06d72b5a"},
+		"side-model@2026-01-01":                {"side-model@2026-01-01", "side-model@2026-01-01"},
+		"qwen4@20260101":                       {HiddenModel, HiddenModel},
+		"Qwen/Qwen4-35B@4e5f06d72b5a":          {HiddenModel, HiddenModel},
+		"claude-opus-5-6@main":                 {"hidden-anthropic", "hidden-anthropic"},
+		"qwen4.Q4_K_M.gguf":                    {"qwen4.Q4_K_M.gguf", "qwen4.Q4_K_M.gguf"},
+		"Llama-3.1-8B-v0.3.1":                  {"Llama-3.1-8B-v0.3.1", "Llama-3.1-8B-v0.3.1"},
+		"us.anthropic.claude-opus-5-6-v1:0":    {"us.anthropic.claude-opus-5-6-v1:0", "us.anthropic.claude-opus-5-6-v1:0"},
+		"side.model":                           {HiddenModel, HiddenModel},
+		"box.alice.example":                    {HiddenModel, HiddenModel},
+		"alice:secret":                         {HiddenModel, HiddenModel},
 		"alice@10.0.0.5":                       {HiddenModel, HiddenModel},
 		"/srv/alice/gemma-4":                   {"hidden-google", "hidden-google"},
 		"anthropic.claude-opus-5-6-v1:0":       {"anthropic.claude-opus-5-6-v1:0", "anthropic.claude-opus-5-6-v1:0"},
@@ -1756,9 +1765,9 @@ func TestPublicServedName(t *testing.T) {
 		UnknownModel:                           {UnknownModel, UnknownModel},
 	} {
 		for i, local := range []bool{false, true} {
-			got := publicServedName(name, local)
-			if got != want[i] || publicServedName(got, local) != got {
-				t.Errorf("%s, local=%v: %s, then %s, want %s", name, local, got, publicServedName(got, local), want[i])
+			got := publicServedName(name, "example/side-model", local)
+			if got != want[i] || publicServedName(got, "example/side-model", local) != got {
+				t.Errorf("%s, local=%v: %s, then %s, want %s", name, local, got, publicServedName(got, "example/side-model", local), want[i])
 			}
 		}
 	}
@@ -1778,6 +1787,14 @@ func TestSettleModelsServed(t *testing.T) {
 		u.SettleModelsServed()
 		if err := u.CheckModelsServed(); err != nil || !reflect.DeepEqual(u.ModelsServed, tc.want) {
 			t.Errorf("%d: %v, want %v (%v)", tc.total, u.ModelsServed, tc.want, err)
+		}
+	}
+}
+
+func TestHiddenNamesAreNoModels(t *testing.T) {
+	for name, want := range map[string]bool{"hidden-name": true, "HIDDEN-ANTHROPIC": true, "local/hidden-google[1m]": true, "hidden-gem-7b": false} {
+		if got := IsPlaceholderModel(name); got != want {
+			t.Errorf("%s: placeholder = %v, want %v", name, got, want)
 		}
 	}
 }

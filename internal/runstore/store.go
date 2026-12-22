@@ -13,6 +13,7 @@ import (
 	"maps"
 	"net"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -353,11 +354,11 @@ func stripModelEffortSuffixes(v string) string {
 }
 
 // IsPlaceholderModel reports whether model is empty, whitespace-only, slash-only, or names a
-// non-specific placeholder ("default", "unknown", "none", "null", "n/a") either directly or as
+// non-specific placeholder ("default", "unknown", "none", "null", "n/a", a hidden name) either directly or as
 // the leaf segment of a route (ignoring case and effort/speed suffixes).
 func IsPlaceholderModel(model string) bool {
 	trimmed := strings.ToLower(strings.TrimSpace(model))
-	if placeholderModelNames[trimmed] {
+	if placeholderModelNames[trimmed] || IsHiddenModel(model) {
 		return true
 	}
 	parts := splitModelParts(model)
@@ -541,7 +542,7 @@ func SanitizeMetaForPublic(m RunMeta) RunMeta {
 		u := *m.Usage
 		u.ModelsServed = map[string]int64{}
 		for name, tokens := range m.Usage.ModelsServed {
-			u.ModelsServed[publicServedName(name, sanitizeLocal)] += tokens
+			u.ModelsServed[publicServedName(name, final, sanitizeLocal)] += tokens
 		}
 		m.Usage = &u
 	}
@@ -713,21 +714,46 @@ func SanitizeRoleModelForPublic(raw string) string {
 // modelRegistries are the public prefixes under which anybody can publish a model.
 var modelRegistries = map[string]bool{"openrouter": true, "huggingface": true, "hf": true}
 
-// servedNameSuffix is what a model name can end with that is no part of a role model: the marker
-// of a long context, a version of Bedrock, or a revision. A revision is a date, a commit or a
-// plain tag, so that "user@host" is none.
-var servedNameSuffix = regexp.MustCompile(`(\[1m\]|:\d|@(\d{8}|\d{4}-\d{2}-\d{2}|[0-9a-f]{7,40}|v\d+([._-]\d+)*|main|latest|default))+$`)
+var (
+	// servedNameSuffix is what a model name can end with that is no part of a role model: the
+	// marker of a long context, or a version of Bedrock.
+	servedNameSuffix = regexp.MustCompile(`(\[1m\]|:\d)$`)
+	modelTag         = regexp.MustCompile(`(?i)^(latest|free|cloud|[eq]?\d[\w.-]*)$`) // "gpt-oss:20b"; "user:word" can be a login
+	revisionDate     = regexp.MustCompile(`^(\d{8}|\d{4}-\d{2}-\d{2})$`)
+	vendorModel      = regexp.MustCompile(`(?i)^(claude|gemini|gemma|gpt|codex)-`)
+	// modelDots are the dots that model names have: of a version, of a weights file, and Bedrock's.
+	// Any other dot can belong to a host name.
+	modelDots = regexp.MustCompile(`(?i)\d+(\.\d+){1,2}|\.(i?q\d\w*\.)?(gguf|safetensors)$|^((us|eu|apac|global)\.)?anthropic\.`)
+)
 
-// publicServedName cleans a model name from a session log as SanitizeRoleModelForPublic does, and
-// keeps the longer names of known registries. What cannot be shown, or would no longer tell the
-// vendor, becomes a hidden name.
-func publicServedName(name string, isLocal bool) string {
+// publicServedName returns what the public sees of a model name from a session log. It shows only
+// a name that reads as a model name throughout and still tells its vendor. Anything else becomes a
+// hidden name. ownModel is the run's public model.
+func publicServedName(name, ownModel string, isLocal bool) string {
 	name = strings.TrimSpace(name)
 	if strings.EqualFold(name, UnknownModel) {
 		return UnknownModel
 	}
+	families := ModelFamilies(name)
+	if strings.Contains(name, "%") {
+		families = nil // an encoded name can hold any vendor
+	}
 	suffix := servedNameSuffix.FindString(name)
-	base := strings.TrimSuffix(name, suffix)
+	base, date, dated := strings.Cut(strings.TrimSuffix(name, suffix), "@")
+	if dated {
+		suffix = "@" + date + suffix
+	}
+	leaf := path.Base(base)
+	own := strings.EqualFold(leaf, path.Base(ownModel))
+	_, tag, tagged := strings.Cut(leaf, ":")
+	switch {
+	case IsHiddenModel(name), strings.ContainsAny(name, "?#%"),
+		tagged && !modelTag.MatchString(tag),
+		strings.Contains(modelDots.ReplaceAllString(leaf, ""), ".") && !own,
+		// Vertex AI's "claude-opus-5-6@20260101" is the only "@" that is no login.
+		dated && (tagged || !revisionDate.MatchString(suffix[1:]) || !own && !vendorModel.MatchString(leaf)):
+		base = ""
+	}
 	clean := SanitizeRoleModelForPublic(base)
 	if parts := strings.Split(base, "/"); clean == "" && len(parts) == 3 {
 		prefix, org := strings.ToLower(parts[0]), strings.ToLower(parts[1])
@@ -735,10 +761,8 @@ func publicServedName(name string, isLocal bool) string {
 			clean = base
 		}
 	}
-	families := ModelFamilies(name)
 	if clean != "" {
-		clean = CanonicalModel(clean, nil, isLocal) + suffix
-		if maps.Equal(ModelFamilies(clean), families) {
+		if clean = CanonicalModel(clean, nil, isLocal) + suffix; maps.Equal(ModelFamilies(clean), families) {
 			return clean
 		}
 	}
@@ -752,11 +776,11 @@ func publicServedName(name string, isLocal bool) string {
 
 const hiddenPrefix = "hidden-"
 
-// IsHiddenModel reports whether name stands for a name that public metadata cannot show.
-func IsHiddenModel(name string) bool {
-	vendor, ok := strings.CutPrefix(name, hiddenPrefix)
-	return name == HiddenModel || ok && slices.Contains(judgeVendors, vendor)
-}
+var hiddenLike = regexp.MustCompile(`(?i)hidden[^a-z0-9]*(name|anthropic|google|openai)`)
+
+// IsHiddenModel reports whether name stands for a name that public metadata cannot show, or only
+// looks like it. Public metadata has exactly HiddenModel and one hidden name per vendor.
+func IsHiddenModel(name string) bool { return hiddenLike.MatchString(name) }
 
 var (
 	judgeVendors = []string{"anthropic", "google", "openai"}
@@ -764,17 +788,18 @@ var (
 	vendorNames = map[string]string{"gemini": "google", "gemma": "google", "gpt": "openai", "codex": "openai", "claude": "anthropic"}
 	// Vendors, short aliases and OpenAI's o series count as whole words only: "octopus" is no Opus.
 	vendorWords = map[string]*regexp.Regexp{
-		"anthropic": regexp.MustCompile(`\b(anthropic|sonnet|opus|haiku|fable)\b`),
+		"anthropic": regexp.MustCompile(`\b(anthropic|(sonnet|opus|haiku|fable)\d*)\b`),
 		"google":    regexp.MustCompile(`\bgoogle\b`),
 		"openai":    regexp.MustCompile(`\b(openai|o[1-9][0-9]?(mini|pro)?)\b`),
 	}
 )
 
-// ModelFamilies returns the judge vendors whose models a name mentions. A hidden name of no known
-// vendor could be of any.
+// ModelFamilies returns the judge vendors whose models a name mentions. A hidden name that is not
+// exactly the one of a vendor could be of any.
 func ModelFamilies(names ...string) map[string]bool {
 	out := map[string]bool{}
 	for _, name := range names {
+		anyVendor := IsHiddenModel(name) && !slices.Contains(judgeVendors, strings.TrimPrefix(name, hiddenPrefix))
 		name = strings.ReplaceAll(strings.ToLower(name), "_", "-") // "_" is a letter for \b
 		for product, vendor := range vendorNames {
 			if strings.Contains(name, product) {
@@ -782,7 +807,7 @@ func ModelFamilies(names ...string) map[string]bool {
 			}
 		}
 		for _, vendor := range judgeVendors {
-			if name == HiddenModel || vendorWords[vendor].MatchString(name) {
+			if anyVendor || vendorWords[vendor].MatchString(name) {
 				out[vendor] = true
 			}
 		}

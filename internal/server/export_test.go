@@ -25,9 +25,6 @@ func OpenSeasonAt(t *testing.T, at time.Time) {
 // MixedModels is the rule for runs that another model served.
 func MixedModels(meta runstore.RunMeta) bool { return mixedModels(meta) }
 
-// OwnModels are the names that count as the run's own model.
-func OwnModels(meta runstore.RunMeta) map[string]bool { return ownModels(meta) }
-
 // RunFamilies are the vendors whose judges do not judge the run.
 func RunFamilies(meta runstore.RunMeta) map[string]bool { return runFamilies(meta) }
 
