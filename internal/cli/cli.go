@@ -129,13 +129,14 @@ Usage:
   %s judge <run-id> [flags]               run an independent agent rubric judge -> judge.json (default agy/gemini-4-neon-medium)
   %s view [--addr 127.0.0.1:4173]         open the local Reality Test, Blind Arena & Leaderboard UI
   %s submit <run-id> [--cloud URL]        upload evaluated run + media to Realism Mark server
+  %s submit <run-id> --failure <category>   publish a failed run as a record, without media
   %s serve [--addr 0.0.0.0:8080]          host the Realism Mark server (Rankings + Compare + Rate Videos)
   %s judge <run-id> --report <file> --model <judge> [--blind]   add a panel report made elsewhere -> judges.json
   %s list [--task <id>] [--suite 1.0|2.0] list runs in ~/.realism-bench/runs/
   %s list --compare [--json]              show local Suite 2.0 scores under scoring v2.2 and v2.3
   %s login [--user H] [--cloud URL]       save your handle and cloud submission endpoint
   %s --version                            print CLI version
-`, binName, binName, binName, binName, binName, binName, binName, binName, binName, binName, binName, binName, binName, binName, binName)
+`, binName, binName, binName, binName, binName, binName, binName, binName, binName, binName, binName, binName, binName, binName, binName, binName)
 }
 
 func cmdShot(ctx context.Context, args []string) error {
@@ -974,6 +975,8 @@ func cmdSubmit(args []string) error {
 	patchJudge := fs.Bool("judge", false, "with --patch, attach local judge.json onto the already-submitted cloud run")
 	patchOrch := fs.Bool("orchestration", false, "with --patch, attach/recompute orchestration telemetry onto the already-submitted cloud run")
 	cloudRunID := fs.String("cloud-run", "", "explicit cloud run ID when using --patch (defaults to meta.submitted_url or run ID)")
+	failure := fs.String("failure", "", "publish a failed run as a record without media: model_failure, leftover_files, infrastructure or unclassified")
+	failureReason := fs.String("failure-reason", "", "with --failure: why it failed (defaults to the evaluator's reason)")
 	posArgs, flagArgs := splitPositionalAndFlags(fs, args)
 	if err := fs.Parse(flagArgs); err != nil {
 		return err
@@ -1045,9 +1048,22 @@ func cmdSubmit(args []string) error {
 	if bundle.JudgesErr != nil {
 		fmt.Fprintf(os.Stderr, "warning: judges.json is unreadable, so its panel reports are not sent: %v\n", bundle.JudgesErr)
 	}
+	if *failure != "" {
+		if *patchOnly {
+			return fmt.Errorf("--failure cannot be combined with --patch")
+		}
+		f := runstore.FailureInfo{Category: *failure, Reason: strings.TrimSpace(*failureReason)}
+		if f.Reason == "" && bundle.Eval != nil {
+			f.Reason = strings.TrimSpace(bundle.Eval.FailureReason)
+		}
+		if !runstore.ValidFailureCategory(f.Category) || f.Reason == "" {
+			return fmt.Errorf("--failure needs a known category, and --failure-reason when the evaluator gave none")
+		}
+		bundle.Meta.Failure, bundle.Judges = &f, nil
+	}
 
 	// Full submit: check eval eligibility before resolving --recipe URLs or modifying local meta.json.
-	if !*patchOnly && (bundle.Eval == nil || !bundle.Eval.Passed) {
+	if !*patchOnly && *failure == "" && (bundle.Eval == nil || !bundle.Eval.Passed) {
 		return fmt.Errorf("cannot publish failed or unevaluated run; only valid passing runs (eval.passed=true) may be published")
 	}
 
@@ -1127,7 +1143,9 @@ func cmdSubmit(args []string) error {
 	if err := client.ValidatePublishable(bundle); err != nil {
 		return err
 	}
-	if resolvedRecipe != nil {
+	// A failure record is a copy of the run's metadata. The run itself stays as it is.
+	keepLocal := *failure != ""
+	if resolvedRecipe != nil && !keepLocal {
 		if err := store.SaveMeta(bundle.Dir, bundle.Meta); err != nil {
 			return fmt.Errorf("save local meta with recipe: %w", err)
 		}
@@ -1140,8 +1158,10 @@ func cmdSubmit(args []string) error {
 	if err != nil {
 		return err
 	}
-	bundle.Meta.SubmittedURL = res.URL
-	_ = store.SaveMeta(bundle.Dir, bundle.Meta)
+	if !keepLocal {
+		bundle.Meta.SubmittedURL = res.URL
+		_ = store.SaveMeta(bundle.Dir, bundle.Meta)
+	}
 	fmt.Printf("✓ Submitted! Cloud run ID: %s\n  %s\n", res.RunID, res.URL)
 	for i := range bundle.Judges {
 		// The run is published either way, so a server without panel reports is not an error.

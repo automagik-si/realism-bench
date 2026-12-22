@@ -205,7 +205,7 @@ type v22RunIdentity struct {
 
 func registerV22RunAliases(clipToRun map[string]v22RunIdentity, b runstore.RunBundle) {
 	sv := effectiveSuiteVersion(b.Meta.SuiteVersion)
-	if sv != tasks.SuiteVersionV2 {
+	if sv != tasks.SuiteVersionV2 || isPublishedFailure(b.Meta) { // v2.2 reads no failure records
 		return
 	}
 	ident := v22RunIdentity{
@@ -803,6 +803,7 @@ func runSuiteIDV22(meta runstore.RunMeta) string {
 func resolveSuiteEnergyV22(
 	store *runstore.Store,
 	batchCache map[string]*runstore.SuiteBatchRecord,
+	keyOf func(runstore.RunMeta) string,
 	cfgKey string,
 	suiteID string,
 	allStoreRuns []runstore.RunBundle,
@@ -820,7 +821,7 @@ func resolveSuiteEnergyV22(
 		if effectiveSuiteVersion(b.Meta.SuiteVersion) != tasks.SuiteVersionV2 {
 			continue
 		}
-		if runSuiteIDV22(b.Meta) != suiteID || v22ConfigKey(b.Meta) != cfgKey {
+		if runSuiteIDV22(b.Meta) != suiteID || keyOf(b.Meta) != cfgKey {
 			continue
 		}
 		en := b.Meta.Energy
@@ -893,7 +894,7 @@ func resolveSuiteEnergyV22(
 		if effectiveSuiteVersion(cand.Meta.SuiteVersion) != tasks.SuiteVersionV2 {
 			continue
 		}
-		if !isCanonicalSceneID(cand.Meta.Task) || v22ConfigKey(cand.Meta) != cfgKey {
+		if !isCanonicalSceneID(cand.Meta.Task) || keyOf(cand.Meta) != cfgKey {
 			continue
 		}
 		if isEarlierPinnedAttemptV22(fullByTask[cand.Meta.Task], cand) {
@@ -907,7 +908,7 @@ func resolveSuiteEnergyV22(
 		if b == nil || !isCanonicalSceneID(b.Meta.Task) {
 			continue
 		}
-		if runSuiteIDV22(b.Meta) != suiteID || v22ConfigKey(b.Meta) != cfgKey {
+		if runSuiteIDV22(b.Meta) != suiteID || keyOf(b.Meta) != cfgKey {
 			continue
 		}
 		if b.Meta.Energy == nil {
@@ -1342,7 +1343,9 @@ func computeV22OutlierCategoriesAndBadges(
 			continue
 		}
 		rows[i].BadgeScope = v22BadgeScopeAllConfigs
-		v2Idx = append(v2Idx, i)
+		if !rows[i].needsReview() { // never in v2.2
+			v2Idx = append(v2Idx, i)
+		}
 	}
 	if len(v2Idx) == 0 {
 		return []OutlierCategory{}, []OutlierCategoryWinner{}
