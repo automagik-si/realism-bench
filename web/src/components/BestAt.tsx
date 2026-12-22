@@ -2,7 +2,7 @@ import type { LeaderboardResponse, OutlierCategoryWinner } from "../types";
 import { formatContextSlots, localHardwareComparePerSceneUSD } from "../types";
 import { effortText, modelName, points } from "../plain.ts";
 import { Link, runLink } from "../nav";
-import { useWrongRuns, WRONG_CHIP } from "../power.ts";
+import { useWrongRuns, WRONG_CHIP, WRONG_CHIP_ENERGY } from "../power.ts";
 import { costText, energyText, mark, timeText, winnerCost, winnerEnergy } from "../values.ts";
 
 const nothing: ReadonlySet<string> = new Set();
@@ -38,7 +38,8 @@ export function BestAt({ data, hardwareRate, cutoff }: { data: LeaderboardRespon
   });
   const frontier = data.pareto_frontier_configs ?? [];
   if (!lines.length && !frontier.length) return null;
-  const anyLow = [...frontier, ...lines.filter((l) => l.result === each).flatMap((l) => l.found.winners)].some(tooLow);
+  const costLow = [...frontier, ...lines.filter((l) => l.result === each).flatMap((l) => l.found.winners)].some(tooLow);
+  const energyLow = frontier.some((w) => winnerEnergy(w, data.rows, wrong)?.low);
 
   const who = (w: OutlierCategoryWinner) => {
     const setup = [effortText(w.effort), w.recipe_badge, w.hardware_gpu, formatContextSlots(w.context_window, w.parallel_slots).replace("—", "")].filter(Boolean).join(" · ");
@@ -57,7 +58,8 @@ export function BestAt({ data, hardwareRate, cutoff }: { data: LeaderboardRespon
         Among all setups that passed all five scenes, including the ones the list above leaves out. These add no points.
         {data.provisional ? " They are as provisional as the scores." : ""}
       </p>
-      {anyLow && <p><strong>Where a cost is marked too low:</strong> {WRONG_CHIP} With the real cost, another setup could be the cheapest.</p>}
+      {costLow ? <p><strong>Where a cost{energyLow ? " or the energy" : ""} is marked too low:</strong> {WRONG_CHIP} With the real cost, another setup could be the cheapest.</p>
+        : energyLow && <p><strong>Where the energy is marked too low:</strong> {WRONG_CHIP_ENERGY}</p>}
       <div className="scroll" tabIndex={0} role="region" aria-label="Best at one thing, scrolls sideways">
         <table className="grid text">
           <tbody>

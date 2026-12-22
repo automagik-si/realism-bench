@@ -70,7 +70,8 @@ export function rankText(row: LeaderboardRow): string {
 
 const REASONS: Record<string, string> = {
   incomplete_passes: "not every scene passed the checks",
-  incomplete_judging: "not every scene has been judged",
+  not_all_scenes: "a rank needs all five scenes",
+  incomplete_judging: "not every scene has a valid result from the judges",
   incomplete_wall: "build time is missing for some scenes",
   incomplete_cost: "cost is missing for some scenes",
   mixed_row_judges: "its scenes were scored by different judges",
@@ -163,11 +164,18 @@ function correctedText(c: CorrectionNote): string {
   return (c.fields ?? []).map((f) => CORRECTED[f] ?? f).join(" and ") || "its data";
 }
 
-/** "2026-12-20" as "20 December 2026". */
-function plainDate(day: string): string {
-  const date = new Date(`${day}T00:00:00Z`);
+/** "2026-12-20", or a time on that day, as "20 December 2026". Go sends the year 1 for no time. */
+function plainDate(day = ""): string {
+  if (day.startsWith("0001-")) return "";
+  const date = new Date(`${day.slice(0, 10)}T00:00:00Z`);
   return Number.isNaN(date.getTime()) ? day : date.toLocaleDateString("en-GB", { dateStyle: "long", timeZone: "UTC" });
 }
+
+/** True before and after Season 1 opens. From then on a first attempt that fails costs its scene. */
+export const FAILURES_AND_SCORES = "Failures from before Season 1 do not change any score. Later ones can.";
+
+/** Also true before the season opens, when nothing is held back. */
+const UNDECIDED = "Once Season 1 is open, such a failure can keep the model out of the ranking until somebody decides.";
 
 const FAILURES: Record<string, string> = {
   model_failure: "The scene broke a rule or did not work.",
@@ -176,6 +184,32 @@ const FAILURES: Record<string, string> = {
   unclassified: "Nobody has decided yet why it failed.",
 };
 
+/** What a published failure says about itself. counts is what failureCounts says. */
+export function failureFacts({ meta, score }: RunBundle, { category, reason }: Failure, counts: boolean | null): [string, string][] {
+  const effect =
+    counts ? "Yes, as 0 for this scene."
+    : category === "infrastructure" ? "No."
+    : score?.scoring_version === "v2.2" ? `No, scoring v2.2 does not count attempts. ${FAILURES_AND_SCORES}`
+    : counts === null ? "Yes, as an attempt. The list of scores could not be loaded, so we do not know whether it also costs points."
+    : `Only as an attempt, not in the score. ${FAILURES_AND_SCORES}${category === "unclassified" ? ` ${UNDECIDED}` : ""}`;
+  return [
+    ["Reported reason", reason || "Not recorded"],
+    ["Kind of failure", FAILURES[category] ?? "Not recorded"],
+    ["Does it count?", effect],
+    ["Started", plainDate(meta.started_at)],
+    ["Published", plainDate(meta.failure?.received_at)],
+  ];
+}
+
+function correctionNotes(score: RunBundle["score"]): string[] {
+  return (score?.corrections ?? []).map((c) => `Corrected on ${plainDate(c.date)}: ${correctedText(c)}. Reason: ${c.reason.replace(/\.$/, "")}. Source: ${c.source.replace(/\.$/, "")}.`);
+}
+
+/** Why a failure is listed under this kind, if somebody changed it. */
+export function failureNotes({ score }: RunBundle): string[] {
+  return correctionNotes(score && { ...score, corrections: score.corrections?.filter((c) => c.fields?.includes("failure")) });
+}
+
 /** Why an attempt failed, and what that does to the score. counts is what failureCounts says. */
 function failureNote({ category, reason }: Failure, counts?: boolean | null): string {
   return [
@@ -183,6 +217,7 @@ function failureNote({ category, reason }: Failure, counts?: boolean | null): st
     FAILURES[category],
     counts === true && "It counts as 0 for this scene.",
     counts === false && (category === "infrastructure" ? "It does not count." : "It has no score, and it does not change the score of the model."),
+    category === "unclassified" && counts !== true && UNDECIDED,
   ].filter(Boolean).join(" ");
 }
 
@@ -195,10 +230,7 @@ export function runNotes({ score }: RunBundle, failure: Failure | null, counts?:
   if (score?.energy_status === "not_measured") {
     notes.push("Energy counts as not measured, because the stored reading cannot be trusted.");
   }
-  for (const c of score?.corrections ?? []) {
-    notes.push(`Corrected on ${plainDate(c.date)}: ${correctedText(c)}. Reason: ${c.reason.replace(/\.$/, "")}. Source: ${c.source.replace(/\.$/, "")}.`);
-  }
-  return notes;
+  return [...notes, ...correctionNotes(score)];
 }
 
 /** The AI models that answered, with their tokens, largest first. Empty when nobody recorded it. */
@@ -220,26 +252,52 @@ export function judgeNames(models?: string[]): string {
   return names.length < 2 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
 }
 
-/** Says whether the order is a ranking, and why not when it is not. */
+/**
+ * Why a row has no rank, as codes. The server also names what only follows from a scene that did not
+ * pass, and says that scenes did not pass when the list was asked for one scene only.
+ */
+export function exclusions(row: LeaderboardRow): string[] {
+  const reasons = row.exclusion_reasons ?? [];
+  if (!reasons.includes("incomplete_passes")) return reasons;
+  if ((row.scenes_passed ?? 0) >= row.scenes_total) return reasons.map((r) => (r === "incomplete_passes" ? "not_all_scenes" : r));
+  return reasons.filter((r) => !["incomplete_judging", "incomplete_wall", "incomplete_cost", "unverified_cost_provenance"].includes(r));
+}
+
+// In the order in which they are told. A reason that is not here is not explained.
+const PROVISIONAL: [string[], string][] = [
+  [["unclassified_failure"], "Nobody has decided yet why some attempts failed."],
+  [["mixed_models"], "Some work was logged under another model name than the one in the list."],
+  [["not_all_scenes"], "A rank needs all five scenes, and this list does not have them all."],
+  [["pending_eval"], "Some scenes have not been checked yet."],
+  [["incomplete_passes"], "Some models did not pass every scene."],
+  [["incomplete_judging"], "Some scenes have no valid result from the judges yet."],
+  [["incomplete_wall"], "The build time of some scenes is missing."],
+  [["incomplete_cost", "unverified_cost_provenance"], "The cost of some scenes is missing, or its source is not known."],
+  [["missing_started_at"], "The start time of some attempts is missing."],
+];
+
+/** The judges of the rows that are shown. The server's own list also has those of setups that are not. */
+export function listJudges(rows: LeaderboardRow[]): string[] {
+  return [...new Set(rows.filter((r) => !r.is_reality).flatMap((r) => r.judge_models ?? []))].sort();
+}
+
+/** Says whether the order is a ranking, and why not when it is not. Names only reasons that the list itself shows. */
 export function standingText(data: LeaderboardResponse): { title: string; body: string } | null {
   const ranked = data.rows.some((r) => r.rank > 0);
-  const several = (data.judge_models?.length ?? 0) > 1 && !data.judge_panel;
   if (!data.provisional) {
     return ranked ? null : { title: "No official ranks yet.", body: "The models are listed by score." };
   }
-  const reasons = new Set(data.rows.flatMap((r) => r.exclusion_reasons ?? []));
-  const judging = ["incomplete_judging", "pending_eval", "mixed_row_judges"].some((r) => reasons.has(r));
+  const models = data.rows.filter((r) => !r.is_reality);
+  const reasons = new Set(models.flatMap(exclusions));
+  // This cost counts for the score, so the server gives no reason for it.
+  if (models.some((r) => r.cost_basis === "provisional_proxy")) reasons.add("unverified_cost_provenance");
   // The server's own note also names a setup that this list leaves out.
-  const undecided = reasons.has("unclassified_failure") || Boolean(data.provisional_reason?.includes("unclassified failure"));
-  const why = several
-    ? "The models were not all scored by the same AI judge, so a small gap between two scores may mean nothing."
-    : undecided && !judging
-      ? "Nobody has decided yet why some attempts failed."
-      : "Some of the judging is not finished.";
-  return {
-    title: "These scores are provisional.",
-    body: `${why} ${ranked ? "Ranks can still change." : "That is why there are no rank numbers yet."}`,
-  };
+  if (data.provisional_reason?.includes("unclassified failure")) reasons.add("unclassified_failure");
+  const why = PROVISIONAL.filter(([codes]) => codes.some((c) => reasons.has(c))).map(([, text]) => text);
+  if (!data.judge_panel && listJudges(models).length > 1) {
+    why.unshift("Not every scene was scored by the same AI judge, so a small gap between two scores may mean nothing.");
+  }
+  return { title: "These scores are provisional.", body: [...why, ranked ? "Ranks can still change." : "There are no rank numbers yet."].join(" ") };
 }
 
 /** "season-1" becomes "Season 1". */

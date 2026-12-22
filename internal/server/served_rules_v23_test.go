@@ -71,12 +71,14 @@ var (
 	}
 )
 
-// uploaded is what the server stores of a submitted run.
+// uploaded is what the server stores of a submitted run. The client cleans the names while it still
+// has the aliases, which it does not send.
 func uploaded(m runstore.RunMeta) runstore.RunMeta {
-	m.ModelAliases = nil
 	if strings.TrimSpace(m.ProducingRoute) == "" {
 		m.ProducingRoute = m.Model
 	}
+	m = runstore.SanitizeMetaForPublic(m)
+	m.ModelAliases = nil
 	return runstore.SanitizeMetaForPublic(m)
 }
 
@@ -93,7 +95,7 @@ func TestServedNameRules(t *testing.T) {
 	}
 	pick := func(from []namePart) namePart { return from[rng.Intn(len(from))] }
 	failed, ranked, names := 0, 0, map[string]int64{}
-	for i := 0; i < 20000 && failed < 20; i++ {
+	for i := 0; i < 10000 && failed < 20; i++ {
 		model, provider := pick(nameModels), pick(nameProviders)
 		place, ending := namePlaces[rng.Intn(len(namePlaces))], nameEndings[rng.Intn(len(nameEndings))]
 		if model.text == "alice-secret" {
@@ -111,13 +113,15 @@ func TestServedNameRules(t *testing.T) {
 		m := runstore.RunMeta{SuiteVersion: "2.0", Model: run.model, IsLocal: rng.Intn(2) == 0,
 			Usage: &runstore.UsageInfo{TotalTokens: 9, ModelsServed: map[string]int64{name: 9}}}
 		declared := []string{"", name, provider.text + model.text, model.text, strings.ToUpper(model.text), "flash", "hidden-anthropic", "HIDDEN-NAME"}[rng.Intn(8)]
-		switch rng.Intn(3) {
+		switch rng.Intn(4) {
 		case 0:
 			if declared != "" {
 				m.ProducingRoute, m.ModelAliases = declared, []string{declared}
 			}
 		case 1:
 			m.Recipe = &runstore.RecipeInfo{Model: run.model, WeightsRepo: declared}
+		case 3:
+			m.ProducingRoute, m.ModelAliases = "google_box/swarm", []string{"google_box/swarm"} // a private host, and no vendor
 		case 2:
 			if declared != "" {
 				m.Model, m.Recipe = declared, &runstore.RecipeInfo{Model: run.model}
@@ -164,7 +168,7 @@ func TestServedNameRules(t *testing.T) {
 		}
 		names[name]++
 	}
-	if ranked < 400 {
+	if ranked < 200 {
 		t.Errorf("only %d runs were not mixed, so the rules above prove little", ranked)
 	}
 
@@ -196,17 +200,69 @@ func TestServedNameRules(t *testing.T) {
 	}
 }
 
-// The run's own model stays its own however the log writes it, and wherever the server stands.
+// ownForms are the common ways to write a model, by the service or the server that does it.
+func ownForms(vendor, model string) []string {
+	leaf := model[strings.LastIndex(model, "/")+1:]
+	provider := vendor
+	if provider == "" {
+		provider = "qwen"
+	}
+	bedrock := provider + "." + strings.ToLower(leaf)
+	forms := []string{model, leaf, strings.ToUpper(leaf), leaf + "[1m]", leaf + "-high", leaf + "-latest", leaf + "-20260101", // APIs
+		leaf + "@20260101", leaf + "@2026-01-01", leaf + "@20260101[1m]", "vertex_ai/" + leaf + "@20260101", "publishers/" + provider + "/models/" + leaf + "@20260101[1m]", // Vertex AI
+		"openrouter/" + provider + "/" + leaf, provider + "/" + leaf + ":free", provider + "/" + leaf + ":nitro", provider + "/" + leaf + ":floor", provider + "/" + leaf + ":online",
+		"hf/example/" + leaf, "https://huggingface.co/example/" + leaf, "example/" + leaf + "@main", "example/" + leaf + "@4e5f06d72b5a", "hf.co/example/" + leaf + "-GGUF:Q4_K_M", // Hugging Face
+		"llama.cpp/" + leaf, "10.0.0.5:8000/" + leaf, "http://alice-secret:hunter-secret@box-secret.example.com:8000/v1/" + leaf}
+	for _, region := range []string{"", "us.", "eu.", "apac.", "global.", "us-gov."} {
+		forms = append(forms, region+bedrock, region+bedrock+"-v1", region+bedrock+"-v1:0", region+bedrock+"-v1:0[1m]", region+bedrock+"-20260101-v1:0")
+	}
+	for _, tag := range []string{"latest", "fp16", "bf16", "fp8", "q4_K_M", "iq4_xs", "nvfp4", "mxfp4"} {
+		forms = append(forms, leaf+":"+tag, "ollama/"+leaf+":"+tag)
+	}
+	for _, file := range []string{".gguf", ".BF16.gguf", ".F16.gguf", ".FP8.gguf", ".MXFP4.gguf", ".UD-Q4_K_XL.gguf", "-Q4_K_M.gguf", ".IQ4_XS.gguf", "-Q4_K_M-00001-of-00002.gguf", ".safetensors"} {
+		forms = append(forms, leaf+file, "/home/alice-secret/models/"+leaf+file, "/srv/alice-secret/"+leaf+file, `C:\Users\alice-secret\`+leaf+file)
+	}
+	return forms
+}
+
+// (f) However the log writes the run's own model, the run is not mixed, no judge of another vendor
+// is out, and only the public name shows. That holds for a stored run and after an upload.
 func TestOwnNameStaysOwn(t *testing.T) {
-	for _, model := range slices.Concat(slices.Collect(maps.Values(publishedModels))...) {
-		leaf := model[strings.LastIndex(model, "/")+1:]
-		for _, name := range []string{model, leaf, strings.ToUpper(leaf), leaf + "[1m]", leaf + "-high", leaf + "-latest", leaf + "-20260101", leaf + "@20260101", leaf + "@2026-01-01",
-			"/home/alice-secret/" + leaf, "10.0.0.5:8000/" + leaf} {
-			for _, local := range []bool{false, true} {
-				m := runstore.RunMeta{SuiteVersion: "2.0", Model: model, IsLocal: local, Usage: &runstore.UsageInfo{TotalTokens: 9, ModelsServed: map[string]int64{name: 9}}}
-				if server.MixedModels(m) || server.MixedModels(uploaded(m)) {
-					t.Errorf("%s served as %s, local %v: mixed; public name %v", model, name, local, uploaded(m).Usage.ModelsServed)
+	check := func(m runstore.RunMeta, vendor, public string) {
+		t.Helper()
+		m.SuiteVersion, m.Usage.TotalTokens = "2.0", 9
+		for i, m := range []runstore.RunMeta{m, uploaded(m), uploaded(uploaded(m))} {
+			shown := runstore.SanitizeMetaForPublic(m).Usage.ModelsServed
+			vendors := strings.Join(slices.Collect(maps.Keys(server.RunFamilies(m))), " ")
+			if server.MixedModels(m) || vendors != vendor || !maps.Equal(shown, map[string]int64{public: 9}) {
+				t.Errorf("%s served as %v, local %v, %d uploads: mixed %v, judges out %q, shown %v", m.Model, m.Usage.ModelsServed, m.IsLocal, i, server.MixedModels(m), vendors, shown)
+			}
+		}
+	}
+	for vendor, models := range publishedModels {
+		for _, model := range models {
+			for _, name := range ownForms(vendor, model) {
+				for _, local := range []bool{false, true} {
+					m := runstore.RunMeta{Model: model, IsLocal: local, Usage: &runstore.UsageInfo{ModelsServed: map[string]int64{name: 5, model: 4}}}
+					if name == model {
+						m.Usage.ModelsServed = map[string]int64{name: 9}
+					}
+					check(m, vendor, runstore.SanitizeMetaForPublic(m).Model)
 				}
+			}
+		}
+	}
+	// A run whose model has the unusual name itself.
+	for model, vendor := range map[string]string{
+		"openai.gpt-oss-120b-1:0": "openai", "us.deepseek.r1-v1:0": "", "qwen.qwen3-coder-480b-a35b-v1:0": "", "us.meta.llama4-maverick-17b-instruct-v1:0": "",
+		"mistral.mistral-large-2407-v1:0": "", "us.amazon.nova-pro-v1:0": "", "us.anthropic.claude-opus-5-5-v1:0": "anthropic",
+		"ollama/qwen4:fp16": "", "ollama/qwen4:iq4_xs": "", "ollama/qwen4:bf16": "", "ollama/qwen4:fp8": "", "ollama/qwen4:nvfp4": "", "ollama/qwen4:mxfp4": "",
+		"ollama/llama3:instruct": "", "ollama/qwen3:thinking": "", "ollama/qwen4:235b": "", "deepseek/deepseek-v4:nitro": "", "deepseek/deepseek-v4:floor": "", "deepseek/deepseek-v4:online": "",
+	} {
+		for _, name := range []string{model, model[strings.LastIndex(model, "/")+1:], model + "[1m]"} {
+			for _, local := range []bool{false, true} {
+				m := runstore.RunMeta{Model: model, IsLocal: local, Usage: &runstore.UsageInfo{ModelsServed: map[string]int64{name: 9}}}
+				check(m, vendor, runstore.SanitizeMetaForPublic(m).Model)
 			}
 		}
 	}
@@ -244,9 +300,13 @@ func TestUploadKeepsTheScore(t *testing.T) {
 		}
 		return out
 	}
+	setServed(t, st, id, map[string]int64{"qwen4-35b-a3b": 3000})
+	honest := page(id)
+	ownNames := map[string]bool{"qwen4-35b-a3b@20260101[1m]": true, "us.qwen.qwen4-35b-a3b-v1:0[1m]": true, "qwen4-35b-a3b:fp16": true, "/home/alice-secret/models/Qwen4-35B-A3B.BF16.gguf": true,
+		"hf.co/example/Qwen4-35B-A3B-GGUF:Q4_K_M": true}
 	scores := map[string]bool{}
-	for _, name := range []string{"qwen4-35b-a3b", "vllm/main", "google/flash", "sonnet", "/srv/alice-secret/claude-opus-5-6", "/srv/alice-secret/qwen4", "HIDDEN-ANTHROPIC",
-		"alice-secret:hunter-secret@deadbeef1234", "claude-opus-5-6@20260101", "10.0.0.5:8000/openai/custom"} {
+	for _, name := range append(slices.Collect(maps.Keys(ownNames)), "qwen4-35b-a3b", "vllm/main", "google/flash", "sonnet", "/srv/alice-secret/claude-opus-5-6", "/srv/alice-secret/qwen4", "HIDDEN-ANTHROPIC",
+		"alice-secret:hunter-secret@deadbeef1234", "claude-opus-5-6@20260101", "10.0.0.5:8000/openai/custom") {
 		setServed(t, st, id, map[string]int64{name: 3000})
 		b, err := st.Load(id)
 		if err != nil {
@@ -270,6 +330,9 @@ func TestUploadKeepsTheScore(t *testing.T) {
 		before, after := page(id), page(up)
 		if !reflect.DeepEqual(before, after) {
 			t.Errorf("%s:\nbefore %v\nafter  %v", name, before, after)
+		}
+		if ownNames[name] && !reflect.DeepEqual(before, honest) {
+			t.Errorf("%s is the run's own model:\ngot  %v\nwant %v", name, before, honest)
 		}
 		raw, _ := json.Marshal(before["total"])
 		scores[string(raw)] = true

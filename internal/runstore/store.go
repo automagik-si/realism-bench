@@ -46,8 +46,9 @@ type UsageInfo struct {
 	CostSource        string  `json:"cost_source,omitempty"`   // "harness" | "pricing_table" | "electricity" | "manual" | "hybrid"
 	CostCoverage      string  `json:"cost_coverage,omitempty"` // "" | "complete" | "partial" | "incomplete"
 	IsLocal           bool    `json:"is_local,omitempty"`
-	// ModelsServed is the tokens per model name, exactly as the session logs name it. It adds up
-	// to TotalTokens and is absent when no session log was read.
+	// ModelsServed is the tokens per model name. A local run has the names of the session logs. In
+	// public metadata, the run's own model has only its public name. It adds up to TotalTokens and
+	// is absent when no session log was read.
 	ModelsServed map[string]int64 `json:"models_served,omitempty"`
 }
 
@@ -516,6 +517,7 @@ func SanitizeMetaForPublic(m RunMeta) RunMeta {
 	m.IsLocal = isLocal
 	sanitizeLocal := isLocal || m.hasLocalModelHint()
 	final := CanonicalModel(m.Model, m.Recipe, sanitizeLocal)
+	raw := m
 	if strings.TrimSpace(m.ProducingRoute) == "" {
 		m.ProducingRoute = ""
 	} else if m.ProducingRoute = CanonicalModel(m.ProducingRoute, nil, sanitizeLocal); m.ProducingRoute == "default" {
@@ -539,10 +541,17 @@ func SanitizeMetaForPublic(m RunMeta) RunMeta {
 		m.Sandbox = ""
 	}
 	if m.Usage != nil && m.Usage.ModelsServed != nil {
+		own := raw.ownModel(final, sanitizeLocal)
 		u := *m.Usage
 		u.ModelsServed = map[string]int64{}
 		for name, tokens := range m.Usage.ModelsServed {
-			u.ModelsServed[publicServedName(name, final, sanitizeLocal)] += tokens
+			public := final
+			if !own(name) {
+				if public = publicServedName(name, sanitizeLocal); public != UnknownModel && (public == final || own(public)) {
+					public = HiddenModel // or it would be the run's own the next time
+				}
+			}
+			u.ModelsServed[public] += tokens
 		}
 		m.Usage = &u
 	}
@@ -726,10 +735,10 @@ var (
 	modelDots = regexp.MustCompile(`(?i)\d+(\.\d+){1,2}|\.(i?q\d\w*\.)?(gguf|safetensors)$|^((us|eu|apac|global)\.)?anthropic\.`)
 )
 
-// publicServedName returns what the public sees of a model name from a session log. It shows only
-// a name that reads as a model name throughout and still tells its vendor. Anything else becomes a
-// hidden name. ownModel is the run's public model.
-func publicServedName(name, ownModel string, isLocal bool) string {
+// publicServedName returns what the public sees of a name from a session log that is not the run's
+// own model. It shows only a name that reads as a model name throughout and still tells its vendor.
+// Anything else becomes a hidden name. The run is mixed either way, so hiding too much costs no rank.
+func publicServedName(name string, isLocal bool) string {
 	name = strings.TrimSpace(name)
 	if strings.EqualFold(name, UnknownModel) {
 		return UnknownModel
@@ -744,14 +753,13 @@ func publicServedName(name, ownModel string, isLocal bool) string {
 		suffix = "@" + date + suffix
 	}
 	leaf := path.Base(base)
-	own := strings.EqualFold(leaf, path.Base(ownModel))
 	_, tag, tagged := strings.Cut(leaf, ":")
 	switch {
 	case IsHiddenModel(name), strings.ContainsAny(name, "?#%"),
 		tagged && !modelTag.MatchString(tag),
-		strings.Contains(modelDots.ReplaceAllString(leaf, ""), ".") && !own,
+		strings.Contains(modelDots.ReplaceAllString(leaf, ""), "."),
 		// Vertex AI's "claude-opus-5-6@20260101" is the only "@" that is no login.
-		dated && (tagged || !revisionDate.MatchString(suffix[1:]) || !own && !vendorModel.MatchString(leaf)):
+		dated && (tagged || !revisionDate.MatchString(suffix[1:]) || !vendorModel.MatchString(leaf)):
 		base = ""
 	}
 	clean := SanitizeRoleModelForPublic(base)

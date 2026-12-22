@@ -9,10 +9,10 @@ import {
   costText, failureCounts, fpsText, helpersText, join, mark as given, NOT_MEASURED, ratingsText, runCost, runEnergy, runEnergyText, runFailure, runJudge, runTokens, sceneJudge, takenForRealText, timeText, tokensText,
 } from "../values.ts";
 import {
-  countText, criterionName, criterionText, effortText, idText, isSuite2Scoring, judgeWord, modelName, notCountedText, points,
+  countText, criterionName, criterionText, effortText, failureFacts, failureNotes, idText, isSuite2Scoring, judgeWord, modelName, notCountedText, points,
   orderText, programText, runNotes, scoreParts, servedText, severalJudges, withoutReferences,
 } from "../plain.ts";
-import { findScene, sceneName, sceneOf, timecode, type Scene } from "../scenes.ts";
+import { ANGLES, CHECKS, findScene, sceneName, sceneOf, timecode, type Scene } from "../scenes.ts";
 import type { EvalReport, PanelReport, RunBundle, RunScoreSummary } from "../types";
 import { buildAgentCopyText, formatContextSlots, formatTokens, friendlyModelName } from "../types";
 
@@ -44,7 +44,7 @@ export function Run({ id, voteCutoff }: Props) {
   }, [id, voteCutoff]);
 
   useEffect(() => {
-    if (run) document.title = `${modelName(run.meta)}, ${sceneName(run.meta.task)} · Realism Mark`;
+    if (run) document.title = `${run.meta.failure ? "Failed attempt: " : ""}${modelName(run.meta)}, ${sceneName(run.meta.task)} · Realism Mark`;
   }, [run]);
 
   if (error) {
@@ -68,7 +68,36 @@ export function Run({ id, voteCutoff }: Props) {
 function FailedRun({ run, voteCutoff }: { run: RunBundle; voteCutoff?: string }) {
   const { data, failed } = useBoard({ ...NO_FILTERS, task: run.meta.task, allSetups: true, unfinished: true }, askedCutoff(voteCutoff));
   if (!data && !failed) return <Waiting />;
-  return <RunView run={run} voteCutoff={voteCutoff} counts={failureCounts(run.meta.id, data)} />;
+  const counts = failureCounts(run.meta.id, data);
+  return run.meta.failure ? <FailedAttempt run={run} counts={counts} /> : <RunView run={run} voteCutoff={voteCutoff} counts={counts} />;
+}
+
+/** A published failure is a record without a film or an evaluation. */
+export function FailedAttempt({ run, counts }: { run: RunBundle; counts: boolean | null }) {
+  const { meta } = run;
+  const failure = runFailure(run);
+  if (!failure) return null;
+  const notes = failureNotes(run);
+  return (
+    <div className="page failed">
+      <h1>Failed attempt: {sceneName(meta.task)}</h1>
+      <p className="lead">
+        by {modelName(meta)}{meta.effort ? `, ${effortText(meta.effort)}` : ""}. There is no film{counts === false && " and no score"}.
+      </p>
+      <Facts
+        items={[
+          ...failureFacts(run, failure, counts),
+          ["Agent program", programText(meta.harness, meta.harness_version)],
+          ["Setup", meta.recipe?.badge || meta.recipe?.id],
+        ]}
+      />
+      {notes.length > 0 && <ul className="notes">{notes.map((n) => <li key={n}>{n}</li>)}</ul>}
+      <div className="buttons">
+        <Link className="button" href={findScene(meta.task) ? `/?scene=${meta.task}` : "/"}>See this scene by other models</Link>
+        <Link className="button quiet" href="/about">How it works</Link>
+      </div>
+    </div>
+  );
 }
 
 function Waiting() {
@@ -477,20 +506,6 @@ function Making({ run, scored }: { run: RunBundle; scored: boolean }) {
 }
 
 /* The checks */
-
-const CHECKS: [keyof EvalReport, string][] = [
-  ["zero_asset_ok", "Uses no photos, models or fonts from outside"],
-  ["rail_ok", "Follows the set camera path"],
-  ["determinism_ok", "Draws the same picture every time"],
-  ["reload_ok", "Looks the same after a reload"],
-  ["seed_sensitive_ok", "Changes when the random seed changes"],
-  ["parity_ok", "Plays live as it was filmed"],
-  ["counterfactual_ok", "The light changes when the sign is switched off"],
-  ["motion_ok", "Moves"],
-  ["offrail_ok", "Is solid 3D from other angles"],
-];
-
-const ANGLES: [string, string][] = [["left", "From the left"], ["right", "From the right"], ["high", "From above"], ["reverse", "From behind"]];
 
 function Checks({ run, ev, scene, scored }: { run: RunBundle; ev: EvalReport; scene?: Scene; scored: boolean }) {
   const { meta } = run;

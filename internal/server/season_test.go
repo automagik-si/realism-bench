@@ -175,6 +175,11 @@ func TestParseSeasonRejectsBadData(t *testing.T) {
 	}
 	sum := 0.0
 	for _, seat := range sn.Panel.Seats {
+		// The strictest judge gets points and the most generous one loses the most. A judge that
+		// leaves the panel, or a new calibration, needs a new panel id and new numbers here.
+		if want := map[string]float64{"claude-opus-5-6": 3.4, "gemini-4-neon": -0.9, "gpt-6.3-astra": -2.5}[seat.Judge]; seat.Correction != want {
+			t.Errorf("%s: correction %v, want %v", seat.Judge, seat.Correction, want)
+		}
 		sum += seat.Correction
 		if seat.Effort != "medium" {
 			t.Errorf("shipped seat: %+v", seat)

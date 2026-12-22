@@ -4,9 +4,10 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { DOT_RADIUS, overlaps, placeLabels } from "../src/chart.ts";
 import { boardRequest, NO_FILTERS, pin } from "../src/board.ts";
 import { orderRows } from "../src/order.ts";
-import { criterionName, criterionText, missingPicture, plainCost, plainTime, programText, rankText, reasonText, scoreParts, standingText, withoutReferences } from "../src/plain.ts";
+import { EARNING, RULES } from "../src/rules.ts";
+import { CHECKS, angleOf, frameAt, SCENES } from "../src/scenes.ts";
+import { criterionName, criterionText, exclusions, missingPicture, plainCost, plainTime, programText, rankText, reasonText, scoreParts, standingText, withoutReferences } from "../src/plain.ts";
 import { costTooLow, energyTooLow, needsRuns, runCostTooLow, winnerTooLow } from "../src/power.ts";
-import { frameAt, SCENES } from "../src/scenes.ts";
 
 test("the scenes on the site match the task files", () => {
   const tasks = new URL("../../tasks/", import.meta.url);
@@ -21,6 +22,11 @@ test("the scenes on the site match the task files", () => {
     assert.deepEqual(scene.stops, task.scene.checkpoints_s, task.id);
     assert.equal(scene.length, task.scene.duration_s, task.id);
   }
+  // The check that switches off a letter needs a sign. "How it works" says how many scenes have one.
+  const signs = published.filter((t) => t.scene.counterfactual).length;
+  const only = CHECKS.find(([key]) => key === "counterfactual_ok")[2];
+  assert.equal(signs, 4);
+  assert.match(only, /^In the four scenes with a neon sign/);
 });
 
 test("everything the judges are asked to score has a plain name", () => {
@@ -36,6 +42,8 @@ test("everything the judges are asked to score has a plain name", () => {
 test("frameAt changes only the number of the frame", () => {
   assert.equal(frameAt("/media/a/cp_1.png/screenshots/cp_1.png", 2), "/media/a/cp_1.png/screenshots/cp_2.png");
   assert.equal(frameAt(undefined, 2), "");
+  assert.equal(angleOf("/media/a/b/screenshots/cp_1.png", "left"), "/media/a/b/offrail/cp_1_left.png");
+  assert.equal(angleOf("/elsewhere.png", "left"), "");
 });
 
 test("chart labels never cover each other or a dot, however crowded the chart is", () => {
@@ -70,19 +78,55 @@ test("a rank is shown only when the server gives one", () => {
   assert.equal(rankText({ rank: 2, rank_best: 2, rank_worst: 4 }), "=2");
 });
 
-test("the provisional notice follows the server", () => {
-  const mixed = { provisional: true, judge_models: ["a", "b"], rows: [{ rank: 0 }] };
-  assert.match(standingText(mixed).body, /not all scored by the same AI judge.*no rank numbers/);
-  // From v2.3 on, several judges are a panel and no reason to doubt the comparison.
-  assert.match(standingText({ ...mixed, judge_panel: "panel-1" }).body, /not finished/);
-  // One failure that nobody has decided on is not unfinished judging.
-  const open = (...reasons) => ({ provisional: true, judge_panel: "panel-1", rows: [{ rank: 1 }, { rank: 0, exclusion_reasons: reasons }] });
-  assert.match(standingText(open("unclassified_failure")).body, /^Nobody has decided yet why some attempts failed\. Ranks can still change\.$/);
-  assert.match(standingText(open("unclassified_failure", "incomplete_passes")).body, /^Nobody has decided/);
-  assert.match(standingText(open("unclassified_failure", "incomplete_judging")).body, /judging is not finished/);
-  assert.match(standingText({ ...open(), provisional_reason: "A configuration with an unclassified failure is not ranked until someone classifies it." }).body, /^Nobody has decided/);
+test("the provisional notice gives the reasons that the list shows, and no others", () => {
+  const row = (rank, reasons, more) => ({ rank, exclusion_reasons: reasons, scenes_passed: 5, scenes_total: 5, judge_models: ["a"], ...more });
+  const body = (rows, more) => standingText({ provisional: true, judge_panel: "panel-1", rows, ...more }).body;
+  const one = (...reasons) => body([row(1), row(0, reasons)]);
+  const only = (text) => `${text} Ranks can still change.`;
+
+  // Each reason that the server can give, alone.
+  for (const [code, text] of Object.entries({
+    unclassified_failure: "Nobody has decided yet why some attempts failed.",
+    mixed_models: "Some work was logged under another model name than the one in the list.",
+    incomplete_judging: "Some scenes have no valid result from the judges yet.",
+    incomplete_wall: "The build time of some scenes is missing.",
+    incomplete_cost: "The cost of some scenes is missing, or its source is not known.",
+    unverified_cost_provenance: "The cost of some scenes is missing, or its source is not known.",
+    missing_started_at: "The start time of some attempts is missing.",
+  })) assert.equal(one(code), only(text), code);
+  assert.equal(one("unclassified_failure", "incomplete_cost"), only("Nobody has decided yet why some attempts failed. The cost of some scenes is missing, or its source is not known."));
+  assert.equal(body([row(1), row(0, [], { cost_basis: "provisional_proxy" })]), only("The cost of some scenes is missing, or its source is not known."), "this one comes without a reason");
+
+  // A reason that is not known here, or that belongs to a setup outside the list.
+  assert.equal(one("some_new_reason"), "Ranks can still change.");
+  assert.equal(body([row(1)], { provisional_reason: "Some configurations have pending evaluation, partial judging, or incomplete telemetry." }), "Ranks can still change.");
+  assert.equal(body([row(1)], { provisional_reason: "A configuration with an unclassified failure is not ranked until someone classifies it." }), only("Nobody has decided yet why some attempts failed."));
+  assert.equal(body([{ ...row(0, ["incomplete_wall"]), is_reality: true }, row(0, ["mixed_models"])]), "Some work was logged under another model name than the one in the list. There are no rank numbers yet.");
+
+  // The server calls a scene that did not pass also unjudged, without a time and without a cost.
+  const failed = ["incomplete_passes", "incomplete_judging", "incomplete_wall", "incomplete_cost"];
+  assert.equal(body([row(1), row(0, failed, { scenes_passed: 4 })]), only("Some models did not pass every scene."));
+  assert.equal(body([row(1), row(0, ["pending_eval", ...failed], { scenes_passed: 4 })]), only("Some scenes have not been checked yet. Some models did not pass every scene."));
+  // In a list of one scene it calls every row incomplete.
+  const single = row(0, ["incomplete_passes", "incomplete_cost"], { scenes_passed: 1, scenes_total: 1 });
+  assert.equal(body([single]), "A rank needs all five scenes, and this list does not have them all. The cost of some scenes is missing, or its source is not known. There are no rank numbers yet.");
+  assert.deepEqual(exclusions(single).map(reasonText), ["a rank needs all five scenes", "cost is missing for some scenes"]);
   assert.equal(reasonText("unclassified_failure"), "nobody has decided yet why one of its attempts failed");
+
+  // In v2.2 the judges can differ. The server also counts those of setups that the list leaves out.
+  const v22 = { judge_panel: undefined, judge_models: ["a", "b"] };
+  assert.equal(body([row(0), row(0, [], { judge_models: ["b"] })], v22), "Not every scene was scored by the same AI judge, so a small gap between two scores may mean nothing. There are no rank numbers yet.");
+  assert.equal(body([row(0), row(0)], v22), "There are no rank numbers yet.");
+  // From v2.3 on, several judges are a panel and no reason to doubt the comparison.
+  assert.equal(body([row(0), row(0, [], { judge_models: ["b"] })]), "There are no rank numbers yet.");
   assert.equal(standingText({ provisional: false, judge_models: ["a"], rows: [{ rank: 1 }] }), null);
+});
+
+test("every reason for no rank that the server can give is put in plain words", () => {
+  const server = readFileSync(new URL("../../internal/server/server.go", import.meta.url), "utf8");
+  const codes = [...server.matchAll(/(?:reasons|exclusionReasons) = append\((?:reasons|exclusionReasons), "(\w+)"\)/g)].map((m) => m[1]);
+  assert.ok(new Set(codes).size >= 11);
+  for (const code of [...codes, "mixed_models"]) assert.notEqual(reasonText(code), code.replace(/_/g, " "), code);
 });
 
 test("the score order is the server's order, and missing values come last in the others", () => {
@@ -126,6 +170,37 @@ test("time, cost and program names in plain words", () => {
 
 test("file references are left out of a judge's text, other brackets stay", () => {
   assert.equal(withoutReferences("Good rain (src/rain.js, lines 4-9). It glows (a bit)."), "Good rain. It glows (a bit).");
+});
+
+test("the numbers on How it works are those of the scoring and the checks", () => {
+  const go = (file) => readFileSync(new URL(`../../internal/${file}`, import.meta.url), "utf8");
+  const scoring = go("server/scoring_v22.go");
+  const policy = go("eval/policy.go");
+  const constant = (name) => Number(scoring.match(new RegExp(`^\\s*${name}\\s*=\\s*([\\d.]+)`, "m"))[1]);
+  const limit = (name) => policy.match(new RegExp(`^\\s*${name}:\\s*"?([\\d.]+)`, "m"))[1];
+  assert.deepEqual(
+    scoreParts({}, "v2.2").map((p) => p.max),
+    ["Craft", "Gate", "Efficiency", "Speed", "Perf", "Turing"].map((n) => constant(`v22Max${n}`)),
+  );
+  assert.equal(scoreParts({}, "v2.2").reduce((n, p) => n + p.max, 0), 10000);
+  assert.deepEqual([RULES.speedFullS, RULES.speedNoneS, RULES.costFullUSD, RULES.costNoneUSD], ["v22SpeedMinS", "v22SpeedMaxS", "v22CostMin", "v22CostMax"].map(constant));
+  assert.deepEqual([RULES.frameRatePoints, RULES.realTimePoints, RULES.electricityUSDPerKWh], ["v22MaxPerfFPS", "v22MaxPerfRT", "referenceKWhRateUSD"].map(constant));
+  assert.ok(scoring.includes(`clip01(b.Eval.AvgFPS/${RULES.fullFrameRate}.0)`));
+  assert.ok(scoring.includes(`(${RULES.judgeWeight}.0*jVal + sumH) / (${RULES.judgeWeight}.0 + float64(n))`));
+  assert.ok(scoring.includes("clip01(2.0*f/(m+8.0))"), "all points when half of the raters and four more take it for real");
+  assert.equal(limit("PinnedThreeVersion"), RULES.three);
+  assert.equal(RULES.pathTolerance, `${limit("RailPosTolM") * 1000} mm and ${limit("RailDirTolDeg")} degrees`);
+  assert.deepEqual(
+    [RULES.filmQuality, RULES.tilePx, RULES.realTimeFPS, RULES.realTimeSlowMs, RULES.stallMs, RULES.stalls],
+    ["FFmpegCRF", "TileSizePx", "RealtimeMinAvgFPS", "RealtimeMaxP95Ms", "StallThresholdMs", "MaxWindowStalls"].map((n) => Number(limit(n))),
+  );
+  // The words quote the same numbers.
+  assert.match(EARNING.efficiency.full, new RegExp(`\\$${RULES.costFullUSD} `));
+  assert.match(EARNING.efficiency.between, / 160 points/);
+  assert.match(EARNING.speed.full, new RegExp(`^${RULES.speedFullS / 60} minutes`));
+  assert.match(EARNING.speed.none, new RegExp(`^${RULES.speedNoneS / 3600} hours`));
+  assert.match(EARNING.speed.between, / 113 points/);
+  assert.match(EARNING.perf.full, new RegExp(`${RULES.fullFrameRate} frames a second \\(${RULES.frameRatePoints} points\\).*\\(${RULES.realTimePoints} points\\)`));
 });
 
 test("a cost is marked too low only where the run's own data shows the wrong chip", () => {

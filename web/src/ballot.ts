@@ -1,0 +1,130 @@
+// Asks for something to vote on and sends the vote. The server decides what counts as a vote.
+import { useEffect, useMemo, useState } from "react";
+
+const LIMIT_MS = 20_000;
+
+/** What became of a vote. Only "failed" can be sent again. */
+export type Sent<R> =
+  | { state: "saved"; answer: R }
+  | { state: "already" } // an earlier try arrived, or this person has voted on it before
+  | { state: "gone" } // the server forgets what it handed out after two hours, or when it restarts
+  | { state: "signin" }
+  | { state: "failed" };
+
+export async function sendVote<R>(url: string, body: object): Promise<Sent<R>> {
+  try {
+    const r = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(LIMIT_MS),
+    });
+    if (r.ok) return { state: "saved", answer: (await r.json()) as R };
+    if (r.status === 409) return { state: "already" };
+    if (r.status === 404) return { state: "gone" };
+    if (r.status === 401) return { state: "signin" };
+  } catch {
+    // No connection, no answer in time, or an answer that cannot be read. The vote may have been
+    // saved; sending the same one again then answers "already".
+  }
+  return { state: "failed" };
+}
+
+async function ask<I>(url: string): Promise<I> {
+  const r = await fetch(url, { signal: AbortSignal.timeout(LIMIT_MS) });
+  if (!r.ok) throw new Error(String(r.status));
+  return (await r.json()) as I;
+}
+
+type Phase = "loading" | "offline" | "none" | "open" | "saving" | "done" | "problem";
+
+export interface Ballot<I, R> {
+  phase: Phase;
+  item: I | null;
+  answer: R | null;
+  problem: Exclude<Sent<R>["state"], "saved"> | null;
+  /** Loads the next item. Its argument allows items that this person has already voted on. */
+  next: (repeats?: boolean) => void;
+  vote: (body: object) => void;
+  retry: () => void;
+}
+
+type State<I, R> = Pick<Ballot<I, R>, "phase" | "item" | "answer" | "problem">;
+const LOADING = { phase: "loading", item: null, answer: null, problem: null } as const;
+
+/** One item at a time, and one vote on each. show gets every new state. */
+export function startBallot<I extends { available: boolean }, R>(nextURL: string, voteURL: string, show: (s: State<I, R>) => void) {
+  let turn = 0;
+  let state: State<I, R> = LOADING;
+  const set = (change: Partial<State<I, R>>) => show((state = { ...state, ...change }));
+  let open = false;
+  // The vote that may be sent. While it is on its way, and once the server has it, there is none.
+  let ready: object | null = null;
+
+  function next(repeats = false) {
+    const mine = ++turn;
+    open = false;
+    ready = null;
+    set(LOADING);
+    ask<I>(nextURL + (repeats ? "&allow_repeats=1" : "")).then(
+      (item) => {
+        if (mine !== turn) return;
+        open = item.available;
+        set({ phase: open ? "open" : "none", item });
+      },
+      () => mine === turn && set({ phase: "offline" }),
+    );
+  }
+
+  function retry() {
+    if (!ready) return;
+    const [mine, body] = [turn, ready];
+    ready = null;
+    set({ phase: "saving", problem: null });
+    void sendVote<R>(voteURL, body).then((sent) => {
+      if (mine !== turn) return;
+      if (sent.state === "failed") ready = body;
+      if (sent.state === "saved") set({ phase: "done", answer: sent.answer });
+      else set({ phase: "problem", problem: sent.state });
+    });
+  }
+
+  function vote(body: object) {
+    if (!open) return;
+    open = false;
+    ready = body;
+    retry();
+  }
+
+  /** Answers that are still on their way are ignored from here on. */
+  function stop() {
+    turn++;
+    open = false;
+    ready = null;
+  }
+
+  return { next, vote, retry, stop };
+}
+
+export function useBallot<I extends { available: boolean }, R>(nextURL: string, voteURL: string): Ballot<I, R> {
+  const [state, setState] = useState<State<I, R>>(LOADING);
+  const { next, vote, retry, stop } = useMemo(() => startBallot<I, R>(nextURL, voteURL, setState), [nextURL, voteURL]);
+  useEffect(() => {
+    next();
+    return stop;
+  }, [next, stop]);
+  return { ...state, next, vote, retry };
+}
+
+type Player = Pick<HTMLVideoElement, "paused" | "currentTime">;
+
+/** What the play button does: pause when any film plays. Otherwise play all, from where the one that is furthest behind stands. */
+export function pressPlay(players: Player[]): "pause" | { from: number } {
+  if (players.some((p) => !p.paused)) return "pause";
+  return { from: Math.min(...players.map((p) => p.currentTime)) };
+}
+
+/** Voting opens once 40% of the film or three seconds of it have been watched. */
+export function watchedEnough(at: number, length: number): boolean {
+  return length > 0 && (at >= 3 || at / length >= 0.4);
+}
