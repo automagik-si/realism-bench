@@ -154,13 +154,14 @@ A failure is published as a record: `failure` in the run metadata, with a `categ
 - The operator gives the category: `realism-bench submit <run> --failure <category> [--failure-reason <text>]`. The reason defaults to the evaluator's. A run that was never evaluated needs one.
 - A failure record is metadata only. The client sends no evaluation, judge report or media, and the server refuses a record that has any. Submitting one does not change the local run. The reason is cleaned of local paths when it is stored and again on every answer.
 - **Suite 2.0 only.** The server refuses a record without `suite_version` 2.0 and ignores any other one in the folder.
-- **One attempt has one record.** An upload with the same scene, setup and `started_at` as a stored record answers with that record and changes nothing in it. To change its category, add a correction record.
+- **One attempt has one record.** An upload is a repeated one when its user, harness, model, effort, recipe, hardware, scene and `started_at` all equal those of a stored record, each compared on its own. It answers with the public ID of that record and changes nothing in it. To change its category, add a correction record.
 - The server keeps failure records in their own folder, `<store>/failures`, apart from the runs.
 - Failure records appear only in the v2.3 leaderboard, in `GET /api/v1/runs?failures=1` and on their own run page. Every other endpoint, including video, voting, arenas and blind clips, reads only the runs folder, so it cannot see them. The same holds for v2.2 and for an older server on the same store.
 - A row shows `attempts_passed` and `attempts` over all runs of that exact setup, plus `infrastructure_failures` and `unclassified_failures`. `attempts` does not include infrastructure failures. The counts follow the task and tier filters of the board.
 - The rules also hold for a failed run in the operator's own store. It is `unclassified` until a correction record classifies it. A scene that has only failed there stays visible on the local board, with 0 points.
 - A run in the runs folder that a public server does not show, because it failed or was never evaluated, keeps the v2.2 rule: it pins its scene, before and after the opening, and no attempt count or reason of this section includes it.
-- **A failure must be submitted with its recipe,** so that its setup is the same as the row's. Without one, the failure of a local model is shown, but it cannot pin a scene. A model behind an API has no recipe, so its setup is exact without one.
+- **Two setups never share a row.** v2.2 joins the names of a setup with ` / `, so names that hold that separator can make two setups read the same. The same goes for an effort with a `:` and a GPU name with an `@`. For those, the v2.3 `system_key` also spells out the fields. Every other `system_key` is the v2.2 one.
+- **A failure must be submitted with its recipe,** so that its setup is the same as the row's. Without one, the failure of a local model is shown, but it cannot pin a scene. A recipe without an `id` is no recipe. A model behind an API has no recipe, so its setup is exact without one.
 
 ### 6.1 Which failures pin a scene
 
@@ -170,6 +171,8 @@ A failure is published as a record: `failure` in the run metadata, with a `categ
 | From the opening on | Pins its scene if it is a scene of the suite and the first attempt of that exact setup. The scene scores 0, also for leftover scratch files |
 
 Infrastructure failures never pin. While `opens_at` is unset, no failure pins, and failure records change only the attempt counts.
+
+**Only Suite 2.0 runs are attempts.** Suite 1.0 has scenes of the same names, and its runs have no part in the decision.
 
 **Equal start times.** If a failure and another attempt started at the same time, the failure is the first. IDs, names and upload order do not decide.
 

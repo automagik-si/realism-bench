@@ -823,6 +823,15 @@ func runSlugIsPublic(m RunMeta, modelSlug string) bool {
 	return true
 }
 
+// RecipeID names the recipe of the run's setup. It is empty when the run has none, and also for a
+// recipe without an ID, which says nothing about the setup.
+func (m RunMeta) RecipeID() string {
+	if m.Recipe == nil {
+		return ""
+	}
+	return strings.TrimSpace(m.Recipe.ID)
+}
+
 // SystemKey uniquely identifies the evaluated configuration for leaderboard grouping.
 // If Model already embeds the trailing "-<effort>" suffix (e.g. "model-high" with effort="high"),
 // the redundant effort segment is omitted so identical configurations merge cleanly.
@@ -835,8 +844,8 @@ func (m RunMeta) SystemKey() string {
 	if eff != "" && !strings.HasSuffix(strings.ToLower(strings.TrimSpace(pubModel)), "-"+strings.ToLower(eff)) {
 		parts = append(parts, eff)
 	}
-	if m.Recipe != nil && strings.TrimSpace(m.Recipe.ID) != "" {
-		parts = append(parts, "recipe:"+strings.TrimSpace(m.Recipe.ID))
+	if id := m.RecipeID(); id != "" {
+		parts = append(parts, "recipe:"+id)
 	}
 	return strings.Join(parts, " / ")
 }

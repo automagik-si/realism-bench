@@ -2246,7 +2246,7 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error()) // names no path, see scoredRuns
 		return
 	}
-	rawAllRuns := scored.runs
+	rawAllRuns, configKey := scored.runs, setupKeyOf(scoring)
 	visibleAllRuns := s.filterVisibleRuns(rawAllRuns)
 	taskTiers := map[string]string{}
 	if tList, err := tasks.List(); err == nil {
@@ -2343,7 +2343,7 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 		}
 		sk := b.Meta.SystemKey()
 		if sv == tasks.SuiteVersionV2 {
-			sk = v22ConfigKey(b.Meta)
+			sk = configKey(b.Meta)
 		}
 		gk := sk + "\x00" + sv
 		vis := s.isRunVisible(b)
@@ -2560,7 +2560,7 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 		if cached, ok := suiteEnergyCache[cacheKey]; ok {
 			return cached
 		}
-		res := resolveSuiteEnergyV22(s.opts.Store, suiteBatchCache, cfgKey, sid, ensureSharedEnergyPool())
+		res := resolveSuiteEnergyV22(s.opts.Store, suiteBatchCache, configKey, cfgKey, sid, ensureSharedEnergyPool())
 		suiteEnergyCache[cacheKey] = res
 		return res
 	}
@@ -2590,7 +2590,7 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 		sv := effectiveSuiteVersion(b.Meta.SuiteVersion)
 		sk := b.Meta.SystemKey()
 		if sv == tasks.SuiteVersionV2 {
-			sk = v22ConfigKey(b.Meta)
+			sk = configKey(b.Meta)
 		}
 		gk := sk + "\x00" + sv
 		agg, ok := bySys[gk]
@@ -4660,11 +4660,11 @@ func (s *Server) handleRunDetail(w http.ResponseWriter, r *http.Request) {
 					applyUnreconciledSharedEnergyV22(&res)
 				}
 			} else {
-				list := scored.all
+				list, configKey := scored.all, setupKeyOf(scoring)
 				if scoring != scoringVersionV23 {
 					list, _ = s.opts.Store.List("")
 				}
-				sres := resolveSuiteEnergyV22(s.opts.Store, scored.batches, v22ConfigKey(b.Meta), sid, list)
+				sres := resolveSuiteEnergyV22(s.opts.Store, scored.batches, configKey, configKey(b.Meta), sid, list)
 				if sres.NeedsRecon && !sres.Reconciled {
 					applyUnreconciledSharedEnergyV22(&res)
 				}
