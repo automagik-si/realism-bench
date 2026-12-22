@@ -75,6 +75,7 @@ const REASONS: Record<string, string> = {
   mixed_row_judges: "its scenes were scored by different judges",
   mixed_models: "more than one AI model worked on it",
   pending_eval: "some scenes have not been checked yet",
+  unclassified_failure: "nobody has classified one of its failures yet",
   missing_started_at: "the start time is missing for some scenes",
   unverified_cost_provenance: "the source of the cost is not documented",
   exploratory_selection: "the list was asked for a different choice of runs",
@@ -149,41 +150,66 @@ export function sceneNotes(s: SceneScore): string[] {
   return notes;
 }
 
-const CORRECTED: Record<string, string> = { usage: "tokens and cost", energy: "energy" };
+const CORRECTED: Record<string, string> = { usage: "tokens and cost", energy: "energy", failure: "the kind of failure" };
 
 function correctedText(c: CorrectionNote): string {
   return (c.fields ?? []).map((f) => CORRECTED[f] ?? f).join(" and ") || "its data";
 }
 
-/** "2026-12-20" as "20 December 2026". */
-function plainDate(day: string): string {
-  const date = new Date(`${day}T00:00:00Z`);
+/** "2026-12-20", or a time on that day, as "20 December 2026". Go sends the year 1 for no time. */
+function plainDate(day = ""): string {
+  if (day.startsWith("0001-")) return "";
+  const date = new Date(`${day.slice(0, 10)}T00:00:00Z`);
   return Number.isNaN(date.getTime()) ? day : date.toLocaleDateString("en-GB", { dateStyle: "long", timeZone: "UTC" });
 }
+
+/** True before and after Season 1 opens. From then on a first attempt that fails costs its scene. */
+export const FAILURES_AND_SCORES = "Failures from before Season 1 do not change any score. Later ones can.";
 
 const FAILURES: Record<string, string> = {
   model_failure: "The scene broke a rule or did not work.",
   leftover_files: "Only files that the agent left behind failed the check.",
-  infrastructure: "The attempt never reached the model, so it does not count.",
+  infrastructure: "The attempt never reached the model.",
   unclassified: "Nobody has decided yet why it failed.",
 };
 
+/** What a published failure says about itself, and whether it counts. A correction can change its kind. */
+export function failureFacts({ meta, score }: RunBundle): [string, string][] {
+  const kind = score?.failure_category ?? meta.failure?.category ?? "";
+  const counts =
+    kind === "infrastructure" ? "No."
+    : score?.scoring_version === "v2.2" ? `Not yet: scoring v2.2 does not count attempts. ${FAILURES_AND_SCORES}`
+    : `Yes, as an attempt. ${FAILURES_AND_SCORES}`;
+  return [
+    ["Reported reason", meta.failure?.reason || "Not recorded"],
+    ["Kind of failure", FAILURES[kind] ?? "Not recorded"],
+    ["Does it count?", counts],
+    ["Started", plainDate(meta.started_at)],
+    ["Published", plainDate(meta.failure?.received_at)],
+  ];
+}
+
+function correctionNotes(score: RunBundle["score"]): string[] {
+  return (score?.corrections ?? []).map((c) => `Corrected on ${plainDate(c.date)}: ${correctedText(c)}. Reason: ${c.reason.replace(/\.$/, "")}. Source: ${c.source.replace(/\.$/, "")}.`);
+}
+
+/** Why a failure is listed under this kind, if somebody changed it. */
+export function failureNotes({ score }: RunBundle): string[] {
+  return correctionNotes(score && { ...score, corrections: score.corrections?.filter((c) => c.fields?.includes("failure")) });
+}
+
 /** What a reader must know before looking at the numbers of a run. */
-export function runNotes({ meta, score, eval: ev }: RunBundle): string[] {
+export function runNotes({ score, eval: ev }: RunBundle): string[] {
   const notes: string[] = [];
   const because = (reason?: string) => (reason ? `: ${reason.replace(/\.$/, "")}` : "");
-  if (meta.failure) notes.push(`This attempt failed${because(meta.failure.reason)}. ${FAILURES[meta.failure.category] ?? ""}`.trim());
-  else if (ev && !ev.passed) notes.push(`This scene failed the checks${because(ev.failure_reason)}. It scores zero.`);
+  if (ev && !ev.passed) notes.push(`This scene failed the checks${because(ev.failure_reason)}. It scores zero.`);
   if (score?.mixed_models) {
     notes.push("More than one AI model worked on this scene. The score stays, but the model gets no rank and no award.");
   }
   if (score?.energy_status === "not_measured") {
     notes.push("Energy counts as not measured, because the stored reading cannot be trusted.");
   }
-  for (const c of score?.corrections ?? []) {
-    notes.push(`Corrected on ${plainDate(c.date)}: ${correctedText(c)}. Reason: ${c.reason.replace(/\.$/, "")}. Source: ${c.source.replace(/\.$/, "")}.`);
-  }
-  return notes;
+  return [...notes, ...correctionNotes(score)];
 }
 
 /** The AI models that answered, with their tokens, largest first. Empty when nobody recorded it. */

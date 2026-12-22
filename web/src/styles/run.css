@@ -13,6 +13,10 @@
 .chapters button:hover { color: var(--room-text); }
 .chapters button > span { display: block; padding-top: 4px; }
 
+.failed { max-width: 860px; padding-top: 40px; padding-bottom: 60px; }
+.failed .lead { margin-top: 8px; }
+.failed .facts { margin-top: 24px; }
+
 .run section { margin-top: clamp(48px, 6vw, 84px); }
 .run h2 { margin-bottom: 12px; }
 

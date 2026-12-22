@@ -9,7 +9,7 @@ import {
   costText, fpsText, helpersText, join, mark as given, NOT_MEASURED, ratingsText, runCost, runEnergy, runEnergyText, runJudge, runTokens, sceneJudge, takenForRealText, timeText, tokensText,
 } from "../values.ts";
 import {
-  countText, criterionName, criterionText, effortText, idText, isSuite2Scoring, judgeWord, modelName, notCountedText, points,
+  countText, criterionName, criterionText, effortText, failureFacts, failureNotes, idText, isSuite2Scoring, judgeWord, modelName, notCountedText, points,
   orderText, programText, runNotes, scoreParts, servedText, severalJudges, withoutReferences,
 } from "../plain.ts";
 import { ANGLES, CHECKS, findScene, sceneName, sceneOf, timecode, type Scene } from "../scenes.ts";
@@ -44,7 +44,7 @@ export function Run({ id, voteCutoff }: Props) {
   }, [id, voteCutoff]);
 
   useEffect(() => {
-    if (run) document.title = `${modelName(run.meta)}, ${sceneName(run.meta.task)} · Realism Mark`;
+    if (run) document.title = `${run.meta.failure ? "Failed attempt: " : ""}${modelName(run.meta)}, ${sceneName(run.meta.task)} · Realism Mark`;
   }, [run]);
 
   if (error) {
@@ -61,7 +61,33 @@ export function Run({ id, voteCutoff }: Props) {
     return <div className="room film" aria-busy="true"><div className="film-box"><span className="frame" /></div></div>;
   }
 
-  return <RunView run={run} voteCutoff={voteCutoff} />;
+  return run.meta.failure ? <FailedAttempt run={run} /> : <RunView run={run} voteCutoff={voteCutoff} />;
+}
+
+/** A published failure is a record without a film, an evaluation or a score. */
+export function FailedAttempt({ run }: { run: RunBundle }) {
+  const { meta } = run;
+  const notes = failureNotes(run);
+  return (
+    <div className="page failed">
+      <h1>Failed attempt: {sceneName(meta.task)}</h1>
+      <p className="lead">
+        by {modelName(meta)}{meta.effort ? `, ${effortText(meta.effort)}` : ""}. There is no film and no score.
+      </p>
+      <Facts
+        items={[
+          ...failureFacts(run),
+          ["Agent program", programText(meta.harness, meta.harness_version)],
+          ["Setup", meta.recipe?.badge || meta.recipe?.id],
+        ]}
+      />
+      {notes.length > 0 && <ul className="notes">{notes.map((n) => <li key={n}>{n}</li>)}</ul>}
+      <div className="buttons">
+        <Link className="button" href={findScene(meta.task) ? `/?scene=${meta.task}` : "/"}>See this scene by other models</Link>
+        <Link className="button quiet" href="/about">How it works</Link>
+      </div>
+    </div>
+  );
 }
 
 export function RunView({ run, voteCutoff }: { run: RunBundle; voteCutoff?: string }) {
@@ -69,7 +95,7 @@ export function RunView({ run, voteCutoff }: { run: RunBundle; voteCutoff?: stri
   const scene = findScene(meta.task);
   const mark = runJudge(run);
   const notes = runNotes(run);
-  const failed = Boolean(meta.failure) || ev?.passed === false;
+  const failed = ev?.passed === false;
   const cost = runCost(run);
   const costNote = cost && join(!cost.low && cost.note, cost.before && `corrected from ${costText(cost.before)}`);
   const total = given(score?.total);
@@ -179,7 +205,7 @@ function Film({ run, scene }: { run: RunBundle; scene?: Scene }) {
             <source src={master} />
           </video>
         ) : (
-          <div className="empty">{meta.failure ? "This attempt failed, so there is no film." : "No film was recorded."}</div>
+          <div className="empty">No film was recorded.</div>
         )}
       </div>
       <div className="film-foot">

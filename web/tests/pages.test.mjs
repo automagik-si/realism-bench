@@ -70,14 +70,68 @@ test("a failed attempt says so once, and is not called unjudged", () => {
   const failed = {
     ...run,
     judges: [],
-    meta: { ...run.meta, failure: { category: "unclassified", reason: "the page stayed black" } },
     eval: { task: run.meta.task, passed: false, failure_reason: "the page stayed black" },
     score: { ...run.score, judge_status: "pending" },
   };
   const page = text(Run.RunView, { run: failed });
-  assert.match(page, /This attempt failed: the page stayed black\. Nobody has decided yet why it failed\./);
+  assert.match(page, /This scene failed the checks: the page stayed black\. It scores zero\./);
   assert.equal(page.match(/stayed black/g).length, 1);
   assert.doesNotMatch(page, /not been judged yet|Not finished|How it was checked/);
+});
+
+test("the page of a published failure says what failed and why, and shows no film, score or measurement", () => {
+  // As the server answers for a record: an empty evaluation, and a score of zero.
+  const record = {
+    meta: {
+      id: "r-wet-lot/failed_20261222-120000_codex_gpt-6.3-astra", task: "r-wet-lot", suite_version: "2.0", model: "gpt-6.3-astra", effort: "high", harness: "codex",
+      started_at: "2026-12-18T03:00:00Z", wall_s: 486.5, usage: { total_tokens: 566764, cost_usd: 0.18872 },
+      failure: { category: "unclassified", reason: "<b>the page stayed black</b>", received_at: "2026-12-22T20:40:57.1Z" },
+    },
+    eval: { task: "r-wet-lot", passed: false, failure_reason: "<b>the page stayed black</b>", http_status: 0, tests_passed: 0 },
+    judge: null,
+    judges: [],
+    score: { scoring_version: "v2.3", failure_category: "unclassified", total: 0, human: 0, gate: 0, perf: 0, cost_effective_usd: 0.18872, cost_basis: "billed", judge_status: "none", corrections: [] },
+  };
+  const page = (meta = {}, score = {}) => text(Run.FailedAttempt, { run: { ...record, meta: { ...record.meta, ...meta }, score: { ...record.score, ...score } } });
+  const now = page();
+  assert.match(now, /Failed attempt: Wet parking lot by GPT-6\.3 Astra, high effort\. There is no film and no score\./);
+  assert.match(now, /Reported reason &lt;b&gt;the page stayed black&lt;\/b&gt; Kind of failure Nobody has decided yet why it failed\./);
+  assert.match(now, /Does it count\? Yes, as an attempt\. Failures from before Season 1 do not change any score\. Later ones can\. Started 18 December 2026 Published 22 December 2026/);
+  assert.doesNotMatch(now, /10,000|\$|tokens|Helpers|How it was|Judg|undefined|NaN|\b0\b/);
+  assert.match(page({}, { scoring_version: "v2.2", failure_category: undefined }), /Does it count\? Not yet: scoring v2\.2 does not count attempts\. Failures from before Season 1/);
+
+  // A correction changes the kind, and says so. Other corrections have nothing to do with it.
+  const corrected = page({}, { failure_category: "infrastructure", corrections: [
+    { date: "2026-12-23", source: "session logs", reason: "no model answered", fields: ["failure"] },
+    { date: "2026-12-24", source: "invoice", reason: "tokens counted twice", fields: ["usage"] },
+  ] });
+  assert.match(corrected, /Kind of failure The attempt never reached the model\. Does it count\? No\. /);
+  assert.match(corrected, /Corrected on 23 December 2026: the kind of failure\. Reason: no model answered\. Source: session logs\./);
+  assert.doesNotMatch(corrected, /counted twice/);
+
+  // Nothing is made up for what a record lacks.
+  const bare = page({ failure: { category: "new_kind" }, started_at: "0001-01-01T00:00:00Z", effort: "", task: "other" }, { failure_category: undefined });
+  assert.match(bare, /Failed attempt: other by GPT-6\.3 Astra\. .* Reported reason Not recorded Kind of failure Not recorded/);
+  assert.doesNotMatch(bare, /Started|Published|undefined|Invalid|0001/);
+});
+
+test("a row says how many known attempts passed only when the server counts them", () => {
+  const { attempts_passed, attempts, infrastructure_failures, unclassified_failures, ...base } = row("gpt-6.3-astra");
+  const both = (counts) => {
+    const r = { ...base, ...counts };
+    return details(r) + text(Ranking.Ranking, { rows: [r], official: true, withoutVotes: false, hardwareRate: 0, cutoff: "" });
+  };
+  for (const none of [{}, { attempts: null, attempts_passed: null }, { attempts: 7 }, { attempts_passed: 5 }, { attempts: 0, attempts_passed: 0, infrastructure_failures: 0, unclassified_failures: 0 }]) {
+    assert.doesNotMatch(both(none), /attempts passed|Attempts|failure is|failures are|Season/, JSON.stringify(none));
+  }
+  const all = both({ attempts: 5, attempts_passed: 5, infrastructure_failures: 0, unclassified_failures: 0 });
+  assert.equal(all.match(/5 of 5 known attempts passed/g).length, 1, "only in the details");
+  assert.doesNotMatch(all, /100%|0 failures|Season/);
+  const some = both({ attempts: 7, attempts_passed: 5, infrastructure_failures: 1, unclassified_failures: 2 });
+  assert.match(some, /Attempts 5 of 7 known attempts passed, 1 more never reached the model and does not count, 2 failures are not classified yet Failures and scores Failures from before Season 1 do not change any score\. Later ones can\./);
+  assert.equal(some.match(/5 of 7 known attempts passed/g).length, 2, "in the list and in the details");
+  assert.match(both({ attempts: 2, attempts_passed: 0 }), /0 of 2 known attempts passed/);
+  assert.match(both({ attempts: 0, attempts_passed: 0, infrastructure_failures: 2 }), /Attempts 2 more never reached the model and do not count/);
 });
 
 test("a v2.3 row shows mixed models, corrections and unreadable reports", () => {
@@ -137,8 +191,8 @@ test("a panel's criteria stand once, with the score of every judge that counts",
 });
 
 test("How it works says only what is true for the version that is served", () => {
-  const panelOnly = /also never scores a model|fixed panel|not told who made|Failed attempts are published/;
-  const singleOnly = /One judge for each scene|not hidden from it|You do not see the failures/;
+  const panelOnly = /also never scores a model|fixed panel|not told who made/;
+  const singleOnly = /One judge for each scene|not hidden from it/;
   const { judge_panel, season, ...board } = v23.leaderboard;
   const v22 = { ...board, scoring_version: "v2.2", judge_models: ["gemini-4-neon-medium", "gpt-6.3-astra"], provisional: true, verified_reality_votes: 0 };
   v22.rows = v22.rows.map((r) => ({ ...r, is_reality: false, provider: "Alibaba", judge_models: ["gpt-6.3-astra"], scene_scores: r.scene_scores.map((s) => ({ ...s, cost_basis: "electricity" })) }));
@@ -167,6 +221,7 @@ test("How it works says only what is true for the version that is served", () =>
   for (const page of [now, later, offline]) {
     assert.match(page, /That is an opinion, not a measurement/);
     assert.match(page, /up to 10,000 points/);
+    assert.match(page, /Failures do not change scores before Season 1\. .* Once Season 1 opens, a model whose first attempt at a scene fails gets 0 for that scene/);
     assert.doesNotMatch(page, /100% fair|undefined|NaN/);
   }
 });

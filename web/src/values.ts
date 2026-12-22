@@ -85,7 +85,7 @@ export function sceneCost(row: LeaderboardRow, s: SceneScore, wrong: Runs): Cost
 
 export function rowCost(row: LeaderboardRow, wrong: Runs): Cost | null {
   const [have, all] = (row.cost_coverage ?? "").split("/").map(Number);
-  return cost(row.has_cost ? row.avg_cost_usd : null, row.cost_basis, costTooLow(row, wrong), { cover: some(have, all), total: row.total_cost_usd });
+  return cost(row.has_cost ? row.avg_cost_usd : null, row.cost_basis, costTooLow(row, wrong), { cover: some(have, all), total: have < all ? null : row.total_cost_usd });
 }
 
 export function winnerCost(w: OutlierCategoryWinner, wrong: Runs): Cost | null {
@@ -199,8 +199,9 @@ export function tokensText(run: RunBundle): string {
 
 export function rowTokensText(row: LeaderboardRow): string {
   const n = amount(row.avg_output_tokens);
-  // The server sends the sum only when every scene has its tokens.
-  return n === null ? NOT_RECORDED : join(formatTokens(n), amount(row.total_output_tokens) === null && "not recorded for every scene");
+  // The server sends the sum when every finished scene has its tokens. Some may not be finished.
+  const whole = amount(row.total_output_tokens) !== null && (row.scenes_completed ?? row.scenes_total) >= row.scenes_total;
+  return n === null ? NOT_RECORDED : join(formatTokens(n), !whole && "not recorded for every scene");
 }
 
 export function rowSpeedText(row: LeaderboardRow): string {
@@ -294,6 +295,28 @@ export function pairsText(row: LeaderboardRow): string {
     `${row.wins ?? 0} won`,
     `${row.losses ?? 0} lost`,
     amount(row.arena_opponents) && `${row.arena_opponents} opponents`,
+  );
+}
+
+/* Attempts */
+
+/** Empty when the server does not count attempts, as in v2.2. That says nothing about failures. */
+function passedText(row: LeaderboardRow): string {
+  const [passed, all] = [mark(row.attempts_passed), amount(row.attempts)];
+  return passed === null || all === null ? "" : `${passed} of ${all} known attempts passed`;
+}
+
+/** The same, only for a setup that failed at least once. */
+export function failuresText(row: LeaderboardRow): string {
+  return (row.attempts ?? 0) > (row.attempts_passed ?? 0) ? passedText(row) : "";
+}
+
+export function attemptsText(row: LeaderboardRow): string {
+  const [lost, open] = [amount(row.infrastructure_failures), amount(row.unclassified_failures)];
+  return join(
+    passedText(row),
+    lost && `${lost} more never reached the model and ${lost === 1 ? "does" : "do"} not count`,
+    open && `${open} ${open === 1 ? "failure is" : "failures are"} not classified yet`,
   );
 }
 
