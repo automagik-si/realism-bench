@@ -3,6 +3,7 @@ package sandbox
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -355,5 +356,45 @@ func TestFinishCleansUpOnceAfterAgentRemovesWritePermission(t *testing.T) {
 	}
 	if err := p.out.Finish(); err != nil {
 		t.Errorf("Finish ran twice: %v", err)
+	}
+}
+
+// Telemetry looks for the workspace's real path, so its symlinked path must stay a symlink.
+func TestPlanLinksWorkspaceWithSymlinkedHomeAndStore(t *testing.T) {
+	h := newPlanHome(t)
+	moved := filepath.Join(t.TempDir(), "store")
+	if err := os.Rename(h.path("store"), moved); err != nil {
+		t.Fatal(err)
+	}
+	h.link(moved, "store")
+	link := planHome{t, filepath.Join(t.TempDir(), "home-link")}
+	if err := os.Symlink(h.dir, link.dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", link.dir)
+	real, err := filepath.EvalSymlinks(filepath.Join(moved, "run/workspace"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := strings.Join(link.plan(Request{Harness: "claude"}).args(), " ")
+	if want := " --bind " + real + " " + real + " --symlink " + real + " " + h.path("store/run/workspace") +
+		" --chdir " + link.path("store/run/workspace"); !strings.HasSuffix(args, want) {
+		t.Errorf("args = %s\nwant them to end in %s", args, want)
+	}
+}
+
+// With capabilities in its own namespace the agent could unmount its private home and read the
+// real one below it.
+func TestPlanGivesNoPrivilegesAndCoversHome(t *testing.T) {
+	h := newPlanHome(t)
+	p := h.plan(Request{Harness: "claude"})
+	args := p.args()
+	for _, bad := range []string{"--cap-add", "--uid", "--gid"} {
+		if slices.Contains(args, bad) {
+			t.Errorf("bwrap is started with %s", bad)
+		}
+	}
+	if want := " --bind " + filepath.Join(p.private, "home") + " " + h.dir + " "; !strings.Contains(strings.Join(args, " "), want) {
+		t.Errorf("the private home is not mounted: %v", args)
 	}
 }
