@@ -1235,9 +1235,6 @@ func printScoringComparison(store *runstore.Store, taskFilter string, asJSON boo
 	if err != nil {
 		return err
 	}
-	if asJSON {
-		return json.NewEncoder(os.Stdout).Encode(map[string]json.RawMessage{"v2.2": v22, "v2.3": v23})
-	}
 	type row struct {
 		SystemKey  string `json:"system_key"`
 		IsReality  bool   `json:"is_reality"`
@@ -1248,10 +1245,17 @@ func printScoringComparison(store *runstore.Store, taskFilter string, asJSON boo
 		Judging    string `json:"judge_status"`
 	}
 	var before, after struct {
-		Rows []row `json:"rows"`
+		Rows      []row    `json:"rows"`
+		Unmatched []string `json:"corrections_unmatched"`
 	}
 	if err := errors.Join(json.Unmarshal(v22, &before), json.Unmarshal(v23, &after)); err != nil {
 		return err
+	}
+	for _, id := range after.Unmatched {
+		fmt.Fprintf(os.Stderr, "warning: a record in corrections.jsonl fits no Suite 2.0 run of this store: %s\n", id)
+	}
+	if asJSON {
+		return json.NewEncoder(os.Stdout).Encode(map[string]json.RawMessage{"v2.2": v22, "v2.3": v23})
 	}
 	old := map[string]row{}
 	for _, r := range before.Rows {

@@ -187,7 +187,10 @@ func TestV22ResponsesUnchanged(t *testing.T) {
 	check("v2.2 store", seedV23Store(t))
 	withEvidence := seedV23Store(t)
 	seedPanelReports(t, withEvidence)
-	check("store with panel reports", withEvidence)
+	writeCorrections(t, withEvidence, usageCorrection)
+	check("store with panel reports and corrections", withEvidence)
+	writeCorrections(t, withEvidence, "{")
+	check("store with an invalid corrections file", withEvidence)
 }
 
 func panelReport(judge string, score float64, blind bool) runstore.JudgeReport {
