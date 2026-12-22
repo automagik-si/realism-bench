@@ -166,7 +166,12 @@ func correctRun(b *runstore.RunBundle, corrections []correction) []correction {
 	var applied []correction
 	if usage != nil {
 		u := *usage.Usage
-		u.IsLocal = u.IsLocal || (b.Meta.Usage != nil && b.Meta.Usage.IsLocal)
+		if stored := b.Meta.Usage; stored != nil {
+			u.IsLocal = u.IsLocal || stored.IsLocal
+			if u.ModelsServed == nil {
+				u.ModelsServed = stored.ModelsServed
+			}
+		}
 		b.Meta.Usage = &u
 		applied = append(applied, *usage)
 	}

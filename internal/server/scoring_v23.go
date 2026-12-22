@@ -132,10 +132,7 @@ func modelFamilies(names ...string) map[string]bool {
 // runFamilies returns every family that had a part in the run. The harness does not count:
 // Qwen inside Claude Code is not a Claude model.
 func runFamilies(meta runstore.RunMeta) map[string]bool {
-	names := append([]string{meta.Model, meta.ProducingRoute}, meta.ModelAliases...)
-	if meta.Recipe != nil {
-		names = append(names, meta.Recipe.Model, meta.Recipe.WeightsRepo)
-	}
+	names := append(ownModelNames(meta), servedModels(meta)...)
 	if o := meta.Orchestration; o != nil {
 		names = append(names, o.OrchestratorModel, o.WorkerModel, o.VerifierModel)
 	}

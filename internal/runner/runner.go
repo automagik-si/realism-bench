@@ -520,6 +520,10 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 		StartedAt:        time.Now().UTC(),
 		Hardware:         hw,
 		Recipe:           req.Recipe,
+		Sandbox:          "none",
+	}
+	if sandboxed {
+		meta.Sandbox = "bwrap"
 	}
 	if err := store.SaveMeta(runDir, meta); err != nil {
 		return runstore.RunBundle{}, err

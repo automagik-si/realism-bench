@@ -43,7 +43,13 @@ type UsageInfo struct {
 	CostSource        string  `json:"cost_source,omitempty"`   // "harness" | "pricing_table" | "electricity" | "manual" | "hybrid"
 	CostCoverage      string  `json:"cost_coverage,omitempty"` // "" | "complete" | "partial" | "incomplete"
 	IsLocal           bool    `json:"is_local,omitempty"`
+	// ModelsServed is the tokens per model name, exactly as the session logs name it. It adds up
+	// to TotalTokens and is absent when no session log was read.
+	ModelsServed map[string]int64 `json:"models_served,omitempty"`
 }
+
+// UnknownModel is the ModelsServed entry for tokens that the log gives no model name.
+const UnknownModel = "unknown"
 
 // EnergyInfo records electrical power and energy spent during a run (primarily for local models).
 type EnergyInfo struct {
@@ -163,6 +169,7 @@ type RunMeta struct {
 	Orchestration    *OrchestrationInfo `json:"orchestration,omitempty"`
 	Recipe           *RecipeInfo        `json:"recipe,omitempty"`
 	Failure          *FailureInfo       `json:"failure,omitempty"`
+	Sandbox          string             `json:"sandbox,omitempty"` // "bwrap" | "none"; empty when not recorded
 	SubmittedURL     string             `json:"submitted_url,omitempty"`
 	// PublicID pins the host-neutral alias a run was published under. The server records it
 	// before a metadata change (such as PATCH /recipe) could alter what PublicRunID derives,
@@ -479,6 +486,17 @@ func SanitizeMetaForPublic(m RunMeta) RunMeta {
 	m.Recipe = SanitizeRecipeForPublic(m.Recipe, sanitizeLocal)
 	m.Orchestration = SanitizeOrchestrationForPublic(m.Orchestration)
 	m.Command = ""
+	if m.Sandbox != "bwrap" && m.Sandbox != "none" {
+		m.Sandbox = ""
+	}
+	if m.Usage != nil && m.Usage.ModelsServed != nil {
+		u := *m.Usage
+		u.ModelsServed = map[string]int64{}
+		for name, tokens := range m.Usage.ModelsServed {
+			u.ModelsServed[CanonicalModel(name, nil, sanitizeLocal)] += tokens
+		}
+		m.Usage = &u
+	}
 	return m
 }
 

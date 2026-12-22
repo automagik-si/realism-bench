@@ -594,6 +594,7 @@ type v22SceneResult struct {
 	JudgeScore               float64
 	JudgeModel               string
 	Judging                  judgeVerdict
+	Mixed                    bool // v2.3: another model served part of the run
 	WallValid                bool
 	WallS                    float64
 	Cost                     v22CostResolution
@@ -605,13 +606,14 @@ type v22SceneResult struct {
 	DistinctVot              int
 }
 
-// The scoring version decides only where the judge's verdict comes from.
+// The scoring version decides where the judge's verdict comes from, and only v2.3 labels mixed runs.
 func scoreScene(version string, b *runstore.RunBundle, votes *v22RunVotes) v22SceneResult {
 	var res v22SceneResult
 	if b == nil {
 		return res
 	}
 	res.Completed = true
+	res.Mixed = version == scoringVersionV23 && mixedModels(b.Meta)
 	res.MissingStartedAt = b.Meta.StartedAt.IsZero()
 	if isFinitePos(b.Meta.WallSeconds) {
 		res.WallValid = true
@@ -1342,7 +1344,9 @@ func computeV22OutlierCategoriesAndBadges(
 			continue
 		}
 		rows[i].BadgeScope = v22BadgeScopeAllConfigs
-		v2Idx = append(v2Idx, i)
+		if !rows[i].MixedModels {
+			v2Idx = append(v2Idx, i)
+		}
 	}
 	if len(v2Idx) == 0 {
 		return []OutlierCategory{}, []OutlierCategoryWinner{}

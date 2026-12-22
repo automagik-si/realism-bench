@@ -12,3 +12,6 @@ func OpenSeasonAt(t *testing.T, at time.Time) {
 	currentSeason.OpensAt = &at
 	t.Cleanup(func() { currentSeason = old })
 }
+
+// MixedModels is the rule for runs that more than one model served.
+var MixedModels = mixedModels

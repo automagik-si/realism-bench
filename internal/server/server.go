@@ -209,15 +209,17 @@ func stripV22FieldsForLegacyRecipe(rec *runstore.RecipeInfo) *runstore.RecipeInf
 }
 
 // stripV22FieldsForLegacyMeta returns a copy of meta with RFC v2.2-only nested fields cleared
-// (recipe.weights_license, usage.cost_coverage, energy.shared_batch, energy.suite_energy_wh)
+// (recipe.weights_license, usage.cost_coverage, energy.shared_batch, energy.suite_energy_wh), and
+// the v2.3 ones (usage.models_served, sandbox),
 // without mutating the original pointers so Suite 1.0 responses match base adbcd6b2 byte-for-byte.
 func stripV22FieldsForLegacyMeta(meta runstore.RunMeta) runstore.RunMeta {
+	meta.Sandbox = ""
 	if meta.Recipe != nil {
 		meta.Recipe = stripV22FieldsForLegacyRecipe(meta.Recipe)
 	}
 	if meta.Usage != nil {
 		u := *meta.Usage
-		u.CostCoverage = ""
+		u.CostCoverage, u.ModelsServed = "", nil
 		meta.Usage = &u
 	}
 	if meta.Energy != nil {
@@ -1141,6 +1143,7 @@ type SceneScore struct {
 	JudgeModel           string `json:"judge_model,omitempty"`
 	JudgePanel           string `json:"judge_panel,omitempty"`
 	JudgeStatus          string `json:"judge_status,omitempty"`
+	MixedModels          bool   `json:"mixed_models,omitempty"`
 	Runs                 int    `json:"runs"`
 	RunID                string `json:"run_id,omitempty"`
 	ScreenshotURL        string `json:"screenshot_url,omitempty"`
@@ -1234,6 +1237,7 @@ type sceneScoreV22 struct {
 	JudgeModel           string   `json:"judge_model,omitempty"`
 	JudgePanel           string   `json:"judge_panel,omitempty"`
 	JudgeStatus          string   `json:"judge_status,omitempty"`
+	MixedModels          bool     `json:"mixed_models,omitempty"`
 	Runs                 int      `json:"runs"`
 	RunID                string   `json:"run_id,omitempty"`
 	ScreenshotURL        string   `json:"screenshot_url,omitempty"`
@@ -1362,6 +1366,7 @@ func (s SceneScore) MarshalJSON() ([]byte, error) {
 		JudgeModel:           s.JudgeModel,
 		JudgePanel:           s.JudgePanel,
 		JudgeStatus:          s.JudgeStatus,
+		MixedModels:          s.MixedModels,
 		Runs:                 s.Runs,
 		RunID:                s.RunID,
 		ScreenshotURL:        s.ScreenshotURL,
@@ -1583,6 +1588,7 @@ type LeaderboardRow struct {
 	JudgeStatus            string   `json:"judge_status,omitempty"`
 	JudgePanel             string   `json:"judge_panel,omitempty"`
 	*AttemptTally                   // v2.3 only
+	MixedModels            bool     `json:"mixed_models,omitempty"`
 	Provisional            bool     `json:"provisional"`
 	Eligible               bool     `json:"eligible"`
 	ExclusionReasons       []string `json:"exclusion_reasons,omitempty"`
@@ -1815,6 +1821,7 @@ type leaderboardRowV22 struct {
 	JudgeStatus            string               `json:"judge_status"`
 	JudgePanel             string               `json:"judge_panel,omitempty"`
 	*AttemptTally                               // v2.3 only
+	MixedModels            bool                 `json:"mixed_models,omitempty"`
 	Provisional            bool                 `json:"provisional"`
 	Eligible               bool                 `json:"eligible"`
 	ExclusionReasons       []string             `json:"exclusion_reasons"`
@@ -2086,6 +2093,7 @@ func (r LeaderboardRow) MarshalJSON() ([]byte, error) {
 		JudgeStatus:            r.JudgeStatus,
 		JudgePanel:             r.JudgePanel,
 		AttemptTally:           r.AttemptTally,
+		MixedModels:            r.MixedModels,
 		Provisional:            r.Provisional,
 		Eligible:               r.Eligible,
 		ExclusionReasons:       ex,
@@ -3564,6 +3572,8 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 					ss.CostDocumented = &costDoc
 					ss.JudgeValid = &judgeOK
 					ss.JudgePanel, ss.JudgeStatus = res.Judging.panel, res.Judging.status
+					ss.MixedModels = res.Mixed
+					r.MixedModels = r.MixedModels || res.Mixed
 					judgingPartial = judgingPartial || res.Judging.status == "partial"
 					judgingError = judgingError || res.Judging.status == "error"
 
@@ -4146,6 +4156,9 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 			} else if v22CostDocumentedPassed < len(activeScenes) {
 				reasons = append(reasons, "unverified_cost_provenance")
 			}
+			if r.MixedModels {
+				reasons = append(reasons, "mixed_models")
+			}
 			r.ExclusionReasons = reasons
 			if len(reasons) == 0 {
 				r.Eligible = true
@@ -4706,6 +4719,9 @@ func (s *Server) handleRunDetail(w http.ResponseWriter, r *http.Request) {
 		} else if !res.Cost.Documented {
 			exclusionReasons = append(exclusionReasons, "unverified_cost_provenance")
 		}
+		if res.Mixed {
+			exclusionReasons = append(exclusionReasons, "mixed_models")
+		}
 		eligible := len(exclusionReasons) == 0
 		provisional := !eligible || res.Cost.Basis == "provisional_proxy"
 
@@ -4778,7 +4794,8 @@ func (s *Server) handleRunDetail(w http.ResponseWriter, r *http.Request) {
 			scoreOut["judge_panel"] = verdict.panel
 			out["judges"] = verdict.reports
 			scoreOut["energy_status"] = energyStatus(storedEnergy, b.Meta.Energy)
-			scoreOut["usage"] = b.Meta.Usage
+			scoreOut["usage"] = publicBundle(&b).Meta.Usage
+			scoreOut["mixed_models"] = res.Mixed
 			records := make([]map[string]string, len(applied))
 			for i, c := range applied {
 				records[i] = map[string]string{"date": c.Date, "source": c.Source, "reason": c.Reason}
