@@ -47,8 +47,8 @@ type UsageInfo struct {
 	CostCoverage      string  `json:"cost_coverage,omitempty"` // "" | "complete" | "partial" | "incomplete"
 	IsLocal           bool    `json:"is_local,omitempty"`
 	// ModelsServed is the tokens per model name. A local run has the names of the session logs. In
-	// public metadata, the run's own model has only its public name. It adds up to TotalTokens and
-	// is absent when no session log was read.
+	// public metadata, the run's own model has only its public name and those that the run declares.
+	// It adds up to TotalTokens and is absent when no session log was read.
 	ModelsServed map[string]int64 `json:"models_served,omitempty"`
 }
 
@@ -505,6 +505,9 @@ func (m RunMeta) PublicModel() string {
 // SanitizeMetaForPublic(SanitizeMetaForPublic(m)) == SanitizeMetaForPublic(m). On Suite 2.0,
 // display/route hints strip host aliases without promoting m.IsLocal to true.
 func SanitizeMetaForPublic(m RunMeta) RunMeta {
+	if m.Usage != nil && m.Usage.ModelsServed != nil {
+		m.ProducingRoute = m.Route() // as an upload does
+	}
 	switch strings.ToLower(strings.TrimSpace(m.EndpointLocality)) {
 	case "local":
 		m.EndpointLocality = "local"
@@ -545,13 +548,13 @@ func SanitizeMetaForPublic(m RunMeta) RunMeta {
 		u := *m.Usage
 		u.ModelsServed = map[string]int64{}
 		for name, tokens := range m.Usage.ModelsServed {
-			public := final
-			if !own(name) {
-				if public = publicServedName(name, sanitizeLocal); public != UnknownModel && (public == final || own(public)) {
-					public = HiddenModel // or it would be the run's own the next time
+			shown, isOwn := own(name)
+			if !isOwn {
+				if shown = publicServedName(name, sanitizeLocal); m.IsOwnModel(shown) {
+					shown = HiddenModel // or it would be the run's own the next time
 				}
 			}
-			u.ModelsServed[public] += tokens
+			u.ModelsServed[shown] += tokens
 		}
 		m.Usage = &u
 	}
@@ -759,7 +762,7 @@ func publicServedName(name string, isLocal bool) string {
 		tagged && !modelTag.MatchString(tag),
 		strings.Contains(modelDots.ReplaceAllString(leaf, ""), "."),
 		// Vertex AI's "claude-opus-5-6@20260101" is the only "@" that is no login.
-		dated && (tagged || !revisionDate.MatchString(suffix[1:]) || !vendorModel.MatchString(leaf)):
+		dated && (tagged || !revisionDate.MatchString(date) || !vendorModel.MatchString(leaf)):
 		base = ""
 	}
 	clean := SanitizeRoleModelForPublic(base)
