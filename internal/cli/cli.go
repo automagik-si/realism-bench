@@ -236,7 +236,7 @@ func cmdRun(ctx context.Context, args []string) error {
 		videoSec    = fs.Int("video-seconds", 0, "override showcase video capture duration (seconds)")
 		autoSubmit  = fs.Bool("submit", false, "force cloud submission after eval (automatic by default when cloud_token is configured)")
 		noSubmit    = fs.Bool("no-submit", false, "disable automatic cloud submission after eval")
-		isLocal     = fs.Bool("local", false, "mark this model as locally hosted (energy is sampled automatically only if the recipe names hardware found on this machine; otherwise use --power-cmd or --watts)")
+		isLocal     = fs.Bool("local", false, "mark this model as locally hosted (energy is sampled automatically only if the recipe names NVIDIA cards found on this machine; otherwise use --power-cmd or --watts)")
 		costUSD     = fs.Float64("cost-usd", 0, "explicit run cost in USD (overrides automatic harness/pricing detection)")
 		powerCmd    = fs.String("power-cmd", "", "shell command returning live watts draw (e.g. remote nvidia-smi) for local energy integration")
 		manualWatts = fs.Float64("watts", 0, "measured average rig power draw in watts (for local energy Wh integration)")

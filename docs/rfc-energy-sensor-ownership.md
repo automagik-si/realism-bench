@@ -14,23 +14,26 @@ The other two sensors had the same fault. A client with its own NVIDIA card woul
 
 ## 2. Decision
 
-A sensor is read automatically only when the run names its inference hardware (the recipe's `hardware_gpus`) and that name matches the sensor's own device. Otherwise the run has no energy, and the operator is told why and how to fix it, before the agent starts and again when it ends. The first matching row applies:
+Only NVIDIA cards are read automatically, and only when they match the run's hardware name (the recipe's `hardware_gpus`) in model, memory size and quantity. Otherwise the run has no energy, and the operator is told why and how to fix it, before the agent starts and again when it ends. The first matching row applies:
 
 | # | Situation | Energy recorded |
 | --- | --- | --- |
 | 1 | `--power-cmd` (or `REALISM_BENCH_POWER_CMD`) | That command |
 | 2 | `--watts` | That figure |
 | 3 | The run does not count as local | None, no message |
-| 4 | Nothing names the hardware, or the name has no model number | None |
-| 5 | The harness configuration shows the endpoint on another machine | None, even if the card model matches |
-| 6 | Every named NVIDIA card is here, in the named quantity, and reports power | `nvidia-smi`, those cards only |
-| 7 | Named cards are here in a different quantity, or one reports no power | None |
-| 8 | The name is this machine's CPU, or the integrated GPU its CPU model string states | RAPL, else `hwmon` for the integrated GPU |
-| 9 | Anything else: the name is proof of a mismatch | None |
+| 4 | Nothing names the hardware | None |
+| 5 | The harness configuration shows that the endpoint is, or may be, on another machine | None, even if the card matches |
+| 6 | An item of the name lacks a card model or one memory size | None |
+| 7 | Every named card is here in exactly the named quantity, no card counts twice, and each reports power | `nvidia-smi`, those cards only |
+| 8 | Anything else, including every CPU, integrated GPU and non-NVIDIA card | None |
 
+- **A missing reading is better than a guess.** The two possible mistakes are not equal. A missing reading is visible, costs points and is fixed with one flag. A wrong reading looks like a measurement, earns points and cannot be repaired later. So there are few rules, and anything they do not match exactly is unmeasured.
 - **A loopback URL proves nothing,** because a remote GPU can sit behind an SSH tunnel. An endpoint can only rule a sensor out (row 5). `--local` does not select a sensor either.
-- **Unnamed hardware is unmeasured (row 4).** The two possible mistakes are not equal. A missing reading is visible, costs points and is fixed with one flag. A wrong reading looks like a measurement, earns points and cannot be repaired later. An NVIDIA card in the client is not a hint either: it is the same guess that caused the fault. For the same reason `hardware.gpu`, which the runner detects on the client, is not used as the name.
-- **Names must match on the variant.** Vendor, memory type and "Workstation Edition" are ignored. Ti, Max-Q, Laptop, Server and a different stated memory size are different cards.
+- **Unnamed hardware is unmeasured (row 4),** even if the client has an NVIDIA card: assuming it is the right one is the guess that caused the fault. For the same reason `hardware.gpu`, which the runner detects on the client, is not used as the name.
+- **Names must match on the variant.** Case, "NVIDIA", "GeForce", "Workstation Edition", "Generation" and the memory type are ignored. Every other word counts, so Ti, Max-Q, Laptop and Server are different cards.
+- **Memory is compared with what the card reports,** because most names in `nvidia-smi` omit it and some models are sold in two sizes. The reported size may be up to 8% below the stated one (ECC takes up to 1/16) or 2% above it.
+- **RAPL and `hwmon` are no longer read.** They measure a CPU package or an integrated GPU, and matching those to free-form names accepted family names and fragments. No published run names such hardware. Operators who infer on a CPU or integrated GPU can pass `--power-cmd` with a command that reads the same sensor.
+- **Endpoints:** for `omp`, `<provider>/<model>` selects that provider's URL. omp matches any other model name loosely, so then every URL in `models.yml` must be this machine. For `qwen`, no resolvable base URL counts as another machine.
 - **Parallel suites:** the parent process decides once for all scenes. When it refuses, the scenes do not sample on their own.
 
 ## 3. Consequences for Cost Efficiency
@@ -43,10 +46,12 @@ Section 3.5 of the scoring contract already covers a missing reading, so no scor
 
 ## 4. Known limits
 
-1. **Same card model on both ends of a tunnel.** If the client has the same model and number of cards as the remote rig, and the endpoint is loopback or unknown, the client's cards are read. Nothing the runner sees tells the two apart.
+1. **Same card on both ends of a tunnel.** If the client has the same model, memory and number of cards as the remote rig, and the endpoint is loopback or unknown, the client's cards are read. Nothing the runner sees tells the two apart.
 2. **Attaching a recipe later.** `submit --recipe` and the recipe patch endpoint can change the named hardware after a run, and do not check an existing reading against the new name.
-3. **Discrete AMD and Intel GPUs and macOS** are always unmeasured, because the runner has no sensor there that names its device.
-4. **Shared load.** A matching sensor measures the whole device, including other work on it. Suites launched in separate terminal panes sample separately, so each scene counts the shared card in full. `--parallel` meters once and splits the total.
-5. **Long RAPL runs.** The counter can wrap more than once in a long run, and only one wrap is corrected, so the result can be too low. This is older behaviour.
-6. **The reason is not stored.** The schema has no field for it, so only the operator sees why a run is unmeasured.
-7. **The website's optional hourly hardware estimate** adds nothing for missing electricity, so it reads slightly low for unmeasured local rows. It is marked "est." and does not affect scores.
+3. **Everything but NVIDIA needs a flag.** AMD, Intel and Apple GPUs and CPU inference are unmeasured without `--power-cmd` or `--watts`.
+4. **Loosely written names are unmeasured,** such as a name without its memory size or with items joined by anything but a comma or a spaced plus sign.
+5. **Shared load.** A matching card is measured whole, including other work on it. Suites launched in separate terminal panes sample separately, so each scene counts the shared card in full. `--parallel` meters once and splits the total.
+6. **`REALISM_BENCH_POWER_CMD` beats `--watts`.** An operator who exports it must unset it to use `--watts` for one run. This is older behaviour.
+7. **Repeated warnings in some parallel suites.** If the recipe declares a `local/` model but no hardware, and the command line does not mark the run as local, the parent leaves the decision to the scenes. Each one refuses, so nothing is recorded, but the warning is in each scene's log instead of once at the top.
+8. **The reason is not stored.** The schema has no field for it, so only the operator sees why a run is unmeasured.
+9. **The website's optional hourly hardware estimate** adds nothing for missing electricity, so it reads slightly low for unmeasured local rows. It is marked "est." and does not affect scores.

@@ -10,7 +10,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -18,199 +17,121 @@ import (
 	"github.com/automagik-si/realism-bench/v2/internal/harness"
 )
 
-// Automatic energy sampling reads the sensors of the machine this process runs on, which is not
-// necessarily the machine doing the inference. selectEnergySensor therefore accepts a sensor only
-// when the run names its inference hardware and that name matches the sensor's own device; in
-// every other case the run is recorded without energy (docs/rfc-energy-sensor-ownership.md).
+// Automatic energy sampling reads this machine's sensors, which do not necessarily belong to the
+// machine doing the inference. selectEnergySensor therefore accepts only NVIDIA cards that match
+// the run's hardware name exactly; in every other case the run is recorded without energy
+// (docs/rfc-energy-sensor-ownership.md).
 
-// nvidiaGPU is one card nvidia-smi reports on this machine. Watts is 0 when it reports no power.
+// nvidiaGPU is one card nvidia-smi reports on this machine. A value it does not report is 0.
 type nvidiaGPU struct {
-	UUID  string
-	Name  string
-	Watts float64
+	UUID   string
+	Name   string
+	MemMiB float64
+	Watts  float64
 }
 
-// raplDomain is the energy counter of this machine's only CPU package.
-type raplDomain struct {
-	path    string
-	startUJ uint64
-	maxUJ   uint64
-}
-
-// sensorHost is this machine's view of its own sensors; tests replace energyHost to fake it.
+// sensorHost is this machine's view of itself; tests replace energyHost to fake it.
 type sensorHost struct {
 	nvidiaGPUs func() []nvidiaGPU
-	cpuModel   func() string
-	rapl       func() (raplDomain, bool)
-	// amdgpuPowerFile returns the power file of this machine's only amdgpu device.
-	amdgpuPowerFile func() (string, bool)
-	ownsHost        func(host string) bool
+	ownsHost   func(host string) bool
 }
 
-var energyHost = sensorHost{
-	nvidiaGPUs:      queryNvidiaGPUs,
-	cpuModel:        func() string { return DetectHardware().CPU },
-	rapl:            readLinuxRAPL,
-	amdgpuPowerFile: findAMDGPUPowerFile,
-	ownsHost:        isThisMachine,
-}
+var energyHost = sensorHost{nvidiaGPUs: queryNvidiaGPUs, ownsHost: isThisMachine}
 
-// energySensor is an automatic sensor proven to measure the run's inference hardware.
-type energySensor struct {
-	source    string          // "nvidia-smi" | "rapl" | "hwmon"
-	gpuUUIDs  map[string]bool // nvidia-smi: the cards the run names, and no others
-	rapl      raplDomain
-	hwmonPath string
-}
-
-// selectEnergySensor returns the sensor that measures the hardware opts names, or the reason no
-// sensor on this machine is known to.
-func selectEnergySensor(opts TelemetryOpts, host sensorHost) (sensor energySensor, refusal string) {
+// selectEnergySensor returns the UUIDs of the local cards that are the hardware opts names, or
+// the reason they are not known to be.
+func selectEnergySensor(opts TelemetryOpts, host sensorHost) (uuids map[string]bool, refusal string) {
 	hardware := strings.TrimSpace(opts.HardwareGPUs)
 	if hardware == "" {
-		return energySensor{}, "nothing names the hardware doing the inference (a local or loopback endpoint can be a tunnel to another machine)"
+		return nil, "nothing names the hardware doing the inference (a local or loopback endpoint can be a tunnel to another machine)"
 	}
 	if endpointIsElsewhere(opts, host.ownsHost) {
-		return energySensor{}, "the inference endpoint is on another machine, and only this machine's sensors can be read"
+		return nil, "the inference endpoint is, or may be, on another machine, and only this machine's sensors can be read"
 	}
-	named, ok := parseNamedGPUs(hardware)
-	if !ok {
-		return energySensor{}, fmt.Sprintf("the hardware name %q does not identify a device model", hardware)
-	}
-
 	gpus := host.nvidiaGPUs()
-	uuids := map[string]bool{}
-	matchedAll := true
-	for _, want := range named {
-		var found []nvidiaGPU
+	uuids = map[string]bool{}
+	for _, item := range gpuListSeparator.Split(hardware, -1) {
+		want, ok := parseNamedGPU(item)
+		if !ok {
+			return nil, fmt.Sprintf("the hardware name %q does not state a card model and one memory size", hardware)
+		}
+		found := 0
 		for _, g := range gpus {
-			if want.matches(g.Name) {
-				found = append(found, g)
+			if !want.matches(g) {
+				continue
 			}
-		}
-		if len(found) == 0 {
-			matchedAll = false
-			break
-		}
-		if len(found) != want.count {
-			return energySensor{}, fmt.Sprintf("the run names %q but this machine has %d matching cards, so the ones in use are unknown", hardware, len(found))
-		}
-		for _, g := range found {
+			if g.UUID == "" || uuids[g.UUID] {
+				return nil, fmt.Sprintf("the run names %q, and one card on this machine would count twice", hardware)
+			}
 			if g.Watts <= 0 {
-				return energySensor{}, fmt.Sprintf("nvidia-smi reports no power for %q", g.Name)
+				return nil, fmt.Sprintf("nvidia-smi reports no power for %q", g.Name)
 			}
 			uuids[g.UUID] = true
+			found++
+		}
+		if found != want.count {
+			return nil, fmt.Sprintf("the run names %q, and this machine has %d of the %d %q cards", hardware, found, want.count, strings.TrimSpace(item))
 		}
 	}
-	if matchedAll {
-		return energySensor{source: "nvidia-smi", gpuUUIDs: uuids}, ""
-	}
-
-	// RAPL and the amdgpu sensor of an APU measure the CPU package, so they belong to the run only
-	// when it names that CPU or the graphics the CPU's own model string says it contains.
-	if len(named) == 1 && named[0].count == 1 && cpuModelContains(host.cpuModel(), hardware) {
-		if d, ok := host.rapl(); ok {
-			return energySensor{source: "rapl", rapl: d}, ""
-		}
-		if strings.Contains(strings.ToLower(hardware), "radeon") {
-			if p, ok := host.amdgpuPowerFile(); ok {
-				return energySensor{source: "hwmon", hwmonPath: p}, ""
-			}
-		}
-		return energySensor{}, fmt.Sprintf("this machine has no readable power sensor for %q", hardware)
-	}
-	return energySensor{}, fmt.Sprintf("the run names %q, which no power sensor on this machine belongs to", hardware)
+	return uuids, ""
 }
 
 // namedGPU is one "<count>x <model> <memory>" item of a hardware name.
 type namedGPU struct {
-	count int
-	model string // canonicalGPUModel form
-	memGB string // "" when the name does not say
+	count  int
+	model  string // canonicalGPUModel form
+	memGiB float64
 }
 
-func (n namedGPU) matches(sensorName string) bool {
-	model, mem := canonicalGPUModel(sensorName)
-	return model == n.model && (mem == "" || n.memGB == "" || mem == n.memGB)
+// matches compares model and memory. A card reports slightly less than its nominal size (ECC
+// takes up to 1/16 of it), which is less than the gap to the next size a model is sold in.
+func (n namedGPU) matches(g nvidiaGPU) bool {
+	gib := g.MemMiB / 1024
+	return canonicalGPUModel(g.Name) == n.model && gib >= n.memGiB*0.92 && gib <= n.memGiB*1.02
 }
 
 var (
-	gpuListSeparator = regexp.MustCompile(`\s*[+,;&]\s*|\s+and\s+`)
+	// A bare "+" or "&" is left alone: the unsplit name then matches no card.
+	gpuListSeparator = regexp.MustCompile(`\s+\+\s+|\s*,\s*`)
 	gpuCountPrefix   = regexp.MustCompile(`^(\d+)\s*x\s*`)
-	gpuMemory        = regexp.MustCompile(`\b(\d+)\s*(?:gb|gib)\b`)
+	gpuMemory        = regexp.MustCompile(`\b(\d+)\s*g(?:i?b)?\b`)
 	nonAlphanumeric  = regexp.MustCompile(`[^a-z0-9]+`)
-	// gpuNameNoise holds words that do not tell two cards apart. Variant words (Ti, SUPER, Max-Q,
-	// Laptop, Server, Ada, SXM4, ...) are deliberately absent: a different variant is a mismatch.
-	gpuNameNoise = regexp.MustCompile(`^(?:nvidia|geforce|tesla|gpus?|graphics|card|edition|workstation|generation|vram|hbm\d?e?|gddr\d?x?)$`)
+	// gpuNameNoise holds words that do not tell two cards apart. Any other word does, so a
+	// variant (Ti, SUPER, Max-Q, Laptop, Server, SXM4, ...) is a different card.
+	gpuNameNoise = regexp.MustCompile(`^(?:nvidia|geforce|workstation|edition|generation|vram|hbm\d?e?|gddr\d?x?)$`)
 )
 
-// parseNamedGPUs parses a recipe's hardware name, such as "2x NVIDIA GeForce RTX 5090 32GB". It
-// fails when any item lacks a model number, so a vague name never matches a sensor.
-func parseNamedGPUs(hardware string) ([]namedGPU, bool) {
-	s := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(hardware)), "×", "x")
-	var out []namedGPU
-items:
-	for _, item := range gpuListSeparator.Split(s, -1) {
-		count := 1
-		if m := gpuCountPrefix.FindStringSubmatch(item); m != nil {
-			n, err := strconv.Atoi(m[1])
-			if err != nil || n < 1 {
-				return nil, false
-			}
-			count = n
-			item = item[len(m[0]):]
-		}
-		model, mem := canonicalGPUModel(item)
-		if !strings.ContainsAny(model, "0123456789") {
-			return nil, false
-		}
-		for i := range out {
-			if out[i].model == model && out[i].memGB == mem {
-				out[i].count += count
-				continue items
-			}
-		}
-		out = append(out, namedGPU{count: count, model: model, memGB: mem})
+func parseNamedGPU(item string) (namedGPU, bool) {
+	s := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(item)), "×", "x")
+	n := namedGPU{count: 1}
+	if m := gpuCountPrefix.FindStringSubmatch(s); m != nil {
+		n.count, _ = strconv.Atoi(m[1])
+		s = s[len(m[0]):]
 	}
-	return out, true
+	mem := gpuMemory.FindAllStringSubmatch(s, -1)
+	if len(mem) != 1 {
+		return namedGPU{}, false
+	}
+	n.memGiB, _ = strconv.ParseFloat(mem[0][1], 64)
+	n.model = canonicalGPUModel(s)
+	return n, n.count > 0 && n.memGiB > 0 && n.model != ""
 }
 
-// canonicalGPUModel reduces a card name to its model ("NVIDIA RTX PRO 6000 Blackwell Workstation
-// Edition" becomes "rtxpro6000blackwell") and the memory size it states, if any.
-func canonicalGPUModel(name string) (model, memGB string) {
-	s := strings.ToLower(name)
-	if m := gpuMemory.FindStringSubmatch(s); m != nil {
-		memGB = m[1]
-		s = gpuMemory.ReplaceAllString(s, " ")
-	}
+// canonicalGPUModel reduces a card name to its model: "NVIDIA RTX PRO 6000 Blackwell Workstation
+// Edition" becomes "rtxpro6000blackwell".
+func canonicalGPUModel(name string) string {
 	var b strings.Builder
-	for _, w := range nonAlphanumeric.Split(s, -1) {
+	for _, w := range nonAlphanumeric.Split(gpuMemory.ReplaceAllString(strings.ToLower(name), " "), -1) {
 		if !gpuNameNoise.MatchString(w) {
 			b.WriteString(w)
 		}
 	}
-	return b.String(), memGB
+	return b.String()
 }
 
-// cpuModelContains reports whether the CPU's model string ("AMD Ryzen AI 9 HX 370 w/ Radeon
-// 890M") contains the named hardware as consecutive whole words.
-func cpuModelContains(cpu, hardware string) bool {
-	words := func(s string) string {
-		s = strings.NewReplacer("(r)", " ", "(tm)", " ").Replace(strings.ToLower(s))
-		return " " + strings.TrimSpace(nonAlphanumeric.ReplaceAllString(s, " ")) + " "
-	}
-	h := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(hardware)), "×", "x")
-	h = words(gpuMemory.ReplaceAllString(gpuCountPrefix.ReplaceAllString(h, ""), " "))
-	for _, noise := range []string{" graphics ", " gpu ", " igpu "} {
-		h = strings.ReplaceAll(h, noise, " ")
-	}
-	c := words(cpu)
-	// "AMD Radeon 890M" names the vendor, which the CPU string states elsewhere.
-	return strings.Contains(c, h) || (strings.HasPrefix(h, " amd ") && strings.Contains(c, " amd ") && strings.Contains(c, h[len(" amd"):]))
-}
-
-// endpointIsElsewhere reports whether the harness configuration shows the model being reached on
-// another machine. False means unknown, never local: a loopback endpoint can be a tunnel.
+// endpointIsElsewhere reports whether the harness configuration shows the model being reached, or
+// possibly being reached, on another machine. False never means local: a loopback endpoint can be
+// a tunnel.
 func endpointIsElsewhere(opts TelemetryOpts, ownsHost func(string) bool) bool {
 	urls := []string{ResolveExplicitMetricsURL(opts.VLLMMetricsURL)}
 	switch strings.ToLower(strings.TrimSpace(opts.Harness)) {
@@ -221,11 +142,7 @@ func endpointIsElsewhere(opts TelemetryOpts, ownsHost func(string) bool) bool {
 	case "codex":
 		urls = append(urls, os.Getenv("OPENAI_BASE_URL"))
 	case "omp":
-		if opts.Profile != "" {
-			if u, ok := findOmpProfileBaseURL(opts.Profile); ok {
-				urls = append(urls, u)
-			}
-		}
+		urls = append(urls, ompBaseURLs(opts.Profile, opts.Model)...)
 	case "qwen", "qwen-code":
 		settings := opts.QwenSettings
 		if settings == nil {
@@ -236,13 +153,11 @@ func endpointIsElsewhere(opts TelemetryOpts, ownsHost func(string) bool) bool {
 		if opts.RawModelSet {
 			model = opts.RawModel
 		}
-		authType, _, u, ok := harness.ResolveQwenActiveEndpoint(model, *settings)
-		if authType == "qwen-oauth" || authType == "qwen-subscription" {
+		_, _, u, ok := harness.ResolveQwenActiveEndpoint(model, *settings)
+		if !ok { // a hosted default, or settings that cannot be resolved
 			return true
 		}
-		if ok {
-			urls = append(urls, u)
-		}
+		urls = append(urls, u)
 	}
 	for _, u := range urls {
 		if p, ok := parseWHATWGHTTPURL(u); ok && !ownsHost(p.Host) {
@@ -250,6 +165,45 @@ func endpointIsElsewhere(opts TelemetryOpts, ownsHost func(string) bool) bool {
 		}
 	}
 	return false
+}
+
+// ompBaseURLs returns the base URLs omp may use for model, from the profile's models.yml or the
+// default one. omp takes "<provider>/<model>" literally and matches anything else loosely, so
+// without a provider listed in the file every URL in it is a candidate.
+func ompBaseURLs(profile, model string) []string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil
+	}
+	dir := filepath.Join(home, ".omp")
+	if profile != "" {
+		dir = filepath.Join(dir, "profiles", profile)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "agent", "models.yml"))
+	if err != nil {
+		return nil
+	}
+	var all []string
+	byProvider := map[string][]string{}
+	provider := ""
+	for _, line := range strings.Split(string(raw), "\n") {
+		line, _, _ = strings.Cut(line, " #")
+		key, value, _ := strings.Cut(strings.TrimSpace(line), ":")
+		key = strings.Trim(strings.TrimPrefix(key, "- "), `"'`)
+		value = strings.Trim(strings.TrimSpace(value), `"'`)
+		if value == "" && len(line)-len(strings.TrimLeft(line, " ")) == 2 {
+			provider = key
+		}
+		if key == "baseUrl" && value != "" {
+			all = append(all, value)
+			byProvider[provider] = append(byProvider[provider], value)
+		}
+	}
+	name, _, qualified := strings.Cut(model, "/")
+	if urls := byProvider[name]; qualified && len(urls) > 0 {
+		return urls
+	}
+	return all
 }
 
 // isThisMachine reports whether host (canonical, from parseWHATWGHTTPURL) is this machine as far
@@ -284,7 +238,7 @@ func isThisMachine(host string) bool {
 func queryNvidiaGPUs() []nvidiaGPU {
 	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "nvidia-smi", "--query-gpu=uuid,name,power.draw", "--format=csv,noheader,nounits").Output()
+	out, err := exec.CommandContext(ctx, "nvidia-smi", "--query-gpu=uuid,name,memory.total,power.draw", "--format=csv,noheader,nounits").Output()
 	if err != nil {
 		return nil
 	}
@@ -295,11 +249,14 @@ func parseNvidiaGPUs(csv string) []nvidiaGPU {
 	var gpus []nvidiaGPU
 	for _, ln := range strings.Split(csv, "\n") {
 		f := strings.Split(ln, ",")
-		if len(f) != 3 {
+		if len(f) != 4 {
 			continue
 		}
-		w, _ := parseWattsSum(f[2])
-		gpus = append(gpus, nvidiaGPU{UUID: strings.TrimSpace(f[0]), Name: strings.TrimSpace(f[1]), Watts: w})
+		num := func(s string) float64 { // "[N/A]" and the like become 0
+			v, _ := strconv.ParseFloat(strings.TrimSpace(s), 64)
+			return v
+		}
+		gpus = append(gpus, nvidiaGPU{UUID: strings.TrimSpace(f[0]), Name: strings.TrimSpace(f[1]), MemMiB: num(f[2]), Watts: num(f[3])})
 	}
 	return gpus
 }
@@ -316,75 +273,6 @@ func sumNvidiaWatts(gpus []nvidiaGPU, uuids map[string]bool) (float64, bool) {
 		}
 	}
 	return sum, n > 0 && n == len(uuids)
-}
-
-// readLinuxRAPL returns the package energy counter. It fails on a machine with several CPU
-// packages, because one counter would then cover only part of the run.
-func readLinuxRAPL() (raplDomain, bool) {
-	if runtime.GOOS != "linux" {
-		return raplDomain{}, false
-	}
-	dirs, _ := filepath.Glob("/sys/class/powercap/*-rapl:*")
-	var pkgs []string
-	for _, d := range dirs {
-		if name, err := os.ReadFile(filepath.Join(d, "name")); err == nil && strings.HasPrefix(string(name), "package-") {
-			pkgs = append(pkgs, d)
-		}
-	}
-	if len(pkgs) != 1 {
-		return raplDomain{}, false
-	}
-	p := filepath.Join(pkgs[0], "energy_uj")
-	raw, err := os.ReadFile(p)
-	if err != nil {
-		return raplDomain{}, false
-	}
-	v, err := strconv.ParseUint(strings.TrimSpace(string(raw)), 10, 64)
-	if err != nil {
-		return raplDomain{}, false
-	}
-	var maxV uint64
-	if mraw, err := os.ReadFile(filepath.Join(pkgs[0], "max_energy_range_uj")); err == nil {
-		maxV, _ = strconv.ParseUint(strings.TrimSpace(string(mraw)), 10, 64)
-	}
-	return raplDomain{path: p, startUJ: v, maxUJ: maxV}, true
-}
-
-// findAMDGPUPowerFile returns the power file of the amdgpu device when there is exactly one, since
-// sysfs does not say which of several is the integrated one.
-func findAMDGPUPowerFile() (string, bool) {
-	if runtime.GOOS != "linux" {
-		return "", false
-	}
-	names, _ := filepath.Glob("/sys/class/hwmon/hwmon*/name")
-	var devices []string
-	for _, n := range names {
-		if raw, err := os.ReadFile(n); err == nil && strings.TrimSpace(string(raw)) == "amdgpu" {
-			devices = append(devices, filepath.Dir(n))
-		}
-	}
-	if len(devices) != 1 {
-		return "", false
-	}
-	for _, f := range []string{"power1_average", "power1_input"} {
-		p := filepath.Join(devices[0], f)
-		if _, ok := readMicrowatts(p); ok {
-			return p, true
-		}
-	}
-	return "", false
-}
-
-func readMicrowatts(path string) (float64, bool) {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return 0, false
-	}
-	uw, err := strconv.ParseFloat(strings.TrimSpace(string(raw)), 64)
-	if err != nil || uw <= 0 {
-		return 0, false
-	}
-	return uw / 1e6, true
 }
 
 // WarnIfUnmeasured tells the operator that a local run has no energy reading and how to get one.

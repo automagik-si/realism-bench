@@ -98,16 +98,17 @@ type EnergyMonitor struct {
 	peakWatts  float64
 	samples    int
 
-	sensor     energySensor // the automatic sensor, when source names one
-	unmeasured string       // why there is no reading; see WarnIfUnmeasured
+	host       sensorHost      // energyHost when the run started
+	gpuUUIDs   map[string]bool // the cards metered when source is "nvidia-smi"
+	unmeasured string          // why there is no reading; see WarnIfUnmeasured
 
 	stopCh chan struct{}
 	doneCh chan struct{}
 }
 
 // StartEnergyMonitor begins background power sampling for a run. An explicit power command or
-// watts figure always wins. Otherwise a run that counts as local (isLocal) is sampled only by a
-// sensor that selectEnergySensor proves to belong to its inference hardware; with none, the
+// watts figure always wins. Otherwise a run that counts as local (isLocal) is sampled only from
+// the NVIDIA cards that selectEnergySensor matches to its inference hardware; with none, the
 // returned monitor records no energy and WarnIfUnmeasured says why. It returns nil for a run that
 // is neither local nor explicitly metered.
 func StartEnergyMonitor(opts TelemetryOpts, isLocal bool) *EnergyMonitor {
@@ -141,12 +142,13 @@ func StartEnergyMonitor(opts TelemetryOpts, isLocal bool) *EnergyMonitor {
 		m.source = "manual"
 		return m
 	} else if !isLocal {
-		// Only auto-sample host GPU/CPU energy when running a local model (or when explicitly asked).
+		// Only auto-sample host GPU energy when running a local model (or when explicitly asked).
 		return nil
 	} else {
-		m.sensor, m.unmeasured = selectEnergySensor(opts, energyHost)
-		m.source = m.sensor.source
-		if m.unmeasured != "" || m.source == "rapl" {
+		m.source = "nvidia-smi"
+		m.host = energyHost
+		m.gpuUUIDs, m.unmeasured = selectEnergySensor(opts, m.host)
+		if m.unmeasured != "" {
 			return m
 		}
 	}
@@ -222,34 +224,6 @@ func (m *EnergyMonitor) stop(wallS float64) *runstore.EnergyInfo {
 			ElectricityUSD: round5((wh / 1000.0) * m.kwhRate),
 			Source:         "manual",
 		}
-
-	case "rapl":
-		if raw, err := os.ReadFile(m.sensor.rapl.path); err == nil {
-			if endUJ, err := strconv.ParseUint(strings.TrimSpace(string(raw)), 10, 64); err == nil {
-				var diffUJ uint64
-				startUJ, maxUJ := m.sensor.rapl.startUJ, m.sensor.rapl.maxUJ
-				if endUJ >= startUJ {
-					diffUJ = endUJ - startUJ
-				} else if maxUJ > startUJ {
-					diffUJ = (maxUJ - startUJ) + endUJ
-				}
-				if diffUJ > 0 && wallS > 0 {
-					joules := float64(diffUJ) / 1e6
-					wh := joules / 3600.0
-					avgW := joules / wallS
-					return &runstore.EnergyInfo{
-						EnergyWh:       round3(wh),
-						AvgWatts:       round1(avgW),
-						PeakWatts:      round1(avgW),
-						Samples:        2,
-						KWhRateUSD:     m.kwhRate,
-						ElectricityUSD: round5((wh / 1000.0) * m.kwhRate),
-						Source:         "rapl",
-					}
-				}
-			}
-		}
-		return nil
 	}
 
 	m.mu.Lock()
@@ -302,9 +276,7 @@ func (m *EnergyMonitor) sampleWatts() (float64, bool) {
 		}
 		return parseWattsSum(string(out))
 	case "nvidia-smi":
-		return sumNvidiaWatts(energyHost.nvidiaGPUs(), m.sensor.gpuUUIDs)
-	case "hwmon":
-		return readMicrowatts(m.sensor.hwmonPath)
+		return sumNvidiaWatts(m.host.nvidiaGPUs(), m.gpuUUIDs)
 	}
 	return 0, false
 }

@@ -10,30 +10,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/automagik-si/realism-bench/v2/internal/harness"
 	"github.com/automagik-si/realism-bench/v2/internal/hud"
 	"github.com/automagik-si/realism-bench/v2/internal/runstore"
 	"github.com/automagik-si/realism-bench/v2/internal/tasks"
 )
 
-const (
-	apuCPU     = "AMD Ryzen AI 9 HX 370 w/ Radeon 890M"
-	desktopCPU = "13th Gen Intel(R) Core(TM) i9-13900K"
-)
-
-// fakeSensorHost is a machine with the given CPU and cards. A readable RAPL counter and an amdgpu
-// sensor are always present, so a refusal is a decision and never a missing file.
-func fakeSensorHost(t *testing.T, cpu string, gpus ...nvidiaGPU) sensorHost {
-	t.Helper()
-	hwmon := filepath.Join(t.TempDir(), "power1_average")
-	if err := os.WriteFile(hwmon, []byte("11000000\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+// fakeSensorHost is a machine with the given cards that answers to loopback and one LAN address.
+func fakeSensorHost(gpus ...nvidiaGPU) sensorHost {
 	return sensorHost{
-		nvidiaGPUs:      func() []nvidiaGPU { return gpus },
-		cpuModel:        func() string { return cpu },
-		rapl:            func() (raplDomain, bool) { return raplDomain{path: "rapl"}, true },
-		amdgpuPowerFile: func() (string, bool) { return hwmon, true },
-		ownsHost:        func(h string) bool { return h == "127.0.0.1" || h == "localhost" || h == "192.168.1.10" },
+		nvidiaGPUs: func() []nvidiaGPU { return gpus },
+		ownsHost:   func(h string) bool { return h == "127.0.0.1" || h == "localhost" || h == "192.168.1.10" },
 	}
 }
 
@@ -54,82 +41,88 @@ func TestSelectEnergySensor(t *testing.T) {
 		ownLAN   = "http://192.168.1.10:8000/v1"
 		public   = "https://gpu.example.com/v1"
 	)
-	card := func(uuid, name string) nvidiaGPU { return nvidiaGPU{UUID: uuid, Name: name, Watts: 300} }
-	pro6000 := card("pro", "NVIDIA RTX PRO 6000 Blackwell Workstation Edition")
-	maxq := card("maxq", "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition")
-	rtx5090 := card("5090", "NVIDIA GeForce RTX 5090")
-	rtx5090b := card("5090b", "NVIDIA GeForce RTX 5090")
-	rtx4070ti := card("4070ti", "NVIDIA GeForce RTX 4070 Ti")
-	a100 := card("a100", "NVIDIA A100-SXM4-80GB")
-	silent := nvidiaGPU{UUID: "silent", Name: "NVIDIA GeForce RTX 5090"}
+	card := func(uuid, name string, mib float64) nvidiaGPU {
+		return nvidiaGPU{UUID: uuid, Name: name, MemMiB: mib, Watts: 300}
+	}
+	pro6000 := card("pro", "NVIDIA RTX PRO 6000 Blackwell Workstation Edition", 97887)
+	maxq := card("maxq", "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition", 97887)
+	rtx5090 := card("5090", "NVIDIA GeForce RTX 5090", 32607)
+	rtx5090b := card("5090b", "NVIDIA GeForce RTX 5090", 32607)
+	ti8 := card("ti8", "NVIDIA GeForce RTX 4060 Ti", 8188)
+	ti16 := card("ti16", "NVIDIA GeForce RTX 4060 Ti", 16380)
+	a100 := card("a100", "NVIDIA A100-SXM4-80GB", 81920)
+	eccA6000 := card("a6000", "NVIDIA RTX A6000", 46068)
+	noPower := nvidiaGPU{UUID: "silent", Name: "NVIDIA GeForce RTX 5090", MemMiB: 32607}
+	noMemory := nvidiaGPU{UUID: "nomem", Name: "NVIDIA GeForce RTX 5090", Watts: 300}
+	const (
+		missing = "this machine has 0 of the 1"
+		vague   = "does not state a card model and one memory size"
+	)
 
 	cases := []struct {
 		name     string
 		hardware string
 		endpoint string
-		cpu      string
 		gpus     []nvidiaGPU
-		noRAPL   bool
-		want     string // sensor source; "" means unmeasured
-		wantGPUs []string
+		want     []string // metered cards; none means unmeasured
 		wantWhy  string
 	}{
-		// The published fault: a remote card behind a tunnel, metered on the client's APU.
-		{name: "tunnel to a discrete GPU from an APU client", hardware: "1× NVIDIA RTX PRO 6000 Blackwell 96GB", endpoint: loopback, cpu: apuCPU, wantWhy: "no power sensor on this machine belongs to"},
-		{name: "same without RAPL access", hardware: "1x NVIDIA RTX PRO 6000 Blackwell 96GB", endpoint: loopback, cpu: apuCPU, noRAPL: true, wantWhy: "no power sensor on this machine belongs to"},
-		{name: "tunnel, client has another NVIDIA card", hardware: "1x NVIDIA RTX PRO 6000 Blackwell 96GB", endpoint: loopback, cpu: desktopCPU, gpus: []nvidiaGPU{rtx5090}, wantWhy: "no power sensor on this machine belongs to"},
+		// The published fault: a remote card behind a tunnel, metered on the client.
+		{name: "tunnel to a remote GPU, client has no NVIDIA card", hardware: "1× NVIDIA RTX PRO 6000 Blackwell 96GB", endpoint: loopback, wantWhy: missing},
+		{name: "tunnel to a remote GPU, client has another NVIDIA card", hardware: "1x NVIDIA RTX PRO 6000 Blackwell 96GB", endpoint: loopback, gpus: []nvidiaGPU{rtx5090}, wantWhy: missing},
+		{name: "unnamed hardware on loopback", endpoint: loopback, gpus: []nvidiaGPU{rtx5090}, wantWhy: "nothing names the hardware"},
+		{name: "unnamed hardware and unknown endpoint", gpus: []nvidiaGPU{rtx5090}, wantWhy: "nothing names the hardware"},
 
-		{name: "unnamed hardware on loopback", endpoint: loopback, cpu: apuCPU, wantWhy: "nothing names the hardware"},
-		{name: "unnamed hardware with a local NVIDIA card", endpoint: loopback, cpu: desktopCPU, gpus: []nvidiaGPU{rtx5090}, wantWhy: "nothing names the hardware"},
-		{name: "unnamed hardware and unknown endpoint", cpu: apuCPU, wantWhy: "nothing names the hardware"},
-		{name: "name without a model number", hardware: "NVIDIA GPU", endpoint: loopback, cpu: desktopCPU, gpus: []nvidiaGPU{rtx5090}, wantWhy: "does not identify a device model"},
+		{name: "matching local GPU", hardware: "1x NVIDIA RTX PRO 6000 Blackwell 96GB", endpoint: loopback, gpus: []nvidiaGPU{pro6000}, want: []string{"pro"}},
+		{name: "other card not metered", hardware: "RTX 5090 32GB", endpoint: loopback, gpus: []nvidiaGPU{ti8, rtx5090}, want: []string{"5090"}},
+		{name: "endpoint is this machine's own address", hardware: "RTX5090 32 GB", endpoint: ownLAN, gpus: []nvidiaGPU{rtx5090}, want: []string{"5090"}},
+		{name: "matching pair", hardware: "2x NVIDIA GeForce RTX 5090 32GB", gpus: []nvidiaGPU{rtx5090, rtx5090b}, want: []string{"5090", "5090b"}},
+		{name: "mixed cards", hardware: "1x RTX 5090 32GB + 1x RTX PRO 6000 Blackwell 96GB", gpus: []nvidiaGPU{rtx5090, pro6000}, want: []string{"5090", "pro"}},
+		{name: "80G notation", hardware: "1x A100-SXM4-80G", gpus: []nvidiaGPU{a100}, want: []string{"a100"}},
+		{name: "memory less ECC", hardware: "RTX A6000 48GB", gpus: []nvidiaGPU{eccA6000}, want: []string{"a6000"}},
 
-		{name: "matching local GPU", hardware: "1x NVIDIA RTX PRO 6000 Blackwell 96GB", endpoint: loopback, cpu: apuCPU, gpus: []nvidiaGPU{pro6000}, want: "nvidia-smi", wantGPUs: []string{"pro"}},
-		{name: "matching GPU, other card not metered", hardware: "RTX 5090", endpoint: loopback, cpu: desktopCPU, gpus: []nvidiaGPU{rtx4070ti, rtx5090}, want: "nvidia-smi", wantGPUs: []string{"5090"}},
-		{name: "matching GPU, endpoint unknown", hardware: "RTX5090 32 GB", cpu: desktopCPU, gpus: []nvidiaGPU{rtx5090}, want: "nvidia-smi", wantGPUs: []string{"5090"}},
-		{name: "matching GPU, endpoint is this machine's own address", hardware: "RTX 5090", endpoint: ownLAN, cpu: desktopCPU, gpus: []nvidiaGPU{rtx5090}, want: "nvidia-smi", wantGPUs: []string{"5090"}},
-		{name: "matching pair", hardware: "2x NVIDIA GeForce RTX 5090 32GB", cpu: desktopCPU, gpus: []nvidiaGPU{rtx5090, rtx5090b}, want: "nvidia-smi", wantGPUs: []string{"5090", "5090b"}},
-		{name: "mixed cards", hardware: "1x RTX 5090 + 1x RTX 4070 Ti", cpu: desktopCPU, gpus: []nvidiaGPU{rtx5090, rtx4070ti}, want: "nvidia-smi", wantGPUs: []string{"4070ti", "5090"}},
+		{name: "same card, endpoint on the LAN", hardware: "RTX 5090 32GB", endpoint: lan, gpus: []nvidiaGPU{rtx5090}, wantWhy: "on another machine"},
+		{name: "same card, public endpoint", hardware: "RTX 5090 32GB", endpoint: public, gpus: []nvidiaGPU{rtx5090}, wantWhy: "on another machine"},
+		{name: "Max-Q is another card", hardware: "1x NVIDIA RTX PRO 6000 Blackwell 96GB", gpus: []nvidiaGPU{maxq}, wantWhy: missing},
+		{name: "Ti is another card", hardware: "RTX 4060 8GB", gpus: []nvidiaGPU{ti8}, wantWhy: missing},
+		{name: "8GB card for a 16GB name", hardware: "1x NVIDIA GeForce RTX 4060 Ti 16GB", gpus: []nvidiaGPU{ti8}, wantWhy: missing},
+		{name: "memory picks the right one of two sizes", hardware: "1x NVIDIA GeForce RTX 4060 Ti 16GB", gpus: []nvidiaGPU{ti8, ti16}, want: []string{"ti16"}},
+		{name: "memory size in the sensor name differs", hardware: "1x NVIDIA A100-SXM4-40GB", gpus: []nvidiaGPU{a100}, wantWhy: missing},
+		{name: "name without memory", hardware: "RTX 4060 Ti", gpus: []nvidiaGPU{ti8}, wantWhy: vague},
+		{name: "name without model", hardware: "NVIDIA 32GB", gpus: []nvidiaGPU{rtx5090}, wantWhy: vague},
+		{name: "card without a memory reading", hardware: "RTX 5090 32GB", gpus: []nvidiaGPU{noMemory}, wantWhy: missing},
+		{name: "card without a power reading", hardware: "RTX 5090 32GB", gpus: []nvidiaGPU{noPower}, wantWhy: "reports no power"},
 
-		{name: "same card model, endpoint on the LAN", hardware: "RTX 5090", endpoint: lan, cpu: desktopCPU, gpus: []nvidiaGPU{rtx5090}, wantWhy: "endpoint is on another machine"},
-		{name: "same card model, public endpoint", hardware: "RTX 5090", endpoint: public, cpu: desktopCPU, gpus: []nvidiaGPU{rtx5090}, wantWhy: "endpoint is on another machine"},
-		{name: "Max-Q variant is another card", hardware: "1x NVIDIA RTX PRO 6000 Blackwell 96GB", cpu: desktopCPU, gpus: []nvidiaGPU{maxq}, wantWhy: "no power sensor on this machine belongs to"},
-		{name: "Ti variant is another card", hardware: "RTX 4070", cpu: desktopCPU, gpus: []nvidiaGPU{rtx4070ti}, wantWhy: "no power sensor on this machine belongs to"},
-		{name: "memory size differs", hardware: "1x NVIDIA A100-SXM4-40GB", cpu: desktopCPU, gpus: []nvidiaGPU{a100}, wantWhy: "no power sensor on this machine belongs to"},
-		{name: "more local cards than named", hardware: "1x RTX 5090", cpu: desktopCPU, gpus: []nvidiaGPU{rtx5090, rtx5090b}, wantWhy: "2 matching cards"},
-		{name: "fewer local cards than named", hardware: "2x RTX 5090", cpu: desktopCPU, gpus: []nvidiaGPU{rtx5090}, wantWhy: "1 matching cards"},
-		{name: "only part of a mixed rig is here", hardware: "1x RTX 5090 + 1x RTX PRO 6000 Blackwell", cpu: desktopCPU, gpus: []nvidiaGPU{rtx5090}, wantWhy: "no power sensor on this machine belongs to"},
-		{name: "matching card without a power reading", hardware: "RTX 5090", cpu: desktopCPU, gpus: []nvidiaGPU{silent}, wantWhy: "reports no power"},
+		{name: "more local cards than named", hardware: "1x RTX 5090 32GB", gpus: []nvidiaGPU{rtx5090, rtx5090b}, wantWhy: "has 2 of the 1"},
+		{name: "fewer local cards than named", hardware: "2x RTX 5090 32GB", gpus: []nvidiaGPU{rtx5090}, wantWhy: "has 1 of the 2"},
+		{name: "only part of a mixed rig is here", hardware: "1x RTX 5090 32GB + 1x RTX PRO 6000 Blackwell 96GB", gpus: []nvidiaGPU{rtx5090}, wantWhy: missing},
+		{name: "one card cannot be two items", hardware: "1x RTX 5090 32GB + 1x NVIDIA RTX 5090 32GB", gpus: []nvidiaGPU{rtx5090}, wantWhy: "count twice"},
+		{name: "one card cannot be two sizes", hardware: "1x RTX 4060 Ti 8GB + 1x RTX 4060 Ti 16GB", gpus: []nvidiaGPU{ti8}, wantWhy: missing},
+		{name: "card without a UUID", hardware: "RTX 5090 32GB", gpus: []nvidiaGPU{card("", "NVIDIA GeForce RTX 5090", 32607)}, wantWhy: "count twice"},
 
-		{name: "integrated GPU of this CPU, RAPL", hardware: "AMD Radeon 890M Graphics", endpoint: loopback, cpu: apuCPU, want: "rapl"},
-		{name: "integrated GPU of this CPU, amdgpu sensor", hardware: "Radeon 890M", endpoint: loopback, cpu: apuCPU, noRAPL: true, want: "hwmon"},
-		{name: "another integrated GPU", hardware: "Radeon 780M", cpu: apuCPU, wantWhy: "no power sensor on this machine belongs to"},
-		{name: "discrete AMD card is not the CPU package", hardware: "AMD Radeon RX 7900 XTX", cpu: desktopCPU, wantWhy: "no power sensor on this machine belongs to"},
-		{name: "CPU inference on this CPU", hardware: "Intel Core i9-13900K", cpu: desktopCPU, want: "rapl"},
-		{name: "CPU inference never uses the amdgpu sensor", hardware: "Intel Core i9-13900K", cpu: desktopCPU, noRAPL: true, wantWhy: "no readable power sensor"},
+		// Only NVIDIA cards are read automatically, so no CPU or integrated GPU name is accepted.
+		{name: "CPU family", hardware: "Intel Core i9", wantWhy: vague},
+		{name: "APU family", hardware: "AMD Ryzen AI 9", wantWhy: vague},
+		{name: "vendor and number", hardware: "AMD 470", wantWhy: vague},
+		{name: "exact CPU", hardware: "Intel Core i9-13900K", wantWhy: vague},
+		{name: "integrated GPU", hardware: "AMD Radeon 890M", wantWhy: vague},
+		{name: "APU with a plus sign is one item", hardware: "AMD Ryzen AI Max+ 395 128GB", gpus: []nvidiaGPU{rtx5090}, wantWhy: `0 of the 1 "AMD Ryzen AI Max+ 395 128GB"`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			clearEnergyEnv(t)
 			t.Setenv("ALEX_BASE_URL", tc.endpoint)
-			host := fakeSensorHost(t, tc.cpu, tc.gpus...)
-			if tc.noRAPL {
-				host.rapl = func() (raplDomain, bool) { return raplDomain{}, false }
-			}
 			// --local is a statement about the route, never about whose sensors to read.
-			got, why := selectEnergySensor(TelemetryOpts{Harness: "alex", IsLocalOverride: true, HardwareGPUs: tc.hardware}, host)
-			if got.source != tc.want {
-				t.Fatalf("source = %q (refusal %q), want %q", got.source, why, tc.want)
+			got, why := selectEnergySensor(TelemetryOpts{Harness: "alex", IsLocalOverride: true, HardwareGPUs: tc.hardware}, fakeSensorHost(tc.gpus...))
+			if (why == "") != (len(tc.want) > 0) || !strings.Contains(why, tc.wantWhy) {
+				t.Fatalf("cards %v, refusal %q; want cards %v, refusal %q", got, why, tc.want, tc.wantWhy)
 			}
-			if (why == "") != (tc.want != "") || !strings.Contains(why, tc.wantWhy) {
-				t.Fatalf("refusal = %q, want it to contain %q", why, tc.wantWhy)
+			if len(got) != len(tc.want) {
+				t.Fatalf("metered cards = %v, want %v", got, tc.want)
 			}
-			if len(got.gpuUUIDs) != len(tc.wantGPUs) {
-				t.Fatalf("metered cards = %v, want %v", got.gpuUUIDs, tc.wantGPUs)
-			}
-			for _, id := range tc.wantGPUs {
-				if !got.gpuUUIDs[id] {
-					t.Fatalf("metered cards = %v, want %v", got.gpuUUIDs, tc.wantGPUs)
+			for _, id := range tc.want {
+				if !got[id] {
+					t.Fatalf("metered cards = %v, want %v", got, tc.want)
 				}
 			}
 		})
@@ -163,6 +156,99 @@ func TestEndpointIsElsewhereReadsEachRoute(t *testing.T) {
 	}
 }
 
+func TestEndpointIsElsewhereOmp(t *testing.T) {
+	const (
+		local = "http://127.0.0.1:8000/v1"
+		rig   = "http://192.168.1.77:8000/v1"
+	)
+	file := func(first, firstURL, second, secondURL string) string {
+		return "# two providers\nproviders:\n" +
+			"  " + first + ": # note\n    baseUrl: " + firstURL + " # note\n    models:\n      - id: small\n" +
+			"  \"" + second + "\":\n    models:\n      - id: big\n        name: Big\n    baseUrl: \"" + secondURL + "\"\n"
+	}
+	localFirst := file("local", local, "rig", rig)
+	rigFirst := file("rig", rig, "local", local)
+	for _, tc := range []struct {
+		name, profile, model, models string
+		want                         bool
+	}{
+		{name: "selected provider is remote, listed second", profile: "mixed", model: "rig/big", models: localFirst, want: true},
+		{name: "selected provider is local, listed second", profile: "mixed", model: "local/small", models: rigFirst},
+		{name: "model without a provider may be either", profile: "mixed", model: "small", models: localFirst, want: true},
+		{name: "vendor prefix is not a provider", profile: "mixed", model: "Qwen/big", models: localFirst, want: true},
+		{name: "default model may be either", profile: "mixed", model: "default", models: localFirst, want: true},
+		{name: "all providers local", profile: "mixed", model: "small", models: file("a", local, "b", local)},
+		{name: "default file, remote", model: "rig/big", models: localFirst, want: true},
+		{name: "default file, local", model: "local/small", models: localFirst},
+		{name: "no file", model: "local/small"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clearEnergyEnv(t)
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			if tc.models != "" {
+				dir := filepath.Join(home, ".omp", "agent")
+				if tc.profile != "" {
+					dir = filepath.Join(home, ".omp", "profiles", tc.profile, "agent")
+				}
+				if err := os.MkdirAll(dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(dir, "models.yml"), []byte(tc.models), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			opts := TelemetryOpts{Harness: "omp", Profile: tc.profile, Model: tc.model}
+			if got := endpointIsElsewhere(opts, fakeSensorHost().ownsHost); got != tc.want {
+				t.Fatalf("endpointIsElsewhere = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestEndpointIsElsewhereQwen(t *testing.T) {
+	provider := func(url string) string {
+		return `{"modelProviders":{"openai":[{"id":"other","baseUrl":"https://gpu.example.com/v1"},{"id":"m1","baseUrl":"` + url + `"}]},"model":{"name":"m1"}}`
+	}
+	for _, tc := range []struct {
+		name, settings, auth string
+		want                 bool
+	}{
+		{name: "loopback", settings: provider("http://127.0.0.1:8000/v1")},
+		{name: "LAN", settings: provider("http://192.168.1.77:8000/v1"), want: true},
+		{name: "OAuth is a hosted service", settings: provider("http://127.0.0.1:8000/v1"), auth: "qwen-oauth", want: true},
+		{name: "no base URL is the hosted default", settings: `{"model":{"name":"m1"}}`, want: true},
+		{name: "unreadable settings", settings: `{"modelProviders":`, want: true},
+	} {
+		for _, snapshot := range []bool{false, true} {
+			t.Run(tc.name, func(t *testing.T) {
+				clearEnergyEnv(t)
+				home, sys := t.TempDir(), t.TempDir()
+				t.Setenv("HOME", home)
+				t.Setenv("QWEN_HOME", home)
+				t.Setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", filepath.Join(sys, "settings.json"))
+				t.Setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", filepath.Join(sys, "defaults.json"))
+				for _, k := range []string{"QWEN_RUNTIME_DIR", "OPENAI_MODEL", "QWEN_MODEL", "OPENAI_BASE_URL"} {
+					t.Setenv(k, "")
+				}
+				t.Setenv("QWEN_AUTH_TYPE", tc.auth)
+				if err := os.WriteFile(filepath.Join(home, "settings.json"), []byte(tc.settings), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				opts := TelemetryOpts{Harness: "qwen", Model: "m1", WorkDir: t.TempDir()}
+				if snapshot { // as the runner passes it: the file is not read again
+					loaded, _ := harness.LoadEffectiveQwenSettings(opts.WorkDir)
+					opts.QwenSettings = &loaded
+					t.Setenv("QWEN_HOME", t.TempDir())
+				}
+				if got := endpointIsElsewhere(opts, fakeSensorHost().ownsHost); got != tc.want {
+					t.Fatalf("endpointIsElsewhere = %v, want %v (snapshot %v)", got, tc.want, snapshot)
+				}
+			})
+		}
+	}
+}
+
 func TestStartEnergyMonitorOwnership(t *testing.T) {
 	remoteGPU := TelemetryOpts{Harness: "alex", HardwareGPUs: "1x NVIDIA RTX PRO 6000 Blackwell 96GB"}
 	with := func(o TelemetryOpts, f func(*TelemetryOpts)) TelemetryOpts { f(&o); return o }
@@ -178,18 +264,19 @@ func TestStartEnergyMonitorOwnership(t *testing.T) {
 		{name: "power-cmd wins over a mismatch", opts: with(remoteGPU, func(o *TelemetryOpts) { o.PowerCmd = "echo 410"; o.ManualWatts = 9 }), isLocal: true, wantSource: "power-cmd", wantWatts: 410},
 		{name: "watts wins over a mismatch", opts: with(remoteGPU, func(o *TelemetryOpts) { o.ManualWatts = 350 }), isLocal: true, wantSource: "manual", wantWatts: 350},
 		{name: "power-cmd without output is reported", opts: with(remoteGPU, func(o *TelemetryOpts) { o.PowerCmd = "true" }), isLocal: true, wantWarn: true},
-		{name: "matching card only", opts: TelemetryOpts{HardwareGPUs: "RTX 5090"}, isLocal: true, wantSource: "nvidia-smi", wantWatts: 400},
+		{name: "matching card only", opts: TelemetryOpts{HardwareGPUs: "RTX 5090 32GB"}, isLocal: true, wantSource: "nvidia-smi", wantWatts: 400},
 		{name: "cloud run stays silent", opts: TelemetryOpts{}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			clearEnergyEnv(t)
 			orig := energyHost
 			t.Cleanup(func() { energyHost = orig })
-			energyHost = fakeSensorHost(t, apuCPU,
-				nvidiaGPU{UUID: "a", Name: "NVIDIA GeForce RTX 5090", Watts: 400},
-				nvidiaGPU{UUID: "b", Name: "NVIDIA GeForce GT 1030", Watts: 20})
+			energyHost = fakeSensorHost(
+				nvidiaGPU{UUID: "a", Name: "NVIDIA GeForce RTX 5090", MemMiB: 32607, Watts: 400},
+				nvidiaGPU{UUID: "b", Name: "NVIDIA GeForce GT 1030", MemMiB: 2048, Watts: 20})
 
 			m := StartEnergyMonitor(tc.opts, tc.isLocal)
+			energyHost = fakeSensorHost() // the monitor keeps the host it started with
 			e := m.Stop(3600)
 			if tc.wantSource == "" {
 				if e != nil {
@@ -212,8 +299,8 @@ func TestStartEnergyMonitorOwnership(t *testing.T) {
 }
 
 func TestParseNvidiaGPUsAndSum(t *testing.T) {
-	gpus := parseNvidiaGPUs("GPU-1, NVIDIA GeForce RTX 5090, 301.50\nGPU-2, NVIDIA T400, [N/A]\n\n")
-	if len(gpus) != 2 || gpus[0] != (nvidiaGPU{"GPU-1", "NVIDIA GeForce RTX 5090", 301.5}) || gpus[1].Watts != 0 {
+	gpus := parseNvidiaGPUs("GPU-1, NVIDIA GeForce RTX 5090, 32607, 301.50\nGPU-2, NVIDIA T400, 4096, [N/A]\n\n")
+	if len(gpus) != 2 || gpus[0] != (nvidiaGPU{"GPU-1", "NVIDIA GeForce RTX 5090", 32607, 301.5}) || gpus[1].Watts != 0 {
 		t.Fatalf("gpus = %+v", gpus)
 	}
 	if w, ok := sumNvidiaWatts(gpus, map[string]bool{"GPU-1": true}); !ok || w != 301.5 {
@@ -232,7 +319,7 @@ func TestExecuteUnmeasuredEnergyHasNoCost(t *testing.T) {
 	t.Setenv("ALEX_BASE_URL", "http://127.0.0.1:9/v1")
 	origHost, origAgent := energyHost, runAgent
 	t.Cleanup(func() { energyHost, runAgent = origHost, origAgent })
-	energyHost = fakeSensorHost(t, apuCPU)
+	energyHost = fakeSensorHost()
 	runAgent = func(context.Context, []string, hud.Options) (hud.Result, error) {
 		now := time.Now()
 		return hud.Result{StartedAt: now, EndedAt: now, WallS: 3600}, nil
