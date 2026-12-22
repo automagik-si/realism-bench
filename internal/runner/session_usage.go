@@ -243,15 +243,16 @@ func findCodexRollouts(workDir string, startedAt, endedAt time.Time) (roots, chi
 }
 
 type codexTokenCounts struct {
-	Input     int64 `json:"input_tokens"`
-	Cached    int64 `json:"cached_input_tokens"`
-	Output    int64 `json:"output_tokens"`
-	Reasoning int64 `json:"reasoning_output_tokens"`
+	Input      int64 `json:"input_tokens"` // includes Cached and CacheWrite
+	Cached     int64 `json:"cached_input_tokens"`
+	CacheWrite int64 `json:"cache_write_input_tokens"`
+	Output     int64 `json:"output_tokens"`
+	Reasoning  int64 `json:"reasoning_output_tokens"`
 }
 
 func (a codexTokenCounts) minus(b codexTokenCounts) codexTokenCounts {
 	pos := func(v int64) int64 { return max(v, 0) }
-	return codexTokenCounts{pos(a.Input - b.Input), pos(a.Cached - b.Cached), pos(a.Output - b.Output), pos(a.Reasoning - b.Reasoning)}
+	return codexTokenCounts{pos(a.Input - b.Input), pos(a.Cached - b.Cached), pos(a.CacheWrite - b.CacheWrite), pos(a.Output - b.Output), pos(a.Reasoning - b.Reasoning)}
 }
 
 func (a codexTokenCounts) size() int64 { return a.Input + a.Output }
@@ -358,7 +359,8 @@ func parseCodexSessionUsage(workDir, fallbackModel string, startedAt, endedAt ti
 			if ev.last != nil && ev.last.Input > 0 {
 				ctxIn = ev.last.Input
 			}
-			if c, ok := estimateWithCacheWrite(ev.model, fresh, d.Cached, 0, d.Output, ctxIn > 272000); ok {
+			write := min(d.CacheWrite, fresh)
+			if c, ok := requestCostUSD(ev.model, ctxIn, requestTokens{in: fresh - write, cacheRead: d.Cached, cacheWrite: write, out: d.Output}); ok {
 				cost += c
 			} else if d.size() > 0 {
 				unpriced[ev.model] = true
@@ -479,6 +481,7 @@ func parseClaudeSessionUsage(workDir string, startedAt, endedAt time.Time) *runs
 	win := usageWindow{startedAt.Add(-5 * time.Second), endedAt.Add(15 * time.Second)}
 	type msgUsage struct {
 		in, cacheRead, cacheCreate, out int64
+		cacheCreate1h                   int64 // part of cacheCreate
 		model, session                  string
 		cost                            float64
 	}
@@ -508,6 +511,9 @@ func parseClaudeSessionUsage(workDir string, startedAt, endedAt time.Time) *runs
 							CacheCreationInputTokens int64 `json:"cache_creation_input_tokens"`
 							CacheReadInputTokens     int64 `json:"cache_read_input_tokens"`
 							OutputTokens             int64 `json:"output_tokens"`
+							CacheCreation            struct {
+								OneHour int64 `json:"ephemeral_1h_input_tokens"`
+							} `json:"cache_creation"`
 						} `json:"usage"`
 					} `json:"message"`
 				}
@@ -532,6 +538,7 @@ func parseClaudeSessionUsage(workDir string, startedAt, endedAt time.Time) *runs
 				in, curIn := u.InputTokens+u.CacheCreationInputTokens+u.CacheReadInputTokens, cur.in+cur.cacheCreate+cur.cacheRead
 				if u.OutputTokens > cur.out || (u.OutputTokens == cur.out && in >= curIn) {
 					cur.in, cur.cacheCreate, cur.cacheRead, cur.out = u.InputTokens, u.CacheCreationInputTokens, u.CacheReadInputTokens, u.OutputTokens
+					cur.cacheCreate1h = min(u.CacheCreation.OneHour, u.CacheCreationInputTokens)
 					if rec.Message.Model != "" {
 						cur.model = rec.Message.Model
 					}
@@ -563,7 +570,8 @@ func parseClaudeSessionUsage(workDir string, startedAt, endedAt time.Time) *runs
 			continue
 		}
 		// Each response is priced at its own model: subagents may run on another one.
-		if c, ok := estimateWithCacheWrite(mu.model, mu.in, mu.cacheRead, mu.cacheCreate, mu.out, false); ok {
+		t := requestTokens{in: mu.in, cacheRead: mu.cacheRead, cacheWrite: mu.cacheCreate - mu.cacheCreate1h, cacheWrite1h: mu.cacheCreate1h, out: mu.out}
+		if c, ok := requestCostUSD(mu.model, t.prompt(), t); ok {
 			tableCost += c
 		} else {
 			unpriced[mu.model] = true
@@ -715,7 +723,8 @@ func parseAgySessionUsage(workDir, fallbackModel string, startedAt, endedAt time
 			if model == "" {
 				model = fallbackModel
 			}
-			if c, ok := estimateWithCacheWrite(model, rec.InputTokens, rec.CacheReadTokens, 0, rec.OutputTokens, false); ok {
+			t := requestTokens{in: rec.InputTokens, cacheRead: rec.CacheReadTokens, out: rec.OutputTokens}
+			if c, ok := requestCostUSD(model, t.prompt(), t); ok {
 				cost += c
 			} else {
 				unpriced[model] = true

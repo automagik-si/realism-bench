@@ -1984,6 +1984,7 @@ func CollectUsage(opts TelemetryOpts, startedAt, endedAt time.Time, isLocal bool
 
 func collectUsageWithDirectMeta(opts TelemetryOpts, startedAt, endedAt time.Time, isLocal bool, vllmBefore, vllmAfter vllmSnapshot, energy *runstore.EnergyInfo) (*runstore.UsageInfo, directUsageMeta) {
 	var u *runstore.UsageInfo
+	pricedByRequest := false
 	switch strings.ToLower(strings.TrimSpace(opts.Harness)) {
 	case "alex", "alex-harness":
 		u = parseAlexSessionUsage(opts.WorkDir, startedAt, endedAt)
@@ -1993,16 +1994,22 @@ func collectUsageWithDirectMeta(opts TelemetryOpts, startedAt, endedAt time.Time
 		u = parseQwenSessionUsageWithRuntimeDirs(opts.WorkDir, collectQwenCandidateRuntimeDirs(opts.QwenRuntimeDir, opts.QwenRuntimeDirs), startedAt, endedAt)
 	case "claude":
 		u = parseClaudeSessionUsage(opts.WorkDir, startedAt, endedAt)
+		pricedByRequest = u != nil
 	case "codex":
 		u = parseCodexSessionUsage(opts.WorkDir, opts.Model, startedAt, endedAt)
+		pricedByRequest = u != nil
 	case "agy":
 		u = parseAgySessionUsage(opts.WorkDir, opts.Model, startedAt, endedAt)
+		pricedByRequest = u != nil
 	}
 	if u == nil {
 		u = &runstore.UsageInfo{}
 	}
 	if isLocal {
 		u.IsLocal = true
+		if u.CostSource == "pricing_table" { // a local server has no list price, whatever name it answers to
+			u.CostUSD, u.CostSource = 0, ""
+		}
 	}
 
 	var directMeta directUsageMeta
@@ -2058,7 +2065,7 @@ func collectUsageWithDirectMeta(opts TelemetryOpts, startedAt, endedAt time.Time
 			u.CostUSD = round5(energy.ElectricityUSD)
 			u.CostSource = "electricity"
 		}
-	} else if u.InputTokens > 0 || u.OutputTokens > 0 {
+	} else if !pricedByRequest && (u.InputTokens > 0 || u.OutputTokens > 0) {
 		if est, ok := EstimateCloudCostUSD(opts.Model, u.InputTokens, u.CachedInputTokens, u.OutputTokens); ok {
 			u.CostUSD = round5(est)
 			u.CostSource = "pricing_table"
@@ -3001,81 +3008,6 @@ func parseQwenSessionUsageWithRuntimeDirs(workDir string, runtimeDirs []string, 
 		out.TotalTokens = out.InputTokens + out.CachedInputTokens + out.OutputTokens
 	}
 	return &out
-}
-
-// EstimateCloudCostUSD computes an estimated API USD cost from token counts using published
-// list prices ($ per 1M tokens, aligned with worthit core/prices.json) when a harness
-// reports tokens without a direct dollar total.
-func EstimateCloudCostUSD(model string, inputTok, cachedTok, outputTok int64) (float64, bool) {
-	return estimateWithCacheWrite(model, inputTok, cachedTok, 0, outputTok, false)
-}
-
-func estimateWithCacheWrite(model string, inputTok, cacheReadTok, cacheWriteTok, outputTok int64, longCtx bool) (float64, bool) {
-	m := strings.ToLower(strings.TrimSpace(model))
-	if slash := strings.LastIndex(m, "/"); slash >= 0 {
-		m = m[slash+1:]
-	}
-	for _, suf := range []string{"-minimal", "-low", "-medium", "-high", "-xhigh", "-max"} {
-		if strings.HasSuffix(m, suf) {
-			m = strings.TrimSuffix(m, suf)
-			break
-		}
-	}
-	type rate struct {
-		in, cacheRead, cacheWrite, out float64
-		lcIn, lcCacheRead, lcOut       float64
-	}
-	var r rate
-	matched := true
-	switch {
-	case strings.Contains(m, "claude-opus-5-5"):
-		r = rate{in: 4.0, cacheRead: 0.20, cacheWrite: 5.0, out: 20.0}
-	case strings.Contains(m, "claude-opus-5") || strings.Contains(m, "claude-opus-4-5") || strings.Contains(m, "claude-opus-4-6") || strings.Contains(m, "claude-opus-4-7") || strings.Contains(m, "claude-opus-4-8"):
-		r = rate{in: 5.0, cacheRead: 0.50, cacheWrite: 6.25, out: 25.0}
-	case strings.Contains(m, "claude-sonnet-5"):
-		r = rate{in: 2.0, cacheRead: 0.10, cacheWrite: 2.50, out: 10.0}
-	case strings.Contains(m, "claude-sonnet-4") || strings.Contains(m, "sonnet"):
-		r = rate{in: 3.0, cacheRead: 0.30, cacheWrite: 3.75, out: 15.0}
-	case strings.Contains(m, "claude-haiku-5-5"):
-		r = rate{in: 0.10, cacheRead: 0.01, cacheWrite: 0.125, out: 0.50}
-	case strings.Contains(m, "haiku"):
-		r = rate{in: 1.0, cacheRead: 0.10, cacheWrite: 1.25, out: 5.0}
-	case strings.Contains(m, "opus"):
-		r = rate{in: 5.0, cacheRead: 0.50, cacheWrite: 6.25, out: 25.0}
-	case strings.Contains(m, "deepseek"):
-		r = rate{in: 0.27, cacheRead: 0.07, cacheWrite: 0.27, out: 1.10}
-	case strings.Contains(m, "gemini-4"):
-		r = rate{in: 2.0, cacheRead: 0.10, cacheWrite: 2.0, out: 10.0}
-	case strings.Contains(m, "gemini") && strings.Contains(m, "flash"):
-		r = rate{in: 0.15, cacheRead: 0.0375, cacheWrite: 0.15, out: 0.60}
-	case strings.Contains(m, "gemini"):
-		r = rate{in: 2.0, cacheRead: 0.10, cacheWrite: 2.0, out: 10.0}
-	case strings.Contains(m, "gpt-6"):
-		r = rate{in: 2.0, cacheRead: 0.10, cacheWrite: 2.50, out: 10.0, lcIn: 4.0, lcCacheRead: 0.20, lcOut: 15.0}
-	case strings.Contains(m, "gpt-5"):
-		r = rate{in: 2.0, cacheRead: 0.20, cacheWrite: 2.50, out: 10.0}
-	case strings.Contains(m, "gpt-4o-mini") || strings.Contains(m, "o4-mini"):
-		r = rate{in: 0.60, cacheRead: 0.15, cacheWrite: 0.60, out: 2.40}
-	case strings.Contains(m, "gpt-4o") || strings.Contains(m, "o3"):
-		r = rate{in: 2.50, cacheRead: 1.25, cacheWrite: 2.50, out: 10.0}
-	case strings.Contains(m, "qwen"):
-		r = rate{in: 0.40, cacheRead: 0.10, cacheWrite: 0.40, out: 1.60}
-	default:
-		matched = false
-	}
-	if !matched {
-		return 0, false
-	}
-	inR, crR, outR := r.in, r.cacheRead, r.out
-	if longCtx && r.lcIn > 0 {
-		inR, crR, outR = r.lcIn, r.lcCacheRead, r.lcOut
-	}
-	cwR := r.cacheWrite
-	if cwR == 0 {
-		cwR = inR
-	}
-	usd := (float64(inputTok)*inR + float64(cacheReadTok)*crR + float64(cacheWriteTok)*cwR + float64(outputTok)*outR) / 1e6
-	return usd, usd > 0
 }
 
 func round3(v float64) float64 { return math.Round(v*1000) / 1000 }
