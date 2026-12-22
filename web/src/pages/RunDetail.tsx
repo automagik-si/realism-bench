@@ -85,6 +85,8 @@ export function RunDetail({ runID, voteCutoff, onBack }: Props) {
         ? judge.overall
         : null;
   const masterURL = ev?.video_file ? `/media/${meta.id}/${ev.video_file}` : "";
+  // Runs without a web copy answer 404 for it, and the browser goes on to the master.
+  const webCopyURL = `/media/${meta.id}/web/showcase.mp4`;
   const violations = [
     ...(ev?.dep_violations || []).map((v) => `Dependency: ${v}`),
     ...(ev?.import_violations || []).map((v) => `Import: ${v}`),
@@ -118,7 +120,18 @@ export function RunDetail({ runID, voteCutoff, onBack }: Props) {
       <div className="detail-grid">
         <div className="card">
           {masterURL ? (
-            <video key={masterURL} className="video-el" src={masterURL} controls autoPlay loop muted playsInline />
+            <>
+              <video key={masterURL} className="video-el" controls autoPlay loop muted playsInline>
+                <source src={webCopyURL} type="video/mp4" />
+                <source src={masterURL} />
+              </video>
+              <p className="muted" style={{ margin: "8px 0 0" }}>
+                This page may play a smaller copy.{" "}
+                <a href={masterURL} target="_blank" rel="noreferrer">
+                  Open the full-quality video
+                </a>
+              </p>
+            </>
           ) : (
             <div className="empty-state">No video recorded for this scene yet.</div>
           )}

@@ -1,0 +1,93 @@
+package client
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"strings"
+	"time"
+
+	"github.com/automagik-si/realism-bench/v2/internal/runstore"
+)
+
+const webCopyEncodeTimeout = 10 * time.Minute
+
+// submitWebCopy encodes a small copy of the run's master and uploads it for the run page. The
+// copy is written to a temporary file, never into the run directory: the judge works there, and
+// must not find a second video. A copy that would not save anything is not uploaded.
+func submitWebCopy(httpClient *http.Client, cloudURL, token, runID string, root *os.Root, privateInfos []os.FileInfo, videoRel string) error {
+	master, st, err := openBundleMediaFile(root, privateInfos, "video", videoRel)
+	if err != nil {
+		return err
+	}
+	defer master.Close()
+	tmp, err := os.CreateTemp("", "realism-bench-web-*.mp4")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	defer tmp.Close()
+	if err := encodeWebCopy(master, tmp.Name()); err != nil {
+		return err
+	}
+	out, err := os.Open(tmp.Name())
+	if err != nil {
+		return err
+	}
+	defer out.Close()
+	ost, err := out.Stat()
+	if err != nil {
+		return err
+	}
+	if ost.Size() >= st.Size() {
+		return nil // the master is already small
+	}
+	if ost.Size() > runstore.WebCopyMaxBytes {
+		return fmt.Errorf("web copy is %d bytes, over the %d limit", ost.Size(), runstore.WebCopyMaxBytes)
+	}
+	req, err := http.NewRequest(http.MethodPost, fmt.Sprintf("%s/api/v1/submissions/%s/file?kind=web", cloudURL, runID), out)
+	if err != nil {
+		return err
+	}
+	req.ContentLength = ost.Size()
+	req.Header.Set("Content-Type", "application/octet-stream")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	return nil
+}
+
+// encodeWebCopy re-encodes the master at its own size and frame rate. docs/rfc-web-video-copies.md
+// has the measurements behind the settings.
+func encodeWebCopy(master *os.File, dst string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), webCopyEncodeTimeout)
+	defer cancel()
+	// The master is read through its checked descriptor, not reopened by name. It is written
+	// with +faststart, so ffmpeg can read it as a stream.
+	ff := exec.CommandContext(ctx, "ffmpeg",
+		"-y", "-loglevel", "error", "-threads", "4", "-i", "pipe:0",
+		"-c:v", "libx264", "-threads", "4", "-preset", "medium",
+		"-crf", "26", "-maxrate", "6M", "-bufsize", "12M",
+		"-pix_fmt", "yuv420p",
+		"-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+		"-movflags", "+faststart", "-an",
+		dst,
+	)
+	ff.Stdin = master
+	if out, err := ff.CombinedOutput(); err != nil {
+		return fmt.Errorf("ffmpeg: %v %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}

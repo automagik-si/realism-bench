@@ -88,6 +88,12 @@ jobs:
           sudo apt-get install -yq --no-install-recommends ffmpeg mesa-vulkan-drivers
           google-chrome --version
           ffmpeg -version | head -1
+      # Without ffmpeg the web copy test skips itself.
+      - name: Provide ffmpeg
+        if: matrix.shard == 'internal/server'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends ffmpeg
       # The runner tests, and the internal/cli tests in the "rest" shard, start real bubblewrap sandboxes.
       - name: Provide bubblewrap
         if: matrix.shard == 'internal/runner' || matrix.shard == 'rest'
