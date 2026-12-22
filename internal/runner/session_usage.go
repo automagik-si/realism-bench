@@ -243,15 +243,16 @@ func findCodexRollouts(workDir string, startedAt, endedAt time.Time) (roots, chi
 }
 
 type codexTokenCounts struct {
-	Input     int64 `json:"input_tokens"`
-	Cached    int64 `json:"cached_input_tokens"`
-	Output    int64 `json:"output_tokens"`
-	Reasoning int64 `json:"reasoning_output_tokens"`
+	Input      int64 `json:"input_tokens"` // includes Cached and CacheWrite
+	Cached     int64 `json:"cached_input_tokens"`
+	CacheWrite int64 `json:"cache_write_input_tokens"`
+	Output     int64 `json:"output_tokens"`
+	Reasoning  int64 `json:"reasoning_output_tokens"`
 }
 
 func (a codexTokenCounts) minus(b codexTokenCounts) codexTokenCounts {
 	pos := func(v int64) int64 { return max(v, 0) }
-	return codexTokenCounts{pos(a.Input - b.Input), pos(a.Cached - b.Cached), pos(a.Output - b.Output), pos(a.Reasoning - b.Reasoning)}
+	return codexTokenCounts{pos(a.Input - b.Input), pos(a.Cached - b.Cached), pos(a.CacheWrite - b.CacheWrite), pos(a.Output - b.Output), pos(a.Reasoning - b.Reasoning)}
 }
 
 func (a codexTokenCounts) size() int64 { return a.Input + a.Output }
@@ -315,7 +316,8 @@ func readCodexTokenEvents(fp, fallbackModel string) []codexTokenEvent {
 // parseCodexSessionUsage sums what each rollout of the run spent itself. total_token_usage is
 // cumulative per rollout and never includes other rollouts, but a rollout can open with a total
 // inherited from an earlier one, so spending is counted as increases over that baseline.
-func parseCodexSessionUsage(workDir, fallbackModel string, startedAt, endedAt time.Time) *runstore.UsageInfo {
+// A local run is only counted, not priced.
+func parseCodexSessionUsage(workDir, fallbackModel string, startedAt, endedAt time.Time, local bool) *runstore.UsageInfo {
 	roots, children := findCodexRollouts(workDir, startedAt, endedAt)
 	win := usageWindow{startedAt.Add(-10 * time.Second), endedAt.Add(30 * time.Second)}
 	var out runstore.UsageInfo
@@ -358,7 +360,11 @@ func parseCodexSessionUsage(workDir, fallbackModel string, startedAt, endedAt ti
 			if ev.last != nil && ev.last.Input > 0 {
 				ctxIn = ev.last.Input
 			}
-			if c, ok := estimateWithCacheWrite(ev.model, fresh, d.Cached, 0, d.Output, ctxIn > 272000); ok {
+			write := min(d.CacheWrite, fresh)
+			if local {
+				continue
+			}
+			if c, ok := requestCostUSD(ev.model, ctxIn, requestTokens{in: fresh - write, cacheRead: d.Cached, cacheWrite: write, out: d.Output}); ok {
 				cost += c
 			} else if d.size() > 0 {
 				unpriced[ev.model] = true
@@ -368,6 +374,7 @@ func parseCodexSessionUsage(workDir, fallbackModel string, startedAt, endedAt ti
 	return finishTableUsage(out, cost, unpriced)
 }
 
+// finishTableUsage completes the usage of a harness that never reports a cost itself.
 func finishTableUsage(out runstore.UsageInfo, cost float64, unpriced map[string]bool) *runstore.UsageInfo {
 	out.TotalTokens = out.InputTokens + out.CachedInputTokens + out.OutputTokens
 	if out.TotalTokens == 0 {
@@ -378,7 +385,16 @@ func finishTableUsage(out runstore.UsageInfo, cost float64, unpriced map[string]
 		out.CostUSD = round5(cost)
 		out.CostSource = "pricing_table"
 	}
+	out.CostCoverage = costCoverage(unpriced)
 	return &out
+}
+
+// costCoverage marks a cost that leaves out the tokens of unpriced models.
+func costCoverage(unpriced map[string]bool) string {
+	if len(unpriced) > 0 {
+		return "partial"
+	}
+	return ""
 }
 
 // ---- Claude Code ----
@@ -475,10 +491,12 @@ func claudeSubagentLogs(session string) []string {
 // parseClaudeSessionUsage counts each API response of the run once, by message id, across the
 // session log and its subagent logs. One response spans several records, and a forked subagent or
 // session starts with a copy of its parent's records, so ids repeat within and between files.
-func parseClaudeSessionUsage(workDir string, startedAt, endedAt time.Time) *runstore.UsageInfo {
+// A local run is not priced from the table.
+func parseClaudeSessionUsage(workDir string, startedAt, endedAt time.Time, local bool) *runstore.UsageInfo {
 	win := usageWindow{startedAt.Add(-5 * time.Second), endedAt.Add(15 * time.Second)}
 	type msgUsage struct {
 		in, cacheRead, cacheCreate, out int64
+		cacheCreate1h                   int64 // part of cacheCreate
 		model, session                  string
 		cost                            float64
 	}
@@ -508,6 +526,9 @@ func parseClaudeSessionUsage(workDir string, startedAt, endedAt time.Time) *runs
 							CacheCreationInputTokens int64 `json:"cache_creation_input_tokens"`
 							CacheReadInputTokens     int64 `json:"cache_read_input_tokens"`
 							OutputTokens             int64 `json:"output_tokens"`
+							CacheCreation            struct {
+								OneHour int64 `json:"ephemeral_1h_input_tokens"`
+							} `json:"cache_creation"`
 						} `json:"usage"`
 					} `json:"message"`
 				}
@@ -529,9 +550,14 @@ func parseClaudeSessionUsage(workDir string, startedAt, endedAt time.Time) *runs
 					cur.session = session
 				}
 				// Early or copied records of a response carry partial usage; keep the fullest.
+				oneHour := min(max(u.CacheCreation.OneHour, 0), u.CacheCreationInputTokens)
+				if u.CacheCreationInputTokens == cur.cacheCreate { // copies can lack the breakdown
+					oneHour = max(oneHour, cur.cacheCreate1h)
+				}
 				in, curIn := u.InputTokens+u.CacheCreationInputTokens+u.CacheReadInputTokens, cur.in+cur.cacheCreate+cur.cacheRead
 				if u.OutputTokens > cur.out || (u.OutputTokens == cur.out && in >= curIn) {
 					cur.in, cur.cacheCreate, cur.cacheRead, cur.out = u.InputTokens, u.CacheCreationInputTokens, u.CacheReadInputTokens, u.OutputTokens
+					cur.cacheCreate1h = oneHour
 					if rec.Message.Model != "" {
 						cur.model = rec.Message.Model
 					}
@@ -555,7 +581,7 @@ func parseClaudeSessionUsage(workDir string, startedAt, endedAt time.Time) *runs
 		out.InputTokens += mu.in + mu.cacheCreate
 		out.CachedInputTokens += mu.cacheRead
 		out.OutputTokens += mu.out
-		if reported[mu.session] > 0 {
+		if local || reported[mu.session] > 0 {
 			continue
 		}
 		if mu.cost > 0 {
@@ -563,7 +589,8 @@ func parseClaudeSessionUsage(workDir string, startedAt, endedAt time.Time) *runs
 			continue
 		}
 		// Each response is priced at its own model: subagents may run on another one.
-		if c, ok := estimateWithCacheWrite(mu.model, mu.in, mu.cacheRead, mu.cacheCreate, mu.out, false); ok {
+		t := requestTokens{in: mu.in, cacheRead: mu.cacheRead, cacheWrite: mu.cacheCreate - mu.cacheCreate1h, cacheWrite1h: mu.cacheCreate1h, out: mu.out}
+		if c, ok := requestCostUSD(mu.model, t.prompt(), t); ok {
 			tableCost += c
 		} else {
 			unpriced[mu.model] = true
@@ -576,6 +603,7 @@ func parseClaudeSessionUsage(workDir string, startedAt, endedAt time.Time) *runs
 	} else if harnessCost > 0 {
 		out.CostSource = "harness"
 	}
+	out.CostCoverage = costCoverage(unpriced)
 	return &out
 }
 
@@ -678,7 +706,8 @@ func findAgyRoot(workDir string, startedAt, endedAt time.Time) string {
 
 // parseAgySessionUsage sums the per-request token rows of the run's root conversation and of
 // every subagent conversation reachable from it through the ids agy records at creation.
-func parseAgySessionUsage(workDir, fallbackModel string, startedAt, endedAt time.Time) *runstore.UsageInfo {
+// A local run is only counted, not priced.
+func parseAgySessionUsage(workDir, fallbackModel string, startedAt, endedAt time.Time, local bool) *runstore.UsageInfo {
 	root := findAgyRoot(workDir, startedAt, endedAt)
 	if root == "" {
 		return nil
@@ -711,11 +740,15 @@ func parseAgySessionUsage(workDir, fallbackModel string, startedAt, endedAt time
 			out.CachedInputTokens += rec.CacheReadTokens
 			out.OutputTokens += rec.OutputTokens
 			out.ReasoningTokens += rec.ThinkingTokens
+			if local {
+				return true
+			}
 			model := rec.Model
 			if model == "" {
 				model = fallbackModel
 			}
-			if c, ok := estimateWithCacheWrite(model, rec.InputTokens, rec.CacheReadTokens, 0, rec.OutputTokens, false); ok {
+			t := requestTokens{in: rec.InputTokens, cacheRead: rec.CacheReadTokens, out: rec.OutputTokens}
+			if c, ok := requestCostUSD(model, t.prompt(), t); ok {
 				cost += c
 			} else {
 				unpriced[model] = true
