@@ -33,7 +33,7 @@ Only NVIDIA cards are read automatically, and only when they match the run's har
 - **Names must match on the variant.** Case, "NVIDIA", "GeForce", "Workstation Edition", "Generation" and the memory type are ignored. Every other word counts, so Ti, Max-Q, Laptop and Server are different cards.
 - **Memory is compared with what the card reports,** because most names in `nvidia-smi` omit it and some models are sold in two sizes. The reported size may be up to 8% below the stated one (ECC takes up to 1/16) or 2% above it.
 - **RAPL and `hwmon` are no longer read.** They measure a CPU package or an integrated GPU, and matching those to free-form names accepted family names and fragments. No published run names such hardware. Operators who infer on a CPU or integrated GPU can pass `--power-cmd` with a command that reads the same sensor.
-- **Endpoints:** for `omp`, `<provider>/<model>` selects that provider's URL. omp matches any other model name loosely, so then every URL in `models.yml` must be this machine. For `qwen`, no resolvable base URL counts as another machine.
+- **Endpoints:** for `omp`, `<provider>/<model>` selects that provider's URL. omp matches any other model name loosely, so then every URL in `models.yml` must be this machine. A URL that cannot be parsed, such as one with an unresolved variable, counts as another machine. For `qwen`, no resolvable base URL counts as another machine.
 - **Parallel suites:** the parent process decides once for all scenes. When it refuses, the scenes do not sample on their own.
 
 ## 3. Consequences for Cost Efficiency

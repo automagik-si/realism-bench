@@ -160,7 +160,11 @@ func endpointIsElsewhere(opts TelemetryOpts, ownsHost func(string) bool) bool {
 		urls = append(urls, u)
 	}
 	for _, u := range urls {
-		if p, ok := parseWHATWGHTTPURL(u); ok && !ownsHost(p.Host) {
+		if strings.TrimSpace(u) == "" {
+			continue
+		}
+		// A URL that cannot be read, such as an unresolved ${VAR}, may point anywhere.
+		if p, ok := parseWHATWGHTTPURL(u); !ok || !ownsHost(p.Host) {
 			return true
 		}
 	}
@@ -282,5 +286,5 @@ func (m *EnergyMonitor) WarnIfUnmeasured(w io.Writer) {
 		return
 	}
 	fmt.Fprintf(w, "WARN: energy is unmeasured: %s.\n"+
-		"      To record it, pass --power-cmd \"<command that prints the inference hardware's watts>\" or --watts <average watts>.\n", m.unmeasured)
+		"      Only NVIDIA cards are read automatically. To record energy here, pass --power-cmd \"<command that prints the inference hardware's watts>\" or --watts <average watts>.\n", m.unmeasured)
 }

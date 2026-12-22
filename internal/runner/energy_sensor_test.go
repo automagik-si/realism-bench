@@ -142,6 +142,9 @@ func TestEndpointIsElsewhereReadsEachRoute(t *testing.T) {
 		{name: "metrics URL on another machine", opts: TelemetryOpts{Harness: "custom", VLLMMetricsURL: "http://192.168.1.77:8000/metrics"}, want: true},
 		{name: "loopback metrics URL does not hide a remote base URL", opts: TelemetryOpts{Harness: "alex", VLLMMetricsURL: "http://127.0.0.1:8000/metrics"}, env: map[string]string{"ALEX_BASE_URL": remote}, want: true},
 		{name: "claude", opts: TelemetryOpts{Harness: "claude"}, env: map[string]string{"ANTHROPIC_BASE_URL": remote}, want: true},
+		{name: "unresolved variable", opts: TelemetryOpts{Harness: "alex"}, env: map[string]string{"ALEX_BASE_URL": "http://${RIG_HOST}:8000/v1"}, want: true},
+		{name: "URL without a scheme", opts: TelemetryOpts{Harness: "alex"}, env: map[string]string{"ALEX_BASE_URL": "rig:8000/v1"}, want: true},
+		{name: "blank URL is not a URL", opts: TelemetryOpts{Harness: "alex"}, env: map[string]string{"ALEX_BASE_URL": "  "}},
 		{name: "codex", opts: TelemetryOpts{Harness: "codex"}, env: map[string]string{"OPENAI_BASE_URL": remote}, want: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -291,7 +294,7 @@ func TestStartEnergyMonitorOwnership(t *testing.T) {
 			if (msg != "") != tc.wantWarn {
 				t.Fatalf("warning = %q, want one: %v", msg, tc.wantWarn)
 			}
-			if tc.wantWarn && (!strings.Contains(msg, "energy is unmeasured") || !strings.Contains(msg, "--power-cmd") || !strings.Contains(msg, "--watts")) {
+			if tc.wantWarn && (!strings.Contains(msg, "energy is unmeasured") || !strings.Contains(msg, "Only NVIDIA cards are read automatically") || !strings.Contains(msg, "--power-cmd") || !strings.Contains(msg, "--watts")) {
 				t.Fatalf("warning does not say what to do: %q", msg)
 			}
 		})
