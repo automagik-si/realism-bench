@@ -1,0 +1,410 @@
+package server_test
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"html"
+	"image"
+	"image/jpeg"
+	"image/png"
+	"io/fs"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"testing"
+	"testing/fstest"
+
+	"github.com/automagik-si/realism-bench/v2/internal/runstore"
+	"github.com/automagik-si/realism-bench/v2/internal/server"
+	"github.com/automagik-si/realism-bench/v2/web"
+)
+
+const shareOrigin = "https://realism.automagik.si"
+
+// sharePage asks for a page as a link preview service does, with a false Host header.
+func sharePage(t *testing.T, st *runstore.Store, public bool, path string) (int, string) {
+	t.Helper()
+	wfs, err := web.DistFS()
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := server.New(server.Options{Store: st, WebFS: wfs, ValidRunsOnly: public})
+	defer srv.Close()
+	req := httptest.NewRequest(http.MethodGet, path, nil)
+	req.Host = "evil.example"
+	req.Header.Set("X-Forwarded-Host", "evil.example")
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	return rec.Code, rec.Body.String()
+}
+
+var (
+	metaTag  = regexp.MustCompile(`<meta (?:name|property)="([^"]+)" content="([^"]*)"`)
+	titleTag = regexp.MustCompile(`<title>([^<]*)</title>`)
+	canonTag = regexp.MustCompile(`<link rel="canonical" href="([^"]*)"`)
+)
+
+// shareTags reads the tags as a service does. A tag that appears twice is an error.
+func shareTags(t *testing.T, page string) map[string]string {
+	t.Helper()
+	head, _, _ := strings.Cut(page, "</head>")
+	tags := map[string]string{}
+	add := func(key, value string) {
+		if _, twice := tags[key]; twice && key != "theme-color" {
+			t.Errorf("%s appears twice", key)
+		}
+		tags[key] = html.UnescapeString(value)
+	}
+	for _, m := range metaTag.FindAllStringSubmatch(head, -1) {
+		add(m[1], m[2])
+	}
+	for _, m := range titleTag.FindAllStringSubmatch(head, -1) {
+		add("title", m[1])
+	}
+	for _, m := range canonTag.FindAllStringSubmatch(head, -1) {
+		add("canonical", m[1])
+	}
+	return tags
+}
+
+func saveFrame(t *testing.T, st *runstore.Store, id string, width, height int) {
+	t.Helper()
+	b, err := st.Load(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, image.NewRGBA(image.Rect(0, 0, width, height))); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(b.Dir, "screenshots"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(b.Dir, "screenshots", "cp_1.png"), buf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	b.Eval.Screenshots = []string{"screenshots/cp_1.png"}
+	if err := st.SaveEval(b.Dir, *b.Eval); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSharedRunShowsItsOwnFrameAndText(t *testing.T) {
+	st := seedV23Store(t)
+	id := v23RunID(v23OpenAI, "r-wet-lot")
+	saveFrame(t, st, id, 1920, 1080)
+	_, page := sharePage(t, st, true, "/runs/"+id+"?vote_cutoff=x")
+	tags := shareTags(t, page)
+	picture := shareOrigin + "/media/" + id + "/screenshots/cp_1.png?w=1280&share=1"
+	title := v23OpenAI[strings.LastIndex(v23OpenAI, "/")+1:] + " · Wet parking lot · Realism Mark"
+	for key, want := range map[string]string{
+		"title":             title,
+		"og:title":          title,
+		"canonical":         shareOrigin + "/runs/" + id,
+		"og:url":            shareOrigin + "/runs/" + id,
+		"og:image":          picture,
+		"og:image:type":     "image/jpeg",
+		"og:image:width":    "1280",
+		"og:image:height":   "720",
+		"og:image:alt":      "A car in a parking lot on a rainy night, drawn by code that an AI model wrote.",
+		"twitter:image:alt": "A car in a parking lot on a rainy night, drawn by code that an AI model wrote.",
+		"twitter:card":      "summary_large_image",
+		"description":       tags["og:description"],
+		"og:site_name":      "Realism Mark",
+	} {
+		if tags[key] != want {
+			t.Errorf("%s = %q, want %q", key, tags[key], want)
+		}
+	}
+	if strings.Contains(page, "evil.example") {
+		t.Error("the page repeats the Host header")
+	}
+	if !strings.Contains(page, `<div id="root">`) || !strings.Contains(page, "application/ld+json") {
+		t.Error("the rest of the page is gone")
+	}
+
+	// The address in the tags answers with the picture that they promise.
+	code, body := v23Get(t, st, true, strings.TrimPrefix(tags["og:image"], shareOrigin))
+	cfg, err := jpeg.DecodeConfig(bytes.NewReader(body))
+	if code != http.StatusOK || err != nil || cfg.Width != 1280 || cfg.Height != 720 {
+		t.Errorf("picture: %d, %dx%d, %v", code, cfg.Width, cfg.Height, err)
+	}
+
+	// The home page has the same kinds of tags, so none is left over from it or missing.
+	_, home := sharePage(t, st, true, "/")
+	var a, b []string
+	for key := range tags {
+		a = append(a, key)
+	}
+	for key := range shareTags(t, home) {
+		b = append(b, key)
+	}
+	slices.Sort(a)
+	slices.Sort(b)
+	if !slices.Equal(a, b) {
+		t.Errorf("tags of a run: %v\ntags of the home page: %v", a, b)
+	}
+}
+
+// The score in the text is the one that the run page shows, and it is there only if that one is.
+func TestSharedScoreIsTheScoreOfTheAPI(t *testing.T) {
+	st := seedV23Store(t)
+	seedPanelReports(t, st)
+	// One seat of the panel is missing for this run, and this report is not valid in v2.2.
+	partial, err := st.Load(v23RunID(v23Neutral, "r-wet-lot"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(partial.Judges[:1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(partial.Dir, "judges.json"), raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	partial.Judge.JudgeModel = partial.Meta.Model
+	if raw, err = json.Marshal(partial.Judge); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(partial.Dir, "judge.json"), raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// The API rounds this to 72.5, and the page rounds that to 73.
+	b, err := st.Load(v23RunID(v23OpenAI, "r-wet-lot"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.Judge.Overall = 72.46
+	if err := st.SaveJudge(b.Dir, *b.Judge); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := server.New(server.Options{Store: st})
+	defer srv.Close()
+	runs, err := st.List("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	with, without := map[string]int{}, map[string]int{}
+	for _, b := range runs {
+		for version, by := range map[string]string{"v2.2": "an AI judge", "v2.3": "AI judges"} {
+			_, text, ok := srv.RunShareText(b, version)
+			if ok != b.Eval.Passed {
+				t.Errorf("%s %s: own tags %v, passed %v", version, b.Meta.ID, ok, b.Eval.Passed)
+			}
+			if !ok {
+				continue
+			}
+			var detail struct {
+				Score struct {
+					JudgeScore *float64 `json:"judge_score"`
+					JudgePanel string   `json:"judge_panel"`
+				} `json:"score"`
+			}
+			_, body := v23Get(t, st, false, "/api/v1/runs/"+b.Meta.ID+"?scoring="+version)
+			if err := json.Unmarshal(body, &detail); err != nil {
+				t.Fatal(err)
+			}
+			want := "A film drawn only by code that an AI model wrote."
+			if js := detail.Score.JudgeScore; js != nil {
+				want += fmt.Sprintf(" Picture score by %s: %.0f of 100. Provisional, scoring %s.", by, math.Round(*js), version)
+				with[version]++
+			} else {
+				without[version]++
+			}
+			if text != want {
+				t.Errorf("%s %s:\n got %q\nwant %q", version, b.Meta.ID, text, want)
+			}
+		}
+	}
+	for _, version := range []string{"v2.2", "v2.3"} {
+		if with[version] == 0 || without[version] == 0 {
+			t.Errorf("%s: %d runs with a score, %d without; the test needs both", version, with[version], without[version])
+		}
+	}
+}
+
+// Nobody can learn from a preview, or from the page itself, that a hidden run exists.
+func TestSharedLinkToAHiddenRunSaysNothing(t *testing.T) {
+	st := seedV23Store(t)
+	failed := v23RunID(v23Google, "r-rain-window")
+	pending := v23RunID(v23OpenAI, "last-call")
+	b, err := st.Load(pending)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(b.Dir, "eval.json")); err != nil {
+		t.Fatal(err)
+	}
+	untouched := v23RunID(v23OpenAI, "dusk-regatta")
+	if b, err = st.Load(untouched); err != nil {
+		t.Fatal(err)
+	}
+	b.Eval.StarterUnmodified = true
+	if err := st.SaveEval(b.Dir, *b.Eval); err != nil {
+		t.Fatal(err)
+	}
+	suite1 := seedRun(t, st, "r-wet-lot", "demo", "codex", "example-model", 60, 50).Meta.ID
+	shown := v23RunID(v23OpenAI, "r-wet-lot")
+
+	_, home := sharePage(t, st, true, "/")
+	for _, path := range []string{
+		failed, pending, untouched, suite1, "r-wet-lot/unknown", "r-wet-lot", "", "x", "..%2f..%2fetc", "%00", "r-wet-lot%5cx",
+		shown[:len(shown)-2], shown + "x", shown + "/screenshots/cp_1.png",
+	} {
+		code, page := sharePage(t, st, true, "/runs/"+path)
+		if code != http.StatusOK || page != home {
+			t.Errorf("/runs/%s: %d, and the page differs from the general one: %v", path, code, page != home)
+		}
+	}
+	if _, page := sharePage(t, st, true, "/runs/"+shown); page == home {
+		t.Error("a published run has no tags of its own")
+	}
+	if _, page := sharePage(t, st, false, "/runs/"+shown); page != home {
+		t.Error("a local server names the public site for its own runs")
+	}
+}
+
+func TestSharedNamesCannotBreakThePage(t *testing.T) {
+	st := seedV23Store(t)
+	id := v23RunID(v23OpenAI, "r-wet-lot")
+	b, err := st.Load(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]string{
+		`"><script>alert(1)<`:          `"><script>alert(1)<`,
+		`a' onload='x' & <!-- b -->`:   `a' onload='x' & <!-- b -->`,
+		`<!-- page tags -->{{.URL}}`:   `<!-- page tags -->{{.URL}}`,
+		"line\nbreak\t\u202etxt\u0000": "line break txt",
+		strings.Repeat("Ü", 200):       strings.Repeat("Ü", 79) + "…",
+		"url=javascript:alert(1)":      "url=javascript:alert(1)",
+	} {
+		b.Meta.Model = name
+		raw, err := json.Marshal(b.Meta)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(b.Dir, "meta.json"), raw, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, page := sharePage(t, st, true, "/runs/"+runstore.PublicRunID(b.Meta))
+		tags := shareTags(t, page)
+		if got, _, _ := strings.Cut(tags["og:title"], " · Wet parking lot"); got != want || tags["title"] != tags["og:title"] {
+			t.Errorf("%q: title %q, og:title %q", name, tags["title"], tags["og:title"])
+		}
+		if strings.Contains(page, "<script>alert") || strings.Count(page, "<script") != 2 {
+			t.Errorf("%q: the name became part of the page", name)
+		}
+	}
+}
+
+func TestSharedPagesWithoutARun(t *testing.T) {
+	st := seedV23Store(t)
+	app, err := os.ReadFile("../../web/src/App.tsx")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for path, own := range map[string]string{
+		"/": "/", "/compare": "/compare", "/arena": "/compare", "/rate": "/rate", "/eval": "/rate", "/reality/": "/rate",
+		"/about": "/about", "/about/": "/about", "/methodology": "/about", "/anything": "/",
+	} {
+		_, page := sharePage(t, st, true, path)
+		tags := shareTags(t, page)
+		if tags["og:url"] != shareOrigin+own || tags["canonical"] != tags["og:url"] {
+			t.Errorf("%s: og:url %q, canonical %q", path, tags["og:url"], tags["canonical"])
+		}
+		if tags["title"] != tags["og:title"] || !strings.Contains(string(app), `"`+tags["title"]+`"`) {
+			t.Errorf("%s: the browser shows another title than %q", path, tags["title"])
+		}
+		if regexp.MustCompile(`\d`).MatchString(tags["og:description"]) {
+			t.Errorf("%s: a number in %q", path, tags["og:description"])
+		}
+		code, raw := webFile(t, strings.TrimPrefix(tags["og:image"], shareOrigin+"/"))
+		cfg, err := jpeg.DecodeConfig(bytes.NewReader(raw))
+		if !code || err != nil || fmt.Sprint(cfg.Width, cfg.Height) != tags["og:image:width"]+" "+tags["og:image:height"] {
+			t.Errorf("%s: picture %q is %dx%d, %v", path, tags["og:image"], cfg.Width, cfg.Height, err)
+		}
+		if len(raw) >= 300_000 {
+			t.Errorf("the picture has %d bytes; some guides give WhatsApp's limit as 300 KB", len(raw))
+		}
+	}
+}
+
+func webFile(t *testing.T, name string) (bool, []byte) {
+	t.Helper()
+	wfs, err := web.DistFS()
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := fs.ReadFile(wfs, name)
+	return err == nil, raw
+}
+
+func TestShareScenesHaveTheNamesOfTheSite(t *testing.T) {
+	scenes, err := os.ReadFile("../../web/src/scenes.ts")
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := map[string]string{}
+	for _, m := range regexp.MustCompile(`id: "([^"]+)", name: "([^"]+)"`).FindAllStringSubmatch(string(scenes), -1) {
+		names[m[1]] = m[2]
+	}
+	st := seedV23Store(t)
+	srv := server.New(server.Options{Store: st})
+	defer srv.Close()
+	for _, scene := range canonicalV2Scenes {
+		b, err := st.Load(v23RunID(v23OpenAI, scene))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if title, _, ok := srv.RunShareText(b, "v2.2"); !ok || names[scene] == "" || !strings.HasSuffix(title, " · "+names[scene]+" · Realism Mark") {
+			t.Errorf("%s: %q, and the site says %q", scene, title, names[scene])
+		}
+	}
+}
+
+// Without a frame that can be made small, the preview has no picture: not a heavy one, and not one
+// that other models made.
+func TestSharedRunWithoutAUsableFrame(t *testing.T) {
+	st := seedV23Store(t)
+	id := v23RunID(v23OpenAI, "r-wet-lot")
+	for name, size := range map[string][2]int{"no frame": {0, 0}, "a small frame": {1280, 720}, "a huge frame": {4000, 2250}} {
+		if size[0] > 0 {
+			saveFrame(t, st, id, size[0], size[1])
+		}
+		_, page := sharePage(t, st, true, "/runs/"+id)
+		tags := shareTags(t, page)
+		for key := range tags {
+			if strings.Contains(key, "image") {
+				t.Errorf("%s: %s = %q", name, key, tags[key])
+			}
+		}
+		if tags["twitter:card"] != "summary" {
+			t.Errorf("%s: twitter:card %q", name, tags["twitter:card"])
+		}
+		if tags["og:url"] != shareOrigin+"/runs/"+id {
+			t.Errorf("%s: og:url %q", name, tags["og:url"])
+		}
+	}
+}
+
+func TestAPageWithoutTheMarksIsSentUnchanged(t *testing.T) {
+	st := seedV23Store(t)
+	for _, page := range []string{"<html>no marks</html>", "<!-- page tags --> only the first", "<!-- /page tags --><!-- page tags -->"} {
+		srv := server.New(server.Options{Store: st, ValidRunsOnly: true, WebFS: fstest.MapFS{"index.html": {Data: []byte(page)}}})
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/about", nil))
+		srv.Close()
+		if rec.Body.String() != page {
+			t.Errorf("%q became %q", page, rec.Body.String())
+		}
+	}
+}

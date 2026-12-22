@@ -151,6 +151,19 @@ func TestTooManyFramesAtOnceGetTheOriginal(t *testing.T) {
 		}
 	}()
 	within(t, "a request beyond the queue", refused)
+	ask := func(query string, raw []byte) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		if !c.serveSmallFrame(w, httptest.NewRequest(http.MethodGet, "/media/x?"+query, nil), keyOf("screenshots/late.png", raw), counted(raw)) {
+			w.Code = 0 // the caller sends the original
+		}
+		return w
+	}
+	if w := ask("w=320", raw); w.Code != 0 {
+		t.Errorf("a visitor got %d instead of the original", w.Code)
+	}
+	if w := ask("w=320&share=1", raw); w.Code != http.StatusServiceUnavailable || w.Header().Get("Retry-After") == "" || w.Header().Get("Cache-Control") != "no-store" {
+		t.Errorf("a link preview got %d, %v", w.Code, w.Header())
+	}
 	close(hold)
 	clients.Wait()
 	if len(c.load(context.Background(), k, late)) == 0 {
@@ -158,6 +171,12 @@ func TestTooManyFramesAtOnceGetTheOriginal(t *testing.T) {
 	}
 	if n := jobs(); n != 0 {
 		t.Errorf("%d jobs were left behind", n)
+	}
+	if w := ask("w=320&share=1", raw); w.Code != http.StatusOK || w.Header().Get("Content-Type") != "image/jpeg" {
+		t.Errorf("later, a link preview got %d, %v", w.Code, w.Header())
+	}
+	if w := ask("w=320&share=1", []byte("not a png")); w.Code != 0 {
+		t.Errorf("a file that never works got %d, as if it were worth another try", w.Code)
 	}
 }
 

@@ -106,6 +106,14 @@ func (c *frameCache) load(ctx context.Context, k frameKey, f io.ReadSeeker) []by
 	return job.small
 }
 
+// tried reports whether the cache knows the outcome for k, a picture or a failure.
+func (c *frameCache) tried(k frameKey) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	_, ok := c.frames[k]
+	return ok
+}
+
 // put needs c.mu.
 func (c *frameCache) put(k frameKey, small []byte) {
 	c.frames[k] = small
@@ -128,6 +136,14 @@ func (c *frameCache) serveSmallFrame(w http.ResponseWriter, r *http.Request, k f
 	k.width = width
 	small := c.load(r.Context(), k, f)
 	if small == nil {
+		if r.URL.Query().Get("share") == "1" && !c.tried(k) {
+			// This address is only in the tags for link previews. The original is too heavy for
+			// one, and the service may keep whatever it gets for days.
+			w.Header().Set("Cache-Control", "no-store")
+			w.Header().Set("Retry-After", "30")
+			http.Error(w, "too many pictures at once", http.StatusServiceUnavailable)
+			return true
+		}
 		// ServeContent finds the size by seeking and starts from the beginning.
 		return false
 	}
@@ -136,20 +152,33 @@ func (c *frameCache) serveSmallFrame(w http.ResponseWriter, r *http.Request, k f
 	return true
 }
 
-func shrinkFrame(f io.ReadSeeker, size int64, width int) ([]byte, error) {
+// smallFrameHeight reads only the header. It returns the height that the frame will have at width,
+// or an error if no small frame can be made of it.
+func smallFrameHeight(f io.Reader, size int64, width int) (int, error) {
 	if size > frameMaxFileBytes {
-		return nil, png.UnsupportedError("file size")
+		return 0, png.UnsupportedError("file size")
 	}
 	cfg, err := png.DecodeConfig(f)
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
 	if cfg.Width <= width || cfg.Height > frameMaxPixels/cfg.Width {
-		return nil, png.UnsupportedError("frame size")
+		return 0, png.UnsupportedError("frame size")
 	}
 	switch cfg.ColorModel {
 	case color.RGBA64Model, color.NRGBA64Model, color.Gray16Model:
-		return nil, png.UnsupportedError("16 bits per channel")
+		return 0, png.UnsupportedError("16 bits per channel")
+	}
+	return scaledHeight(cfg.Width, cfg.Height, width), nil
+}
+
+func scaledHeight(w, h, width int) int {
+	return max(1, (h*width+w/2)/w)
+}
+
+func shrinkFrame(f io.ReadSeeker, size int64, width int) ([]byte, error) {
+	if _, err := smallFrameHeight(f, size, width); err != nil {
+		return nil, err
 	}
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		return nil, err
@@ -195,7 +224,7 @@ func shrinkImage(src image.Image, width int) *image.RGBA {
 		in = image.NewRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
 		draw.Draw(in, in.Bounds(), src, b.Min, draw.Src)
 	}
-	height := max(1, (b.Dy()*width+b.Dx()/2)/b.Dx())
+	height := scaledHeight(b.Dx(), b.Dy(), width)
 	out := image.NewRGBA(image.Rect(0, 0, width, height))
 	for y := range height {
 		y0, y1 := y*b.Dy()/height, (y+1)*b.Dy()/height
