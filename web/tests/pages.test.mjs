@@ -1,0 +1,105 @@
+// Renders the real components with stored API answers.
+import test, { after, before } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { createServer } from "vite";
+
+const v23 = JSON.parse(readFileSync(new URL("./fixtures/v23.json", import.meta.url), "utf8"));
+let vite, Run, Ranking, Wall;
+
+before(async () => {
+  vite = await createServer({ root: fileURLToPath(new URL("..", import.meta.url)), server: { middlewareMode: true, hmr: false, ws: false }, appType: "custom", logLevel: "error" });
+  globalThis.window = { location: new URL("http://localhost/"), history: { state: null } }; // links read the address
+  Run = await vite.ssrLoadModule("/src/pages/Run.tsx");
+  Ranking = await vite.ssrLoadModule("/src/components/Ranking.tsx");
+  Wall = await vite.ssrLoadModule("/src/components/Wall.tsx");
+});
+after(() => vite.close());
+
+/** The text a reader sees, without tags. */
+function text(type, props) {
+  return renderToStaticMarkup(createElement(type, props))
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&#x27;/g, "'")
+    .replace(/&amp;/g, "&")
+    .replace(/\s+/g, " ");
+}
+
+const row = (model) => v23.leaderboard.rows.find((r) => r.model === model);
+const details = (r) => text(Ranking.Details, { row: r, withoutVotes: false, hardwareRate: 0, cutoff: "", score: r.score });
+
+test("a v2.3 run page names every model that answered and says what that means", () => {
+  const page = text(Run.RunView, { run: v23.mixed_run });
+  assert.match(page, /More than one AI model worked on this scene\. The score stays, but the model gets no rank/);
+  assert.match(page, /AI models that answered GPT-6\.3 Astra, 244k tokens; GPT-6 Luna, 12k tokens/);
+  assert.match(page, /Corrected on 2026-12-20: subagents were counted twice/);
+  assert.match(page, /The picture score is the mean of 2 AI judges/);
+  assert.match(page, /2 reports that do not count/);
+  assert.match(page, /this judge is from the same company as the model/);
+  assert.match(page, /Sandbox Yes/);
+});
+
+test("a v2.3 run page says when the judges' reports cannot be read", () => {
+  const page = text(Run.RunView, { run: v23.unreadable_run });
+  assert.match(page, /AI judges No score/);
+  assert.match(page, /The stored reports of the judges cannot be read/);
+  assert.match(page, /of 10,000, still without the picture score/);
+  assert.doesNotMatch(page, /has not been judged yet/);
+});
+
+test("a failed attempt says so once, and is not called unjudged", () => {
+  const { judges, ...run } = v23.unreadable_run;
+  const failed = {
+    ...run,
+    judges: [],
+    meta: { ...run.meta, failure: { category: "unclassified", reason: "the page stayed black" } },
+    eval: { task: run.meta.task, passed: false, failure_reason: "the page stayed black" },
+    score: { ...run.score, judge_status: "pending" },
+  };
+  const page = text(Run.RunView, { run: failed });
+  assert.match(page, /This attempt failed: the page stayed black\. Nobody has decided yet why it failed\./);
+  assert.equal(page.match(/stayed black/g).length, 1);
+  assert.doesNotMatch(page, /not been judged yet|Not finished|How it was checked/);
+});
+
+test("a v2.3 row shows mixed models, failures without an explanation and unreadable reports", () => {
+  const list = text(Ranking.Ranking, { rows: v23.leaderboard.rows, official: true, withoutVotes: false, hardwareRate: 0, cutoff: "" });
+  assert.match(list, /More than one AI model worked on it/);
+  assert.match(list, /5 of 7 attempts passed, 1 failure not explained yet/);
+  assert.match(list, /The judges' reports cannot be read/);
+
+  const mixed = details(row("gpt-6.3-astra"));
+  assert.match(mixed, /Not explained yet 1 failed attempt\. Nobody has decided yet why\./);
+  assert.match(mixed, /Never reached a model 1 attempt, not counted/);
+  assert.match(mixed, /Whiskey glass More than one AI model worked on it/);
+  assert.equal(mixed.match(/worked on it/g).length, 2, "one scene, and the reason for no rank");
+  assert.match(details(row("gemini-4-neon-high")), /Wet parking lot The judges' reports cannot be read/);
+});
+
+test("the number under a picture is the judging of the scene that is shown", async () => {
+  const { SCENES } = await vite.ssrLoadModule("/src/scenes.ts");
+  const rows = v23.leaderboard.rows;
+  const at = (scene) => text(Wall.Wall, { rows, shown: { scene, stop: 0 }, all: false, onAll() {}, onOpen() {} });
+  const astra = row("gpt-6.3-astra");
+  for (const scene of SCENES) {
+    const own = astra.scene_scores.find((s) => s.id === scene.id).judge_score;
+    assert.match(at(scene), new RegExp(`GPT-6\\.3 Astra AI judges: ${Math.round(own)} `), scene.id);
+  }
+  assert.match(at(SCENES[0]), /Gemini 4 Neon High AI judges: Not judged/);
+  // This answer has two ranked rows before one with a higher score.
+  assert.match(at(SCENES[0]), /Ranked models first, then the others, each by overall score\. The number is the AI judges' mean score/);
+});
+
+test("where one judge scored, the page speaks of one judge", async () => {
+  const { SCENES } = await vite.ssrLoadModule("/src/scenes.ts");
+  const strip = ({ judge_panel, ...r }) => ({ ...r, judge_models: ["gemini-4-neon-medium"], scoring_version: "v2.2", scene_scores: r.scene_scores.map(({ judge_panel: _, ...s }) => s) });
+  const rows = [strip(row("gpt-6.3-astra"))];
+  const wall = text(Wall.Wall, { rows, shown: { scene: SCENES[0], stop: 0 }, all: false, onAll() {}, onOpen() {} });
+  assert.match(wall, /In order of overall score\. The number is an AI judge's score for this scene, out of 100\./);
+  const { judges, ...single } = v23.mixed_run;
+  const run = { ...single, judge: { overall: 80, judge_model: "gemini-4-neon-medium", criteria: [] }, score: { ...single.score, scoring_version: "v2.2", judge_panel: undefined, judge_models: ["gemini-4-neon-medium"] } };
+  for (const page of [wall, details(rows[0]), text(Run.RunView, { run })]) assert.doesNotMatch(page, /judges/i);
+});

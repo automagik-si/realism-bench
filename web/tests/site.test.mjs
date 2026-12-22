@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { DOT_RADIUS, overlaps, placeLabels } from "../src/chart.ts";
 import { orderRows } from "../src/order.ts";
-import { judgeScore, plainCost, plainTime, programText, rankText, scoreParts, standingText, withoutReferences } from "../src/plain.ts";
+import { judgeScore, missingPicture, plainCost, plainTime, programText, rankText, scoreParts, standingText, withoutReferences } from "../src/plain.ts";
 import { frameAt, SCENES } from "../src/scenes.ts";
 
 test("the scenes on the site match the task files", () => {
@@ -90,11 +90,22 @@ test("a judge's score is shown only when the server accepts it", () => {
   assert.equal(judgeScore({ judge, score: { scoring_version: "v2.3", judge_valid: true, judge_score: 71 } }), 71);
 });
 
+test("a missing picture is called a failure only when the server says that the scene failed", () => {
+  assert.equal(missingPicture(undefined), "Not finished");
+  assert.equal(missingPicture({ completed: true, evaluated: true, passed: true }), "No picture");
+  assert.equal(missingPicture({ completed: true, evaluated: false, passed: false }), "No picture");
+  assert.equal(missingPicture({ completed: true, evaluated: true, passed: false }), "Failed the checks");
+});
+
 test("time, cost and program names in plain words", () => {
   assert.equal(plainTime(0), "Not measured");
   assert.equal(plainTime(5040), "1 h 24 min");
   assert.equal(plainCost(0), "Not measured");
-  assert.equal(plainCost(0.001424), "0.14¢");
+  assert.equal(plainCost(0.001424), "$0.0014");
+  assert.equal(plainCost(0.00744), "$0.0074");
+  assert.equal(plainCost(0.0102), "$0.010");
+  assert.equal(plainCost(0.0999), "$0.10");
+  assert.equal(plainCost(0.135426), "$0.14");
   assert.equal(plainCost(1.586), "$1.59");
   assert.equal(programText("codex", "codex-cli 0.177.3"), "codex-cli 0.177.3");
   assert.equal(programText("alex", "0.5.0"), "alex 0.5.0");

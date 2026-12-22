@@ -1,9 +1,9 @@
 import type { LeaderboardResponse, OutlierCategoryWinner } from "../types";
-import { formatContextSlots, formatUSD, formatWh, localHardwareComparePerSceneUSD } from "../types";
-import { costKind, effortText, modelName, plainTime, points } from "../plain.ts";
+import { formatContextSlots, formatWh, localHardwareComparePerSceneUSD } from "../types";
+import { costKind, effortText, modelName, plainCost, plainTime, points } from "../plain.ts";
 import { Link, runLink } from "../nav";
 
-const each = (w: OutlierCategoryWinner) => `${formatUSD(w.avg_cost_usd)} per scene`;
+const each = (w: OutlierCategoryWinner) => `${plainCost(w.avg_cost_usd)} per scene`;
 
 // One line per category of the API, in plain words. The server decides who is named.
 const LINES: [string, string, (w: OutlierCategoryWinner) => string][] = [
@@ -70,7 +70,7 @@ export function BestAt({ data, hardwareRate, cutoff }: { data: LeaderboardRespon
             <table className="grid text">
               <thead>
                 <tr>
-                  {["Setup", "Five scenes", "One scene", "Picture points", "AI judges", "Energy"].map((h) => <th key={h} scope="col">{h}</th>)}
+                  {["Setup", "Five scenes", "One scene", "Picture points", "AI judging", "Energy"].map((h) => <th key={h} scope="col">{h}</th>)}
                 </tr>
               </thead>
               <tbody>
@@ -81,8 +81,8 @@ export function BestAt({ data, hardwareRate, cutoff }: { data: LeaderboardRespon
                   return (
                     <tr key={w.system_key}>
                       <th scope="row">{who(w)}</th>
-                      <td>{formatUSD(w.total_cost_usd)}<small>{costKind(w.cost_basis)}</small></td>
-                      <td>{formatUSD(w.avg_cost_usd)}{estimate > 0 && <small>{formatUSD(estimate)} with hardware</small>}</td>
+                      <td>{plainCost(w.total_cost_usd)}<small>{costKind(w.cost_basis)}</small></td>
+                      <td>{plainCost(w.avg_cost_usd)}{estimate > 0 && <small>{plainCost(estimate)} with hardware</small>}</td>
                       <td>
                         {points(w.score_craft)}
                         {w.score_craft_cold !== undefined && w.score_craft_cold !== w.score_craft && <small>{points(w.score_craft_cold)} without votes</small>}

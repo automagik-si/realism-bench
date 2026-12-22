@@ -30,6 +30,7 @@ export interface UsageInfo {
   cost_source?: string; // "harness" | "pricing_table" | "electricity" | "manual" | "hybrid"
   cost_coverage?: string; // "" | "complete" | "partial" | "incomplete"
   is_local?: boolean;
+  models_served?: Record<string, number>; // v2.3: tokens per model name, helpers included
 }
 
 export interface EnergyInfo {
@@ -123,10 +124,8 @@ export interface RunMeta {
   submitted_url?: string;
 
   // Scoring v2.3
-  received_at?: string;
-  models_served?: Record<string, number>;
   sandbox?: string; // "bwrap" | "none"
-  failure?: { category: string; reason?: string } | null;
+  failure?: { category: string; reason?: string; received_at?: string } | null;
 }
 
 export interface FPSWindow {
@@ -265,6 +264,7 @@ export interface RunScoreSummary {
   energy_status?: string; // "measured" | "not_measured" | "none"
   usage?: UsageInfo | null;
   corrections?: CorrectionNote[];
+  mixed_models?: boolean;
   total: number;
   human: number;
   craft?: number;
@@ -414,6 +414,7 @@ export interface SceneScore {
   judge_model?: string;
   judge_panel?: string;
   judge_status?: string;
+  mixed_models?: boolean;
   runs: number;
   run_id?: string;
   screenshot_url?: string;
@@ -507,6 +508,7 @@ export interface LeaderboardRow {
   attempts?: number;
   attempts_passed?: number;
   infrastructure_failures?: number;
+  unclassified_failures?: number;
   mixed_models?: boolean;
   provisional?: boolean;
   eligible?: boolean;
@@ -722,24 +724,6 @@ export function formatMinutes(sec?: number | null): string {
   if (mins < 1) return "<1 min";
   if (mins < 10) return `${mins.toFixed(1)} min`;
   return `${Math.round(mins)} min`;
-}
-
-export function formatUSD(usd?: number | null): string {
-  if (usd === undefined || usd === null || !Number.isFinite(usd) || usd <= 0) return "—";
-  if (usd < 0.001) {
-    return `$${usd.toFixed(6).replace(/0+$/, "").replace(/\.$/, "")}`;
-  }
-  if (usd < 0.01) {
-    const trimmed = usd.toFixed(6).replace(/0+$/, "");
-    const dec = trimmed.split(".")[1] || "";
-    if (dec.length <= 3) return `$${usd.toFixed(3)}`;
-    return `$${trimmed}`;
-  }
-  if (usd < 1) {
-    const three = usd.toFixed(3);
-    return three.endsWith("0") ? `$${usd.toFixed(2)}` : `$${three}`;
-  }
-  return `$${usd.toFixed(2)}`;
 }
 
 export function craftSourceLabel(src?: string): string {

@@ -4,7 +4,6 @@ import {
   craftSourceLabel,
   formatBadgeLabel,
   formatDetailRealityFooling,
-  formatUSD,
   friendlyModelName,
   localHardwareComparePerSceneUSD,
   resolveEffectiveVoteCutoff,
@@ -70,18 +69,6 @@ test("rowChartLabel never collides on compact recipe labels", () => {
   assert.equal(rowChartLabel(codexRow, true), "GPT-5.1 Codex · vLLM");
   assert.equal(rowChartLabel(codexMaxRow, true), "GPT-5.1 Codex Max · vLLM");
   assert.notEqual(rowChartLabel(codexRow, true), rowChartLabel(codexMaxRow, true));
-});
-
-test("formatUSD preserves sub-millidollar precision and standard currency formatting", () => {
-  assert.equal(formatUSD(undefined), "—");
-  assert.equal(formatUSD(0), "—");
-  assert.equal(formatUSD(0.0001), "$0.0001");
-  assert.equal(formatUSD(0.000867), "$0.000867");
-  assert.equal(formatUSD(0.002), "$0.002");
-  assert.equal(formatUSD(0.002004), "$0.002004");
-  assert.equal(formatUSD(0.135), "$0.135");
-  assert.equal(formatUSD(0.14), "$0.14");
-  assert.equal(formatUSD(1.59), "$1.59");
 });
 
 test("craftSourceLabel and formatBadgeLabel cover all RFC v2.2 labels", () => {

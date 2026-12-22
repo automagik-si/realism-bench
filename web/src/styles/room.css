@@ -39,6 +39,7 @@
   display: grid;
   gap: 10px 48px;
 }
+.waiting { visibility: hidden; } /* keeps the place of a text that needs the data */
 .hero p { max-width: 78ch; color: var(--muted); font-size: var(--size-lead); text-wrap: pretty; }
 @media (min-width: 1200px) {
   .hero { grid-template-columns: auto minmax(0, 1fr); align-items: end; }
@@ -121,6 +122,9 @@
 }
 
 /* The wall */
+.wall-note { padding: 2px var(--gutter) 12px; color: var(--room-muted); }
+.wall-more { display: none; }
+.tile-score .none { font-weight: 400; color: var(--room-muted); }
 .wall {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -160,6 +164,10 @@
 @media (max-width: 999px) { .wall { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
 @media (max-width: 639px) {
   .wall { grid-template-columns: repeat(2, minmax(0, 1fr)); padding-inline: 6px; gap: 8px 4px; }
+  .wall-note { padding-top: 6px; }
+  .wall:not(.all, .small) .tile:nth-child(n + 9) { display: none; }
+  .wall:has(+ .wall-more) { padding-bottom: 0; }
+  .wall-more { display: grid; place-content: center; min-height: 82px; }
   .tile-foot { padding-inline: 4px; font-size: 13px; min-height: 42px; }
   .scenes { margin: 0 -8px; }
   .scene-choice { flex: 1; padding: 13px 2px 11px; text-align: center; }

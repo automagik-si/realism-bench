@@ -5,11 +5,12 @@ import { Frame } from "../components/Frame";
 import { CopyButton, Facts, Parts } from "../components/Parts";
 import { Link, runLink } from "../nav";
 import {
-  costKind, criterionText, effortText, idText, isSuite2Scoring, judgeScore, modelName, notCountedText, plainCost, plainTime, points, programText, scoreParts, withoutReferences,
+  costKind, countText, criterionText, effortText, idText, isSuite2Scoring, judgeScore, judgeWord, modelName, notCountedText, plainCost, plainTime, points,
+  orderText, programText, runNotes, scoreParts, servedText, severalJudges, withoutReferences,
 } from "../plain.ts";
 import { findScene, sceneName, sceneOf, timecode, type Scene } from "../scenes.ts";
 import type { EvalReport, JudgeReport, PanelReport, RunBundle, RunScoreSummary } from "../types";
-import { buildAgentCopyText, formatContextSlots, formatDetailRealityFooling, formatTokens, formatUSD, formatWh, friendlyModelName } from "../types";
+import { buildAgentCopyText, formatContextSlots, formatDetailRealityFooling, formatTokens, formatWh, friendlyModelName } from "../types";
 
 interface Props {
   id: string;
@@ -56,9 +57,15 @@ export function Run({ id, voteCutoff }: Props) {
     return <div className="room film" aria-busy="true"><div className="film-box"><span className="frame" /></div></div>;
   }
 
+  return <RunView run={run} voteCutoff={voteCutoff} />;
+}
+
+export function RunView({ run, voteCutoff }: { run: RunBundle; voteCutoff?: string }) {
   const { meta, eval: ev, score } = run;
   const scene = findScene(meta.task);
   const mark = judgeScore(run);
+  const notes = runNotes(run);
+  const failed = Boolean(meta.failure) || ev?.passed === false;
 
   return (
     <>
@@ -68,11 +75,11 @@ export function Run({ id, voteCutoff }: Props) {
           <dl className="run-marks">
             <div>
               <dt>Score</dt>
-              <dd>{points(score?.total)}<small>of 10,000</small></dd>
+              <dd>{points(score?.total)}<small>of 10,000{ev?.passed && isSuite2Scoring(score?.scoring_version) && mark === null ? ", still without the picture score" : ""}</small></dd>
             </div>
             <div>
-              <dt>AI judges</dt>
-              <dd>{mark === null ? <span className="none">Not finished</span> : <>{Math.round(mark)}<small>of 100</small></>}</dd>
+              <dt>{judgeWord(score)}</dt>
+              <dd>{mark === null ? <span className="none">{score?.judge_status === "error" || failed ? "No score" : "Not finished"}</span> : <>{Math.round(mark)}<small>of 100</small></>}</dd>
             </div>
             <div>
               <dt>Build time</dt>
@@ -87,8 +94,8 @@ export function Run({ id, voteCutoff }: Props) {
             </div>
           </dl>
         </header>
-        <RunNotes run={run} />
-        <Judging run={run} mark={mark} />
+        {notes.length > 0 && <ul className="notes">{notes.map((n) => <li key={n}>{n}</li>)}</ul>}
+        <Judging run={run} mark={mark} failed={failed} />
         <Making run={run} />
         {ev && <Checks run={run} ev={ev} scene={scene} />}
       </div>
@@ -102,6 +109,8 @@ export function Run({ id, voteCutoff }: Props) {
 function Film({ run, scene }: { run: RunBundle; scene?: Scene }) {
   const { meta, eval: ev } = run;
   const video = useRef<HTMLVideoElement>(null);
+  const resume = useRef<{ at: number; playing: boolean } | null>(null);
+  const [broken, setBroken] = useState(false);
   const base = `/media/${meta.id}/`;
   const master = ev?.video_file ? base + ev.video_file : "";
   // Runs without the small copy answer 404 for it, and the browser goes on to the master.
@@ -114,16 +123,38 @@ function Film({ run, scene }: { run: RunBundle; scene?: Scene }) {
   function start() {
     const v = video.current;
     if (!v || !v.paused) return;
+    const left = resume.current;
+    resume.current = null;
+    if (left?.at) v.currentTime = left.at;
+    if (left?.playing) v.play().catch(() => {});
+    if (left?.at || left?.playing) return;
     const saveData = (navigator as { connection?: { saveData?: boolean } }).connection?.saveData;
     const calm = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     const small = v.currentSrc.endsWith("/web/showcase.mp4");
     if (!calm && !saveData && (small || window.matchMedia("(min-width: 900px)").matches)) v.play().catch(() => {});
   }
 
+  // The browser goes on to the master when the copy cannot be opened, but not when it breaks later,
+  // so the page does it in both cases. The film goes on where it stopped.
+  function recover(e: React.SyntheticEvent<HTMLVideoElement>) {
+    const v = e.currentTarget;
+    if (!v.getAttribute("src")) {
+      resume.current = { at: v.currentTime, playing: !v.paused };
+      v.src = master;
+    } else if (e.target === v) {
+      setBroken(true);
+    }
+  }
+
   return (
     <div className="room film">
       <div className="film-box">
-        {master ? (
+        {broken ? (
+          <div className="empty film-gone" role="alert">
+            <p>The film could not be played.</p>
+            <button type="button" className="button" onClick={() => setBroken(false)}>Try again</button>
+          </div>
+        ) : master ? (
           <video
             ref={video}
             controls
@@ -134,6 +165,7 @@ function Film({ run, scene }: { run: RunBundle; scene?: Scene }) {
             poster={poster && `${base}${poster}?w=1280`}
             aria-label={`${sceneName(meta.task)} by ${modelName(meta)}. The film has no sound.`}
             onLoadedMetadata={start}
+            onError={recover}
           >
             <source src={copy} type="video/mp4" />
             <source src={master} />
@@ -176,46 +208,59 @@ function Film({ run, scene }: { run: RunBundle; scene?: Scene }) {
   );
 }
 
-function RunNotes({ run: { meta, score, eval: ev } }: { run: RunBundle }) {
-  const notes: string[] = [];
-  if (meta.failure) notes.push(`This attempt failed${meta.failure.reason ? `: ${meta.failure.reason}` : ""}.`);
-  else if (ev && !ev.passed) notes.push(`This scene failed the checks${ev.failure_reason ? `: ${ev.failure_reason}` : ""}. It scores zero.`);
-  if (score?.energy_status === "not_measured") {
-    notes.push("Energy counts as not measured, because the stored reading cannot be trusted.");
-  }
-  for (const c of score?.corrections ?? []) notes.push(`Corrected on ${c.date}: ${c.reason} (source: ${c.source}).`);
-  if (!notes.length) return null;
-  return <ul className="notes">{notes.map((n) => <li key={n}>{n}</li>)}</ul>;
-}
-
 /* What the judges said */
 
-function Judging({ run, mark }: { run: RunBundle; mark: number | null }) {
+/** A judge writes long and technical text. This shows how it begins, never other words. */
+function Beginnings({ title, items }: { title: string; items?: string[] }) {
+  if (!items?.length) return null;
+  return (
+    <div className="prose">
+      <h3>{title}</h3>
+      <ul>{items.slice(0, 3).map((s, i) => <li key={i}><span className="cut">{withoutReferences(s)}</span></li>)}</ul>
+    </div>
+  );
+}
+
+function Judging({ run, mark, failed }: { run: RunBundle; mark: number | null; failed: boolean }) {
   const { judge, judges, score } = run;
-  const [full, setFull] = useState(false);
-  const say = (t: string) => (full ? t : withoutReferences(t));
+  const reports = judges ? judges.length > 0 : Boolean(judge);
+  if (failed && !reports) return null; // failed scenes are not judged, and the note above says that it failed
 
   if (judges) {
     const counted = judges.filter((j) => j.counted);
     const others = judges.filter((j) => !j.counted);
+    const lead =
+      score?.judge_status === "error"
+        ? "The stored reports of the judges cannot be read. Until that is repaired there is no picture score."
+        : mark !== null
+          ? `The picture score is the mean of ${countText(counted.length, "AI judge")}. They were not told which model made the scene. This is an opinion, not a measurement.`
+          : counted.length
+            ? `${countText(counted.length, "judge has", "judges have")} finished, the others have not. There is no picture score until all of them have.`
+            : failed
+              ? "A scene that failed gets no picture score."
+              : "This scene has not been judged yet.";
     return (
       <section aria-labelledby="judges">
         <h2 id="judges">What the judges said</h2>
-        <p className="lead">
-          {mark === null
-            ? counted.length
-              ? `${counted.length} judges have finished, others have not. There is no picture score until all of them have.`
-              : "This scene has not been judged yet."
-            : `The picture score is the mean of ${counted.length} AI judges. They were not told who made the scene.`}{" "}
-          {score?.judge_panel && `Judge panel: ${idText(score.judge_panel)}.`}
-        </p>
+        <p className="lead">{lead} {score?.judge_panel && `Judge panel: ${idText(score.judge_panel)}.`}</p>
         <div className="panel">
-          {counted.map((j) => <Seat key={j.judge_model} report={j} say={say} />)}
+          {counted.map((j) => <Seat key={j.judge_model} report={j} />)}
         </div>
+        {counted.some((j) => j.summary) && (
+          <details className="more">
+            <summary>The full reports, word for word</summary>
+            {counted.map((j) => (
+              <div className="report" key={j.judge_model}>
+                <h4>{friendlyModelName(j.judge_model)}</h4>
+                <p>{j.summary}</p>
+              </div>
+            ))}
+          </details>
+        )}
         {others.length > 0 && (
           <details className="more">
-            <summary>{others.length === 1 ? "1 report that does not count" : `${others.length} reports that do not count`}</summary>
-            <div className="panel">{others.map((j, i) => <Seat key={i} report={j} say={say} />)}</div>
+            <summary>{countText(others.length, "report that does", "reports that do")} not count</summary>
+            <div className="panel">{others.map((j, i) => <Seat key={i} report={j} />)}</div>
           </details>
         )}
       </section>
@@ -226,7 +271,7 @@ function Judging({ run, mark }: { run: RunBundle; mark: number | null }) {
     return (
       <section aria-labelledby="judges">
         <h2 id="judges">What the judge said</h2>
-        <p className="lead">This scene has not been judged yet.</p>
+        <p className="lead">{failed ? "A scene that failed gets no picture score." : "This scene has not been judged yet."}</p>
       </section>
     );
   }
@@ -234,25 +279,37 @@ function Judging({ run, mark }: { run: RunBundle; mark: number | null }) {
     <section aria-labelledby="judges">
       <h2 id="judges">What the judge said</h2>
       <p className="lead">
-        {judge.judge_model ? friendlyModelName(judge.judge_model) : "An AI judge"} looked at the film, the stills and the code, and gave the
-        picture {mark.toFixed(1)} of 100. This is an AI&apos;s opinion, not a measurement.
+        {judge.judge_model ? friendlyModelName(judge.judge_model) : "An AI judge"} gave the picture {mark.toFixed(1)} of 100. This is one AI&apos;s
+        opinion, not a measurement.
       </p>
-      <div className="prose">
-          {judge.summary && <p className="summary">{say(judge.summary)}</p>}
-          <button type="button" className="linklike" aria-pressed={full} onClick={() => setFull((f) => !f)}>
-            {full ? "Hide file references" : "Show file references"}
-          </button>
+      <Criteria judge={judge} />
+      <div className="verdict">
+        <Beginnings title="What works" items={judge.strengths} />
+        <Beginnings title="What gives it away" items={judge.issues} />
       </div>
-      <Criteria judge={judge} say={say} />
-      <div className="verdict points-made">
-        <Points title="What works" items={judge.strengths} say={say} />
-        <Points title="What gives it away" items={judge.issues} say={say} />
-      </div>
+      <details className="more">
+        <summary>The full report, word for word</summary>
+        <div className="report">
+          {judge.summary && <p className="summary">{judge.summary}</p>}
+          {judge.criteria?.map((c) => c.notes && (
+            <div key={c.id}>
+              <h4>{criterionText(c.id)}</h4>
+              <p>{c.notes}</p>
+            </div>
+          ))}
+          {([["What works", judge.strengths], ["What gives it away", judge.issues]] as const).map(([title, items]) => items?.length ? (
+            <div key={title}>
+              <h4>{title}</h4>
+              <ul>{items.map((s, i) => <li key={i}>{s}</li>)}</ul>
+            </div>
+          ) : null)}
+        </div>
+      </details>
     </section>
   );
 }
 
-function Seat({ report: j, say }: { report: PanelReport; say: (t: string) => string }) {
+function Seat({ report: j }: { report: PanelReport }) {
   return (
     <article className="seat">
       <h3>{friendlyModelName(j.judge_model)}</h3>
@@ -263,13 +320,12 @@ function Seat({ report: j, say }: { report: PanelReport; say: (t: string) => str
           {j.counted && j.correction ? `, corrected by ${j.correction > 0 ? "+" : ""}${j.correction} because judges use the scale differently` : ""}
         </small>
       </p>
-      {!j.counted && <p className="none">{notCountedText(j.reason)}</p>}
-      {j.summary && <p>{say(j.summary)}</p>}
+      {j.counted ? j.summary && <p className="cut">{withoutReferences(j.summary)}</p> : <p className="none">{notCountedText(j.reason)}</p>}
     </article>
   );
 }
 
-function Criteria({ judge, say }: { judge: JudgeReport; say: (t: string) => string }) {
+function Criteria({ judge }: { judge: JudgeReport }) {
   if (!judge.criteria?.length) return null;
   return (
     <ul className="criteria">
@@ -278,20 +334,9 @@ function Criteria({ judge, say }: { judge: JudgeReport; say: (t: string) => stri
           <h3>{criterionText(c.id)}</h3>
           <span className="num">{c.score.toFixed(1)}<small> of 10</small></span>
           <span className="meter" aria-hidden="true"><i style={{ width: `${Math.min(100, Math.max(0, c.score * 10))}%` }} /></span>
-          {c.notes && <p>{say(c.notes)}</p>}
         </li>
       ))}
     </ul>
-  );
-}
-
-function Points({ title, items, say }: { title: string; items?: string[]; say: (t: string) => string }) {
-  if (!items?.length) return null;
-  return (
-    <div className="prose">
-      <h3>{title}</h3>
-      <ul>{items.map((s, i) => <li key={i}>{say(s)}</li>)}</ul>
-    </div>
   );
 }
 
@@ -318,7 +363,6 @@ function Making({ run }: { run: RunBundle }) {
   const recipe = meta.recipe;
   // From v2.3 on the server says whether a stored energy reading can be trusted.
   const energy = score?.energy_status && score.energy_status !== "measured" ? null : meta.energy;
-  const served = Object.entries(meta.models_served ?? {});
   return (
     <section aria-labelledby="made">
       <h2 id="made">How it was made</h2>
@@ -329,12 +373,11 @@ function Making({ run }: { run: RunBundle }) {
             ["Agent program", programText(meta.harness, meta.harness_version)],
             ["Code written", meta.source_loc ? `${points(meta.source_loc)} lines, ${meta.files_changed} files changed` : ""],
             ["Tokens", usage?.total_tokens ? `${formatTokens(usage.total_tokens)} in total, ${formatTokens(usage.output_tokens)} written` : ""],
-            ["Exact cost", score?.cost_effective_usd ? `${formatUSD(score.cost_effective_usd)}, ${costKind(score.cost_basis)}` : "Not measured"],
             ["Energy", energy?.energy_wh ? `${formatWh(energy.energy_wh)}, ${Math.round(energy.avg_watts ?? 0)} W on average` : "Not measured"],
             ["Helpers", team?.subagents_spawned ? `${team.subagents_spawned} started, ${team.max_parallel_subagents ?? 0} at once` : "Worked alone"],
             ["Speed of writing", team?.effective_tok_per_s ? `${team.effective_tok_per_s.toFixed(1)} tokens a second` : ""],
-            ["Models that answered", served.map(([m, n]) => `${friendlyModelName(m)} (${formatTokens(n)} tokens)`).join(", ")],
-            ["Sandbox", meta.sandbox === "none" ? "Not used" : meta.sandbox],
+            ["AI models that answered", servedText(run)],
+            ["Sandbox", meta.sandbox ? (meta.sandbox === "none" ? "No" : "Yes, the agent was closed off from the rest of the computer") : ""],
             ["Plays at", ev?.avg_fps ? `${Math.round(ev.avg_fps)} fps${ev.realtime ? ", real time" : ""}` : ""],
             [
               "Human ratings",
@@ -401,13 +444,14 @@ function Checks({ run, ev, scene }: { run: RunBundle; ev: EvalReport; scene?: Sc
     ...(ev.dep_violations ?? []), ...(ev.import_violations ?? []), ...(ev.zero_asset_violations ?? []),
     ...(ev.runtime_hook_hits ?? []), ...(ev.disallowed_requests ?? []),
   ];
+  const done = CHECKS.filter(([k]) => typeof ev[k] === "boolean");
   const stills = ev.checkpoint_shots ?? [];
   const offrail = ev.offrail_shots ?? [];
   return (
     <section aria-labelledby="checks">
-      <h2 id="checks">How it was checked</h2>
+      <h2 id="checks">{done.length ? "How it was checked" : "Details"}</h2>
       <ul className="checks">
-        {CHECKS.filter(([k]) => typeof ev[k] === "boolean").map(([k, label]) => (
+        {done.map(([k, label]) => (
           <li key={k} className={ev[k] ? "pass" : "fail"}>
             <strong>{ev[k] ? "Passed" : "Failed"}</strong> {label}
           </li>
@@ -457,6 +501,8 @@ function Checks({ run, ev, scene }: { run: RunBundle; ev: EvalReport; scene?: Sc
             ["Model id", <code>{meta.model}</code>],
             ["Suite and scoring", [meta.suite_version, run.score?.scoring_version].filter(Boolean).join(", ")],
             ["Judge program", run.judge?.judge_harness],
+            ["Cost, not rounded", run.score?.cost_effective_usd ? `$${run.score.cost_effective_usd}` : ""],
+            ["Sandbox program", meta.sandbox && meta.sandbox !== "none" ? meta.sandbox : ""],
             ["Score without human votes", run.score?.score_automation !== undefined && isSuite2Scoring(run.score.scoring_version) ? points(run.score.score_automation) : ""],
             ["Graphics card used for the film", ev.gpu_adapter || meta.hardware.gpu || `${meta.hardware.os}/${meta.hardware.arch}`],
             ["Frame time, slowest 5%", ev.p95_frame_ms ? `${ev.p95_frame_ms} ms or more` : ""],
@@ -498,7 +544,7 @@ function Others({ scene, current, voteCutoff }: { scene: Scene; current: string;
           );
         })}
       </ul>
-      <p className="others-note">The numbers are the AI judges&apos; scores for this scene, out of 100. <Link href={`/?scene=${scene.id}`}>Compare them at any moment</Link></p>
+      <p className="others-note">{orderText(rows)} The number is {severalJudges({ judge_panel: data?.judge_panel }) ? "the AI judges' mean score" : "an AI judge's score"} for this scene, out of 100. <Link href={`/?scene=${scene.id}`}>Compare them at any moment</Link></p>
     </section>
   );
 }

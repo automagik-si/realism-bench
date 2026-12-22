@@ -6,10 +6,10 @@ import { MomentPicker, type Moment } from "../components/MomentPicker";
 import { Ranking } from "../components/Ranking";
 import { Screen } from "../components/Screen";
 import { Tradeoff } from "../components/Tradeoff";
-import { Wall, WALL_SIZES } from "../components/Wall";
+import { PHONE, PHONE_TILES, Wall, WALL_SIZES } from "../components/Wall";
 import { Link, setQuery } from "../nav";
 import { matches, orderRows, ORDERS, type OrderKey } from "../order";
-import { idText, judgeNames, standingText } from "../plain.ts";
+import { idText, judgeNames, severalJudges, standingText } from "../plain.ts";
 import { findScene, frameAt, middleStop, SCENES, sceneOf } from "../scenes.ts";
 import { resolveEngineFilter } from "../types";
 
@@ -28,6 +28,7 @@ export function Home({ voteCutoff }: { voteCutoff?: string }) {
   const [moment, setMoment] = useState<Moment>(firstMoment); // what the controls say
   const [shown, setShown] = useState<Moment>(moment); // what the pictures show
   const [open, setOpen] = useState(-1);
+  const [all, setAll] = useState(false);
   const latest = useRef(moment);
 
   const go = useCallback(
@@ -35,11 +36,12 @@ export function Home({ voteCutoff }: { voteCutoff?: string }) {
       latest.current = next;
       setMoment(next);
       setQuery({ scene: next.scene.id, at: String(next.scene.stops[next.stop]) });
-      const srcs = (wallRows ?? []).map((r) => frameAt(sceneOf(r, next.scene.id)?.screenshot_url, next.stop));
+      const seen = !all && window.matchMedia(PHONE).matches ? wallRows?.slice(0, PHONE_TILES) : wallRows;
+      const srcs = (seen ?? []).map((r) => frameAt(sceneOf(r, next.scene.id)?.screenshot_url, next.stop));
       await preloadFrames(srcs, WALL_SIZES);
       if (latest.current === next) setShown(next);
     },
-    [wallRows],
+    [wallRows, all],
   );
 
   const count = wallRows?.length;
@@ -50,7 +52,7 @@ export function Home({ voteCutoff }: { voteCutoff?: string }) {
         <h1>The same second, coded by different AI models</h1>
         <p>
           {count ?? "All"} models and variants got the same brief: write a program that draws this scene as if a camera had filmed it. No
-          photos, no 3D files, only code. Highest score first; open a picture to compare two. {plain.data?.provisional && <a href="#ranking">Scores are provisional.</a>}
+          photos, no 3D files, only code. Open a picture to compare two. {(!plain.data || plain.data.provisional) && <a href="#ranking" className={plain.data ? undefined : "waiting"}>Scores are provisional.</a>}
         </p>
       </div>
 
@@ -64,7 +66,7 @@ export function Home({ voteCutoff }: { voteCutoff?: string }) {
             <button type="button" className="button" onClick={plain.reload}>Try again</button>
           </div>
         ) : (
-          <Wall rows={wallRows} shown={shown} onOpen={setOpen} />
+          <Wall rows={wallRows} shown={shown} all={all} onAll={() => setAll(true)} onOpen={setOpen} />
         )}
       </div>
 
@@ -128,12 +130,13 @@ function List({ voteCutoff, moment }: { voteCutoff?: string; moment: Moment }) {
             The score runs from 0 to 10,000. Most of it is how real the picture looks to {data?.judge_panel ? "a panel of AI judges" : "an AI judge"}; the
             rest is passing the checks, speed, cost and smooth playback.{" "}
             {data && !data.rows.some((r) => (r.score_turing ?? 0) > 0) && "No human votes are counted yet. "}
+            {data?.rows.some((r) => r.rank > 0) && data.rows.some((r) => !r.is_reality && r.rank <= 0) && "Models without a rank come after the ranked ones; their details say why. "}
             <Link href="/about">How it works</Link>
           </p>
           {data && (standing || data.judge_models?.length) && (
             <details>
-              <summary>Judges and votes</summary>
-              {data.judge_models?.length ? <p>Judges: {judgeNames(data.judge_models)}.</p> : null}
+              <summary>Judging and votes</summary>
+              {data.judge_models?.length ? <p>{severalJudges(data) ? "Judges" : "Judge"}: {judgeNames(data.judge_models)}.{!data.judge_panel && severalJudges(data) && " Each scene was scored by one of them."}</p> : null}
               {data.provisional_reason && <p>The server&apos;s note: {data.provisional_reason}</p>}
               {(data.real_control_votes ?? 0) > 0 && (
                 <p>Real footage was called real in {(data.real_control_rate ?? 0).toFixed(0)}% of {data.real_control_votes} verified votes.</p>

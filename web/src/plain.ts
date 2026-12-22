@@ -1,6 +1,6 @@
 // Turns the API's codes and raw numbers into plain English. Nothing here changes a value.
-import { friendlyModelName } from "./types.ts";
-import type { LeaderboardResponse, LeaderboardRow, RunBundle } from "./types.ts";
+import { formatTokens, friendlyModelName } from "./types.ts";
+import type { LeaderboardResponse, LeaderboardRow, RunBundle, SceneScore } from "./types.ts";
 
 type Named = { model: string; effort?: string; recipe?: { model?: string } | null };
 
@@ -37,8 +37,10 @@ export function plainTime(seconds?: number | null): string {
 
 export function plainCost(usd?: number | null): string {
   if (!usd || !Number.isFinite(usd) || usd <= 0) return "Not measured";
-  // Local runs cost fractions of a cent. Two digits keep them apart when the list is ordered by cost.
-  return usd < 0.01 ? `${Number((usd * 100).toPrecision(2))}¢` : `$${usd.toFixed(2)}`;
+  // Always dollars, with cents and at least two digits that are not leading zeros. Local runs cost
+  // fractions of a cent, and the two digits keep them apart when the list is ordered by cost.
+  const digits = 1 - Math.floor(Math.log10(Number(usd.toPrecision(2))));
+  return `$${usd.toFixed(Math.max(2, digits))}`;
 }
 
 export function costKind(basis?: string): string {
@@ -71,7 +73,13 @@ const REASONS: Record<string, string> = {
   incomplete_wall: "build time is missing for some scenes",
   incomplete_cost: "cost is missing for some scenes",
   mixed_row_judges: "its scenes were scored by different judges",
-  mixed_models: "more than one model worked on it",
+  mixed_models: "more than one AI model worked on it",
+  pending_eval: "some scenes have not been checked yet",
+  missing_started_at: "the start time is missing for some scenes",
+  unverified_cost_provenance: "the source of the cost is not documented",
+  exploratory_selection: "the list was asked for a different choice of runs",
+  non_canonical_only: "it only has changed versions of the scenes",
+  non_canonical_task: "one of the scenes is not part of the five",
 };
 
 export function reasonText(code: string): string {
@@ -88,6 +96,97 @@ const NOT_COUNTED: Record<string, string> = {
 
 export function notCountedText(code?: string): string {
   return NOT_COUNTED[code ?? ""] ?? `Not counted${code ? `: ${code.replace(/_/g, " ")}` : ""}.`;
+}
+
+type Judged = { judge_panel?: string; judge_models?: string[] } | null | undefined;
+
+/** In v2.2 one judge scores a scene. A panel, or a row whose scenes had different judges, is plural. */
+export function severalJudges(x: Judged): boolean {
+  return Boolean(x?.judge_panel) || (x?.judge_models?.length ?? 0) > 1;
+}
+
+export function judgeWord(x: Judged): string {
+  return severalJudges(x) ? "AI judges" : "AI judge";
+}
+
+/** Why there is no judges' score, for a scene or a whole row. Empty when nothing is wrong. */
+export function judgingProblem(status?: string): string {
+  if (status === "error") return "The judges' reports cannot be read";
+  if (status === "partial" || status === "pending") return "Judging not finished";
+  return "";
+}
+
+export function countText(n: number, one: string, many = `${one}s`): string {
+  return `${n} ${n === 1 ? one : many}`;
+}
+
+/** What a reader must know before comparing this row with another one. */
+export function rowTags(row: LeaderboardRow): string[] {
+  const tags: string[] = [];
+  if (row.mixed_models || row.exclusion_reasons?.includes("mixed_models")) tags.push("More than one AI model worked on it");
+  if (!row.is_reality && row.scenes_total > 0 && (row.scenes_passed ?? row.scenes_total) < row.scenes_total) {
+    tags.push(`${row.scenes_passed ?? 0} of ${row.scenes_total} scenes passed`);
+  }
+  if ((row.attempts ?? 0) > 0 && row.attempts_passed !== row.attempts) {
+    const open = row.unclassified_failures ? `, ${countText(row.unclassified_failures, "failure")} not explained yet` : "";
+    tags.push(`${row.attempts_passed ?? 0} of ${row.attempts} attempts passed${open}`);
+  }
+  if (judgingProblem(row.judge_status)) tags.push(judgingProblem(row.judge_status));
+  return tags;
+}
+
+/** What stands in the place of a picture. Only the server's answer may call a scene failed. */
+export function missingPicture(s?: SceneScore): string {
+  if (!s?.completed) return "Not finished";
+  return s.evaluated && !s.passed ? "Failed the checks" : "No picture";
+}
+
+/** What stands under the name of a scene in the table of a row. */
+export function sceneNotes(s: SceneScore): string[] {
+  const notes: string[] = [];
+  if (!s.completed) notes.push("Not finished");
+  else if (!s.evaluated) notes.push("Not checked yet");
+  else if (!s.passed) notes.push(`Failed${s.failure_reason ? `: ${s.failure_reason}` : ""}`);
+  if (s.mixed_models) notes.push("More than one AI model worked on it");
+  if (s.passed && judgingProblem(s.judge_status)) notes.push(judgingProblem(s.judge_status));
+  return notes;
+}
+
+const FAILURES: Record<string, string> = {
+  model_failure: "The scene broke a rule or did not work.",
+  leftover_files: "Only files that the agent left behind failed the check.",
+  infrastructure: "The attempt never reached the model, so it does not count.",
+  unclassified: "Nobody has decided yet why it failed.",
+};
+
+/** What a reader must know before looking at the numbers of a run. */
+export function runNotes({ meta, score, eval: ev }: RunBundle): string[] {
+  const notes: string[] = [];
+  const because = (reason?: string) => (reason ? `: ${reason.replace(/\.$/, "")}` : "");
+  if (meta.failure) notes.push(`This attempt failed${because(meta.failure.reason)}. ${FAILURES[meta.failure.category] ?? ""}`.trim());
+  else if (ev && !ev.passed) notes.push(`This scene failed the checks${because(ev.failure_reason)}. It scores zero.`);
+  if (score?.mixed_models) {
+    notes.push("More than one AI model worked on this scene. The score stays, but the model gets no rank and no award.");
+  }
+  if (score?.energy_status === "not_measured") {
+    notes.push("Energy counts as not measured, because the stored reading cannot be trusted.");
+  }
+  for (const c of score?.corrections ?? []) notes.push(`Corrected on ${c.date}: ${c.reason} (source: ${c.source}).`);
+  return notes;
+}
+
+/** The AI models that answered, with their tokens, largest first. Empty when nobody recorded it. */
+export function servedText({ meta, score }: RunBundle): string {
+  return Object.entries((score?.usage ?? meta.usage)?.models_served ?? {})
+    .sort((a, b) => b[1] - a[1])
+    .map(([m, n]) => `${m === "unknown" ? "Name not recorded" : friendlyModelName(m)}, ${formatTokens(n)} tokens`)
+    .join("; ");
+}
+
+/** The pictures keep the server's order, which puts models with a rank before those without. */
+export function orderText(rows: LeaderboardRow[]): string {
+  const byScore = rows.every((r, i) => i === 0 || r.score <= rows[i - 1].score);
+  return byScore ? "In order of overall score." : "Ranked models first, then the others, each by overall score.";
 }
 
 export function judgeNames(models?: string[]): string {
@@ -164,7 +263,7 @@ export function scoreParts(s: PartSource, version?: string): Part[] {
     ];
   }
   return [
-    { key: "craft", label: "Picture", note: "how real the AI judges say it looks", value: s.score_craft ?? 0, max: 6200 },
+    { key: "craft", label: "Picture", note: version === "v2.2" ? "how real an AI judge says it looks" : "how real the AI judges say it looks", value: s.score_craft ?? 0, max: 6200 },
     { key: "gate", label: "Rules", note: "passed every check", value: s.score_gate ?? 0, max: 1600 },
     { key: "efficiency", label: "Cost", note: "cheaper earns more", value: s.score_efficiency ?? 0, max: 800 },
     { key: "speed", label: "Speed", note: "faster to build earns more", value: s.score_speed ?? 0, max: 600 },

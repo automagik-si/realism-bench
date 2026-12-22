@@ -197,7 +197,7 @@ fieldset { margin: 0; padding: 0; border: 0; min-width: 0; }
   *, *::before, *::after { transition: none !important; animation: none !important; scroll-behavior: auto !important; }
 }
 
-/* The privacy notice, until it is dismissed */
+/* The privacy notice, until it is dismissed. Phones fold it to one line. */
 .privacy {
   display: flex;
   align-items: center;
@@ -210,3 +210,14 @@ fieldset { margin: 0; padding: 0; border: 0; min-width: 0; }
 }
 .privacy button { flex: none; min-height: 36px; padding: 0 14px; border: 1px solid var(--field-line); border-radius: 999px; background: none; font-weight: 600; }
 .privacy button:hover { background: var(--bt-hover); }
+.privacy .privacy-more { display: none; }
+@media (max-width: 639px) {
+  .privacy { gap: 6px; }
+  .privacy p { flex: 1; min-width: 0; }
+  .privacy .privacy-more { display: block; padding: 0 8px; border: 0; color: var(--accent); }
+  .privacy:not(.open) p { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  /* The link is cut off with the text, so the keyboard must not reach it either. */
+  .privacy:not(.open) p a { visibility: hidden; }
+  .privacy.open { flex-wrap: wrap; justify-content: flex-end; padding-block: 10px; }
+  .privacy.open p { flex-basis: 100%; }
+}

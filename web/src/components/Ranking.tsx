@@ -1,9 +1,10 @@
 import { useId, useState } from "react";
 import { SCENES, sceneName } from "../scenes.ts";
-import { buildAgentCopyText, formatContextSlots, formatTokens, formatUSD, formatWh, localHardwareComparePerSceneUSD } from "../types";
+import { buildAgentCopyText, formatContextSlots, formatTokens, formatWh, localHardwareComparePerSceneUSD } from "../types";
 import type { LeaderboardRow } from "../types";
 import {
-  badgeText, costKind, effortText, idText, isSuite2Scoring, judgeNames, modelName, plainCost, plainTime, points, programText, rankText, reasonText, scoreParts,
+  badgeText, costKind, countText, effortText, idText, isSuite2Scoring, judgeNames, missingPicture, modelName, plainCost, plainTime, points, programText, rankText, reasonText,
+  rowTags, sceneNotes, scoreParts, severalJudges,
 } from "../plain.ts";
 import { Link, runLink } from "../nav";
 import { Frame } from "./Frame";
@@ -61,7 +62,6 @@ function Row({ row, ranked, withoutVotes, hardwareRate, cutoff }: RowProps) {
   const name = row.is_reality ? "Real camera footage" : modelName(row);
   const scenes = SCENES.map((s) => row.scene_scores?.find((x) => x.id === s.id)).filter((s) => s !== undefined);
   const score = withoutVotes ? row.score_automation ?? row.score : row.score;
-  const failed = !row.is_reality && row.scenes_total > 0 && (row.scenes_passed ?? row.scenes_total) < row.scenes_total;
 
   return (
     <li className={open ? "row open" : "row"}>
@@ -85,7 +85,7 @@ function Row({ row, ranked, withoutVotes, hardwareRate, cutoff }: RowProps) {
               ? "Shown for comparison. It does not compete."
               : [effortText(row.effort), row.provider, row.is_local ? "run locally" : ""].filter(Boolean).join(" · ")}
           </p>
-          <Tags row={row} failed={failed} />
+          <Tags row={row} />
         </div>
 
         <ul className={scenes.length === 1 ? "strip one" : "strip"}>
@@ -96,7 +96,7 @@ function Row({ row, ranked, withoutVotes, hardwareRate, cutoff }: RowProps) {
                   src={s.screenshot_url ?? ""}
                   alt={`${sceneName(s.id)} by ${name}`}
                   sizes={scenes.length === 1 ? "240px" : "(max-width: 899px) 19vw, 128px"}
-                  missing={!s.completed ? "Not finished" : s.passed ? "No picture" : "Failed"}
+                  missing={missingPicture(s)}
                 />
               );
               return <li key={s.id}>{s.run_id && s.completed ? <Link {...runLink(s.run_id, cutoff)}>{picture}</Link> : picture}</li>;
@@ -144,12 +144,8 @@ function Measure({ value, note }: { value: string; note: string }) {
   );
 }
 
-function Tags({ row, failed }: { row: LeaderboardRow; failed: boolean }) {
-  const tags: string[] = [];
-  if (row.mixed_models || row.exclusion_reasons?.includes("mixed_models")) tags.push("More than one model worked on it");
-  if (failed) tags.push(`${row.scenes_passed ?? 0} of ${row.scenes_total} scenes passed`);
-  if ((row.attempts ?? 0) > 0 && row.attempts_passed !== row.attempts) tags.push(`${row.attempts_passed ?? 0} of ${row.attempts} attempts passed`);
-  if (row.judge_status === "partial" || row.judge_status === "pending") tags.push("Judging not finished");
+function Tags({ row }: { row: LeaderboardRow }) {
+  const tags = rowTags(row);
   if (!tags.length) return null;
   return (
     <ul className="tags">
@@ -160,7 +156,7 @@ function Tags({ row, failed }: { row: LeaderboardRow; failed: boolean }) {
   );
 }
 
-function Details({ row: r, withoutVotes, hardwareRate, cutoff, score }: Omit<RowProps, "ranked"> & { score: number }) {
+export function Details({ row: r, withoutVotes, hardwareRate, cutoff, score }: Omit<RowProps, "ranked"> & { score: number }) {
   const v2 = isSuite2Scoring(r.scoring_version);
   const parts = scoreParts(
     withoutVotes ? { ...r, score_craft: r.score_craft_cold ?? r.score_craft, score_turing: 0 } : r,
@@ -182,13 +178,13 @@ function Details({ row: r, withoutVotes, hardwareRate, cutoff, score }: Omit<Row
         <Facts
           items={[
             ["Judged by", judgeNames(r.judge_models) || "Not judged yet"],
-            ["Judges' mean score", typeof r.avg_judge_score === "number" ? `${r.avg_judge_score.toFixed(1)} of 100, ${r.judge_count ?? 0} of ${r.scenes_total} scenes` : ""],
+            [severalJudges(r) ? "Judges' mean score" : "Judge's mean score", typeof r.avg_judge_score === "number" ? `${r.avg_judge_score.toFixed(1)} of 100, ${r.judge_count ?? 0} of ${r.scenes_total} scenes` : ""],
             ["Judge panel", idText(r.judge_panel)],
-            ["Picture quality with votes", typeof r.mean_craft_q === "number" && r.mean_craft_q !== r.avg_judge_score ? `${r.mean_craft_q.toFixed(1)} of 100` : ""],
+            ["Picture quality with votes", typeof r.mean_craft_q === "number" && r.score_craft_cold !== undefined && r.score_craft_cold !== r.score_craft ? `${r.mean_craft_q.toFixed(1)} of 100` : ""],
             ["Picture points without votes", r.score_craft_cold !== undefined && r.score_craft_cold !== r.score_craft ? points(r.score_craft_cold) : ""],
             ["Score without human votes", v2 && r.score_automation !== undefined ? points(r.score_automation) : ""],
             ["Possible range", range ? `${points(r.score_low)} to ${points(r.score_high)}, until the judging is finished` : ""],
-            ["Why it is provisional", r.exclusion_reasons?.length ? r.exclusion_reasons.map(reasonText).join("; ") : ""],
+            ["Why it has no rank", r.exclusion_reasons?.length ? r.exclusion_reasons.map(reasonText).join("; ") : ""],
           ]}
         />
       </section>
@@ -198,17 +194,18 @@ function Details({ row: r, withoutVotes, hardwareRate, cutoff, score }: Omit<Row
           items={[
             ["Slowest scene", r.max_wall_s ? plainTime(r.max_wall_s) : ""],
             ["Scenes timed", r.wall_coverage],
-            ["Cost per scene", r.has_cost ? formatUSD(r.avg_cost_usd) : "Not measured"],
-            ["Cost of all scenes", r.total_cost_usd ? formatUSD(r.total_cost_usd) : ""],
+            ["Cost per scene", plainCost(r.has_cost ? r.avg_cost_usd : 0)],
+            ["Cost of all scenes", r.total_cost_usd ? plainCost(r.total_cost_usd) : ""],
             ["Kind of cost", costKind(r.cost_basis)],
             ["Scenes with a cost", r.cost_coverage],
-            [`With hardware at $${hardwareRate.toFixed(2)} an hour`, withHardware > 0 ? `${formatUSD(withHardware)} per scene, an estimate` : ""],
+            [`With hardware at $${hardwareRate.toFixed(2)} an hour`, withHardware > 0 ? `${plainCost(withHardware)} per scene, an estimate` : ""],
             ["Energy per scene", r.has_energy ? formatWh(r.avg_energy_wh) : "Not measured"],
             ["Energy of all scenes", r.has_energy && r.total_energy_wh ? formatWh(r.total_energy_wh) : ""],
             ["Mean power", r.has_energy && r.avg_watts ? `${Math.round(r.avg_watts)} W` : ""],
-            ["Extra attempts", (r.retry_runs_count ?? 0) > 0 ? `${r.retry_runs_count}, ${formatUSD(r.total_attempted_cost_usd)} for all attempts` : ""],
+            ["Extra attempts", (r.retry_runs_count ?? 0) > 0 ? `${r.retry_runs_count}, ${plainCost(r.total_attempted_cost_usd)} for all attempts` : ""],
             ["Attempts that passed", r.attempts ? `${r.attempts_passed ?? 0} of ${r.attempts}` : ""],
-            ["Never reached a model", r.infrastructure_failures ? `${r.infrastructure_failures} attempts, not counted` : ""],
+            ["Not explained yet", r.unclassified_failures ? `${countText(r.unclassified_failures, "failed attempt")}. Nobody has decided yet why.` : ""],
+            ["Never reached a model", r.infrastructure_failures ? `${countText(r.infrastructure_failures, "attempt")}, not counted` : ""],
             ["Five scenes at once", r.suite_wall_verified && r.suite_wall_s ? `${plainTime(r.suite_wall_s)} in total, ${r.throughput_per_hour?.toFixed(1)} scenes an hour, ${r.overlap?.toFixed(2)}× overlap, ${plainTime(r.amortized_s)} each` : ""],
           ]}
         />
@@ -252,7 +249,7 @@ function Details({ row: r, withoutVotes, hardwareRate, cutoff, score }: Omit<Row
           <table className="grid">
             <thead>
               <tr>
-                {["Scene", "Score", "Judges", "Picture", "Speed", "Cost", "Build time", "Spend", "Energy", "Frame rate"].map((h) => (
+                {["Scene", "Score", severalJudges(r) ? "Judges" : "Judge", "Picture", "Speed", "Cost", "Build time", "Spend", "Energy", "Frame rate"].map((h) => (
                   <th key={h} scope="col">{h}</th>
                 ))}
               </tr>
@@ -262,9 +259,7 @@ function Details({ row: r, withoutVotes, hardwareRate, cutoff, score }: Omit<Row
                 <tr key={s.id}>
                   <th scope="row">
                     {s.run_id && s.completed ? <Link {...runLink(s.run_id, cutoff)}>{sceneName(s.id)}</Link> : sceneName(s.id)}
-                    {s.completed && s.evaluated && !s.passed && <small>Failed{s.failure_reason ? `: ${s.failure_reason}` : ""}</small>}
-                    {!s.completed && <small>Not finished</small>}
-                    {s.completed && !s.evaluated && <small>Not checked yet</small>}
+                    {sceneNotes(s).map((n) => <small key={n}>{n}</small>)}
                   </th>
                   <td>{points(s.score)}</td>
                   <td>{typeof s.judge_score === "number" ? s.judge_score.toFixed(1) : "–"}</td>
@@ -272,7 +267,7 @@ function Details({ row: r, withoutVotes, hardwareRate, cutoff, score }: Omit<Row
                   <td>{points(s.score_speed)}</td>
                   <td>{points(s.score_efficiency)}</td>
                   <td>{plainTime(s.wall_s).replace("Not measured", "–")}</td>
-                  <td>{formatUSD(s.cost_effective_usd ?? s.cost_usd).replace("—", "–")}</td>
+                  <td>{plainCost(s.cost_effective_usd ?? s.cost_usd).replace("Not measured", "–")}</td>
                   <td>{formatWh(s.energy_wh).replace("—", "–")}</td>
                   <td>{s.avg_fps ? `${Math.round(s.avg_fps)} fps` : "–"}</td>
                 </tr>

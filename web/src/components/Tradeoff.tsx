@@ -1,10 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { DOT_RADIUS, linearTicks, logScale, placeLabels, ticksWithin } from "../chart.ts";
-import { costKind, modelName, plainTime, points } from "../plain.ts";
+import { costKind, judgeWord, modelName, plainCost, plainTime, points } from "../plain.ts";
 import { Link, runLink } from "../nav";
 import { sceneOf, type Scene } from "../scenes.ts";
 import type { LeaderboardRow } from "../types";
-import { formatUSD, formatWh } from "../types";
+import { formatWh } from "../types";
 import { Frame } from "./Frame";
 
 type X = "time" | "cost" | "energy";
@@ -119,7 +119,7 @@ export function Tradeoff({ rows, scene, cutoff }: Props) {
       <div className="section-head">
         <h2 id="tradeoff-title">Quality against {axis.label.toLowerCase()}</h2>
         <div className="choices">
-          <Choice legend="Up the side" name="chart-y" value={y} onChange={setY} options={[["score", "Score"], ["judges", "AI judges only"]]} />
+          <Choice legend="Up the side" name="chart-y" value={y} onChange={setY} options={[["score", "Score"], ["judges", `${judgeWord({ judge_panel: rows[0]?.judge_panel })} only`]]} />
           <Choice
             legend="Along the bottom"
             name="chart-x"
@@ -138,7 +138,7 @@ export function Tradeoff({ rows, scene, cutoff }: Props) {
                 width={width}
                 height={height}
                 role="img"
-                aria-label={`${usable.length} models by ${y === "score" ? "score" : "judges' score"} and ${axis.label.toLowerCase()}. The list above has the same numbers.`}
+                aria-label={`${usable.length} models by ${y === "score" ? "score" : "AI judging"} and ${axis.label.toLowerCase()}. The list above has the same numbers.`}
                 onPointerMove={(e) => e.pointerType === "mouse" && setHover(nearest(e))}
                 onPointerLeave={() => setHover("")}
                 onClick={(e) => {
@@ -204,9 +204,9 @@ export function Tradeoff({ rows, scene, cutoff }: Props) {
             </label>
             <dl className="readout-facts">
               <div><dt>Score</dt><dd>{points(chosen.score)}</dd></div>
-              <div><dt>AI judges</dt><dd>{typeof chosen.avg_judge_score === "number" ? `${chosen.avg_judge_score.toFixed(1)} of 100` : "–"}</dd></div>
+              <div><dt>{judgeWord(chosen)}</dt><dd>{typeof chosen.avg_judge_score === "number" ? `${chosen.avg_judge_score.toFixed(1)} of 100` : "–"}</dd></div>
               <div><dt>Build time</dt><dd>{plainTime(chosen.avg_wall_s)}</dd></div>
-              <div><dt>Cost</dt><dd>{chosen.has_cost ? formatUSD(chosen.avg_cost_usd) : "Not measured"}<small>{costKind(chosen.cost_basis)}</small></dd></div>
+              <div><dt>Cost</dt><dd>{plainCost(chosen.has_cost ? chosen.avg_cost_usd : 0)}<small>{costKind(chosen.cost_basis)}</small></dd></div>
               <div><dt>Energy</dt><dd>{chosen.has_energy ? formatWh(chosen.avg_energy_wh) : "Not measured"}</dd></div>
             </dl>
             {shot?.run_id && <Link className="button" {...runLink(shot.run_id, cutoff)}>Watch the film</Link>}

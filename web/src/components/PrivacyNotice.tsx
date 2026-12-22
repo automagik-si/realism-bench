@@ -14,6 +14,7 @@ function readDismissed(): boolean {
 /** Explains cookies, anonymous votes and AI labels once. It takes its own space and covers nothing. */
 export function PrivacyNotice() {
   const [dismissed, setDismissed] = useState(readDismissed);
+  const [open, setOpen] = useState(false); // phones show one line of the text until then
   if (dismissed) return null;
 
   function dismiss() {
@@ -26,14 +27,17 @@ export function PrivacyNotice() {
   }
 
   return (
-    <aside className="privacy" aria-label="Privacy and AI notice">
-      <p>
+    <aside className={open ? "privacy open" : "privacy"} aria-label="Privacy and AI notice">
+      <p id="privacy-text">
         No tracking cookies — only an essential sign-in cookie when you vote with Automagik ID. Public votes use anonymous hashes, and AI
         outputs are labeled.{" "}
         <a href={PRIVACY_POLICY_URL} target="_blank" rel="noopener noreferrer">
           Privacy policy
         </a>
       </p>
+      <button type="button" className="privacy-more" aria-expanded={open} aria-controls="privacy-text" onClick={() => setOpen((o) => !o)}>
+        {open ? "Less" : "More"}
+      </button>
       <button type="button" onClick={dismiss}>
         Got it
       </button>

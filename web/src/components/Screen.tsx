@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { frameAt, sceneOf, timecode } from "../scenes.ts";
 import type { LeaderboardRow } from "../types";
-import { effortText, modelName, points } from "../plain.ts";
+import { effortText, judgeWord, missingPicture, modelName, points } from "../plain.ts";
 import { Link, runLink } from "../nav";
 import { Frame } from "./Frame";
 import { MomentPicker, type Moment } from "./MomentPicker";
@@ -48,7 +48,7 @@ export function Screen({ rows, index, moment, shown, cutoff, onMoment, onIndex, 
       alt={`${shown.scene.name} at ${at}, made by ${modelName(r)}`}
       sizes="100vw"
       eager
-      missing="No picture: this scene is not finished or failed the checks"
+      missing={missingPicture(sceneOf(r, shown.scene.id))}
     />
   );
 
@@ -98,8 +98,8 @@ export function Screen({ rows, index, moment, shown, cutoff, onMoment, onIndex, 
               <span className="screen-facts">
                 {[
                   effortText(row.effort),
-                  typeof scene?.judge_score === "number" ? `AI judges: ${Math.round(scene.judge_score)} of 100 for this scene` : "",
-                  `score ${points(row.score)}`,
+                  typeof scene?.judge_score === "number" ? `${judgeWord({ judge_panel: scene.judge_panel })}: ${Math.round(scene.judge_score)} of 100 for this scene` : "",
+                  `overall score ${points(row.score)}`,
                 ]
                   .filter(Boolean)
                   .join(" · ")}

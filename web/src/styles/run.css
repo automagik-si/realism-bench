@@ -1,6 +1,7 @@
 .film { padding-bottom: 18px; }
 .film-box { width: min(100%, (100dvh - 220px) * 16 / 9); min-width: min(100%, 560px); margin: 0 auto; }
 .film-box video { display: block; width: 100%; aspect-ratio: 16 / 9; background: #000; }
+.film-gone { display: grid; place-content: center; justify-items: center; aspect-ratio: 16 / 9; padding: 0 20px; }
 .film-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px 32px; padding: 14px var(--gutter) 0; }
 .film-foot > a { padding: 6px 0; }
 .film-title { flex: 1 1 auto; }
@@ -23,19 +24,22 @@
 .run-marks small { margin-left: 6px; font-family: var(--sans); color: var(--muted); }
 .notes { margin-top: 24px; padding: 14px 18px; border: 1px solid var(--border-hi); border-radius: 10px; max-width: 86ch; }
 
-.verdict { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 28px clamp(32px, 5vw, 80px); margin-top: 26px; align-items: start; }
+.verdict { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 28px clamp(32px, 5vw, 80px); margin-top: 36px; align-items: start; }
 .prose { max-width: 68ch; }
-.prose:has(.summary) { margin-top: 22px; }
-.prose .summary { font-size: 19px; line-height: 1.55; margin-bottom: 10px; text-wrap: pretty; }
+.cut { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.seat .cut { -webkit-line-clamp: 4; }
+.report { max-width: 76ch; padding-bottom: 14px; }
+.report .summary { font-size: var(--size-lead); }
+.report li { padding: 7px 0; border-top: 1px solid var(--border); }
+.report li:first-child { border-top: 0; }
+.more .report h4 { margin: 20px 0 4px; }
 .prose h3 { margin-bottom: 8px; }
 .prose li { padding: 11px 0; border-top: 1px solid var(--border); }
-.points-made { margin-top: 44px; }
-.criteria { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 26px clamp(32px, 5vw, 80px); margin-top: 32px; }
+.criteria { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px clamp(32px, 5vw, 80px); margin-top: 26px; }
 .criteria li { display: grid; align-content: start; grid-template-columns: minmax(0, 1fr) auto; gap: 5px 16px; align-items: baseline; }
 .criteria h3 { font-size: var(--size-body); }
 .criteria .num { font-weight: 600; }
 .criteria small { font-weight: 400; color: var(--muted); }
-.criteria p { grid-column: 1 / -1; color: var(--muted); }
 .meter { grid-column: 1 / -1; display: block; height: 8px; border-radius: 4px; background: var(--border-hi); overflow: hidden; }
 .meter i { display: block; height: 100%; background: var(--accent); }
 
