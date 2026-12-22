@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"image"
 	"image/color"
 	"image/draw"
@@ -23,8 +24,14 @@ var frameWidths = map[string]int{"320": 320, "640": 640, "1280": 1280}
 const (
 	frameJPEGQuality = 88
 	frameCacheBytes  = 48 << 20
-	// A frame larger than this is served as it is instead of being decoded.
-	frameMaxPixels = 4096 * 2304
+	// What an entry costs besides its picture, so that remembered failures are limited too.
+	frameEntryBytes = 512
+	// Frames being made or waiting for their turn. Past that, requests get the original.
+	frameMaxJobs = 64
+	// Stored frames are 1920x1080 with 8 bits per channel, 2 to 4 MB. Anything beyond these limits
+	// is served as it is, before its pixels are read.
+	frameMaxPixels    = 2560 * 1440
+	frameMaxFileBytes = 16 << 20
 )
 
 type frameKey struct {
@@ -34,37 +41,78 @@ type frameKey struct {
 	modTime  time.Time
 }
 
-// frameCache keeps small frames in memory, up to frameCacheBytes, dropping the oldest first.
-// Two are made at a time, because decoding one takes about 8 MB and 50 ms.
+// frameJob is one small frame being made. Everyone who asks for it meanwhile waits for done.
+type frameJob struct {
+	done  chan struct{}
+	small []byte
+}
+
+// frameCache keeps small frames in memory, up to frameCacheBytes, dropping the oldest first. An
+// empty entry means that no small frame can be made of that file, so that nobody tries again.
+//
+// Anyone can ask for any published frame, so the work is limited: each frame is made once however
+// many ask for it, two at a time (at most about 40 MB and 100 ms each), and never while an answer
+// is being sent, because a client may read as slowly as it likes.
 type frameCache struct {
 	mu     sync.Mutex
 	frames map[frameKey][]byte
 	order  []frameKey
 	bytes  int
+	jobs   map[frameKey]*frameJob
 	slots  chan struct{}
 }
 
 func newFrameCache() *frameCache {
-	return &frameCache{frames: map[frameKey][]byte{}, slots: make(chan struct{}, 2)}
+	return &frameCache{frames: map[frameKey][]byte{}, jobs: map[frameKey]*frameJob{}, slots: make(chan struct{}, 2)}
 }
 
-func (c *frameCache) get(k frameKey) []byte {
+// load returns the small frame, making it if needed, or nil when the original should be served.
+func (c *frameCache) load(ctx context.Context, k frameKey, f io.ReadSeeker) []byte {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.frames[k]
-}
-
-func (c *frameCache) put(k frameKey, b []byte) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if _, ok := c.frames[k]; ok {
-		return
+	if small, ok := c.frames[k]; ok {
+		c.mu.Unlock()
+		return small
 	}
-	c.frames[k] = b
+	if job := c.jobs[k]; job != nil {
+		c.mu.Unlock()
+		select {
+		case <-job.done:
+			return job.small
+		case <-ctx.Done():
+			return nil
+		}
+	}
+	if len(c.jobs) >= frameMaxJobs {
+		c.mu.Unlock()
+		return nil
+	}
+	job := &frameJob{done: make(chan struct{})}
+	c.jobs[k] = job
+	c.mu.Unlock()
+
+	// This runs to the end even if the client leaves, because others may be waiting for it.
+	c.slots <- struct{}{}
+	defer func() {
+		<-c.slots
+		c.mu.Lock()
+		delete(c.jobs, k)
+		c.put(k, job.small)
+		c.mu.Unlock()
+		close(job.done)
+	}()
+	if small, err := shrinkFrame(f, k.size, k.width); err == nil {
+		job.small = small
+	}
+	return job.small
+}
+
+// put needs c.mu.
+func (c *frameCache) put(k frameKey, small []byte) {
+	c.frames[k] = small
 	c.order = append(c.order, k)
-	c.bytes += len(b)
-	for c.bytes > frameCacheBytes && len(c.order) > 1 {
-		c.bytes -= len(c.frames[c.order[0]])
+	c.bytes += len(small) + frameEntryBytes
+	for c.bytes > frameCacheBytes {
+		c.bytes -= len(c.frames[c.order[0]]) + frameEntryBytes
 		delete(c.frames, c.order[0])
 		c.order = c.order[1:]
 	}
@@ -78,35 +126,30 @@ func (c *frameCache) serveSmallFrame(w http.ResponseWriter, r *http.Request, k f
 		return false
 	}
 	k.width = width
-	small := c.get(k)
+	small := c.load(r.Context(), k, f)
 	if small == nil {
-		select {
-		case c.slots <- struct{}{}:
-		case <-r.Context().Done():
-			return true
-		}
-		defer func() { <-c.slots }()
-		if small = c.get(k); small == nil {
-			var err error
-			if small, err = shrinkFrame(f, width); err != nil {
-				_, err = f.Seek(0, io.SeekStart)
-				return err != nil
-			}
-			c.put(k, small)
-		}
+		// ServeContent finds the size by seeking and starts from the beginning.
+		return false
 	}
 	w.Header().Set("Content-Type", "image/jpeg")
 	http.ServeContent(w, r, "frame-"+strconv.Itoa(width)+".jpg", k.modTime, bytes.NewReader(small))
 	return true
 }
 
-func shrinkFrame(f io.ReadSeeker, width int) ([]byte, error) {
+func shrinkFrame(f io.ReadSeeker, size int64, width int) ([]byte, error) {
+	if size > frameMaxFileBytes {
+		return nil, png.UnsupportedError("file size")
+	}
 	cfg, err := png.DecodeConfig(f)
 	if err != nil {
 		return nil, err
 	}
-	if cfg.Width <= width || cfg.Width*cfg.Height > frameMaxPixels {
+	if cfg.Width <= width || cfg.Height > frameMaxPixels/cfg.Width {
 		return nil, png.UnsupportedError("frame size")
+	}
+	switch cfg.ColorModel {
+	case color.RGBA64Model, color.NRGBA64Model, color.Gray16Model:
+		return nil, png.UnsupportedError("16 bits per channel")
 	}
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		return nil, err
