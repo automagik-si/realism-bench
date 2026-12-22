@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { DOT_RADIUS, linearTicks, logScale, placeLabels, ticksWithin } from "../chart.ts";
-import { judgeWord, modelName, plainTime, points } from "../plain.ts";
+import { attemptLinkText, judgeWord, missingPicture, modelName, plainTime, points } from "../plain.ts";
 import { Link, runLink } from "../nav";
 import { useWrongRuns } from "../power.ts";
 import { rowScore } from "../order";
@@ -203,6 +203,7 @@ export function Tradeoff({ rows, scene, cutoff, withoutVotes = false }: Props) {
               src={shot?.screenshot_url ?? ""}
               alt={`${scene.name} by ${modelName(chosen)}`}
               sizes="(max-width: 999px) 94vw, 340px"
+              missing={missingPicture(shot)}
             />
             <label className="field">
               <span className="sr">Model shown</span>
@@ -222,7 +223,7 @@ export function Tradeoff({ rows, scene, cutoff, withoutVotes = false }: Props) {
               <div><dt>Cost</dt><dd>{costText(of.cost)}{of.cost?.note && <small>{of.cost.note}</small>}</dd></div>
               <div><dt>Energy</dt><dd>{energyText(of.energy)}{(of.energy?.cover || of.energy?.low) && <small>{join(of.energy.cover, of.energy.low && "too low")}</small>}</dd></div>
             </dl>
-            {shot?.run_id && <Link className="button" {...runLink(shot.run_id, cutoff)}>Watch the film</Link>}
+            {shot?.run_id && <Link className="button" {...runLink(shot.run_id, cutoff)}>{attemptLinkText(shot)}</Link>}
           </div>
         )}
       </div>

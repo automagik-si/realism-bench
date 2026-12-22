@@ -4,7 +4,7 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { DOT_RADIUS, overlaps, placeLabels } from "../src/chart.ts";
 import { boardRequest, NO_FILTERS, pin } from "../src/board.ts";
 import { orderRows } from "../src/order.ts";
-import { criterionName, criterionText, missingPicture, plainCost, plainTime, programText, rankText, scoreParts, standingText, withoutReferences } from "../src/plain.ts";
+import { criterionName, criterionText, missingPicture, plainCost, plainTime, programText, rankText, reasonText, scoreParts, standingText, withoutReferences } from "../src/plain.ts";
 import { costTooLow, energyTooLow, needsRuns, runCostTooLow, winnerTooLow } from "../src/power.ts";
 import { frameAt, SCENES } from "../src/scenes.ts";
 
@@ -75,6 +75,13 @@ test("the provisional notice follows the server", () => {
   assert.match(standingText(mixed).body, /not all scored by the same AI judge.*no rank numbers/);
   // From v2.3 on, several judges are a panel and no reason to doubt the comparison.
   assert.match(standingText({ ...mixed, judge_panel: "panel-1" }).body, /not finished/);
+  // One failure that nobody has decided on is not unfinished judging.
+  const open = (...reasons) => ({ provisional: true, judge_panel: "panel-1", rows: [{ rank: 1 }, { rank: 0, exclusion_reasons: reasons }] });
+  assert.match(standingText(open("unclassified_failure")).body, /^Nobody has decided yet why some attempts failed\. Ranks can still change\.$/);
+  assert.match(standingText(open("unclassified_failure", "incomplete_passes")).body, /^Nobody has decided/);
+  assert.match(standingText(open("unclassified_failure", "incomplete_judging")).body, /judging is not finished/);
+  assert.match(standingText({ ...open(), provisional_reason: "A configuration with an unclassified failure is not ranked until someone classifies it." }).body, /^Nobody has decided/);
+  assert.equal(reasonText("unclassified_failure"), "nobody has decided yet why one of its attempts failed");
   assert.equal(standingText({ provisional: false, judge_models: ["a"], rows: [{ rank: 1 }] }), null);
 });
 

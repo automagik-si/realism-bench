@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createServer } from "vite";
+import { failureCounts } from "../src/values.ts";
 
 const v23 = JSON.parse(readFileSync(new URL("./fixtures/v23.json", import.meta.url), "utf8"));
 let vite, Run, Ranking, Wall, Power;
@@ -73,10 +74,75 @@ test("a failed attempt says so once, and is not called unjudged", () => {
     eval: { task: run.meta.task, passed: false, failure_reason: "the page stayed black" },
     score: { ...run.score, judge_status: "pending" },
   };
-  const page = text(Run.RunView, { run: failed });
+  const page = text(Run.RunView, { run: failed, counts: false });
   assert.match(page, /This attempt failed: the page stayed black\. Nobody has decided yet why it failed\./);
   assert.equal(page.match(/stayed black/g).length, 1);
   assert.doesNotMatch(page, /not been judged yet|Not finished|How it was checked/);
+});
+
+/** A published failure as the server answers for it, with a total of 0 whatever the kind. */
+function failedRun(stored, { version = "v2.3", corrected = stored } = {}) {
+  return {
+    meta: { ...v23.mixed_run.meta, id: "r-wet-lot/failed_1", task: "r-wet-lot", failure: stored && { category: stored, reason: "the page stayed black", received_at: "2026-12-22T20:40:57Z" } },
+    eval: { task: "r-wet-lot", passed: false, failure_reason: "the page stayed black" },
+    judge: null,
+    ...(version === "v2.3" && { judges: [] }),
+    score: {
+      ...v23.mixed_run.score, scoring_version: version, total: 0, score_automation: 0, judge_status: "none", judge_score: null, mixed_models: false,
+      failure_category: version === "v2.3" ? corrected : undefined,
+      corrections: corrected === stored ? [] : [{ date: "2026-12-21", source: "server logs", reason: "seen in the logs", fields: ["failure"] }],
+    },
+  };
+}
+
+test("a corrected failure is explained by its new kind, in every direction", () => {
+  const kinds = {
+    infrastructure: /never reached the model/, model_failure: /broke a rule or did not work/,
+    leftover_files: /Only files that the agent left behind/, unclassified: /Nobody has decided yet/,
+  };
+  for (const stored of [undefined, ...Object.keys(kinds)]) {
+    for (const corrected of Object.keys(kinds)) {
+      const page = text(Run.RunView, { run: failedRun(stored, { corrected }), counts: false });
+      for (const [kind, words] of Object.entries(kinds)) assert.equal(words.test(page), kind === corrected, `${stored} to ${corrected}: ${kind}`);
+      assert.equal(/It does not count\./.test(page), corrected === "infrastructure", `${stored} to ${corrected}`);
+      if (stored !== corrected) assert.match(page, /Corrected on 21 December 2026: the kind of failure\. Reason: seen in the logs/);
+    }
+  }
+  // v2.2 sends no category in effect. A run that only failed the checks has none at all.
+  assert.match(text(Run.RunView, { run: failedRun("infrastructure", { version: "v2.2" }), counts: false }), /never reached the model\. It does not count\./);
+  assert.match(text(Run.RunView, { run: failedRun(undefined, { version: "v2.2" }), counts: true }), /This attempt failed the checks: the page stayed black\. It counts as 0 for this scene\./);
+  assert.doesNotMatch(text(Run.RunView, { run: v23.mixed_run }), /attempt failed|no film/);
+});
+
+test("a failure shows 0 points only where the server's list counts it", () => {
+  const list = (id) => ({ rows: [{ scene_scores: [{ id: "r-wet-lot", run_id: "r-wet-lot/passed" }, { id: "last-call", run_id: id }] }, { is_reality: true }] });
+  const run = failedRun("model_failure");
+  assert.equal(failureCounts(run.meta.id, list(run.meta.id)), true);
+  assert.equal(failureCounts(run.meta.id, list("other")), false);
+  assert.equal(failureCounts(run.meta.id, null), null);
+
+  const page = (counts) => text(Run.RunView, { run, counts });
+  assert.match(page(true), /Score 0 of 10,000 .*It counts as 0 for this scene\./);
+  assert.match(page(false), /Score No score .*It has no score, and it does not change the score of the model\./);
+  assert.match(page(null), /Score Not known /);
+  for (const counts of [false, null]) assert.doesNotMatch(page(counts), /\b0 of|counts as 0|Score without human votes/);
+  assert.match(text(Run.RunView, { run: v23.mixed_run }), /of 10,000/, "a run that passed keeps its score");
+});
+
+test("the chart does not call a failed attempt a film", async () => {
+  const { Tradeoff } = await vite.ssrLoadModule("/src/components/Tradeoff.tsx");
+  const { SCENES } = await vite.ssrLoadModule("/src/scenes.ts");
+  const base = row("gpt-6.3-astra");
+  const chart = (more) => {
+    const scene_scores = base.scene_scores.map((s) => (s.id === SCENES[0].id ? { ...s, run_id: "r-wet-lot/x", completed: true, evaluated: true, ...more } : s));
+    return text(Tradeoff, { rows: [{ ...base, avg_wall_s: 60, scene_scores }], scene: SCENES[0], withoutVotes: false, cutoff: "" });
+  };
+  assert.match(chart({ passed: true }), /Watch the film/);
+  const failed = chart({ passed: false, screenshot_url: undefined });
+  assert.match(failed, /Failed the checks/);
+  assert.match(failed, /See the failed attempt/);
+  assert.doesNotMatch(failed, /film|No picture/);
+  assert.match(chart({ passed: false, evaluated: false, screenshot_url: undefined }), /See the attempt/);
 });
 
 test("a v2.3 row shows mixed models, corrections and unreadable reports", () => {
