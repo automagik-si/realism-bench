@@ -114,6 +114,25 @@ type RecipeInfo struct {
 	AgentPrompt     string   `json:"agent_prompt,omitempty"`
 }
 
+// Categories of a failed run.
+const (
+	FailureModel          = "model_failure"  // the scene broke a rule or did not work
+	FailureLeftoverFiles  = "leftover_files" // only the agent's scratch files failed the check
+	FailureInfrastructure = "infrastructure" // the attempt never reached a model
+	FailureUnclassified   = "unclassified"   // nobody has decided yet
+)
+
+// FailureInfo says why a run failed. Only the server sets ReceivedAt, on a published record.
+type FailureInfo struct {
+	Category   string    `json:"category"`
+	Reason     string    `json:"reason"`
+	ReceivedAt time.Time `json:"received_at,omitzero"`
+}
+
+func ValidFailureCategory(c string) bool {
+	return c == FailureModel || c == FailureLeftoverFiles || c == FailureInfrastructure || c == FailureUnclassified
+}
+
 type RunMeta struct {
 	ID               string             `json:"id"`
 	Task             string             `json:"task"`
@@ -143,6 +162,7 @@ type RunMeta struct {
 	Energy           *EnergyInfo        `json:"energy,omitempty"`
 	Orchestration    *OrchestrationInfo `json:"orchestration,omitempty"`
 	Recipe           *RecipeInfo        `json:"recipe,omitempty"`
+	Failure          *FailureInfo       `json:"failure,omitempty"`
 	SubmittedURL     string             `json:"submitted_url,omitempty"`
 	// PublicID pins the host-neutral alias a run was published under. The server records it
 	// before a metadata change (such as PATCH /recipe) could alter what PublicRunID derives,
@@ -715,8 +735,9 @@ func SanitizeRecipeForPublic(rec *RecipeInfo, isLocal bool) *RecipeInfo {
 }
 
 // runnerRunIDPattern matches runner- and server-minted run IDs:
-// "<task>/<YYYYMMDD-HHMMSS>_<harness>_<modelSlug>" (the slug may carry a "-N" collision suffix).
-var runnerRunIDPattern = regexp.MustCompile(`^([^/]+)/(\d{8}-\d{6})_([a-z0-9.-]+)_([a-z0-9.-]+)$`)
+// "<task>/<YYYYMMDD-HHMMSS>_<harness>_<modelSlug>" (the slug may carry a "-N" collision suffix),
+// and the IDs of failure records, which start with failureIDPrefix.
+var runnerRunIDPattern = regexp.MustCompile(`^([^/]+)/((?:failed_)?\d{8}-\d{6})_([a-z0-9.-]+)_([a-z0-9.-]+)$`)
 
 // knownPublicSlugPrefixes are knownPublicModelPrefixes in run-ID slug form.
 var knownPublicSlugPrefixes = func() []string {
@@ -803,6 +824,15 @@ func runSlugIsPublic(m RunMeta, modelSlug string) bool {
 	return true
 }
 
+// RecipeID names the recipe of the run's setup. It is empty when the run has none, and also for a
+// recipe without an ID, which says nothing about the setup.
+func (m RunMeta) RecipeID() string {
+	if m.Recipe == nil {
+		return ""
+	}
+	return strings.TrimSpace(m.Recipe.ID)
+}
+
 // SystemKey uniquely identifies the evaluated configuration for leaderboard grouping.
 // If Model already embeds the trailing "-<effort>" suffix (e.g. "model-high" with effort="high"),
 // the redundant effort segment is omitted so identical configurations merge cleanly.
@@ -815,8 +845,8 @@ func (m RunMeta) SystemKey() string {
 	if eff != "" && !strings.HasSuffix(strings.ToLower(strings.TrimSpace(pubModel)), "-"+strings.ToLower(eff)) {
 		parts = append(parts, eff)
 	}
-	if m.Recipe != nil && strings.TrimSpace(m.Recipe.ID) != "" {
-		parts = append(parts, "recipe:"+strings.TrimSpace(m.Recipe.ID))
+	if id := m.RecipeID(); id != "" {
+		parts = append(parts, "recipe:"+id)
 	}
 	return strings.Join(parts, " / ")
 }
@@ -1139,6 +1169,12 @@ func (s *Store) RunsDir() string {
 	return filepath.Join(s.Root, "runs")
 }
 
+// Failures is the store of published failure records. It is a separate folder, so nothing that
+// reads the runs can show, score or play one by mistake.
+func (s *Store) Failures() *Store {
+	return &Store{Root: filepath.Join(s.Root, "failures")}
+}
+
 func (s *Store) RealTakesDir() string {
 	return filepath.Join(s.Root, "real_takes")
 }
@@ -1232,6 +1268,25 @@ func validateDirComponent(name string) error {
 }
 
 func (s *Store) NewRunDir(taskID, harnessID, model string) (string, string, error) {
+	return s.newRunDir(taskID, runSlugBase(harnessID, model), "workspace", "screenshots", "offrail", "segments")
+}
+
+// failureIDPrefix starts the folder name of every failure record. The name of a run starts with
+// its timestamp, so no run can have the ID of a record.
+const failureIDPrefix = "failed_"
+
+// IsFailureID reports whether id is the ID of a failure record and not of a run.
+func IsFailureID(id string) bool {
+	_, name, _ := strings.Cut(id, "/")
+	return strings.HasPrefix(name, failureIDPrefix)
+}
+
+// NewFailureDir is NewRunDir for a failure record. It is metadata only, so it has no media folders.
+func (s *Store) NewFailureDir(taskID, harnessID, model string) (string, string, error) {
+	return s.newRunDir(taskID, failureIDPrefix+runSlugBase(harnessID, model))
+}
+
+func (s *Store) newRunDir(taskID, baseSlug string, subdirs ...string) (string, string, error) {
 	if !ValidTaskName(taskID) {
 		return "", "", fmt.Errorf("invalid task ID %q", taskID)
 	}
@@ -1256,7 +1311,6 @@ func (s *Store) NewRunDir(taskID, harnessID, model string) (string, string, erro
 	}
 	defer taskHandle.Close()
 
-	baseSlug := runSlugBase(harnessID, model)
 	slug := baseSlug
 	var runHandle *dirHandle
 	var dir string
@@ -1282,7 +1336,7 @@ func (s *Store) NewRunDir(taskID, harnessID, model string) (string, string, erro
 		slug = fmt.Sprintf("%s-%d", baseSlug, i)
 	}
 	defer runHandle.Close()
-	for _, sub := range []string{"workspace", "screenshots", "offrail", "segments"} {
+	for _, sub := range subdirs {
 		if err := runHandle.mkdirChild(sub, 0o755); err != nil {
 			return "", "", err
 		}

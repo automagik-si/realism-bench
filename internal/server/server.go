@@ -110,6 +110,9 @@ type Server struct {
 	// one pair or challenge is recorded once and one verified human votes once per matchup.
 	voteMu sync.Mutex
 
+	// failureMu keeps two uploads of one failed attempt from storing two records.
+	failureMu sync.Mutex
+
 	allowedOrigins map[string]bool
 
 	// arenas holds the manifest arenas under <store>/arenas, their open blind pairs and asset
@@ -245,6 +248,11 @@ func publicBundle(b *runstore.RunBundle) *runstore.RunBundle {
 	cp.Meta.PublicID = ""
 	cp.Meta.ModelAliases = nil  // internal comparison identities only
 	cp.Meta.ProducingRoute = "" // internal routing metadata only
+	if cp.Meta.Failure != nil {
+		f := *cp.Meta.Failure
+		f.Reason = sanitizeFailureText(f.Reason)
+		cp.Meta.Failure = &f
+	}
 	isV2 := effectiveSuiteVersion(cp.Meta.SuiteVersion) == tasks.SuiteVersionV2
 	if !isV2 {
 		cp.Meta = stripV22FieldsForLegacyMeta(cp.Meta)
@@ -275,7 +283,7 @@ func publicBundle(b *runstore.RunBundle) *runstore.RunBundle {
 // isRunVisible reports whether b may be exposed by read endpoints. When ValidRunsOnly is enabled
 // (the public `serve` mode), only evaluated passing runs are visible.
 func (s *Server) isRunVisible(b runstore.RunBundle) bool {
-	if !s.opts.ValidRunsOnly {
+	if !s.opts.ValidRunsOnly || isPublishedFailure(b.Meta) {
 		return true
 	}
 	return b.Eval != nil && b.Eval.Passed && !b.Eval.StarterUnmodified
@@ -1588,6 +1596,7 @@ type LeaderboardRow struct {
 	JudgeModels            []string `json:"judge_models,omitempty"`
 	JudgeStatus            string   `json:"judge_status,omitempty"`
 	JudgePanel             string   `json:"judge_panel,omitempty"`
+	*AttemptTally                   // v2.3 only
 	Provisional            bool     `json:"provisional"`
 	Eligible               bool     `json:"eligible"`
 	ExclusionReasons       []string `json:"exclusion_reasons,omitempty"`
@@ -1819,6 +1828,7 @@ type leaderboardRowV22 struct {
 	JudgeModels            []string             `json:"judge_models"`
 	JudgeStatus            string               `json:"judge_status"`
 	JudgePanel             string               `json:"judge_panel,omitempty"`
+	*AttemptTally                               // v2.3 only
 	Provisional            bool                 `json:"provisional"`
 	Eligible               bool                 `json:"eligible"`
 	ExclusionReasons       []string             `json:"exclusion_reasons"`
@@ -2089,6 +2099,7 @@ func (r LeaderboardRow) MarshalJSON() ([]byte, error) {
 		JudgeModels:            jm,
 		JudgeStatus:            r.JudgeStatus,
 		JudgePanel:             r.JudgePanel,
+		AttemptTally:           r.AttemptTally,
 		Provisional:            r.Provisional,
 		Eligible:               r.Eligible,
 		ExclusionReasons:       ex,
@@ -2235,7 +2246,7 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error()) // names no path, see scoredRuns
 		return
 	}
-	rawAllRuns := scored.runs
+	rawAllRuns, configKey := scored.runs, setupKeyOf(scoring)
 	visibleAllRuns := s.filterVisibleRuns(rawAllRuns)
 	taskTiers := map[string]string{}
 	if tList, err := tasks.List(); err == nil {
@@ -2332,12 +2343,12 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 		}
 		sk := b.Meta.SystemKey()
 		if sv == tasks.SuiteVersionV2 {
-			sk = v22ConfigKey(b.Meta)
+			sk = configKey(b.Meta)
 		}
 		gk := sk + "\x00" + sv
 		vis := s.isRunVisible(b)
 		if sv == tasks.SuiteVersionV2 {
-			if vis {
+			if vis && !isPublishedFailure(b.Meta) {
 				arenaScopeRunsV2 = append(arenaScopeRunsV2, b)
 				arenaRunToGroupV2[b.Meta.ID] = gk
 				arenaRunToTaskV2[b.Meta.ID] = b.Meta.Task
@@ -2524,11 +2535,11 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 	var allStoreRunsForSharedEnergy []runstore.RunBundle
 	loadedFullStoreForSharedEnergy := false
 	ensureSharedEnergyPool := func() []runstore.RunBundle {
-		if taskFilter == "" {
-			return rawAllRuns
-		}
 		if scoring == scoringVersionV23 {
 			return scored.all
+		}
+		if taskFilter == "" {
+			return rawAllRuns
 		}
 		if !loadedFullStoreForSharedEnergy {
 			loadedFullStoreForSharedEnergy = true
@@ -2549,7 +2560,7 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 		if cached, ok := suiteEnergyCache[cacheKey]; ok {
 			return cached
 		}
-		res := resolveSuiteEnergyV22(s.opts.Store, suiteBatchCache, cfgKey, sid, ensureSharedEnergyPool())
+		res := resolveSuiteEnergyV22(s.opts.Store, suiteBatchCache, configKey, cfgKey, sid, ensureSharedEnergyPool())
 		suiteEnergyCache[cacheKey] = res
 		return res
 	}
@@ -2579,7 +2590,7 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 		sv := effectiveSuiteVersion(b.Meta.SuiteVersion)
 		sk := b.Meta.SystemKey()
 		if sv == tasks.SuiteVersionV2 {
-			sk = v22ConfigKey(b.Meta)
+			sk = configKey(b.Meta)
 		}
 		gk := sk + "\x00" + sv
 		agg, ok := bySys[gk]
@@ -3280,6 +3291,9 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 			r.ScoringVersion = scoringVersionV22 // relabelled with the requested version at the end
 			if scoring == scoringVersionV23 {
 				r.JudgePanel = currentSeason.Panel.ID
+				r.AttemptTally = scored.tallyOf(agg.key, func(task string) bool {
+					return tierFilter == "" || strings.ToLower(taskTiers[task]) == tierFilter
+				})
 			}
 			r.verifiedLocal = v2AllSelectedVerifiedLocal
 			r.HardwareGPU = selectedHardwareGPU
@@ -3393,7 +3407,7 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 		selectedRunIDs := make([]string, 0, len(activeScenes))
 		craftSourceSet := map[string]bool{}
 		judgeModelSet := map[string]bool{}
-		judgingPartial := false
+		judgingPartial, judgingError := false, false
 		rtSourceSet := map[string]bool{}
 		costBasisCounts := map[string]int{}
 		costSourceRawSet := map[string]bool{}
@@ -3571,6 +3585,7 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 					ss.JudgeValid = &judgeOK
 					ss.JudgePanel, ss.JudgeStatus = res.Judging.panel, res.Judging.status
 					judgingPartial = judgingPartial || res.Judging.status == "partial"
+					judgingError = judgingError || res.Judging.status == "error"
 					if pinVisible && sa.bestRun != nil {
 						ss.Corrections = scored.corrections.notes(sa.bestRun.Meta)
 					}
@@ -4066,6 +4081,8 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 			switch {
 			case passedCount == 0:
 				r.JudgeStatus = "none"
+			case judgingError:
+				r.JudgeStatus = "error"
 			case v22JudgeValidPassed == 0 && !judgingPartial:
 				r.JudgeStatus = "pending"
 			case v22JudgeValidPassed < len(activeScenes):
@@ -4152,6 +4169,9 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 			} else if v22CostDocumentedPassed < len(activeScenes) {
 				reasons = append(reasons, "unverified_cost_provenance")
 			}
+			if r.needsReview() {
+				reasons = append(reasons, "unclassified_failure")
+			}
 			r.ExclusionReasons = reasons
 			if len(reasons) == 0 {
 				r.Eligible = true
@@ -4229,7 +4249,7 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 	sort.Strings(boardJudgeModels)
 	crossJudgeHeterogeneous := len(boardJudgeModels) > 1 && scoring == scoringVersionV22
 	boardProvisional := crossJudgeHeterogeneous || exploratory
-	boardProvisionalReason := ""
+	boardProvisionalReason, needReview := "", false
 	if exploratory {
 		boardProvisionalReason = "Exploratory best-of-history attempt selection is active; official ranks use earliest pinned attempts."
 	} else if crossJudgeHeterogeneous {
@@ -4241,13 +4261,16 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 			if crossJudgeHeterogeneous || exploratory {
 				rows[i].Competitive = false
 			}
-			if rows[i].Provisional && !boardProvisional {
-				boardProvisional = true
-				if boardProvisionalReason == "" {
-					boardProvisionalReason = "Some configurations have pending evaluation, partial judging, or incomplete telemetry."
-				}
+			boardProvisional = boardProvisional || rows[i].Provisional
+			needReview = needReview || rows[i].needsReview()
+			onlyReview := rows[i].needsReview() && len(rows[i].ExclusionReasons) == 1 && rows[i].CostBasis != "provisional_proxy"
+			if rows[i].Provisional && !onlyReview && boardProvisionalReason == "" {
+				boardProvisionalReason = "Some configurations have pending evaluation, partial judging, or incomplete telemetry."
 			}
 		}
+	}
+	if needReview {
+		boardProvisionalReason = strings.TrimSpace(boardProvisionalReason + " A configuration with an unclassified failure is not ranked until someone classifies it.")
 	}
 	categories, paretoConfigs := computeV22OutlierCategoriesAndBadges(rows, scoreMode, crossJudgeHeterogeneous || exploratory, voteCutoffStr)
 
@@ -4540,7 +4563,11 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleRuns(w http.ResponseWriter, r *http.Request) {
 	taskFilter := strings.TrimSpace(r.URL.Query().Get("task"))
 	suiteFilter := strings.TrimSpace(r.URL.Query().Get("suite"))
-	runs, err := s.opts.Store.List(taskFilter)
+	list := s.opts.Store.List
+	if r.URL.Query().Get("failures") == "1" {
+		list = s.failureRecords
+	}
+	runs, err := list(taskFilter)
 	if err != nil {
 		code, msg := publicLoadError(r, err)
 		writeErr(w, code, msg)
@@ -4575,7 +4602,11 @@ func (s *Server) handleRunDetail(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "missing run id")
 		return
 	}
-	b, err := s.loadRun(id)
+	load := s.loadRun
+	if runstore.IsFailureID(id) {
+		load = s.loadFailure
+	}
+	b, err := load(id)
 	if err != nil {
 		code, msg := publicLoadError(r, err)
 		writeErr(w, code, msg)
@@ -4628,11 +4659,11 @@ func (s *Server) handleRunDetail(w http.ResponseWriter, r *http.Request) {
 					applyUnreconciledSharedEnergyV22(&res)
 				}
 			} else {
-				list := scored.all
+				list, configKey := scored.all, setupKeyOf(scoring)
 				if scoring != scoringVersionV23 {
 					list, _ = s.opts.Store.List("")
 				}
-				sres := resolveSuiteEnergyV22(s.opts.Store, scored.batches, v22ConfigKey(b.Meta), sid, list)
+				sres := resolveSuiteEnergyV22(s.opts.Store, scored.batches, configKey, configKey(b.Meta), sid, list)
 				if sres.NeedsRecon && !sres.Reconciled {
 					applyUnreconciledSharedEnergyV22(&res)
 				}
@@ -4777,6 +4808,9 @@ func (s *Server) handleRunDetail(w http.ResponseWriter, r *http.Request) {
 			out["judges"] = verdict.reports
 			scoreOut["energy_status"] = scored.corrections.energyStatus(stored, b.Meta)
 			scoreOut["usage"] = b.Meta.Usage
+			if category := failureCategory(b); category != "" {
+				scoreOut["failure_category"] = category
+			}
 			scoreOut["corrections"] = scored.corrections.notes(b.Meta)
 		}
 		writeJSON(w, http.StatusOK, out)
@@ -5561,6 +5595,10 @@ func (s *Server) handleArenaVote(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// submitMemory is how much of a submission is held in memory. Files beyond it go to the
+// temporary folder.
+var submitMemory int64 = 512 << 20
+
 func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeErr(w, http.StatusMethodNotAllowed, "POST required")
@@ -5577,7 +5615,11 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if err := r.ParseMultipartForm(512 << 20); err != nil {
+	if err := r.ParseMultipartForm(submitMemory); err != nil {
+		if pathErr := (*os.PathError)(nil); errors.As(err, &pathErr) {
+			writeStoreErr(w, r, "failed to store submission", err)
+			return
+		}
 		writeErr(w, http.StatusBadRequest, "invalid multipart form: "+err.Error())
 		return
 	}
@@ -5627,6 +5669,10 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 	// (zero orphan run directories).
 	if !isPublishableModel(rawMeta, meta) {
 		writeErr(w, http.StatusUnprocessableEntity, "submission rejected: model must name a specific model, not a placeholder")
+		return
+	}
+	if meta.Failure != nil {
+		s.submitFailure(w, r, meta)
 		return
 	}
 	if query.Has("eval") || (r.MultipartForm != nil && len(r.MultipartForm.File["eval"]) > 0) {
@@ -6214,7 +6260,7 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 	case "video":
 		target = filepath.Join(dir, "showcase.mp4")
 	case "screenshots", "offrail", "segments":
-		if name == "" || name == "." || name == ".." || len(name) > 255 || strings.ContainsFunc(name, unicode.IsControl) {
+		if name == "" || name == "." || name == ".." || name == string(filepath.Separator) || len(name) > 255 || strings.ContainsFunc(name, unicode.IsControl) {
 			writeErr(w, http.StatusBadRequest, "missing or invalid file name")
 			return
 		}

@@ -2,6 +2,7 @@ package server_test
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -115,6 +116,23 @@ func TestV23RejectedReadingTouchesOnlyElectricity(t *testing.T) {
 		if d := v23DetailOf(t, st, id); d.Score.CostBasis != want || (d.Score.Efficiency > 0) != (want == "billed") {
 			t.Errorf("%s cost: %+v, want basis %s", source, d.Score, want)
 		}
+	}
+}
+
+// A hybrid cost rests partly on energy, also when the reading itself was never stored.
+func TestV23WithdrawnEnergyWithoutReadingDowngradesHybrid(t *testing.T) {
+	st := seedV23Store(t)
+	id := v23RunID(v23Neutral, "r-wet-lot")
+	editMeta(t, st, id, func(m *runstore.RunMeta) {
+		m.Energy = nil
+		m.Usage.CostUSD, m.Usage.CostSource = 1.5, "hybrid"
+	})
+	if d := v23DetailOf(t, st, id); d.Score.CostBasis != "hybrid" || d.Score.Efficiency == 0 {
+		t.Fatalf("before the correction: %+v", d.Score)
+	}
+	writeCorrections(t, st, `{"run_id":"`+id+`","date":"2026-01-03","source":"s","reason":"r","energy":"not_measured"}`)
+	if d := v23DetailOf(t, st, id); d.Score.CostBasis != "partial" || d.Score.Efficiency != 0 || d.Score.EnergyStatus != "none" {
+		t.Errorf("withdrawn: %+v", d.Score)
 	}
 }
 
@@ -299,6 +317,42 @@ func TestV23TaskFilterKeepsOtherScenesOut(t *testing.T) {
 	all, one, want := total("scoring=v2.3"), total("scoring=v2.3&task=last-call"), total("scoring=v2.2&task=last-call")
 	if one != want || one == 0 || one >= all {
 		t.Errorf("%d runs of last-call and %d in all, want %d as in v2.2", one, all, want)
+	}
+}
+
+// A run whose stored ID names a private host is known to the public under a hashed one.
+func TestV23CorrectionByHashedPublicID(t *testing.T) {
+	st := seedV23Store(t)
+	b, err := st.Load(v23RunID(v23Neutral, "r-wet-lot"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.Meta.ID = "r-wet-lot/20260101-000000_custom_private-host-qwen4"
+	public := runstore.PublicRunID(b.Meta)
+	if public == b.Meta.ID || b.Meta.PublicID != "" {
+		t.Fatalf("%s has no hashed public ID", b.Meta.ID)
+	}
+	dir := filepath.Join(st.RunsDir(), filepath.FromSlash(b.Meta.ID))
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	b.Eval.RunID = b.Meta.ID
+	if err := errors.Join(st.SaveMeta(dir, b.Meta), st.SaveEval(dir, *b.Eval)); err != nil {
+		t.Fatal(err)
+	}
+	both := func(id string) string {
+		return `{"run_id":"` + id + `","date":"2026-01-03","source":"s","reason":"r","usage":{"total_tokens":9},"energy":"not_measured"}`
+	}
+	writeCorrections(t, st, both(public))
+	d := v23DetailOf(t, st, public)
+	if len(d.Score.Corrections) != 1 || fmt.Sprint(d.Score.Corrections[0].Fields) != "[usage energy]" || len(d.Unmatched) != 0 ||
+		d.Score.Usage.TotalTokens != 9 || d.Score.EnergyStatus != "not_measured" {
+		t.Errorf("one record for both fields: %+v, unmatched %v", d.Score, d.Unmatched)
+	}
+	writeCorrections(t, st, both(public), both(b.Meta.ID))
+	code, body := v23Get(t, st, false, "/api/v1/runs/"+public+"?scoring=v2.3")
+	if code != http.StatusInternalServerError || !strings.Contains(string(body), "line 2: line 1 already") || strings.Contains(string(body), "private-host") {
+		t.Errorf("two records for one run = %d: %s", code, body)
 	}
 }
 
