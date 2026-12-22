@@ -87,7 +87,7 @@ realism-bench view
 
 # Submit evaluated run + media to Realism Mark server (host-neutral public metadata)
 realism-bench login --user <handle> --cloud https://realism.automagik.si
-realism-bench submit <run-id>
+realism-bench submit <run-id>  # also uploads a small web copy for the run page (docs/rfc-web-video-copies.md)
 
 # Host the public/private Realism Mark server (exact same binary & embedded React UI)
 realism-bench serve --addr 0.0.0.0:8080 --token "$REALISM_BENCH_SUBMIT_TOKEN"

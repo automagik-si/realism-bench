@@ -1344,7 +1344,7 @@ func computeV22OutlierCategoriesAndBadges(
 			continue
 		}
 		rows[i].BadgeScope = v22BadgeScopeAllConfigs
-		if !rows[i].MixedModels {
+		if !rows[i].MixedModels && !rows[i].needsReview() { // both never in v2.2
 			v2Idx = append(v2Idx, i)
 		}
 	}

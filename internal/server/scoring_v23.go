@@ -20,12 +20,11 @@ import (
 	"github.com/automagik-si/realism-bench/v2/internal/tasks"
 )
 
-const (
-	scoringVersionV23 = "v2.3"
-	// defaultScoringVersion is what every endpoint answers without ?scoring=. Changing it to
-	// v2.3 is the switch described in docs/rfc-v2.3-scoring-evidence.md.
-	defaultScoringVersion = scoringVersionV22
-)
+const scoringVersionV23 = "v2.3"
+
+// defaultScoringVersion is what every endpoint answers without ?scoring=. Changing it to v2.3 is
+// the switch described in docs/rfc-v2.3-scoring-evidence.md. Only tests assign it.
+var defaultScoringVersion = scoringVersionV22
 
 // isSuite2Scoring reports whether version names a Suite 2.0 score, whose JSON has the v2.2 shape.
 func isSuite2Scoring(version string) bool {

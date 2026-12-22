@@ -1276,6 +1276,15 @@ func validateDirComponent(name string) error {
 }
 
 func (s *Store) NewRunDir(taskID, harnessID, model string) (string, string, error) {
+	return s.newRunDir(taskID, harnessID, model, "workspace", "screenshots", "offrail", "segments")
+}
+
+// NewRecordDir is NewRunDir for a run that is metadata only: it creates no media folders.
+func (s *Store) NewRecordDir(taskID, harnessID, model string) (string, string, error) {
+	return s.newRunDir(taskID, harnessID, model)
+}
+
+func (s *Store) newRunDir(taskID, harnessID, model string, subdirs ...string) (string, string, error) {
 	if !ValidTaskName(taskID) {
 		return "", "", fmt.Errorf("invalid task ID %q", taskID)
 	}
@@ -1326,7 +1335,7 @@ func (s *Store) NewRunDir(taskID, harnessID, model string) (string, string, erro
 		slug = fmt.Sprintf("%s-%d", baseSlug, i)
 	}
 	defer runHandle.Close()
-	for _, sub := range []string{"workspace", "screenshots", "offrail", "segments"} {
+	for _, sub := range subdirs {
 		if err := runHandle.mkdirChild(sub, 0o755); err != nil {
 			return "", "", err
 		}

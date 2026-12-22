@@ -22,26 +22,45 @@ func (s *Server) submitFailure(w http.ResponseWriter, r *http.Request, meta runs
 		return
 	}
 	f := *meta.Failure
-	if !runstore.ValidFailureCategory(f.Category) || strings.TrimSpace(f.Reason) == "" || meta.StartedAt.IsZero() {
-		refuse("it needs a known category, a reason and started_at")
+	f.Reason = sanitizeFailureText(f.Reason)
+	if effectiveSuiteVersion(meta.SuiteVersion) != tasks.SuiteVersionV2 || !runstore.ValidFailureCategory(f.Category) || f.Reason == "" || meta.StartedAt.IsZero() {
+		refuse("it needs suite_version 2.0, a known category, a reason and started_at")
 		return
 	}
-	f.Reason, f.ReceivedAt = sanitizeFailureText(f.Reason), time.Now().UTC()
 	meta.Failure = &f
-	store := s.opts.Store.Failures()
-	err := os.MkdirAll(store.Root, 0o755)
-	if err == nil {
-		var dir string
-		// The prefix keeps the ID apart from every run's, which lives in another folder.
-		if meta.ID, dir, err = store.NewRunDir(meta.Task, "failed-"+meta.Harness, meta.Model); err == nil {
-			err = store.SaveMeta(dir, meta)
-		}
-	}
-	if err != nil {
+	var err error
+	if meta.ID, err = s.storeFailure(meta); err != nil {
 		writeStoreErr(w, r, "failed to store submission", err)
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{"ok": true, "run_id": meta.ID, "url": "/runs/" + meta.ID})
+}
+
+// storeFailure returns the ID of the attempt's record. An attempt that is sent again keeps the
+// record it has: the same scene and setup, started at the same time.
+func (s *Server) storeFailure(meta runstore.RunMeta) (string, error) {
+	s.failureMu.Lock()
+	defer s.failureMu.Unlock()
+	stored, err := s.failureRecords(meta.Task)
+	if err != nil {
+		return "", err
+	}
+	for _, b := range stored {
+		if b.Meta.StartedAt.Equal(meta.StartedAt) && v22ConfigKey(b.Meta) == v22ConfigKey(meta) {
+			return b.Meta.ID, nil
+		}
+	}
+	store := s.opts.Store.Failures()
+	if err := os.MkdirAll(store.Root, 0o755); err != nil {
+		return "", err
+	}
+	// The prefix keeps the ID apart from every run's, which lives in another folder.
+	id, dir, err := store.NewRecordDir(meta.Task, "failed-"+meta.Harness, meta.Model)
+	if err != nil {
+		return "", err
+	}
+	meta.ID, meta.Failure.ReceivedAt = id, time.Now().UTC()
+	return id, store.SaveMeta(dir, meta)
 }
 
 // isPublishedFailure reports whether a run is a record that submitFailure stored.
@@ -49,13 +68,13 @@ func isPublishedFailure(meta runstore.RunMeta) bool {
 	return meta.Failure != nil && !meta.Failure.ReceivedAt.IsZero()
 }
 
-// failureRecords lists the published failures, each with the failed evaluation that pages and
-// scores read.
+// failureRecords lists the published failures of Suite 2.0, each with the failed evaluation that
+// pages and scores read. Nothing reads any other record.
 func (s *Server) failureRecords(taskFilter string) ([]runstore.RunBundle, error) {
 	list, err := s.opts.Store.Failures().List(taskFilter)
 	var out []runstore.RunBundle
 	for _, b := range list {
-		if !isPublishedFailure(b.Meta) {
+		if !isPublishedFailure(b.Meta) || effectiveSuiteVersion(b.Meta.SuiteVersion) != tasks.SuiteVersionV2 {
 			continue
 		}
 		b.Eval = &runstore.EvalReport{
@@ -79,6 +98,9 @@ func (s *Server) loadFailure(id string) (runstore.RunBundle, bool, error) {
 	return runstore.RunBundle{}, false, err
 }
 
+// sceneOfSetup is one scene of one exact setup.
+type sceneOfSetup struct{ setup, task string }
+
 // AttemptTally counts the attempts of one exact setup.
 type AttemptTally struct {
 	Passed         int `json:"attempts_passed"`
@@ -86,14 +108,40 @@ type AttemptTally struct {
 	Infrastructure int `json:"infrastructure_failures"`
 	Unclassified   int `json:"unclassified_failures"`
 
-	undecided bool // an unclassified failure of this season
+	undecided bool // an unclassified failure may be the first attempt of a scene
 }
 
 // needsReview reports whether a person must still classify a failure that may pin a scene.
 func (t *AttemptTally) needsReview() bool { return t != nil && t.undecided }
 
+// tallyOf adds up the scenes of a setup that shows accepts.
+func (sc scoredStore) tallyOf(setup string, shows func(task string) bool) *AttemptTally {
+	var sum AttemptTally
+	for scene, t := range sc.attempts {
+		if scene.setup == setup && shows(scene.task) {
+			sum.Passed += t.Passed
+			sum.Attempts += t.Attempts
+			sum.Infrastructure += t.Infrastructure
+			sum.Unclassified += t.Unclassified
+			sum.undecided = sum.undecided || t.undecided
+		}
+	}
+	return &sum
+}
+
 func hasPassed(b runstore.RunBundle) bool {
 	return b.Eval != nil && b.Eval.Passed && !b.Eval.StarterUnmodified
+}
+
+// failureCategory is empty for a run that passed.
+func failureCategory(b runstore.RunBundle) string {
+	switch {
+	case hasPassed(b):
+		return ""
+	case b.Meta.Failure == nil || !runstore.ValidFailureCategory(b.Meta.Failure.Category):
+		return runstore.FailureUnclassified
+	}
+	return b.Meta.Failure.Category
 }
 
 // includes reports whether a run belongs to the season. The start time is the submitter's claim,
@@ -105,51 +153,73 @@ func (sn season) includes(m runstore.RunMeta) bool {
 	return !isPublishedFailure(m) || !m.Failure.ReceivedAt.Before(*sn.OpensAt)
 }
 
-// settleFailures counts the attempts of every setup and drops the failures that must not pin
-// their scene. What stays is pinned by the unchanged v2.2 rule: the earliest start wins.
-func settleFailures(runs []runstore.RunBundle) (scored []runstore.RunBundle, attempts map[string]*AttemptTally) {
-	attempts = map[string]*AttemptTally{}
-	passed := map[string]bool{}
-	for _, b := range runs {
-		if effectiveSuiteVersion(b.Meta.SuiteVersion) != tasks.SuiteVersionV2 {
-			continue
-		}
-		key := v22ConfigKey(b.Meta)
-		if attempts[key] == nil {
-			attempts[key] = &AttemptTally{}
-		}
-		if hasPassed(b) {
-			attempts[key].Passed++
-			attempts[key].Attempts++
-			passed[key+"\x00"+b.Meta.Task] = true
-		}
+// mayPin reports whether a failure of this run can take its scene: a run of the season, on a
+// scene of the suite, with an exact setup. A local setup is only exact with its recipe. An API
+// model has none.
+func mayPin(m runstore.RunMeta) bool {
+	return currentSeason.includes(m) && isCanonicalSceneID(m.Task) && (m.Recipe != nil || !m.EffectiveIsLocal())
+}
+
+// settleAttempts counts the attempts of every scene and returns the runs that count for scores.
+// Of the failures, only one that came first does. The unchanged v2.2 rule then pins the earliest
+// run that is left.
+func (s *Server) settleAttempts(runs []runstore.RunBundle) ([]runstore.RunBundle, map[sceneOfSetup]*AttemptTally) {
+	attempts := map[sceneOfSetup]*AttemptTally{}
+	first := map[sceneOfSetup]time.Time{} // start of the earliest attempt that counts
+	sceneOf := func(m runstore.RunMeta) sceneOfSetup { return sceneOfSetup{v22ConfigKey(m), m.Task} }
+	// Runs of other suites, and runs that this server hides, keep the v2.2 rules: no failure rule
+	// applies to them, and no count shows them.
+	asV22 := func(b runstore.RunBundle) bool {
+		return effectiveSuiteVersion(b.Meta.SuiteVersion) != tasks.SuiteVersionV2 || !s.isRunVisible(b)
 	}
 	for _, b := range runs {
-		if effectiveSuiteVersion(b.Meta.SuiteVersion) != tasks.SuiteVersionV2 || hasPassed(b) {
+		scene, category := sceneOf(b.Meta), failureCategory(b)
+		if !asV22(b) {
+			t := attempts[scene]
+			if t == nil {
+				t = &AttemptTally{}
+				attempts[scene] = t
+			}
+			switch category {
+			case "":
+				t.Passed++
+			case runstore.FailureInfrastructure:
+				t.Infrastructure++
+				continue
+			case runstore.FailureUnclassified:
+				t.Unclassified++
+			}
+			t.Attempts++
+			if category != "" && (category == runstore.FailureUnclassified || !mayPin(b.Meta)) {
+				continue
+			}
+		}
+		if at := b.Meta.StartedAt; !at.IsZero() && (first[scene].IsZero() || at.Before(first[scene])) {
+			first[scene] = at
+		}
+	}
+	var scored []runstore.RunBundle
+	for _, b := range runs {
+		scene, category := sceneOf(b.Meta), failureCategory(b)
+		if category == "" || asV22(b) {
 			scored = append(scored, b)
 			continue
 		}
-		key, category := v22ConfigKey(b.Meta), runstore.FailureUnclassified
-		if b.Meta.Failure != nil {
-			category = b.Meta.Failure.Category
-		}
-		tally, inSeason := attempts[key], currentSeason.includes(b.Meta)
-		switch category {
-		case runstore.FailureInfrastructure:
-			tally.Infrastructure++
+		if category == runstore.FailureInfrastructure {
 			continue
-		case runstore.FailureUnclassified:
-			tally.Unclassified++
-			tally.undecided = tally.undecided || inSeason
 		}
-		tally.Attempts++
-		// A local setup is only exact with its recipe; an API model has none.
-		exact := b.Meta.Recipe != nil || !b.Meta.EffectiveIsLocal()
-		pins := inSeason && exact && category != runstore.FailureUnclassified
+		start, t := first[scene], attempts[scene]
+		pins := mayPin(b.Meta) && (start.IsZero() || !b.Meta.StartedAt.After(start))
+		if category == runstore.FailureUnclassified {
+			t.undecided, pins = t.undecided || pins, false
+		}
+		if pins {
+			// Of two attempts that started together the failure is first. v2.2 would compare IDs.
+			b.Meta.StartedAt = b.Meta.StartedAt.Add(-time.Nanosecond)
+		}
 		// The operator still sees a scene of their own store that has only failed. It scores 0
 		// either way.
-		onlyFailed := !isPublishedFailure(b.Meta) && !passed[key+"\x00"+b.Meta.Task]
-		if pins || onlyFailed {
+		if pins || (t.Passed == 0 && !isPublishedFailure(b.Meta)) {
 			scored = append(scored, b)
 		}
 	}
