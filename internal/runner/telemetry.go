@@ -46,7 +46,7 @@ const (
 var (
 	cgnatPrefix             = netip.MustParsePrefix("100.64.0.0/10")
 	unresolvedEnvVarPattern = regexp.MustCompile(`\$(?:(\w+)|\{([^}]+)\})`)
-	whatwgIDNAProfile = idna.New(
+	whatwgIDNAProfile       = idna.New(
 		idna.MapForLookup(),
 		idna.Transitional(false),
 		idna.StrictDomainName(false),
@@ -67,14 +67,14 @@ type TelemetryOpts struct {
 	WorkerModel       string
 	VerifierModel     string
 	WorkDir           string
-	QwenRuntimeDir  string
-	QwenRuntimeDirs []string
-	IsLocalOverride bool
-	ManualCostUSD   float64
-	PowerCmd        string
-	ManualWatts     float64
-	KWhRateUSD      float64
-	VLLMMetricsURL  string
+	QwenRuntimeDir    string
+	QwenRuntimeDirs   []string
+	IsLocalOverride   bool
+	ManualCostUSD     float64
+	PowerCmd          string
+	ManualWatts       float64
+	KWhRateUSD        float64
+	VLLMMetricsURL    string
 	// HardwareGPUs names the hardware doing the inference (the recipe's hardware_gpus). Automatic
 	// energy sampling needs it: without a name no sensor is known to belong to the run.
 	HardwareGPUs string

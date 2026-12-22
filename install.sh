@@ -117,7 +117,7 @@ BIN_PATH="$SRC_DIR/bin/realism-bench"
 if [ "$SKIP_BUILD" -eq 0 ] || [ ! -x "$BIN_PATH" ]; then
   GO_BIN="$(find_go || true)"
   if [ -z "$GO_BIN" ]; then
-    echo "error: Go toolchain not found on PATH (install Go 1.24+ or use 'npx realism-bench')." >&2
+    echo "error: Go toolchain not found on PATH (install Go 1.26.9+ or use 'npx realism-bench')." >&2
     exit 1
   fi
   if [ "$SKIP_WEB" -eq 0 ] && [ -d "$SRC_DIR/web" ] && [ ! -f "$SRC_DIR/web/dist/index.html" ]; then

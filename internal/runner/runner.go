@@ -70,33 +70,33 @@ type SuiteChildTelemetry struct {
 }
 
 type RunRequest struct {
-	Task             tasks.Task
-	User             string
-	Harness          string
-	Profile          string
-	Model             string
-	OrchestratorModel string
-	WorkerModel       string
-	VerifierModel     string
-	Effort            string
-	Yolo             bool
-	Headless         bool
-	CustomCmd        string
-	DisableHUD       bool
-	IsLocal          bool
-	ManualCostUSD    float64
-	PowerCmd         string
-	ManualWatts      float64
-	KWhRateUSD       float64
-	VLLMMetricsURL   string
-	SuiteID          string
-	SuiteConcurrency int
+	Task                 tasks.Task
+	User                 string
+	Harness              string
+	Profile              string
+	Model                string
+	OrchestratorModel    string
+	WorkerModel          string
+	VerifierModel        string
+	Effort               string
+	Yolo                 bool
+	Headless             bool
+	CustomCmd            string
+	DisableHUD           bool
+	IsLocal              bool
+	ManualCostUSD        float64
+	PowerCmd             string
+	ManualWatts          float64
+	KWhRateUSD           float64
+	VLLMMetricsURL       string
+	SuiteID              string
+	SuiteConcurrency     int
 	SkipPower            bool
 	SkipMetrics          bool
 	SuiteMetricsSourceID string               // optional opaque SHA-256 suite metrics source ID from parent orchestrator
 	SuiteMetricsURL      string               // optional legacy raw suite metrics URL (converted to opaque source ID)
 	SuiteTelemetry       *SuiteChildTelemetry // optional local-only coordination output for parallel suite parent
-	Recipe           *runstore.RecipeInfo
+	Recipe               *runstore.RecipeInfo
 }
 
 // runAgent launches the agent inside the HUD; tests replace it to simulate a failing HUD.
@@ -177,21 +177,21 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 	}()
 
 	telOpts := TelemetryOpts{
-		Harness:         req.Harness,
-		Profile:         req.Profile,
-		Model:           modelLabel,
+		Harness:           req.Harness,
+		Profile:           req.Profile,
+		Model:             modelLabel,
 		RawModel:          strings.TrimSpace(req.Model),
 		RawModelSet:       true,
 		OrchestratorModel: strings.TrimSpace(req.OrchestratorModel),
 		WorkerModel:       strings.TrimSpace(req.WorkerModel),
 		VerifierModel:     strings.TrimSpace(req.VerifierModel),
 		WorkDir:           workDir,
-		IsLocalOverride: req.IsLocal,
-		ManualCostUSD:   req.ManualCostUSD,
-		PowerCmd:        req.PowerCmd,
-		ManualWatts:     req.ManualWatts,
-		KWhRateUSD:      req.KWhRateUSD,
-		VLLMMetricsURL:  req.VLLMMetricsURL,
+		IsLocalOverride:   req.IsLocal,
+		ManualCostUSD:     req.ManualCostUSD,
+		PowerCmd:          req.PowerCmd,
+		ManualWatts:       req.ManualWatts,
+		KWhRateUSD:        req.KWhRateUSD,
+		VLLMMetricsURL:    req.VLLMMetricsURL,
 	}
 	modelHintLocal := runstore.ModelHintsLocal(modelLabel) || (req.Recipe != nil && runstore.ModelHintsLocal(req.Recipe.Model))
 	hLower := strings.ToLower(strings.TrimSpace(req.Harness))

@@ -1,0 +1,187 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [dev]
+
+permissions:
+  contents: read
+
+# A new push supersedes the running check of the same pull request. Every push to dev runs in full.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  NODE_VERSION: "22"
+
+jobs:
+  go-static:
+    name: go fmt, tidy, vet, build
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: gofmt
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [[ -n "$unformatted" ]]; then
+            echo "::error::Run gofmt -w on these files:"
+            echo "$unformatted"
+            exit 1
+          fi
+      - run: go mod tidy -diff
+      - run: go vet ./...
+      - run: go build ./...
+
+  shards:
+    name: list test shards
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    outputs:
+      shards: ${{ steps.list.outputs.shards }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: list
+        run: |
+          shards="$(scripts/ci-go-test.sh --shards)"
+          echo "shards=$shards" | tee -a "$GITHUB_OUTPUT"
+
+  go-test:
+    name: go test -race (${{ matrix.shard }})
+    needs: shards
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.shards.outputs.shards) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      # The eval tests skip themselves without Chrome and quietly drop the video checks without ffmpeg.
+      # Chrome renders WebGL through Vulkan; with no GPU here, Mesa provides a software Vulkan device.
+      - name: Provide Chrome, ffmpeg and software Vulkan
+        if: matrix.shard == 'internal/eval'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends ffmpeg mesa-vulkan-drivers
+          google-chrome --version
+          ffmpeg -version | head -1
+      # The runner tests mount a system gitattributes file inside an unprivileged bubblewrap sandbox.
+      - name: Provide bubblewrap
+        if: matrix.shard == 'internal/runner'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          bwrap --bind / / --dev /dev --proc /proc true
+      - name: go test -race
+        run: scripts/ci-go-test.sh "${{ matrix.shard }}"
+      - name: Find a name for the log
+        if: always()
+        id: log
+        run: echo "name=go-test-$(basename "${{ matrix.shard }}")" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: ${{ steps.log.outputs.name }}
+          path: go-test.json
+          retention-days: 7
+
+  web:
+    name: web test, typecheck, build
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - run: npm ci
+      - run: npm test
+      - run: npm run typecheck
+      - run: npm run build
+      # web/dist is committed and embedded in the binary, so it must match its source.
+      - name: Committed web/dist matches a fresh build
+        run: |
+          changes="$(git status --porcelain -- dist)"
+          if [[ -n "$changes" ]]; then
+            echo "::error::web/dist is stale. Run 'npm ci && npm run build' in web/ and commit the result."
+            echo "$changes"
+            exit 1
+          fi
+
+  package:
+    name: npm packaging smoke test
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - run: scripts/build-npm.sh --pack
+      - name: Install the tarballs and run the CLI
+        run: |
+          version="$(node -p "require('./npm/realism-bench/package.json').version")"
+          tarballs="$PWD/dist/npm/tarballs"
+          [[ "$(ls "$tarballs"/*.tgz | wc -l)" -eq 5 ]]
+          repo="$PWD"
+          mkdir "$RUNNER_TEMP/smoke"
+          cd "$RUNNER_TEMP/smoke"
+          echo '{"private": true}' > package.json
+          # Both tarballs are named here, so nothing comes from the published packages.
+          npm install --omit=optional --ignore-scripts --no-audit --no-fund \
+            "$tarballs/realism-bench-linux-x64-$version.tgz" "$tarballs/realism-bench-$version.tgz"
+          reported="$(npx --no-install realism-bench --version)"
+          echo "$reported"
+          [[ "$reported" == "realism-bench $version "* ]]
+          npx --no-install realism-bench list
+          # build-npm.sh leaves tasks/viewer out of the package on purpose.
+          diff <(cd "$repo/tasks" && ls -d -- */task.json | grep -vx viewer/task.json) \
+            <(cd node_modules/realism-bench/tasks && ls -d -- */task.json)
+
+  # The one check to require: it passes only when every job above succeeded.
+  ci:
+    name: ci
+    if: always()
+    needs: [go-static, shards, go-test, web, package]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
+      - name: Every job succeeded
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<<"$NEEDS"
+          jq -e 'length > 0 and all(.[]; .result == "success")' <<<"$NEEDS" >/dev/null

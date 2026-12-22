@@ -114,11 +114,11 @@ func TestCopyDiskTreeRejectsFIFOAndSymlinkNonBlocking(t *testing.T) {
 		src := t.TempDir()
 		dst := filepath.Join(t.TempDir(), "ws")
 		for rel, body := range map[string]string{
-			"index.html":          "<h1>ok</h1>\n",
-			"sub/app.js":          "console.log(1)\n",
-			"node_modules/a.js":   "skip\n",
-			"dist/bundle.js":      "skip\n",
-			".git/config":         "skip\n",
+			"index.html":        "<h1>ok</h1>\n",
+			"sub/app.js":        "console.log(1)\n",
+			"node_modules/a.js": "skip\n",
+			"dist/bundle.js":    "skip\n",
+			".git/config":       "skip\n",
 		} {
 			p := filepath.Join(src, rel)
 			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {

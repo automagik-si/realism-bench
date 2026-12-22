@@ -212,38 +212,38 @@ func cmdCheck(ctx context.Context, args []string) error {
 func cmdRun(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
 	var (
-		harnessID   = fs.String("harness", "", "agent harness (agy, claude, codex, qwen, omp, dsh, custom, manual)")
-		profile     = fs.String("profile", "", "optional harness profile (e.g. omp --profile custom)")
+		harnessID     = fs.String("harness", "", "agent harness (agy, claude, codex, qwen, omp, dsh, custom, manual)")
+		profile       = fs.String("profile", "", "optional harness profile (e.g. omp --profile custom)")
 		model         = fs.String("model", "", "model identifier")
 		workerModel   = fs.String("worker-model", "", "optional worker model identifier for multi-model orchestration")
 		verifierModel = fs.String("verifier-model", "", "optional verifier model identifier for multi-model orchestration")
 		effort        = fs.String("effort", "", "reasoning effort (e.g. high, xhigh)")
-		userHandle  = fs.String("user", "", "user handle for leaderboard attribution")
-		customCmd   = fs.String("cmd", "", "custom command template ({prompt} or {prompt_file})")
-		suiteFlag   = fs.String("suite", tasks.DefaultSuiteVersion, "benchmark suite version: 1.0 (baseline) or 2.0 (parallel swarm)")
-		allScenes   = fs.Bool("all", false, "run all 5 Realism-Bench scenes in parallel")
-		parallel    = fs.Bool("parallel", false, "with --all, run all scenes concurrently as headless managed workers (no tmux/GUI required)")
-		concurrency = fs.Int("concurrency", 5, "max concurrent scene workers in --parallel mode")
-		sequential  = fs.Bool("sequential", false, "with --all, run sequentially in current terminal instead of parallel")
-		spawner     = fs.String("spawner", "auto", "parallel pane spawner: auto|headless|tmux|wezterm|kitty|iterm|terminal|ghostty")
-		headless    = fs.Bool("headless", false, "run coding agent non-interactively (-p / exec / headless) and auto-exit when finished")
-		suiteID     = fs.String("suite-id", "", "optional shared suite batch ID (auto-assigned for parallel suites)")
-		suiteConc   = fs.Int("suite-concurrency", 0, "concurrent scene count in suite batch (internal)")
-		runsCount   = fs.Int("runs", 1, "number of independent trials to execute")
-		yolo        = fs.Bool("yolo", true, "run coding agent with loose/auto-approve permissions inside the isolated workspace (--yolo=false to prompt)")
-		noHUD       = fs.Bool("no-hud", false, "disable live PTY status bar")
-		noEval      = fs.Bool("no-eval", false, "skip automatic post-run evaluation")
-		videoSec    = fs.Int("video-seconds", 0, "override showcase video capture duration (seconds)")
-		autoSubmit  = fs.Bool("submit", false, "force cloud submission after eval (automatic by default when cloud_token is configured)")
-		noSubmit    = fs.Bool("no-submit", false, "disable automatic cloud submission after eval")
-		isLocal     = fs.Bool("local", false, "mark this model as locally hosted (energy is sampled automatically only if the recipe names NVIDIA cards found on this machine; otherwise use --power-cmd or --watts)")
-		costUSD     = fs.Float64("cost-usd", 0, "explicit run cost in USD (overrides automatic harness/pricing detection)")
-		powerCmd    = fs.String("power-cmd", "", "shell command returning live watts draw (e.g. remote nvidia-smi) for local energy integration")
-		manualWatts = fs.Float64("watts", 0, "measured average rig power draw in watts (for local energy Wh integration)")
-		kwhRate     = fs.Float64("kwh-rate", runner.DefaultKWhRateUSD, "electricity rate in USD/kWh for local energy cost estimate")
-		metricsURL  = fs.String("metrics-url", "", "optional Prometheus /metrics URL for local token tracking (vLLM, SGLang, llama.cpp)")
-		vllmMetrics = fs.String("vllm-metrics", "", "alias for --metrics-url")
-		recipeSpec  = fs.String("recipe", "", "optional inference recipe ID, JSON path, or URL (resolves against Alexandria recipes.json catalog)")
+		userHandle    = fs.String("user", "", "user handle for leaderboard attribution")
+		customCmd     = fs.String("cmd", "", "custom command template ({prompt} or {prompt_file})")
+		suiteFlag     = fs.String("suite", tasks.DefaultSuiteVersion, "benchmark suite version: 1.0 (baseline) or 2.0 (parallel swarm)")
+		allScenes     = fs.Bool("all", false, "run all 5 Realism-Bench scenes in parallel")
+		parallel      = fs.Bool("parallel", false, "with --all, run all scenes concurrently as headless managed workers (no tmux/GUI required)")
+		concurrency   = fs.Int("concurrency", 5, "max concurrent scene workers in --parallel mode")
+		sequential    = fs.Bool("sequential", false, "with --all, run sequentially in current terminal instead of parallel")
+		spawner       = fs.String("spawner", "auto", "parallel pane spawner: auto|headless|tmux|wezterm|kitty|iterm|terminal|ghostty")
+		headless      = fs.Bool("headless", false, "run coding agent non-interactively (-p / exec / headless) and auto-exit when finished")
+		suiteID       = fs.String("suite-id", "", "optional shared suite batch ID (auto-assigned for parallel suites)")
+		suiteConc     = fs.Int("suite-concurrency", 0, "concurrent scene count in suite batch (internal)")
+		runsCount     = fs.Int("runs", 1, "number of independent trials to execute")
+		yolo          = fs.Bool("yolo", true, "run coding agent with loose/auto-approve permissions inside the isolated workspace (--yolo=false to prompt)")
+		noHUD         = fs.Bool("no-hud", false, "disable live PTY status bar")
+		noEval        = fs.Bool("no-eval", false, "skip automatic post-run evaluation")
+		videoSec      = fs.Int("video-seconds", 0, "override showcase video capture duration (seconds)")
+		autoSubmit    = fs.Bool("submit", false, "force cloud submission after eval (automatic by default when cloud_token is configured)")
+		noSubmit      = fs.Bool("no-submit", false, "disable automatic cloud submission after eval")
+		isLocal       = fs.Bool("local", false, "mark this model as locally hosted (energy is sampled automatically only if the recipe names NVIDIA cards found on this machine; otherwise use --power-cmd or --watts)")
+		costUSD       = fs.Float64("cost-usd", 0, "explicit run cost in USD (overrides automatic harness/pricing detection)")
+		powerCmd      = fs.String("power-cmd", "", "shell command returning live watts draw (e.g. remote nvidia-smi) for local energy integration")
+		manualWatts   = fs.Float64("watts", 0, "measured average rig power draw in watts (for local energy Wh integration)")
+		kwhRate       = fs.Float64("kwh-rate", runner.DefaultKWhRateUSD, "electricity rate in USD/kWh for local energy cost estimate")
+		metricsURL    = fs.String("metrics-url", "", "optional Prometheus /metrics URL for local token tracking (vLLM, SGLang, llama.cpp)")
+		vllmMetrics   = fs.String("vllm-metrics", "", "alias for --metrics-url")
+		recipeSpec    = fs.String("recipe", "", "optional inference recipe ID, JSON path, or URL (resolves against Alexandria recipes.json catalog)")
 	)
 	posArgs, flagArgs := splitPositionalAndFlags(fs, args)
 	if err := fs.Parse(flagArgs); err != nil {
@@ -320,32 +320,32 @@ func cmdRun(ctx context.Context, args []string) error {
 				sceneIDs = append(sceneIDs, t.ID)
 			}
 			paneOpts := SuitePaneOpts{
-				SuiteVersion: suiteVer,
-				SuiteID:      strings.TrimSpace(*suiteID),
-				Concurrency:  *concurrency,
-				Harness:      h,
-				Profile:      strings.TrimSpace(*profile),
+				SuiteVersion:  suiteVer,
+				SuiteID:       strings.TrimSpace(*suiteID),
+				Concurrency:   *concurrency,
+				Harness:       h,
+				Profile:       strings.TrimSpace(*profile),
 				Model:         strings.TrimSpace(*model),
 				WorkerModel:   strings.TrimSpace(*workerModel),
 				VerifierModel: strings.TrimSpace(*verifierModel),
 				Effort:        strings.TrimSpace(*effort),
-				User:         u,
-				CustomCmd:    *customCmd,
-				Yolo:         *yolo,
-				Headless:     *headless || *parallel,
-				DisableHUD:   *noHUD,
-				NoEval:       *noEval,
-				NoSubmit:     *noSubmit,
-				ForceSub:     *autoSubmit,
-				VideoSec:     *videoSec,
-				Spawner:      *spawner,
-				IsLocal:      *isLocal,
-				CostUSD:      *costUSD,
-				PowerCmd:     strings.TrimSpace(*powerCmd),
-				Watts:        *manualWatts,
-				KWhRate:      *kwhRate,
-				VLLMMetrics:  effMetricsURL,
-				Recipe:       strings.TrimSpace(*recipeSpec),
+				User:          u,
+				CustomCmd:     *customCmd,
+				Yolo:          *yolo,
+				Headless:      *headless || *parallel,
+				DisableHUD:    *noHUD,
+				NoEval:        *noEval,
+				NoSubmit:      *noSubmit,
+				ForceSub:      *autoSubmit,
+				VideoSec:      *videoSec,
+				Spawner:       *spawner,
+				IsLocal:       *isLocal,
+				CostUSD:       *costUSD,
+				PowerCmd:      strings.TrimSpace(*powerCmd),
+				Watts:         *manualWatts,
+				KWhRate:       *kwhRate,
+				VLLMMetrics:   effMetricsURL,
+				Recipe:        strings.TrimSpace(*recipeSpec),
 			}
 			if resolvedRecipe != nil {
 				paneOpts.RecipeGPUs = resolvedRecipe.HardwareGPUs
@@ -396,32 +396,32 @@ func cmdRun(ctx context.Context, args []string) error {
 			}
 			var suiteTelemetry runner.SuiteChildTelemetry
 			bundle, err := runner.Execute(ctx, store, runner.RunRequest{
-				Task:             task,
-				User:             u,
-				Harness:          h,
-				Profile:          strings.TrimSpace(*profile),
-				Model:            strings.TrimSpace(*model),
-				WorkerModel:      strings.TrimSpace(*workerModel),
-				VerifierModel:    strings.TrimSpace(*verifierModel),
-				Effort:           strings.TrimSpace(*effort),
-				Yolo:             *yolo,
-				Headless:         *headless,
-				CustomCmd:        *customCmd,
-				DisableHUD:       *noHUD,
-				IsLocal:          *isLocal,
-				ManualCostUSD:    *costUSD,
-				PowerCmd:         strings.TrimSpace(*powerCmd),
-				ManualWatts:      *manualWatts,
-				KWhRateUSD:       *kwhRate,
-				VLLMMetricsURL:   effMetricsURL,
-				SuiteID:          strings.TrimSpace(*suiteID),
-				SuiteConcurrency: *suiteConc,
+				Task:                 task,
+				User:                 u,
+				Harness:              h,
+				Profile:              strings.TrimSpace(*profile),
+				Model:                strings.TrimSpace(*model),
+				WorkerModel:          strings.TrimSpace(*workerModel),
+				VerifierModel:        strings.TrimSpace(*verifierModel),
+				Effort:               strings.TrimSpace(*effort),
+				Yolo:                 *yolo,
+				Headless:             *headless,
+				CustomCmd:            *customCmd,
+				DisableHUD:           *noHUD,
+				IsLocal:              *isLocal,
+				ManualCostUSD:        *costUSD,
+				PowerCmd:             strings.TrimSpace(*powerCmd),
+				ManualWatts:          *manualWatts,
+				KWhRateUSD:           *kwhRate,
+				VLLMMetricsURL:       effMetricsURL,
+				SuiteID:              strings.TrimSpace(*suiteID),
+				SuiteConcurrency:     *suiteConc,
 				SkipPower:            skipPower,
 				SkipMetrics:          skipMetrics,
 				SuiteMetricsSourceID: suiteMetricsSourceID,
 				SuiteMetricsURL:      suiteMetricsURL,
 				SuiteTelemetry:       &suiteTelemetry,
-				Recipe:           resolvedRecipe,
+				Recipe:               resolvedRecipe,
 			})
 			writeAgentDoneIfActive(task.ID)
 			if err != nil {
