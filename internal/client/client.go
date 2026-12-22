@@ -47,6 +47,9 @@ func ValidatePublishable(b runstore.RunBundle) error {
 	} else if b.Eval.StarterUnmodified {
 		return fmt.Errorf("cannot publish run with unmodified starter scene (starter_unmodified=true)")
 	}
+	if err := checkNames(b); err != nil {
+		return err
+	}
 	sanitized := runstore.SanitizeMetaForPublic(b.Meta)
 	if runstore.IsPlaceholderModel(sanitized.Model) {
 		return fmt.Errorf("cannot publish run with placeholder model %q; model must name a specific model", sanitized.Model)
@@ -57,6 +60,21 @@ func ValidatePublishable(b runstore.RunBundle) error {
 		}
 	} else if runstore.IsPlaceholderModel(b.Meta.Model) {
 		return fmt.Errorf("cannot publish run with placeholder model %q; model must name a specific model", b.Meta.Model)
+	}
+	return nil
+}
+
+// checkNames refuses what the server refuses, and says where to change it. The names count
+// as they were declared and as they would be sent.
+func checkNames(b runstore.RunBundle) error {
+	declared := b.Meta
+	declared.ProducingRoute = declared.Route()
+	err := declared.CheckNames()
+	if err == nil {
+		err = wireMeta(b.Meta).CheckNames()
+	}
+	if err != nil {
+		return fmt.Errorf("cannot publish run: %w. Change it in %s (and \"model\" there, if it comes from the same name) or, for a recipe field, in the recipe of --recipe, and submit again", err, filepath.Join(b.Dir, "meta.json"))
 	}
 	return nil
 }
@@ -202,6 +220,9 @@ func localSuiteMeteredEnergyWh(bundle runstore.RunBundle) float64 {
 func AttachRecipe(cloudURL, token, runID string, rec *runstore.RecipeInfo) error {
 	if rec == nil {
 		return fmt.Errorf("cloud URL, run ID, and recipe are required")
+	}
+	if err := rec.CheckNames(); err != nil {
+		return fmt.Errorf("cannot attach recipe: %w. Change it in the recipe and try again", err)
 	}
 	return patchSubmissionJSON(context.Background(), cloudURL, token, runID, "recipe", "attach recipe", rec)
 }

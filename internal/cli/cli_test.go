@@ -550,6 +550,42 @@ func TestCmdSubmitChecksEligibilityBeforeFetchingRecipeOrMutatingMeta(t *testing
 	if string(passMetaAfter) != string(passMetaBefore) {
 		t.Fatalf("passing run meta.json was mutated despite rejected placeholder recipe:\nbefore:\n%s\nafter:\n%s", passMetaBefore, passMetaAfter)
 	}
+	// A recipe that holds a private name is refused on every path, before the store or the cloud sees it.
+	private := filepath.Join(t.TempDir(), "recipe.json")
+	if err := os.WriteFile(private, []byte(`{"id":"r/private","engine":"vllm","weights_repo":"/srv/alice-secret/qwen4"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// The run is remote, so the host in this name is not cleaned away.
+	host := filepath.Join(t.TempDir(), "recipe.json")
+	if err := os.WriteFile(host, []byte(`{"id":"r/host","engine":"vllm","model":"alice-secret:8000/qwen4"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	refused := func(args ...string) {
+		t.Helper()
+		err := cmdSubmit(append(args, "--cloud", cloudTS.URL, "--token", "tok"))
+		if err == nil || !strings.Contains(err.Error(), " holds a ") || strings.Contains(err.Error(), "secret") {
+			t.Errorf("%v: %v", args, err)
+		}
+	}
+	refused(passID, "--recipe", private)
+	refused(passID, "--patch", "--recipe", private)
+	refused(passID, "--recipe", host)
+	refused(passID, "--patch", "--recipe", host)
+	refused("--patch", "--cloud-run", "r-rain-window/x", "--recipe", private)
+	if after, err := os.ReadFile(filepath.Join(passDir, "meta.json")); err != nil || string(after) != string(passMetaBefore) {
+		t.Errorf("a refused recipe was stamped onto the local run (%v)", err)
+	}
+	// The run already has the recipe.
+	b, err := store.Load(passID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.Meta.Recipe = &runstore.RecipeInfo{ID: "r/private", WeightsRepo: "/srv/alice-secret/qwen4"}
+	if err := store.SaveMeta(passDir, b.Meta); err != nil {
+		t.Fatal(err)
+	}
+	refused(passID, "--patch", "--cloud-run", "r-rain-window/x")
+	refused(passID)
 	if got := cloudHits.Load(); got != 0 {
 		t.Fatalf("expected 0 cloud requests across all rejected submits, got %d", got)
 	}

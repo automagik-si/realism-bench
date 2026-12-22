@@ -133,7 +133,11 @@ func TestDeclaredNamesShow(t *testing.T) {
 		if err := st.SaveMeta(b.Dir, b.Meta); err != nil {
 			t.Fatal(err)
 		}
-		for _, id := range []string{id, uploadRun(t, st, b.Meta)} {
+		ids := []string{id}
+		if !strings.HasPrefix(tc.route, "/") { // an upload with a path is refused
+			ids = append(ids, uploadRun(t, st, b.Meta))
+		}
+		for _, id := range ids {
 			code, body := v23Get(t, st, false, "/api/v1/runs/"+id+"?scoring=v2.3")
 			var page struct {
 				Score struct {

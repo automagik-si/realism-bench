@@ -5675,6 +5675,10 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 	if meta.SuiteVersion == "" {
 		meta.SuiteVersion = "1.0"
 	}
+	if err := meta.CheckNames(); err != nil {
+		writeErr(w, http.StatusBadRequest, "submission rejected: "+err.Error())
+		return
+	}
 	// Only the server derives comparison aliases, from the transmitted model, recipe and
 	// producing route. A client-supplied route is kept only as one more comparison identity
 	// (sanitizing canonicalizes it and adds it to the aliases); it never replaces the model.
@@ -6028,6 +6032,10 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 		}
 		if strings.TrimSpace(rec.ID) == "" && strings.TrimSpace(rec.Badge) == "" && strings.TrimSpace(rec.Engine) == "" {
 			writeErr(w, http.StatusBadRequest, "recipe must include id, badge, or engine")
+			return
+		}
+		if err := rec.CheckNames(); err != nil {
+			writeErr(w, http.StatusBadRequest, "recipe rejected: "+err.Error())
 			return
 		}
 		// The lock covers only the load-validate-save sequence; the response is written

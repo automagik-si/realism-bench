@@ -93,6 +93,8 @@ realism-bench submit <run-id>  # also uploads a small web copy for the run page 
 realism-bench serve --addr 0.0.0.0:8080 --token "$REALISM_BENCH_SUBMIT_TOKEN"
 ```
 
+`submit` and the server refuse a model, route or recipe name that holds a file path, a private host, an IP address or a login. Replace it with the model's public name, such as `org/model`; links to Hugging Face and GitHub are fine.
+
 ### Agent sandbox
 
 On Linux, `run` starts the agent inside [bubblewrap](https://github.com/containers/bubblewrap), so it cannot read other runs, the local judge rubrics or your submit token, and does not pick up your personal agents, skills, hooks, MCP servers or model overrides. Install it with your package manager (`apt install bubblewrap`). If it does not work, `run` stops and tells you why; `--sandbox=off` runs without it. macOS runs are not sandboxed and print a warning. If a harness needs another path, add `--sandbox-bind ~/path` (or `~/path:rw`); personal configuration cannot be added back this way. Limits and design: [docs/rfc-agent-run-sandbox.md](docs/rfc-agent-run-sandbox.md).

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"log"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -1124,5 +1125,96 @@ func TestVotesForAFailureRecordDoNotCount(t *testing.T) {
 	}
 	if err := json.Unmarshal(body, &page); err != nil || page.Score.Votes == nil || *page.Score.Votes != 0 {
 		t.Errorf("run page (%v): %.300s", err, body)
+	}
+}
+
+// Names that hold a path, a private host or credentials are refused on every way in, and the
+// answer does not repeat them.
+func TestPrivateModelNamesAreRefused(t *testing.T) {
+	st := seedV23Store(t)
+	base := failedMeta(t, st, v23Neutral, "r-wet-lot", "model_failure")
+	runID := v23RunID(v23OpenAI, "r-wet-lot")
+	metaFile := filepath.Join(st.RunsDir(), filepath.FromSlash(runID), "meta.json")
+	stored, err := os.ReadFile(metaFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	count := func() int {
+		n := 0
+		_ = filepath.WalkDir(st.Root, func(_ string, d os.DirEntry, _ error) error {
+			if d.Name() == "meta.json" {
+				n++
+			}
+			return nil
+		})
+		return n
+	}
+	before := count()
+	srv := server.New(server.Options{Store: st, AllowSubmit: true, SubmitToken: "tok"})
+	defer srv.Close()
+	send := func(method, path, contentType string, body []byte) (int, string) {
+		req := httptest.NewRequest(method, path, bytes.NewReader(body))
+		req.Header.Set("Content-Type", contentType)
+		req.Header.Set("Authorization", "Bearer tok")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		return rec.Code, rec.Body.String()
+	}
+	check := func(what, field, kind string, code int, answer string) {
+		t.Helper()
+		if code != http.StatusBadRequest || !strings.Contains(answer, field+" holds "+kind) || strings.Contains(answer, "secret") {
+			t.Errorf("%s, %s: %d %s", what, field, code, answer)
+		}
+	}
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	defer log.SetOutput(os.Stderr)
+	for bad, kind := range map[string]string{
+		"/srv/alice-secret/qwen4.gguf": "a file path", `C:\Users\alice-secret\qwen4.gguf`: "a Windows path", "alice-secret.local:8000/qwen4": "a private host",
+		"http://user:alice-secret@box/qwen4": "a login", "https://huggingface.co/x/y?token=alice-secret": "a query",
+	} {
+		for field, edit := range map[string]func(*runstore.RunMeta){
+			"model":               func(m *runstore.RunMeta) { m.Model = bad },
+			"producing_route":     func(m *runstore.RunMeta) { m.ProducingRoute = bad },
+			"recipe.model":        func(m *runstore.RunMeta) { m.Recipe = &runstore.RecipeInfo{ID: "x", Model: bad} },
+			"recipe.weights_repo": func(m *runstore.RunMeta) { m.Recipe = &runstore.RecipeInfo{ID: "x", WeightsRepo: bad} },
+		} {
+			for _, failed := range []bool{false, true} {
+				m := base
+				if !failed {
+					m.Failure = nil
+				}
+				edit(&m)
+				raw, _ := json.Marshal(m)
+				var body bytes.Buffer
+				mw := multipart.NewWriter(&body)
+				_ = mw.WriteField("meta", string(raw))
+				if !failed {
+					_ = mw.WriteField("eval", `{"passed":true}`)
+				}
+				_ = mw.Close()
+				code, answer := send(http.MethodPost, "/api/v1/submissions", mw.FormDataContentType(), body.Bytes())
+				check(fmt.Sprintf("submit, failed = %v", failed), field, kind, code, answer)
+			}
+			if name, ok := strings.CutPrefix(field, "recipe."); ok {
+				recipe, _ := json.Marshal(map[string]string{"id": "x", name: bad})
+				for _, method := range []string{http.MethodPatch, http.MethodPut, http.MethodPost} {
+					code, answer := send(method, "/api/v1/submissions/"+runID+"/recipe", "application/json", recipe)
+					check(method+" recipe", field, kind, code, answer)
+				}
+			}
+		}
+	}
+	if strings.Contains(logged.String(), "secret") {
+		t.Errorf("the log repeats a refused name: %s", &logged)
+	}
+	if after, err := os.ReadFile(metaFile); err != nil || !bytes.Equal(after, stored) || count() != before {
+		t.Errorf("a refused name changed the store: %d runs, were %d (%v)", count(), before, err)
+	}
+
+	// A run that is already stored with such a name still answers, and takes a good recipe.
+	editMeta(t, st, runID, func(m *runstore.RunMeta) { m.Model = "/srv/alice-secret/qwen4" })
+	if code, answer := send(http.MethodPatch, "/api/v1/submissions/"+runID+"/recipe", "application/json", []byte(`{"id":"x","model":"Qwen/Qwen4-35B","weights_repo":"https://huggingface.co/Qwen/Qwen4-35B"}`)); code != http.StatusOK {
+		t.Errorf("a good recipe on an old run: %d %s", code, answer)
 	}
 }

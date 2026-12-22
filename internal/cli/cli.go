@@ -1012,6 +1012,9 @@ func cmdSubmit(args []string) error {
 		if err != nil {
 			return nil, fmt.Errorf("resolve --recipe: %w", err)
 		}
+		if err := rec.CheckNames(); err != nil {
+			return nil, fmt.Errorf("cannot publish --recipe: %w. Change it in the recipe and try again", err)
+		}
 		return rec, nil
 	}
 

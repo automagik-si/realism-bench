@@ -431,11 +431,12 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 	// "local/alex-swarm" serving Qwen weights), remember the route's host-neutral form so the
 	// submission can carry it and judge-independence checks still see it.
 	// The route itself is also kept as ProducingRoute, which a later recipe replacement
-	// (submit --recipe) does not reorder or drop.
+	// (submit --recipe) does not reorder or drop. A path that would leave a folder in it stays as it
+	// is, so that the client can refuse to upload it.
 	var modelAliases []string
 	var producingRoute string
 	if origRoute := runstore.CanonicalModel(modelLabel, nil, effectiveIsLocal); origRoute != "" && origRoute != "default" {
-		producingRoute = origRoute
+		producingRoute = runstore.RouteToRecord(modelLabel, effectiveIsLocal)
 		if origRoute != finalPublicModel {
 			modelAliases = runstore.AddModelAliases(nil, origRoute)
 		}
