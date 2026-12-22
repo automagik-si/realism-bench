@@ -67,7 +67,7 @@ A run should measure the harness and the model, not the operator's setup. Person
 | omp | none that leaves project files alone | the default profile's `config.yml` (model roles) is emptied; `models.yml` stays, as it defines endpoints. |
 | qwen | `QWEN_CODE_SAFE_MODE=1` | `settings.json` keeps providers, login, `env`, model and runtime directory. |
 
-`ANTHROPIC_MODEL`, `ANTHROPIC_SMALL_FAST_MODEL`, `CLAUDE_CODE_SUBAGENT_MODEL`, `PI_*_MODEL` and the alex skill and task directories are also dropped, from the environment and from the `env` block of a settings file. A settings file that cannot be parsed stops the run. For codex this is strict: only plain table headers and single-line values are accepted, because no TOML parser is among the dependencies and a misread table could carry personal settings through. A multi-line string or array has to be rewritten first.
+`ANTHROPIC_MODEL`, `ANTHROPIC_SMALL_FAST_MODEL`, `CLAUDE_CODE_SUBAGENT_MODEL`, `PI_*_MODEL` and the alex skill and task directories are also dropped, from the environment and from the `env` block of a settings file. A settings file that cannot be parsed stops the run.
 
 Not isolated:
 
@@ -134,6 +134,7 @@ In every mode the agent's environment loses `REALISM_VLLM_METRICS` and all `REAL
 - Services on the machine's loopback interface and abstract Unix sockets, because the network is shared. A running `realism-bench view` or `serve` shows other runs, so do not leave one up during a run. An X11 server that accepts local clients is reachable as well.
 - Its harness's login token. The state directory is writable, so an agent could leave a file there that affects a later session outside the sandbox. Existing settings, hooks and instruction files are masked and cannot be changed, but one that did not exist before can be created.
 - Harness state this RFC does not list. Session formats change between versions, and an unlisted cache may hold old transcripts.
+- A copy of `realism-bench` installed globally with pnpm. Its nested `node_modules` layout is not recognised, so it is not masked where the sandbox shows it, such as below `/usr`.
 - World-readable files outside the home directory. A second checkout in, say, `/opt` is not detected; only the `tasks/` directory in use is masked.
 - Environment variables other than those removed above.
 - The run ID, which is part of the workspace path. It no longer reveals the seed.

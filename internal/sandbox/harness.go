@@ -6,12 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 
+	"github.com/BurntSushi/toml"
 	"github.com/automagik-si/realism-bench/v2/internal/harness"
 )
 
@@ -118,40 +119,14 @@ var codexKeep = map[string]bool{
 	"cli_auth_credentials_store": true, "forced_login_method": true, "forced_chatgpt_workspace_id": true,
 }
 
-// The TOML this filter understands, one line at a time: a table header, or a key whose value has
-// every string closed. Each captures the first part of the name.
-const (
-	tomlPart = `[A-Za-z0-9_-]+|"[^"\\]*"|'[^']*'`
-	tomlName = `(` + tomlPart + `)(?:\s*\.\s*(?:` + tomlPart + `))*\s*`
-)
-
-var (
-	tomlTable = regexp.MustCompile(`^\s*\[\[?\s*` + tomlName + `\]\]?\s*(?:#.*)?$`)
-	tomlKey   = regexp.MustCompile(`^\s*` + tomlName + `=(?:[^"'#]|"(?:[^"\\]|\\.)*"|'[^']*')+(?:#.*)?$`)
-)
-
-// reduceCodexTOML keeps codexKeep and the [model_providers.*] tables. No TOML parser is among the
-// dependencies, so any other syntax, such as a multi-line value, is an error: a table header it
-// misread could carry personal settings through.
+// reduceCodexTOML keeps only codexKeep.
 func reduceCodexTOML(raw []byte) ([]byte, error) {
-	var out []string
-	top, keepTable := true, false
-	for i, line := range strings.Split(string(raw), "\n") {
-		if line = strings.TrimSpace(line); line == "" || line[0] == '#' {
-			continue
-		}
-		table, key := tomlTable.FindStringSubmatch(line), tomlKey.FindStringSubmatch(line)
-		if (table == nil && key == nil) || strings.Contains(line, `"""`) || strings.Contains(line, "'''") {
-			return nil, fmt.Errorf("line %d is not a plain table header or single-line key; rewrite it, or run with --sandbox=off", i+1)
-		}
-		if table != nil {
-			top, keepTable = false, strings.Trim(table[1], `"'`) == "model_providers"
-		}
-		if keepTable || (top && codexKeep[strings.Trim(key[1], `"'`)]) {
-			out = append(out, line)
-		}
+	var m map[string]any
+	if _, err := toml.Decode(string(raw), &m); err != nil {
+		return nil, err
 	}
-	return []byte(strings.Join(out, "\n") + "\n"), nil
+	maps.DeleteFunc(m, func(key string, _ any) bool { return !codexKeep[key] })
+	return toml.Marshal(m)
 }
 
 // harnessBinaries maps the program name found in a custom command to its harness.

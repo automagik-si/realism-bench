@@ -3,6 +3,7 @@ module github.com/automagik-si/realism-bench/v2
 go 1.26.9
 
 require (
+	github.com/BurntSushi/toml v1.6.0
 	github.com/charmbracelet/bubbles v1.0.0
 	github.com/charmbracelet/huh v1.0.1
 	github.com/charmbracelet/huh/spinner v0.0.0-20260223110133-9dc45e34a40b

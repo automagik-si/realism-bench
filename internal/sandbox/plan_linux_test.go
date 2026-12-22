@@ -261,6 +261,16 @@ func TestPlanWithDotfileSymlinks(t *testing.T) {
 		t.Errorf("symlinked settings.json = %q", got)
 	}
 
+	// Relative links resolve against the real directory they are in, not the path that led there.
+	h.write("dotfiles/shared/settings.json", settings)
+	h.link("../shared/settings.json", "dotfiles/hop/settings.json")
+	h.link("../hop/settings.json", "dotfiles/cc/settings.json")
+	h.link("dotfiles/cc", "cc")
+	t.Setenv("CLAUDE_CONFIG_DIR", h.path("cc"))
+	if got := h.plan(Request{Harness: "claude"}).sees(h.path("cc/settings.json")); got != reduced {
+		t.Errorf("settings.json behind two relative links in a symlinked directory = %q", got)
+	}
+
 	// The whole state directory can be a symlink too; the masks must hold on both paths.
 	h.write("dotfiles/qwen/settings.json", settings)
 	skill := h.write("dotfiles/qwen/skills/s/SKILL.md", "PRIVATE")
@@ -294,7 +304,22 @@ func TestPlanBindCannotExposePersonalConfig(t *testing.T) {
 	if p.sees(other) != "helper" {
 		t.Error("the bind itself is missing")
 	}
-	for _, path := range []string{agent, filepath.Dir(agent), skill} {
+
+	// ~/.claude.json is a private copy, so the original must stay out as well.
+	const account = `{"oauthAccount":"kept","mcpServers":"PRIVATE"}`
+	h.write(".claude.json", account)
+	h.refused(Request{Harness: "claude", Binds: []Bind{{Path: h.path(".claude.json")}}}, "hidden from agents")
+	if err := os.Rename(h.path(".claude.json"), h.path("dotfiles/claude.json")); err != nil {
+		t.Fatal(err)
+	}
+	h.link("dotfiles/claude.json", ".claude.json")
+	p = h.plan(Request{Harness: "claude", Binds: []Bind{{Path: h.path("dotfiles")}}})
+	for _, path := range []string{h.path(".claude.json"), h.path("dotfiles/claude.json")} {
+		if got := p.sees(path); got != `{"oauthAccount":"kept"}` {
+			t.Errorf("%s = %s", path, got)
+		}
+	}
+	for _, path := range []string{agent, filepath.Dir(agent), skill, h.path(".claude.json")} {
 		h.refused(Request{Harness: "claude", Binds: []Bind{{Path: path}}}, "hidden from agents")
 	}
 }

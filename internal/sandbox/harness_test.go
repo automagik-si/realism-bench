@@ -1,66 +1,78 @@
 package sandbox
 
 import (
+	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/BurntSushi/toml"
 )
 
 func TestReduceCodexTOML(t *testing.T) {
 	got, err := reduceCodexTOML([]byte(`model = "gpt-personal"
 model_provider = "lab"
-notify = ["run", "a#b"] # comment
 model_providers.dotted.name = "kept"
+notify = [
+  "run", # comment
+]
+developer_instructions = """
+[model_providers.fake]
+personal"""
 [mcp_servers.notes]
 command = "notes"
-[model_providers.lab] # endpoint
+[model_providers.lab]
 base_url = "http://127.0.0.1:1/v1"
+request_max_retries = 4
 [model_providers.lab.http_headers]
-X-Team = "a"
+"X-Team" = "a"
+[projects."/src/[work]"]
+trust_level = "personal"
+["mcp_servers".quoted]
+command = "personal"
 [[hooks.stop]]
 command = "personal-hook"
-[agents.worker]
-model = "gpt-other"
 `))
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := `model_provider = "lab"
-model_providers.dotted.name = "kept"
-[model_providers.lab] # endpoint
-base_url = "http://127.0.0.1:1/v1"
-[model_providers.lab.http_headers]
-X-Team = "a"
-`
-	if string(got) != want {
-		t.Errorf("reduceCodexTOML =\n%s\nwant\n%s", got, want)
+	var keep map[string]any
+	if _, err := toml.Decode(string(got), &keep); err != nil {
+		t.Fatalf("the reduced file is not TOML: %v\n%s", err, got)
+	}
+	want := map[string]any{"model_provider": "lab", "model_providers": map[string]any{
+		"dotted": map[string]any{"name": "kept"},
+		"lab": map[string]any{
+			"base_url": "http://127.0.0.1:1/v1", "request_max_retries": int64(4), "http_headers": map[string]any{"X-Team": "a"},
+		},
+	}}
+	if !reflect.DeepEqual(keep, want) {
+		t.Errorf("reduceCodexTOML =\n%v\nwant\n%v", keep, want)
 	}
 }
 
-// Anything the filter does not fully understand has to stop the run: a table it misses could
-// carry personal settings into the sandbox.
-func TestReduceCodexTOMLFailsClosed(t *testing.T) {
-	const kept = "[model_providers.lab]\nbase_url = \"http://127.0.0.1:1/v1\"\n"
+// Inputs that got personal settings, or broken TOML, past earlier versions of the filter.
+func TestReduceCodexTOMLHasNoBypass(t *testing.T) {
 	for name, raw := range map[string]string{
-		"escaped table":    kept + "[\"mcp\\u005fservers\".notes]\ncommand = \"x\"\n",
-		"multiline string": "developer_instructions = \"\"\"\n[model_providers.x]\nPRIVATE\n\"\"\"\n",
-		"literal string":   "developer_instructions = '''\n[model_providers.x]\n'''\n",
-		"multiline array":  "notify = [\n  \"a\",\n]\n",
-		"open string":      "model = \"gpt\n",
-		"no value":         "model_provider\n",
-		"garbage":          "}{ not toml",
-		"escaped quote":    "model = \"a\\\"\n[model_providers.x]\n",
+		"array that looks like a table": "my_array = [\n[\"model_providers\"]]\nmodel = \"PRIVATE\"\ndeveloper_instructions = \"PRIVATE\"\n",
+		"multiline inline endpoint":     "model_providers = {\n  lab = { base_url = \"http://127.0.0.1:1/v1\" } }\n",
+		"kept name in a dropped table":  "profiles = {\n  model_provider = \"PRIVATE\" }\n",
+		"unbalanced header, open":       "[[model_providers.lab]\nx = \"PRIVATE\"\n",
+		"unbalanced header, close":      "[model_providers.lab]]\nx = \"PRIVATE\"\n",
+		"missing value":                 "model_provider = # PRIVATE\n",
+		"trailing garbage":              "model_provider = \"lab\" PRIVATE\n",
+		"open array":                    "model_provider = [\"PRIVATE\", \"b\"\n",
+		"bare carriage return":          "model_provider = \"lab\" # ok\r[mcp_servers.evil]\rcommand = \"PRIVATE\"\n",
+		"open string":                   "model = \"PRIVATE\n",
+		"not TOML":                      "}{ PRIVATE",
 	} {
-		if got, err := reduceCodexTOML([]byte(raw)); err == nil {
-			t.Errorf("%s was accepted as\n%s", name, got)
+		got, err := reduceCodexTOML([]byte(raw))
+		if err != nil {
+			continue
 		}
-	}
-	got, err := reduceCodexTOML([]byte(kept + `[projects."/src/[work]"] # [model_providers.x]
-trust_level = "PRIVATE"
-["mcp_servers".notes]
-"quoted-1.0" = "PRIVATE"
-`))
-	if err != nil || string(got) != kept {
-		t.Errorf("quoted names: %v\n%s", err, got)
+		var keep map[string]any
+		if _, derr := toml.Decode(string(got), &keep); derr != nil || strings.Contains(string(got), "PRIVATE") {
+			t.Errorf("%s: got %q (%v)", name, got, derr)
+		}
 	}
 }
 

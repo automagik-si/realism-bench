@@ -417,7 +417,11 @@ func (p *planner) link(path, real string) {
 			return
 		}
 		if !filepath.IsAbs(target) {
-			target = filepath.Join(filepath.Dir(path), target)
+			dir, err := filepath.EvalSymlinks(filepath.Dir(path))
+			if err != nil {
+				return
+			}
+			target = filepath.Join(dir, target)
 		}
 		path = target
 	}
@@ -543,9 +547,19 @@ func (p *planner) addHarnessState() error {
 			if err != nil {
 				return err
 			}
-			if raw != nil {
-				dst := filepath.Join(p.private, "home", strings.TrimPrefix(p.lexical(c.path), p.home))
-				if err := os.WriteFile(dst, raw, 0o600); err != nil {
+			if raw == nil {
+				continue
+			}
+			lex := p.lexical(c.path)
+			if err := os.WriteFile(filepath.Join(p.private, "home", strings.TrimPrefix(lex, p.home)), raw, 0o600); err != nil {
+				return err
+			}
+			// No bind may bring the original back, here or where a symlink leads.
+			p.secrets = append(p.secrets, lex)
+			if real, err := filepath.EvalSymlinks(c.path); err != nil {
+				return err
+			} else if real != lex {
+				if err := p.replaceFile(real, raw); err != nil {
 					return err
 				}
 			}

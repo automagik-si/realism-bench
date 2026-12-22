@@ -79,9 +79,10 @@ jobs:
         with:
           node-version: ${{ env.NODE_VERSION }}
       # The eval tests skip themselves without Chrome and quietly drop the video checks without ffmpeg.
+      # The internal/cli tests in the "rest" shard render as well.
       # Chrome renders WebGL through Vulkan; with no GPU here, Mesa provides a software Vulkan device.
       - name: Provide Chrome, ffmpeg and software Vulkan
-        if: matrix.shard == 'internal/eval'
+        if: matrix.shard == 'internal/eval' || matrix.shard == 'rest'
         run: |
           sudo apt-get update -q
           sudo apt-get install -yq --no-install-recommends ffmpeg mesa-vulkan-drivers
