@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"math"
 	"net/http"
 	"net/url"
@@ -235,10 +236,22 @@ func judgeVerdictFor(version string, b *runstore.RunBundle) judgeVerdict {
 	return judgeVerdict{valid: valid, score: score, models: []string{model}}
 }
 
-// publicLoadError is the answer to a run that could not be loaded. It never holds the error's own
-// text, which can name local paths.
-func publicLoadError(err error) (code int, msg string) {
+// logStoreError tells the operator why a request failed on the store. The answer itself must not
+// say it, because the cause can name local paths. The request path holds the endpoint and run ID.
+func logStoreError(r *http.Request, err error) {
+	log.Printf("store error: %s %q: %v", r.Method, r.URL.Path, err)
+}
+
+// writeStoreErr logs the cause and answers 500 with msg alone.
+func writeStoreErr(w http.ResponseWriter, r *http.Request, msg string, err error) {
+	logStoreError(r, err)
+	writeErr(w, http.StatusInternalServerError, msg)
+}
+
+// publicLoadError is the answer to runs that could not be loaded. A broken store is also logged.
+func publicLoadError(r *http.Request, err error) (code int, msg string) {
 	if errors.Is(err, runstore.ErrUnreadable) {
+		logStoreError(r, err)
 		return http.StatusInternalServerError, "could not read the run store"
 	}
 	return http.StatusNotFound, "run not found"
@@ -314,12 +327,13 @@ func (s *Server) handlePanelReport(w http.ResponseWriter, r *http.Request, runID
 		defer s.patchMu.Unlock()
 		b, err := s.loadRun(runID)
 		if err != nil {
-			code, msg := publicLoadError(err)
+			code, msg := publicLoadError(r, err)
 			return jr, "", code, msg
 		}
 		saved, err := addPanelReport(s.opts.Store, b, jr)
 		switch {
 		case errors.Is(err, errPanelStore):
+			logStoreError(r, err)
 			return saved, "", http.StatusInternalServerError, errPanelStore.Error()
 		case err != nil:
 			return saved, "", http.StatusBadRequest, err.Error()
