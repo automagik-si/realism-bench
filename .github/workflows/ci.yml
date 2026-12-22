@@ -63,7 +63,7 @@ jobs:
     name: go test -race (${{ matrix.shard }})
     needs: shards
     runs-on: ubuntu-26.04
-    timeout-minutes: 45
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -79,11 +79,12 @@ jobs:
         with:
           node-version: ${{ env.NODE_VERSION }}
       # The eval tests skip themselves without Chrome and quietly drop the video checks without ffmpeg.
-      - name: Provide Chrome and ffmpeg
+      # Chrome renders WebGL through Vulkan; with no GPU here, Mesa provides a software Vulkan device.
+      - name: Provide Chrome, ffmpeg and software Vulkan
         if: matrix.shard == 'internal/eval'
         run: |
           sudo apt-get update -q
-          sudo apt-get install -yq --no-install-recommends ffmpeg
+          sudo apt-get install -yq --no-install-recommends ffmpeg mesa-vulkan-drivers
           google-chrome --version
           ffmpeg -version | head -1
       # The runner tests mount a system gitattributes file inside an unprivileged bubblewrap sandbox.
@@ -166,8 +167,9 @@ jobs:
           echo "$reported"
           [[ "$reported" == "realism-bench $version "* ]]
           npx --no-install realism-bench list
-          diff <(cd "$repo/tasks" && ls -d */task.json) \
-            <(cd node_modules/realism-bench/tasks && ls -d */task.json)
+          # build-npm.sh leaves tasks/viewer out of the package on purpose.
+          diff <(cd "$repo/tasks" && ls -d -- */task.json | grep -vx viewer/task.json) \
+            <(cd node_modules/realism-bench/tasks && ls -d -- */task.json)
 
   # The one check to require: it passes only when every job above succeeded.
   ci:

@@ -11,8 +11,14 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 DEDICATED=(internal/voicegate internal/harness internal/runner internal/server internal/eval)
 
+# One voicegate test holds about 100 subtests of a full protocol run each. Shards named
+# internal/voicegate+r2+r9 take its subtests with those prefixes, and the plain
+# internal/voicegate shard takes everything they leave, so a new subtest always runs.
+SPLIT_TEST=TestRunnerAdversarialBypassesAllFailClosed
+SPLIT_GROUPS=(r2+r9 r3+r4 r5+r7 r6+gv1 gv2+gv3+gv4)
+
 if [[ "${1:-}" == "--shards" ]]; then
-  jq -cn '$ARGS.positional' --args "${DEDICATED[@]}" rest
+  jq -cn '$ARGS.positional' --args "${DEDICATED[@]}" "${SPLIT_GROUPS[@]/#/internal/voicegate+}" rest
   exit 0
 fi
 
@@ -22,14 +28,23 @@ if [[ "$shard" == "rest" ]]; then
   module="$(go list -m)"
   packages="$(grep -vxFf <(printf "$module/%s\n" "${DEDICATED[@]}") <<<"$all")"
 else
-  packages="./$shard"
+  packages="./${shard%%+*}"
+fi
+
+select=()
+if [[ "$shard" == *+* ]]; then
+  prefixes="${shard#*+}"
+  select=(-run "^$SPLIT_TEST\$/^(${prefixes//+/|})_")
+elif [[ "$shard" == "internal/voicegate" ]]; then
+  taken="$(IFS=+; echo "${SPLIT_GROUPS[*]}")"
+  select=(-skip "^$SPLIT_TEST\$/^(${taken//+/|})_")
 fi
 
 log=go-test.json
 status=0
 # Package results stream while the run is in progress; details follow at the end.
 # shellcheck disable=SC2086 # one word per package
-go test -race -count=1 -timeout "${GO_TEST_TIMEOUT:-40m}" -json $packages | tee "$log" |
+go test -race -count=1 -timeout "${GO_TEST_TIMEOUT:-25m}" -json "${select[@]}" $packages | tee "$log" |
   jq -Rr --unbuffered 'fromjson? | select(.Test == null and (.Action | IN("pass", "fail", "skip")))
     | "\(.Action)\t\(.Package)\t\(.Elapsed // 0)s"' || status=$?
 

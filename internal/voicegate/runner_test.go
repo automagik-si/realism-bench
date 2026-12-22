@@ -1204,8 +1204,54 @@ func testWebEchoModule(t *testing.T) string {
 		return r7Mod
 	}
 	p := filepath.Join(t.TempDir(), "voiceEcho.mjs")
-	src := `export function speakerGuard(){return()=>({gain:0});}
-export function doubleTalkDetector(){let r=0;return{step({residual,rendered}){let m=0,e=0;for(let i=0;i<residual.length;i++){m+=residual[i]*residual[i];e+=rendered[i]*rendered[i];}const dt=Math.sqrt(m/400)>140&&Math.sqrt(m/400)/(Math.sqrt(e/400)+1)>0.4;r=dt?r+1:0;return{bargeIn:r>=3,suppressed:!dt};}};}
+	// Stand-in for hosts without that file. Like the real module it removes the rendered echo from
+	// the microphone hop first, and only then looks for near-end speech in what is left: it finds
+	// the echo delay by correlation and fits a 3-tap echo path to each hop by least squares.
+	src := `const MAX_LAG = 160, TAPS = 3, HIST = MAX_LAG + TAPS;
+const rms = (x) => Math.sqrt(x.reduce((sum, v) => sum + v * v, 0) / x.length);
+export function speakerGuard() {
+  let history = new Float64Array(HIST);
+  return (mic, rendered) => {
+    const n = mic.length, micRMS = rms(mic), ref = new Float64Array(HIST + n);
+    ref.set(history);
+    ref.set(rendered, HIST);
+    history = ref.slice(n);
+    let lag = 0, best = 0;
+    for (let d = 0; d <= MAX_LAG; d++) {
+      let dot = 0, energy = 1;
+      for (let i = 0; i < n; i++) { const r = ref[HIST + i - d]; dot += mic[i] * r; energy += r * r; }
+      const score = dot > 0 ? dot * dot / energy : 0;
+      if (score > best) { best = score; lag = d; }
+    }
+    // Normal equations for mic[i] ~ sum over k of w[k] * ref[i - lag - k], solved by elimination.
+    const at = (i, k) => ref[HIST + i - lag - k];
+    const m = Array.from({ length: TAPS }, () => new Float64Array(TAPS + 1));
+    for (let r = 0; r < TAPS; r++) {
+      for (let c = 0; c < TAPS; c++) for (let i = 0; i < n; i++) m[r][c] += at(i, r) * at(i, c);
+      for (let i = 0; i < n; i++) m[r][TAPS] += at(i, r) * mic[i];
+      m[r][r] += 1;
+    }
+    for (let p = 0; p < TAPS; p++) for (let r = 0; r < TAPS; r++) {
+      if (r === p) continue;
+      const f = m[r][p] / m[p][p];
+      for (let c = p; c <= TAPS; c++) m[r][c] -= f * m[p][c];
+    }
+    for (let i = 0; i < n; i++) {
+      let echo = 0;
+      for (let k = 0; k < TAPS; k++) echo += m[k][TAPS] / m[k][k] * at(i, k);
+      mic[i] = Math.max(-32768, Math.min(32767, Math.round(mic[i] - echo)));
+    }
+    return { micRMS };
+  };
+}
+export function doubleTalkDetector() {
+  let run = 0;
+  return { step({ residual, estimate }) {
+    const left = rms(residual), nearEnd = left > 60 && left > 0.25 * estimate.micRMS;
+    run = nearEnd ? run + 1 : 0;
+    return { bargeIn: run >= 3, suppressed: !nearEnd };
+  } };
+}
 `
 	if err := os.WriteFile(p, []byte(src), 0o644); err != nil {
 		t.Fatal(err)
@@ -1947,7 +1993,16 @@ func TestRunnerAdversarialBypassesAllFailClosed(t *testing.T) {
 		defer srv.Close()
 		cfg := testRunnerConfig(t, "ws"+strings.TrimPrefix(srv.URL, "http")+"/v1/live", corpusPath, sha)
 		r, _, err := Run(context.Background(), cfg)
-		if !r.Suites.GV1.Passed || !r.Suites.GV2.Passed || !r.Suites.GV4.Passed || (isPinned && (err != nil || !r.OverallPass)) {
+		gv1Passed := r.Suites.GV1.Passed
+		if !isPinned {
+			// G-V1 always refuses a corpus other than the pinned one. That must be its only complaint:
+			// with the hash check set aside, the evidence has to be complete.
+			gv1 := r.Suites.GV1
+			onlyUnpinned := len(gv1.Failures) == 1 && gv1.Failures[0] == "corpus_sha256_not_pinned"
+			gv1.CorpusSHA256Verified, gv1.Failures = true, nil
+			gv1Passed = onlyUnpinned && gv1EvidenceOK(gv1)
+		}
+		if !gv1Passed || !r.Suites.GV2.Passed || !r.Suites.GV4.Passed || (isPinned && (err != nil || !r.OverallPass)) {
 			t.Fatalf("expected delegated G-V1 & inter-trial RAII cleanup to pass, err=%v gv1=%+v gv2=%+v gv4=%+v", err, r.Suites.GV1, r.Suites.GV2, r.Suites.GV4)
 		}
 	})
