@@ -152,13 +152,20 @@ func TestParseSeasonRejectsBadData(t *testing.T) {
 		"wrong family":     `{"id":"s","panel":{"id":"p","seats":[{"judge":"gemini-4-neon","family":"openai"}]}}`,
 		"two per provider": `{"id":"s","panel":{"id":"p","seats":[{"judge":"gemini-4-neon","family":"google"},{"judge":"gemini-3-pro","family":"google"}]}}`,
 		"no judge name":    `{"id":"s","panel":{"id":"p","seats":[{"judge":"gemini/default","family":"google"}]}}`,
+		"placeholder name": `{"id":"s","panel":{"id":"p","seats":[{"judge":"gemini/unknown","family":"google"}]}}`,
 		"unknown field":    `{"id":"s","panel":{"id":"p","seats":[{"judge":"gemini-4-neon","family":"google","corection":3}]}}`,
 	} {
 		if _, err := parseSeason([]byte(raw)); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
 	}
-	if sn := mustSeason(t, string(seasonJSON)); len(sn.Panel.Seats) != 3 || sn.OpensAt != nil || sn.Panel.Seats[1].Effort != "medium" {
+	sn := mustSeason(t, string(seasonJSON))
+	if len(sn.Panel.Seats) != 3 || sn.OpensAt != nil {
 		t.Errorf("shipped season: %+v", sn)
+	}
+	for _, seat := range sn.Panel.Seats {
+		if seat.Effort != "medium" {
+			t.Errorf("shipped seat: %+v", seat)
+		}
 	}
 }

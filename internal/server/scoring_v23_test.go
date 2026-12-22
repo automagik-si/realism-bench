@@ -3,6 +3,7 @@ package server_test
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -492,6 +493,50 @@ func TestPanelReportStoreFailures(t *testing.T) {
 		}
 		if _, err := server.AddPanelReport(st, id, panelReport("claude-opus-5-6", 50, true)); err == nil {
 			t.Errorf("%s: the CLI path reported success", name)
+		}
+	}
+}
+
+// Every endpoint that answers v2.3 says 404 for a missing run and 500 for a broken store, and
+// never where the store is.
+func TestStoreErrorsNameNoPath(t *testing.T) {
+	const report = `{"judge_model":"claude-opus-5-6","overall":50,"blind":true}`
+	id := v23RunID(v23Neutral, "r-wet-lot")
+	replace := func(file, content string) error {
+		if err := os.RemoveAll(file); err != nil {
+			return err
+		}
+		return os.WriteFile(file, []byte(content), 0o644)
+	}
+	for name, tc := range map[string]struct {
+		breakStore func(st *runstore.Store, meta string) error
+		run, board int
+	}{
+		"missing run":       {func(st *runstore.Store, meta string) error { return os.RemoveAll(filepath.Dir(meta)) }, 404, 200},
+		"missing meta.json": {func(st *runstore.Store, meta string) error { return os.Remove(meta) }, 404, 200},
+		"corrupt meta.json": {func(st *runstore.Store, meta string) error { return replace(meta, `{"id":`) }, 500, 200},
+		"unreadable meta.json": {func(st *runstore.Store, meta string) error {
+			return errors.Join(os.Remove(meta), os.Mkdir(meta, 0o755))
+		}, 500, 200},
+		"unreadable runs": {func(st *runstore.Store, meta string) error { return replace(st.RunsDir(), "x") }, 500, 500},
+	} {
+		st := seedV23Store(t)
+		if err := tc.breakStore(st, filepath.Join(st.RunsDir(), filepath.FromSlash(id), "meta.json")); err != nil {
+			t.Fatal(err)
+		}
+		check := func(what string, code, want int, body string) {
+			t.Helper()
+			if code != want || strings.Contains(body, st.Root) || (code != 200 && strings.Contains(body, "meta.json")) {
+				t.Errorf("%s, %s = %d, want %d: %.300s", name, what, code, want, body)
+			}
+		}
+		code, body := patchJudges(t, server.Options{Store: st, AllowSubmit: true, SubmitToken: "tok"}, "PATCH", "tok", id, report)
+		check("panel report", code, tc.run, body)
+		for _, scoring := range []string{"v2.2", "v2.3"} {
+			code, page := v23Get(t, st, false, "/api/v1/runs/"+id+"?scoring="+scoring)
+			check("run page "+scoring, code, tc.run, string(page))
+			code, board := v23Get(t, st, false, "/api/v1/leaderboard?suite=2.0&scoring="+scoring)
+			check("leaderboard "+scoring, code, tc.board, string(board))
 		}
 	}
 }

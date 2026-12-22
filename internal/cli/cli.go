@@ -1042,6 +1042,10 @@ func cmdSubmit(args []string) error {
 		return err
 	}
 
+	if bundle.JudgesErr != nil {
+		fmt.Fprintf(os.Stderr, "warning: judges.json is unreadable, so its panel reports are not sent: %v\n", bundle.JudgesErr)
+	}
+
 	// Full submit: check eval eligibility before resolving --recipe URLs or modifying local meta.json.
 	if !*patchOnly && (bundle.Eval == nil || !bundle.Eval.Passed) {
 		return fmt.Errorf("cannot publish failed or unevaluated run; only valid passing runs (eval.passed=true) may be published")

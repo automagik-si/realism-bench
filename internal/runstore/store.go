@@ -1110,6 +1110,10 @@ type Store struct {
 	Root string
 }
 
+// ErrUnreadable marks a store or run that exists but cannot be read. The error text names local
+// paths, so a server must not publish it.
+var ErrUnreadable = errors.New("run store cannot be read")
+
 func OpenDefault() (*Store, error) {
 	home, err := config.HomeDir()
 	if err != nil {
@@ -1568,8 +1572,10 @@ func (s *Store) Load(runID string) (RunBundle, error) {
 func (s *Store) loadDir(dir string) (RunBundle, error) {
 	var b RunBundle
 	b.Dir = dir
-	if err := readJSON(filepath.Join(dir, "meta.json"), &b.Meta); err != nil {
+	if err := readJSON(filepath.Join(dir, "meta.json"), &b.Meta); errors.Is(err, os.ErrNotExist) {
 		return RunBundle{}, err
+	} else if err != nil {
+		return RunBundle{}, fmt.Errorf("%w: %w", ErrUnreadable, err)
 	}
 	if b.Meta.SuiteVersion == "" {
 		b.Meta.SuiteVersion = "legacy-0.1"
@@ -1597,7 +1603,7 @@ func (s *Store) List(taskFilter string) ([]RunBundle, error) {
 		return nil, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", ErrUnreadable, err)
 	}
 	var out []RunBundle
 	for _, td := range taskDirs {
