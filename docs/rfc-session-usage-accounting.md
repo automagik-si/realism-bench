@@ -49,7 +49,15 @@ A session belongs to a run through its recorded working directory or an explicit
 
 An inherited Codex total is either one written before the rollout's first turn, or the part of the first total that exceeds that request's own usage.
 
-Cost uses the existing price table, per request, at the model that served the request. Codex keeps its long-context rate, chosen from each request's input size.
+Cost uses the price table in `internal/runner/prices.go`, per request, at the model that served the request:
+
+- Models match by exact name, after removing a provider path and a reasoning-effort suffix. A model that is not in the table has no price; it never takes the price of a similar name.
+- Prices are standard list prices, each with its source page and the date it was checked. Fast, batch and regional rates are not applied.
+- OpenAI models above 272,000 prompt tokens and Claude Haiku 5.5 above 100,000 charge the whole request at a higher rate. Cached tokens count towards the size.
+- Claude Code logs separate 5-minute and 1-hour cache writes, and each has its own price. In the logs checked, the main session writes 1-hour entries and most subagents 5-minute ones.
+- Codex logs have a `cache_write_input_tokens` field, which is priced. It is 0 in all of the 1,494 rollouts checked, so any cache writes, which OpenAI bills at 1.25x input, are counted as ordinary input.
+- agy logs do not report cache writes. Google charges them as ordinary input until 2027-01-12.
+- Runs on a local server never use the table.
 
 A total reported by Claude Code itself covers that session only; other sessions are still priced from the table.
 
