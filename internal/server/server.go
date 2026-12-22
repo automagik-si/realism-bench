@@ -6244,7 +6244,7 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 	case "video":
 		target = filepath.Join(dir, "showcase.mp4")
 	case "screenshots", "offrail", "segments":
-		if name == "" || name == "." || name == ".." || len(name) > 255 || strings.ContainsFunc(name, unicode.IsControl) {
+		if name == "" || name == "." || name == ".." || name == string(filepath.Separator) || len(name) > 255 || strings.ContainsFunc(name, unicode.IsControl) {
 			writeErr(w, http.StatusBadRequest, "missing or invalid file name")
 			return
 		}
