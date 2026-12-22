@@ -1,6 +1,6 @@
 # RFC: Go Module Identity Migration (`automagik.si/lmark` -> `realism-bench`)
 
-- **Status:** Accepted (Option A — github.com/automagik-si/realism-bench/v2)
+- **Status:** Accepted & Shipped (Option A — `github.com/automagik-si/realism-bench/v2`)
 - **Date:** 2026-12-21
 - **Owner:** Felipe
 - **Author:** Realism Bench Lead (`t9v0`)
@@ -40,7 +40,7 @@ Verified directly against `dev @ f5d2a28` with Go `1.26.9`:
 | Sibling Automagik Go repos | `workit` uses `module github.com/automagik-si/workit`. Zero sibling `go.mod` files depend on `automagik.si/lmark`. |
 | External non-module reference | `automagik-si/alexandria` (`web/calculator/server/economics.go`, copied at `aa836b7` without a `go.mod`) contains one stale import `"automagik.si/lmark/internal/recipe"`. Documented as a separate cross-repo follow-up; out of scope for this repo. |
 
-## 3. Target Module Path Options (Owner Decision Required)
+## 3. Target Module Path Options (Decided: Option A)
 
 Because `github.com/automagik-si/realism-bench` already carries a **`v2.0.0` git tag** and live releases track `v2.x` (`v2.2`), Go's Semantic Import Versioning (SIV) rules directly affect remote `go install` / `go get` behavior.
 
@@ -131,9 +131,9 @@ Following Realism Bench Lead operating rules (no self-coding; independent cross-
 - **Risk: Rollback needed after merge.**
   - *Mitigation:* Single atomic commit on `dev`; `git revert <commit>` restores `module automagik.si/lmark` and all 130 import lines cleanly with zero data or runtime migration to unwind.
 
-## 7. Decision Log (To Be Filled on Owner Approval)
+## 7. Decision Log
 
 - **Selected Module Path:** `github.com/automagik-si/realism-bench/v2`
-- **Approved By / Date:** Felipe / 2026-12-21
-- **Implementation Branch / Commit:** `chore/housekeep-go-module-v2`
-- **Independent Review Verdict / Report:** Pending Gemini 4 Neon sandbagging review
+- **Approved By / Date:** Felipe / 2026-12-21 (implementation & merge/push/tag `go`)
+- **Implementation Branch / Commit:** `chore/housekeep-go-module-v2` @ `f110b9b2377ac932503fabf4a2ebc02433924d91` (fast-forward merged to `dev`)
+- **Independent Review Verdict / Report:** **`# SHIP`** — Gemini 4 Neon High independent sandbagging audit (`review-housekeep-f110b9b-neon.md`, 0 P0/P1/blocking findings)
