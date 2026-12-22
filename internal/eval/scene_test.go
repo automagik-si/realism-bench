@@ -319,6 +319,9 @@ func TestLiveChromeStarterE2EAndNegativeControl(t *testing.T) {
 	if chkRep.Passed {
 		t.Fatalf("negative control FAILED: broken scene should NOT pass overall gate")
 	}
+	if want := "failed: after the flip, t=4.75: max tile MAE 0.000, want at least 2.000"; !strings.Contains(chkRep.FailureReason, want) {
+		t.Fatalf("failure reason %q does not say %q", chkRep.FailureReason, want)
+	}
 
 	// 4. Negative-control off-rail test: renderAt snaps camera back to the rail every frame, so
 	// setCamera still updates the contract's cached pose (getCamera looks right) but every

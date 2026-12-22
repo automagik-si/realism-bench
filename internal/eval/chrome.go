@@ -6,10 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"os"
 	"os/exec"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -28,11 +28,29 @@ type chromeSession struct {
 	cdp      *cdpClient
 	cmd      *exec.Cmd
 	userData string
-	stderr   bytes.Buffer  // read it only after exited
+	stderr   lockedBuffer
 	exited   chan struct{} // closed when Chrome and its helpers have ended
 
 	mu   sync.Mutex
 	kill func() error // nil once Chrome's process ID may belong to somebody else
+}
+
+// lockedBuffer can be read while Chrome still writes to it.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }
 
 // cdpCall is a DevTools call that prepares Chrome before it loads the submission.
@@ -60,10 +78,6 @@ func startChrome(ctx context.Context, timeout time.Duration, flags []string, set
 	if err != nil {
 		return nil, err
 	}
-	port, err := pickPort()
-	if err != nil {
-		return nil, err
-	}
 	userData, err := os.MkdirTemp("", "rb-chrome-*")
 	if err != nil {
 		return nil, err
@@ -80,7 +94,7 @@ func startChrome(ctx context.Context, timeout time.Duration, flags []string, set
 		"--enable-unsafe-webgpu",
 		"--ignore-gpu-blocklist",
 		"--remote-allow-origins=*",
-		fmt.Sprintf("--remote-debugging-port=%d", port),
+		"--remote-debugging-port=0", // Chrome takes a free port and prints it, see waitDevTools
 		fmt.Sprintf("--user-data-dir=%s", userData),
 	}, flags...)
 
@@ -102,7 +116,7 @@ func startChrome(ctx context.Context, timeout time.Duration, flags []string, set
 
 	readyCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	err = s.connect(readyCtx, port, setup)
+	err = s.connect(readyCtx, setup)
 	if err == nil {
 		return s, nil
 	}
@@ -166,8 +180,8 @@ func (s *chromeSession) Close() {
 	_ = os.RemoveAll(s.userData)
 }
 
-func (s *chromeSession) connect(ctx context.Context, port int, setup []cdpCall) error {
-	wsURL, err := s.waitDevTools(ctx, port)
+func (s *chromeSession) connect(ctx context.Context, setup []cdpCall) error {
+	wsURL, err := s.waitDevTools(ctx)
 	if err != nil {
 		return err
 	}
@@ -189,39 +203,53 @@ func (s *chromeSession) connect(ctx context.Context, port int, setup []cdpCall) 
 
 var errChromeExited = errors.New("it exited before it was ready")
 
+// devToolsLine is what Chrome prints to stderr once its DevTools port is open.
+var devToolsLine = regexp.MustCompile(`(?m)^DevTools listening on ws://(127\.0\.0\.1:\d+)/`)
+
 // waitDevTools returns the DevTools address of Chrome's page.
-func (s *chromeSession) waitDevTools(ctx context.Context, port int) (string, error) {
+func (s *chromeSession) waitDevTools(ctx context.Context) (string, error) {
 	client := &http.Client{
 		Timeout:   5 * time.Second,
 		Transport: &http.Transport{Proxy: nil, DisableKeepAlives: true},
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/json/list", port), nil)
-	if err != nil {
-		return "", err
-	}
 	for {
-		resp, err := client.Do(req)
-		if err == nil {
-			body, _ := io.ReadAll(resp.Body)
-			_ = resp.Body.Close()
-			var targets []struct {
-				Type string `json:"type"`
-				WS   string `json:"webSocketDebuggerUrl"`
-			}
-			if json.Unmarshal(body, &targets) == nil {
-				for _, t := range targets {
-					if t.Type == "page" && t.WS != "" {
-						return t.WS, nil
-					}
-				}
+		if m := devToolsLine.FindStringSubmatch(s.stderr.String()); m != nil {
+			if wsURL := pageTarget(ctx, client, m[1]); wsURL != "" {
+				return wsURL, nil
 			}
 		}
 		select {
 		case <-s.exited:
 			return "", errChromeExited
 		case <-ctx.Done():
-			return "", fmt.Errorf("no DevTools endpoint on port %d: %w", port, ctx.Err())
+			return "", fmt.Errorf("no DevTools endpoint: %w", ctx.Err())
 		case <-time.After(120 * time.Millisecond):
 		}
 	}
+}
+
+// pageTarget returns "" while Chrome has no page yet.
+func pageTarget(ctx context.Context, client *http.Client, addr string) string {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+"/json/list", nil)
+	if err != nil {
+		return ""
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	var targets []struct {
+		Type string `json:"type"`
+		WS   string `json:"webSocketDebuggerUrl"`
+	}
+	if json.NewDecoder(resp.Body).Decode(&targets) != nil {
+		return ""
+	}
+	for _, t := range targets {
+		if t.Type == "page" && t.WS != "" {
+			return t.WS
+		}
+	}
+	return ""
 }

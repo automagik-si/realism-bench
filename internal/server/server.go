@@ -1412,6 +1412,7 @@ var (
 	failureMissingPattern = regexp.MustCompile(`(?i)no such file|cannot find the (?:file|path)|does not exist`)
 	failurePagePrefix     = regexp.MustCompile(`^(?:uncaught )?page error\b`)
 	failureConsolePrefix  = regexp.MustCompile(`^console error\b`)
+	failureCounterfactual = regexp.MustCompile(`^counterfactual intervention "\w+" failed`)
 
 	failureURLPattern = regexp.MustCompile(`\bhttps?://[^\s"'<>\x00]+`)
 	failureRatio      = regexp.MustCompile(`\b\d+\s*/\s*\d+\b`)
@@ -1530,6 +1531,10 @@ func sanitizeFailureText(reason string) string {
 		fallback = "page error"
 	case failureConsolePrefix.MatchString(reason):
 		fallback = "console error"
+	default:
+		if m := failureCounterfactual.FindString(reason); m != "" {
+			fallback = m
+		}
 	}
 
 	var urls, ratios []string

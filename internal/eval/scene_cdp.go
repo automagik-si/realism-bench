@@ -584,6 +584,9 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 
 	logStep("[2/4] Running Chrome conformance, tile determinism, counterfactual & 4-angle off-rail probes…")
 	probeRes, probeErr := runSceneProbes(ctx, sess.cdp, baseURL, rep.EvalSeed, task, rail, pol, shotDir, offRailDir, &rep)
+	if err := ctx.Err(); err != nil {
+		return runstore.EvalReport{}, notEvaluated(bundle, err)
+	}
 	if errors.Is(probeErr, errChromeStart) {
 		return runstore.EvalReport{}, notEvaluated(bundle, probeErr)
 	}
@@ -674,6 +677,8 @@ type probeSummary struct {
 	// OffRailErr is the first Probe D failure; it never holds a path separator so the public
 	// leaderboard shows it as is.
 	OffRailErr string
+	// CounterfactualErr is the first Probe E failure. It may hold the text of a page error.
+	CounterfactualErr string
 }
 
 // offRailFrameChanged reports whether b differs visibly from a: its max tile MAE reaches
@@ -952,44 +957,8 @@ func runSceneProbes(
 
 	// Probe E: Counterfactual causal intervention (if defined by the task)
 	if cf := task.Scene.Counterfactual; cf != nil {
-		cfOK := true
-		dt := 0.25
-		tPre := math.Max(0, cf.FlipTimeS-dt)
-		tPost := math.Min(rail.DurationS, cf.FlipTimeS+dt)
-		ctrlOn := map[string]float64{cf.Control: cf.OnValue}
-		ctrlOff := map[string]float64{cf.Control: cf.OffValue}
-
-		// Pre-flip invariance: default rail vs explicit pre-flip on-state must match
-		_, err1 := sceneSeek(cdp, tPre, nil, pol.SeekRandomTimeout)
-		pngPreA, err2 := capturePNG(cdp)
-		_, err3 := sceneSeek(cdp, tPre, ctrlOn, pol.SeekRandomTimeout)
-		pngPreB, err4 := capturePNG(cdp)
-		if err1 != nil || err2 != nil || err3 != nil || err4 != nil {
-			cfOK = false
-		} else if imgPreA, e1 := decodePNGImage(pngPreA); e1 == nil {
-			if imgPreB, e2 := decodePNGImage(pngPreB); e2 == nil {
-				if CompareTiles(imgPreA, imgPreB, pol.TileSizePx).MaxTileMAE > pol.DeterminismMaxTileMAE {
-					cfOK = false
-				}
-			}
-		}
-
-		// Post-flip causal divergence: on vs off must visibly change rendered tiles
-		_, err5 := sceneSeek(cdp, tPost, ctrlOn, pol.SeekRandomTimeout)
-		pngPostOn, err6 := capturePNG(cdp)
-		_, err7 := sceneSeek(cdp, tPost, ctrlOff, pol.SeekRandomTimeout)
-		pngPostOff, err8 := capturePNG(cdp)
-		if err5 != nil || err6 != nil || err7 != nil || err8 != nil {
-			cfOK = false
-		} else if imgOn, e1 := decodePNGImage(pngPostOn); e1 == nil {
-			if imgOff, e2 := decodePNGImage(pngPostOff); e2 == nil {
-				diff := CompareTiles(imgOn, imgOff, pol.TileSizePx)
-				if diff.MaxTileMAE < pol.CounterfactualMinTileMAE {
-					cfOK = false
-				}
-			}
-		}
-		rep.CounterfactualOK = boolPtr(cfOK)
+		summary.CounterfactualErr = probeCounterfactual(cdp, *cf, rail.DurationS, pol)
+		rep.CounterfactualOK = boolPtr(summary.CounterfactualErr == "")
 	}
 
 	// Probe F: Reload stability (same evalSeed after fresh page reload)
@@ -1061,6 +1030,61 @@ func runSceneProbes(
 	}
 	rep.ParityOK = boolPtr(parityOK)
 	return summary, nil
+}
+
+// probeCounterfactual checks that the control changes nothing before its flip time and something visible
+// after it. It returns "" or what failed first: the step with its error, or the measured value with its
+// limit.
+func probeCounterfactual(cdp *cdpClient, cf tasks.CounterfactualSpec, durationS float64, pol Policy) string {
+	var failure string
+	fail := func(format string, args ...any) {
+		if failure == "" {
+			failure, _, _ = strings.Cut(fmt.Sprintf(format, args...), "\n") // without a JavaScript stack
+		}
+	}
+	// frames captures t under both sets of controls, and compares them unless a step failed.
+	frames := func(when string, t float64, a, b map[string]float64) (TileDiffStats, bool) {
+		var imgs []image.Image
+		failed := false
+		for _, controls := range []map[string]float64{a, b} {
+			with := ""
+			if v, ok := controls[cf.Control]; ok {
+				with = fmt.Sprintf(" with value %g", v)
+			}
+			if _, err := sceneSeek(cdp, t, controls, pol.SeekRandomTimeout); err != nil {
+				failed = true
+				fail("%s, seek(%.2f)%s: %v", when, t, with, err)
+			}
+			raw, err := capturePNG(cdp)
+			if err != nil {
+				failed = true
+				fail("%s, capture at t=%.2f%s: %v", when, t, with, err)
+			}
+			if img, err := decodePNGImage(raw); err == nil {
+				imgs = append(imgs, img)
+			}
+		}
+		if failed || len(imgs) != 2 {
+			return TileDiffStats{}, false
+		}
+		return CompareTiles(imgs[0], imgs[1], pol.TileSizePx), true
+	}
+
+	const dt = 0.25
+	on := map[string]float64{cf.Control: cf.OnValue}
+	off := map[string]float64{cf.Control: cf.OffValue}
+
+	// Pre-flip invariance: default rail vs explicit pre-flip on-state must match
+	tPre := math.Max(0, cf.FlipTimeS-dt)
+	if diff, ok := frames("before the flip", tPre, nil, on); ok && diff.MaxTileMAE > pol.DeterminismMaxTileMAE {
+		fail("before the flip, t=%.2f: max tile MAE %.3f, want at most %.3f", tPre, diff.MaxTileMAE, pol.DeterminismMaxTileMAE)
+	}
+	// Post-flip causal divergence: on vs off must visibly change rendered tiles
+	tPost := math.Min(durationS, cf.FlipTimeS+dt)
+	if diff, ok := frames("after the flip", tPost, on, off); ok && diff.MaxTileMAE < pol.CounterfactualMinTileMAE {
+		fail("after the flip, t=%.2f: max tile MAE %.3f, want at least %.3f", tPost, diff.MaxTileMAE, pol.CounterfactualMinTileMAE)
+	}
+	return failure
 }
 
 func captureSeekSteppedVideo(
@@ -1575,7 +1599,11 @@ func firstSceneFailureReason(rep *runstore.EvalReport, task tasks.Task, p probeS
 	case rep.ParityOK != nil && !*rep.ParityOK:
 		return "live playback diverged from seek(t)"
 	case task.Scene.Counterfactual != nil && rep.CounterfactualOK != nil && !*rep.CounterfactualOK:
-		return fmt.Sprintf("counterfactual intervention %q failed", task.Scene.Counterfactual.Control)
+		reason := fmt.Sprintf("counterfactual intervention %q failed", task.Scene.Counterfactual.Control)
+		if p.CounterfactualErr != "" {
+			reason += ": " + p.CounterfactualErr
+		}
+		return reason
 	case rep.MotionOK != nil && !*rep.MotionOK:
 		return "scene appears static across timestamps"
 	case rep.OffRailOK != nil && !*rep.OffRailOK:

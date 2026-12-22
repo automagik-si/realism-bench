@@ -7,12 +7,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -34,10 +37,10 @@ func useChrome(t *testing.T, script string) {
 	t.Setenv("REALISM_BENCH_CHROME", bin)
 }
 
-// fakeDevTools is a script that runs this test binary as a Chrome that answers every DevTools call. It
-// opens its port after delay, and it drops the connection at call number dropAt (0: never).
-func fakeDevTools(delay time.Duration, dropAt int) string {
-	return fmt.Sprintf("FAKE_CHROME_DELAY=%s FAKE_CHROME_DROP_AT=%d exec '%s' \"$@\"\n", delay, dropAt, os.Args[0])
+// fakeDevTools is a script that runs this test binary as a Chrome that answers DevTools calls. It opens
+// its port after delay, and it drops the connection after that many answers (-1: never).
+func fakeDevTools(delay time.Duration, answers int) string {
+	return fmt.Sprintf("FAKE_CHROME_DELAY=%s FAKE_CHROME_ANSWERS=%d exec '%s' \"$@\"\n", delay, answers, os.Args[0])
 }
 
 func init() {
@@ -45,29 +48,33 @@ func init() {
 	if err != nil {
 		return // a normal test run
 	}
-	dropAt, _ := strconv.Atoi(os.Getenv("FAKE_CHROME_DROP_AT"))
-	var addr string
-	for _, a := range os.Args {
-		if port, ok := strings.CutPrefix(a, "--remote-debugging-port="); ok {
-			addr = "127.0.0.1:" + port
-		}
+	answers, _ := strconv.Atoi(os.Getenv("FAKE_CHROME_ANSWERS"))
+	if !slices.Contains(os.Args, "--remote-debugging-port=0") {
+		fmt.Fprintln(os.Stderr, "Chrome must choose the port itself")
+		os.Exit(1)
 	}
 	time.Sleep(delay)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
 	http.HandleFunc("/json/list", func(w http.ResponseWriter, _ *http.Request) {
-		fmt.Fprintf(w, `[{"type":"page","webSocketDebuggerUrl":"ws://%s/page"}]`, addr)
+		fmt.Fprintf(w, `[{"type":"page","webSocketDebuggerUrl":"ws://%s/page"}]`, ln.Addr())
 	})
 	http.Handle("/page", websocket.Handler(func(ws *websocket.Conn) {
-		for n := 1; ; n++ {
+		for n := 0; n != answers; n++ {
 			var call struct {
 				ID int `json:"id"`
 			}
-			if websocket.JSON.Receive(ws, &call) != nil || n == dropAt {
+			if websocket.JSON.Receive(ws, &call) != nil {
 				return
 			}
 			_ = websocket.JSON.Send(ws, map[string]any{"id": call.ID, "result": map[string]any{}})
 		}
 	}))
-	fmt.Fprintln(os.Stderr, http.ListenAndServe(addr, nil))
+	fmt.Fprintf(os.Stderr, "\nDevTools listening on ws://%s/devtools/browser/fake\n", ln.Addr())
+	fmt.Fprintln(os.Stderr, http.Serve(ln, nil))
 	os.Exit(1)
 }
 
@@ -108,8 +115,8 @@ func TestChromeLeavesNoHelperAndNoProfile(t *testing.T) {
 		{name: "exit", script: "echo no usable sandbox >&2\nexit 3\n", want: "exit status 3 (stderr: no usable sandbox)"},
 		{name: "cancel", script: "exec sleep 90\n", cancel: true, want: "context canceled"},
 		{name: "timeout", script: "exec sleep 90\n", timeout: 5 * time.Second, want: "still not ready after 5s"},
-		{name: "connection lost", script: fakeDevTools(0, 2), want: "connection lost"},
-		{name: "normal stop", script: fakeDevTools(0, 0)},
+		{name: "connection lost", script: fakeDevTools(0, 1), want: "connection lost"},
+		{name: "normal stop", script: fakeDevTools(0, -1)},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -141,7 +148,11 @@ echo $! >'`+pidFile+`.tmp' && mv '`+pidFile+`.tmp' '`+pidFile+`'
 				if err := syscall.Kill(readPID(t, pidFile), 0); err != nil {
 					t.Fatalf("the helper must run until Close: %v", err)
 				}
+				folderGoneEarly := watchProfile(t, sess)
 				sess.Close()
+				if folderGoneEarly() {
+					t.Fatal("the profile folder was removed before Chrome had ended")
+				}
 				if err := sess.killGroup(); !errors.Is(err, os.ErrProcessDone) {
 					t.Fatalf("a collected Chrome must not be signalled again, got %v", err)
 				}
@@ -162,6 +173,36 @@ echo $! >'`+pidFile+`.tmp' && mv '`+pidFile+`.tmp' '`+pidFile+`'
 			}
 		})
 	}
+}
+
+// watchProfile puts a file into the profile folder that the helper does not put back, and looks for it when
+// Close signals Chrome and for a second before the exit counts as complete. Close is the only code that
+// removes the folder.
+func watchProfile(t *testing.T, s *chromeSession) (goneEarly func() bool) {
+	t.Helper()
+	mark := filepath.Join(s.userData, "mark")
+	if err := os.WriteFile(mark, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var gone atomic.Bool
+	look := func() {
+		if _, err := os.Stat(mark); err != nil {
+			gone.Store(true)
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	kill, calls := s.kill, 0
+	s.kill = func() error { // called with s.mu held: first by Close, then by reap
+		look()
+		if calls++; calls == 2 {
+			for end := time.Now().Add(time.Second); time.Now().Before(end) && !gone.Load(); time.Sleep(10 * time.Millisecond) {
+				look()
+			}
+		}
+		return kill()
+	}
+	return gone.Load
 }
 
 func waitForFile(t *testing.T, path string) {
@@ -192,12 +233,31 @@ func readPID(t *testing.T, path string) int {
 }
 
 func TestStartChromeWaitsForASlowStart(t *testing.T) {
-	useChrome(t, fakeDevTools(2*time.Second, 0))
+	useChrome(t, fakeDevTools(2*time.Second, -1))
 	sess, err := waitStart(t, startInBackground(context.Background(), chromeStartTimeout))
 	if err != nil {
 		t.Fatal(err)
 	}
 	sess.Close()
+}
+
+// Until the page is loaded, a lost connection is Chrome's fault, also after the last setup call.
+func TestConnectionLostBeforeThePageIsLoaded(t *testing.T) {
+	setup := []cdpCall{metricsOverride(640, 360)}
+	useChrome(t, fakeDevTools(0, 4+len(setup))) // connect makes 4 calls of its own
+	sess, err := startChrome(context.Background(), chromeStartTimeout, nil, setup...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+	select {
+	case <-sess.cdp.closed:
+	case <-hangtest.TimedOut():
+		hangtest.Fatalf(t, "the connection is still open")
+	}
+	if _, _, err := navigateAndWaitContract(sess.cdp, "about:blank", time.Second); !errors.Is(err, errChromeStart) {
+		t.Fatalf("want errChromeStart, got: %v", err)
+	}
 }
 
 // Signal 0 only asks whether the target exists, so this test is harmless even without the guard.
@@ -224,7 +284,7 @@ func hasVerdict(t *testing.T, runDir string) bool {
 func TestRunSavesNoVerdictWhenChromeDoesNotStart(t *testing.T) {
 	faults := map[string]func(t *testing.T){
 		"exits at once":   func(t *testing.T) { useChrome(t, "exit 3\n") },
-		"connection lost": func(t *testing.T) { useChrome(t, fakeDevTools(0, 3)) },
+		"connection lost": func(t *testing.T) { useChrome(t, fakeDevTools(0, 2)) },
 		"not installed": func(t *testing.T) {
 			path := t.TempDir()
 			for _, tool := range []string{"sh", "bash", "python3"} {
