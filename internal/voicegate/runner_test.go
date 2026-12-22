@@ -2093,15 +2093,29 @@ func TestRunnerAdversarialBypassesAllFailClosed(t *testing.T) {
 	for _, tc := range faultCases {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
+			var (
+				receipt *Receipt
+				signed  []byte
+				err     error
+			)
 			srv := startTestStudioV2Server(t, tc.faults)
 			defer srv.Close()
-			wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/v1/live"
-			cfg := testRunnerConfig(t, wsURL, synthPath, synthSHA)
+			cfg := testRunnerConfig(t, "ws"+strings.TrimPrefix(srv.URL, "http")+"/v1/live", synthPath, synthSHA)
 			if tc.lateFault {
+				// The longer grace makes this run mostly wait. Starting it before t.Parallel lets it wait
+				// next to the other cases, also where only one test runs at a time.
 				cfg.TurnSettleGrace = 0 // applyDefaults: 250ms
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					receipt, signed, err = runGate(t, context.Background(), cfg)
+				}()
+				t.Parallel()
+				<-done
+			} else {
+				t.Parallel()
+				receipt, signed, err = runGate(t, context.Background(), cfg)
 			}
-			receipt, signed, err := runGate(t, context.Background(), cfg)
 			tc.check(t, receipt, signed, err)
 			if len(signed) > 0 {
 				if vErr := VerifyReceipt(signed); vErr != nil {

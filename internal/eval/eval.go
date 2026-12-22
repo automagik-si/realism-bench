@@ -165,6 +165,9 @@ func Run(ctx context.Context, store *runstore.Store, runID string, opts Options)
 		videoOut = filepath.Join(bundle.Dir, "showcase.mp4")
 	}
 	cdpRes, cdpErr := inspectWithChrome(ctx, baseURL, task, shotDir, videoOut)
+	if err := ctx.Err(); err != nil {
+		return runstore.EvalReport{}, notEvaluated(bundle, err)
+	}
 	if errors.Is(cdpErr, errChromeStart) {
 		return runstore.EvalReport{}, notEvaluated(bundle, cdpErr)
 	}
@@ -329,8 +332,8 @@ func round1(v float64) float64 { return float64(int(v*10+0.5)) / 10 }
 func round2(v float64) float64 { return float64(int(v*100+0.5)) / 100 }
 func round3(v float64) float64 { return float64(int(v*1000+0.5)) / 1000 }
 
-// notEvaluated reports a fault of this machine, not of the submission. The run stays saved without a new
-// verdict, so it can be evaluated again.
+// notEvaluated reports a cancel or a fault of this machine, not of the submission. The run stays saved
+// without a new verdict, so it can be evaluated again.
 func notEvaluated(bundle runstore.RunBundle, err error) error {
 	return fmt.Errorf("run %s was not evaluated (evaluate it again with `realism-bench eval %s`): %w", bundle.Meta.ID, bundle.Meta.ID, err)
 }

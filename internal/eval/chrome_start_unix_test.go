@@ -4,114 +4,418 @@ package eval
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
+	"golang.org/x/net/websocket"
+
 	"github.com/automagik-si/realism-bench/v2/internal/hangtest"
 	"github.com/automagik-si/realism-bench/v2/internal/runstore"
+	"github.com/automagik-si/realism-bench/v2/internal/tasks"
 )
 
-// fakeChrome writes a shell script that takes the place of Chrome.
-func fakeChrome(t *testing.T, script string) string {
+// useChrome puts a shell script in the place of Chrome.
+func useChrome(t *testing.T, script string) {
 	t.Helper()
 	bin := filepath.Join(t.TempDir(), "chrome")
 	if err := os.WriteFile(bin, []byte("#!/bin/sh\n"+script), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	return bin
+	t.Setenv("REALISM_BENCH_CHROME", bin)
 }
 
-// startFakeChrome runs startChrome on a shell script that never opens a DevTools endpoint.
-func startFakeChrome(t *testing.T, ctx context.Context, script string) error {
-	t.Helper()
-	bin := fakeChrome(t, script)
-	port, err := pickPort()
+// fakeDevTools is a script that runs this test binary as a Chrome that answers every DevTools call. It
+// opens its port after delay, and it drops the connection at call number dropAt (0: never).
+func fakeDevTools(delay time.Duration, dropAt int) string {
+	return fmt.Sprintf("FAKE_CHROME_DELAY=%s FAKE_CHROME_DROP_AT=%d exec '%s' \"$@\"\n", delay, dropAt, os.Args[0])
+}
+
+func init() {
+	delay, err := time.ParseDuration(os.Getenv("FAKE_CHROME_DELAY"))
 	if err != nil {
-		t.Fatal(err)
+		return // a normal test run
 	}
-	done := make(chan error, 1)
+	dropAt, _ := strconv.Atoi(os.Getenv("FAKE_CHROME_DROP_AT"))
+	var addr string
+	for _, a := range os.Args {
+		if port, ok := strings.CutPrefix(a, "--remote-debugging-port="); ok {
+			addr = "127.0.0.1:" + port
+		}
+	}
+	time.Sleep(delay)
+	http.HandleFunc("/json/list", func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprintf(w, `[{"type":"page","webSocketDebuggerUrl":"ws://%s/page"}]`, addr)
+	})
+	http.Handle("/page", websocket.Handler(func(ws *websocket.Conn) {
+		for n := 1; ; n++ {
+			var call struct {
+				ID int `json:"id"`
+			}
+			if websocket.JSON.Receive(ws, &call) != nil || n == dropAt {
+				return
+			}
+			_ = websocket.JSON.Send(ws, map[string]any{"id": call.ID, "result": map[string]any{}})
+		}
+	}))
+	fmt.Fprintln(os.Stderr, http.ListenAndServe(addr, nil))
+	os.Exit(1)
+}
+
+type startResult struct {
+	sess *chromeSession
+	err  error
+}
+
+func startInBackground(ctx context.Context, timeout time.Duration) <-chan startResult {
+	done := make(chan startResult, 1)
 	go func() {
-		_, _, err := startChrome(ctx, bin, nil, port)
-		done <- err
+		sess, err := startChrome(ctx, timeout, nil)
+		done <- startResult{sess, err}
 	}()
-	// The guard is shorter than chromeStartTimeout, so waiting out the full limit fails here.
+	return done
+}
+
+// waitStart fails a start that hangs. Its limit is shorter than chromeStartTimeout.
+func waitStart(t *testing.T, done <-chan startResult) (*chromeSession, error) {
+	t.Helper()
 	select {
-	case err := <-done:
-		return err
+	case r := <-done:
+		return r.sess, r.err
 	case <-hangtest.TimedOut():
-		hangtest.Fatalf(t, "startChrome kept waiting for a Chrome that had ended")
-		return nil
+		hangtest.Fatalf(t, "startChrome did not return")
+		return nil, nil
 	}
 }
 
-func TestStartChromeEndsWhenChromeExits(t *testing.T) {
-	for name, script := range map[string]string{
-		"exit": "echo no usable sandbox >&2\nexit 3\n",
-		// The background process inherits stderr and outlives the script.
-		"exit with a helper left behind": "sleep 90 &\necho no usable sandbox >&2\nexit 3\n",
-	} {
-		t.Run(name, func(t *testing.T) {
-			err := startFakeChrome(t, context.Background(), script)
-			if !errors.Is(err, errChromeExited) || !strings.Contains(err.Error(), "exit status 3") || !strings.Contains(err.Error(), "no usable sandbox") {
-				t.Fatalf("want the exit, its status and stderr, got: %v", err)
+func TestChromeLeavesNoHelperAndNoProfile(t *testing.T) {
+	cases := []struct {
+		name    string
+		script  string // runs once the helper is up
+		timeout time.Duration
+		cancel  bool
+		want    string // "" for a start that succeeds
+	}{
+		{name: "exit", script: "echo no usable sandbox >&2\nexit 3\n", want: "exit status 3 (stderr: no usable sandbox)"},
+		{name: "cancel", script: "exec sleep 90\n", cancel: true, want: "context canceled"},
+		{name: "timeout", script: "exec sleep 90\n", timeout: 5 * time.Second, want: "still not ready after 5s"},
+		{name: "connection lost", script: fakeDevTools(0, 2), want: "connection lost"},
+		{name: "normal stop", script: fakeDevTools(0, 0)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pidFile, dirFile := filepath.Join(t.TempDir(), "pid"), filepath.Join(t.TempDir(), "dir")
+			// The helper keeps stderr open, outlives its parent, and puts the profile folder back
+			// whenever it is gone. It ends by itself after a minute or more, for a test that fails.
+			useChrome(t, `for a; do case "$a" in --user-data-dir=*) dir="${a#*=}";; esac; done
+echo "$dir" >'`+dirFile+`'
+(n=0; while [ $((n += 1)) -lt 6000 ]; do mkdir -p "$dir/helper"; sleep 0.01; done) &
+echo $! >'`+pidFile+`.tmp' && mv '`+pidFile+`.tmp' '`+pidFile+`'
+`+tc.script)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			timeout := tc.timeout
+			if timeout == 0 {
+				timeout = chromeStartTimeout
+			}
+			done := startInBackground(ctx, timeout)
+			if tc.cancel {
+				waitForFile(t, pidFile)
+				cancel()
+			}
+			sess, err := waitStart(t, done)
+			if tc.want == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := syscall.Kill(readPID(t, pidFile), 0); err != nil {
+					t.Fatalf("the helper must run until Close: %v", err)
+				}
+				sess.Close()
+				if err := sess.killGroup(); !errors.Is(err, os.ErrProcessDone) {
+					t.Fatalf("a collected Chrome must not be signalled again, got %v", err)
+				}
+				sess.Close() // a second Close does nothing
+			} else if !errors.Is(err, errChromeStart) || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("want errChromeStart with %q, got: %v", tc.want, err)
+			}
+
+			if err := syscall.Kill(readPID(t, pidFile), 0); !errors.Is(err, syscall.ESRCH) {
+				t.Fatalf("the helper is still there: %v", err)
+			}
+			dir, err := os.ReadFile(dirFile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(strings.TrimSpace(string(dir))); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("the profile folder is still there: %v", err)
 			}
 		})
 	}
 }
 
-func TestStartChromeEndsWhenCancelled(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	started := filepath.Join(t.TempDir(), "started")
-	go func() {
-		for ctx.Err() == nil {
-			if _, err := os.Stat(started); err == nil {
-				cancel()
-			}
-			time.Sleep(10 * time.Millisecond)
+func waitForFile(t *testing.T, path string) {
+	t.Helper()
+	for timedOut := hangtest.TimedOut(); ; time.Sleep(10 * time.Millisecond) {
+		if _, err := os.Stat(path); err == nil {
+			return
 		}
-	}()
-	if err := startFakeChrome(t, ctx, ": >'"+started+"'\nexec sleep 90\n"); !errors.Is(err, context.Canceled) {
-		t.Fatalf("want context.Canceled, got: %v", err)
+		select {
+		case <-timedOut:
+			hangtest.Fatalf(t, "%s never appeared", path)
+		default:
+		}
 	}
+}
+
+func readPID(t *testing.T, path string) int {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pid
+}
+
+func TestStartChromeWaitsForASlowStart(t *testing.T) {
+	useChrome(t, fakeDevTools(2*time.Second, 0))
+	sess, err := waitStart(t, startInBackground(context.Background(), chromeStartTimeout))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess.Close()
+}
+
+// Signal 0 only asks whether the target exists, so this test is harmless even without the guard.
+func TestSignalProcessGroupRefusesOtherGroups(t *testing.T) {
+	for _, pid := range []int{-1, 0, 1} {
+		cmd := &exec.Cmd{Process: &os.Process{Pid: pid}}
+		if err := signalProcessGroup(cmd, 0); !errors.Is(err, os.ErrProcessDone) {
+			t.Errorf("pid %d: got %v, want ErrProcessDone", pid, err)
+		}
+	}
+}
+
+func hasVerdict(t *testing.T, runDir string) bool {
+	t.Helper()
+	_, err := os.Stat(filepath.Join(runDir, "eval.json"))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+	return err == nil
 }
 
 // A Chrome that does not start says nothing about the submission: Run must return an error and leave the
 // run without a verdict, not save a failed one.
 func TestRunSavesNoVerdictWhenChromeDoesNotStart(t *testing.T) {
-	t.Setenv("REALISM_BENCH_CHROME", fakeChrome(t, "exit 3\n"))
-	for _, task := range []string{"viewer", "r-rain-window"} { // an app task and a scene
-		t.Run(task, func(t *testing.T) {
+	faults := map[string]func(t *testing.T){
+		"exits at once":   func(t *testing.T) { useChrome(t, "exit 3\n") },
+		"connection lost": func(t *testing.T) { useChrome(t, fakeDevTools(0, 3)) },
+		"not installed": func(t *testing.T) {
+			path := t.TempDir()
+			for _, tool := range []string{"sh", "bash", "python3"} {
+				if bin, err := exec.LookPath(tool); err == nil {
+					if err := os.Symlink(bin, filepath.Join(path, tool)); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			t.Setenv("PATH", path)
+			t.Setenv("REALISM_BENCH_CHROME", "")
+			t.Setenv("LMARK_CHROME", "")
+			if bin, err := findChrome(); err == nil {
+				t.Skip("Chrome is installed outside PATH:", bin)
+			}
+		},
+	}
+	scene, err := tasks.Load("r-rain-window")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, fault := range faults {
+		for _, task := range []string{"viewer", scene.ID} { // an app task and a scene
+			t.Run(name+"/"+task, func(t *testing.T) {
+				fault(t)
+				st, err := runstore.Open(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				id, dir, err := st.NewRunDir(task, "agy", "neon")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := st.SaveMeta(dir, runstore.RunMeta{ID: id, Task: task, Harness: "agy", Model: "neon"}); err != nil {
+					t.Fatal(err)
+				}
+				workDir := filepath.Join(dir, "workspace")
+				for name, body := range map[string]string{
+					"index.html": "<!doctype html><canvas></canvas>",
+					"lmark.json": `{"serve": "python3 -m http.server $PORT --bind 127.0.0.1", "entry": "/"}`,
+					"rail.json":  string(scene.RailBytes),
+				} {
+					if err := os.WriteFile(filepath.Join(workDir, name), []byte(body), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+				rep, err := Run(context.Background(), st, id, Options{})
+				if !errors.Is(err, errChromeStart) || !strings.Contains(err.Error(), "realism-bench eval "+id) {
+					t.Fatalf("want errChromeStart and how to evaluate again, got err=%v report=%+v", err, rep)
+				}
+				if hasVerdict(t, dir) {
+					t.Fatal("a verdict was saved")
+				}
+				release, err := acquireEvalLock(context.Background(), st.Root, func(string) {
+					t.Error("the failed evaluation still holds the lock")
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				release()
+
+				if task == scene.ID {
+					rep, err := Check(context.Background(), workDir, CheckOptions{TaskID: task, NoBuild: true})
+					if !errors.Is(err, errChromeStart) || !strings.Contains(err.Error(), "could not be checked") {
+						t.Fatalf("Check: want an error that it could not check, got err=%v report=%+v", err, rep)
+					}
+				}
+			})
+		}
+	}
+}
+
+// The frame-rate pass starts a second Chrome after the gate. When that one does not start, a good
+// submission must not get 0 points for performance. Nothing that the submission does may avoid a verdict.
+func TestLiveChromeFrameRatePassWithoutChrome(t *testing.T) {
+	realChrome, err := findChrome()
+	if err != nil {
+		t.Skip("Chrome not installed:", err)
+	}
+	task, err := tasks.Load("r-rain-window")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const (
+		neverStarts    = "exit 3"
+		startsOnlyOnce = `[ "$(wc -l <"$0.starts")" -eq 1 ] || exit 3`
+	)
+	cases := []struct {
+		name        string
+		fpsChrome   string                   // what Chrome does when it starts for the frame-rate pass
+		edit        func(main string) string // changes the submission
+		cancel      bool
+		wantErr     error // no verdict
+		wantVerdict bool  // Passed in the saved verdict
+	}{
+		{name: "good submission", fpsChrome: neverStarts, wantErr: errChromeStart},
+		{name: "cancelled", fpsChrome: "exec sleep 90", cancel: true, wantErr: context.Canceled},
+		{
+			name: "submission failed the gate", fpsChrome: neverStarts, wantVerdict: false,
+			edit: func(main string) string {
+				return strings.ReplaceAll(main, "signLight.intensity = 6.5 * ePower;", "signLight.intensity = 6.5;")
+			},
+		},
+		{
+			// The first attempt loads the submission, which breaks it. The second one cannot start.
+			name: "submission breaks the pass", fpsChrome: startsOnlyOnce, wantVerdict: true,
+			edit: func(main string) string {
+				return main + `
+const benchPlay = window.realismBench.play;
+window.realismBench.play = (t) => { if (t === 0) throw new Error("no playback from the start"); return benchPlay(t); };
+`
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			useChrome(t, `for a; do if [ "$a" = --disable-gpu-vsync ]; then
+echo start >>"$0.starts"
+`+tc.fpsChrome+`
+fi; done
+exec '`+realChrome+`' "$@"
+`)
 			st, err := runstore.Open(t.TempDir())
 			if err != nil {
 				t.Fatal(err)
 			}
-			id, dir, err := st.NewRunDir(task, "agy", "neon")
+			id, dir, err := st.NewRunDir(task.ID, "starter", "test")
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := st.SaveMeta(dir, runstore.RunMeta{ID: id, Task: task, Harness: "agy", Model: "neon"}); err != nil {
+			if err := task.CopyStarter(filepath.Join(dir, "workspace")); err != nil {
 				t.Fatal(err)
 			}
-			for name, body := range map[string]string{
-				"index.html": "<!doctype html><canvas></canvas>",
-				"lmark.json": `{"serve": "python3 -m http.server $PORT --bind 127.0.0.1", "entry": "/"}`,
-				"rail.json":  "{}",
-			} {
-				if err := os.WriteFile(filepath.Join(dir, "workspace", name), []byte(body), 0o644); err != nil {
+			if err := st.SaveMeta(dir, runstore.RunMeta{
+				ID: id, Task: task.ID, SuiteVersion: task.SuiteVersion, TaskVersion: task.TaskVersion,
+				ProtocolVersion: task.ProtocolVersion, Harness: "starter", Model: "baseline",
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if tc.edit != nil {
+				path := filepath.Join(dir, "workspace", "src", "main.js")
+				before, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				after := tc.edit(string(before))
+				if after == string(before) {
+					t.Fatal("the edit changed nothing")
+				}
+				if err := os.WriteFile(path, []byte(after), 0o644); err != nil {
 					t.Fatal(err)
 				}
 			}
-			rep, err := Run(context.Background(), st, id, Options{})
-			if !errors.Is(err, errChromeStart) || !strings.Contains(err.Error(), "realism-bench eval "+id) {
-				t.Fatalf("want errChromeStart and how to evaluate again, got err=%v report=%+v", err, rep)
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+			defer cancel()
+			starts := os.Getenv("REALISM_BENCH_CHROME") + ".starts"
+			if tc.cancel {
+				go func() {
+					for ctx.Err() == nil {
+						if _, err := os.Stat(starts); err == nil {
+							cancel()
+						}
+						time.Sleep(10 * time.Millisecond)
+					}
+				}()
 			}
-			if _, err := os.Stat(filepath.Join(dir, "eval.json")); !errors.Is(err, os.ErrNotExist) {
-				t.Fatalf("a verdict was saved: %v", err)
+			rep, err := Run(ctx, st, id, Options{SkipVideo: true, CaptureWidth: 640, CaptureHeight: 360})
+			if _, serr := os.Stat(starts); serr != nil {
+				t.Fatalf("Chrome was never started for the frame-rate pass: err=%v report=%+v", err, rep)
+			}
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) || hasVerdict(t, dir) {
+					t.Fatalf("want %v and no verdict, got err=%v verdict=%v", tc.wantErr, err, hasVerdict(t, dir))
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("want a verdict, got: %v", err)
+			}
+			raw, err := os.ReadFile(filepath.Join(dir, "eval.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var saved runstore.EvalReport
+			if err := json.Unmarshal(raw, &saved); err != nil {
+				t.Fatal(err)
+			}
+			if saved.Passed != tc.wantVerdict || saved.AvgFPS != 0 {
+				t.Fatalf("saved verdict: passed=%v avg_fps=%v reason=%q, want passed=%v and no frame rate",
+					saved.Passed, saved.AvgFPS, saved.FailureReason, tc.wantVerdict)
 			}
 		})
 	}
