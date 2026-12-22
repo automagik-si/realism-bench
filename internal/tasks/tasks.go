@@ -119,7 +119,8 @@ func FindTasksDir() string {
 	for _, env := range []string{"REALISM_BENCH_TASKS_DIR", "LMARK_TASKS_DIR"} {
 		if v := strings.TrimSpace(os.Getenv(env)); v != "" {
 			if st, err := os.Stat(v); err == nil && st.IsDir() {
-				return v
+				abs, _ := filepath.Abs(v)
+				return abs
 			}
 		}
 	}

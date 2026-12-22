@@ -8,9 +8,8 @@ import (
 func TestReduceCodexTOML(t *testing.T) {
 	got, err := reduceCodexTOML([]byte(`model = "gpt-personal"
 model_provider = "lab"
-notify = [
-  "run",
-]
+notify = ["run", "a#b"] # comment
+model_providers.dotted.name = "kept"
 [mcp_servers.notes]
 command = "notes"
 [model_providers.lab] # endpoint
@@ -26,6 +25,7 @@ model = "gpt-other"
 		t.Fatal(err)
 	}
 	want := `model_provider = "lab"
+model_providers.dotted.name = "kept"
 [model_providers.lab] # endpoint
 base_url = "http://127.0.0.1:1/v1"
 [model_providers.lab.http_headers]
@@ -33,6 +33,34 @@ X-Team = "a"
 `
 	if string(got) != want {
 		t.Errorf("reduceCodexTOML =\n%s\nwant\n%s", got, want)
+	}
+}
+
+// Anything the filter does not fully understand has to stop the run: a table it misses could
+// carry personal settings into the sandbox.
+func TestReduceCodexTOMLFailsClosed(t *testing.T) {
+	const kept = "[model_providers.lab]\nbase_url = \"http://127.0.0.1:1/v1\"\n"
+	for name, raw := range map[string]string{
+		"escaped table":    kept + "[\"mcp\\u005fservers\".notes]\ncommand = \"x\"\n",
+		"multiline string": "developer_instructions = \"\"\"\n[model_providers.x]\nPRIVATE\n\"\"\"\n",
+		"literal string":   "developer_instructions = '''\n[model_providers.x]\n'''\n",
+		"multiline array":  "notify = [\n  \"a\",\n]\n",
+		"open string":      "model = \"gpt\n",
+		"no value":         "model_provider\n",
+		"garbage":          "}{ not toml",
+		"escaped quote":    "model = \"a\\\"\n[model_providers.x]\n",
+	} {
+		if got, err := reduceCodexTOML([]byte(raw)); err == nil {
+			t.Errorf("%s was accepted as\n%s", name, got)
+		}
+	}
+	got, err := reduceCodexTOML([]byte(kept + `[projects."/src/[work]"] # [model_providers.x]
+trust_level = "PRIVATE"
+["mcp_servers".notes]
+"quoted-1.0" = "PRIVATE"
+`))
+	if err != nil || string(got) != kept {
+		t.Errorf("quoted names: %v\n%s", err, got)
 	}
 }
 

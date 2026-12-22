@@ -42,6 +42,15 @@ func (s *Sandbox) Finish() error {
 		return nil
 	}
 	defer s.closeSessions()
+	private := s.private
+	s.private = "" // the runner also defers Finish; one attempt is enough
+	// The agent may have removed its own access to directories it made.
+	_ = filepath.WalkDir(private, func(path string, d fs.DirEntry, _ error) error {
+		if d != nil && d.IsDir() {
+			_ = os.Chmod(path, 0o700)
+		}
+		return nil
+	})
 	var errs []error
 	for _, d := range s.sessions {
 		if err := mergeTree(d.private, d.host); err != nil {
@@ -49,13 +58,18 @@ func (s *Sandbox) Finish() error {
 		}
 	}
 	if len(errs) > 0 {
-		return fmt.Errorf("session logs left in %s: %w", s.private, errors.Join(errs...))
+		return fmt.Errorf("session logs left in %s: %w", private, errors.Join(errs...))
 	}
-	if err := os.RemoveAll(s.private); err != nil {
+	if err := os.RemoveAll(private); err != nil {
 		return fmt.Errorf("remove sandbox directory: %w", err)
 	}
-	s.private = ""
 	return nil
+}
+
+// discard removes the private directories of a launch that never happened.
+func (s *Sandbox) discard() {
+	s.closeSessions()
+	_ = os.RemoveAll(s.private)
 }
 
 func (s *Sandbox) closeSessions() {

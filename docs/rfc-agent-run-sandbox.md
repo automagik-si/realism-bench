@@ -27,10 +27,12 @@ The harness command is wrapped in [bubblewrap](https://github.com/containers/bub
 1. `/` read-only; new `/proc`, `/dev`, PID and IPC namespaces; GPU nodes (`/dev/dri`, `/dev/nvidia*`, `/dev/kfd`, `/dev/dxg`) passed through.
 2. Private `/tmp`, `/var/tmp` and `/run`. Only DNS and driver paths under `/run` come back, so the user's D-Bus, systemd, tmux and container-engine sockets are gone. Those sockets would otherwise start processes outside the sandbox.
 3. An empty, private, disk-backed home directory (under `<store>/.sandbox/`, removed after the run). This is an allowlist: a checkout, an SSH key or another harness's logs anywhere under the home directory are hidden without having to be known.
-4. Read-only: `PATH` directories under the home directory, and the installations of the harness, node, npm, bun, git, python3, ffmpeg and Chrome.
+4. Read-only: `PATH` directories under the home directory, and what the harness, node, npm, bun, git, python3, ffmpeg and Chrome need: the program's `bin` directory with the `lib`, `lib64` and `libexec` beside it, its `node_modules`, or just the file. A whole tool home such as `~/.cargo` or `~/go` is never mounted, because it also holds credentials and downloaded sources.
 5. Writable: the harness's own state and login directory (table below), and any `--sandbox-bind`.
 6. Masks over anything the steps above left visible: the run store, the `tasks/` checkout in use, old session logs, harness daemon sockets, and every other `realism-bench` binary found.
 7. Writable: this run's `workspace/`, at its usual path. Its parent run directory is not mounted.
+
+Mounts and masks use real paths. A symlink on the way, such as a state directory or settings file kept in a dotfiles checkout, is recreated as a symlink, so the masks hold through it too.
 
 The sandbox shares the network namespace. The model API, `npm ci` and the loopback server used by `shot` and `check` need it.
 
@@ -38,10 +40,10 @@ The sandbox shares the network namespace. The model API, `npm ci` and the loopba
 
 | Harness | Writable state | Empty during the run, then merged back | Old transcripts and daemons hidden |
 |---|---|---|---|
-| claude | `~/.claude` (and `CLAUDE_CONFIG_DIR`); a private copy of `~/.claude.json` | `projects/` (also holds auto-memory) | prompt and file history, pasted text, tasks, daemon |
+| claude | `~/.claude` (and `CLAUDE_CONFIG_DIR`); a private copy of `~/.claude.json`, and a reduced one of `$CLAUDE_CONFIG_DIR/.claude.json` | `projects/` (also holds auto-memory) | prompt and file history, pasted text, tasks, daemon |
 | codex | `~/.codex` (and `CODEX_HOME`) | `sessions/` | history, archives, logs, SQLite state, app-server sockets |
 | agy, gemini | `~/.gemini`, `~/.config/antigravity` | `antigravity*/brain/` | conversations, history, logs, daemon |
-| alex | `~/.alex`, `~/.alex-harness`, `~/.config/alex` (and `ALEX_HOME`) | `sessions/` | daemon, live-preview and trajectory state |
+| alex | `~/.alex`, `~/.alex-harness`, `~/.config/alex` (and `ALEX_HOME`) | `sessions/`, `ALEX_SESSIONS_DIR` | daemon, live-preview and trajectory state |
 | omp | `~/.omp` | `agent/sessions/` of the profile in use | other profiles' sessions, history, logs |
 | qwen | `~/.qwen`, `QWEN_HOME`, the resolved runtime directory | `projects/` | temporary, debug and history files |
 | dsh | `~/.dsh`, `~/.dsh-tui` (and `DSH_HOME`) | `sessions/` | attachments |
@@ -65,7 +67,7 @@ A run should measure the harness and the model, not the operator's setup. Person
 | omp | none that leaves project files alone | the default profile's `config.yml` (model roles) is emptied; `models.yml` stays, as it defines endpoints. |
 | qwen | `QWEN_CODE_SAFE_MODE=1` | `settings.json` keeps providers, login, `env`, model and runtime directory. |
 
-`ANTHROPIC_MODEL`, `ANTHROPIC_SMALL_FAST_MODEL`, `CLAUDE_CODE_SUBAGENT_MODEL`, `PI_*_MODEL` and the alex skill and task directories are also dropped, from the environment and from the `env` block of a settings file. A settings file that cannot be parsed stops the run.
+`ANTHROPIC_MODEL`, `ANTHROPIC_SMALL_FAST_MODEL`, `CLAUDE_CODE_SUBAGENT_MODEL`, `PI_*_MODEL` and the alex skill and task directories are also dropped, from the environment and from the `env` block of a settings file. A settings file that cannot be parsed stops the run. For codex this is strict: only plain table headers and single-line values are accepted, because no TOML parser is among the dependencies and a misread table could carry personal settings through. A multi-line string or array has to be rewritten first.
 
 Not isolated:
 
@@ -81,7 +83,11 @@ Not isolated:
 
 Everything else the agent writes under its home directory or `/tmp` is discarded.
 
-A harness that needs something else (a wrapper script, an MCP server, a hook that lives elsewhere in the home directory) reports it as missing. Add it with `--sandbox-bind ~/path` (read-only) or `~/path:rw`, comma-separated, or with `REALISM_BENCH_SANDBOX_BIND`. An explicit bind also brings back a piece of personal configuration, but never the run store or the `tasks/` checkout in use.
+A harness that needs something else (a wrapper script, an MCP server, a hook that lives elsewhere in the home directory) reports it as missing. Add it with `--sandbox-bind ~/path` (read-only) or `~/path:rw`, comma-separated, or with `REALISM_BENCH_SANDBOX_BIND`. A bind never brings back anything the sandbox hides on purpose: the run store, the `tasks/` checkout in use, old session logs and personal configuration. Limits:
+
+- Binding a path inside a hidden harness directory, such as `~/.claude/agents/a.md`, is refused. There is no way to expose one file of it.
+- Binding a directory that contains such a path works, and that part of it stays empty.
+- If a hidden directory holds symlinks into a directory you bind, their targets are readable there, although the harness does not load them.
 
 ## Decisions
 
@@ -116,7 +122,7 @@ The evaluator now draws a random seed when it first evaluates a run, which is af
 
 ### Environment
 
-In every mode the agent's environment loses `REALISM_BENCH_*` and `LMARK_*` variables, which can hold submit tokens and OAuth secrets, except the Chrome selection ones and those the runner sets. Any variable whose value contains the configured cloud token is dropped too. Other variables stay, because harnesses log in with them.
+In every mode the agent's environment loses `REALISM_VLLM_METRICS` and all `REALISM_BENCH_*` and `LMARK_*` variables, which can hold submit tokens and OAuth secrets, except the Chrome selection ones and those the runner sets. Any variable whose value contains the configured cloud token is dropped too. Other variables stay, because harnesses log in with them.
 
 ### Recording that a run was sandboxed (**owner decision**)
 

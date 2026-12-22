@@ -171,6 +171,7 @@ type mount struct {
 
 type planner struct {
 	req     Request
+	workDir string // real path
 	home    string // real path
 	rawHome string // $HOME as set
 	private string
@@ -182,13 +183,27 @@ type planner struct {
 	out     *Sandbox
 }
 
-// Prepare builds the mount plan, creates the run's private directories under
-// <store>/.sandbox and checks that bwrap accepts the plan.
-func Prepare(req Request) (_ *Sandbox, err error) {
+// Prepare builds the mount plan and checks that bwrap accepts it.
+func Prepare(req Request) (*Sandbox, error) {
 	bwrap, err := exec.LookPath("bwrap")
 	if err != nil {
 		return nil, errors.New("bwrap not found on PATH")
 	}
+	p, err := buildPlan(req)
+	if err != nil {
+		return nil, err
+	}
+	p.out.argv = append([]string{bwrap}, p.args()...)
+	if err := probe(p.out.argv); err != nil {
+		p.out.discard()
+		return nil, fmt.Errorf("start agent sandbox: %w", err)
+	}
+	return p.out, nil
+}
+
+// buildPlan decides every mount and creates the run's private directories under
+// <store>/.sandbox. It does not need bwrap.
+func buildPlan(req Request) (_ *planner, err error) {
 	rawHome, err := os.UserHomeDir()
 	if err != nil {
 		return nil, err
@@ -216,15 +231,14 @@ func Prepare(req Request) (_ *Sandbox, err error) {
 	if private, err = filepath.EvalSymlinks(private); err != nil {
 		return nil, err
 	}
-	s := &Sandbox{private: private}
+	s := &Sandbox{private: private, env: []string{"TMPDIR=/tmp"}}
 	defer func() {
 		if err != nil {
-			s.closeSessions()
-			_ = os.RemoveAll(private)
+			s.discard()
 		}
 	}()
 	p := &planner{
-		req: req, home: home, rawHome: filepath.Clean(rawHome), private: private, out: s,
+		req: req, workDir: workDir, home: home, rawHome: filepath.Clean(rawHome), private: private, out: s,
 		hidden: []string{home, "/tmp", "/var/tmp", "/run"},
 		binds:  map[string]mount{}, masks: map[string]mount{},
 	}
@@ -258,22 +272,26 @@ func Prepare(req Request) (_ *Sandbox, err error) {
 		if within(home, real) {
 			return nil, fmt.Errorf("sandbox bind %s would expose the whole home directory", b.Path)
 		}
-		if p.isSecret(real) {
-			return nil, fmt.Errorf("sandbox bind %s is hidden from agents and cannot be exposed", b.Path)
+		masked := p.isSecret(real)
+		for dst := range p.masks {
+			masked = masked || within(real, dst)
+		}
+		if masked {
+			return nil, fmt.Errorf("sandbox bind %s is hidden from agents (runs, rubrics, old logs or personal configuration) and cannot be exposed", b.Path)
 		}
 		p.bind(b.Path, b.Writable)
-		delete(p.masks, real) // an explicit bind wins over a harness mask, never over a secret
 	}
 	for _, dir := range p.secrets {
 		if p.visible(dir) {
 			p.mask(mount{"--tmpfs", "", dir})
 		}
 	}
-	if err := p.addCLI(); err != nil {
-		return nil, err
-	}
+	return p, p.addCLI()
+}
 
-	argv := append([]string{bwrap}, baseArgs()...)
+// args returns the plan as bwrap arguments.
+func (p *planner) args() []string {
+	argv := baseArgs()
 	for _, pattern := range []string{"/dev/dri", "/dev/nvidia*", "/dev/kfd", "/dev/dxg"} {
 		nodes, _ := filepath.Glob(pattern)
 		for _, n := range nodes {
@@ -292,24 +310,18 @@ func Prepare(req Request) (_ *Sandbox, err error) {
 			argv = append(argv, "--tmpfs", dir)
 		}
 	}
-	argv = append(argv, "--bind", privHome, home)
-	if p.rawHome != home && p.isHidden(p.rawHome) {
+	argv = append(argv, "--bind", filepath.Join(p.private, "home"), p.home)
+	if p.rawHome != p.home && p.isHidden(p.rawHome) {
 		// $HOME is reached through a symlink that the empty directories above just hid.
-		argv = append(argv, "--symlink", home, p.rawHome)
+		argv = append(argv, "--symlink", p.home, p.rawHome)
 	}
 	argv = appendMounts(argv, p.binds)
 	argv = appendMounts(argv, p.masks)
-	argv = append(argv, "--bind", workDir, workDir)
-	if lex := p.lexical(req.WorkDir); lex != workDir && p.isHidden(lex) {
-		argv = append(argv, "--bind", workDir, lex)
+	argv = append(argv, "--bind", p.workDir, p.workDir)
+	if lex := p.lexical(p.req.WorkDir); lex != p.workDir && p.isHidden(lex) {
+		argv = append(argv, "--bind", p.workDir, lex)
 	}
-	argv = append(argv, "--chdir", req.WorkDir)
-	s.argv = argv
-	s.env = append(s.env, "TMPDIR=/tmp")
-	if err := probe(argv); err != nil {
-		return nil, fmt.Errorf("start agent sandbox: %w", err)
-	}
-	return s, nil
+	return append(argv, "--chdir", p.req.WorkDir)
 }
 
 // appendMounts emits mounts parents first, so a nested mount is never covered by its parent.
@@ -379,32 +391,45 @@ func (p *planner) lexical(path string) string {
 	return path
 }
 
-// bind exposes an existing host path at its real location and, when a symlink that led there is
-// hidden, at the location it was asked for. Missing and secret paths are skipped.
+// bind exposes an existing host path at its real location. Missing and secret paths are skipped.
 func (p *planner) bind(path string, writable bool) {
 	real, err := filepath.EvalSymlinks(path)
 	if err != nil || within(p.home, real) || p.isSecret(real) {
 		return
 	}
-	p.addBind(real, real, writable)
-	if lex := p.lexical(path); lex != real && p.isHidden(lex) && !p.visible(lex) {
-		p.addBind(real, lex, writable)
+	if writable {
+		p.addBind(mount{"--bind", real, real})
+	} else if !p.visible(real) {
+		p.addBind(mount{"--ro-bind", real, real})
+	}
+	p.link(path, real)
+}
+
+// link recreates the hidden symlinks between path and real. Mounting the target there instead
+// would let it escape the masks, which cover real paths only.
+func (p *planner) link(path, real string) {
+	for i := 0; i < 16; i++ {
+		if lex := p.lexical(path); lex != real && !p.visible(lex) {
+			p.addBind(mount{"--symlink", real, lex})
+		}
+		target, err := os.Readlink(path)
+		if err != nil {
+			return
+		}
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(filepath.Dir(path), target)
+		}
+		path = target
 	}
 }
 
-func (p *planner) addBind(src, dst string, writable bool) {
-	if !writable {
-		if !p.visible(dst) {
-			p.binds[dst] = mount{"--ro-bind", src, dst}
-		}
-		return
-	}
-	for old, m := range p.binds {
-		if m.kind == "--ro-bind" && within(old, dst) {
-			delete(p.binds, old) // it would cover part of the writable directory
+func (p *planner) addBind(m mount) {
+	for dst, old := range p.binds {
+		if within(dst, m.dst) && (old.kind == "--symlink" || (m.kind == "--bind" && old.kind == "--ro-bind")) {
+			delete(p.binds, dst) // it would clash with, or cover part of, the new directory
 		}
 	}
-	p.binds[dst] = mount{"--bind", src, dst}
+	p.binds[m.dst] = m
 }
 
 func (p *planner) mask(m mount) { p.masks[m.dst] = m }
@@ -469,41 +494,35 @@ func (p *planner) addTool(name string, wholeDir bool) {
 		return
 	}
 	if p.isHidden(real) {
-		p.bind(p.installRoot(real, wholeDir), false)
-	}
-	// Expose each hop of a symlink chain, such as a version manager's "current" link.
-	for hop, i := path, 0; i < 16; i++ {
-		p.bind(hop, false)
-		target, lerr := os.Readlink(hop)
-		if lerr != nil {
-			return
+		for _, dir := range p.installPaths(real, wholeDir) {
+			p.bind(dir, false)
 		}
-		if !filepath.IsAbs(target) {
-			target = filepath.Join(filepath.Dir(hop), target)
-		}
-		hop = target
 	}
+	p.bind(path, false)
 }
 
-// installRoot picks the smallest directory a program is likely to need: its node_modules tree,
-// the prefix above its bin directory, or just the file.
-func (p *planner) installRoot(real string, wholeDir bool) string {
+// installPaths picks the least a program is likely to need: its node_modules tree, its bin and
+// library directories, or just the file. The prefix itself stays hidden: tool homes such as
+// ~/.cargo and ~/go also hold credentials and downloaded sources.
+func (p *planner) installPaths(real string, wholeDir bool) []string {
 	if i := strings.Index(real, "/node_modules/"); i >= 0 {
-		return real[:i+len("/node_modules")]
+		return []string{real[:i+len("/node_modules")]}
 	}
 	dir := filepath.Dir(real)
 	if filepath.Base(dir) == "bin" {
-		prefix := filepath.Dir(dir)
+		prefix, paths := filepath.Dir(dir), []string{dir}
 		_, gitErr := os.Lstat(filepath.Join(prefix, ".git"))
 		if gitErr != nil && !within(p.home, prefix) && prefix != filepath.Join(p.home, ".local") {
-			return prefix
+			for _, lib := range []string{"lib", "lib64", "libexec", "pyvenv.cfg"} {
+				paths = append(paths, filepath.Join(prefix, lib))
+			}
 		}
-		return dir
+		return paths
 	}
 	if wholeDir && !within(p.home, dir) {
-		return dir
+		return []string{dir}
 	}
-	return real
+	return []string{real}
 }
 
 // addHarnessState exposes the harness's own login and state, with old session logs and daemon
@@ -533,9 +552,10 @@ func (p *planner) addHarnessState() error {
 		}
 		for _, c := range st.configs {
 			real, err := filepath.EvalSymlinks(c.path)
-			if err != nil || !p.visible(real) {
+			if err != nil {
 				continue
 			}
+			p.link(c.path, real)
 			raw, err := c.read()
 			if err != nil {
 				return err
@@ -552,8 +572,9 @@ func (p *planner) addHarnessState() error {
 		for _, pattern := range st.hidden {
 			matches, _ := filepath.Glob(pattern)
 			for _, m := range matches {
+				// Mask a hidden target too: a later bind could bring it back.
 				real, err := filepath.EvalSymlinks(m)
-				if err != nil || !p.visible(real) {
+				if err != nil || within(p.home, real) {
 					continue
 				}
 				if _, done := p.masks[real]; done {
@@ -583,8 +604,7 @@ func (p *planner) addHarnessState() error {
 
 // addSessions gives the agent an empty log directory in place of dir.
 func (p *planner) addSessions(dir string) error {
-	parent, err := filepath.EvalSymlinks(filepath.Dir(dir))
-	if err != nil || !p.visible(parent) {
+	if _, err := os.Stat(filepath.Dir(dir)); err != nil {
 		return nil // that variant of the harness has never run here
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -594,6 +614,10 @@ func (p *planner) addSessions(dir string) error {
 	if err != nil {
 		return err
 	}
+	if within(p.home, real) {
+		return fmt.Errorf("session directory %s contains the home directory", dir)
+	}
+	p.link(dir, real)
 	if _, done := p.masks[real]; done {
 		return nil
 	}
@@ -651,22 +675,21 @@ func (p *planner) addCLI() error {
 	serve := func(path string) {
 		if real, err := filepath.EvalSymlinks(path); err == nil {
 			p.mask(mount{"--ro-bind", clean, real})
-			if lex := p.lexical(path); lex != real && p.isHidden(lex) {
-				if fi, lerr := os.Lstat(path); lerr == nil && fi.Mode()&os.ModeSymlink == 0 {
-					p.mask(mount{"--ro-bind", clean, lex})
-				}
-			}
+			p.link(path, real)
 		}
 	}
 	modules := map[string]bool{"/usr/lib/node_modules": true, "/usr/local/lib/node_modules": true}
+	dirs := filepath.SplitList(os.Getenv("PATH"))
 	for dst := range p.binds {
+		dirs = append(dirs, dst)
 		if filepath.Base(dst) == "node_modules" {
 			modules[dst] = true
 		}
+		modules[filepath.Join(dst, "node_modules")] = true
 		modules[filepath.Join(dst, "lib", "node_modules")] = true
 	}
 	copies := []string{exe}
-	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
+	for _, dir := range dirs {
 		for _, pattern := range cliNames[:2] {
 			found, _ := filepath.Glob(filepath.Join(dir, pattern))
 			copies = append(copies, found...)

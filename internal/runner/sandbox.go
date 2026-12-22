@@ -54,7 +54,8 @@ func agentBaseEnv(environ []string, cloudToken string) []string {
 	out := make([]string, 0, len(environ))
 	for _, kv := range environ {
 		key, val, _ := strings.Cut(kv, "=")
-		own := strings.HasPrefix(key, "REALISM_BENCH_") || strings.HasPrefix(key, "LMARK_")
+		own := strings.HasPrefix(key, "REALISM_BENCH_") || strings.HasPrefix(key, "LMARK_") ||
+			key == "REALISM_VLLM_METRICS" // older alias; the URL can hold a password
 		if (own && !agentEnvKeep[key]) || (cloudToken != "" && strings.Contains(val, cloudToken)) {
 			continue
 		}

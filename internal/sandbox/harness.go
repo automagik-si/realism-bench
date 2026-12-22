@@ -114,24 +114,40 @@ func dropJSON(keys ...string) func([]byte) ([]byte, error) {
 
 // codexKeep are the top-level config.toml keys that select an endpoint or a login.
 var codexKeep = map[string]bool{
-	"model_provider": true, "openai_base_url": true, "chatgpt_base_url": true,
+	"model_providers": true, "model_provider": true, "openai_base_url": true, "chatgpt_base_url": true,
 	"cli_auth_credentials_store": true, "forced_login_method": true, "forced_chatgpt_workspace_id": true,
 }
 
-// tomlTable matches a table header and captures the first part of its name.
-var tomlTable = regexp.MustCompile(`^\s*\[\[?\s*([A-Za-z0-9_-]+)[^\[\]]*\]\]?\s*(#.*)?$`)
+// The TOML this filter understands, one line at a time: a table header, or a key whose value has
+// every string closed. Each captures the first part of the name.
+const (
+	tomlPart = `[A-Za-z0-9_-]+|"[^"\\]*"|'[^']*'`
+	tomlName = `(` + tomlPart + `)(?:\s*\.\s*(?:` + tomlPart + `))*\s*`
+)
 
-// reduceCodexTOML keeps codexKeep and the [model_providers.*] tables. It works on lines: the kept
-// keys are single-line strings, and a dropped table is dropped up to the next table header.
+var (
+	tomlTable = regexp.MustCompile(`^\s*\[\[?\s*` + tomlName + `\]\]?\s*(?:#.*)?$`)
+	tomlKey   = regexp.MustCompile(`^\s*` + tomlName + `=(?:[^"'#]|"(?:[^"\\]|\\.)*"|'[^']*')+(?:#.*)?$`)
+)
+
+// reduceCodexTOML keeps codexKeep and the [model_providers.*] tables. No TOML parser is among the
+// dependencies, so any other syntax, such as a multi-line value, is an error: a table header it
+// misread could carry personal settings through.
 func reduceCodexTOML(raw []byte) ([]byte, error) {
 	var out []string
 	top, keepTable := true, false
-	for _, line := range strings.Split(string(raw), "\n") {
-		if m := tomlTable.FindStringSubmatch(line); m != nil {
-			top, keepTable = false, m[1] == "model_providers"
+	for i, line := range strings.Split(string(raw), "\n") {
+		if line = strings.TrimSpace(line); line == "" || line[0] == '#' {
+			continue
 		}
-		key, _, _ := strings.Cut(line, "=")
-		if (top && codexKeep[strings.TrimSpace(key)]) || (!top && keepTable) {
+		table, key := tomlTable.FindStringSubmatch(line), tomlKey.FindStringSubmatch(line)
+		if (table == nil && key == nil) || strings.Contains(line, `"""`) || strings.Contains(line, "'''") {
+			return nil, fmt.Errorf("line %d is not a plain table header or single-line key; rewrite it, or run with --sandbox=off", i+1)
+		}
+		if table != nil {
+			top, keepTable = false, strings.Trim(table[1], `"'`) == "model_providers"
+		}
+		if keepTable || (top && codexKeep[strings.Trim(key[1], `"'`)]) {
 			out = append(out, line)
 		}
 	}
@@ -203,10 +219,10 @@ func stateOf(id string, req Request, home string) (harnessState, bool) {
 			st.hidden = append(st.hidden, in(d, "history.jsonl", "file-history", "paste-cache", "session-env",
 				"sessions", "shell-snapshots", "tasks", "todos", "teams", "jobs", "plans", "daemon", "debug", "backups",
 				"agents", "skills", "plugins", "hooks", "commands", "workflows", "rules", "output-styles",
-				"agent-memory", "CLAUDE.md", "settings.local.json", "keybindings.json")...)
+				"agent-memory", "CLAUDE.md", "settings.local.json", "keybindings.json", ".claude.json.*")...)
 			st.configs = append(st.configs, configFile{filepath.Join(d, "settings.json"), keepJSON("env", "apiKeyHelper",
 				"awsAuthRefresh", "awsCredentialExport", "gcpAuthRefresh", "forceLoginMethod", "forceLoginOrgUUID",
-				"skipDangerousModePermissionPrompt")})
+				"skipDangerousModePermissionPrompt")}, configFile{filepath.Join(d, ".claude.json"), st.copies[0].reduce})
 		}
 	case "codex":
 		st.dirs = append(in(home, ".codex"), envDir("CODEX_HOME")...)
@@ -218,7 +234,7 @@ func stateOf(id string, req Request, home string) (harnessState, bool) {
 			st.hidden = append(st.hidden, in(d, "*.jsonl", "*.sqlite*", "sqlite", "archived_sessions", "log",
 				"attachments", "shell_snapshots", "worktrees", "generated_images", "visualizations",
 				"ambient-suggestions", "ipc", "app-server-control", "app-server-daemon",
-				"AGENTS*.md", "agents", "skills", "plugins", "hooks.json", "rules", "prompts", "memories",
+				"AGENTS*.md", "instructions.md", "agents", "skills", "plugins", "hooks.json", "rules", "prompts", "memories",
 				"automations", "vendor_imports", "*.config.toml")...)
 			// config.toml holds custom endpoints next to models, MCP servers, hooks and features.
 			st.configs = append(st.configs, configFile{filepath.Join(d, "config.toml"), reduceCodexTOML})
@@ -228,11 +244,12 @@ func stateOf(id string, req Request, home string) (harnessState, bool) {
 		st.hidden = in(home, ".gemini/tmp", ".gemini/history", ".gemini/config", ".gemini/skills", ".gemini/hooks",
 			".gemini/extensions", ".gemini/commands", ".gemini/agents", ".gemini/policies", ".gemini/*.md")
 		st.configs = []configFile{{filepath.Join(home, ".gemini", "settings.json"), keepJSON("security", "selectedAuthType")}}
-		for _, d := range in(home, ".gemini/antigravity-cli", ".gemini/antigravity") {
-			st.sessions = append(st.sessions, in(d, "brain")...)
+		st.sessions = in(home, ".gemini/antigravity-cli/brain", ".gemini/antigravity/brain")
+		for _, d := range in(home, ".gemini/antigravity-cli", ".gemini/antigravity", ".config/antigravity") {
 			st.hidden = append(st.hidden, in(d, "conversations", "conversation_summaries.db*", "history.jsonl",
 				"implicit", "annotations", "scratch", "media_cas", "persistent_terminals", "daemon", "crashes", "log", "cli.log",
-				"mcp", "skills", "plugins", "agents", "knowledge", "*.md")...)
+				"mcp", "mcp_config.json", "skills", "plugins", "agents", "knowledge", "hooks", "rules", "workflows",
+				"global_workflows", "commands", "*.md")...)
 			st.configs = append(st.configs, configFile{filepath.Join(d, "settings.json"), keepJSON()})
 		}
 	case "alex":
@@ -246,8 +263,7 @@ func stateOf(id string, req Request, home string) (harnessState, bool) {
 				"default_harness", "dsh_profile", "mcpServers", "roles")})
 		}
 		if own := envDir("ALEX_SESSIONS_DIR"); own != nil {
-			st.dirs = append(st.dirs, own...)
-			st.sessions = append(st.sessions, own...)
+			st.sessions = append(st.sessions, own...) // only this run's logs, so not in dirs
 		}
 	case "omp":
 		st.dirs = in(home, ".omp")

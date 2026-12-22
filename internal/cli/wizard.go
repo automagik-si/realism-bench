@@ -24,6 +24,7 @@ import (
 	"github.com/automagik-si/realism-bench/v2/internal/judge"
 	"github.com/automagik-si/realism-bench/v2/internal/runner"
 	"github.com/automagik-si/realism-bench/v2/internal/runstore"
+	"github.com/automagik-si/realism-bench/v2/internal/sandbox"
 	"github.com/automagik-si/realism-bench/v2/internal/tasks"
 )
 
@@ -402,6 +403,16 @@ func runWizard(ctx context.Context, binName string) error {
 	harnessDisplay := selectedHarness
 	if profile != "" {
 		harnessDisplay = fmt.Sprintf("%s (profile: %s)", selectedHarness, profile)
+	}
+	if selectedHarness != "manual" {
+		// Fail once here rather than in every pane.
+		mode, err := sandbox.ParseMode("")
+		if err == nil {
+			_, err = sandbox.Resolve(mode)
+		}
+		if err != nil {
+			return err
+		}
 	}
 	if len(chosenTasks) > 1 {
 		launchMode := "interactive"

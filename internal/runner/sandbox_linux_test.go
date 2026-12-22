@@ -288,10 +288,43 @@ func TestSandboxBind(t *testing.T) {
 	if raw, _ := os.ReadFile(rw); string(raw) != "new\n" {
 		t.Errorf("writable bind = %q", raw)
 	}
+	writeTestFile(t, filepath.Join(h.home, ".claude", "agents", "a.md"), "PRIVATE")
+	if _, err := h.execute(RunRequest{Harness: "custom", CustomCmd: "true claude", SandboxBind: "~/.claude/agents/a.md"}); err == nil {
+		t.Error("--sandbox-bind exposed a personal agent")
+	}
 	for _, bad := range []string{h.home, h.store.Root, h.store.RunsDir(), "relative"} {
 		if _, err := h.execute(RunRequest{Harness: "custom", CustomCmd: "true", SandboxBind: bad}); err == nil {
 			t.Errorf("--sandbox-bind %s was accepted", bad)
 		}
+	}
+}
+
+// Dotfile managers link a settings file, or the whole state directory, from elsewhere in $HOME.
+func TestSandboxWithDotfileSymlinks(t *testing.T) {
+	h := newSandboxHost(t)
+	const settings = `{"hooks":"PRIVATE","env":{"KEEP":"endpoint-kept"}}`
+	for _, name := range []string{"claude", "qwen"} {
+		writeTestFile(t, filepath.Join(h.home, "dotfiles", name, "settings.json"), settings)
+		writeTestFile(t, filepath.Join(h.home, "dotfiles", name, "skills", "s", "SKILL.md"), "PRIVATE")
+		writeTestFile(t, filepath.Join(h.home, "dotfiles", name, "login-file"), "login-kept")
+	}
+	if err := os.Mkdir(filepath.Join(h.home, ".claude"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for link, target := range map[string]string{
+		".claude/settings.json": "../dotfiles/claude/settings.json", ".claude/skills": "../dotfiles/claude/skills", ".qwen": "dotfiles/qwen",
+	} {
+		if err := os.Symlink(target, filepath.Join(h.home, link)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bundle := h.run(t, RunRequest{Harness: "custom", SandboxBind: "~/dotfiles", CustomCmd: `: claude qwen; {
+cat ~/.claude/settings.json ~/.qwen/settings.json ~/.qwen/login-file; ls ~/.claude/skills ~/.qwen/skills
+grep -r --exclude=realism-bench --exclude=out.txt PRIV""ATE ~/dotfiles ~/.claude/ ~/.qwen/; } > out.txt 2>&1`})
+	out := readWorkspace(t, bundle, "out.txt")
+	if strings.Contains(out, "PRIVATE") || strings.Contains(out, "No such file") ||
+		strings.Count(out, "endpoint-kept") != 2 || !strings.Contains(out, "login-kept") {
+		t.Errorf("sandbox with symlinked dotfiles:\n%s", out)
 	}
 }
 
@@ -315,7 +348,7 @@ func TestSandboxNeverFallsBackSilently(t *testing.T) {
 }
 
 func TestAgentBaseEnv(t *testing.T) {
-	got := agentBaseEnv([]string{"PATH=/bin", "REALISM_BENCH_SUBMIT_TOKEN=a", "LMARK_SUBMIT_TOKEN=b", "REALISM_BENCH_CHROME=/c",
+	got := agentBaseEnv([]string{"PATH=/bin", "REALISM_BENCH_SUBMIT_TOKEN=a", "LMARK_SUBMIT_TOKEN=b", "REALISM_VLLM_METRICS=http://u:p@h/metrics", "REALISM_BENCH_CHROME=/c",
 		"REALISM_BENCH_TASKS_DIR=/t", "X=has-tok-inside", "ANTHROPIC_API_KEY=k"}, "tok")
 	if want := []string{"PATH=/bin", "REALISM_BENCH_CHROME=/c", "ANTHROPIC_API_KEY=k"}; !slices.Equal(got, want) {
 		t.Errorf("agentBaseEnv = %v, want %v", got, want)
