@@ -274,7 +274,7 @@ func (cs corrections) correct(b *runstore.RunBundle) {
 			b.Meta.Failure = &f
 		}
 	}
-	if e := b.Meta.Energy; e != nil && (cs.withdrawn(b.Meta) || !isInferenceSensor(e.Source, b.Meta.Recipe)) {
+	if e := b.Meta.Energy; cs.withdrawn(b.Meta) || (e != nil && !isInferenceSensor(e.Source, b.Meta.Recipe)) {
 		rejectEnergy(&b.Meta)
 	}
 }

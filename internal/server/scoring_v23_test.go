@@ -196,6 +196,11 @@ func TestV22ResponsesUnchanged(t *testing.T) {
 	check("store with panel reports, corrections and failure records", withEvidence)
 	writeCorrections(t, withEvidence, "{")
 	check("store with an invalid corrections file", withEvidence)
+	file := filepath.Join(withEvidence.Root, "corrections.jsonl")
+	if err := errors.Join(os.Remove(file), os.Mkdir(file, 0o755)); err != nil {
+		t.Fatal(err)
+	}
+	check("store with an unreadable corrections file", withEvidence)
 }
 
 func panelReport(judge string, score float64, blind bool) runstore.JudgeReport {
