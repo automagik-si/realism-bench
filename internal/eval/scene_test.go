@@ -134,6 +134,30 @@ func TestAuditSceneCatchesCheats(t *testing.T) {
 	}
 }
 
+// waitForCanvasPage waits until Chrome shows the page at pageURL, fully loaded and with its canvas #c.
+// It checks the address because the about:blank page before it counts as loaded too.
+func waitForCanvasPage(t *testing.T, cdp *cdpClient, pageURL string, timeout time.Duration) {
+	t.Helper()
+	expr := fmt.Sprintf(`(() => {
+		const state = { url: location.href, readyState: document.readyState, canvas: document.getElementById('c') instanceof HTMLCanvasElement };
+		state.ready = location.origin === new URL(%q).origin && state.readyState === 'complete' && state.canvas;
+		return state;
+	})()`, pageURL)
+	var state struct {
+		URL        string `json:"url"`
+		ReadyState string `json:"readyState"`
+		Canvas     bool   `json:"canvas"`
+		Ready      bool   `json:"ready"`
+	}
+	var err error
+	for deadline := time.Now().Add(timeout); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+		if err = cdp.evalJSONTimeout(expr, &state, 3*time.Second); err == nil && state.Ready {
+			return
+		}
+	}
+	t.Fatalf("the test page %s did not load within %v: last state %+v, last error %v", pageURL, timeout, state, err)
+}
+
 func TestLiveChromeRuntimeAntiCheatHooks(t *testing.T) {
 	if _, err := findChrome(); err != nil {
 		t.Skip("Chrome not installed:", err)
@@ -167,29 +191,34 @@ srv.listen(%d, '127.0.0.1');`, port)), 0o644)
 	if _, err := sess.cdp.call("Page.navigate", map[string]any{"url": baseURL}); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(300 * time.Millisecond)
+	waitForCanvasPage(t, sess.cdp, baseURL, 15*time.Second)
 
 	// Trigger every hooked API and verify each is recorded in window.__rbHookHits
-	var hits []string
+	var got struct {
+		Hits   []string `json:"hits"`
+		Errors []string `json:"errors"`
+	}
 	err = sess.cdp.evalJSON(`(async () => {
-		try { const im = new Image(); im.src = 'data:image/gif;base64,R0lGODlhAQABAAAAACw='; } catch {}
-		try { const c = document.getElementById('c'); const ctx = c.getContext('2d'); ctx.fillText('hi', 2, 10); } catch {}
-		try { new FontFace('Fake', 'url(x)'); } catch {}
-		try { fetch('/nope').catch(() => {}); } catch {}
-		try { const x = new XMLHttpRequest(); x.open('GET', '/nope'); } catch {}
-		try { WebAssembly.compile(new Uint8Array([0])).catch(() => {}); } catch {}
-		try { new DecompressionStream('gzip'); } catch {}
-		try { document.createElement('iframe'); } catch {}
-		try { createImageBitmap(document.getElementById('c')).catch(() => {}); } catch {}
-		return window.__rbHookHits || [];
-	})()`, &hits)
+		const errors = [];
+		const failed = (what, e) => errors.push(what + ': ' + e);
+		try { const im = new Image(); im.src = 'data:image/gif;base64,R0lGODlhAQABAAAAACw='; } catch (e) { failed('Image', e); }
+		try { const c = document.getElementById('c'); const ctx = c.getContext('2d'); ctx.fillText('hi', 2, 10); } catch (e) { failed('fillText', e); }
+		try { new FontFace('Fake', 'url(x)'); } catch (e) { failed('FontFace', e); }
+		try { fetch('/nope').catch(() => {}); } catch (e) { failed('fetch', e); }
+		try { const x = new XMLHttpRequest(); x.open('GET', '/nope'); } catch (e) { failed('XMLHttpRequest', e); }
+		try { WebAssembly.compile(new Uint8Array([0])).catch(() => {}); } catch (e) { failed('WebAssembly.compile', e); }
+		try { new DecompressionStream('gzip'); } catch (e) { failed('DecompressionStream', e); }
+		try { document.createElement('iframe'); } catch (e) { failed('iframe', e); }
+		try { createImageBitmap(document.getElementById('c')).catch(() => {}); } catch (e) { failed('createImageBitmap', e); }
+		return { hits: window.__rbHookHits || [], errors };
+	})()`, &got)
 	if err != nil {
 		t.Fatalf("trigger hooks: %v", err)
 	}
-	joined := strings.Join(hits, ",")
+	joined := strings.Join(got.Hits, ",")
 	for _, want := range []string{"HTMLImageElement.src", "Canvas2D.fillText", "FontFace", "fetch:", "XMLHttpRequest:", "WebAssembly.compile", "DecompressionStream", "iframe", "createImageBitmap"} {
 		if !strings.Contains(joined, want) {
-			t.Errorf("expected runtime hook %q to trigger; got %v", want, hits)
+			t.Errorf("expected runtime hook %q to trigger; got %v; errors thrown by the triggers: %q", want, got.Hits, got.Errors)
 		}
 	}
 }
