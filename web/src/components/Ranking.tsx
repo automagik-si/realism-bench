@@ -3,15 +3,15 @@ import { SCENES, sceneName } from "../scenes.ts";
 import { buildAgentCopyText, formatContextSlots, localHardwareComparePerSceneUSD } from "../types";
 import type { LeaderboardRow } from "../types";
 import {
-  badgeText, effortText, idText, isSuite2Scoring, judgeNames, missingPicture, modelName, points, programText, rankText, reasonText,
+  badgeText, effortText, exclusions, FAILURES_AND_SCORES, idText, isSuite2Scoring, judgeNames, missingPicture, modelName, points, programText, rankText, reasonText,
   rowTags, sceneNotes, scoreParts, severalJudges,
 } from "../plain.ts";
 import { Link, runLink } from "../nav";
 import { useWrongRuns, WRONG_CHIP, WRONG_CHIP_ENERGY } from "../power.ts";
 import { rowScore } from "../order";
 import {
-  amount, costText, energyText, fpsText, join, NOT_MEASURED, pairsText, ratingsText, rowCost, rowEnergy, rowFilesText, rowFpsText, rowHelpersText, rowJudge, rowSpeedText, rowTime,
-  rowTokensText, sceneCost, sceneEnergy, sceneJudge, takenForRealText, timeText,
+  amount, attemptsText, costText, energyText, failuresText, fpsText, join, NOT_MEASURED, pairsText, ratingsText, rowCost, rowEnergy, rowFilesText,
+  rowFpsText, rowHelpersText, rowJudge, rowSpeedText, rowTime, rowTokensText, sceneCost, sceneEnergy, sceneJudge, takenForRealText, timeText,
 } from "../values.ts";
 import { Frame } from "./Frame";
 import { CopyButton, Facts, Parts } from "./Parts";
@@ -115,7 +115,7 @@ function Row({ row, ranked, withoutVotes, hardwareRate, cutoff }: RowProps) {
           <span className="sr">Score </span>
           {points(score)}
         </div>
-        <div className="row-num time">
+        <div className={time && !row.is_reality ? "row-num time" : "row-num"}>
           {row.is_reality ? "" : <Measure value={timeText(time?.s)} note={time?.cover} />}
         </div>
         <div className="row-num">
@@ -147,7 +147,7 @@ function Measure({ value, note }: { value: string; note?: string }) {
 }
 
 function Tags({ row }: { row: LeaderboardRow }) {
-  const tags = rowTags(row);
+  const tags = [...rowTags(row), failuresText(row)].filter(Boolean);
   if (!tags.length) return null;
   return (
     <ul className="tags">
@@ -190,7 +190,7 @@ export function Details({ row: r, withoutVotes, hardwareRate, cutoff, score }: O
             ["Picture points without votes", r.score_craft_cold !== undefined && r.score_craft_cold !== r.score_craft ? points(r.score_craft_cold) : ""],
             ["Score without human votes", v2 && r.score_automation !== undefined ? points(r.score_automation) : ""],
             ["Possible range", range ? `${points(r.score_low)} to ${points(r.score_high)}, until the judging is finished` : ""],
-            ["Why it has no rank", r.exclusion_reasons?.length ? r.exclusion_reasons.map(reasonText).join("; ") : ""],
+            ["Why it has no rank", exclusions(r).map(reasonText).join("; ")],
           ]}
         />
       </section>
@@ -224,6 +224,8 @@ export function Details({ row: r, withoutVotes, hardwareRate, cutoff, score }: O
         <h4>How it was run</h4>
         <Facts
           items={[
+            ["Attempts", attemptsText(r)],
+            ["Failures and scores", failuresText(r) && FAILURES_AND_SCORES],
             ["Agent program", programText(r.harness, r.harness_version)],
             ["Model id", r.model],
             ["Open weights", r.is_open_weights ? "Yes" : ""],

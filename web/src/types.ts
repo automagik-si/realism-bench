@@ -1,15 +1,4 @@
-export interface TaskItem {
-  id: string;
-  title: string;
-  kind: string;
-  tier?: string;
-  suite_version?: string;
-  duration_s?: number;
-  fps?: number;
-  summary: string;
-  runs: number;
-  real_takes: number;
-}
+
 
 export interface HardwareInfo {
   os: string;
@@ -511,7 +500,11 @@ export interface LeaderboardRow {
   judge_models?: string[];
   judge_status?: string;
   judge_panel?: string;
+  /** Attempts of this setup, from v2.3 on. attempts leaves out the ones that never reached the model. */
+  attempts_passed?: number;
   attempts?: number;
+  infrastructure_failures?: number;
+  unclassified_failures?: number;
   mixed_models?: boolean;
   provisional?: boolean;
   eligible?: boolean;
@@ -633,6 +626,7 @@ export interface LeaderboardResponse {
   total_runs: number;
   total_votes: number;
   total_reality_votes: number;
+  verified_reality_votes?: number;
   rows: LeaderboardRow[];
 }
 
@@ -701,88 +695,10 @@ export function friendlyModelName(model: string, effort?: string, recipeModel?: 
   return pretty;
 }
 
-export function shortModelLabel(model: string, effort?: string, recipeModel?: string): string {
-  return friendlyModelName(model, effort, recipeModel);
-}
-
 export function resolveEngineFilter(engineFilter: string, availableEngines: string[]): string {
   const needle = engineFilter.trim().toLowerCase();
   if (!needle) return "";
   return availableEngines.find((eng) => eng.trim().toLowerCase() === needle) ?? "";
-}
-
-export function formatTime(sec?: number | null): string {
-  if (sec === undefined || sec === null || !Number.isFinite(sec) || sec <= 0) return "—";
-  if (sec < 60) return `${Math.round(sec)}s`;
-  const m = Math.round(sec / 60);
-  if (m < 60) return `${m} min`;
-  const h = Math.floor(m / 60);
-  const rem = m % 60;
-  return rem > 0 ? `${h}h ${rem}m` : `${h}h`;
-}
-
-export function formatMinutes(sec?: number | null): string {
-  if (sec === undefined || sec === null || !Number.isFinite(sec) || sec <= 0) return "—";
-  const mins = sec / 60;
-  if (mins < 1) return "<1 min";
-  if (mins < 10) return `${mins.toFixed(1)} min`;
-  return `${Math.round(mins)} min`;
-}
-
-export function craftSourceLabel(src?: string): string {
-  switch (src) {
-    case "judge":
-      return "judge prior";
-    case "blended":
-      return "blended";
-    case "human_lower_bound":
-      return "human lower bound";
-    case "pending":
-      return "pending judge";
-    case "mixed":
-      return "mixed";
-    case "missing":
-      return "missing";
-    case "human":
-      return "human";
-    default:
-      return "";
-  }
-}
-
-export function formatBadgeLabel(badge: string): string {
-  switch (badge) {
-    case "overall":
-      return "Overall";
-    case "visual_craft":
-      return "Visual Craft";
-    case "value_40":
-      return "Value ≥40";
-    case "value_55":
-      return "Value ≥55";
-    case "value_75":
-      return "Value ≥75";
-    case "lowest_spend":
-      return "Lowest Spend";
-    case "lowest_spend_electricity":
-      return "Lowest Elec";
-    case "lowest_spend_billed":
-      return "Lowest Billed";
-    case "lowest_spend_hybrid":
-      return "Lowest Hybrid";
-    case "fastest_scene":
-      return "Fastest Scene";
-    case "fastest_suite":
-      return "Fastest Suite";
-    case "best_local":
-      return "Best Local";
-    case "best_open_weights":
-      return "Best Open";
-    case "pareto_frontier":
-      return "Pareto";
-    default:
-      return badge;
-  }
 }
 
 export function formatWh(wh?: number | null): string {
@@ -799,20 +715,6 @@ export function formatTokens(n?: number): string {
   return `${Math.round(n)}`;
 }
 
-export const REALISM_TIERS = [
-  { tier: 1, short: "Very Fake", desc: "Broken or cartoonish" },
-  { tier: 2, short: "Video Game", desc: "Clearly computer-made" },
-  { tier: 3, short: "Nice 3D", desc: "Good graphics, still 3D" },
-  { tier: 4, short: "Almost Real", desc: "Had to look twice" },
-  { tier: 5, short: "Looks Real!", desc: "Fooled me — looks filmed" },
-] as const;
-
-export function realismTierLabel(tier?: number): string {
-  if (!tier || tier < 1 || tier > 5) return "—";
-  const idx = Math.min(5, Math.max(1, Math.round(tier))) - 1;
-  return REALISM_TIERS[idx].short;
-}
-
 export function buildAgentCopyText(r: RecipeInfo): string {
   const base = (r.agent_prompt || "").trim();
   const card = (r.recipe_card_url || "").trim();
@@ -826,34 +728,6 @@ export function buildAgentCopyText(r: RecipeInfo): string {
   if (card) parts.push(`Recipe Card: ${card}`);
   if (r.deploy_cmd) parts.push(`Deploy: ${r.deploy_cmd}`);
   return parts.join("\n");
-}
-
-export function inferenceShortTag(recipe?: RecipeInfo | null): string {
-  if (!recipe) return "";
-  const parts: string[] = [];
-  if (recipe.engine) parts.push(recipe.engine);
-  if (recipe.kv_quant) {
-    const kv = recipe.kv_quant.toUpperCase();
-    parts.push(kv.includes("KV") ? kv : `${kv} KV`);
-  } else if (recipe.weights_quant) {
-    parts.push(recipe.weights_quant);
-  }
-  if (parts.length > 0) return parts.join(" · ");
-  if (recipe.badge) {
-    return recipe.badge.length > 26 ? recipe.badge.slice(0, 25) + "…" : recipe.badge;
-  }
-  return recipe.id || "";
-}
-
-export function rowChartLabel(row: LeaderboardRow, compactModelForRecipe: boolean): string {
-  const base = friendlyModelName(row.model, row.effort, row.recipe?.model);
-  const stack = inferenceShortTag(row.recipe);
-  if (!stack) return base;
-  if (compactModelForRecipe) {
-    const shortModel = shortModelLabel(row.model, undefined, row.recipe?.model);
-    return `${shortModel} · ${stack}`;
-  }
-  return `${base} · ${stack}`;
 }
 
 export function formatContextSlots(ctx?: number, slots?: number): string {
@@ -883,20 +757,6 @@ export function localHardwareComparePerSceneUSD(
       : avgWallS ?? 0;
   if (effectiveWallS <= 0) return 0;
   return baseCostPerScene + (effectiveWallS / 3600) * hwRateUSDPerHr;
-}
-
-// resolveEffectiveVoteCutoff returns the explicit prop/URL cutoff when present, or falls back to
-// the first published snapshot cutoff pinned in UI state so toggling filters never silently drifts.
-export function resolveEffectiveVoteCutoff(
-  propCutoff: string | undefined,
-  windowSearch: string,
-  pinnedCutoff: string,
-): string {
-  const fromProp = (propCutoff || "").trim();
-  if (fromProp) return fromProp;
-  const fromURL = new URLSearchParams(windowSearch).get("vote_cutoff")?.trim() || "";
-  if (fromURL) return fromURL;
-  return (pinnedCutoff || "").trim();
 }
 
 // formatDetailRealityFooling formats the run detail fooling summary. When fooled_count is absent

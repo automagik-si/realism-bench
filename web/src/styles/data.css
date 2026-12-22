@@ -32,6 +32,9 @@
 .more > p { color: var(--muted); max-width: 76ch; margin-bottom: 12px; }
 .more h4 { margin: 28px 0 6px; }
 
+.lead { max-width: 74ch; color: var(--muted); font-size: var(--size-lead); text-wrap: pretty; }
+.checks { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr)); gap: 0 40px; }
+.checks li { padding: 9px 0; border-top: 1px solid var(--border); }
 .too-low { color: var(--muted); font: 400 var(--size-small)/1.5 var(--sans); }
 .too-low summary { cursor: pointer; width: fit-content; padding: 4px 0; }
 .too-low p { max-width: 46ch; }

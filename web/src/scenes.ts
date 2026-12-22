@@ -1,4 +1,4 @@
-import type { LeaderboardRow, SceneScore } from "./types";
+import type { EvalReport, LeaderboardRow, SceneScore } from "./types";
 
 export interface Scene {
   id: string;
@@ -45,4 +45,25 @@ export function frameAt(shot: string | undefined, stop: number): string {
 
 export function sceneOf(row: LeaderboardRow, sceneID: string): SceneScore | undefined {
   return row.scene_scores?.find((s) => s.id === sceneID);
+}
+
+/** What a scene must pass, in plain words. Where only some scenes have a check, the third text says which. */
+export const CHECKS: [keyof EvalReport, string, string?][] = [
+  ["zero_asset_ok", "Uses no photos, models or fonts from outside"],
+  ["rail_ok", "Follows the set camera path"],
+  ["determinism_ok", "Draws the same picture every time"],
+  ["reload_ok", "Looks the same after a reload"],
+  ["seed_sensitive_ok", "Changes when the random seed changes"],
+  ["parity_ok", "Plays live as it was filmed"],
+  ["counterfactual_ok", "The picture changes when a letter of the neon sign goes dark", "In the four scenes with a neon sign, the picture changes when one of its letters goes dark"],
+  ["motion_ok", "Moves, and is not a still picture"],
+  ["offrail_ok", "Is solid 3D from other angles"],
+];
+
+/** Where the camera goes besides its path, to see whether the scene is solid. */
+export const ANGLES: [string, string][] = [["left", "From the left"], ["right", "From the right"], ["high", "From above"], ["reverse", "From behind"]];
+
+/** One of those views, beside a frame of the film: /screenshots/cp_1.png has /offrail/cp_1_left.png. */
+export function angleOf(shot: string | undefined, angle: string): string {
+  return shot && /\/screenshots\/cp_\d+\.png$/.test(shot) ? shot.replace(/\/screenshots\/(cp_\d+)\.png$/, `/offrail/$1_${angle}.png`) : "";
 }

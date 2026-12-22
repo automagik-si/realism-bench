@@ -58,6 +58,8 @@ const TABLE = {
     [() => rowCost({ has_cost: true, avg_cost_usd: 0.15, cost_basis: "billed", cost_coverage: "5/5" }), "$0.15 | API price"],
     [() => rowCost({ has_cost: true, avg_cost_usd: 0.15, cost_basis: "partial", cost_coverage: "4/5" }), "$0.15 | 4 of 5 scenes"],
     [() => rowCost({ has_cost: false, avg_cost_usd: 0.15, cost_basis: "partial", cost_coverage: "0/5" }), "Not measured"],
+    [() => V.rowCost(row({ has_cost: true, avg_cost_usd: 0.1, total_cost_usd: 0.4, cost_basis: "billed", cost_coverage: "4/5" }), none).total, null, "a sum of four scenes is not the sum of all"],
+    [() => V.rowCost(row({ has_cost: true, avg_cost_usd: 0.1, total_cost_usd: 0.5, cost_basis: "billed", cost_coverage: "5/5" }), none).total, 0.5],
     [() => rowCost({ has_cost: true, avg_cost_usd: null, cost_basis: "billed" }), "Not measured"],
     [() => rowCost({}), "Not measured"],
     [() => cost(V.rowCost(row({ has_cost: true, avg_cost_usd: 0.001, cost_basis: "electricity" }, { cost_basis: "electricity" }), wrong)), "$0.0010 | electricity, too low"],
@@ -116,6 +118,8 @@ const TABLE = {
     [() => V.runTokens(run({ orchestration: { effective_tok_per_s: 90 } })).speed, 90],
     [() => V.rowTokensText(row({ avg_output_tokens: 6000, total_output_tokens: 30000 })), "6k"],
     [() => V.rowTokensText(row({ avg_output_tokens: 6000 })), "6k, not recorded for every scene"],
+    [() => V.rowTokensText(row({ avg_output_tokens: 6000, total_output_tokens: 24000, scenes_completed: 4 })), "6k, not recorded for every scene", "one scene is not finished"],
+    [() => V.rowTokensText(row({ avg_output_tokens: 6000, total_output_tokens: 30000, scenes_completed: 5 })), "6k"],
     [() => V.rowTokensText(row({ avg_output_tokens: 0 })), "Not recorded"],
     [() => V.rowSpeedText(row({ effective_tok_per_s: 11.84 }, { effective_tok_per_s: 11.84 })), "11.8"],
     [() => V.rowSpeedText(row({ effective_tok_per_s: 11.84 }, { effective_tok_per_s: 11.84 }, 2)), "11.8, 2 of 5 scenes"],
@@ -201,7 +205,7 @@ after(() => vite.close());
 
 const text = (type, props) => renderToStaticMarkup(createElement(type, props)).replace(/<[^>]+>/g, " ").replace(/&#x27;/g, "'").replace(/\s+/g, " ");
 
-const MEASURED = /^(avg_|total_|cost_|wall_s|max_wall|energy|has_|score|judge_score|judge_valid|output_|input_|cached_|reasoning_|usage|orchestration|subagents|max_parallel|modular|effective_|source_loc|files_changed|overall|mean_|fps|p95|judge_count|wall_coverage|cost_coverage|suite_wall|throughput|amortized|overlap|tier_votes|fool|electricity|craft|gate|perf|turing|speed|efficiency|total$|human$)/;
+const MEASURED = /^(attempts|infrastructure_|unclassified_|avg_|total_|cost_|wall_s|max_wall|energy|has_|score|judge_score|judge_valid|output_|input_|cached_|reasoning_|usage|orchestration|subagents|max_parallel|modular|effective_|source_loc|files_changed|overall|mean_|fps|p95|judge_count|wall_coverage|cost_coverage|suite_wall|throughput|amortized|overlap|tier_votes|fool|electricity|craft|gate|perf|turing|speed|efficiency|total$|human$)/;
 /** The same answer without its numbers. Names, states and lists stay. */
 function without(value, as) {
   if (Array.isArray(value)) return value.map((v) => without(v, as));
@@ -278,7 +282,42 @@ test("cost and energy carry their own warning, and a dash carries none", async (
     return text(() => createElement(WrongChipRuns, { value: wrong }, createElement(page.BestAt, { data, hardwareRate: 0, cutoff: "" })), {}).replace(/.*Energy /, "");
   };
   assert.match(table({ cost_basis: "billed" }, measured), /\$0\.50 API price \$0\.10 .* 40 Wh too low/);
+  const whole = (w) => {
+    const data = { rows: measured, categories: [], pareto_frontier_configs: [{ ...setup, ...w }] };
+    return (value) => text(() => createElement(WrongChipRuns, { value }, createElement(page.BestAt, { data, hardwareRate: 0, cutoff: "" })), {});
+  };
+  assert.match(whole({ cost_basis: "billed" })(wrong), /Where the energy is marked too low: The power was read from the wrong chip, .*The real use of energy is higher\./);
+  assert.doesNotMatch(whole({ cost_basis: "billed" })(wrong), /The real cost is higher/, "an API price does not rest on the reading");
+  assert.match(whole({ cost_basis: "electricity" })(wrong), /Where a cost or the energy is marked too low: .*The real cost is higher/);
+  assert.doesNotMatch(whole({ cost_basis: "billed" })(none), /too low|wrong chip/);
   assert.match(table({ cost_basis: "hybrid" }, []), /\$0\.50 API and electricity, too low \$0\.10 .* – – $/);
+});
+
+test("the voting pages count only what the server counted, and say only what a run recorded", async () => {
+  const films = (...a) => V.progressText(...a, "films rated");
+  assert.equal(films(0, 40, false), "0 of 40 films rated");
+  assert.equal(films(3, 40, true), "4 of 40 films rated");
+  assert.equal(films(40, 40, true), "40 of 40 films rated", "a repeat adds nothing");
+  for (const none of [undefined, null, 0]) assert.equal(films(3, none, false), "3 films rated", "no total is invented");
+  for (const none of [undefined, null, NaN]) assert.equal(films(none, 40, true), "");
+
+  const { Maker } = await vite.ssrLoadModule("/src/components/VotingRoom.tsx");
+  const maker = (meta) => text(Maker, { isReal: false, run: { meta: { id: "a", model: "gpt-6-luna", ...meta } } });
+  assert.match(maker({ wall_s: 540 }), /built in 9 min/);
+  for (const wall_s of [undefined, null, 0]) assert.doesNotMatch(maker({ wall_s }), /built|min|\u2014|NaN/);
+
+  const { AboutView } = await vite.ssrLoadModule("/src/pages/About.tsx");
+  const list = (value) => text(AboutView, { data: { scoring_version: "v2.2", rows: [row({ cost_basis: "electricity", ...value }, { cost_effective_usd: value.avg_cost_usd, cost_basis: "electricity" })] }, wrong });
+  assert.match(list({ has_cost: true, avg_cost_usd: 0.001, total_cost_usd: 0.005 }), /too low: 1 in this list/);
+  assert.doesNotMatch(list({ has_cost: false }), /too low:/, "a cost that is not shown is not counted");
+});
+
+test("a time on a phone is followed by \"to build a scene\" only where there is one", () => {
+  const list = (r) => renderToStaticMarkup(createElement(page.Ranking, { rows: [r], official: true, withoutVotes: false, hardwareRate: 0, cutoff: "" }));
+  const base = v23.leaderboard.rows.find((r) => r.avg_wall_s);
+  assert.match(list(base), /class="row-num time"/);
+  assert.doesNotMatch(list({ ...base, avg_wall_s: null }), /row-num time/);
+  assert.doesNotMatch(list({ ...base, is_reality: true }), /row-num time/);
 });
 
 test("rows without the value come last in every order", () => {
