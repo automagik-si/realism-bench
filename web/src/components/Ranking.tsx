@@ -3,7 +3,7 @@ import { SCENES, sceneName } from "../scenes.ts";
 import { buildAgentCopyText, formatContextSlots, localHardwareComparePerSceneUSD } from "../types";
 import type { LeaderboardRow } from "../types";
 import {
-  badgeText, effortText, FAILURES_AND_SCORES, idText, isSuite2Scoring, judgeNames, missingPicture, modelName, points, programText, rankText, reasonText,
+  badgeText, effortText, exclusions, FAILURES_AND_SCORES, idText, isSuite2Scoring, judgeNames, missingPicture, modelName, points, programText, rankText, reasonText,
   rowTags, sceneNotes, scoreParts, severalJudges,
 } from "../plain.ts";
 import { Link, runLink } from "../nav";
@@ -190,7 +190,7 @@ export function Details({ row: r, withoutVotes, hardwareRate, cutoff, score }: O
             ["Picture points without votes", r.score_craft_cold !== undefined && r.score_craft_cold !== r.score_craft ? points(r.score_craft_cold) : ""],
             ["Score without human votes", v2 && r.score_automation !== undefined ? points(r.score_automation) : ""],
             ["Possible range", range ? `${points(r.score_low)} to ${points(r.score_high)}, until the judging is finished` : ""],
-            ["Why it has no rank", r.exclusion_reasons?.length ? r.exclusion_reasons.map(reasonText).join("; ") : ""],
+            ["Why it has no rank", exclusions(r).map(reasonText).join("; ")],
           ]}
         />
       </section>

@@ -4,7 +4,7 @@ import { NO_FILTERS, useBoard } from "../board";
 import { Frame } from "../components/Frame";
 import { Facts } from "../components/Parts";
 import { Link, runLink } from "../nav";
-import { isSuite2Scoring, judgedByOthers, judgeNames, modelName, points, scoreParts } from "../plain.ts";
+import { exclusions, isSuite2Scoring, judgeNames, listJudges, modelName, points, scoreParts, standingText } from "../plain.ts";
 import { useWrongChipRuns, WRONG_CHIP } from "../power.ts";
 import { rowCost } from "../values.ts";
 import { EARNING, RULES } from "../rules.ts";
@@ -25,12 +25,15 @@ export function AboutView({ data, wrong }: { data: LeaderboardResponse | null; w
   const version = data?.scoring_version ?? "";
   const panel = isSuite2Scoring(version) && version !== "v2.2"; // from v2.3 on
   const single = version === "v2.2";
-  const example = data?.rows.find((r) => !r.is_reality && SCENES.every((s) => sceneOf(r, s.id)?.screenshot_url));
+  // Pictures that carry the name of a model must be its own work.
+  const example = data?.rows.find((r) => !r.is_reality && !r.mixed_models && !exclusions(r).includes("mixed_models") && SCENES.every((s) => sceneOf(r, s.id)?.screenshot_url));
   const angled = example && sceneOf(example, ANGLE_SCENE.id)?.screenshot_url;
   const parts = scoreParts({}, version || "v2.2");
   const low = data?.rows.filter((r) => rowCost(r, wrong)?.low).length ?? 0;
   const total = parts.reduce((sum, p) => sum + p.max, 0);
-  const judges = panel ? "AI judges score" : "an AI judge scores";
+  const judges = listJudges(data?.rows ?? []);
+  const judgesText = judges.length > 0 && `In this list, the ${judges.length > 1 ? "judges are" : "judge is"} ${judgeNames(judges)}.`;
+  const standing = data?.provisional ? standingText(data) : null;
 
   return (
     <div className="about">
@@ -38,7 +41,7 @@ export function AboutView({ data, wrong }: { data: LeaderboardResponse | null; w
         <h1>How it works</h1>
         <p className="lead">
           Every AI model gets the same five scenes in writing. For each one it must write a program that draws the scene as if a camera had
-          filmed it. We check the program and film what it draws. Then {judges} the film.
+          filmed it. We check the program and film what it draws. Then AI scores the film.
         </p>
       </header>
 
@@ -72,7 +75,7 @@ export function AboutView({ data, wrong }: { data: LeaderboardResponse | null; w
         <section aria-labelledby="checks">
           <h2 id="checks">First, the program must pass every check</h2>
           <p className="lead">The checks run by themselves, without a judge. Only a scene that passes all of them gets points.</p>
-          <ul className="checks">{CHECKS.map(([key, label]) => <li key={key}>{label}</li>)}</ul>
+          <ul className="checks">{CHECKS.map(([key, label, where]) => <li key={key}>{where ?? label}</li>)}</ul>
         </section>
       </div>
 
@@ -121,22 +124,21 @@ export function AboutView({ data, wrong }: { data: LeaderboardResponse | null; w
           </p>
           <ul className="points-list">
             <li>
-              <strong>No model judges itself.</strong> {panel && "A judge also never scores a model from its own company."}
-              {single && data && judgedByOthers(data.rows) && "In this list, no judge scored a model from its own company either."}
+              <strong>No model judges itself.</strong> {panel && "A score from a judge of the model's own company does not count either."}
             </li>
             {single && (
               <>
                 <li>
-                  <strong>One judge for each scene.</strong> {(data?.judge_models?.length ?? 0) > 1 && `Not every model had the same one. In this list the judges are ${judgeNames(data?.judge_models)}.`}
+                  <strong>One judge for each scene.</strong> {judges.length > 1 && "Not every scene had the same one. "}{judgesText}
                 </li>
-                <li><strong>The judge can find out who made the scene.</strong> The name of the model is not hidden from it.</li>
+                <li><strong>The judge can find out who made the scene.</strong> Scoring v2.2 does not ask for the name of the model to be hidden from it.</li>
               </>
             )}
             {panel && (
               <>
                 <li>
-                  <strong>The judges are a fixed panel.</strong> {data?.judge_models?.length ? `It is made up of ${judgeNames(data.judge_models)}. ` : ""}The picture gets the mean of
-                  their scores. If one report is missing, there is no picture score yet.
+                  <strong>The judges are a fixed panel.</strong> The judging result comes from the mean of their scores. If a report is missing, there is no result
+                  yet. {judgesText}
                 </li>
                 <li><strong>The judges are not told who made the scene.</strong> They may still recognise the style of a model.</li>
               </>
@@ -152,26 +154,20 @@ export function AboutView({ data, wrong }: { data: LeaderboardResponse | null; w
         <section aria-labelledby="provisional">
           <h2 id="provisional">What the scores cannot tell you yet</h2>
           <ul className="points-list">
-            {data?.provisional && (
-              <li>
-                <strong>The scores are provisional.</strong> {single && (data.judge_models?.length ?? 0) > 1
-                  ? "Different judges are not equally strict, so a small gap between two models may mean nothing."
-                  : "Some of the judging is not finished."}
-              </li>
-            )}
-            <li><strong>One attempt counts.</strong> For each model and scene it is the first published one, and before Season 1 the first that passed the checks. Another attempt could score higher or lower.</li>
+            {standing && <li><strong>{standing.title}</strong> {standing.body}</li>}
+            <li><strong>One attempt counts.</strong> For each scene it is the first one, not the best one. Published failures from before Season 1 are passed over. Another attempt could score higher or lower.</li>
             <li>
-              <strong>Failures do not change scores before Season 1.</strong> A failed attempt can be published with its reason, but nobody can know of one that was left
-              out. Scoring v2.3 shows how many known attempts of a model passed; v2.2 does not. Once Season 1 opens, a model whose first attempt at a scene fails gets 0 for
-              that scene, unless the attempt never reached the model.
+              <strong>A published failure from before Season 1 does not change a score.</strong> From the opening of Season 1 on, a first attempt that fails counts as 0 for its scene,
+              with a few exceptions, for example when it never reached the model. Nobody can know of a failure that was not published. Scoring v2.3 shows how many known attempts
+              of a model passed; v2.2 does not.
             </li>
-            <li><strong>Local models look cheap.</strong> Their cost is only the electricity, at ${RULES.electricityUSDPerKWh.toFixed(2)} per kilowatt hour, without the price of the computer.</li>
+            <li><strong>Local models look cheap.</strong> Where the cost is the electricity, it is counted at ${RULES.electricityUSDPerKWh.toFixed(2)} per kilowatt hour, without the price of the computer.</li>
             {low > 0 && (
               <li>
                 <strong>Some local costs are too low: {low} in this list.</strong> {WRONG_CHIP} They are marked wherever the site shows them.
               </li>
             )}
-            <li><strong>One model can be listed several times.</strong> The same open model can run with other software, or in a smaller and less exact form. That changes the result, so each setup has its own row.</li>
+            <li><strong>One model can have several setups.</strong> The same open model can run with other software, or in a smaller and less exact form. That changes the result. The list shows the best setup under each model name, and all of them on request.</li>
           </ul>
         </section>
 
@@ -184,12 +180,12 @@ export function AboutView({ data, wrong }: { data: LeaderboardResponse | null; w
               ["Camera path", `One position for every frame, followed to within ${RULES.pathTolerance}`],
               ["Same picture every time", `The same moments are drawn in different orders and after a reload, then compared in squares of ${RULES.tilePx} by ${RULES.tilePx} pixels`],
               ["Random seed", "The check uses a seed that the model does not know. The picture must change with it"],
-              ["Cause and effect", "In scenes with a neon sign the check switches off one letter. The picture must change with it"],
+              ["Cause and effect", "In the four scenes with a neon sign, the check switches off one letter. The picture must change with it"],
               ["Film", `1920 by 1080, H.264 (CRF ${RULES.filmQuality}, BT.709), recorded frame by frame, so that a slow computer does not spoil it`],
               ["Smooth playback", `Measured separately, live. No stutter means at least ${RULES.realTimeFPS} frames a second, 95% of frames within ${RULES.realTimeSlowMs} ms and at most ${RULES.stalls} pause over ${RULES.stallMs} ms in each measured part`],
               ["Tokens and helpers", "Read from the log files of the agent program, or from the local model server. Helpers earn no points"],
-              ["Energy", "Read from the graphics cards named in the setup, from a meter that the operator connects, or entered by hand"],
-              ["Suite", "2.0. Results of suite 1.0 are archived and not on this site"],
+              ["Energy", "For new runs: read from the graphics cards named in the setup, from a meter that the operator connects, or entered by hand"],
+              ["Suite", "2.0. Results of suite 1.0 are archived and not in these lists"],
               ["Scoring", version],
               [
                 "Every rule in full",

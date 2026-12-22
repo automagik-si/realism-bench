@@ -47,15 +47,15 @@ export function sceneOf(row: LeaderboardRow, sceneID: string): SceneScore | unde
   return row.scene_scores?.find((s) => s.id === sceneID);
 }
 
-/** What every scene must pass, in plain words. */
-export const CHECKS: [keyof EvalReport, string][] = [
+/** What a scene must pass, in plain words. Where only some scenes have a check, the third text says which. */
+export const CHECKS: [keyof EvalReport, string, string?][] = [
   ["zero_asset_ok", "Uses no photos, models or fonts from outside"],
   ["rail_ok", "Follows the set camera path"],
   ["determinism_ok", "Draws the same picture every time"],
   ["reload_ok", "Looks the same after a reload"],
   ["seed_sensitive_ok", "Changes when the random seed changes"],
   ["parity_ok", "Plays live as it was filmed"],
-  ["counterfactual_ok", "The picture changes when the sign is switched off"],
+  ["counterfactual_ok", "The picture changes when a letter of the neon sign goes dark", "In the four scenes with a neon sign, the picture changes when one of its letters goes dark"],
   ["motion_ok", "Moves, and is not a still picture"],
   ["offrail_ok", "Is solid 3D from other angles"],
 ];

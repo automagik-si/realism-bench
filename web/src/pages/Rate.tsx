@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useBallot } from "../ballot.ts";
+import { useBallot, type Ballot } from "../ballot.ts";
 import { Maker, SceneOf, VoteProblem, VotingNotice, VotingRoom } from "../components/VotingRoom";
 import { Link } from "../nav";
 import type { RealityNextResponse, RealityVoteResponse } from "../types";
@@ -25,6 +25,10 @@ export function Rate() {
   const [voter] = useState(getVoterID);
   const query = new URLSearchParams({ suite: "2.0", voter });
   const ballot = useBallot<RealityNextResponse, RealityVoteResponse>(`/api/v1/reality/next?${query}`, "/api/v1/reality/vote");
+  return <RateView ballot={ballot} voter={voter} />;
+}
+
+export function RateView({ ballot, voter }: { ballot: Ballot<RealityNextResponse, RealityVoteResponse>; voter: string }) {
   const { phase, item: clip, answer, vote, next } = ballot;
   const after = useRef<HTMLButtonElement>(null);
   const asked = useRef(0);
@@ -101,7 +105,7 @@ export function Rate() {
           <VoteProblem ballot={ballot} next={<button type="button" className="button quiet" onClick={() => next()}>Show another film</button>} />
         ) : (
           <fieldset className="answers five" disabled={!open || phase === "saving"}>
-            <legend>{phase === "saving" ? "Saving your answer" : open ? "Your answer" : phase === "loading" ? "Loading a film" : "Watch the film for three seconds to answer"}</legend>
+            <legend>{phase === "saving" ? "Saving your answer" : open ? "Your answer" : phase === "loading" ? "Loading a film" : "Watch the start of the film to answer"}</legend>
             {TIERS.map((t) => (
               <button key={t.tier} type="button" className="answer" onClick={() => choose(t.tier)}>
                 <kbd>{t.tier}</kbd>
