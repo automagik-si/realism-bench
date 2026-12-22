@@ -1,6 +1,8 @@
+import "../styles/earlier.css";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ArenaPairResponse, ArenaVoteResponse, RealTake, RunBundle, TaskItem } from "../types";
-import { formatMinutes, friendlyModelName, sceneFriendlyName } from "../types";
+import { sceneName } from "../scenes.ts";
+import { formatMinutes, friendlyModelName } from "../types";
 import { getVoterID } from "../voter";
 
 interface Props {
@@ -128,7 +130,7 @@ export function Arena({ initialTask, onOpenRun, onOpenLeaderboard, onOpenReality
               .filter((t) => t.kind === "scene")
               .map((t) => (
                 <option key={t.id} value={t.id}>
-                  {sceneFriendlyName(t.id)}
+                  {sceneName(t.id)}
                 </option>
               ))}
           </select>
@@ -179,7 +181,7 @@ export function Arena({ initialTask, onOpenRun, onOpenLeaderboard, onOpenReality
                     ? reveal.is_real_a
                       ? "Real Camera"
                       : friendlyModelName(reveal.reveal_a?.meta.model || "", reveal.reveal_a?.meta.effort, reveal.reveal_a?.meta.recipe?.model)
-                    : sceneFriendlyName(pair.task)}
+                    : sceneName(pair.task)}
                 </span>
               </div>
               <video
@@ -216,7 +218,7 @@ export function Arena({ initialTask, onOpenRun, onOpenLeaderboard, onOpenReality
                     ? reveal.is_real_b
                       ? "Real Camera"
                       : friendlyModelName(reveal.reveal_b?.meta.model || "", reveal.reveal_b?.meta.effort, reveal.reveal_b?.meta.recipe?.model)
-                    : sceneFriendlyName(pair.task)}
+                    : sceneName(pair.task)}
                 </span>
               </div>
               <video
@@ -319,9 +321,7 @@ function SideReveal({
           {markedReal && <span className="badge accent">Looked Real</span>}
         </div>
         <div className="muted">
-          {run.meta.recipe?.badge ? `${run.meta.recipe.badge} · ` : ""}
-          Built in {formatMinutes(run.meta.wall_s)}
-          {run.eval?.avg_fps ? ` · ${Math.round(run.eval.avg_fps)} fps` : ""}
+          {[run.meta.recipe?.badge, run.meta.wall_s > 0 && `Built in ${formatMinutes(run.meta.wall_s)}`, run.eval?.avg_fps && `${Math.round(run.eval.avg_fps)} fps`].filter(Boolean).join(" · ")}
         </div>
       </div>
       <button className="btn" onClick={() => onOpenRun(run.meta.id)}>

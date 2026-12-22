@@ -42,12 +42,14 @@ export function FamilyDrawer({ open, onClose }: Props) {
           <a className="fam-home" href="https://automagik.si/" aria-label="Automagik home">
             <span className="fam-lockup">
               <img
+                loading="lazy"
                 className="fam-lock-cream"
                 src="/assets/family/automagik-lockup-three-colours-cream-64.png"
                 alt="Automagik"
                 height={30}
               />
               <img
+                loading="lazy"
                 className="fam-lock-ink"
                 src="/assets/family/automagik-lockup-three-colours-ink-64.png"
                 alt="Automagik"
@@ -87,8 +89,8 @@ export function FamilyDrawer({ open, onClose }: Props) {
             <a className="fam-item" href="https://automagik.si/omni/">
               <span className="fam-words">
                 <span className="fam-word">
-                  <img className="fam-lock-cream" src="/assets/family/omni-wordmark-cream.svg" alt="Omni" height={24} />
-                  <img className="fam-lock-ink" src="/assets/family/omni-wordmark-ink.svg" alt="Omni" height={24} />
+                  <img loading="lazy" className="fam-lock-cream" src="/assets/family/omni-wordmark-cream.svg" alt="Omni" height={24} />
+                  <img loading="lazy" className="fam-lock-ink" src="/assets/family/omni-wordmark-ink.svg" alt="Omni" height={24} />
                 </span>
                 <span>Your chat apps, connected.</span>
               </span>
@@ -98,8 +100,8 @@ export function FamilyDrawer({ open, onClose }: Props) {
             <a className="fam-item" href="https://automagik.si/genie/">
               <span className="fam-words">
                 <span className="fam-word">
-                  <img className="fam-lock-cream" src="/assets/family/genie-wordmark-cream.svg" alt="Genie" height={24} />
-                  <img className="fam-lock-ink" src="/assets/family/genie-wordmark-ink.svg" alt="Genie" height={24} />
+                  <img loading="lazy" className="fam-lock-cream" src="/assets/family/genie-wordmark-cream.svg" alt="Genie" height={24} />
+                  <img loading="lazy" className="fam-lock-ink" src="/assets/family/genie-wordmark-ink.svg" alt="Genie" height={24} />
                 </span>
                 <span>A wish, a branch, a report.</span>
               </span>
@@ -109,7 +111,7 @@ export function FamilyDrawer({ open, onClose }: Props) {
             <a className="fam-item" href="https://automagik.si/arca/">
               <span className="fam-words">
                 <span className="fam-logo">
-                  <img src="/assets/family/arca-logo-b.svg" alt="Arca" height={20} />
+                  <img loading="lazy" src="/assets/family/arca-logo-b.svg" alt="Arca" height={20} />
                 </span>
                 <span>Private agent infrastructure.</span>
               </span>
@@ -127,8 +129,8 @@ export function FamilyDrawer({ open, onClose }: Props) {
             <a className="fam-item" href="https://automagik.si/mykes/">
               <span className="fam-words">
                 <span className="fam-word">
-                  <img className="fam-lock-cream" src="/assets/family/mykes-wordmark-cream.svg" alt="Mykes" height={24} />
-                  <img className="fam-lock-ink" src="/assets/family/mykes-wordmark-ink.svg" alt="Mykes" height={24} />
+                  <img loading="lazy" className="fam-lock-cream" src="/assets/family/mykes-wordmark-cream.svg" alt="Mykes" height={24} />
+                  <img loading="lazy" className="fam-lock-ink" src="/assets/family/mykes-wordmark-ink.svg" alt="Mykes" height={24} />
                 </span>
                 <span>Coming soon.</span>
               </span>
