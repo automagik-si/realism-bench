@@ -824,3 +824,149 @@ func TestPinnedFailureStaysOutOfTheSuiteEnergy(t *testing.T) {
 		t.Errorf("efficiency of another scene %s, was %s", after, before)
 	}
 }
+
+// The two suites share the names of the five scenes, but a Suite 1.0 run is no attempt at the
+// Suite 2.0 scene.
+func TestSuite1RunsAreNoFirstAttempts(t *testing.T) {
+	for _, category := range []string{"model_failure", "unclassified"} {
+		st := seedPanelStore(t)
+		server.OpenSeasonAt(t, v23Stamp.Add(-2*time.Hour))
+		old := failedMeta(t, st, v23OpenAI, "r-wet-lot", "")
+		old.Failure, old.SuiteVersion, old.StartedAt = nil, "1.0", v23Stamp.Add(-48*time.Hour)
+		putRun(t, st, old, &runstore.EvalReport{RunID: old.ID, Task: old.Task, SuiteVersion: "1.0", Passed: true})
+		mustPostFailure(t, st, failedMeta(t, st, v23OpenAI, "r-wet-lot", category))
+		r, _ := attemptRow(t, st, v23OpenAI)
+		pinned, held := !r.scene("r-wet-lot").Passed, slices.Contains(r.Reasons, "unclassified_failure")
+		if r.Eligible || pinned != (category == "model_failure") || held == pinned {
+			t.Errorf("%s: pinned %v, held back %v, eligible %v", category, pinned, held, r.Eligible)
+		}
+		if *r.Attempts != 6 {
+			t.Errorf("%s: %d attempts", category, *r.Attempts)
+		}
+	}
+}
+
+// An empty recipe says nothing about the setup, so it does not make a local one exact.
+func TestEmptyRecipeIsNoRecipe(t *testing.T) {
+	st := seedPanelStore(t)
+	server.OpenSeasonAt(t, v23Stamp.Add(-2*time.Hour))
+	for _, scene := range canonicalV2Scenes {
+		editMeta(t, st, v23RunID(v23Neutral, scene), func(m *runstore.RunMeta) { m.Recipe = nil })
+	}
+	for scene, id := range map[string]string{"r-wet-lot": "", "last-call": " "} {
+		m := failedMeta(t, st, v23Neutral, scene, "model_failure")
+		m.Recipe = &runstore.RecipeInfo{ID: id}
+		mustPostFailure(t, st, m)
+		if r, _ := attemptRow(t, st, v23Neutral); !r.scene(scene).Passed {
+			t.Errorf("a failure with the recipe ID %q pinned its scene", id)
+		}
+	}
+}
+
+// Only the same attempt has the same record: every field that names the setup must be equal.
+func TestRepeatedFailureUploadIsTheSameAttempt(t *testing.T) {
+	st := seedV23Store(t)
+	first := failedMeta(t, st, v23OpenAI, "r-wet-lot", "model_failure")
+	first.User, first.Hardware.GPU, first.Recipe = "alice", "gpu-a", &runstore.RecipeInfo{ID: "recipe-a", HardwareGPUs: "gpu-b"}
+	id := mustPostFailure(t, st, first)
+
+	again := first
+	again.Failure = &runstore.FailureInfo{Category: "infrastructure", Reason: "changed"}
+	if got := mustPostFailure(t, st, again); got != id {
+		t.Errorf("the same attempt with another category is %s, was %s", got, id)
+	}
+	if b, err := st.Failures().Load(id); err != nil || b.Meta.Failure.Category != "model_failure" || b.Meta.Failure.Reason != "scene is black" {
+		t.Errorf("the record changed: %+v (%v)", b.Meta.Failure, err)
+	}
+
+	seen := map[string]string{id: "the first attempt"}
+	for name, edit := range map[string]func(*runstore.RunMeta){
+		"user":       func(m *runstore.RunMeta) { m.User = "bob" },
+		"harness":    func(m *runstore.RunMeta) { m.Harness = "opencode" },
+		"model":      func(m *runstore.RunMeta) { m.Model = v23Claude },
+		"effort":     func(m *runstore.RunMeta) { m.Effort = "low" },
+		"no effort":  func(m *runstore.RunMeta) { m.Effort = "" },
+		"recipe":     func(m *runstore.RunMeta) { m.Recipe = &runstore.RecipeInfo{ID: "recipe-b", HardwareGPUs: "gpu-b"} },
+		"recipe GPU": func(m *runstore.RunMeta) { m.Recipe = &runstore.RecipeInfo{ID: "recipe-a", HardwareGPUs: "gpu-c"} },
+		"hardware":   func(m *runstore.RunMeta) { m.Hardware.GPU = "gpu-c" },
+		"scene":      func(m *runstore.RunMeta) { m.Task = "last-call" },
+		"start":      func(m *runstore.RunMeta) { m.StartedAt = m.StartedAt.Add(time.Nanosecond) },
+		"joined user": func(m *runstore.RunMeta) {
+			m.User, m.Harness = "alice / codex", v23OpenAI
+			m.Model, m.Effort = "high", ""
+		},
+		"joined harness": func(m *runstore.RunMeta) { m.Harness, m.Model, m.Effort = "codex / "+v23OpenAI, "high", "" },
+	} {
+		m := first
+		edit(&m)
+		got := mustPostFailure(t, st, m)
+		if other, taken := seen[got]; taken {
+			t.Errorf("another %s got the record of %s", name, other)
+		}
+		seen[got] = name
+	}
+}
+
+// The answer to a repeated upload names the record by its public ID.
+func TestRepeatedFailureUploadReturnsThePublicID(t *testing.T) {
+	st := seedV23Store(t)
+	m := failedMeta(t, st, v23OpenAI, "r-wet-lot", "model_failure")
+	stored := m
+	stored.PublicID, stored.Failure = "r-wet-lot/public-name", &runstore.FailureInfo{Category: "model_failure", Reason: "x", ReceivedAt: v23Stamp}
+	putRun(t, st.Failures(), stored, nil)
+	if got := mustPostFailure(t, st, m); got != stored.PublicID {
+		t.Errorf("record %s, want %s", got, stored.PublicID)
+	}
+}
+
+// The joined names of two setups can read the same. They are still two rows, so the failure of
+// one does not reach the other.
+func TestSetupsWithTheSameJoinedNameStayApart(t *testing.T) {
+	for _, category := range []string{"model_failure", "unclassified"} {
+		st := seedPanelStore(t)
+		before, rows := attemptRow(t, st, v23OpenAI)
+		server.OpenSeasonAt(t, v23Stamp.Add(-2*time.Hour))
+		m := failedMeta(t, st, v23OpenAI, "r-wet-lot", category)
+		m.User, m.Harness, m.Model, m.Effort = m.User+" / "+m.Harness, m.Model, m.Effort, ""
+		mustPostFailure(t, st, m)
+		after, n := attemptRow(t, st, v23OpenAI)
+		if category == "model_failure" {
+			rows++ // the failure is the first attempt of its own setup
+		}
+		if n != rows || after.counts() != before.counts() || after.Score != before.Score || !after.Eligible {
+			t.Errorf("%s: %d rows, want %d; counts %v, score %d (was %d), reasons %v", category, n, rows, after.counts(), after.Score, before.Score, after.Reasons)
+		}
+	}
+}
+
+// Every pair reads the same in v2.2 and is two setups. An ordinary setup keeps its v2.2 key.
+func TestSetupKeyTellsSetupsApart(t *testing.T) {
+	meta := func(user, harness, model, effort, recipe, recipeGPU, gpu string) runstore.RunMeta {
+		m := runstore.RunMeta{SuiteVersion: "2.0", User: user, Harness: harness, Model: model, Effort: effort}
+		m.Hardware.GPU = gpu
+		if recipe+recipeGPU != "" {
+			m.Recipe = &runstore.RecipeInfo{ID: recipe, HardwareGPUs: recipeGPU}
+		}
+		return m
+	}
+	for name, pair := range map[string][2]runstore.RunMeta{
+		"user or harness":    {meta("a / b", "c", "m", "", "", "", ""), meta("a", "b / c", "m", "", "", "", "")},
+		"edge of a name":     {meta("a /", "b", "m", "", "", "", ""), meta("a", "/ b", "m", "", "", "", "")},
+		"harness or effort":  {meta("a", "b / m", "high", "", "", "", ""), meta("a", "b", "m", "high", "", "", "")},
+		"effort or recipe":   {meta("a", "b", "m", "recipe:r", "", "", ""), meta("a", "b", "m", "", "r", "", "")},
+		"effort or hardware": {meta("a", "b", "m", "hw:x", "", "", ""), meta("a", "b", "m", "", "", "", "x")},
+		"recipe or hardware": {meta("a", "b", "m", "", "r / hw:x", "", ""), meta("a", "b", "m", "", "r", "", "x")},
+		"one GPU or two":     {meta("a", "b", "m", "", "r", "x@y", ""), meta("a", "b", "m", "", "r", "x", "y")},
+	} {
+		if server.V22ConfigKey(pair[0]) != server.V22ConfigKey(pair[1]) {
+			t.Errorf("%s: v2.2 tells them apart, so the pair tests nothing", name)
+		}
+		if server.SetupKey(pair[0]) == server.SetupKey(pair[1]) {
+			t.Errorf("%s: both are %s", name, server.SetupKey(pair[0]))
+		}
+	}
+	plain := meta("bench", "codex", "qwen/qwen4-35b", "high", "recipe-a", "2x GPU / 48 GB", "client gpu")
+	if server.SetupKey(plain) != server.V22ConfigKey(plain) {
+		t.Errorf("an ordinary setup has the key %s", server.SetupKey(plain))
+	}
+}

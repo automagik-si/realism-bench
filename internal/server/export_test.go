@@ -5,6 +5,12 @@ import (
 	"time"
 )
 
+// The keys that tell the rows of Suite 2.0 apart, in v2.2 and in v2.3.
+var (
+	V22ConfigKey = v22ConfigKey
+	SetupKey     = setupKey
+)
+
 // OpenSeasonAt sets the opening of the current season for one test.
 func OpenSeasonAt(t *testing.T, at time.Time) {
 	t.Helper()

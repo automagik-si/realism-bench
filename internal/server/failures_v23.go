@@ -1,6 +1,7 @@
 package server
 
 import (
+	"fmt"
 	"net/http"
 	"os"
 	"strings"
@@ -36,7 +37,7 @@ func (s *Server) submitFailure(w http.ResponseWriter, r *http.Request, meta runs
 	writeJSON(w, http.StatusCreated, map[string]any{"ok": true, "run_id": meta.ID, "url": "/runs/" + meta.ID})
 }
 
-// storeFailure returns the ID of the attempt's record. An attempt that is sent again keeps the
+// storeFailure returns the public ID of the attempt's record. An attempt that is sent again keeps the
 // record it has: the same scene and setup, started at the same time.
 func (s *Server) storeFailure(meta runstore.RunMeta) (string, error) {
 	s.failureMu.Lock()
@@ -46,8 +47,8 @@ func (s *Server) storeFailure(meta runstore.RunMeta) (string, error) {
 		return "", err
 	}
 	for _, b := range stored {
-		if b.Meta.StartedAt.Equal(meta.StartedAt) && v22ConfigKey(b.Meta) == v22ConfigKey(meta) {
-			return b.Meta.ID, nil
+		if b.Meta.StartedAt.Equal(meta.StartedAt) && b.Meta.Task == meta.Task && setupOf(b.Meta) == setupOf(meta) {
+			return runstore.PublicRunID(b.Meta), nil
 		}
 	}
 	store := s.opts.Store.Failures()
@@ -98,7 +99,41 @@ func (s *Server) loadFailure(id string) (runstore.RunBundle, bool, error) {
 	return runstore.RunBundle{}, false, err
 }
 
-// sceneOfSetup is one scene of one exact setup.
+// setup holds the fields that tell one exact setup from another.
+type setup struct{ user, harness, model, effort, recipe, recipeGPU, hostGPU string }
+
+func setupOf(m runstore.RunMeta) setup {
+	s := setup{user: m.User, harness: m.Harness, model: m.PublicModel(), effort: strings.TrimSpace(m.Effort), recipe: m.RecipeID(), hostGPU: normalizeHardwareToken(m.Hardware.GPU)}
+	if m.Recipe != nil {
+		s.recipeGPU = normalizeHardwareToken(m.Recipe.HardwareGPUs)
+	}
+	return s
+}
+
+// setupKey is v22ConfigKey, by which a board groups its rows, except that two setups never share
+// one. v2.2 joins the fields with " / ", so a field that holds a separator itself can make two
+// setups read the same. Then the key also spells out the fields.
+func setupKey(m runstore.RunMeta) string {
+	key, s := v22ConfigKey(m), setupOf(m)
+	unclear := strings.Contains(s.effort, ":") || strings.Contains(s.recipeGPU+s.hostGPU, "@")
+	for _, field := range []string{s.user, s.harness, s.model, s.effort, s.recipe} {
+		unclear = unclear || strings.Contains(field, " /") || strings.Contains(field, "/ ")
+	}
+	if unclear {
+		key += fmt.Sprintf(" / setup:%q", s)
+	}
+	return key
+}
+
+// setupKeyOf returns how a scoring version tells the rows of Suite 2.0 apart.
+func setupKeyOf(version string) func(runstore.RunMeta) string {
+	if version == scoringVersionV23 {
+		return setupKey
+	}
+	return v22ConfigKey
+}
+
+// sceneOfSetup is one scene of one exact setup, by its setupKey.
 type sceneOfSetup struct{ setup, task string }
 
 // AttemptTally counts the attempts of one exact setup.
@@ -157,7 +192,7 @@ func (sn season) includes(m runstore.RunMeta) bool {
 // scene of the suite, with an exact setup. A local setup is only exact with its recipe. An API
 // model has none.
 func mayPin(m runstore.RunMeta) bool {
-	return currentSeason.includes(m) && isCanonicalSceneID(m.Task) && (m.Recipe != nil || !m.EffectiveIsLocal())
+	return currentSeason.includes(m) && isCanonicalSceneID(m.Task) && (m.RecipeID() != "" || !m.EffectiveIsLocal())
 }
 
 // settleAttempts counts the attempts of every scene and returns the runs that count for scores.
@@ -166,15 +201,18 @@ func mayPin(m runstore.RunMeta) bool {
 func (s *Server) settleAttempts(runs []runstore.RunBundle) ([]runstore.RunBundle, map[sceneOfSetup]*AttemptTally) {
 	attempts := map[sceneOfSetup]*AttemptTally{}
 	first := map[sceneOfSetup]time.Time{} // start of the earliest attempt that counts
-	sceneOf := func(m runstore.RunMeta) sceneOfSetup { return sceneOfSetup{v22ConfigKey(m), m.Task} }
-	// Runs of other suites, and runs that this server hides, keep the v2.2 rules: no failure rule
-	// applies to them, and no count shows them.
-	asV22 := func(b runstore.RunBundle) bool {
-		return effectiveSuiteVersion(b.Meta.SuiteVersion) != tasks.SuiteVersionV2 || !s.isRunVisible(b)
+	sceneOf := func(m runstore.RunMeta) sceneOfSetup { return sceneOfSetup{setupKey(m), m.Task} }
+	// Another suite has scenes of the same names. Its runs are no attempts at these.
+	otherSuite := func(b runstore.RunBundle) bool {
+		return effectiveSuiteVersion(b.Meta.SuiteVersion) != tasks.SuiteVersionV2
 	}
 	for _, b := range runs {
+		if otherSuite(b) {
+			continue
+		}
 		scene, category := sceneOf(b.Meta), failureCategory(b)
-		if !asV22(b) {
+		// A run that this server hides counts as an attempt, as in v2.2, but no number shows it.
+		if s.isRunVisible(b) {
 			t := attempts[scene]
 			if t == nil {
 				t = &AttemptTally{}
@@ -201,7 +239,7 @@ func (s *Server) settleAttempts(runs []runstore.RunBundle) ([]runstore.RunBundle
 	var scored []runstore.RunBundle
 	for _, b := range runs {
 		scene, category := sceneOf(b.Meta), failureCategory(b)
-		if category == "" || asV22(b) {
+		if category == "" || otherSuite(b) || !s.isRunVisible(b) {
 			scored = append(scored, b)
 			continue
 		}
