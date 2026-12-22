@@ -145,7 +145,7 @@ export function RealityTest({ onOpenRun, onOpenArena, onOpenLeaderboard, onOpenM
                 </span>
                 <h2 style={{ margin: "0 0 8px", color: "var(--text)" }}>You&apos;ve rated every video!</h2>
                 <p style={{ maxWidth: 460, margin: "0 auto" }}>
-                  Check how your ratings changed the rankings, or compare two videos side by side.
+                  Thanks for rating! Only verified ratings count toward scores, and verified voting is not switched on yet, so your ratings did not change the rankings.
                 </p>
                 <div style={{ marginTop: 20, display: "flex", gap: 10, justifyContent: "center", flexWrap: "wrap" }}>
                   <button className="btn primary" onClick={onOpenLeaderboard}>

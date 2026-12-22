@@ -149,7 +149,7 @@ export function Arena({ initialTask, onOpenRun, onOpenLeaderboard, onOpenReality
                 </span>
                 <h2 style={{ margin: "0 0 8px", color: "var(--text)" }}>You&apos;ve seen them all!</h2>
                 <p style={{ maxWidth: 460, margin: "0 auto" }}>
-                  Thanks for judging! Check the updated rankings or rate individual videos next.
+                  Thanks for judging! Only verified votes count, and verified voting is not switched on yet, so your picks did not change the rankings.
                 </p>
                 <div style={{ marginTop: 20, display: "flex", gap: 10, justifyContent: "center", flexWrap: "wrap" }}>
                   <button className="btn primary" onClick={onOpenLeaderboard}>

@@ -4946,6 +4946,7 @@ func TestGEODiscoveryEndpointsAndMetadata(t *testing.T) {
 				"https://realism.automagik.si",
 				"/api/v1/leaderboard?suite=2.0&best_per_model=1&complete=1",
 				"/api/v1/health",
+				"Conformance Gate 1,600 + Rendering 400 + Visual Craft 6,200 + Human Reality Test 400 + Delivery Speed 600 + Cost Efficiency 800",
 				"https://automagik.si",
 				"https://weunfold.ai",
 				"https://github.com/automagik-si/realism-bench",

@@ -6632,7 +6632,9 @@ func (s *Server) handleLLMsTxt(w http.ResponseWriter, r *http.Request) {
 		"# Realism Mark (realism-bench)\n\n" +
 			"> Zero-asset procedural 3D WebGL2/WebGPU visual coding benchmark and blind human Turing arena for AI coding agents.\n\n" +
 			"- Live Benchmark & Arena: https://realism.automagik.si\n" +
-			"- Suite: v2.0 (0-10,000 points: Human Visual Quality 2,500 + Turing Bonus 2,500 + Conformance Gate 2,000 + Real-Time Smoothness 1,500 + Delivery Speed 900 + Parallel Swarm Orchestration 600)\n" +
+			"- Suite: v2.0, scoring v2.2 (0-10,000 points per scene: Conformance Gate 1,600 + Rendering 400 + Visual Craft 6,200 + Human Reality Test 400 + Delivery Speed 600 + Cost Efficiency 800; orchestration is telemetry only and earns no points)\n" +
+			"- Judging: an independent AI judge scores Visual Craft; verified human ratings blend in when they exist. Only verified votes count, and verified voting is not switched on yet, so votes currently do not move the ranking.\n" +
+			"- Status: scores are provisional because runs were judged by different AI judges.\n" +
 			"- Rules: Pinned three@0.187.0 + custom GLSL/WGSL, zero external textures/meshes/fonts/images, deterministic rail & causal counterfactual physics gates.\n\n" +
 			"## Public JSON API\n\n" +
 			"- Leaderboard (Suite v2.0, complete best-per-model): https://realism.automagik.si/api/v1/leaderboard?suite=2.0&best_per_model=1&complete=1\n" +
