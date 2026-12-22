@@ -25,6 +25,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/automagik-si/realism-bench/v2/internal/arena"
 	"github.com/automagik-si/realism-bench/v2/internal/idauth"
@@ -5726,17 +5727,17 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 
 	runID, dir, err := s.opts.Store.NewRunDir(meta.Task, meta.Harness, meta.Model)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "failed to store submission")
+		writeStoreErr(w, r, "failed to store submission", err)
 		return
 	}
 	meta.ID = runID
 	if err := s.opts.Store.SaveMeta(dir, meta); err != nil {
-		writeErr(w, http.StatusInternalServerError, "failed to store submission")
+		writeStoreErr(w, r, "failed to store submission", err)
 		return
 	}
 	ev.RunID = runID
 	if err := s.opts.Store.SaveEval(dir, ev); err != nil {
-		writeErr(w, http.StatusInternalServerError, "failed to store submission")
+		writeStoreErr(w, r, "failed to store submission", err)
 		return
 	}
 	if judge != nil {
@@ -6174,10 +6175,8 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 			defer s.patchMu.Unlock()
 			b, err := s.loadRun(runID)
 			if err != nil {
-				if errors.Is(err, os.ErrNotExist) {
-					return runstore.RunMeta{}, http.StatusNotFound, "run not found"
-				}
-				return runstore.RunMeta{}, http.StatusNotFound, "failed to load run metadata"
+				code, msg := publicLoadError(r, err)
+				return runstore.RunMeta{}, code, msg
 			}
 			// Pin the public alias before updating orchestration metadata.
 			if prevPub := runstore.PublicRunID(b.Meta); prevPub != b.Meta.ID && strings.TrimSpace(b.Meta.PublicID) == "" {
@@ -6198,7 +6197,8 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			if err := s.opts.Store.SaveMeta(b.Dir, b.Meta); err != nil {
-				return runstore.RunMeta{}, http.StatusInternalServerError, "failed to persist run metadata"
+				logStoreError(r, err)
+				return runstore.RunMeta{}, http.StatusInternalServerError, "could not store the orchestration"
 			}
 			return b.Meta, http.StatusOK, ""
 		}()
@@ -6236,7 +6236,7 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 	case "video":
 		target = filepath.Join(dir, "showcase.mp4")
 	case "screenshots", "offrail", "segments":
-		if name == "" || name == "." || name == ".." {
+		if name == "" || name == "." || name == ".." || len(name) > 255 || strings.ContainsFunc(name, unicode.IsControl) {
 			writeErr(w, http.StatusBadRequest, "missing or invalid file name")
 			return
 		}
