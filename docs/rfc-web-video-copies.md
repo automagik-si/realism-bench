@@ -11,7 +11,7 @@ Every visitor to a run page downloads the master, `showcase.mp4`, encoded at CRF
 ## 2. Decision
 
 - **`submit` makes one small copy of the master** and uploads it after the other media. The server stores it as `web/showcase.mp4` in the run directory.
-- **The run page plays the copy** and links to the master. If there is no copy, the browser gets a 404 and plays the master.
+- **The run page plays the copy** and links to the master. If there is no copy, or it breaks during playback, the page plays the master.
 - **The rating pages keep using masters** (section 4).
 - **The master is never changed.** The judge works in the local run directory, so the copy is encoded to a temporary file outside it.
 - **No schema field records the copy.** The file is there or it is not.
@@ -21,8 +21,10 @@ Encoding: H.264, same size and frame rate, BT.709, `-preset medium -crf 26 -maxr
 Upload: `POST /api/v1/submissions/<run-id>/file?kind=web`, with the submit token.
 
 - The whole file goes in one request and replaces the old copy only when complete, so a broken upload cannot hide the master.
-- The server refuses a copy that is over 40 MiB or not smaller than its master.
-- Uploading a new master deletes the old copy.
+- The server refuses a copy that is over 40 MiB, not smaller than its master, or not a complete MP4 file. It checks the file's structure, not the picture.
+- Any write to the master deletes the old copy, and a copy is refused if the master changed during its upload.
+- For the copy, the server never follows symlinks: it reads, writes and deletes only real files in the run's own directory.
+- The run ID can be the stored one or the public one that the API lists.
 - If encoding or uploading the copy fails, `submit` prints a warning and the run is still published.
 
 ## 3. Measurements
@@ -76,5 +78,5 @@ To undo it, delete the `web/` directories. The pages then play masters again.
 
 1. **The copy comes from the submitter,** like every other file of a run. The server does not check that it shows the same video as the master. Votes and judging never use it.
 2. **A missing copy can be remembered.** The CDN lets browsers cache the 404 for four hours, so a recent visitor may play the master for that long after a copy is added.
-3. **`ffmpeg` is needed on the submitting machine.** It is already needed to record the master. Servers without this change refuse the copy, and `submit` prints the warning.
+3. **`ffmpeg` is needed on the submitting machine.** It is already needed to record the master. It reads the master as a stream, so an MP4 with its index at the end gets no copy. The recorder always writes the index first. Servers without this change refuse the copy, and `submit` prints the warning.
 4. **`realism-bench view` plays masters,** because local runs have no copy.

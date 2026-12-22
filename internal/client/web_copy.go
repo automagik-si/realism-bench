@@ -29,7 +29,9 @@ func submitWebCopy(httpClient *http.Client, cloudURL, token, runID string, root 
 		return err
 	}
 	defer os.Remove(tmp.Name())
-	defer tmp.Close()
+	if err := tmp.Close(); err != nil { // ffmpeg opens it by name
+		return err
+	}
 	if err := encodeWebCopy(master, tmp.Name()); err != nil {
 		return err
 	}

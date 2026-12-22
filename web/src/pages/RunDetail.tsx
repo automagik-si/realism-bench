@@ -121,7 +121,19 @@ export function RunDetail({ runID, voteCutoff, onBack }: Props) {
         <div className="card">
           {masterURL ? (
             <>
-              <video key={masterURL} className="video-el" controls autoPlay loop muted playsInline>
+              <video
+                key={masterURL}
+                className="video-el"
+                controls
+                autoPlay
+                loop
+                muted
+                playsInline
+                onError={(e) => {
+                  // A copy that breaks after it starts playing does not move on to the next source.
+                  if (!e.currentTarget.getAttribute("src")) e.currentTarget.src = masterURL;
+                }}
+              >
                 <source src={webCopyURL} type="video/mp4" />
                 <source src={masterURL} />
               </video>

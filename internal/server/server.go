@@ -6099,18 +6099,24 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	runID := strings.TrimSuffix(rest, "/file")
+	kind := strings.TrimSpace(r.URL.Query().Get("kind"))
 	dir, err := s.opts.Store.RunDir(runID)
+	if err != nil && kind == "web" {
+		// A backfill only knows the public run IDs that the API lists.
+		if b, lerr := s.loadRun(runID); lerr == nil {
+			dir, err = b.Dir, nil
+		}
+	}
 	if err != nil {
 		writeErr(w, http.StatusNotFound, err.Error())
 		return
 	}
 
-	kind := strings.TrimSpace(r.URL.Query().Get("kind"))
 	name := filepath.Base(strings.TrimSpace(r.URL.Query().Get("name")))
 	var target string
 	switch kind {
 	case "web":
-		saveWebCopy(w, r, dir)
+		s.saveWebCopy(w, r, dir)
 		return
 	case "video":
 		target = filepath.Join(dir, "showcase.mp4")
@@ -6125,7 +6131,7 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 		}
 		target = filepath.Join(dir, kind, name)
 	default:
-		writeErr(w, http.StatusBadRequest, "kind must be video, screenshots, offrail, or segments")
+		writeErr(w, http.StatusBadRequest, "kind must be video, web, screenshots, offrail, or segments")
 		return
 	}
 
@@ -6165,12 +6171,14 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 		offset = parsed
 	}
 
-	if kind == "video" && offset == 0 {
-		// A new master makes any stored web copy stale; the page falls back to the master.
-		if err := os.Remove(filepath.Join(dir, filepath.FromSlash(runstore.WebCopyFile))); err != nil && !os.IsNotExist(err) {
+	if kind == "video" {
+		// Any write to the master makes a stored web copy stale. It is removed again after the
+		// write, for a copy that was uploaded in between.
+		if err := s.removeWebCopy(dir); err != nil {
 			writeErr(w, http.StatusInternalServerError, "failed to remove the old web copy")
 			return
 		}
+		defer func() { _ = s.removeWebCopy(dir) }()
 	}
 
 	flags := os.O_CREATE | os.O_WRONLY
@@ -6195,56 +6203,6 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 	}
 	if cerr != nil {
 		writeErr(w, http.StatusInternalServerError, cerr.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "written": n})
-}
-
-// saveWebCopy stores the small copy of showcase.mp4 that the run page plays. The whole file
-// comes in one request and replaces the old copy only once complete, so a broken upload never
-// hides the master behind half a video. A copy that is not smaller than its master is refused.
-func saveWebCopy(w http.ResponseWriter, r *http.Request, dir string) {
-	if r.URL.Query().Has("offset") {
-		writeErr(w, http.StatusBadRequest, "a web copy must be sent in one request")
-		return
-	}
-	master, err := os.Stat(filepath.Join(dir, "showcase.mp4"))
-	if err != nil {
-		writeErr(w, http.StatusNotFound, "showcase.mp4 not uploaded yet")
-		return
-	}
-	target := filepath.Join(dir, filepath.FromSlash(runstore.WebCopyFile))
-	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-		writeErr(w, http.StatusInternalServerError, "failed to store the web copy")
-		return
-	}
-	// The media handler refuses dot-prefixed names, so the partial file is never served.
-	tmp, err := os.CreateTemp(filepath.Dir(target), ".upload-*")
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "failed to store the web copy")
-		return
-	}
-	defer os.Remove(tmp.Name()) // no-op after the rename
-	limit := min(master.Size()-1, runstore.WebCopyMaxBytes)
-	n, err := io.Copy(tmp, http.MaxBytesReader(w, r.Body, max(limit, 0)))
-	if cerr := tmp.Close(); err == nil {
-		err = cerr
-	}
-	var tooBig *http.MaxBytesError
-	switch {
-	case errors.As(err, &tooBig):
-		writeErr(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("a web copy must be smaller than its master and at most %d bytes", runstore.WebCopyMaxBytes))
-		return
-	case err == nil && n == 0:
-		writeErr(w, http.StatusBadRequest, "empty web copy")
-		return
-	case err == nil:
-		if err = os.Chmod(tmp.Name(), 0o644); err == nil {
-			err = os.Rename(tmp.Name(), target)
-		}
-	}
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "failed to store the web copy")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "written": n})
