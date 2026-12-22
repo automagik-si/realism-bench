@@ -87,9 +87,9 @@ jobs:
           sudo apt-get install -yq --no-install-recommends ffmpeg mesa-vulkan-drivers
           google-chrome --version
           ffmpeg -version | head -1
-      # The runner tests mount a system gitattributes file inside an unprivileged bubblewrap sandbox.
+      # The runner tests, and the internal/cli tests in the "rest" shard, start real bubblewrap sandboxes.
       - name: Provide bubblewrap
-        if: matrix.shard == 'internal/runner'
+        if: matrix.shard == 'internal/runner' || matrix.shard == 'rest'
         run: |
           sudo apt-get update -q
           sudo apt-get install -yq --no-install-recommends bubblewrap
