@@ -68,6 +68,8 @@ jobs:
       fail-fast: false
       matrix:
         shard: ${{ fromJSON(needs.shards.outputs.shards) }}
+    env:
+      RENDER_PACKAGES: ffmpeg mesa-vulkan-drivers
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -78,22 +80,42 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ env.NODE_VERSION }}
+      # The Ubuntu mirror is sometimes very slow, so the 90 MB for rendering is cached. A new week starts
+      # from last week's files; scripts/ci-apt.sh replaces the outdated ones.
+      - name: Name this week's package cache
+        id: week
+        if: matrix.shard == 'internal/eval' || matrix.shard == 'rest'
+        run: echo "week=$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: matrix.shard == 'internal/eval' || matrix.shard == 'rest'
+        with:
+          path: /var/tmp/ci-apt/render/*.deb
+          key: apt-ubuntu-26.04-${{ env.RENDER_PACKAGES }}-${{ steps.week.outputs.week }}
+          restore-keys: apt-ubuntu-26.04-${{ env.RENDER_PACKAGES }}-
       # The eval tests skip themselves without Chrome and quietly drop the video checks without ffmpeg.
       # The internal/cli tests in the "rest" shard render as well.
       # Chrome renders WebGL through Vulkan; with no GPU here, Mesa provides a software Vulkan device.
       - name: Provide Chrome, ffmpeg and software Vulkan
         if: matrix.shard == 'internal/eval' || matrix.shard == 'rest'
+        timeout-minutes: 8
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -yq --no-install-recommends ffmpeg mesa-vulkan-drivers
+          # shellcheck disable=SC2086 # one word per package
+          scripts/ci-apt.sh /var/tmp/ci-apt/render $RENDER_PACKAGES
           google-chrome --version
           ffmpeg -version | head -1
-      # The runner tests, and the internal/cli tests in the "rest" shard, start real bubblewrap sandboxes.
-      - name: Provide bubblewrap
-        if: matrix.shard == 'internal/runner' || matrix.shard == 'rest'
+      # Without ffmpeg the web copy test skips itself.
+      - name: Provide ffmpeg
+        if: matrix.shard == 'internal/server'
         run: |
           sudo apt-get update -q
-          sudo apt-get install -yq --no-install-recommends bubblewrap
+          sudo apt-get install -yq --no-install-recommends ffmpeg
+      # The runner tests, and the internal/cli tests in the "rest" shard, start real bubblewrap sandboxes.
+      # The runner image has the package already, so there is nothing to cache.
+      - name: Provide bubblewrap
+        if: matrix.shard == 'internal/runner' || matrix.shard == 'rest'
+        timeout-minutes: 8
+        run: |
+          scripts/ci-apt.sh /var/tmp/ci-apt/sandbox bubblewrap
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           bwrap --bind / / --dev /dev --proc /proc true
       - name: go test -race

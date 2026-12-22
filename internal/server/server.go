@@ -25,6 +25,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/automagik-si/realism-bench/v2/internal/arena"
 	"github.com/automagik-si/realism-bench/v2/internal/idauth"
@@ -553,7 +554,8 @@ func (s *Server) handleRealityNext(w http.ResponseWriter, r *http.Request) {
 
 	rawRuns, err := s.opts.Store.List(taskFilter)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		code, msg := publicLoadError(r, err)
+		writeErr(w, code, msg)
 		return
 	}
 	realTakes, _ := s.opts.Store.ListRealTakes(taskFilter)
@@ -969,7 +971,7 @@ func (s *Server) handleRealityVote(w http.ResponseWriter, r *http.Request) {
 		CreatedAt:    time.Now().UTC(),
 	}
 	if err := s.opts.Store.AppendRealityVote(rv); err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeStoreErr(w, r, "could not store the vote", err)
 		return
 	}
 	s.mu.Lock()
@@ -1148,6 +1150,8 @@ type SceneScore struct {
 	RunID                string `json:"run_id,omitempty"`
 	ScreenshotURL        string `json:"screenshot_url,omitempty"`
 	FailureReason        string `json:"failure_reason,omitempty"`
+
+	Corrections []CorrectionNote `json:"corrections,omitempty"` // v2.3 only
 }
 
 // sceneScoreV10 mirrors the frozen Suite 1.0 JSON wire schema byte-for-byte.
@@ -1241,6 +1245,8 @@ type sceneScoreV22 struct {
 	RunID                string   `json:"run_id,omitempty"`
 	ScreenshotURL        string   `json:"screenshot_url,omitempty"`
 	FailureReason        string   `json:"failure_reason,omitempty"`
+
+	Corrections []CorrectionNote `json:"corrections,omitempty"` // v2.3 only
 }
 
 func (s SceneScore) MarshalJSON() ([]byte, error) {
@@ -1365,6 +1371,7 @@ func (s SceneScore) MarshalJSON() ([]byte, error) {
 		JudgeModel:           s.JudgeModel,
 		JudgePanel:           s.JudgePanel,
 		JudgeStatus:          s.JudgeStatus,
+		Corrections:          s.Corrections,
 		Runs:                 s.Runs,
 		RunID:                s.RunID,
 		ScreenshotURL:        s.ScreenshotURL,
@@ -2227,12 +2234,12 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rawAllRuns, err := s.opts.Store.List(taskFilter)
+	scored, err := s.scoredRuns(r, scoring, taskFilter)
 	if err != nil {
-		code, msg := publicLoadError(err)
-		writeErr(w, code, msg)
+		writeErr(w, http.StatusInternalServerError, err.Error()) // names no path, see scoredRuns
 		return
 	}
+	rawAllRuns := scored.runs
 	visibleAllRuns := s.filterVisibleRuns(rawAllRuns)
 	taskTiers := map[string]string{}
 	if tList, err := tasks.List(); err == nil {
@@ -2524,6 +2531,9 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 		if taskFilter == "" {
 			return rawAllRuns
 		}
+		if scoring == scoringVersionV23 {
+			return scored.all
+		}
 		if !loadedFullStoreForSharedEnergy {
 			loadedFullStoreForSharedEnergy = true
 			if list, lerr := s.opts.Store.List(""); lerr == nil {
@@ -2532,7 +2542,7 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 		}
 		return allStoreRunsForSharedEnergy
 	}
-	suiteBatchCache := map[string]*runstore.SuiteBatchRecord{}
+	suiteBatchCache := scored.batches
 	suiteEnergyCache := map[string]v22SuiteEnergyResolution{}
 	resolveSuiteEnergyForCfg := func(cfgKey, sid string) v22SuiteEnergyResolution {
 		sid = strings.TrimSpace(sid)
@@ -3565,6 +3575,9 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 					ss.JudgeValid = &judgeOK
 					ss.JudgePanel, ss.JudgeStatus = res.Judging.panel, res.Judging.status
 					judgingPartial = judgingPartial || res.Judging.status == "partial"
+					if pinVisible && sa.bestRun != nil {
+						ss.Corrections = scored.corrections.notes(sa.bestRun.Meta)
+					}
 
 					var missReasons []string
 					if res.MissingStartedAt {
@@ -4522,6 +4535,9 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 			respBody["real_control_rate"] = roundPct(p)
 		}
 	}
+	if len(scored.corrections.unmatched) > 0 {
+		respBody["corrections_unmatched"] = scored.corrections.unmatched
+	}
 	writeJSON(w, http.StatusOK, respBody)
 }
 
@@ -4530,7 +4546,8 @@ func (s *Server) handleRuns(w http.ResponseWriter, r *http.Request) {
 	suiteFilter := strings.TrimSpace(r.URL.Query().Get("suite"))
 	runs, err := s.opts.Store.List(taskFilter)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		code, msg := publicLoadError(r, err)
+		writeErr(w, code, msg)
 		return
 	}
 	runs = s.filterVisibleRuns(runs)
@@ -4564,7 +4581,7 @@ func (s *Server) handleRunDetail(w http.ResponseWriter, r *http.Request) {
 	}
 	b, err := s.loadRun(id)
 	if err != nil {
-		code, msg := publicLoadError(err)
+		code, msg := publicLoadError(r, err)
 		writeErr(w, code, msg)
 		return
 	}
@@ -4580,6 +4597,19 @@ func (s *Server) handleRunDetail(w http.ResponseWriter, r *http.Request) {
 	// Votes reference the stored ID; the public ID is only projected into the response.
 	pub := publicBundle(&b)
 	isV2Run := effectiveSuiteVersion(b.Meta.SuiteVersion) == tasks.SuiteVersionV2
+	out := map[string]any{"meta": pub.Meta, "eval": pub.Eval}
+	var scored scoredStore
+	stored := b.Meta
+	if scoring == scoringVersionV23 {
+		if scored, err = s.scoredRuns(r, scoring, ""); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		scored.corrections.correct(&b)
+		if len(scored.corrections.unmatched) > 0 {
+			out["corrections_unmatched"] = scored.corrections.unmatched
+		}
+	}
 	if isV2Run {
 		// Suite 2.0 (RFC v2.2): share the EXACT same run-specific deduplicated Reality ledger,
 		// error handling, and cutoff snapshot as handleLeaderboard so detail == selected leaderboard scene.
@@ -4602,8 +4632,11 @@ func (s *Server) handleRunDetail(w http.ResponseWriter, r *http.Request) {
 					applyUnreconciledSharedEnergyV22(&res)
 				}
 			} else {
-				list, _ := s.opts.Store.List("")
-				sres := resolveSuiteEnergyV22(s.opts.Store, nil, v22ConfigKey(b.Meta), sid, list)
+				list := scored.all
+				if scoring != scoringVersionV23 {
+					list, _ = s.opts.Store.List("")
+				}
+				sres := resolveSuiteEnergyV22(s.opts.Store, scored.batches, v22ConfigKey(b.Meta), sid, list)
 				if sres.NeedsRecon && !sres.Reconciled {
 					applyUnreconciledSharedEnergyV22(&res)
 				}
@@ -4741,16 +4774,14 @@ func (s *Server) handleRunDetail(w http.ResponseWriter, r *http.Request) {
 		if jValid, _, _ := validateStoredJudgeForV22(&b); jValid {
 			pubJudge = pub.Judge
 		}
-		out := map[string]any{
-			"meta":  pub.Meta,
-			"eval":  pub.Eval,
-			"judge": pubJudge,
-			"score": scoreOut,
-		}
+		out["judge"], out["score"] = pubJudge, scoreOut
 		if scoring == scoringVersionV23 {
 			verdict := currentSeason.Panel.judge(&b)
 			scoreOut["judge_panel"] = verdict.panel
 			out["judges"] = verdict.reports
+			scoreOut["energy_status"] = scored.corrections.energyStatus(stored, b.Meta)
+			scoreOut["usage"] = b.Meta.Usage
+			scoreOut["corrections"] = scored.corrections.notes(b.Meta)
 		}
 		writeJSON(w, http.StatusOK, out)
 		return
@@ -4838,27 +4869,24 @@ func (s *Server) handleRunDetail(w http.ResponseWriter, r *http.Request) {
 		jr.OverallMissing = false
 		legacyJudge = &jr
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"meta":  pub.Meta,
-		"eval":  pub.Eval,
-		"judge": legacyJudge,
-		"score": map[string]any{
-			"total":            row.Score,
-			"human":            row.ScoreHuman,
-			"craft":            row.ScoreCraft,
-			"turing":           row.ScoreTuring,
-			"gate":             row.ScoreGate,
-			"perf":             row.ScorePerf,
-			"speed":            row.ScoreSpeed,
-			"orch":             row.ScoreOrch,
-			"avg_realism_tier": row.AvgRealismTier,
-			"tier_votes":       row.TierVotes,
-			"fooling_rate":     row.FoolingRate,
-			"fooling_ci_low":   row.FoolingCILow,
-			"fooling_ci_high":  row.FoolingCIHigh,
-			"reality_votes":    row.RealityVotes,
-		},
-	})
+	out["judge"] = legacyJudge
+	out["score"] = map[string]any{
+		"total":            row.Score,
+		"human":            row.ScoreHuman,
+		"craft":            row.ScoreCraft,
+		"turing":           row.ScoreTuring,
+		"gate":             row.ScoreGate,
+		"perf":             row.ScorePerf,
+		"speed":            row.ScoreSpeed,
+		"orch":             row.ScoreOrch,
+		"avg_realism_tier": row.AvgRealismTier,
+		"tier_votes":       row.TierVotes,
+		"fooling_rate":     row.FoolingRate,
+		"fooling_ci_low":   row.FoolingCILow,
+		"fooling_ci_high":  row.FoolingCIHigh,
+		"reality_votes":    row.RealityVotes,
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 // computeRealismScore computes the headline 0–10,000 Realism-Bench score from the 3 axes:
@@ -5042,7 +5070,8 @@ func (s *Server) handleArenaPair(w http.ResponseWriter, r *http.Request) {
 
 	rawRuns, err := s.opts.Store.List(taskFilter)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		code, msg := publicLoadError(r, err)
+		writeErr(w, code, msg)
 		return
 	}
 	realTakes, _ := s.opts.Store.ListRealTakes(taskFilter)
@@ -5513,7 +5542,7 @@ func (s *Server) handleArenaVote(w http.ResponseWriter, r *http.Request) {
 		CreatedAt:    time.Now().UTC(),
 	}
 	if err := s.opts.Store.AppendVote(vote); err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeStoreErr(w, r, "could not store the vote", err)
 		return
 	}
 	s.mu.Lock()
@@ -5671,17 +5700,17 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 
 	runID, dir, err := s.opts.Store.NewRunDir(meta.Task, meta.Harness, meta.Model)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "failed to store submission")
+		writeStoreErr(w, r, "failed to store submission", err)
 		return
 	}
 	meta.ID = runID
 	if err := s.opts.Store.SaveMeta(dir, meta); err != nil {
-		writeErr(w, http.StatusInternalServerError, "failed to store submission")
+		writeStoreErr(w, r, "failed to store submission", err)
 		return
 	}
 	ev.RunID = runID
 	if err := s.opts.Store.SaveEval(dir, ev); err != nil {
-		writeErr(w, http.StatusInternalServerError, "failed to store submission")
+		writeStoreErr(w, r, "failed to store submission", err)
 		return
 	}
 	if judge != nil {
@@ -5940,7 +5969,8 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 			defer s.patchMu.Unlock()
 			b, err := s.loadRun(runID)
 			if err != nil {
-				return runstore.RunMeta{}, http.StatusNotFound, err.Error()
+				code, msg := publicLoadError(r, err)
+				return runstore.RunMeta{}, code, msg
 			}
 			// Pin the alias the run is published under before replacing the recipe: the
 			// derivation reads the declared models, so a new recipe could otherwise turn a
@@ -5978,7 +6008,8 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			if err := s.opts.Store.SaveMeta(b.Dir, b.Meta); err != nil {
-				return runstore.RunMeta{}, http.StatusInternalServerError, err.Error()
+				logStoreError(r, err)
+				return runstore.RunMeta{}, http.StatusInternalServerError, "could not store the recipe"
 			}
 			return b.Meta, http.StatusOK, ""
 		}()
@@ -6029,7 +6060,8 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 			defer s.patchMu.Unlock()
 			b, err := s.loadRun(runID)
 			if err != nil {
-				return runstore.RunMeta{}, runstore.JudgeReport{}, http.StatusNotFound, err.Error()
+				code, msg := publicLoadError(r, err)
+				return runstore.RunMeta{}, runstore.JudgeReport{}, code, msg
 			}
 			if err := validateJudgeIndependence(jr, b.Meta); err != nil {
 				return runstore.RunMeta{}, runstore.JudgeReport{}, http.StatusBadRequest, err.Error()
@@ -6039,7 +6071,8 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 				jr.JudgedAt = time.Now().UTC()
 			}
 			if err := s.opts.Store.SaveJudge(b.Dir, jr); err != nil {
-				return runstore.RunMeta{}, runstore.JudgeReport{}, http.StatusInternalServerError, err.Error()
+				logStoreError(r, err)
+				return runstore.RunMeta{}, runstore.JudgeReport{}, http.StatusInternalServerError, "could not store the judge report"
 			}
 			return b.Meta, jr, http.StatusOK, ""
 		}()
@@ -6115,10 +6148,8 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 			defer s.patchMu.Unlock()
 			b, err := s.loadRun(runID)
 			if err != nil {
-				if errors.Is(err, os.ErrNotExist) {
-					return runstore.RunMeta{}, http.StatusNotFound, "run not found"
-				}
-				return runstore.RunMeta{}, http.StatusNotFound, "failed to load run metadata"
+				code, msg := publicLoadError(r, err)
+				return runstore.RunMeta{}, code, msg
 			}
 			// Pin the public alias before updating orchestration metadata.
 			if prevPub := runstore.PublicRunID(b.Meta); prevPub != b.Meta.ID && strings.TrimSpace(b.Meta.PublicID) == "" {
@@ -6139,7 +6170,8 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			if err := s.opts.Store.SaveMeta(b.Dir, b.Meta); err != nil {
-				return runstore.RunMeta{}, http.StatusInternalServerError, "failed to persist run metadata"
+				logStoreError(r, err)
+				return runstore.RunMeta{}, http.StatusInternalServerError, "could not store the orchestration"
 			}
 			return b.Meta, http.StatusOK, ""
 		}()
@@ -6163,30 +6195,40 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	runID := strings.TrimSuffix(rest, "/file")
+	kind := strings.TrimSpace(r.URL.Query().Get("kind"))
 	dir, err := s.opts.Store.RunDir(runID)
+	if err != nil && kind == "web" {
+		// A backfill only knows the public run IDs that the API lists.
+		if b, lerr := s.loadRun(runID); lerr == nil {
+			dir, err = b.Dir, nil
+		}
+	}
 	if err != nil {
-		writeErr(w, http.StatusNotFound, err.Error())
+		code, msg := publicLoadError(r, err)
+		writeErr(w, code, msg)
 		return
 	}
 
-	kind := strings.TrimSpace(r.URL.Query().Get("kind"))
 	name := filepath.Base(strings.TrimSpace(r.URL.Query().Get("name")))
 	var target string
 	switch kind {
+	case "web":
+		s.saveWebCopy(w, r, dir)
+		return
 	case "video":
 		target = filepath.Join(dir, "showcase.mp4")
 	case "screenshots", "offrail", "segments":
-		if name == "" || name == "." || name == ".." {
+		if name == "" || name == "." || name == ".." || len(name) > 255 || strings.ContainsFunc(name, unicode.IsControl) {
 			writeErr(w, http.StatusBadRequest, "missing or invalid file name")
 			return
 		}
 		if err := os.MkdirAll(filepath.Join(dir, kind), 0o755); err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
+			writeStoreErr(w, r, "could not store the file", err)
 			return
 		}
 		target = filepath.Join(dir, kind, name)
 	default:
-		writeErr(w, http.StatusBadRequest, "kind must be video, screenshots, offrail, or segments")
+		writeErr(w, http.StatusBadRequest, "kind must be video, web, screenshots, offrail, or segments")
 		return
 	}
 
@@ -6203,13 +6245,13 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 		defer src.Close()
 		dst, err := os.Create(target)
 		if err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
+			writeStoreErr(w, r, "could not store the file", err)
 			return
 		}
 		n, cerr := io.Copy(dst, src)
 		_ = dst.Close()
 		if cerr != nil {
-			writeErr(w, http.StatusInternalServerError, cerr.Error())
+			writeStoreErr(w, r, "could not store the file", cerr)
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "copied": n})
@@ -6226,19 +6268,29 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 		offset = parsed
 	}
 
+	if kind == "video" {
+		// Any write to the master makes a stored web copy stale. It is removed again after the
+		// write, for a copy that was uploaded in between.
+		if err := s.removeWebCopy(dir); err != nil {
+			writeErr(w, http.StatusInternalServerError, "failed to remove the old web copy")
+			return
+		}
+		defer func() { _ = s.removeWebCopy(dir) }()
+	}
+
 	flags := os.O_CREATE | os.O_WRONLY
 	if offset == 0 {
 		flags |= os.O_TRUNC
 	}
 	dst, err := os.OpenFile(target, flags, 0o644)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeStoreErr(w, r, "could not store the file", err)
 		return
 	}
 	if offset > 0 {
 		if _, err := dst.Seek(offset, io.SeekStart); err != nil {
 			_ = dst.Close()
-			writeErr(w, http.StatusInternalServerError, err.Error())
+			writeStoreErr(w, r, "could not store the file", err)
 			return
 		}
 	}
@@ -6247,7 +6299,7 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 		cerr = err
 	}
 	if cerr != nil {
-		writeErr(w, http.StatusInternalServerError, cerr.Error())
+		writeStoreErr(w, r, "could not store the file", cerr)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "written": n})
@@ -6359,8 +6411,8 @@ func hasEncodedMediaSeparator(escaped string) bool {
 }
 
 // isAllowedPublicMediaAsset reports whether assetRel, relative to a run directory, names a
-// public media asset: a top-level video (showcase.mp4), a screenshots/ or offrail/ image, or a
-// segments/ video. Everything else, including the stored run records, is refused.
+// public media asset: a top-level video (showcase.mp4), a screenshots/ or offrail/ image, a
+// segments/ video or the web copy. Everything else, including the stored run records, is refused.
 func isAllowedPublicMediaAsset(assetRel string) bool {
 	if assetRel == "" || strings.Contains(assetRel, "\\") || strings.Contains(assetRel, "..") {
 		return false
@@ -6380,6 +6432,9 @@ func isAllowedPublicMediaAsset(assetRel string) bool {
 		}
 		return false
 	}
+	if assetRel == runstore.WebCopyFile {
+		return true
+	}
 	switch len(segs) {
 	case 1:
 		return hasExt(segs[0], ".mp4", ".webm")
@@ -6397,7 +6452,8 @@ func isAllowedPublicMediaAsset(assetRel string) bool {
 // isAllowedVideoAsset reports whether assetRel, relative to a run or real-take directory,
 // names an allowlisted video file: a top-level .mp4/.webm (e.g. showcase.mp4 or take.mp4) or a
 // segments/<name>.mp4/.webm. Paths with "..", backslashes, leading/trailing slashes, empty
-// segments, or dot-prefixed segments are refused.
+// segments, or dot-prefixed segments are refused. So is the web copy: this list feeds the rating
+// pages, which must show every clip from its master.
 func isAllowedVideoAsset(assetRel string) bool {
 	if !isAllowedPublicMediaAsset(assetRel) {
 		return false

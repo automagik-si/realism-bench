@@ -1,6 +1,7 @@
 // Some published runs measured the power of the wrong chip. The scores stay as they are until the
 // data is corrected; until then the site marks every cost that rests on such a reading.
 import { createContext, useContext, useEffect, useState } from "react";
+import { isSuite2Scoring } from "./plain.ts";
 import type { LeaderboardResponse, LeaderboardRow, OutlierCategoryWinner, RunBundle, RunMeta } from "./types";
 
 export const WRONG_CHIP =
@@ -45,10 +46,20 @@ export const useWrongRuns = () => useContext(WrongChipRuns);
 
 let asked: Promise<ReadonlySet<string>> | null = null;
 
-/** The list does not say where a reading came from, only the runs do. They load after the list, and only if it has local models. */
+/**
+ * The list does not say where a reading came from, only the runs do. They are a large answer, so the
+ * site asks for them only when the list has costs that rest on power. From v2.3 on the server has
+ * already withdrawn the wrong readings, and there is nothing to ask.
+ */
+export function needsRuns(data: LeaderboardResponse | null): boolean {
+  if (!data || (isSuite2Scoring(data.scoring_version) && data.scoring_version !== "v2.2")) return false;
+  const winners = (data.categories ?? []).flatMap((c) => c.winners);
+  return data.rows.some((r) => r.scene_scores?.some((s) => fromPower(s.cost_basis))) || winners.some((w) => fromPower(w.cost_basis));
+}
+
 export function useWrongChipRuns(data: LeaderboardResponse | null): ReadonlySet<string> {
   const [wrong, setWrong] = useState<ReadonlySet<string>>(new Set());
-  const needed = Boolean(data && (data.rows.some((r) => r.is_local) || data.categories?.some((c) => c.winners.some((w) => fromPower(w.cost_basis)))));
+  const needed = needsRuns(data);
   useEffect(() => {
     if (!needed) return;
     let stale = false;

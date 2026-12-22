@@ -36,12 +36,25 @@ const details = (r) => text(Ranking.Details, { row: r, withoutVotes: false, hard
 test("a v2.3 run page names every model that answered and says what that means", () => {
   const page = text(Run.RunView, { run: v23.mixed_run });
   assert.match(page, /More than one AI model worked on this scene\. The score stays, but the model gets no rank/);
-  assert.match(page, /AI models that answered GPT-6\.3 Astra, 244k tokens; GPT-6 Luna, 12k tokens/);
-  assert.match(page, /Corrected on 2026-12-20: subagents were counted twice/);
+  assert.match(page, /AI models that answered GPT-6\.3 Astra, 188k tokens; GPT-6 Luna, 12k tokens/);
+  assert.match(page, /Corrected on 20 December 2026: tokens and cost\. Reason: subagents were counted twice\. Source: session logs\./);
+  assert.match(page, /200k in total, 4k written\. Corrected from 256k in total/);
+  assert.match(page, /\$0\.091 API price, corrected from \$0\.11/);
   assert.match(page, /The picture score is the mean of 2 AI judges/);
   assert.match(page, /2 reports that do not count/);
   assert.match(page, /this judge is from the same company as the model/);
   assert.match(page, /Sandbox Yes/);
+});
+
+test("a typed-in wattage is an estimate, and an unchanged number is not called corrected", () => {
+  const { meta, score, ...rest } = v23.mixed_run;
+  const run = { ...rest, meta: { ...meta, energy: { source: "manual", energy_wh: 80, avg_watts: 300 } }, score: { ...score, energy_status: "estimated", usage: meta.usage, corrections: [{ date: "2026-12-20", source: "sensor list", reason: "the sensor belongs to another machine.", fields: ["energy"] }] } };
+  const page = text(Run.RunView, { run });
+  assert.match(page, /80 Wh, 300 W on average, an estimate from a wattage that somebody typed in\. It earns no points/);
+  assert.match(page, /Corrected on 20 December 2026: energy\. Reason: the sensor belongs to another machine\. Source/);
+  assert.doesNotMatch(page, /[Cc]orrected from/);
+  const same = { ...run.score, corrections: [{ ...run.score.corrections[0], fields: ["usage"] }] };
+  assert.doesNotMatch(text(Run.RunView, { run: { ...run, score: same } }), /[Cc]orrected from/);
 });
 
 test("a v2.3 run page says when the judges' reports cannot be read", () => {
@@ -67,15 +80,13 @@ test("a failed attempt says so once, and is not called unjudged", () => {
   assert.doesNotMatch(page, /not been judged yet|Not finished|How it was checked/);
 });
 
-test("a v2.3 row shows mixed models, failures without an explanation and unreadable reports", () => {
+test("a v2.3 row shows mixed models, corrections and unreadable reports", () => {
   const list = text(Ranking.Ranking, { rows: v23.leaderboard.rows, official: true, withoutVotes: false, hardwareRate: 0, cutoff: "" });
   assert.match(list, /More than one AI model worked on it/);
-  assert.match(list, /5 of 7 attempts passed, 1 failure not explained yet/);
   assert.match(list, /The judges' reports cannot be read/);
 
   const mixed = details(row("gpt-6.3-astra"));
-  assert.match(mixed, /Not explained yet 1 failed attempt\. Nobody has decided yet why\./);
-  assert.match(mixed, /Never reached a model 1 attempt, not counted/);
+  assert.match(mixed, /Whiskey glass .{0,60}Corrected: tokens and cost \(subagents were counted twice\)/);
   assert.match(mixed, /Whiskey glass More than one AI model worked on it/);
   assert.equal(mixed.match(/worked on it/g).length, 2, "one scene, and the reason for no rank");
   assert.match(details(row("gemini-4-neon-high")), /Wet parking lot The judges' reports cannot be read/);

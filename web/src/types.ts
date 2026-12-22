@@ -248,12 +248,13 @@ export interface CorrectionNote {
   date: string;
   source: string;
   reason: string;
+  fields?: string[]; // "usage", "energy"
 }
 
 export interface RunScoreSummary {
   scoring_version?: string;
   judge_panel?: string;
-  energy_status?: string; // "measured" | "not_measured" | "none"
+  energy_status?: string; // "measured" | "estimated" | "not_measured" | "none"
   usage?: UsageInfo | null;
   corrections?: CorrectionNote[];
   mixed_models?: boolean;
@@ -407,6 +408,7 @@ export interface SceneScore {
   judge_panel?: string;
   judge_status?: string;
   mixed_models?: boolean;
+  corrections?: CorrectionNote[];
   runs: number;
   run_id?: string;
   screenshot_url?: string;
@@ -498,9 +500,6 @@ export interface LeaderboardRow {
   judge_status?: string;
   judge_panel?: string;
   attempts?: number;
-  attempts_passed?: number;
-  infrastructure_failures?: number;
-  unclassified_failures?: number;
   mixed_models?: boolean;
   provisional?: boolean;
   eligible?: boolean;

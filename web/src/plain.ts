@@ -1,6 +1,6 @@
 // Turns the API's codes and raw numbers into plain English. Nothing here changes a value.
 import { formatTokens, friendlyModelName } from "./types.ts";
-import type { LeaderboardResponse, LeaderboardRow, RunBundle, SceneScore } from "./types.ts";
+import type { CorrectionNote, LeaderboardResponse, LeaderboardRow, RunBundle, SceneScore } from "./types.ts";
 
 type Named = { model: string; effort?: string; recipe?: { model?: string } | null };
 
@@ -129,10 +129,6 @@ export function rowTags(row: LeaderboardRow): string[] {
   if (!row.is_reality && row.scenes_total > 0 && (row.scenes_passed ?? row.scenes_total) < row.scenes_total) {
     tags.push(`${row.scenes_passed ?? 0} of ${row.scenes_total} scenes passed`);
   }
-  if ((row.attempts ?? 0) > 0 && row.attempts_passed !== row.attempts) {
-    const open = row.unclassified_failures ? `, ${countText(row.unclassified_failures, "failure")} not explained yet` : "";
-    tags.push(`${row.attempts_passed ?? 0} of ${row.attempts} attempts passed${open}`);
-  }
   if (judgingProblem(row.judge_status)) tags.push(judgingProblem(row.judge_status));
   return tags;
 }
@@ -151,7 +147,27 @@ export function sceneNotes(s: SceneScore): string[] {
   else if (!s.passed) notes.push(`Failed${s.failure_reason ? `: ${s.failure_reason}` : ""}`);
   if (s.mixed_models) notes.push("More than one AI model worked on it");
   if (s.passed && judgingProblem(s.judge_status)) notes.push(judgingProblem(s.judge_status));
+  for (const c of s.corrections ?? []) notes.push(`Corrected: ${correctedText(c)} (${c.reason.replace(/\.$/, "")})`);
   return notes;
+}
+
+const CORRECTED: Record<string, string> = { usage: "tokens and cost", energy: "energy" };
+
+function correctedText(c: CorrectionNote): string {
+  return (c.fields ?? []).map((f) => CORRECTED[f] ?? f).join(" and ") || "its data";
+}
+
+/** "2026-12-20" as "20 December 2026". */
+function plainDate(day: string): string {
+  const date = new Date(`${day}T00:00:00Z`);
+  return Number.isNaN(date.getTime()) ? day : date.toLocaleDateString("en-GB", { dateStyle: "long", timeZone: "UTC" });
+}
+
+/** The number before a correction, if a correction changed it. */
+export function numberBefore({ meta, score }: RunBundle, name: "total_tokens" | "cost_usd"): number | undefined {
+  const before = meta.usage?.[name];
+  const changed = score?.corrections?.some((c) => c.fields?.includes("usage")) && before !== score?.usage?.[name];
+  return changed ? before : undefined;
 }
 
 const FAILURES: Record<string, string> = {
@@ -173,7 +189,9 @@ export function runNotes({ meta, score, eval: ev }: RunBundle): string[] {
   if (score?.energy_status === "not_measured") {
     notes.push("Energy counts as not measured, because the stored reading cannot be trusted.");
   }
-  for (const c of score?.corrections ?? []) notes.push(`Corrected on ${c.date}: ${c.reason} (source: ${c.source}).`);
+  for (const c of score?.corrections ?? []) {
+    notes.push(`Corrected on ${plainDate(c.date)}: ${correctedText(c)}. Reason: ${c.reason.replace(/\.$/, "")}. Source: ${c.source.replace(/\.$/, "")}.`);
+  }
   return notes;
 }
 
