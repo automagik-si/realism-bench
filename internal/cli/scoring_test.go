@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -212,4 +213,93 @@ func TestListCompareReadsBothVersions(t *testing.T) {
 			t.Errorf("%v: stderr %q, stdout %q", args, warned, out)
 		}
 	}
+}
+
+func TestSubmitFailureSendsNoEvidence(t *testing.T) {
+	st, id := seedScoredRun(t)
+	b, err := st.Load(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmdSubmit([]string{id, "--failure", "model_failure", "--failure-reason", "x", "--cloud", "http://127.0.0.1:1"}); err == nil || !strings.Contains(err.Error(), "passed") {
+		t.Errorf("a passing run as a failure: %v", err)
+	}
+	if err := st.SaveEval(b.Dir, runstore.EvalReport{RunID: id, Task: "r-wet-lot", FailureReason: "scene is black", VideoFile: "showcase.mp4", Screenshots: []string{"screenshots/a.png"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveJudge(b.Dir, runstore.JudgeReport{RunID: id, JudgeModel: "gemini-4-neon-medium", Overall: 50}); err != nil {
+		t.Fatal(err)
+	}
+	cloud, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := server.New(server.Options{Store: cloud, AllowSubmit: true, SubmitToken: "tok", ValidRunsOnly: true})
+	defer srv.Close()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	args := func(extra ...string) []string {
+		return append([]string{id, "--cloud", ts.URL, "--token", "tok"}, extra...)
+	}
+	if err := cmdSubmit(args()); err == nil {
+		t.Error("a failed run was submitted without --failure")
+	}
+	recipe := filepath.Join(t.TempDir(), "recipe.json")
+	if err := os.WriteFile(recipe, []byte(`{"id":"example","hardware_gpus":"1x-example-gpu"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	before := filesOf(t, b.Dir)
+	if err := cmdSubmit([]string{id, "--failure", "model_failure", "--recipe", recipe, "--cloud", "http://127.0.0.1:1"}); err == nil {
+		t.Error("an upload to a closed port worked")
+	}
+	if !maps.Equal(filesOf(t, b.Dir), before) {
+		t.Error("a failed upload changed the local run")
+	}
+	stdoutOf(t, func() error { return cmdSubmit(args("--failure", "model_failure")) })
+	if !maps.Equal(filesOf(t, b.Dir), before) {
+		t.Error("the upload changed the local run")
+	}
+	records, err := (&runstore.Store{Root: filepath.Join(cloud.Root, "failures")}).List("")
+	if err != nil || len(records) != 1 {
+		t.Fatalf("%d failure records (%v)", len(records), err)
+	}
+	if f := records[0].Meta.Failure; f == nil || f.Category != "model_failure" || f.Reason != "scene is black" || records[0].Eval != nil || records[0].Judge != nil {
+		t.Errorf("stored record %+v", records[0])
+	}
+	if runs, _ := cloud.List(""); len(runs) != 0 {
+		t.Error("the failure is in the normal run list")
+	}
+}
+
+// A blank evaluator reason is no reason. The operator hears of it before anything is sent.
+func TestSubmitFailureNeedsAReason(t *testing.T) {
+	st, id := seedScoredRun(t)
+	b, err := st.Load(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveEval(b.Dir, runstore.EvalReport{RunID: id, Task: "r-wet-lot", FailureReason: " \n"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmdSubmit([]string{id, "--failure", "model_failure", "--cloud", "http://127.0.0.1:1"}); err == nil || !strings.Contains(err.Error(), "--failure-reason") {
+		t.Errorf("a blank reason: %v", err)
+	}
+}
+
+// filesOf returns the content of every file below dir.
+func filesOf(t *testing.T, dir string) map[string]string {
+	t.Helper()
+	out := map[string]string{}
+	err := filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		raw, err := os.ReadFile(path)
+		out[path] = string(raw)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
 }
