@@ -1,6 +1,7 @@
 package server
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -55,8 +56,7 @@ func (s *Server) storeFailure(meta runstore.RunMeta) (string, error) {
 	if err := os.MkdirAll(store.Root, 0o755); err != nil {
 		return "", err
 	}
-	// The prefix keeps the ID apart from every run's, which lives in another folder.
-	id, dir, err := store.NewRecordDir(meta.Task, "failed-"+meta.Harness, meta.Model)
+	id, dir, err := store.NewFailureDir(meta.Task, meta.Harness, meta.Model)
 	if err != nil {
 		return "", err
 	}
@@ -66,7 +66,7 @@ func (s *Server) storeFailure(meta runstore.RunMeta) (string, error) {
 
 // isPublishedFailure reports whether a run is a record that submitFailure stored.
 func isPublishedFailure(meta runstore.RunMeta) bool {
-	return meta.Failure != nil && !meta.Failure.ReceivedAt.IsZero()
+	return runstore.IsFailureID(meta.ID) && meta.Failure != nil && !meta.Failure.ReceivedAt.IsZero()
 }
 
 // failureRecords lists the published failures of Suite 2.0, each with the failed evaluation that
@@ -88,15 +88,18 @@ func (s *Server) failureRecords(taskFilter string) ([]runstore.RunBundle, error)
 }
 
 // loadFailure finds a failure record by its stored or public ID.
-func (s *Server) loadFailure(id string) (runstore.RunBundle, bool, error) {
+func (s *Server) loadFailure(id string) (runstore.RunBundle, error) {
 	task, _, _ := strings.Cut(id, "/")
 	list, err := s.failureRecords(task)
+	if err != nil {
+		return runstore.RunBundle{}, err
+	}
 	for _, b := range list {
 		if b.Meta.ID == id || runstore.PublicRunID(b.Meta) == id {
-			return b, true, nil
+			return b, nil
 		}
 	}
-	return runstore.RunBundle{}, false, err
+	return runstore.RunBundle{}, errors.New("run not found")
 }
 
 // setup holds the fields that tell one exact setup from another.

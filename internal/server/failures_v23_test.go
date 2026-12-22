@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -306,7 +307,7 @@ func TestUnreadableFailuresFolder(t *testing.T) {
 	logged := captureLog(t)
 	for path, want := range map[string]int{
 		"/api/v1/runs?failures=1":                           http.StatusInternalServerError,
-		"/api/v1/runs/r-wet-lot/20251231-230000_failed-x":   http.StatusInternalServerError,
+		"/api/v1/runs/r-wet-lot/failed_20251231-230000_x_y": http.StatusInternalServerError,
 		"/api/v1/leaderboard?suite=2.0&scoring=v2.3":        http.StatusInternalServerError,
 		"/api/v1/leaderboard?suite=2.0&scoring=v2.2":        http.StatusOK,
 		"/api/v1/runs/" + v23RunID(v23Neutral, "r-wet-lot"): http.StatusOK,
@@ -579,7 +580,7 @@ func TestFailureRecordsChangeNothingBeforeTheOpening(t *testing.T) {
 		// Records of other suites cannot be uploaded, but an operator can have one on disk.
 		for i, suite := range []string{"1.0", ""} {
 			m := failedMeta(t, st, v23OpenAI, "r-wet-lot", "model_failure")
-			m.ID, m.SuiteVersion, m.Failure.ReceivedAt = fmt.Sprintf("r-wet-lot/old-%d", i), suite, v23Stamp
+			m.ID, m.SuiteVersion, m.Failure.ReceivedAt = fmt.Sprintf("r-wet-lot/failed_20251231-23000%d_codex_x", i), suite, v23Stamp
 			putRun(t, st.Failures(), m, nil)
 		}
 		writeCorrections(t, st, `{"run_id":"`+withdrawn+`","date":"2026-01-02","source":"x","reason":"y","energy":"not_measured"}`)
@@ -643,6 +644,7 @@ func TestHiddenRunsKeepTheirPinAndStayHidden(t *testing.T) {
 func TestStoredFailureReasonIsCleanedOnEveryAnswer(t *testing.T) {
 	st := seedV23Store(t)
 	m := failedMeta(t, st, v23OpenAI, "r-wet-lot", "model_failure")
+	m.ID = "r-wet-lot/failed_20251231-230000_codex_x"
 	m.Failure.Reason, m.Failure.ReceivedAt = "crashed at /srv/example/private/scene.js", v23Stamp
 	putRun(t, st.Failures(), m, nil)
 	local := failedMeta(t, st, v23OpenAI, "r-rain-window", "model_failure")
@@ -656,6 +658,21 @@ func TestStoredFailureReasonIsCleanedOnEveryAnswer(t *testing.T) {
 		if code != http.StatusOK || strings.Contains(string(body), "/srv/example") || !strings.Contains(string(body), `"category":"model_failure"`) {
 			t.Errorf("%s = %d: %s", path, code, body)
 		}
+	}
+}
+
+// Like a run, a record whose ID holds a private model route has a public ID, still of its own kind.
+func TestFailureRecordHasAPublicID(t *testing.T) {
+	st := seedV23Store(t)
+	m := failedMeta(t, st, v23OpenAI, "r-wet-lot", "model_failure")
+	m.ID, m.Failure.ReceivedAt = "r-wet-lot/failed_20251231-230000_codex_rack-weights", v23Stamp
+	putRun(t, st.Failures(), m, nil)
+	pub := runstore.PublicRunID(m)
+	if strings.Contains(pub, "rack") || !runstore.IsFailureID(pub) {
+		t.Errorf("public ID %s", pub)
+	}
+	if code, body := v23Get(t, st, true, "/api/v1/runs/"+pub); code != http.StatusOK || strings.Contains(string(body), "rack") {
+		t.Errorf("%s = %d: %.300s", pub, code, body)
 	}
 }
 
@@ -682,7 +699,7 @@ func TestRunPageShowsTheCategoryInEffect(t *testing.T) {
 		t.Errorf("category %v after the correction", got)
 	}
 	unknown := failedMeta(t, st, v23OpenAI, "r-rain-window", "bad_luck")
-	unknown.Failure.ReceivedAt = v23Stamp
+	unknown.ID, unknown.Failure.ReceivedAt = "r-rain-window/failed_20251231-230000_codex_x", v23Stamp
 	putRun(t, st.Failures(), unknown, nil)
 	if got := category(unknown.ID); got != "unclassified" {
 		t.Errorf("an unknown stored category reads as %v", got)
@@ -912,6 +929,7 @@ func TestRepeatedFailureUploadReturnsThePublicID(t *testing.T) {
 	st := seedV23Store(t)
 	m := failedMeta(t, st, v23OpenAI, "r-wet-lot", "model_failure")
 	stored := m
+	stored.ID = "r-wet-lot/failed_20251231-230000_codex_x"
 	stored.PublicID, stored.Failure = "r-wet-lot/public-name", &runstore.FailureInfo{Category: "model_failure", Reason: "x", ReceivedAt: v23Stamp}
 	putRun(t, st.Failures(), stored, nil)
 	if got := mustPostFailure(t, st, m); got != stored.PublicID {
@@ -968,5 +986,143 @@ func TestSetupKeyTellsSetupsApart(t *testing.T) {
 	plain := meta("bench", "codex", "qwen/qwen4-35b", "high", "recipe-a", "2x GPU / 48 GB", "client gpu")
 	if server.SetupKey(plain) != server.V22ConfigKey(plain) {
 		t.Errorf("an ordinary setup has the key %s", server.SetupKey(plain))
+	}
+}
+
+// uploadRun publishes a passing run and returns its ID.
+func uploadRun(t *testing.T, st *runstore.Store, m runstore.RunMeta) string {
+	t.Helper()
+	m.Failure = nil
+	raw, _ := json.Marshal(m)
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	_ = mw.WriteField("meta", string(raw))
+	_ = mw.WriteField("eval", `{"passed":true}`)
+	_ = mw.Close()
+	srv := server.New(server.Options{Store: st, AllowSubmit: true, SubmitToken: "tok", ValidRunsOnly: true})
+	defer srv.Close()
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, submission(&body, mw))
+	var out struct {
+		RunID string `json:"run_id"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || out.RunID == "" {
+		t.Fatalf("upload = %d: %s", rec.Code, rec.Body)
+	}
+	return out.RunID
+}
+
+// A failure record has an ID that no run gets, whatever the upload says about itself.
+func TestUploadedRunNeverGetsAFailureID(t *testing.T) {
+	st := seedV23Store(t)
+	m := failedMeta(t, st, v23OpenAI, "r-wet-lot", "model_failure")
+	id := mustPostFailure(t, st, m)
+	if !regexp.MustCompile(`^r-wet-lot/failed_\d{8}-\d{6}_codex_gpt-6.3-astra$`).MatchString(id) {
+		t.Errorf("failure record ID %s", id)
+	}
+	for _, harness := range []string{"failed", "failed-codex", "failed_codex", "codex"} {
+		run := m
+		run.ID, run.PublicID, run.Harness = id, id, harness
+		if got := uploadRun(t, st, run); !regexp.MustCompile(`^r-wet-lot/\d{8}-\d{6}_`).MatchString(got) {
+			t.Errorf("a run of harness %s has the ID %s", harness, got)
+		}
+	}
+}
+
+// addVotes gives a clip three verified votes as a fooling one, and three won arena matches.
+func addVotes(t *testing.T, st *runstore.Store, clip string) {
+	t.Helper()
+	for i := range 3 {
+		n := fmt.Sprintf("%s-%d", clip, i)
+		if err := st.AppendRealityVote(runstore.RealityVote{
+			ID: "r" + n, SuiteVersion: "2.0", Task: "r-wet-lot", ClipID: clip, Guess: "real", RealismTier: 5,
+			WatchMs: 9000, VoterTier: runstore.VoterTierPublicPasskey, Voter: n, CreatedAt: v23Stamp.Add(time.Hour),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.AppendVote(runstore.VoteRecord{
+			ID: "a" + n, SuiteVersion: "2.0", Task: "r-wet-lot", RunA: clip, RunB: v23RunID(v23Neutral, "r-wet-lot"), Outcome: "A",
+			VoterTier: runstore.VoterTierPublicPasskey, Voter: n, CreatedAt: v23Stamp.Add(time.Hour),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+type votedRow struct {
+	Harness   string  `json:"harness"`
+	Model     string  `json:"model"`
+	Rating    float64 `json:"rating"`
+	Votes     int     `json:"votes"`
+	Reality   int     `json:"reality_votes"`
+	Corrected []struct {
+		ID          string            `json:"id"`
+		Corrections []json.RawMessage `json:"corrections"`
+	} `json:"scene_scores"`
+}
+
+func votedRows(t *testing.T, st *runstore.Store) map[string]votedRow {
+	t.Helper()
+	_, body := v23Get(t, st, false, "/api/v1/leaderboard?suite=2.0&scoring=v2.3")
+	var board struct {
+		Rows []votedRow `json:"rows"`
+	}
+	if err := json.Unmarshal(body, &board); err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]votedRow{}
+	for _, r := range board.Rows {
+		out[r.Harness+" "+r.Model] = r
+	}
+	return out
+}
+
+// A run whose harness is called failed-codex, uploaded in the same second as a failure of codex,
+// keeps its votes, and the failure keeps its page.
+func TestRunNamedLikeAFailureKeepsItsVotes(t *testing.T) {
+	st := seedPanelStore(t)
+	server.OpenSeasonAt(t, v23Stamp.Add(-2*time.Hour))
+	m := failedMeta(t, st, v23OpenAI, "r-wet-lot", "model_failure")
+	id := mustPostFailure(t, st, m)
+	run := m
+	run.Failure, run.Harness = nil, "failed-codex"
+	run.ID = "r-wet-lot/" + regexp.MustCompile(`\d{8}-\d{6}`).FindString(id) + "_failed-codex_gpt-6.3-astra"
+	putRun(t, st, run, &runstore.EvalReport{RunID: run.ID, Task: run.Task, SuiteVersion: "2.0", Passed: true})
+	addVotes(t, st, run.ID)
+	writeCorrections(t, st, `{"run_id":"`+id+`","date":"2026-01-02","source":"x","reason":"y","failure":"leftover_files"}`)
+
+	if _, body := v23Get(t, st, true, "/api/v1/runs/"+id); !strings.Contains(string(body), `"category":"model_failure"`) {
+		t.Errorf("the page of the failure: %.300s", body)
+	}
+	rows := votedRows(t, st)
+	failed, named := rows["codex "+v23OpenAI], rows["failed-codex "+v23OpenAI]
+	if failed.Votes != 0 || failed.Reality != 0 || named.Votes != 3 || named.Reality != 3 || named.Rating <= failed.Rating {
+		t.Errorf("the failure's row has %+v, the run's row %+v", failed, named)
+	}
+	for _, sc := range named.Corrected {
+		if len(sc.Corrections) != 0 {
+			t.Errorf("the correction of the failure is on the run: %+v", sc)
+		}
+	}
+}
+
+// Nobody can see a failure record's clip, so a vote that names one changes nothing.
+func TestVotesForAFailureRecordDoNotCount(t *testing.T) {
+	st := seedPanelStore(t)
+	server.OpenSeasonAt(t, v23Stamp.Add(-2*time.Hour))
+	id := mustPostFailure(t, st, failedMeta(t, st, v23OpenAI, "r-wet-lot", "model_failure"))
+	before := votedRows(t, st)
+	addVotes(t, st, id)
+	if after := votedRows(t, st); fmt.Sprint(after) != fmt.Sprint(before) {
+		t.Errorf("rows %v, were %v", after, before)
+	}
+	_, body := v23Get(t, st, false, "/api/v1/runs/"+id+"?scoring=v2.3")
+	var page struct {
+		Score struct {
+			Votes *int `json:"reality_votes"`
+		} `json:"score"`
+	}
+	if err := json.Unmarshal(body, &page); err != nil || page.Score.Votes == nil || *page.Score.Votes != 0 {
+		t.Errorf("run page (%v): %.300s", err, body)
 	}
 }

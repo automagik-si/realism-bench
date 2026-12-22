@@ -2356,7 +2356,7 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 		gk := sk + "\x00" + sv
 		vis := s.isRunVisible(b)
 		if sv == tasks.SuiteVersionV2 {
-			if vis {
+			if vis && !isPublishedFailure(b.Meta) {
 				arenaScopeRunsV2 = append(arenaScopeRunsV2, b)
 				arenaRunToGroupV2[b.Meta.ID] = gk
 				arenaRunToTaskV2[b.Meta.ID] = b.Meta.Task
@@ -4615,12 +4615,11 @@ func (s *Server) handleRunDetail(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "missing run id")
 		return
 	}
-	b, err := s.loadRun(id)
-	if err != nil {
-		if failed, ok, ferr := s.loadFailure(id); ok || ferr != nil {
-			b, err = failed, ferr
-		}
+	load := s.loadRun
+	if runstore.IsFailureID(id) {
+		load = s.loadFailure
 	}
+	b, err := load(id)
 	if err != nil {
 		code, msg := publicLoadError(r, err)
 		writeErr(w, code, msg)

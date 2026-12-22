@@ -753,8 +753,9 @@ func SanitizeRecipeForPublic(rec *RecipeInfo, isLocal bool) *RecipeInfo {
 }
 
 // runnerRunIDPattern matches runner- and server-minted run IDs:
-// "<task>/<YYYYMMDD-HHMMSS>_<harness>_<modelSlug>" (the slug may carry a "-N" collision suffix).
-var runnerRunIDPattern = regexp.MustCompile(`^([^/]+)/(\d{8}-\d{6})_([a-z0-9.-]+)_([a-z0-9.-]+)$`)
+// "<task>/<YYYYMMDD-HHMMSS>_<harness>_<modelSlug>" (the slug may carry a "-N" collision suffix),
+// and the IDs of failure records, which start with failureIDPrefix.
+var runnerRunIDPattern = regexp.MustCompile(`^([^/]+)/((?:failed_)?\d{8}-\d{6})_([a-z0-9.-]+)_([a-z0-9.-]+)$`)
 
 // knownPublicSlugPrefixes are knownPublicModelPrefixes in run-ID slug form.
 var knownPublicSlugPrefixes = func() []string {
@@ -1285,15 +1286,25 @@ func validateDirComponent(name string) error {
 }
 
 func (s *Store) NewRunDir(taskID, harnessID, model string) (string, string, error) {
-	return s.newRunDir(taskID, harnessID, model, "workspace", "screenshots", "offrail", "segments")
+	return s.newRunDir(taskID, runSlugBase(harnessID, model), "workspace", "screenshots", "offrail", "segments")
 }
 
-// NewRecordDir is NewRunDir for a run that is metadata only: it creates no media folders.
-func (s *Store) NewRecordDir(taskID, harnessID, model string) (string, string, error) {
-	return s.newRunDir(taskID, harnessID, model)
+// failureIDPrefix starts the folder name of every failure record. The name of a run starts with
+// its timestamp, so no run can have the ID of a record.
+const failureIDPrefix = "failed_"
+
+// IsFailureID reports whether id is the ID of a failure record and not of a run.
+func IsFailureID(id string) bool {
+	_, name, _ := strings.Cut(id, "/")
+	return strings.HasPrefix(name, failureIDPrefix)
 }
 
-func (s *Store) newRunDir(taskID, harnessID, model string, subdirs ...string) (string, string, error) {
+// NewFailureDir is NewRunDir for a failure record. It is metadata only, so it has no media folders.
+func (s *Store) NewFailureDir(taskID, harnessID, model string) (string, string, error) {
+	return s.newRunDir(taskID, failureIDPrefix+runSlugBase(harnessID, model))
+}
+
+func (s *Store) newRunDir(taskID, baseSlug string, subdirs ...string) (string, string, error) {
 	if !ValidTaskName(taskID) {
 		return "", "", fmt.Errorf("invalid task ID %q", taskID)
 	}
@@ -1318,7 +1329,6 @@ func (s *Store) newRunDir(taskID, harnessID, model string, subdirs ...string) (s
 	}
 	defer taskHandle.Close()
 
-	baseSlug := runSlugBase(harnessID, model)
 	slug := baseSlug
 	var runHandle *dirHandle
 	var dir string
