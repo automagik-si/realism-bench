@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"maps"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -49,7 +50,7 @@ func TestUsageNamesTheModelsServed(t *testing.T) {
 			}
 			top, sub := filepath.Join(home, "top.jsonl"), filepath.Join(home, "sub.jsonl")
 			writeLog(t, top, `{"type":"model_change","model":"zai/glm-5.2"}`, msg("glm-5.2"), msg("glm-5.2"),
-				`{"type":"model_change","model":"zai/glm-5.2-air"}`, `{"type":"message","message":{"usage":{"input":7}}}`)
+				`{"type":"model_change","model":"zai/glm-5.2-air"}`, `{"type":"message","message":{"model":" ","usage":{"input":7}}}`)
 			writeLog(t, sub, msg("deepseek-v4-flash"))
 			return parseOmpStyleUsageFiles([]string{top, sub})
 		}, map[string]int64{"glm-5.2": 8642, "zai/glm-5.2-air": 7, "deepseek-v4-flash": 4321}},
@@ -66,9 +67,10 @@ func TestUsageNamesTheModelsServed(t *testing.T) {
 				return fmt.Sprintf(`{"type":"assistant","uuid":%q,"timestamp":%q,"cwd":%q,"model":%q,"usageMetadata":{"promptTokenCount":100,"cachedContentTokenCount":40,"candidatesTokenCount":5,"totalTokenCount":105}}`, id, at(time.Second), wd, model)
 			}
 			rt := filepath.Join(home, ".qwen")
-			writeLog(t, filepath.Join(rt, "projects", encodeQwenDir(wd), "chats", "s.jsonl"), msg("a", "Qwen/Qwen4-35B-A3B"), msg("a", "Qwen/Qwen4-35B-A3B"), msg("b", "side-model"), msg("c", ""))
+			writeLog(t, filepath.Join(rt, "projects", encodeQwenDir(wd), "chats", "s.jsonl"), msg("a", "Qwen/Qwen4-35B-A3B"), msg("a", "Qwen/Qwen4-35B-A3B"), msg("b", "side-model"), msg("c", ""),
+				strings.Replace(msg("d", ""), `"usageMetadata"`, `"message":{"model":"inner-model"},"usageMetadata"`, 1))
 			return parseQwenSessionUsageWithRuntimeDirs(wd, []string{rt}, usageStart, usageEnd)
-		}, map[string]int64{"Qwen/Qwen4-35B-A3B": 105, "side-model": 105, "unknown": 105}},
+		}, map[string]int64{"Qwen/Qwen4-35B-A3B": 105, "side-model": 105, "inner-model": 105, "unknown": 105}},
 	} {
 		for _, local := range []bool{false, true} {
 			home, wd := usageHome(t)

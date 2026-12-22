@@ -1737,6 +1737,9 @@ func TestSanitizeMetaForPublicWhatReallyRan(t *testing.T) {
 func TestPublicServedName(t *testing.T) {
 	for name, want := range map[string][2]string{ // on a remote and on a local run
 		"claude-opus-5-6[1m]":                  {"claude-opus-5-6[1m]", "claude-opus-5-6[1m]"},
+		"Qwen/Qwen4-35B@4e5f06d72b5a":          {"Qwen/Qwen4-35B@4e5f06d72b5a", "Qwen/Qwen4-35B@4e5f06d72b5a"},
+		"alice@10.0.0.5":                       {HiddenModel, HiddenModel},
+		"/srv/alice/gemma-4":                   {"hidden-google", "hidden-google"},
 		"anthropic.claude-opus-5-6-v1:0":       {"anthropic.claude-opus-5-6-v1:0", "anthropic.claude-opus-5-6-v1:0"},
 		"Qwen/Qwen4-35B-A3B":                   {"Qwen/Qwen4-35B-A3B", "Qwen/Qwen4-35B-A3B"},
 		"openrouter/anthropic/claude-opus-5-6": {"openrouter/anthropic/claude-opus-5-6", "openrouter/anthropic/claude-opus-5-6"},
@@ -1745,6 +1748,7 @@ func TestPublicServedName(t *testing.T) {
 		"my-host/qwen4":                        {"my-host/qwen4", "local/qwen4"},
 		"local/alice/qwen4":                    {HiddenModel, HiddenModel},
 		"/home/alice/w/claude-opus-5-6":        {"local/claude-opus-5-6", "local/claude-opus-5-6"},
+		"/home/alice/anthropic/custom":         {"hidden-anthropic", "hidden-anthropic"},
 		`C:\Users\alice\qwen4.gguf`:            {HiddenModel, HiddenModel},
 		"http://10.0.0.5:8000/v1/qwen4":        {"local/qwen4", "local/qwen4"},
 		"gpt-oss:20b":                          {"gpt-oss:20b", "gpt-oss:20b"},

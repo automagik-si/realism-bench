@@ -2618,7 +2618,7 @@ func parseOmpStyleUsageFiles(allFiles []string) *runstore.UsageInfo {
 			out.OutputTokens += u.Output
 			out.ReasoningTokens += u.ReasoningTokens
 			out.CostUSD += u.Cost.Total
-			addServed(&out, cmp.Or(rec.Message.Model, sessionModel), u.Input+u.CacheWrite+u.CacheRead+u.Output)
+			addServed(&out, cmp.Or(strings.TrimSpace(rec.Message.Model), sessionModel), u.Input+u.CacheWrite+u.CacheRead+u.Output)
 		}
 		_ = f.Close()
 	}
@@ -2959,6 +2959,7 @@ func parseQwenSessionUsageWithRuntimeDirs(workDir string, runtimeDirs []string, 
 				Model         string     `json:"model"`
 				UsageMetadata *qwenUsage `json:"usageMetadata"`
 				Message       struct {
+					Model         string     `json:"model"`
 					UsageMetadata *qwenUsage `json:"usageMetadata"`
 				} `json:"message"`
 			}
@@ -3011,7 +3012,7 @@ func parseQwenSessionUsageWithRuntimeDirs(workDir string, runtimeDirs []string, 
 				recTotal = uncached + cached + candidates
 			}
 			out.TotalTokens += recTotal
-			addServed(&out, rec.Model, recTotal)
+			addServed(&out, cmp.Or(strings.TrimSpace(rec.Model), rec.Message.Model), recTotal)
 		}
 	}
 	if !matched {
