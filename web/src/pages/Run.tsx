@@ -347,7 +347,7 @@ function Judging({ run, mark, failed }: { run: RunBundle; mark: number | null; f
       score?.judge_status === "error"
         ? "The stored reports of the judges cannot be read. Until that is repaired there is no picture score."
         : mark !== null
-          ? `The picture score is the mean of ${countText(counted.length, "AI judge")}. They were not told which model made the scene. This is an opinion, not a measurement.`
+          ? `The picture score is the mean of ${countText(counted.length, "AI judge")}${counted.some((j) => j.correction) ? ", after the corrections below" : ""}. They were not told which model made the scene. This is an opinion, not a measurement.`
           : counted.length
             ? `${countText(counted.length, "judge has", "judges have")} finished, the others have not. There is no picture score until all of them have.`
             : failed
@@ -467,7 +467,7 @@ function Making({ run, scored }: { run: RunBundle; scored: boolean }) {
             ["Why it is too low", runEnergy(run)?.low && !runCost(run)?.low && WRONG_CHIP_ENERGY],
             ["Helpers", helpersText(meta.orchestration)],
             ["Speed of writing", speed && `${speed.toFixed(1)} tokens a second`],
-            ["AI models that answered", servedText(runServed(run))],
+            ["AI models that answered", servedText(runServed(run), run.meta)],
             ["Sandbox", meta.sandbox ? (meta.sandbox === "none" ? "No" : "Yes, the agent was closed off from the rest of the computer") : ""],
             ["Plays at", ev?.avg_fps ? `${fpsText(ev.avg_fps)}${ev.realtime ? ", real time" : ""}` : ""],
             ["Human ratings", ratingsText(score)],

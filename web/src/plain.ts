@@ -222,9 +222,9 @@ function failureNote({ category, reason }: Failure, counts?: boolean | null): st
 }
 
 /** What a reader must know before looking at the numbers of a run. */
-export function runNotes({ score }: RunBundle, failure: Failure | null, served: Served, counts?: boolean | null): string[] {
+export function runNotes({ meta, score }: RunBundle, failure: Failure | null, served: Served, counts?: boolean | null): string[] {
   const notes = failure ? [failureNote(failure, counts)] : [];
-  if (score?.mixed_models) notes.push(`${mixedNote(served)} The score stays, but the model gets no rank and no award.`);
+  if (score?.mixed_models) notes.push(`${mixedNote(served, meta)} The score stays, but the model gets no rank and no award.`);
   if (score?.energy_status === "not_measured") {
     notes.push("Energy counts as not measured, because the stored reading cannot be trusted.");
   }
@@ -239,19 +239,14 @@ const HIDDEN: Record<string, string> = {
   "hidden-name": "a model of an unknown company",
 };
 
-function servedName(name: string): string {
-  return HIDDEN[name] ? `${HIDDEN[name]} (name hidden because it could contain private details)` : friendlyModelName(name);
-}
-
-const SAME_MODEL = /(\[1m\]|-latest|-tiered|-fast|-minimal|-low|-medium|-high|-xhigh|-max|-ultra|-off|-auto|-\d{8}|-\d{4}-\d{2}-\d{2})$/;
-
-/** Two names of one model give the same key. The server compares them in this way too. */
-export function modelKey(name: string): string {
-  let key = name.trim().toLowerCase();
-  if (key.indexOf("@") > key.indexOf("/")) key = key.slice(0, key.indexOf("@"));
-  key = key.slice(key.lastIndexOf("/") + 1);
-  while (SAME_MODEL.test(key)) key = key.replace(SAME_MODEL, "");
-  return key.replaceAll(".", "-");
+/**
+ * The words for each name, in the same order. Which name is the run's own is decided by the server.
+ * Two names that would read the same, such as "qwen4" and "openai/qwen4", stay as they are in the log.
+ */
+function servedNames({ models }: Served, meta: Named): string[] {
+  const words = models.map(([name]) => (Object.hasOwn(HIDDEN, name) ? `${HIDDEN[name]} (name hidden because it could contain private details)` : friendlyModelName(name)));
+  const same = (word: string, i: number) => words.some((w, j) => w === word && j !== i) || (models[i][0] !== meta.model && word === modelName(meta));
+  return words.map((word, i) => (same(word, i) ? models[i][0] : word));
 }
 
 function listed(names: string[]): string {
@@ -259,25 +254,27 @@ function listed(names: string[]): string {
 }
 
 /** What the log says about a run that another model did, or helped with. Nobody can check a hidden name. */
-function mixedNote({ models, unnamed }: Served): string {
-  const names = models.map(([name]) => name).filter((name, i, all) => all.findIndex((other) => modelKey(other) === modelKey(name)) === i);
-  const known = names.filter((name) => !HIDDEN[name]).length;
+function mixedNote(served: Served, meta: Named): string {
+  const { models, unnamed } = served;
+  const names = servedNames(served, meta);
+  const known = models.filter(([name]) => !Object.hasOwn(HIDDEN, name)).length;
   const rest = unnamed > 0 ? ` For ${formatTokens(unnamed)} tokens the log gives no name.` : "";
   if (!names.length) return "Some or all of the work was logged under another model name.";
   if (names.length === 1) {
-    const did = `According to the log, ${servedName(names[0])} did ${unnamed > 0 ? "the" : "all of the"} work`;
+    const did = `According to the log, ${names[0]} did ${unnamed > 0 ? "the" : "all of the"} work`;
     return `${did}${known ? ", not the model that this run is named after." : ". Nobody can check whether it is the model that this run is named after."}${rest}`;
   }
-  const doubt = known > 1 ? "Not all of them are the model that this run is named after." : "Nobody can check whether all of them are the model that this run is named after.";
-  return `According to the log, several AI models did the work: ${listed(names.map(servedName))}. ${doubt}${rest}`;
+  const doubt = known > 1 ? "Not all of them belong to the model that this run is named after." : "Nobody can check whether all of them belong to the model that this run is named after.";
+  return `According to the log, the work was done under several model names: ${listed(names)}. ${doubt}${rest}`;
 }
 
 /** Every name in the log, with its tokens. Empty when nobody recorded them. */
-export function servedText({ models, unnamed }: Served): string {
-  const text = models.map(([name, n]) => `${servedName(name)}, ${formatTokens(n)} tokens`);
+export function servedText(served: Served, meta: Named): string {
+  const { models, unnamed } = served;
+  const text = servedNames(served, meta).map((name, i) => `${name}, ${formatTokens(models[i][1])} tokens`);
   if (unnamed > 0) text.push(`${text.length ? "name" : "Name"} not recorded for ${formatTokens(unnamed)} tokens`);
   const all = text.join("; ");
-  return all.charAt(0).toUpperCase() + all.slice(1);
+  return models.some(([name]) => Object.hasOwn(HIDDEN, name)) ? all.charAt(0).toUpperCase() + all.slice(1) : all;
 }
 
 /** The pictures keep the server's order, which puts models with a rank before those without. */

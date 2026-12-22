@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"html/template"
 	"math"
+	"net/http"
 	"path"
 	"strings"
 	"unicode"
@@ -94,9 +95,9 @@ var tagsTemplate = template.Must(template.New("tags").Parse(`
     {{- end}}
     `))
 
-// withPageTags returns index.html with the tags of the page at urlPath. It returns the file
+// withPageTags returns index.html with the tags of the page that r asks for. It returns the file
 // unchanged for the home page, for a run that nobody may see, and for a local "view" server.
-func (s *Server) withPageTags(index []byte, urlPath string) []byte {
+func (s *Server) withPageTags(index []byte, r *http.Request) []byte {
 	if !s.opts.ValidRunsOnly {
 		return index
 	}
@@ -105,7 +106,7 @@ func (s *Server) withPageTags(index []byte, urlPath string) []byte {
 	if !ok || !ended {
 		return index
 	}
-	tags, ok := s.tagsFor(urlPath)
+	tags, ok := s.tagsFor(r)
 	if !ok {
 		return index
 	}
@@ -120,8 +121,8 @@ func (s *Server) withPageTags(index []byte, urlPath string) []byte {
 	return out.Bytes()
 }
 
-func (s *Server) tagsFor(urlPath string) (pageTags, bool) {
-	p := strings.TrimRight(urlPath, "/")
+func (s *Server) tagsFor(r *http.Request) (pageTags, bool) {
+	p := strings.TrimRight(r.URL.Path, "/")
 	if to, ok := pageAliases[p]; ok {
 		p = to
 	}
@@ -131,20 +132,42 @@ func (s *Server) tagsFor(urlPath string) (pageTags, bool) {
 	}
 	if id, ok := strings.CutPrefix(p, "/runs/"); ok {
 		if b, ok := s.runAt(id); ok {
-			return s.runTags(b, defaultScoringVersion)
+			return s.runTags(r, b, defaultScoringVersion)
 		}
 	}
 	return pageTags{}, false
 }
 
 // runTags describes one attempt at one scene. The judges' score is the only number in it: the
-// others depend on votes, on other runs or on corrections, and a preview is kept for a long time.
-func (s *Server) runTags(b runstore.RunBundle, version string) (pageTags, bool) {
+// others depend on votes or on other runs, and a preview is kept for a long time.
+func (s *Server) runTags(r *http.Request, b runstore.RunBundle, version string) (pageTags, bool) {
 	scene, ok := shareScenes[b.Meta.Task]
 	if !ok || b.Eval == nil || !b.Eval.Passed || effectiveSuiteVersion(b.Meta.SuiteVersion) != tasks.SuiteVersionV2 {
 		return pageTags{}, false
 	}
+	if version == scoringVersionV23 {
+		// As on the run page. With a broken record the page has no score either.
+		cs, err := loadCorrections(r, s.opts.Store, []runstore.RunBundle{b})
+		if err != nil {
+			return pageTags{}, false
+		}
+		cs.correct(&b)
+	}
 	id := runstore.PublicRunID(b.Meta)
+	tags := pageTags{
+		Title:   scene.name + " · Realism Mark",
+		URL:     publicOrigin + "/runs/" + escapePath(id),
+		Picture: s.runPicture(b, id, scene.shows),
+	}
+	if mixedModels(b.Meta) {
+		// Not a result of the model that the run is named after: no name and no score.
+		tags.Description = "A film drawn only by code that AI wrote. Some or all of the work was logged under another model name than the one of the run"
+		if version == scoringVersionV23 {
+			tags.Description += ", so it gets no rank"
+		}
+		tags.Description += "."
+		return tags, true
+	}
 	text := "A film drawn only by code that an AI model wrote."
 	if v := judgeVerdictFor(version, &b); v.valid {
 		// The page also says "AI judges" when there is a panel or more than one judge.
@@ -156,12 +179,8 @@ func (s *Server) runTags(b runstore.RunBundle, version string) (pageTags, bool) 
 		score := math.Round(math.Round(v.score*10) / 10)
 		text += fmt.Sprintf(" Picture score by %s: %.0f of 100. Provisional, scoring %s.", by, score, version)
 	}
-	return pageTags{
-		Title:       shortName(path.Base(b.Meta.PublicModel())) + " · " + scene.name + " · Realism Mark",
-		Description: text,
-		URL:         publicOrigin + "/runs/" + escapePath(id),
-		Picture:     s.runPicture(b, id, scene.shows),
-	}, true
+	tags.Title, tags.Description = shortName(path.Base(b.Meta.PublicModel()))+" · "+tags.Title, text
+	return tags, true
 }
 
 // runPicture is the frame that the list shows. It is empty if the run has no frame that can be made

@@ -410,3 +410,68 @@ func TestAPageWithoutTheMarksIsSentUnchanged(t *testing.T) {
 		}
 	}
 }
+
+// The preview of a run that another model did, or helped with, names no model and gives no score.
+func TestSharedMixedRunIsNoResultOfItsModel(t *testing.T) {
+	st := seedV23Store(t)
+	id := v23RunID(v23OpenAI, "r-wet-lot")
+	load := func(served map[string]int64) runstore.RunBundle {
+		b, err := st.Load(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.Meta.Usage.ModelsServed = served
+		if err := st.SaveMeta(b.Dir, b.Meta); err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	srv := server.New(server.Options{Store: st})
+	defer srv.Close()
+	const mixed = "A film drawn only by code that AI wrote. Some or all of the work was logged under another model name than the one of the run"
+	check := func(name string, b runstore.RunBundle, version string, isMixed bool) {
+		t.Helper()
+		title, text, ok := srv.RunShareText(b, version)
+		want := mixed + "."
+		if version == "v2.3" {
+			want = mixed + ", so it gets no rank."
+		}
+		if !ok || (text == want) != isMixed || (title == "Wet parking lot · Realism Mark") != isMixed {
+			t.Errorf("%s, %s: %q, %q, %v; mixed should be %v", name, version, title, text, ok, isMixed)
+		}
+		if isMixed && (strings.Contains(title+text, "gpt") || strings.Contains(text, "of 100")) {
+			t.Errorf("%s, %s names the model or gives a score: %q, %q", name, version, title, text)
+		}
+	}
+	own := v23OpenAI
+	for name, tc := range map[string]struct {
+		served map[string]int64
+		mixed  bool
+	}{
+		"not recorded": {nil, false}, "own": {map[string]int64{own: 3000}, false},
+		"own and no name": {map[string]int64{own: 2000, "unknown": 1000}, false},
+		"another":         {map[string]int64{"gpt-6-luna": 3000}, true},
+		"several":         {map[string]int64{own: 2999, "gpt-6-luna": 1}, true},
+		"hidden":          {map[string]int64{"hidden-openai": 3000}, true},
+	} {
+		b := load(tc.served)
+		check(name, b, "v2.2", tc.mixed)
+		check(name, b, "v2.3", tc.mixed)
+	}
+
+	// v2.3 learns from a correction what ran, as the run page does. v2.2 has no corrections.
+	b := load(nil)
+	line := fmt.Sprintf(`{"run_id":%q,"date":"2026-12-21","source":"session logs","reason":"subagents","usage":{"input_tokens":1000,"output_tokens":2000,"total_tokens":3000,"models_served":{"gpt-6-luna":3000}}}`, id)
+	records := filepath.Join(st.Root, "corrections.jsonl")
+	if err := os.WriteFile(records, []byte(line+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	check("corrected", b, "v2.2", false)
+	check("corrected", b, "v2.3", true)
+	if err := os.WriteFile(records, []byte("{\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok := srv.RunShareText(b, "v2.3"); ok {
+		t.Error("a run has tags of its own although its corrections cannot be read")
+	}
+}

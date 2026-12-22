@@ -36,7 +36,7 @@ const details = (r) => text(Ranking.Details, { row: r, withoutVotes: false, hard
 
 test("a v2.3 run page names every model that answered and says what that means", () => {
   const page = text(Run.RunView, { run: v23.mixed_run });
-  assert.match(page, /According to the log, several AI models did the work: GPT-6\.3 Astra and GPT-6 Luna\. Not all of them are the model that this run is named after\. The score stays, but the model gets no rank and no award\./);
+  assert.match(page, /According to the log, the work was done under several model names: GPT-6\.3 Astra and GPT-6 Luna\. Not all of them belong to the model that this run is named after\. The score stays, but the model gets no rank and no award\./);
   assert.match(page, /AI models that answered GPT-6\.3 Astra, 188k tokens; GPT-6 Luna, 12k tokens/);
   assert.match(page, /Corrected on 20 December 2026: tokens and cost\. Reason: subagents were counted twice\. Source: session logs\./);
   assert.match(page, /200k in total, 4k written\. Corrected from 256k in total/);
@@ -54,16 +54,20 @@ test("a run that another model did names that model, and says no more than the l
   const says = (page, words) => assert.match(page, new RegExp(words));
 
   says(page({ "gpt-6-luna": 200000 }), `According to the log, GPT-6 Luna did all of the work, not the model that this run is named after\\. ${RANK}`);
-  // Two names of one model are one model.
-  says(page({ "openai/gpt-6-luna": 150000, "gpt-6-luna-2026-01-01": 50000 }), "GPT-6 Luna did all of the work, not the model that");
+  // Another model can have a name that reads like the run's own, or like a third one. The log tells them apart.
+  says(page({ "local/gpt-6.3-astra": 200000 }), "local/gpt-6\\.3-astra did all of the work, not the model that");
+  says(page({ "gpt-6.3-astra": 100, "local/gpt-6.3-astra": 50 }), "names: gpt-6\\.3-astra and local/gpt-6\\.3-astra\\. Not all");
+  // Which names belong together is for the server to say.
+  says(page({ "deepseek-v4": 200000 }, false), "AI models that answered DeepSeek V4, 200k tokens");
+  assert.doesNotMatch(page({ "deepseek-v4": 200000 }, false), /According to the log|no rank/);
   // Tokens without a name are no model, and leave a doubt about "all".
   const part = page({ "gpt-6-luna": 188000, unknown: 12000 });
   says(part, `GPT-6 Luna did the work, not the model that this run is named after\\. For 12k tokens the log gives no name\\. ${RANK}`);
   says(part, "AI models that answered GPT-6 Luna, 188k tokens; name not recorded for 12k tokens");
-  assert.doesNotMatch(part, /Unknown|several AI models|all of the work/);
+  assert.doesNotMatch(part, /Unknown|several model names|all of the work/);
   says(page({ unknown: 200000 }, false), "AI models that answered Name not recorded for 200k tokens");
 
-  says(page({ "gpt-6.3-astra": 100, "gpt-6-luna": 50, "claude-opus-5-6": 10 }), "several AI models did the work: GPT-6\\.3 Astra, GPT-6 Luna and Claude Opus 5\\.6\\. Not all of them are");
+  says(page({ "gpt-6.3-astra": 100, "gpt-6-luna": 50, "claude-opus-5-6": 10 }), "the work was done under several model names: GPT-6\\.3 Astra, GPT-6 Luna and Claude Opus 5\\.6\\. Not all of them belong");
 
   // A hidden name could be the model itself.
   for (const [name, words] of Object.entries({ "hidden-anthropic": "a Claude model", "hidden-google": "a Google model", "hidden-openai": "an OpenAI model", "hidden-name": "a model of an unknown company" })) {
@@ -71,12 +75,18 @@ test("a run that another model did names that model, and says no more than the l
     says(hidden, `According to the log, ${words} \\(name hidden because it could contain private details\\) did all of the work\\. Nobody can check whether it is the model that this run is named after\\. ${RANK}`);
     says(hidden, `AI models that answered ${words[0].toUpperCase()}${words.slice(1)} \\(name hidden`);
     assert.doesNotMatch(hidden, /hidden-|Hidden|, not the model/);
-    says(page({ "gpt-6.3-astra": 100, [name]: 50 }), `GPT-6\\.3 Astra and ${words} \\(name hidden .*\\)\\. Nobody can check whether all of them are`);
+    says(page({ "gpt-6.3-astra": 100, [name]: 50 }), `GPT-6\\.3 Astra and ${words} \\(name hidden .*\\)\\. Nobody can check whether all of them belong`);
   }
 
   // The label can come without names. Without the label there is no note, whatever the names.
   says(page(undefined), `Some or all of the work was logged under another model name\\. ${RANK}`);
   assert.doesNotMatch(page({ "gpt-6-luna": 200000 }, false), /According to the log|no rank/);
+});
+
+test("the mean of the judges mentions corrections only where there are some", () => {
+  const page = (correction) => text(Run.RunView, { run: { ...v23.mixed_run, judges: v23.mixed_run.judges.map((j) => ({ ...j, correction: j.counted ? correction : 5 })) } });
+  assert.match(page(3.4), /the mean of 2 AI judges, after the corrections below\. They were .*corrected by \+3\.4/);
+  assert.match(page(0), /the mean of 2 AI judges\. They were/);
 });
 
 test("a typed-in wattage is an estimate, and an unchanged number is not called corrected", () => {
@@ -341,7 +351,7 @@ test("How it works says only what is true for the version that is served", () =>
 
   const later = text(About.AboutView, { data: v23.leaderboard, wrong: none });
   assert.match(later, /A score from a judge of the model's own company does not count either/);
-  assert.match(later, /fixed panel\. The judging result comes from the mean of their scores\. If a report is missing, there is no result yet\. In this list, the judges are Claude Opus 5\.6, Gemini 4 Neon and GPT-6\.3 Astra\./);
+  assert.match(later, /fixed panel\. The judging result is the mean of their scores, after a fixed correction for how strict each judge is\. If a report is missing, there is no result yet\. In this list, the judges are Claude Opus 5\.6, Gemini 4 Neon and GPT-6\.3 Astra\./);
   // A list without the runs of one judge does not make the panel smaller.
   const few = text(About.AboutView, { data: { ...v23.leaderboard, rows: [row("gpt-6.3-astra")] }, wrong: none });
   assert.match(few, /In this list, the judges are Claude Opus 5\.6 and Gemini 4 Neon\./);

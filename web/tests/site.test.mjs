@@ -6,7 +6,7 @@ import { boardRequest, NO_FILTERS, pin } from "../src/board.ts";
 import { orderRows } from "../src/order.ts";
 import { EARNING, RULES } from "../src/rules.ts";
 import { CHECKS, angleOf, frameAt, SCENES } from "../src/scenes.ts";
-import { criterionName, criterionText, exclusions, missingPicture, plainCost, plainTime, modelKey, programText, rankText, reasonText, scoreParts, standingText, withoutReferences } from "../src/plain.ts";
+import { criterionName, criterionText, exclusions, missingPicture, plainCost, plainTime, programText, rankText, reasonText, scoreParts, standingText, withoutReferences } from "../src/plain.ts";
 import { costTooLow, energyTooLow, needsRuns, runCostTooLow, winnerTooLow } from "../src/power.ts";
 
 test("the scenes on the site match the task files", () => {
@@ -72,15 +72,9 @@ test("chart labels never cover each other or a dot, however crowded the chart is
   }
 });
 
-test("two names of one model count as one, with the suffixes that the server knows", () => {
-  const store = readFileSync(new URL("../../internal/runstore/store.go", import.meta.url), "utf8");
-  const efforts = store.match(/var ModelEffortSuffixes = \[\]string\{([^}]+)\}/)[1].match(/-[a-z]+/g);
-  assert.ok(efforts.length >= 9);
-  for (const tail of [...efforts, "-fast", "-latest", "-tiered", "[1m]", "-20260101", "-2026-01-01", "@abcdef1", "-high-20260101[1m]"]) {
-    assert.equal(modelKey(`OpenAI/GPT-6.3-astra${tail}`), "gpt-6-3-astra", tail);
-  }
-  assert.notEqual(modelKey("gpt-6.3-astra"), modelKey("gpt-6-luna"));
-  assert.equal(modelKey("@org/model"), "model");
+test("How it works speaks of corrections for the judges, and the season has them", () => {
+  const season = JSON.parse(readFileSync(new URL("../../internal/server/season.json", import.meta.url), "utf8"));
+  assert.ok(season.panel.seats.every((s) => s.correction !== 0));
 });
 
 test("a rank is shown only when the server gives one", () => {

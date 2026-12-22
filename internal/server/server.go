@@ -6888,7 +6888,7 @@ func (s *Server) spaHandler() http.Handler {
 			return
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, _ = w.Write(s.withPageTags(raw, r.URL.Path))
+		_, _ = w.Write(s.withPageTags(raw, r))
 	})
 }
 

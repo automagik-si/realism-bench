@@ -28,10 +28,12 @@ The 95 frames in the local test store have a median of 125 KB at 1280 px. The la
 | Page | Title | Description |
 | --- | --- | --- |
 | Run | `gpt-6.3-astra · Wet parking lot · Realism Mark` | "A film drawn only by code that an AI model wrote. Picture score by an AI judge: 83 of 100. Provisional, scoring v2.2." |
+| Run that another model did or helped with | `Wet parking lot · Realism Mark` | "A film drawn only by code that AI wrote. Some or all of the work was logged under another model name than the one of the run, so it gets no rank." |
 | Others | the browser title | one fixed sentence without results |
 
 - **The judge's score is the only number,** from the function that the API uses. If it is missing, partial or invalid, its sentence is left out. In v2.3 the text says "AI judges", by the same rule as the page. Total, rank, cost and time stay out, because they depend on votes, other runs or corrections.
 - **"Provisional" stays** until the owner declares the scores final.
+- **A mixed run** (RFC v2.3, section 7) is not presented as a result of the model it is named after: its preview has no model name and no score. In v2.2 the text leaves out the rank. In v2.3 corrections are applied first, as on the run page.
 - **The model name is the public model ID** without its provider path, at most 80 characters. The nicer spelling exists only in TypeScript.
 - **Only visible Suite 2.0 runs that passed get their own tags,** by exact ID, as for `/media/`. Every other `/runs/` address gets the same general page, byte for byte, whether the run is hidden or does not exist.
 
