@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -53,13 +54,15 @@ func (c correction) validate() error {
 }
 
 // loadCorrections reads the store's correction records. An invalid line is an error, because a
-// correction that is silently skipped looks like a correct score.
-func loadCorrections(st *runstore.Store) ([]correction, error) {
+// correction that is silently skipped looks like a correct score. The cause is logged, and the
+// error is fit to publish.
+func loadCorrections(r *http.Request, st *runstore.Store) ([]correction, error) {
 	raw, err := os.ReadFile(filepath.Join(st.Root, "corrections.jsonl"))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
 	if err != nil {
+		logStoreError(r, err)
 		return nil, errors.New("could not read corrections.jsonl")
 	}
 	var out []correction
@@ -80,7 +83,9 @@ func loadCorrections(st *runstore.Store) ([]correction, error) {
 			err = c.validate()
 		}
 		if err != nil {
-			return nil, fmt.Errorf("corrections.jsonl line %d: %w", n, err)
+			err = fmt.Errorf("corrections.jsonl line %d: %w", n, err)
+			logStoreError(r, err)
+			return nil, err
 		}
 		out = append(out, c)
 	}
@@ -89,16 +94,16 @@ func loadCorrections(st *runstore.Store) ([]correction, error) {
 
 // scoredRuns lists the runs as version scores them. unmatched names the runs of correction
 // records that the list does not hold. Its errors are fit to publish.
-func (s *Server) scoredRuns(version, taskFilter string) (runs []runstore.RunBundle, unmatched []string, err error) {
+func (s *Server) scoredRuns(r *http.Request, version, taskFilter string) (runs []runstore.RunBundle, unmatched []string, err error) {
 	runs, err = s.opts.Store.List(taskFilter)
 	if err != nil {
-		_, msg := publicLoadError(err)
+		_, msg := publicLoadError(r, err)
 		return nil, nil, errors.New(msg)
 	}
 	if version != scoringVersionV23 {
 		return runs, nil, nil
 	}
-	corrections, err := loadCorrections(s.opts.Store)
+	corrections, err := loadCorrections(r, s.opts.Store)
 	if err != nil {
 		return nil, nil, err
 	}

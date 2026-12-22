@@ -216,18 +216,26 @@ func TestV23InvalidCorrectionIsAnError(t *testing.T) {
 
 // A corrections file that cannot be used is a server error on every v2.3 answer, without a path.
 func TestUnusableCorrectionsAreAServerError(t *testing.T) {
-	for name, breakFile := range map[string]func(file string) error{
-		"unreadable": func(file string) error { return os.Mkdir(file, 0o755) },
-		"invalid":    func(file string) error { return os.WriteFile(file, []byte("{}\n"), 0o644) },
+	logged := captureLog(t)
+	for name, tc := range map[string]struct {
+		cause     string
+		breakFile func(file string) error
+	}{
+		"unreadable": {"is a directory", func(file string) error { return os.Mkdir(file, 0o755) }},
+		"invalid":    {"line 1", func(file string) error { return os.WriteFile(file, []byte("{}\n"), 0o644) }},
 	} {
 		st := seedV23Store(t)
-		if err := breakFile(filepath.Join(st.Root, "corrections.jsonl")); err != nil {
+		if err := tc.breakFile(filepath.Join(st.Root, "corrections.jsonl")); err != nil {
 			t.Fatal(err)
 		}
 		for _, path := range []string{"/api/v1/leaderboard?suite=2.0&scoring=", "/api/v1/runs/" + v23RunID(v23Neutral, "r-wet-lot") + "?scoring="} {
 			code, body := v23Get(t, st, false, path+"v2.3")
 			if code != http.StatusInternalServerError || !strings.Contains(string(body), "corrections.jsonl") || strings.Contains(string(body), st.Root) {
 				t.Errorf("%s: %s = %d: %.200s", name, path, code, body)
+			}
+			endpoint, _, _ := strings.Cut(path, "?")
+			if lines := logged.take(); len(lines) != 1 || !strings.Contains(lines[0], endpoint) || !strings.Contains(lines[0], tc.cause) {
+				t.Errorf("%s: %s logged %q, want one line with %q", name, path, lines, tc.cause)
 			}
 			if code, _ := v23Get(t, st, false, path+"v2.2"); code != http.StatusOK {
 				t.Errorf("%s: v2.2 %s = %d", name, path, code)

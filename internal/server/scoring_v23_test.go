@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -426,9 +428,14 @@ func TestPanelReportEndpoint(t *testing.T) {
 
 func patchJudges(t *testing.T, opts server.Options, method, token, id, body string) (int, string) {
 	t.Helper()
+	return sendSubmission(t, opts, method, token, id+"/judges", body)
+}
+
+func sendSubmission(t *testing.T, opts server.Options, method, token, path, body string) (int, string) {
+	t.Helper()
 	srv := server.New(opts)
 	defer srv.Close()
-	req := httptest.NewRequest(method, "/api/v1/submissions/"+id+"/judges", strings.NewReader(body))
+	req := httptest.NewRequest(method, "/api/v1/submissions/"+path, strings.NewReader(body))
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
@@ -498,10 +505,58 @@ func TestPanelReportStoreFailures(t *testing.T) {
 	}
 }
 
-// Every endpoint that answers v2.3 says 404 for a missing run and 500 for a broken store, and
-// never where the store is.
+// logBuffer collects the server log of a test.
+type logBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (l *logBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.Write(p)
+}
+
+// take returns the lines logged since the last call.
+func (l *logBuffer) take() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	text := strings.TrimSpace(l.buf.String())
+	l.buf.Reset()
+	if text == "" {
+		return nil
+	}
+	return strings.Split(text, "\n")
+}
+
+func captureLog(t *testing.T) *logBuffer {
+	t.Helper()
+	l, old := &logBuffer{}, log.Writer()
+	log.SetOutput(l)
+	t.Cleanup(func() { log.SetOutput(old) })
+	return l
+}
+
+// checkCauseLogged wants one log line for an answer of 500, with the endpoint and the cause that
+// the answer leaves out, and none for another answer.
+func checkCauseLogged(t *testing.T, l *logBuffer, what string, code int, path, cause, body string) {
+	t.Helper()
+	lines := l.take()
+	switch {
+	case code != http.StatusInternalServerError && len(lines) != 0:
+		t.Errorf("%s = %d logged %q", what, code, lines)
+	case code == http.StatusInternalServerError && (len(lines) != 1 || !strings.Contains(lines[0], path) || !strings.Contains(lines[0], cause)):
+		t.Errorf("%s logged %q, want one line with %q and %q", what, lines, path, cause)
+	case strings.Contains(body, cause):
+		t.Errorf("%s publishes the cause: %s", what, body)
+	}
+}
+
+// An endpoint that reads runs says 404 for a missing run and 500 for a broken store, and never
+// where the store is.
 func TestStoreErrorsNameNoPath(t *testing.T) {
 	const report = `{"judge_model":"claude-opus-5-6","overall":50,"blind":true}`
+	const recipe = `{"id":"some-recipe"}`
 	id := v23RunID(v23Neutral, "r-wet-lot")
 	replace := func(file, content string) error {
 		if err := os.RemoveAll(file); err != nil {
@@ -512,33 +567,98 @@ func TestStoreErrorsNameNoPath(t *testing.T) {
 	for name, tc := range map[string]struct {
 		breakStore func(st *runstore.Store, meta string) error
 		run, board int
+		cause      string
 	}{
-		"missing run":       {func(st *runstore.Store, meta string) error { return os.RemoveAll(filepath.Dir(meta)) }, 404, 200},
-		"missing meta.json": {func(st *runstore.Store, meta string) error { return os.Remove(meta) }, 404, 200},
-		"corrupt meta.json": {func(st *runstore.Store, meta string) error { return replace(meta, `{"id":`) }, 500, 200},
+		"missing run":       {func(st *runstore.Store, meta string) error { return os.RemoveAll(filepath.Dir(meta)) }, 404, 200, "no such file"},
+		"missing meta.json": {func(st *runstore.Store, meta string) error { return os.Remove(meta) }, 404, 200, "no such file"},
+		"corrupt meta.json": {func(st *runstore.Store, meta string) error { return replace(meta, `{"id":`) }, 500, 200, "unexpected end of JSON input"},
 		"unreadable meta.json": {func(st *runstore.Store, meta string) error {
 			return errors.Join(os.Remove(meta), os.Mkdir(meta, 0o755))
-		}, 500, 200},
-		"unreadable runs": {func(st *runstore.Store, meta string) error { return replace(st.RunsDir(), "x") }, 500, 500},
+		}, 500, 200, "is a directory"},
+		"unreadable runs": {func(st *runstore.Store, meta string) error { return replace(st.RunsDir(), "x") }, 500, 500, "not a directory"},
 	} {
+		logged := captureLog(t)
 		st := seedV23Store(t)
 		if err := tc.breakStore(st, filepath.Join(st.RunsDir(), filepath.FromSlash(id), "meta.json")); err != nil {
 			t.Fatal(err)
 		}
-		check := func(what string, code, want int, body string) {
+		check := func(what string, code, want int, body, path string) {
 			t.Helper()
+			checkCauseLogged(t, logged, name+", "+what, code, path, tc.cause, body)
 			if code != want || strings.Contains(body, st.Root) || (code != 200 && strings.Contains(body, "meta.json")) {
 				t.Errorf("%s, %s = %d, want %d: %.300s", name, what, code, want, body)
 			}
 		}
-		code, body := patchJudges(t, server.Options{Store: st, AllowSubmit: true, SubmitToken: "tok"}, "PATCH", "tok", id, report)
-		check("panel report", code, tc.run, body)
+		opts := server.Options{Store: st, AllowSubmit: true, SubmitToken: "tok"}
+		for path, payload := range map[string]string{"/judges": report, "/judge": report, "/recipe": recipe} {
+			code, body := sendSubmission(t, opts, "PATCH", "tok", id+path, payload)
+			check("PATCH "+path, code, tc.run, body, id+path)
+		}
+		for _, path := range []string{"/api/v1/runs", "/api/v1/reality/next", "/api/v1/arena/pair"} {
+			code, body := v23Get(t, st, false, path)
+			want := code
+			if tc.board != 200 || path == "/api/v1/runs" {
+				want = tc.board
+			}
+			check(path, code, want, string(body), path)
+		}
 		for _, scoring := range []string{"v2.2", "v2.3"} {
 			code, page := v23Get(t, st, false, "/api/v1/runs/"+id+"?scoring="+scoring)
-			check("run page "+scoring, code, tc.run, string(page))
+			check("run page "+scoring, code, tc.run, string(page), "/api/v1/runs/"+id)
 			code, board := v23Get(t, st, false, "/api/v1/leaderboard?suite=2.0&scoring="+scoring)
-			check("leaderboard "+scoring, code, tc.board, string(board))
+			check("leaderboard "+scoring, code, tc.board, string(board), "/api/v1/leaderboard")
 		}
+	}
+}
+
+func TestStoreWriteErrorsNameNoPath(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can write read-only files")
+	}
+	readOnly := func(path string, mode os.FileMode) {
+		t.Helper()
+		if err := os.Chmod(path, mode); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(path, 0o755) })
+	}
+	logged := captureLog(t)
+	check := func(what string, code int, body, root string) {
+		t.Helper()
+		path, _, _ := strings.Cut(what, "?")
+		checkCauseLogged(t, logged, what, code, path, "permission denied", body)
+		if code != http.StatusInternalServerError || strings.Contains(body, root) || !strings.Contains(body, "could not store") {
+			t.Errorf("%s = %d: %s", what, code, body)
+		}
+	}
+	st := seedV23Store(t)
+	id := v23RunID(v23Neutral, "r-wet-lot")
+	readOnly(filepath.Join(st.RunsDir(), filepath.FromSlash(id)), 0o555)
+	for _, tc := range [][3]string{
+		{"PATCH", "/judge", `{"judge_model":"claude-opus-5-6","overall":50}`},
+		{"PATCH", "/judges", `{"judge_model":"claude-opus-5-6","overall":50}`},
+		{"PATCH", "/recipe", `{"id":"some-recipe"}`},
+		{"POST", "/file?kind=video", "x"},
+		{"POST", "/file?kind=screenshots&name=a.png", "x"},
+	} {
+		code, body := sendSubmission(t, server.Options{Store: st, AllowSubmit: true, SubmitToken: "tok"}, tc[0], "tok", id+tc[1], tc[2])
+		check(id+tc[1], code, body, st.Root)
+	}
+
+	votes, ts := votingServer(t, server.Options{})
+	_, _, body := call(t, "GET", ts.URL+"/api/v1/arena/pair?task=dusk-regatta", nil)
+	pair := map[string]any{"pair_id": decode[pairResp](t, body).PairID, "outcome": "A"}
+	_, _, body = call(t, "GET", ts.URL+"/api/v1/reality/next?task=solo-clip", nil)
+	challenge := map[string]any{"challenge_id": decode[challengeResp](t, body).ChallengeID, "guess": "ai"}
+	for _, file := range []string{votes.VotesPath(), votes.RealityVotesPath()} {
+		if err := os.WriteFile(file, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		readOnly(file, 0o444)
+	}
+	for path, vote := range map[string]any{"/api/v1/arena/vote": pair, "/api/v1/reality/vote": challenge} {
+		code, _, body := call(t, "POST", ts.URL+path, vote)
+		check(path, code, string(body), votes.Root)
 	}
 }
 
