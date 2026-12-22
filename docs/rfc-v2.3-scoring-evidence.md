@@ -110,7 +110,7 @@ A stored reading counts only if its `source` shows that it can be the inference 
 
 This applies the rules of [`rfc-energy-sensor-ownership.md`](rfc-energy-sensor-ownership.md) to stored readings: `hwmon` and `rapl` measure a CPU package or integrated GPU and are no longer read for new runs, and unnamed hardware is unmeasured.
 
-"Not measured" removes the energy, power and electricity cost of the run, and the energy total of its suite when that came from such a source. Cost Efficiency is then 0 under section 3.5 of v2.2, with `cost_basis = "missing"`. A cost that did not come from electricity is kept. A `hybrid` cost becomes `partial`, because part of it rests on the rejected reading.
+"Not measured" removes the energy, power and electricity cost of the run, and the energy total of its suite when that came from such a source. Cost Efficiency is then 0 under section 3.5 of v2.2, with `cost_basis = "missing"`. The `score` block says `energy_status`: `measured`, `not_measured` or `none`. A cost that did not come from electricity is kept. A `hybrid` cost becomes `partial`, because part of it rests on the rejected reading.
 
 **All 123 wrong published readings are recognised by this rule,** including the 11 whose run names no hardware, because every one has `source = "hwmon"`. The 15 `power-cmd` readings are kept. No correction list is needed for energy, but a correction record can withdraw a single reading if one is found later.
 
@@ -129,6 +129,8 @@ Known limit: an `nvidia-smi` reading made before the sensor rules, on a client w
 - `run_id` is the stored or the public ID. If two records correct the same thing, the later line wins.
 - An invalid line is an error for v2.3, not a skipped line: a silently missing correction would look like a correct score.
 - `meta` in API responses keeps the original values. The v2.3 `score` block uses the corrected ones and lists the records applied, with source and date.
+- A corrected `usage` block keeps the run local if it was local before, so a token correction cannot remove a measured electricity cost.
+- The leaderboard lists records whose run is not in the store as `corrections_unmatched`, so a mistyped ID is visible.
 - `effective_tok_per_s` is not recomputed. It carries no points.
 
 ## 6. Failed runs

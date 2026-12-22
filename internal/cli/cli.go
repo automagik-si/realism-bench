@@ -1244,7 +1244,8 @@ func printScoringComparison(store *runstore.Store, taskFilter string, asJSON boo
 		Judging    string `json:"judge_status"`
 	}
 	var before, after struct {
-		Rows []row `json:"rows"`
+		Rows      []row    `json:"rows"`
+		Unmatched []string `json:"corrections_unmatched"`
 	}
 	if err := errors.Join(json.Unmarshal(v22, &before), json.Unmarshal(v23, &after)); err != nil {
 		return err
@@ -1263,7 +1264,13 @@ func printScoringComparison(store *runstore.Store, taskFilter string, asJSON boo
 		fmt.Fprintf(tw, "%d\t%d\t%d\t%d\t%+d\t%+d\t%+d\t%s\t%s\n",
 			o.Rank, r.Rank, o.Score, r.Score, r.Score-o.Score, r.Craft-o.Craft, r.Efficiency-o.Efficiency, r.Judging, r.SystemKey)
 	}
-	return tw.Flush()
+	if err := tw.Flush(); err != nil {
+		return err
+	}
+	for _, id := range after.Unmatched {
+		fmt.Printf("warning: corrections.jsonl names a run that is not in this store: %s\n", id)
+	}
+	return nil
 }
 
 func cmdLogin(args []string) error {

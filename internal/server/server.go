@@ -2223,7 +2223,7 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rawAllRuns, err := s.opts.Store.List(taskFilter)
+	rawAllRuns, unmatchedCorrections, err := s.scoredRuns(scoring, taskFilter)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -2521,13 +2521,13 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 		}
 		if !loadedFullStoreForSharedEnergy {
 			loadedFullStoreForSharedEnergy = true
-			if list, lerr := s.opts.Store.List(""); lerr == nil {
+			if list, _, lerr := s.scoredRuns(scoring, ""); lerr == nil {
 				allStoreRunsForSharedEnergy = list
 			}
 		}
 		return allStoreRunsForSharedEnergy
 	}
-	suiteBatchCache := map[string]*runstore.SuiteBatchRecord{}
+	suiteBatchCache := s.scoredSuiteBatches(scoring, rawAllRuns)
 	suiteEnergyCache := map[string]v22SuiteEnergyResolution{}
 	resolveSuiteEnergyForCfg := func(cfgKey, sid string) v22SuiteEnergyResolution {
 		sid = strings.TrimSpace(sid)
@@ -4499,6 +4499,9 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 		if scoring == scoringVersionV23 {
 			respBody["season"] = currentSeason.ID
 			respBody["judge_panel"] = currentSeason.Panel.ID
+			if len(unmatchedCorrections) > 0 && taskFilter == "" {
+				respBody["corrections_unmatched"] = unmatchedCorrections
+			}
 		}
 		respBody["provisional"] = boardProvisional
 		if boardProvisionalReason != "" {
@@ -4587,6 +4590,16 @@ func (s *Server) handleRunDetail(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusInternalServerError, "could not read the reality vote ledger")
 			return
 		}
+		storedEnergy := b.Meta.Energy
+		var applied []correction
+		if scoring == scoringVersionV23 {
+			corrections, err := loadCorrections(s.opts.Store)
+			if err != nil {
+				writeErr(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			applied = correctRun(&b, corrections)
+		}
 		ledger := buildV22RealityLedger([]runstore.RunBundle{b}, rvs, voteCutoff)
 		res := scoreScene(scoring, &b, ledger.forRun(b.Meta.ID))
 		if b.Meta.Energy != nil && res.Cost.Basis == "electricity" {
@@ -4596,8 +4609,8 @@ func (s *Server) handleRunDetail(w http.ResponseWriter, r *http.Request) {
 					applyUnreconciledSharedEnergyV22(&res)
 				}
 			} else {
-				list, _ := s.opts.Store.List("")
-				sres := resolveSuiteEnergyV22(s.opts.Store, nil, v22ConfigKey(b.Meta), sid, list)
+				list, _, _ := s.scoredRuns(scoring, "")
+				sres := resolveSuiteEnergyV22(s.opts.Store, s.scoredSuiteBatches(scoring, list), v22ConfigKey(b.Meta), sid, list)
 				if sres.NeedsRecon && !sres.Reconciled {
 					applyUnreconciledSharedEnergyV22(&res)
 				}
@@ -4745,6 +4758,13 @@ func (s *Server) handleRunDetail(w http.ResponseWriter, r *http.Request) {
 			verdict := currentSeason.Panel.judge(&b)
 			scoreOut["judge_panel"] = verdict.panel
 			out["judges"] = verdict.reports
+			scoreOut["energy_status"] = energyStatus(storedEnergy, b.Meta.Energy)
+			scoreOut["usage"] = b.Meta.Usage
+			records := make([]map[string]string, len(applied))
+			for i, c := range applied {
+				records[i] = map[string]string{"date": c.Date, "source": c.Source, "reason": c.Reason}
+			}
+			scoreOut["corrections"] = records
 		}
 		writeJSON(w, http.StatusOK, out)
 		return
