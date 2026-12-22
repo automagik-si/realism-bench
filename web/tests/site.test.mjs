@@ -1,0 +1,105 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { DOT_RADIUS, overlaps, placeLabels } from "../src/chart.ts";
+import { orderRows } from "../src/order.ts";
+import { judgeScore, plainCost, plainTime, programText, rankText, scoreParts, standingText, withoutReferences } from "../src/plain.ts";
+import { frameAt, SCENES } from "../src/scenes.ts";
+
+test("the scenes on the site match the task files", () => {
+  const tasks = new URL("../../tasks/", import.meta.url);
+  const published = readdirSync(tasks)
+    .map((dir) => new URL(`${dir}/task.json`, tasks))
+    .filter((file) => existsSync(file))
+    .map((file) => JSON.parse(readFileSync(file, "utf8")))
+    .filter((t) => SCENES.some((s) => s.id === t.id));
+  assert.equal(published.length, SCENES.length);
+  for (const task of published) {
+    const scene = SCENES.find((s) => s.id === task.id);
+    assert.deepEqual(scene.stops, task.scene.checkpoints_s, task.id);
+    assert.equal(scene.length, task.scene.duration_s, task.id);
+  }
+});
+
+test("frameAt changes only the number of the frame", () => {
+  assert.equal(frameAt("/media/a/cp_1.png/screenshots/cp_1.png", 2), "/media/a/cp_1.png/screenshots/cp_2.png");
+  assert.equal(frameAt(undefined, 2), "");
+});
+
+test("chart labels never cover each other or a dot, however crowded the chart is", () => {
+  let seed = 7;
+  const random = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+  for (const width of [300, 620, 960]) {
+    for (let round = 0; round < 60; round++) {
+      const area = { x: 52, y: 14, w: width, h: 400 };
+      const dots = Array.from({ length: 24 }, (_, i) => ({
+        id: String(i),
+        x: area.x + random() * width * (round % 2 ? 0.3 : 1),
+        y: area.y + random() * area.h,
+        labelWidth: 60 + random() * 140,
+      }));
+      const labels = placeLabels(dots, area);
+      assert.ok(labels.length > 0);
+      labels.forEach((a, i) => {
+        assert.ok(a.x >= area.x && a.x + a.w <= area.x + area.w, "inside the chart");
+        labels.slice(i + 1).forEach((b) => assert.ok(!overlaps(a, b), "labels overlap"));
+        for (const d of dots) {
+          const box = { x: d.x - DOT_RADIUS, y: d.y - DOT_RADIUS, w: 2 * DOT_RADIUS, h: 2 * DOT_RADIUS };
+          assert.ok(!overlaps(a, box), "a label covers a dot");
+        }
+      });
+    }
+  }
+});
+
+test("a rank is shown only when the server gives one", () => {
+  assert.equal(rankText({ rank: 0 }), "");
+  assert.equal(rankText({ rank: 3, rank_best: 3, rank_worst: 3 }), "3");
+  assert.equal(rankText({ rank: 2, rank_best: 2, rank_worst: 4 }), "=2");
+});
+
+test("the provisional notice follows the server", () => {
+  const mixed = { provisional: true, judge_models: ["a", "b"], rows: [{ rank: 0 }] };
+  assert.match(standingText(mixed).body, /not all scored by the same AI judge.*no rank numbers/);
+  // From v2.3 on, several judges are a panel and no reason to doubt the comparison.
+  assert.match(standingText({ ...mixed, judge_panel: "panel-1" }).body, /not finished/);
+  assert.equal(standingText({ provisional: false, judge_models: ["a"], rows: [{ rank: 1 }] }), null);
+});
+
+test("the score order is the server's order, and missing values come last in the others", () => {
+  const rows = [
+    { system_key: "a", score: 5, rating: 0, avg_wall_s: 0 },
+    { system_key: "b", score: 9, rating: 0, avg_wall_s: 50 },
+    { system_key: "c", score: 7, rating: 0, avg_wall_s: 20 },
+    { system_key: "d", score: 6, rating: 0 },
+  ];
+  const keys = (key) => orderRows(rows, key, false).map((r) => r.system_key).join("");
+  assert.equal(keys("score"), "abcd");
+  assert.equal(keys("speed"), "cbda");
+});
+
+test("the parts of a Suite 2.0 score add up to 10,000, in v2.2 and v2.3", () => {
+  for (const version of ["v2.2", "v2.3"]) {
+    assert.equal(scoreParts({}, version).reduce((sum, p) => sum + p.max, 0), 10000);
+  }
+});
+
+test("a judge's score is shown only when the server accepts it", () => {
+  const judge = { overall: 80 };
+  assert.equal(judgeScore({ judge, score: { scoring_version: "v2.2", judge_valid: false, judge_score: 80 } }), null);
+  assert.equal(judgeScore({ judge, score: { scoring_version: "v2.3", judge_valid: true, judge_score: 71 } }), 71);
+});
+
+test("time, cost and program names in plain words", () => {
+  assert.equal(plainTime(0), "Not measured");
+  assert.equal(plainTime(5040), "1 h 24 min");
+  assert.equal(plainCost(0), "Not measured");
+  assert.equal(plainCost(0.001424), "0.14¢");
+  assert.equal(plainCost(1.586), "$1.59");
+  assert.equal(programText("codex", "codex-cli 0.177.3"), "codex-cli 0.177.3");
+  assert.equal(programText("alex", "0.5.0"), "alex 0.5.0");
+});
+
+test("file references are left out of a judge's text, other brackets stay", () => {
+  assert.equal(withoutReferences("Good rain (src/rain.js, lines 4-9). It glows (a bit)."), "Good rain. It glows (a bit).");
+});

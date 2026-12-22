@@ -1,0 +1,133 @@
+/* Automagik Stage Design System (self-hosted fonts & verbatim tokens from automagik/apps/landing/theme.css) */
+@font-face {
+  font-family: "DM Sans";
+  font-style: normal;
+  font-weight: 100 1000;
+  font-display: swap;
+  src: url("/assets/brand/dm-sans-latin.woff2") format("woff2");
+}
+@font-face {
+  font-family: Fredoka;
+  font-style: normal;
+  font-weight: 300 700;
+  font-display: swap;
+  size-adjust: 105%;
+  src: url("/assets/brand/fredoka-latin.woff2") format("woff2");
+}
+
+:root {
+  color-scheme: light;
+  /* Automagik canonical tokens (Light / Cream) */
+  --weight-title: 536;
+  --weight-strong: 469;
+  --weight-label: 402;
+  --bt-main: #f6eee2;
+  --bt-sidebar: #fbf6ee;
+  --bt-card: #fffdf9;
+  --bt-ink: #3c3049;
+  --bt-accent: #007087;
+  --st-raised: #fbf6ee;
+  --st-paper: #fffdf9;
+  --st-sunk: #efe5d6;
+  --st-line: rgba(60, 48, 73, 0.13);
+  --st-line-2: rgba(60, 48, 73, 0.24);
+  --st-ok: #047960;
+  --st-bad: #90040a;
+  --st-warn: #945e06;
+  --st-work: #00859d;
+  --st-cyan: #8fdcec;
+  --st-lilac: #e6dcf6;
+  --st-ring: #a73d83;
+  --st-lift: 0 1px 0 rgba(91, 59, 34, 0.06), 0 14px 32px -12px rgba(91, 59, 34, 0.22);
+  --bt-hover: rgba(60, 48, 73, 0.06);
+  --bt-active: rgba(60, 48, 73, 0.10);
+
+  /* Semantic aliases used across Realism-Bench components */
+  --bg: var(--bt-main);
+  --surface: var(--st-paper);
+  --surface-2: var(--st-raised);
+  --border: var(--st-line);
+  --border-hi: var(--st-line-2);
+  --text: var(--bt-ink);
+  --muted: rgba(60, 48, 73, 0.76);
+  --field-line: rgba(60, 48, 73, 0.58);
+  --accent: var(--bt-accent);
+  --accent-dim: rgba(0, 112, 135, 0.12);
+  --cyan: var(--st-work);
+  --cyan-dim: rgba(0, 133, 157, 0.12);
+  --good: var(--st-ok);
+  --good-dim: rgba(4, 121, 96, 0.12);
+  --bad: var(--st-bad);
+  --bad-dim: rgba(144, 4, 10, 0.11);
+  --warn: var(--st-warn);
+  --warn-dim: rgba(148, 94, 6, 0.12);
+  --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --sans: "DM Sans", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --head-font: Fredoka, "DM Sans", ui-sans-serif, system-ui, -apple-system, sans-serif;
+
+  /* The room: the surround of all footage, the same in both themes. Nearly neutral, so that it
+     does not tint the night scenes. */
+  --room: #100f12;
+  --room-2: #201e23;
+  --room-line: rgba(243, 233, 221, 0.2);
+  --room-text: #f3e9dd;
+  --room-muted: #b3aba3;
+  --room-accent: #7fd8ea;
+
+  --size-small: 13px;
+  --size-body: 15.5px;
+  --size-lead: 17px;
+  --size-h3: 18px;
+  --size-h2: 27px;
+  --size-h1: clamp(27px, 3.3vw, 46px);
+  --gutter: clamp(16px, 2.4vw, 36px);
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bt-main: #1e1923;
+  --bt-sidebar: #262029;
+  --bt-card: #2b2431;
+  --bt-ink: #f3e9dd;
+  --bt-accent: #7fd8ea;
+  --st-raised: #262029;
+  --st-paper: #2b2431;
+  --st-sunk: #18141c;
+  --st-line: rgba(243, 233, 221, 0.12);
+  --st-line-2: rgba(243, 233, 221, 0.22);
+  --st-ok: #91f1be;
+  --st-bad: #e8695f;
+  --st-warn: #f4cc7e;
+  --st-work: #3faec2;
+  --st-cyan: #5cbdd1;
+  --st-lilac: #4a3d61;
+  --st-ring: #f2a6dc;
+  --st-lift: 0 1px 0 rgba(0, 0, 0, 0.3), 0 14px 32px -12px rgba(0, 0, 0, 0.55);
+  --bt-hover: rgba(255, 240, 225, 0.07);
+  --bt-active: rgba(255, 240, 225, 0.12);
+
+  --bg: var(--bt-main);
+  --surface: var(--st-paper);
+  --surface-2: var(--st-raised);
+  --border: var(--st-line);
+  --border-hi: var(--st-line-2);
+  --text: var(--bt-ink);
+  --muted: rgba(243, 233, 221, 0.7);
+  --field-line: rgba(243, 233, 221, 0.42);
+  --accent: var(--bt-accent);
+  --accent-dim: rgba(127, 216, 234, 0.14);
+  --cyan: var(--st-work);
+  --cyan-dim: rgba(63, 174, 194, 0.14);
+  --good: var(--st-ok);
+  --good-dim: rgba(145, 241, 190, 0.13);
+  --bad: var(--st-bad);
+  --bad-dim: rgba(232, 105, 95, 0.14);
+  --warn: var(--st-warn);
+  --warn-dim: rgba(244, 204, 126, 0.14);
+}
+
+
+/* Before the script has run, the page follows the system setting. */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme]) { --bt-main: #1e1923; }
+}

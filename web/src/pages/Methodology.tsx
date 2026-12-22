@@ -1,3 +1,4 @@
+import "../styles/earlier.css";
 export function Methodology() {
   return (
     <div>

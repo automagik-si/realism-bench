@@ -1,0 +1,126 @@
+/* Automagik Family Drawer Button — 3 rounded coloured lines at left edge */
+.fam-btn {
+  --fam-violet: #9062be;
+  --fam-pink: #d03f7c;
+  --fam-cyan: #0781a4;
+  display: grid;
+  place-items: center;
+  width: 46px;
+  height: 46px;
+  border-radius: 50%;
+  border: 1px solid transparent;
+  background: transparent;
+  cursor: pointer;
+}
+:root[data-theme="dark"] .fam-btn {
+  --fam-violet: #b586e7;
+  --fam-pink: #ee5496;
+  --fam-cyan: #15bde0;
+}
+.fam-btn:hover, .fam-btn[aria-expanded="true"] {
+  border-color: var(--border);
+  background: var(--bt-hover);
+}
+.fam-lines {
+  display: grid;
+  gap: 4px;
+  width: 20px;
+  height: 17px;
+  pointer-events: none;
+}
+.fam-lines > span {
+  display: block;
+  height: 3px;
+  border-radius: 2px;
+}
+.fam-lines > span:nth-child(1) { background: var(--fam-violet); }
+.fam-lines > span:nth-child(2) { background: var(--fam-pink); }
+.fam-lines > span:nth-child(3) { background: var(--fam-cyan); }
+
+/* Automagik Family Drawer Panel */
+.fam-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  background: rgba(0, 0, 0, 0.35);
+}
+.fam {
+  position: fixed;
+  inset: 0 auto 0 0;
+  z-index: 100;
+  width: min(400px, calc(100vw - 36px));
+  background: var(--bt-main);
+  color: var(--text);
+  border-right: 1px solid var(--border);
+  padding: 20px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  box-shadow: var(--st-lift);
+}
+.fam[hidden], .fam-scrim[hidden] { display: none; }
+.fam-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.fam-lockup img { display: block; height: 30px; width: auto; }
+.fam-lock-cream { display: none; }
+.fam-lock-ink { display: block; }
+:root[data-theme="dark"] .fam-lock-cream { display: block; }
+:root[data-theme="dark"] .fam-lock-ink { display: none; }
+.fam-apps { display: inline-flex; gap: 6px; }
+.fam-chip {
+  display: inline-flex;
+  align-items: center;
+  min-height: 30px;
+  padding: 0 11px;
+  border: 1px solid var(--border-hi);
+  border-radius: 999px;
+  font-size: 13px;
+  color: var(--muted);
+}
+.fam-chip:hover { color: var(--text); background: var(--bt-hover); text-decoration: none; }
+.fam-eyebrow {
+  font-size: 13px;
+  color: var(--muted);
+  margin-top: 4px;
+}
+.fam-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border-top: 1px solid var(--border);
+}
+.fam-list > li { border-bottom: 1px solid var(--border); }
+.fam-item {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 10px;
+  color: var(--text);
+  border-radius: 10px;
+}
+.fam-item:hover { background: var(--bt-hover); text-decoration: none; }
+.fam-item.is-here {
+  background: var(--bt-active);
+  border-left: 3px solid var(--text);
+  border-radius: 0 10px 10px 0;
+}
+.fam-here {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.fam-words { display: flex; flex-direction: column; gap: 2px; }
+.fam-words b { font-family: var(--head-font); font-weight: var(--weight-strong); font-size: 17px; }
+.fam-words span { font-size: 13.5px; color: var(--muted); }
+.fam-word img { display: block; height: 22px; width: auto; }
+.fam-logo img { display: block; height: 20px; width: auto; }
+
