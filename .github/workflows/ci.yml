@@ -21,55 +21,17 @@ env:
   NODE_VERSION: "22"
 
 jobs:
-  go-static:
-    name: go fmt, tidy, vet, build
-    runs-on: ubuntu-26.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: go.mod
-      - name: gofmt
-        run: |
-          unformatted="$(gofmt -l .)"
-          if [[ -n "$unformatted" ]]; then
-            echo "::error::Run gofmt -w on these files:"
-            echo "$unformatted"
-            exit 1
-          fi
-      - run: go mod tidy -diff
-      - run: go vet ./...
-      - run: go build ./...
-
-  shards:
-    name: list test shards
-    runs-on: ubuntu-26.04
-    timeout-minutes: 5
-    outputs:
-      shards: ${{ steps.list.outputs.shards }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - id: list
-        run: |
-          shards="$(scripts/ci-go-test.sh --shards)"
-          echo "shards=$shards" | tee -a "$GITHUB_OUTPUT"
-
-  go-test:
-    name: go test -race (${{ matrix.shard }})
-    needs: shards
+  repeat:
+    name: repeat the sign check (${{ matrix.n }})
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     strategy:
-      fail-fast: false
+      fail-fast: true
       matrix:
-        shard: ${{ fromJSON(needs.shards.outputs.shards) }}
+        n: [1, 2, 3, 4, 5, 6, 7, 8]
     env:
       RENDER_PACKAGES: ffmpeg mesa-vulkan-drivers
+      ZZ_OUT: /var/tmp/hits
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -84,10 +46,8 @@ jobs:
       # from last week's files; scripts/ci-apt.sh replaces the outdated ones.
       - name: Name this week's package cache
         id: week
-        if: matrix.shard == 'internal/eval' || matrix.shard == 'rest'
         run: echo "week=$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: matrix.shard == 'internal/eval' || matrix.shard == 'rest'
         with:
           path: /var/tmp/ci-apt/render/*.deb
           key: apt-ubuntu-26.04-${{ env.RENDER_PACKAGES }}-${{ steps.week.outputs.week }}
@@ -96,115 +56,82 @@ jobs:
       # The internal/cli tests in the "rest" shard render as well.
       # Chrome renders WebGL through Vulkan; with no GPU here, Mesa provides a software Vulkan device.
       - name: Provide Chrome, ffmpeg and software Vulkan
-        if: matrix.shard == 'internal/eval' || matrix.shard == 'rest'
         timeout-minutes: 8
         run: |
           # shellcheck disable=SC2086 # one word per package
           scripts/ci-apt.sh /var/tmp/ci-apt/render $RENDER_PACKAGES
           google-chrome --version
           ffmpeg -version | head -1
-      # Without ffmpeg the web copy test skips itself.
-      - name: Provide ffmpeg
-        if: matrix.shard == 'internal/server'
+      - name: Save the pictures of the sign check when its value is wrong
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -yq --no-install-recommends ffmpeg
-      # The runner tests, and the internal/cli tests in the "rest" shard, start real bubblewrap sandboxes.
-      # The runner image has the package already, so there is nothing to cache.
-      - name: Provide bubblewrap
-        if: matrix.shard == 'internal/runner' || matrix.shard == 'rest'
-        timeout-minutes: 8
+          python3 - <<'EOF'
+          # Saves the pictures of probe E when its value is wrong. Used only by this temporary workflow.
+          f = 'internal/eval/scene_cdp.go'
+          s = open(f).read()
+          def sub(a, b):
+              global s
+              assert s.count(a) == 1, (s.count(a), a)
+              s = s.replace(a, b)
+          sub('''	var failure string
+          	fail := func(format''', '''	var zzRaw [][]byte
+          	var zzLog []string
+          	zzOff, _ := capturePNG(cdp)
+          	var failure string
+          	fail := func(format''')
+          sub('''			if _, err := sceneSeek(cdp, t, controls, pol.SeekRandomTimeout); err != nil {
+          				failed = true''', '''			zzT0 := time.Now()
+          			_, zzErr := sceneSeek(cdp, t, controls, pol.SeekRandomTimeout)
+          			zzT1 := time.Now()
+          			if err := zzErr; err != nil {
+          				failed = true''')
+          sub('''				imgs = append(imgs, img)
+          			}
+          ''', '''				imgs = append(imgs, img)
+          			}
+          			zzRaw = append(zzRaw, raw)
+          			zzLog = append(zzLog, fmt.Sprintf("%s t=%.2f%s seek=%v capture=%v", when, t, with, zzT1.Sub(zzT0), time.Since(zzT1)))
+          ''')
+          sub('''	return failure
+          }
+
+          func captureSeek''', '''	if failure != "" {
+          		var state any
+          		_ = cdp.evalJSONTimeout(`[window.realismBench.info(), window.realismBench.getCamera(), innerWidth, innerHeight, document.querySelector('canvas').width]`, &state, 3*time.Second)
+          		again, _ := capturePNG(cdp)
+          		zzRaw = append(zzRaw, again, zzOff)
+          		dir := filepath.Join(os.Getenv("ZZ_OUT"), fmt.Sprintf("hit-%d", time.Now().UnixNano()))
+          		_ = os.MkdirAll(dir, 0o755)
+          		for i, raw := range zzRaw {
+          			_ = os.WriteFile(filepath.Join(dir, []string{"1-pre-default", "2-pre-on", "3-post-on", "4-post-off", "5-post-off-again", "0-off-rail-before"}[i]+".png"), raw, 0o644)
+          		}
+          		_ = os.WriteFile(filepath.Join(dir, "log.txt"), []byte(fmt.Sprintf("%s\\n%s\\n%v\\n", failure, strings.Join(zzLog, "\\n"), state)), 0o644)
+          	}
+          	return failure
+          }
+
+          func captureSeek''')
+          open(f, 'w').write(s)
+          EOF
+          go test -race -c -o /var/tmp/eval.test ./internal/eval
+      - name: Repeat for at most 15 minutes
         run: |
-          scripts/ci-apt.sh /var/tmp/ci-apt/sandbox bubblewrap
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          bwrap --bind / / --dev /dev --proc /proc true
-      - name: go test -race
-        run: scripts/ci-go-test.sh "${{ matrix.shard }}"
-      - name: Find a name for the log
-        if: always()
-        id: log
-        run: echo "name=go-test-$(basename "${{ matrix.shard }}")" >> "$GITHUB_OUTPUT"
+          mkdir -p "$ZZ_OUT"
+          cd internal/eval
+          n=0
+          while (( SECONDS < 860 )); do
+            n=$((n + 1))
+            if ! /var/tmp/eval.test -test.v -test.run 'TestLiveChromeFrameRatePassWithoutChrome/(good_submission|submission_breaks)' > /var/tmp/last.log 2>&1; then
+              cat /var/tmp/last.log
+              cat "$ZZ_OUT"/*/log.txt || true
+              echo "failed in round $n (two evaluations each)"
+              exit 1
+            fi
+          done
+          echo "no failure in $n rounds (two evaluations each)"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: ${{ steps.log.outputs.name }}
-          path: go-test.json
+          name: hits-${{ matrix.n }}
+          path: /var/tmp/hits
+          if-no-files-found: ignore
           retention-days: 7
-
-  web:
-    name: web test, typecheck, build
-    runs-on: ubuntu-26.04
-    timeout-minutes: 10
-    defaults:
-      run:
-        working-directory: web
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-      - run: npm ci
-      - run: npm test
-      - run: npm run typecheck
-      - run: npm run build
-      # web/dist is committed and embedded in the binary, so it must match its source.
-      - name: Committed web/dist matches a fresh build
-        run: |
-          changes="$(git status --porcelain -- dist)"
-          if [[ -n "$changes" ]]; then
-            echo "::error::web/dist is stale. Run 'npm ci && npm run build' in web/ and commit the result."
-            echo "$changes"
-            exit 1
-          fi
-
-  package:
-    name: npm packaging smoke test
-    runs-on: ubuntu-26.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: go.mod
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-      - run: scripts/build-npm.sh --pack
-      - name: Install the tarballs and run the CLI
-        run: |
-          version="$(node -p "require('./npm/realism-bench/package.json').version")"
-          tarballs="$PWD/dist/npm/tarballs"
-          [[ "$(ls "$tarballs"/*.tgz | wc -l)" -eq 5 ]]
-          repo="$PWD"
-          mkdir "$RUNNER_TEMP/smoke"
-          cd "$RUNNER_TEMP/smoke"
-          echo '{"private": true}' > package.json
-          # Both tarballs are named here, so nothing comes from the published packages.
-          npm install --omit=optional --ignore-scripts --no-audit --no-fund \
-            "$tarballs/realism-bench-linux-x64-$version.tgz" "$tarballs/realism-bench-$version.tgz"
-          reported="$(npx --no-install realism-bench --version)"
-          echo "$reported"
-          [[ "$reported" == "realism-bench $version "* ]]
-          npx --no-install realism-bench list
-          # build-npm.sh leaves tasks/viewer out of the package on purpose.
-          diff <(cd "$repo/tasks" && ls -d -- */task.json | grep -vx viewer/task.json) \
-            <(cd node_modules/realism-bench/tasks && ls -d -- */task.json)
-
-  # The one check to require: it passes only when every job above succeeded.
-  ci:
-    name: ci
-    if: always()
-    needs: [go-static, shards, go-test, web, package]
-    runs-on: ubuntu-26.04
-    timeout-minutes: 5
-    steps:
-      - name: Every job succeeded
-        env:
-          NEEDS: ${{ toJSON(needs) }}
-        run: |
-          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<<"$NEEDS"
-          jq -e 'length > 0 and all(.[]; .result == "success")' <<<"$NEEDS" >/dev/null
