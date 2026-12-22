@@ -2225,8 +2225,7 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 
 	rawAllRuns, unmatchedCorrections, err := s.scoredRuns(scoring, taskFilter)
 	if err != nil {
-		code, msg := publicLoadError(err)
-		writeErr(w, code, msg)
+		writeErr(w, http.StatusInternalServerError, err.Error()) // names no path, see scoredRuns
 		return
 	}
 	visibleAllRuns := s.filterVisibleRuns(rawAllRuns)

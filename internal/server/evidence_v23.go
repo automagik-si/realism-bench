@@ -88,11 +88,15 @@ func loadCorrections(st *runstore.Store) ([]correction, error) {
 }
 
 // scoredRuns lists the runs as version scores them. unmatched names the runs of correction
-// records that the list does not hold.
+// records that the list does not hold. Its errors are fit to publish.
 func (s *Server) scoredRuns(version, taskFilter string) (runs []runstore.RunBundle, unmatched []string, err error) {
 	runs, err = s.opts.Store.List(taskFilter)
-	if err != nil || version != scoringVersionV23 {
-		return runs, nil, err
+	if err != nil {
+		_, msg := publicLoadError(err)
+		return nil, nil, errors.New(msg)
+	}
+	if version != scoringVersionV23 {
+		return runs, nil, nil
 	}
 	corrections, err := loadCorrections(s.opts.Store)
 	if err != nil {
