@@ -51,8 +51,8 @@ go build -o bin/realism-bench ./cmd/realism-bench
 
 - **Suite `v1.0` (Standard):** Human Visual Quality (`3,000`) + "Fooled Me" Bonus (`3,000`) + Conformance Gate (`2,500`) + Real-Time Smoothness (`1,500`).
 - **Suite `v2.0` (Parallel Swarm):** Preserves the exact same locked camera rails and conformance gates. Under scoring v2.2, each scene earns Conformance Gate (`1,600`) + Rendering (`400`) + Visual Craft (`6,200`) + Human Reality Test (`400`) + Delivery Speed (`600`) + Cost Efficiency (`800`); a scene that fails the gate scores zero. Parallel subagent orchestration is recorded as telemetry and earns no points. Full contract: [`docs/rfc-v2.2-outcome-first-scoring.md`](docs/rfc-v2.2-outcome-first-scoring.md).
-  - **Who judges:** an independent AI judge scores Visual Craft, and verified human ratings blend in when they exist. Only verified votes count. Verified voting is not switched on yet, so votes currently do not move the ranking.
-  - **Provisional:** runs were judged by different AI judges, so current scores are provisional.
+  - **Who judges:** an independent AI judge scores Visual Craft, and verified human ratings blend in when they exist. Only verified human ratings count toward the score. Side-by-side picks feed a separate Arena rating with no weight in the score.
+  - **On realism.automagik.si today:** verified voting is not switched on yet, so human ratings do not change scores. Scores are provisional because runs were judged by different AI judges.
 
 ---
 

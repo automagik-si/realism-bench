@@ -31,7 +31,7 @@ export function Methodology() {
           <ul>
             <li><strong>Visual Craft (up to 6,200 pts):</strong> an independent AI judge scores lighting, materials, physics, and artifacts. Verified human ratings blend in when they exist.</li>
             <li><strong>Conformance Gate (1,600 pts):</strong> verified 3D geometry, determinism, causality, and zero external assets. A scene that fails scores zero on everything.</li>
-            <li><strong>Cost Efficiency (up to 800 pts):</strong> the less a scene costs in API spend or electricity, the more points it earns.</li>
+            <li><strong>Cost Efficiency (up to 800 pts):</strong> full points at $0.0001 or less per scene in API spend or electricity, falling to zero at $10. Unverified cost earns nothing.</li>
             <li><strong>Delivery Speed (up to 600 pts):</strong> full points at 3 minutes or less per scene, falling to zero at 2 hours.</li>
             <li><strong>Smooth Playback (up to 400 pts):</strong> browser frame rate on a hardware GPU (up to 60 fps), plus a real-time bonus.</li>
             <li><strong>Human Reality Test (up to 400 pts):</strong> earned when verified human raters think an AI video is real camera footage.</li>
