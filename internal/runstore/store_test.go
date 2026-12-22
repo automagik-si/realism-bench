@@ -1713,3 +1713,116 @@ func TestSanitizeOrchestrationSourceAndSuiteID(t *testing.T) {
 		t.Fatalf("SanitizeOrchestrationForPublic not idempotent: %+v vs %+v", san, again)
 	}
 }
+
+func TestSanitizeMetaForPublicWhatReallyRan(t *testing.T) {
+	stored := RunMeta{Model: "local/m", IsLocal: true, ModelAliases: []string{UnknownModel}, Sandbox: "/srv/private/bin/bwrap", Usage: &UsageInfo{
+		TotalTokens: 10, ModelsServed: map[string]int64{"/srv/private/w/m": 1, "/mnt/private/w/m": 2, UnknownModel: 3, "/srv/private/w/x": 4}}}
+	pub := SanitizeMetaForPublic(stored)
+	if want := map[string]int64{"local/m": 3, UnknownModel: 3, HiddenModel: 4}; !reflect.DeepEqual(pub.Usage.ModelsServed, want) || pub.Sandbox != "" {
+		t.Errorf("public: %v, sandbox %q", pub.Usage.ModelsServed, pub.Sandbox)
+	}
+	if again := SanitizeMetaForPublic(pub); !reflect.DeepEqual(again, pub) {
+		t.Errorf("a second pass changed %+v to %+v", pub, again)
+	}
+	if len(stored.Usage.ModelsServed) != 4 {
+		t.Errorf("the stored names were changed: %v", stored.Usage.ModelsServed)
+	}
+	for _, s := range []string{"bwrap", "none"} {
+		if got := SanitizeMetaForPublic(RunMeta{Sandbox: s}).Sandbox; got != s {
+			t.Errorf("sandbox %q became %q", s, got)
+		}
+	}
+}
+
+func TestPublicServedName(t *testing.T) {
+	for name, want := range map[string][2]string{ // on a remote and on a local run
+		"claude-opus-5-6[1m]":                  {"claude-opus-5-6[1m]", "claude-opus-5-6[1m]"},
+		"side-model@2026-01-01":                {HiddenModel, HiddenModel},
+		"qwen4@20260101":                       {HiddenModel, HiddenModel},
+		"Qwen/Qwen4-35B@4e5f06d72b5a":          {HiddenModel, HiddenModel},
+		"claude-opus-5-6@main":                 {"hidden-anthropic", "hidden-anthropic"},
+		"qwen4.Q4_K_M.gguf":                    {"qwen4.Q4_K_M.gguf", "qwen4.Q4_K_M.gguf"},
+		"Llama-3.1-8B-v0.3.1":                  {"Llama-3.1-8B-v0.3.1", "Llama-3.1-8B-v0.3.1"},
+		"us.anthropic.claude-opus-5-6-v1:0":    {"us.anthropic.claude-opus-5-6-v1:0", "us.anthropic.claude-opus-5-6-v1:0"},
+		"side.model":                           {HiddenModel, HiddenModel},
+		"box.alice.example":                    {HiddenModel, HiddenModel},
+		"alice:secret":                         {HiddenModel, HiddenModel},
+		"alice@10.0.0.5":                       {HiddenModel, HiddenModel},
+		"/srv/alice/gemma-4":                   {"hidden-google", "hidden-google"},
+		"anthropic.claude-opus-5-6-v1:0":       {"anthropic.claude-opus-5-6-v1:0", "anthropic.claude-opus-5-6-v1:0"},
+		"Qwen/Qwen4-35B-A3B":                   {"Qwen/Qwen4-35B-A3B", "Qwen/Qwen4-35B-A3B"},
+		"openrouter/anthropic/claude-opus-5-6": {"openrouter/anthropic/claude-opus-5-6", "openrouter/anthropic/claude-opus-5-6"},
+		"hf/TheOrg/Some-7B":                    {"hf/TheOrg/Some-7B", "hf/TheOrg/Some-7B"},
+		"my-host/Qwen/Qwen4-35B":               {"Qwen/Qwen4-35B", "Qwen/Qwen4-35B"},
+		"my-host/qwen4":                        {"my-host/qwen4", "local/qwen4"},
+		"local/alice/qwen4":                    {HiddenModel, HiddenModel},
+		"/home/alice/w/claude-opus-5-6":        {"local/claude-opus-5-6", "local/claude-opus-5-6"},
+		"/home/alice/anthropic/custom":         {"hidden-anthropic", "hidden-anthropic"},
+		`C:\Users\alice\qwen4.gguf`:            {HiddenModel, HiddenModel},
+		"http://10.0.0.5:8000/v1/qwen4":        {"local/qwen4", "local/qwen4"},
+		"gpt-oss:20b":                          {"gpt-oss:20b", "gpt-oss:20b"},
+		HiddenModel:                            {HiddenModel, HiddenModel},
+		UnknownModel:                           {UnknownModel, UnknownModel},
+	} {
+		for i, local := range []bool{false, true} {
+			got := publicServedName(name, local)
+			if got != want[i] || publicServedName(got, local) != got {
+				t.Errorf("%s, local=%v: %s, then %s, want %s", name, local, got, publicServedName(got, local), want[i])
+			}
+		}
+	}
+}
+
+func TestSettleModelsServed(t *testing.T) {
+	for _, tc := range []struct {
+		total        int64
+		served, want map[string]int64
+	}{
+		{5, nil, nil},
+		{5, map[string]int64{"a": 5}, map[string]int64{"a": 5}},
+		{5, map[string]int64{"a": 2, UnknownModel: 1}, map[string]int64{"a": 2, UnknownModel: 3}},
+		{5, map[string]int64{"a": 6}, nil},
+	} {
+		u := UsageInfo{TotalTokens: tc.total, ModelsServed: tc.served}
+		u.SettleModelsServed()
+		if err := u.CheckModelsServed(); err != nil || !reflect.DeepEqual(u.ModelsServed, tc.want) {
+			t.Errorf("%d: %v, want %v (%v)", tc.total, u.ModelsServed, tc.want, err)
+		}
+	}
+}
+
+func TestHiddenNamesAreNoModels(t *testing.T) {
+	for name, want := range map[string]bool{"hidden-name": true, "HIDDEN-ANTHROPIC": true, "local/hidden-google[1m]": true, "hidden-gem-7b": false} {
+		if got := IsPlaceholderModel(name); got != want {
+			t.Errorf("%s: placeholder = %v, want %v", name, got, want)
+		}
+	}
+}
+
+func TestComparableModel(t *testing.T) {
+	for name, want := range map[string][2]string{ // what the name says, and what it says without the precision
+		"claude-opus-5-6@20260101[1m]":                {"claude-opus-5-6", "claude-opus-5-6"},
+		"us.anthropic.claude-opus-5.6-v1:0[1m]":       {"claude-opus-5-6", "claude-opus-5-6"},
+		"anthropic.claude-opus-5-6-20260101-v1:0":     {"claude-opus-5-6", "claude-opus-5-6"},
+		"global.anthropic.claude-opus-5-6-v1":         {"claude-opus-5-6", "claude-opus-5-6"},
+		"us-gov.meta.llama4-maverick-17b-v1:0:200k":   {"llama4-maverick-17b", "llama4-maverick-17b"},
+		"qwen.qwen3.8-27b-v1:0":                       {"qwen3-8-27b", "qwen3-8-27b"},
+		"Qwen3.8-27B":                                 {"qwen3-8-27b", "qwen3-8-27b"},
+		"NexaAI/Octopus-v2":                           {"octopus-v2", "octopus-v2"},
+		"ex@mple/side-model@20260101":                 {"side-model", "side-model"},
+		"example/side-model@refs/pr/1":                {"side-model", "side-model"},
+		"qwen4:latest":                                {"qwen4", "qwen4"},
+		"qwen4:235b":                                  {"qwen4:235b", "qwen4:235b"},
+		"qwen4:35b-q4_K_M":                            {"qwen4:35b-q4_k_m", "qwen4:35b"},
+		"qwen4:instruct":                              {"qwen4:instruct", "qwen4:instruct"},
+		"hf.co/x/Qwen4-GGUF:Q4_K_M":                   {"qwen4-gguf:q4_k_m", "qwen4"},
+		`C:\\w\\Qwen4.UD-Q4_K_XL-00001-of-00002.gguf`: {"qwen4-ud-q4_k_xl", "qwen4"},
+		"mistral.Q4_K_M.gguf":                         {"mistral-q4_k_m", "mistral"},
+		"Qwen/Qwen4-FP8":                              {"qwen4-fp8", "qwen4-fp8"}, // published as a model of its own
+		"-high":                                       {"", ""},
+	} {
+		if key, weights := comparableModel(name); key != want[0] || weights != want[1] {
+			t.Errorf("%s: %q and %q, want %q", name, key, weights, want)
+		}
+	}
+}

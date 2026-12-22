@@ -2,11 +2,11 @@
   "id": "season-1",
   "opens_at": null,
   "panel": {
-    "id": "panel-1",
+    "id": "panel-2",
     "seats": [
-      {"judge": "gemini-4-neon", "family": "google", "effort": "medium", "correction": 0},
-      {"judge": "gpt-6.3-astra", "family": "openai", "effort": "medium", "correction": 0},
-      {"judge": "claude-opus-5-6", "family": "anthropic", "effort": "medium", "correction": 0}
+      {"judge": "gemini-4-neon", "family": "google", "effort": "medium", "correction": -0.9},
+      {"judge": "gpt-6.3-astra", "family": "openai", "effort": "medium", "correction": -2.5},
+      {"judge": "claude-opus-5-6", "family": "anthropic", "effort": "medium", "correction": 3.4}
     ]
   }
 }

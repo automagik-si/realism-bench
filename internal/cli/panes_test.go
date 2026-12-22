@@ -5565,3 +5565,12 @@ func TestBuildPaneJobsPropagatesWorkerAndVerifierModels(t *testing.T) {
 		}
 	}
 }
+
+// Tokens from a shared counter replace a family of a child whose log named its models.
+func TestCounterTokensKeepModelsServedConsistent(t *testing.T) {
+	meta := &runstore.RunMeta{Usage: &runstore.UsageInfo{InputTokens: 100, TotalTokens: 100, ModelsServed: map[string]int64{"qwen4": 100}}}
+	applyFallbackCounterFamilyTokens(meta, &paneResultSummary{}, true, 40, true, false)
+	if err := meta.Usage.CheckModelsServed(); err != nil || meta.Usage.TotalTokens != 140 || meta.Usage.ModelsServed[runstore.UnknownModel] != 40 {
+		t.Errorf("%+v: %v", meta.Usage, err)
+	}
+}

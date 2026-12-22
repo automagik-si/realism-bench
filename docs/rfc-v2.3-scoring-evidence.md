@@ -1,6 +1,6 @@
 # RFC v2.3: Better Evidence for Suite 2.0 Scoring
 
-- **Status:** Design approved. v2.2 stays the default until the owner approves the switch. Still to be set, both as data: the judge corrections (section 3.3) and the opening time of Season 1 (section 3.4).
+- **Status:** Design approved. v2.2 stays the default until the owner approves the switch. Still to be set, as data: the opening time of Season 1 (section 3.4).
 - **Scope:** Suite 2.0 only. Suite 1.0 and v2.2 results do not change.
 - **Base:** [`rfc-v2.2-outcome-first-scoring.md`](rfc-v2.2-outcome-first-scoring.md). Everything not mentioned here works as in v2.2.
 
@@ -14,7 +14,7 @@ The six axes, their points and their formulas stay as in v2.2. v2.3 changes the 
 | Energy | Any stored reading counts | Readings from a sensor that cannot be the right one are "not measured" |
 | Token costs | As stored | Corrected by a dated record; the original stays readable |
 | Failed runs | Not published | Published as records without media; rows show passed/attempted |
-| What ran | Not recorded | `models_served` and `sandbox` in the run metadata |
+| What ran | Not recorded | `usage.models_served` and `sandbox` in the run metadata |
 
 v2.3 is computed when it is read, like v2.2. It first builds a corrected copy of each run in memory, then applies the v2.2 formulas to that copy. Stored bundles are never edited.
 
@@ -24,7 +24,7 @@ v2.3 is computed when it is read, like v2.2. It first builds a corrected copy of
 - The default is one constant in the server. Changing it is the switch.
 - The public server (`serve`) refuses a version newer than the default, so a deployment cannot reveal v2.3 scores early. The local server (`view`) accepts both. After the switch, v2.2 stays selectable everywhere.
 - `realism-bench list --compare [--json]` prints both leaderboards side by side from the local store. It only reads. `REALISM_BENCH_HOME` selects another store.
-- **v2.2 stays reproducible.** It does not read any of the new files or fields, and it ignores failure records. A test compares its full response, over fixtures that contain all of them, with the response recorded before v2.3 existed.
+- **v2.2 stays reproducible.** Its scores do not use any of the new files or fields, and it ignores failure records. A test compares its full answers, over a store with panel reports, corrections and failure records, with the answers recorded before v2.3 existed. Runs made with a newer client carry `usage.models_served` and `sandbox` in their `meta`, and `/api/v1/runs` and the run pages show these two fields of a Suite 2.0 run in every version. The v2.2 leaderboard does not change with them.
 
 ## 3. Judges
 
@@ -62,7 +62,7 @@ A report counts when all of these hold:
 3. Its judge has a seat on the panel. Reasoning-effort suffixes are ignored: `gemini-4-neon-medium` is `gemini-4-neon`.
 4. The judge's model family did not produce the run.
 
-Families are Google (`gemini`, `gemma`), OpenAI (`gpt`, `codex`, OpenAI's `o` series) and Anthropic (`claude`). A run belongs to every family found in its model, recipe model, weights repository, aliases, orchestration roles and `models_served`. The harness does not count: Qwen inside Claude Code is not a Claude model.
+Families are Google (`gemini`, `gemma`), OpenAI (`gpt`, `codex`) and Anthropic (`claude`), wherever these stand in a name. As whole words, `google`, `openai`, OpenAI's `o` series (`o3`, `o4-mini`, `o3mini`), `anthropic`, `sonnet`, `opus`, `haiku` and `fable` count too, so `octopus` is no Opus. `flash` and `pro` count only behind `google/`, because open models use these words. A run belongs to every family found in its model, producing route, recipe model, weights repository, aliases, orchestration roles and `usage.models_served`. The harness does not count: Qwen inside Claude Code is not a Claude model.
 
 Reports that do not count are still returned, each with its reason.
 
@@ -72,15 +72,25 @@ The panel is data, not code. It is part of the season record (section 3.4) and h
 
 | Seat | Family | Effort used | Correction |
 | --- | --- | --- | --- |
-| `gemini-4-neon` | Google | medium | 0 until measured |
-| `gpt-6.3-astra` | OpenAI | medium, standard service tier | 0 until measured |
-| `claude-opus-5-6` | Anthropic | medium | 0 until measured |
+| `gemini-4-neon` | Google | medium | -0.9 |
+| `gpt-6.3-astra` | OpenAI | medium, standard service tier | -2.5 |
+| `claude-opus-5-6` | Anthropic | medium | +3.4 |
 
 The **expected judges** of a run are the seats whose family did not produce it. The run's judge score is the mean of `raw score + correction` over the expected judges, clamped to 0-100. Visual Craft uses it divided by 100. A Google, OpenAI or Anthropic model is therefore judged by the other two seats, and any other model by all three. A panel with two seats, or other corrections, needs only a change to the data. Every leaderboard and every score names the panel's `id`. The effort is part of the record; the server does not check it against a report.
 
-**Why corrections.** Judges use the scale differently. On the same 20 runs, Claude Opus 5.6 at medium effort scored 4.4 points below the mean of the other two (95% interval 3.1 to 5.7), with almost the same slope (0.98) and nearly the same order (rank correlation 0.95 and 0.93). Because each model skips its own family's judge, a plain mean would favour the family whose judge is strictest. One constant per seat removes that.
+**Why corrections.** Judges use the scale differently. In a first test on 20 runs, Claude Opus 5.6 at medium effort scored 4.4 points below the mean of the other two (95% interval 3.1 to 5.7), with almost the same slope (0.98) and nearly the same order (rank correlation 0.95 and 0.93). Because each model skips its own family's judge, a plain mean would favour the family whose judge is strictest. One constant per seat removes that.
 
-**Where they come from.** The constants are measured on a fixed set of reference runs, made by models that no judge is related to: open-weight models, without Gemma. Every seat scores all of them. Until the full panel has been run, all corrections are 0 and v2.3 scores are drafts.
+**Where they come from.** The constants are measured on a fixed set of reference runs, made by models that no judge is related to: open-weight models, without Gemma. Every seat scores all of them. The constant of a judge is the mean of all three judges minus that judge's own mean, so the constants add up to 0.
+
+For `panel-2`, every seat outside a run's own family judged all 165 published Suite 2.0 runs blind at medium effort: 467 verdicts. The 137 reference runs among them give:
+
+| Seat | Correction | 95% interval |
+| --- | --- | --- |
+| `gemini-4-neon` | -0.9 | -1.4 to -0.4 |
+| `gpt-6.3-astra` | -2.5 | -2.9 to -2.0 |
+| `claude-opus-5-6` | +3.4 | +3.0 to +3.8 |
+
+**Known limit: strong runs.** One constant fits best where most reference runs lie, between 25 and 40 points. On the few runs above 60, two seats are still stricter than `gemini-4-neon` after the correction: `claude-opus-5-6` by 6.0 points (6 runs) and `gpt-6.3-astra` by 5.2 points (7 runs). This matters because the seats differ by family. A Google model is never judged by `gemini-4-neon`, an OpenAI model is judged by it and `claude-opus-5-6`, and an Anthropic model by it and `gpt-6.3-astra`. Strong OpenAI and Anthropic models are therefore affected about equally, and a strong Google model gets only the two stricter seats. A better correction needs more strong runs from models that no judge is related to.
 
 **If an expected report is missing, the run has no valid judgement.** It is never averaged over the reports that happen to exist. As with a missing judge in v2.2, craft gets `j = 0`, `score_high` shows the ceiling, the row is `provisional` and it has no rank. `judge_status` is `partial` when some expected reports exist and `pending` when none do. It is `error`, on the run and on its leaderboard row, when the stored reports cannot be read, because the run may have been judged.
 
@@ -91,11 +101,11 @@ All rows judged by the same panel are comparable, so different judges on differe
 Frontier models change quickly, and a score should not move because a judge was replaced. So the panel is locked for a season. The season is one data record:
 
 ```json
-{"id": "season-1", "opens_at": null, "panel": {"id": "panel-1", "seats": []}}
+{"id": "season-1", "opens_at": null, "panel": {"id": "panel-2", "seats": []}}
 ```
 
 - `opens_at` is the opening time. It is unset for now; the owner sets it at the switch. It matters only for failed runs (section 6).
-- Changing a seat or a correction means a new panel `id`, and every run is rescored by the new panel. The old season's board stays archived and is not compared with the new one.
+- Changing a seat or a correction means a new panel `id`, and every run is rescored by the new panel. `panel-1` had the same seats with corrections of 0 and was never the default; `panel-2` has the measured ones. The old season's board stays archived and is not compared with the new one.
 - A new judge must first pass an **entry test**: it scores the reference runs, and its order, slope and spread are compared with the seated judges before it gets a seat and a correction.
 
 ## 4. Energy
@@ -130,7 +140,7 @@ Known limit: an `nvidia-smi` reading made before the sensor rules, on a client w
  "usage": {"input_tokens": 1, "cached_input_tokens": 2, "output_tokens": 3, "total_tokens": 6, "cost_usd": 0.01, "cost_source": "pricing_table"}}
 ```
 
-- `run_id`, `date`, `source` and `reason` are required, and at least one correction: `usage` (replaces the whole stored block, cost included), `energy: "not_measured"`, or `failure` (section 6).
+- `run_id`, `date`, `source` and `reason` are required, and at least one correction: `usage` (replaces the whole stored block, cost included, but keeps the stored `models_served` when it has none itself), `energy: "not_measured"`, or `failure` (section 6).
 - `run_id` is the stored or the public ID.
 - **One record per field of a run.** Two records that correct the same field of the same run are an error that names both lines, also when they use different IDs. To change a correction, edit its line; git or a copy of the file keeps the history.
 - **An invalid file is an error on every v2.3 answer,** with status 500 and the line number: a silently missing correction would look like a correct score. Unknown and repeated keys are invalid at every level, and so are blank texts. A positive `cost_usd` and its `cost_source` need each other, and `cost_source` and `cost_coverage` must be values that v2.2 knows.
@@ -160,7 +170,7 @@ A failure is published as a record: `failure` in the run metadata, with a `categ
 - A row shows `attempts_passed` and `attempts` over all runs of that exact setup, plus `infrastructure_failures` and `unclassified_failures`. `attempts` does not include infrastructure failures. The counts follow the task and tier filters of the board.
 - The rules also hold for a failed run in the operator's own store. It is `unclassified` until a correction record classifies it. A scene that has only failed there stays visible on the local board, with 0 points.
 - A run in the runs folder that a public server does not show, because it failed or was never evaluated, keeps the v2.2 rule: it pins its scene, before and after the opening, and no attempt count or reason of this section includes it.
-- **Two setups never share a row.** v2.2 joins the names of a setup with ` / `, so names that hold that separator can make two setups read the same. The same goes for an effort with a `:` and a GPU name with an `@`. For those, the v2.3 `system_key` also spells out the fields. Every other `system_key` is the v2.2 one.
+- **Two setups never share a row.** v2.2 joins the names of a setup with ` / `, so names that hold that separator can make two setups read the same. The same goes for an effort with a `:` and a GPU name with an `@`. For those, the v2.3 `system_key` also spells out the fields. Every other `system_key` is the v2.2 one. The choice of blind clips changes to this rule together with the default version.
 - **A failure must be submitted with its recipe,** so that its setup is the same as the row's. Without one, the failure of a local model is shown, but it cannot pin a scene. A recipe without an `id` is no recipe. A model behind an API has no recipe, so its setup is exact without one.
 
 ### 6.1 Which failures pin a scene
@@ -195,20 +205,33 @@ A local store can be classified without publishing or editing anything, through 
 
 The runner fills two optional fields in `meta.json`:
 
-- `models_served`: tokens per model name, read from the same session logs as the token totals. It is absent when the logs do not name the model.
+- `usage.models_served`: tokens per model name, subagents included. The local file has the names exactly as the session logs do. It adds up to `total_tokens`. Tokens without a name in the log are counted under `unknown`. It is absent when no session log was read.
 - `sandbox`: `"bwrap"` or `"none"`. Absent for older runs. It is shown, not scored.
 
-A run is **mixed** when another model served any of its tokens. Names are compared after removing the provider path, letter case, a `[1m]` suffix, a date (`-20260101`, `-2026-01-01`), `-latest`, effort suffixes and the `-tiered` marker that one harness adds. `.` and `-` are treated alike. Then:
+**The server refuses a `models_served` that does not add up,** with a `400` at upload and as an invalid line in `corrections.jsonl`. Every entry needs a name and a positive number of tokens, and the sum must be `total_tokens`. The server does not fill in missing tokens; the client lists them under `unknown`. A `usage` correction without `models_served` keeps the stored entries with their old counts, so that a new total cannot hide a model.
 
-1. Names that match the run's own model, recipe model, weights repository, route or aliases are the run's model.
-2. Two or more different models: mixed.
-3. One model, not the run's: mixed if both names belong to a known vendor family of section 3.2. Otherwise it is not mixed, because local servers often answer under a route name that says nothing about the weights.
+**First: is it the run's own model?** This is decided on the name as the log has it, before any cleaning, at upload, for stored runs and for corrections. The rule has this order and fails closed:
 
-A row with a mixed run is labelled `mixed_models`, has no rank and cannot win a category. A run without `models_served` is unknown and ranks as before.
+1. A hidden name (below) is never the run's own. If the run's model is itself hidden or a placeholder, no name is.
+2. A name of a vendor of section 3.2 other than the vendor of the run's public model is never its own. No route, alias or recipe changes that. This includes `openai/<model>` from a local server of another model.
+3. Of the rest, the run's own names are its public model and the names it declares: producing route, aliases, recipe model and weights repository. A local server that answers as `vllm/main` needs that name as the run's route.
+
+Both sides are compared without what does not make another model: the path and the provider, also in Bedrock's form (`us.anthropic.…-v1:0`), a revision (`@…`), letter case, `[1m]`, a date (`-20260101`, `-2026-01-01`), `-latest`, `-fast`, effort suffixes, the `-tiered` marker that one harness adds, `:latest`, the routes of OpenRouter (`:free`, `:nitro`, `:floor`, `:online`) and the ending of a weights file. `.` and `-` are treated alike. A precision in an Ollama tag or a file name (`:fp16`, `.Q4_K_M.gguf`) is the same model as the name without it. Any other tag is part of the name: `:35b` is not `:235b`.
+
+**Then: what do we show?** The run's own model has only its public name, and the tokens of all its spellings are added up under it. Of other names, one is shown only when all of it reads as a model name. Anything else becomes a hidden name, for example a name with a login, a query, a file path, or a dot that belongs to no version, weights file or Claude model of Bedrock. No tokens are lost. There are four hidden names: `hidden-anthropic`, `hidden-google` and `hidden-openai` when the name tells one vendor, and `hidden-name` for everything else, including names that only look like these four.
+
+**A run is mixed when any name that is not its own served any of its tokens, even one.** Local runs, names nobody knows and a share of 100% are no exception. `unknown` is not a name. It holds the tokens for which the log gives none, and does not make a run mixed.
+
+**What this cannot do.** Declared and served names both come from the uploader, so a Qwen run can declare `deepseek-v4`, or a Claude run another Claude model, and stay ranked; those tokens then show under the run's own model, and only the declared route or recipe tells. It also cannot see a model that the log does not name or that an upload leaves out. In a mixed run, a login or host name that nothing marks as one, such as `alice-box/qwen4` or `alice:free`, reads as a model name and is shown.
+
+**When the vendor of a hidden name is unknown,** any vendor could have served the run, so no judge on the panel counts. The run has no valid judgement: the judge's part of Visual Craft is 0, `score_high` shows the ceiling and `judge_status` stays `pending` (section 3.3). The row has no rank anyway, because the run is mixed.
+
+A row with a mixed run is labelled `mixed_models`, keeps its score, has no rank and cannot win a category. The scene and the run page carry the same label. A run without `models_served` is unknown and ranks as before.
 
 ## 8. Order of work
 
 1. This document, the season record with its judge panel, version selection and `list --compare`.
 2. Corrections and energy.
-3. Failure records, their pinning rule, `received_at`, `models_served` and `sandbox`.
-4. The website. It treats any version other than v2.2 as the old Suite 1.0 layout, so it must be updated before the default changes.
+3. Failure records, their pinning rule and `received_at`.
+4. `models_served`, the mixed label and `sandbox`.
+5. The website. It treats any version other than v2.2 as the old Suite 1.0 layout, so it must be updated before the default changes.

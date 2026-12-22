@@ -10,7 +10,6 @@ import (
 	"math"
 	"net/http"
 	"net/url"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -100,7 +99,7 @@ func parseSeason(raw []byte) (season, error) {
 	}
 	seated := map[string]bool{}
 	for _, seat := range sn.Panel.Seats {
-		if runstore.IsPlaceholderModel(seat.Judge) || !modelFamilies(seat.Judge)[seat.Family] || seated[seat.Family] {
+		if runstore.IsPlaceholderModel(seat.Judge) || !runstore.ModelFamilies(seat.Judge)[seat.Family] || seated[seat.Family] {
 			return season{}, fmt.Errorf("season record: seat %q needs a concrete model of its own family, one seat per family", seat.Judge)
 		}
 		seated[seat.Family] = true
@@ -108,38 +107,15 @@ func parseSeason(raw []byte) (season, error) {
 	return sn, nil
 }
 
-var openAISeries = regexp.MustCompile(`(^|[^a-z0-9])o[1-9][0-9]?($|[^a-z0-9])`)
-
-// modelFamilies returns the judge providers whose models a name mentions.
-func modelFamilies(names ...string) map[string]bool {
-	out := map[string]bool{}
-	for _, name := range names {
-		name = strings.ToLower(name)
-		for word, family := range map[string]string{
-			"gemini": "google", "gemma": "google", "gpt": "openai", "codex": "openai", "claude": "anthropic",
-		} {
-			if strings.Contains(name, word) {
-				out[family] = true
-			}
-		}
-		if openAISeries.MatchString(name) {
-			out["openai"] = true
-		}
-	}
-	return out
-}
-
 // runFamilies returns every family that had a part in the run. The harness does not count:
 // Qwen inside Claude Code is not a Claude model.
 func runFamilies(meta runstore.RunMeta) map[string]bool {
-	names := append([]string{meta.Model, meta.ProducingRoute}, meta.ModelAliases...)
-	if meta.Recipe != nil {
-		names = append(names, meta.Recipe.Model, meta.Recipe.WeightsRepo)
-	}
+	meta = runstore.SanitizeMetaForPublic(meta) // the same before and after the upload
+	names := append(meta.DeclaredModels(), servedModels(meta)...)
 	if o := meta.Orchestration; o != nil {
 		names = append(names, o.OrchestratorModel, o.WorkerModel, o.VerifierModel)
 	}
-	return modelFamilies(names...)
+	return runstore.ModelFamilies(names...)
 }
 
 // judgeKey identifies a judge without its provider path and effort suffix.
@@ -160,9 +136,13 @@ type panelReport struct {
 	Overall      float64   `json:"overall"`
 	Correction   float64   `json:"correction"`
 	Summary      string    `json:"summary"`
-	Blind        bool      `json:"blind"`
-	Counted      bool      `json:"counted"`
-	Reason       string    `json:"reason,omitempty"` // why it does not count
+	// The judge's notes, with the names and shapes of the v2.2 "judge" block.
+	Strengths []string                  `json:"strengths,omitempty"`
+	Issues    []string                  `json:"issues,omitempty"`
+	Criteria  []runstore.CriterionScore `json:"criteria"`
+	Blind     bool                      `json:"blind"`
+	Counted   bool                      `json:"counted"`
+	Reason    string                    `json:"reason,omitempty"` // why it does not count
 }
 
 // judgeVerdict is what Visual Craft needs to know about the judging of one run.
@@ -196,6 +176,7 @@ func (p judgePanel) judge(b *runstore.RunBundle) judgeVerdict {
 		rep := panelReport{
 			RunID: runstore.PublicRunID(b.Meta), JudgeHarness: jr.JudgeHarness, JudgeModel: jr.JudgeModel, JudgeEffort: jr.JudgeEffort,
 			JudgedAt: jr.JudgedAt, Overall: jr.Overall, Correction: seat.Correction, Summary: jr.Summary, Blind: jr.Blind,
+			Strengths: jr.Strengths, Issues: jr.Issues, Criteria: jr.Criteria,
 		}
 		switch {
 		case !seated:

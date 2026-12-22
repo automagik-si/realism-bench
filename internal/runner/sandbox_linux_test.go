@@ -84,6 +84,13 @@ func (h sandboxHost) run(t *testing.T, req RunRequest) runstore.RunBundle {
 	if left, _ := filepath.Glob(filepath.Join(h.store.Root, ".sandbox", "*")); len(left) > 0 {
 		t.Errorf("private sandbox directories left behind: %v", left)
 	}
+	want := "bwrap"
+	if req.Sandbox == "off" {
+		want = "none"
+	}
+	if bundle.Meta.Sandbox != want {
+		t.Errorf("meta.json says sandbox %q, want %q", bundle.Meta.Sandbox, want)
+	}
 	return bundle
 }
 
