@@ -10,7 +10,6 @@ import (
 	"math"
 	"net/http"
 	"net/url"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -100,33 +99,12 @@ func parseSeason(raw []byte) (season, error) {
 	}
 	seated := map[string]bool{}
 	for _, seat := range sn.Panel.Seats {
-		if runstore.IsPlaceholderModel(seat.Judge) || !modelFamilies(seat.Judge)[seat.Family] || seated[seat.Family] {
+		if runstore.IsPlaceholderModel(seat.Judge) || !runstore.ModelFamilies(seat.Judge)[seat.Family] || seated[seat.Family] {
 			return season{}, fmt.Errorf("season record: seat %q needs a concrete model of its own family, one seat per family", seat.Judge)
 		}
 		seated[seat.Family] = true
 	}
 	return sn, nil
-}
-
-var openAISeries = regexp.MustCompile(`(^|[^a-z0-9])o[1-9][0-9]?($|[^a-z0-9])`)
-
-// modelFamilies returns the judge providers whose models a name mentions.
-func modelFamilies(names ...string) map[string]bool {
-	out := map[string]bool{}
-	for _, name := range names {
-		name = strings.ToLower(name)
-		for word, family := range map[string]string{
-			"gemini": "google", "gemma": "google", "gpt": "openai", "codex": "openai", "claude": "anthropic",
-		} {
-			if strings.Contains(name, word) {
-				out[family] = true
-			}
-		}
-		if openAISeries.MatchString(name) {
-			out["openai"] = true
-		}
-	}
-	return out
 }
 
 // runFamilies returns every family that had a part in the run. The harness does not count:
@@ -136,7 +114,7 @@ func runFamilies(meta runstore.RunMeta) map[string]bool {
 	if o := meta.Orchestration; o != nil {
 		names = append(names, o.OrchestratorModel, o.WorkerModel, o.VerifierModel)
 	}
-	return modelFamilies(names...)
+	return runstore.ModelFamilies(names...)
 }
 
 // judgeKey identifies a judge without its provider path and effort suffix.

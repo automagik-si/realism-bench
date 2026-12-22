@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -26,6 +27,14 @@ func TestMixedModels(t *testing.T) {
 		Recipe: &runstore.RecipeInfo{Model: "Qwen/Qwen4-35B", WeightsRepo: "example/Qwen4-35B-AWQ@4e5f06d72b5a"}}
 	remote := local
 	remote.IsLocal = false
+	launder := func(route string) runstore.RunMeta {
+		return runstore.RunMeta{Model: "Qwen/Qwen4-35B", IsLocal: true, ProducingRoute: route, ModelAliases: []string{route}}
+	}
+	weights := func(repo string) runstore.RunMeta {
+		return runstore.RunMeta{Model: "Qwen/Qwen4-35B", IsLocal: true, Recipe: &runstore.RecipeInfo{WeightsRepo: repo}}
+	}
+	hiddenRoute := opus
+	hiddenRoute.ProducingRoute = "hidden-anthropic"
 	for _, tc := range []struct {
 		name   string
 		meta   runstore.RunMeta
@@ -43,11 +52,20 @@ func TestMixedModels(t *testing.T) {
 		{"no names", opus, map[string]int64{"unknown": 9}, false},
 		{"no tokens", opus, map[string]int64{"claude-opus-5-6": 9, "claude-haiku-5-5": 0}, false},
 		{"recipe, weights, route and alias", local, map[string]int64{"qwen4-35b": 9, "local/qwen4-35b-awq": 9, "swarm": 9, "nightly": 9}, false},
-		{"unrelated local routes", local, map[string]int64{"vllm/main": 9, "side": 9}, false},
-		{"own route and another", local, map[string]int64{"swarm": 9, "side": 9}, false},
+		{"a local route that nobody declared", local, map[string]int64{"vllm/main": 9}, true},
+		{"unrelated local routes", local, map[string]int64{"vllm/main": 9, "side": 9}, true},
+		{"own route and another", local, map[string]int64{"swarm": 9, "side": 9}, true},
+		{"a route of another vendor", launder("claude-opus-5-6"), map[string]int64{"claude-opus-5-6": 9}, true},
+		{"an alias of another vendor", launder("sonnet"), map[string]int64{"sonnet": 9}, true},
+		{"a hidden name as the route", launder("hidden-name"), map[string]int64{"hidden-name": 9}, true},
+		{"a hidden name of the own vendor", hiddenRoute, map[string]int64{"hidden-anthropic": 9}, true},
+		{"the limit: a route that names no judge's vendor", launder("deepseek-v4"), map[string]int64{"deepseek-v4": 9}, false},
+		{"weights at a pull request", weights("example/side-model@refs/pr/1"), map[string]int64{"side-model": 9}, false},
+		{"weights of an owner with an @", weights("ex@mple/side-model"), map[string]int64{"side-model": 9}, false},
+		{"revision of an API model", opus, map[string]int64{"claude-opus-5-6@20260101": 9, "claude-opus-5-6@4e5f06d72b5a": 9, "claude-opus-5-6@latest": 9}, false},
 		{"unrelated route of an API", remote, map[string]int64{"vllm/main": 9}, true},
 		{"a name that says nothing", opus, map[string]int64{"-high": 9}, true},
-		{"two names that say nothing", local, map[string]int64{"/": 1, "vllm/main": 9}, false},
+		{"two names that say nothing", local, map[string]int64{"/": 1, "swarm": 9}, true},
 	} {
 		tc.meta.SuiteVersion, tc.meta.Usage = "2.0", &runstore.UsageInfo{ModelsServed: tc.served}
 		if got := server.MixedModels(tc.meta); got != tc.want {
@@ -56,6 +74,9 @@ func TestMixedModels(t *testing.T) {
 	}
 	if server.MixedModels(opus) {
 		t.Error("a run without usage is unknown, not mixed")
+	}
+	if server.OwnModels(runstore.RunMeta{Model: "Qwen/Qwen4-35B", Recipe: &runstore.RecipeInfo{}})[""] {
+		t.Error("an absent field counts as a name of the run")
 	}
 }
 
@@ -73,7 +94,8 @@ func TestMixedModelsAtEveryShare(t *testing.T) {
 		{localQwen, "qwen4-35b-a3b", "claude-opus-5-6", true},
 		{localQwen, "qwen4-35b-a3b", "gpt-oss-120b", true},
 		{localQwen, "qwen4-35b-a3b", "local/gemma-4-31b-it", true},
-		{localQwen, "qwen4-35b-a3b", "vllm/main", false},
+		{localQwen, "qwen4-35b-a3b", "vllm/main", true},
+		{localQwen, "qwen4-35b-a3b", "/srv/models/claude-opus-5-6", true},
 		{qwen, "qwen4-35b-a3b", "claude-opus-5-6", true},
 		{qwen, "qwen4-35b-a3b", "deepseek-v4-flash", true},
 		{runstore.RunMeta{Model: "claude-opus-5-6"}, "claude-opus-5-6", "qwen4-35b-a3b", true},
@@ -90,54 +112,119 @@ func TestMixedModelsAtEveryShare(t *testing.T) {
 	}
 }
 
-// A route of a local server that nobody can place leaves the rank alone and is shown by name.
-func TestUnrecognizedLocalRouteIsShown(t *testing.T) {
-	st := seedPanelStore(t)
-	id := v23RunID(v23Neutral, "r-wet-lot")
-	_, before := v23BoardOf(t, st)
-	setServed(t, st, id, map[string]int64{"qwen4-35b-a3b": 1000, "vllm/main": 1500, "/home/alice-secret/side.gguf": 500})
-	b, err := st.Load(id)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !b.Meta.EffectiveIsLocal() {
-		t.Fatal("the fixture run must be local")
-	}
-	const want = `["local/side.gguf","vllm/main"]`
-	type named struct {
-		ID     string          `json:"id"`
-		Model  string          `json:"model"`
-		Rank   int             `json:"rank"`
-		Mixed  bool            `json:"mixed_models"`
-		Names  json.RawMessage `json:"unrecognized_models"`
-		Scenes []named         `json:"scene_scores"`
-	}
-	_, body := v23Get(t, st, false, "/api/v1/leaderboard?suite=2.0&scoring=v2.3")
-	var board struct{ Rows []named }
-	if err := json.Unmarshal(body, &board); err != nil {
-		t.Fatal(err)
-	}
-	for _, r := range board.Rows {
-		wantNames := ""
-		if r.Model == v23Neutral {
-			wantNames = want
+// Every name on a local run of qwen/qwen4-35b-a3b: what the public sees, whose judge is out, and
+// whether it is another model.
+func TestServedModelNames(t *testing.T) {
+	const anthropic, google, openai, all = "anthropic", "google", "openai", "anthropic google openai"
+	for _, tc := range []struct {
+		name, public, vendors string
+		mixed                 bool
+	}{
+		{"qwen4-35b-a3b", "", "", false},
+		{"Qwen/Qwen4-35B-A3B", "", "", false},
+		{"openai/qwen4-35b-a3b", "", openai, false}, // the prefix may only name the protocol
+		{"/home/alice/weights/qwen4-35b-a3b", "local/qwen4-35b-a3b", "", false},
+		{"qwen4-35b-a3b@20260101", "", "", false},
+		{"unknown", "", "", false},
+		{"UNKNOWN", "unknown", "", false},
+
+		{"claude-opus-5-6", "", anthropic, true},
+		{"anthropic/claude-opus-5-6", "", anthropic, true},
+		{"openrouter/anthropic/claude-opus-5-6", "", anthropic, true},
+		{"google/gemini-4-neon", "", google, true},
+		{"gemini-flash", "", google, true},
+		{"local/gemma-4-31b-it", "", google, true},
+		{"openai/gpt-6.3-astra", "", openai, true},
+		{"gpt-oss-120b", "", openai, true},
+		{"codex-mini", "", openai, true},
+		{"o3", "", openai, true},
+		{"o4-mini", "", openai, true},
+		{"openai/o3", "", openai, true},
+
+		{"sonnet", "", anthropic, true},
+		{"opus", "", anthropic, true},
+		{"haiku", "", anthropic, true},
+		{"fable", "", anthropic, true},
+		{"sonnet-4.6", "", anthropic, true},
+		{"opus-5.6", "", anthropic, true},
+		{"haiku-5.5", "", anthropic, true},
+		{"flash", "", "", true}, // also the name of open models, so no judge is out
+		{"pro", "", "", true},
+		{"o3mini", "", openai, true},
+		{"anthropic/sonnet", "", anthropic, true},
+		{"anthropic/opus-5-6", "", anthropic, true},
+		{"openrouter/anthropic/sonnet-4", "", anthropic, true},
+		{"google/flash", "", google, true},
+		{"google/pro", "", google, true},
+		{"google/custom", "", google, true},
+		{"openai/custom", "", openai, true},
+		{"x-ai/grok-4", "", "", true},
+		{"grok-4", "", "", true},
+		{"mistralai/mistral-large", "", "", true},
+		{"cohere/command-a", "local/command-a", "", true},
+		{"deepseek/deepseek-v4", "", "", true},
+		{"deepseek-v4-flash", "", "", true},
+		{"qwen/qwen4-235b", "", "", true},
+		{"meta-llama/llama-4-maverick", "", "", true},
+		{"moonshotai/kimi-k2.5", "", "", true},
+		{"zai/glm-5.2", "local/glm-5.2", "", true},
+		{"vllm/main", "", "", true},
+		{"vllm/side", "", "", true},
+
+		{"/srv/models/claude-opus-5-6", "hidden-anthropic", anthropic, true},
+		{"claude-opus-5-6@20260101", "", anthropic, true},
+		{"https://api.anthropic.com/v1/claude-opus-5-6", "hidden-anthropic", anthropic, true},
+		{`C:\models\claude-opus-5-6`, "hidden-anthropic", anthropic, true},
+		{"10.0.0.5:8000/google/pro", "hidden-google", google, true}, // "local/pro" would lose the vendor
+		{"/srv/models/gpt-oss-120b", "hidden-openai", openai, true},
+		{"/srv/models/gpt-oss-120b-claude", "hidden-name", all, true},
+		{"/srv/models/qwen4-35b-a3b", "hidden-name", all, true}, // nobody can check it after the upload
+		{"hidden-name", "", all, true},
+		{"hidden-anthropic", "", anthropic, true},
+		{"user:password@host", "hidden-name", all, true},
+		{"alice@box", "hidden-name", all, true},
+		{"alice@example.com", "hidden-name", all, true},
+	} {
+		if tc.public == "" {
+			tc.public = tc.name
 		}
-		if string(r.Names) != wantNames || r.Mixed || r.Rank != before[r.Model].Rank {
-			t.Errorf("row %s: names %s, mixed %v, rank %d, was %d", r.Model, r.Names, r.Mixed, r.Rank, before[r.Model].Rank)
-		}
-		for _, sc := range r.Scenes {
-			if (string(sc.Names) == want) != (r.Model == v23Neutral && sc.ID == "r-wet-lot") {
-				t.Errorf("row %s, scene %s: names %s", r.Model, sc.ID, sc.Names)
+		meta := runstore.RunMeta{SuiteVersion: "2.0", Model: "qwen/qwen4-35b-a3b", IsLocal: true,
+			Usage: &runstore.UsageInfo{TotalTokens: 9, ModelsServed: map[string]int64{tc.name: 9}}}
+		for _, when := range []string{"stored", "uploaded"} {
+			if when == "uploaded" {
+				meta = runstore.SanitizeMetaForPublic(meta)
+				if meta.Usage.ModelsServed[tc.public] != 9 {
+					t.Errorf("%s: public name %v, want %s", tc.name, meta.Usage.ModelsServed, tc.public)
+				}
+			}
+			vendors := strings.Join(slices.Sorted(maps.Keys(server.RunFamilies(meta))), " ")
+			if mixed := server.MixedModels(meta); mixed != tc.mixed || vendors != tc.vendors {
+				t.Errorf("%s, %s: mixed = %v, vendors %q; want %v, %q", tc.name, when, mixed, vendors, tc.mixed, tc.vendors)
 			}
 		}
 	}
-	_, body = v23Get(t, st, false, "/api/v1/runs/"+id+"?scoring=v2.3")
-	var page struct{ Score named }
-	if err := json.Unmarshal(body, &page); err != nil || string(page.Score.Names) != want || page.Score.Mixed {
-		t.Errorf("run page (%v): %s, mixed %v", err, page.Score.Names, page.Score.Mixed)
-	}
-	if _, body = v23Get(t, st, false, "/api/v1/leaderboard?suite=2.0&scoring=v2.2"); bytes.Contains(body, []byte("unrecognized")) {
-		t.Error("v2.2 names the routes")
+}
+
+// The models of the published runs, and names that only contain the letters of an alias.
+func TestModelFamiliesOfOpenWeights(t *testing.T) {
+	for vendor, names := range map[string][]string{
+		"": {"Qwen/Qwen3.8-27B", "Qwen/Qwen3.8-27B-FP8", "Qwen/Qwen4-35B-A3B", "Qwen/Qwen4-35B-A3B-BF16", "Qwen/Qwen4-35B-A3B-BF16-DFlash2",
+			"Qwen/Qwen4-35B-A3B-FP8", "Qwen/Qwen4-35B-A3B-FP8-DFlash2", "deepseek/deepseek-flash", "local/Inkling-2-Mini-Prime",
+			"local/Inkling-2-Mini-Unbound", "local/Inkling-2-Mini-Uncensored", "local/MiniCPM-V-4.7-35B-A3B", "local/Qwen4-35B-A3B-UD-Q4_K_XL",
+			"local/Qwen4-35B-A3B-UD-Q8_K_XL", "local/Qwen4-35B-A3B-Unbound", "local/Qwen4-35B-A3B-Unbound-NVFP4", "local/Qwen4-35B-A3B-Uncensored",
+			"local/Swift-Qwen4-35B-A3B-FP8", "local/ThinkingCap-Qwen4-35B-A3B", "local/ThinkingCap-Qwen4-35B-A3B-DFlash2",
+			"nvidia/Qwen4-35B-A3B-NVFP4", "thinkingmachines/Inkling-2-Mini",
+			"NexaAI/Octopus-v2", "opusculum-7b", "sonnets-7b", "o365-7b", "foo3-7b", "OpenUncensored/x", "nokeepai/x", "googley-7b", "some-pro", "some-flash"},
+		"google":    {"gemini-4-hydrogen-high", "gemini-4-neon-high", "google/gemma-4-26B-A4B-it", "google/gemma-4-31B-it"},
+		"openai":    {"gpt-6-luna", "gpt-6.2-sol", "gpt-6.3-astra"},
+		"anthropic": {"claude-opus-5-5", "claude-sonnet-5-5"},
+	} {
+		for _, name := range names {
+			got := strings.Join(slices.Sorted(maps.Keys(runstore.ModelFamilies(name))), " ")
+			if got != vendor {
+				t.Errorf("%s: %q, want %q", name, got, vendor)
+			}
+		}
 	}
 }
 
@@ -375,17 +462,27 @@ func TestServedModelNamesAreHostNeutral(t *testing.T) {
 	}
 }
 
+// The judge of a vendor that served the run does not count. When a hidden name does not tell the
+// vendor, none does: the run has no judgement, and Visual Craft scores 0.
 func TestServingFamilyDoesNotJudge(t *testing.T) {
 	st := seedPanelStore(t)
-	setServed(t, st, v23RunID(v23Neutral, "r-wet-lot"), map[string]int64{"qwen4-35b-a3b": 2900, "claude-haiku-5-5": 100})
-	_, rows := v23BoardOf(t, st)
-	for _, sc := range rows[v23Neutral].SceneScores {
-		want := 60.0 // the mean of 90, 60 and 30
-		if sc.ID == "r-wet-lot" {
-			want = 75 // without Anthropic's 30
-		}
-		if sc.JudgeScore == nil || *sc.JudgeScore != want {
-			t.Errorf("scene %s: judge score %v, want %v", sc.ID, sc.JudgeScore, want)
+	id := v23RunID(v23Neutral, "r-wet-lot")
+	for name, want := range map[string]float64{ // of 90, 60 and Anthropic's 30
+		"qwen4-35b-a3b": 60, "claude-haiku-5-5": 75, "sonnet": 75, "/srv/models/claude-opus-5-6": 75, "hidden-anthropic": 75,
+		"/srv/models/secret": 0, "hidden-name": 0,
+	} {
+		served := map[string]int64{"qwen4-35b-a3b": 2900}
+		served[name] += 100
+		setServed(t, st, id, served)
+		_, rows := v23BoardOf(t, st)
+		for _, sc := range rows[v23Neutral].SceneScores {
+			want := want
+			if sc.ID != "r-wet-lot" {
+				want = 60
+			}
+			if got := sc.JudgeScore; (got == nil) != (want == 0) || got != nil && *got != want {
+				t.Errorf("%s, scene %s: judge score %v, want %v", name, sc.ID, got, want)
+			}
 		}
 	}
 }

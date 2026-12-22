@@ -62,7 +62,7 @@ A report counts when all of these hold:
 3. Its judge has a seat on the panel. Reasoning-effort suffixes are ignored: `gemini-4-neon-medium` is `gemini-4-neon`.
 4. The judge's model family did not produce the run.
 
-Families are Google (`gemini`, `gemma`), OpenAI (`gpt`, `codex`, OpenAI's `o` series) and Anthropic (`claude`). A run belongs to every family found in its model, recipe model, weights repository, aliases, orchestration roles and `usage.models_served`. The harness does not count: Qwen inside Claude Code is not a Claude model.
+Families are Google (`gemini`, `gemma`), OpenAI (`gpt`, `codex`) and Anthropic (`claude`), wherever these stand in a name. As whole words, `google`, `openai`, OpenAI's `o` series (`o3`, `o4-mini`, `o3mini`), `anthropic`, `sonnet`, `opus`, `haiku` and `fable` count too, so `octopus` is no Opus. `flash` and `pro` count only behind `google/`, because open models use these words. A prefix such as `openai/` counts even if it only names the protocol of a local server. A run belongs to every family found in its model, recipe model, weights repository, aliases, orchestration roles and `usage.models_served`. The harness does not count: Qwen inside Claude Code is not a Claude model.
 
 Reports that do not count are still returned, each with its reason.
 
@@ -210,11 +210,20 @@ The runner fills two optional fields in `meta.json`:
 
 **The server refuses a `models_served` that does not add up,** with a `400` at upload and as an invalid line in `corrections.jsonl`. Every entry needs a name and a positive number of tokens, and the sum must be `total_tokens`. The server does not fill in missing tokens; the client lists them under `unknown`. A `usage` correction without `models_served` keeps the stored entries with their old counts, so that a new total cannot hide a model.
 
-**Names are cleaned** in uploads, stored runs and corrections before anybody sees them. A path in a home folder or a route on a private host becomes `local/<model>`. A name that cannot be shown safely becomes `hidden-name`. No tokens are lost.
+**Names are cleaned** in uploads, stored runs and corrections before anybody sees them. A path in a home folder or a route on a private host becomes `local/<model>`. A name that cannot be shown safely, or whose clean form would no longer tell its vendor, becomes `hidden-anthropic`, `hidden-google` or `hidden-openai`, or `hidden-name` when it names none of these vendors or several. No tokens are lost.
 
-A run is **mixed** when a model that is not its own served any of its tokens, even one, unless the run is local and the name belongs to no known vendor family of section 3.2. Such a name can be a route of the local server that says nothing about the weights, so it does not make the run mixed, and the row, the scene and the run page list it in `unrecognized_models`.
+**A run is mixed when any name that is not its own served any of its tokens, even one.** This fails closed: local runs, names nobody knows and a share of 100% are no exception.
 
-`unknown` does not count as another model. The run's own names are its model, recipe model, weights repository, route and aliases. Names are compared after removing the provider path, a repository revision (`@…`), letter case, a `[1m]` suffix, a date (`-20260101`, `-2026-01-01`), `-latest`, effort suffixes and the `-tiered` marker that one harness adds. `.` and `-` are treated alike.
+- **Own names** are the run's public model, and the names it declares: producing route, aliases, recipe model and weights repository. A local server that answers as `vllm/main` needs that name as the run's route, or the run is mixed.
+- A declared name that names a vendor of section 3.2 other than the model's own does not count.
+- A hidden name is never the run's own, because nobody can check it.
+- `unknown` is not a name. It holds the tokens for which the log gives none, and does not make a run mixed.
+
+**What this cannot do.** The declared names and `models_served` both come from the uploader. A Qwen run can declare `deepseek-v4` as its route, and a Claude run can declare another Claude model: the rule accepts both. It also cannot see a model that the log does not name or that an upload leaves out. The run page lists every served name with its tokens, so a reader can see a name that does not fit.
+
+**When the vendor of a hidden name is unknown,** any vendor could have served the run, so no judge on the panel counts. The run has no valid judgement: Visual Craft scores 0, `score_high` shows the ceiling and `judge_status` stays `pending` (section 3.3). The row has no rank anyway, because the run is mixed.
+
+Names are compared without the provider path, a repository revision (`@…`), letter case, a `[1m]` suffix, a date (`-20260101`, `-2026-01-01`), `-latest`, effort suffixes and the `-tiered` marker that one harness adds. `.` and `-` are treated alike.
 
 A row with a mixed run is labelled `mixed_models`, keeps its score, has no rank and cannot win a category. The scene and the run page carry the same label. A run without `models_served` is unknown and ranks as before.
 

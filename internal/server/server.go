@@ -20,7 +20,6 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1154,15 +1153,14 @@ type SceneScore struct {
 	DistinctVoters       int      `json:"distinct_voters,omitempty"`
 	JudgeScore           float64  `json:"judge_score,omitempty"`
 	judgeScoreSet        bool
-	JudgeModel           string   `json:"judge_model,omitempty"`
-	JudgePanel           string   `json:"judge_panel,omitempty"`
-	JudgeStatus          string   `json:"judge_status,omitempty"`
-	MixedModels          bool     `json:"mixed_models,omitempty"`
-	UnrecognizedModels   []string `json:"unrecognized_models,omitempty"`
-	Runs                 int      `json:"runs"`
-	RunID                string   `json:"run_id,omitempty"`
-	ScreenshotURL        string   `json:"screenshot_url,omitempty"`
-	FailureReason        string   `json:"failure_reason,omitempty"`
+	JudgeModel           string `json:"judge_model,omitempty"`
+	JudgePanel           string `json:"judge_panel,omitempty"`
+	JudgeStatus          string `json:"judge_status,omitempty"`
+	MixedModels          bool   `json:"mixed_models,omitempty"`
+	Runs                 int    `json:"runs"`
+	RunID                string `json:"run_id,omitempty"`
+	ScreenshotURL        string `json:"screenshot_url,omitempty"`
+	FailureReason        string `json:"failure_reason,omitempty"`
 
 	Corrections []CorrectionNote `json:"corrections,omitempty"` // v2.3 only
 }
@@ -1255,7 +1253,6 @@ type sceneScoreV22 struct {
 	JudgePanel           string   `json:"judge_panel,omitempty"`
 	JudgeStatus          string   `json:"judge_status,omitempty"`
 	MixedModels          bool     `json:"mixed_models,omitempty"`
-	UnrecognizedModels   []string `json:"unrecognized_models,omitempty"`
 	Runs                 int      `json:"runs"`
 	RunID                string   `json:"run_id,omitempty"`
 	ScreenshotURL        string   `json:"screenshot_url,omitempty"`
@@ -1387,7 +1384,6 @@ func (s SceneScore) MarshalJSON() ([]byte, error) {
 		JudgePanel:           s.JudgePanel,
 		JudgeStatus:          s.JudgeStatus,
 		MixedModels:          s.MixedModels,
-		UnrecognizedModels:   s.UnrecognizedModels,
 		Corrections:          s.Corrections,
 		Runs:                 s.Runs,
 		RunID:                s.RunID,
@@ -1611,7 +1607,6 @@ type LeaderboardRow struct {
 	JudgePanel             string   `json:"judge_panel,omitempty"`
 	*AttemptTally                   // v2.3 only
 	MixedModels            bool     `json:"mixed_models,omitempty"`
-	UnrecognizedModels     []string `json:"unrecognized_models,omitempty"`
 	Provisional            bool     `json:"provisional"`
 	Eligible               bool     `json:"eligible"`
 	ExclusionReasons       []string `json:"exclusion_reasons,omitempty"`
@@ -1845,7 +1840,6 @@ type leaderboardRowV22 struct {
 	JudgePanel             string               `json:"judge_panel,omitempty"`
 	*AttemptTally                               // v2.3 only
 	MixedModels            bool                 `json:"mixed_models,omitempty"`
-	UnrecognizedModels     []string             `json:"unrecognized_models,omitempty"`
 	Provisional            bool                 `json:"provisional"`
 	Eligible               bool                 `json:"eligible"`
 	ExclusionReasons       []string             `json:"exclusion_reasons"`
@@ -2118,7 +2112,6 @@ func (r LeaderboardRow) MarshalJSON() ([]byte, error) {
 		JudgePanel:             r.JudgePanel,
 		AttemptTally:           r.AttemptTally,
 		MixedModels:            r.MixedModels,
-		UnrecognizedModels:     r.UnrecognizedModels,
 		Provisional:            r.Provisional,
 		Eligible:               r.Eligible,
 		ExclusionReasons:       ex,
@@ -3609,8 +3602,6 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 					judgingError = judgingError || res.Judging.status == "error"
 					if pinVisible && sa.bestRun != nil {
 						ss.Corrections = scored.corrections.notes(sa.bestRun.Meta)
-						ss.UnrecognizedModels = res.Unrecognized
-						r.UnrecognizedModels = slices.Compact(slices.Sorted(slices.Values(append(r.UnrecognizedModels, res.Unrecognized...))))
 					}
 
 					var missReasons []string
@@ -4838,9 +4829,6 @@ func (s *Server) handleRunDetail(w http.ResponseWriter, r *http.Request) {
 			scoreOut["energy_status"] = scored.corrections.energyStatus(stored, b.Meta)
 			scoreOut["usage"] = publicBundle(&b).Meta.Usage
 			scoreOut["mixed_models"] = res.Mixed
-			if len(res.Unrecognized) > 0 {
-				scoreOut["unrecognized_models"] = res.Unrecognized
-			}
 			if category := failureCategory(b); category != "" {
 				scoreOut["failure_category"] = category
 			}
