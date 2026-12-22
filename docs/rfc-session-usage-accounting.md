@@ -23,6 +23,7 @@ Findings come from the session logs of one machine: 1,326 Codex rollouts, about 
 - A forked subagent rollout starts with a copy of its parent's `session_meta` and history, but no token events are copied. Its first total equals its first request.
 - The two exceptions are approval-review sessions that continued an earlier one. Before their first turn they restate the predecessor's final total, exactly. Adding final totals would count that amount twice.
 - A resumed session appends to the same rollout and keeps counting from its old total.
+- Every subagent rollout names its parent in `parent_thread_id`. The only rollout with `forked_from_id` and no parent is a separate session a user forked, so a fork alone does not make a child.
 
 **Claude Code: message ids overlap.**
 
@@ -42,15 +43,17 @@ A session belongs to a run through its recorded working directory or an explicit
 
 | Harness | Root session | Subagents | Counted once by |
 |---|---|---|---|
-| Codex | `session_meta.cwd` equals the run workspace, no known parent, started before the run ended | `parent_thread_id`, or `session_id` equal to a root, at any depth and in any directory | Increases of `total_token_usage` within each rollout, above any inherited total |
-| Claude Code | First recorded `cwd` equals the run workspace | Every `.jsonl` under `<session>/subagents/` | Message id across all files; the record with the most output wins |
-| agy | First user-started conversation that begins during the run and whose own tool calls use the workspace path | `conversationId` in subagent creation results, followed recursively | Conversation id; each step's tokens are added |
+| Codex | `session_meta.cwd` equals the run workspace, no known parent, started before the run ended | Parent id from `parent_thread_id`, `source.subagent.thread_spawn` or a differing `session_id`, at any depth and in any directory | Increases of `total_token_usage` within each rollout, above any inherited total |
+| Claude Code | First recorded `cwd` equals the run workspace, started before the run ended | Every `.jsonl` under `<session>/subagents/` | Message id across all files; the fullest record wins |
+| agy | First user-started conversation that begins during the run and whose own tool calls use the workspace path before the run ends | `conversationId` in subagent creation results, followed recursively | Conversation id; each step's tokens are added |
 
 An inherited Codex total is either one written before the rollout's first turn, or the part of the first total that exceeds that request's own usage.
 
 Cost uses the existing price table, per request, at the model that served the request. Codex keeps its long-context rate, chosen from each request's input size.
 
-JSONL records may now have any length. If a log cannot be read to the end, a session file is missing, or a model has no list price, the runner prints a `WARN: usage telemetry:` line on stderr.
+A total reported by Claude Code itself covers that session only; other sessions are still priced from the table.
+
+JSONL records of up to 64 MiB are read; the largest one found in real logs is 8 MB. A larger record is skipped and reading continues. If a record is skipped, a log cannot be read to the end, a session file is missing, or a model has no list price, the runner prints a `WARN: usage telemetry:` line on stderr.
 
 ## Orchestration telemetry
 
@@ -66,4 +69,8 @@ Orchestration counters read the same files, so they now use the same root sessio
 - Requests that a harness does not log cannot be counted. Claude Code compaction calls, for example, are kept in a separate file and are not included.
 - Tokens of a model without a list price are in the token totals but not in the cost. The result is marked only by the stderr warning.
 - A subagent still running when the run ends is counted up to a short grace period (30 seconds, or 15 for Claude Code).
+- The next three cases need a reused workspace or an unusual log. Each run gets a fresh workspace, and none of them affects an existing local run:
+  - Two Codex runs in one workspace within 10 seconds can share the first run's last tokens and mix orchestration counters. A Codex session started more than a day before the run and resumed during it is not found.
+  - A continued Codex review session that stops before its first turn counts its predecessor's last request again.
+  - Two agy conversations that start in the same second and use the same workspace cannot be told apart reliably.
 - Stored runs are not changed by this RFC. Correcting published values is a separate decision.

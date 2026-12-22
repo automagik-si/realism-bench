@@ -3892,7 +3892,7 @@ func parseQwenOrchestrationWithRuntimeDirs(workDir string, runtimeDirs []string,
 
 func parseClaudeOrchestration(workDir string, startedAt, endedAt time.Time) *runstore.OrchestrationInfo {
 	// Sessions are already matched to workDir; later records may carry another cwd.
-	return parseClaudeOrchestrationFiles(findClaudeSessions(workDir, startedAt), "")
+	return parseClaudeOrchestrationFiles(findClaudeSessions(workDir, startedAt, endedAt), "")
 }
 
 func parseClaudeOrchestrationFiles(files []string, workDir string) *runstore.OrchestrationInfo {

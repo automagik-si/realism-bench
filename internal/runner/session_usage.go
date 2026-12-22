@@ -20,9 +20,12 @@ import (
 // Session usage accounting for the Codex, Claude Code and Antigravity (agy) harnesses.
 // The counting rules and the evidence behind them are in docs/rfc-session-usage-accounting.md.
 
-// jsonlScanner reads JSONL records of any length. bufio.Scanner stops for good at the first line
-// larger than its buffer, which silently dropped the rest of a session log. A read error is
-// reported on stderr, because the totals taken from that file are then incomplete.
+// maxJSONLLine bounds the memory one record can take; real session logs stay well below it.
+const maxJSONLLine = 64 << 20
+
+// jsonlScanner reads JSONL records up to maxJSONLLine and skips larger ones. bufio.Scanner stops
+// for good at the first line larger than its buffer, which silently dropped the rest of a session
+// log. Skipped records and read errors are reported on stderr: the totals may be incomplete.
 type jsonlScanner struct {
 	r    *bufio.Reader
 	name string
@@ -39,20 +42,27 @@ func (s *jsonlScanner) Scan() bool {
 		return false
 	}
 	s.line = s.line[:0]
+	size := 0
 	for {
 		chunk, err := s.r.ReadSlice('\n')
-		s.line = append(s.line, chunk...)
+		if size += len(chunk); size <= maxJSONLLine {
+			s.line = append(s.line, chunk...)
+		}
 		if errors.Is(err, bufio.ErrBufferFull) {
 			continue
 		}
-		if err != nil {
-			s.err = err
-			if err != io.EOF {
-				warnUsage("reading %s stopped early, totals are incomplete: %v", s.name, err)
-			}
-			return len(s.line) > 0
+		s.err = err
+		if err != nil && err != io.EOF {
+			warnUsage("reading %s stopped early, totals are incomplete: %v", s.name, err)
 		}
-		return true
+		if size > maxJSONLLine {
+			warnUsage("skipped a %d-byte record in %s, totals may be incomplete", size, s.name)
+			s.line, size = nil, 0
+			if err == nil {
+				continue
+			}
+		}
+		return len(s.line) > 0
 	}
 }
 
@@ -135,26 +145,47 @@ func readCodexRolloutMeta(fp string) (codexRollout, bool) {
 	sc := newJSONLScanner(f, fp)
 	for sc.Scan() {
 		var rec struct {
-			Type    string `json:"type"`
-			Payload struct {
-				ID        string    `json:"id"`
-				SessionID string    `json:"session_id"`
-				ParentID  string    `json:"parent_thread_id"`
-				CWD       string    `json:"cwd"`
-				Timestamp time.Time `json:"timestamp"`
+			Timestamp time.Time `json:"timestamp"`
+			Type      string    `json:"type"`
+			Payload   struct {
+				ID        string          `json:"id"`
+				SessionID string          `json:"session_id"`
+				ParentID  string          `json:"parent_thread_id"`
+				CWD       string          `json:"cwd"`
+				Timestamp time.Time       `json:"timestamp"`
+				Source    json.RawMessage `json:"source"` // a string, or an object for subagents
 			} `json:"payload"`
 		}
 		if json.Unmarshal(sc.Bytes(), &rec) != nil || rec.Type != "session_meta" {
 			continue
 		}
 		p := rec.Payload
-		return codexRollout{path: fp, id: p.ID, sessionID: p.SessionID, parentID: p.ParentID, cwd: p.CWD, started: p.Timestamp}, true
+		r := codexRollout{path: fp, id: p.ID, sessionID: p.SessionID, parentID: p.ParentID, cwd: p.CWD, started: p.Timestamp}
+		if r.started.IsZero() {
+			r.started = rec.Timestamp
+		}
+		if r.parentID == "" {
+			var src struct {
+				Subagent struct {
+					ThreadSpawn struct {
+						ParentID string `json:"parent_thread_id"`
+					} `json:"thread_spawn"`
+				} `json:"subagent"`
+			}
+			_ = json.Unmarshal(p.Source, &src)
+			r.parentID = src.Subagent.ThreadSpawn.ParentID
+		}
+		if r.parentID == "" && r.sessionID != r.id {
+			r.parentID = r.sessionID // a root's session id is its own id
+		}
+		return r, true
 	}
 	return codexRollout{}, false
 }
 
 // findCodexRollouts returns the root rollouts opened in workDir during the run and every
-// descendant linked to them by thread id.
+// descendant linked to them by thread id. forked_from_id alone is not a link: a fork opened by a
+// user is a separate session.
 func findCodexRollouts(workDir string, startedAt, endedAt time.Time) (roots, children []codexRollout) {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -194,7 +225,7 @@ func findCodexRollouts(workDir string, startedAt, endedAt time.Time) (roots, chi
 		}
 		roots = append(roots, r)
 		taken[r.path] = true
-		included[r.id] = true
+		included[r.id] = r.id != ""
 	}
 	for grew := true; grew; {
 		grew = false
@@ -204,7 +235,7 @@ func findCodexRollouts(workDir string, startedAt, endedAt time.Time) (roots, chi
 			}
 			children = append(children, r)
 			taken[r.path] = true
-			included[r.id] = true
+			included[r.id] = r.id != ""
 			grew = true
 		}
 	}
@@ -329,7 +360,7 @@ func parseCodexSessionUsage(workDir, fallbackModel string, startedAt, endedAt ti
 			}
 			if c, ok := estimateWithCacheWrite(ev.model, fresh, d.Cached, 0, d.Output, ctxIn > 272000); ok {
 				cost += c
-			} else {
+			} else if d.size() > 0 {
 				unpriced[ev.model] = true
 			}
 		}
@@ -342,10 +373,10 @@ func finishTableUsage(out runstore.UsageInfo, cost float64, unpriced map[string]
 	if out.TotalTokens == 0 {
 		return nil
 	}
+	warnUnpriced(unpriced)
 	if cost > 0 {
 		out.CostUSD = round5(cost)
 		out.CostSource = "pricing_table"
-		warnUnpriced(unpriced)
 	}
 	return &out
 }
@@ -363,38 +394,50 @@ func encodeClaudeDir(workDir string) string {
 	}, filepath.Clean(workDir))
 }
 
-// claudeSessionCWD returns the directory the session was started in. Later records carry the
-// shell's current directory, which moves when the agent changes directory.
-func claudeSessionCWD(fp string) string {
+// claudeSessionStart returns the directory and time a session was started in. Later records carry
+// the shell's current directory, which moves when the agent changes directory.
+func claudeSessionStart(fp string) (cwd string, began time.Time) {
 	f, err := os.Open(fp)
 	if err != nil {
-		return ""
+		return "", time.Time{}
 	}
 	defer f.Close()
 	sc := newJSONLScanner(f, fp)
-	for sc.Scan() {
+	for (cwd == "" || began.IsZero()) && sc.Scan() {
 		var rec struct {
-			CWD string `json:"cwd"`
+			CWD       string    `json:"cwd"`
+			Timestamp time.Time `json:"timestamp"`
 		}
-		if json.Unmarshal(sc.Bytes(), &rec) == nil && rec.CWD != "" {
-			return rec.CWD
+		if json.Unmarshal(sc.Bytes(), &rec) != nil {
+			continue
+		}
+		if cwd == "" {
+			cwd = rec.CWD
+		}
+		if began.IsZero() {
+			began = rec.Timestamp
 		}
 	}
-	return ""
+	return cwd, began
 }
 
-// findClaudeSessions returns the top-level session logs started in workDir.
-func findClaudeSessions(workDir string, startedAt time.Time) []string {
+// findClaudeSessions returns the top-level session logs started in workDir before the run ended.
+func findClaudeSessions(workDir string, startedAt, endedAt time.Time) []string {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return nil
 	}
 	projects := filepath.Join(home, ".claude", "projects")
 	workDirs := canonicalWorkDirs(workDir)
+	seen := map[string]bool{} // a symlink and its target can share one encoded directory
 	find := func(dirPattern string) (out []string) {
 		files, _ := filepath.Glob(filepath.Join(projects, dirPattern, "*.jsonl"))
 		for _, fp := range files {
-			if modifiedSince(fp, startedAt.Add(-5*time.Second)) && isRunWorkDir(claudeSessionCWD(fp), workDirs) {
+			if seen[fp] || !modifiedSince(fp, startedAt.Add(-5*time.Second)) {
+				continue
+			}
+			seen[fp] = true
+			if cwd, began := claudeSessionStart(fp); isRunWorkDir(cwd, workDirs) && !began.After(endedAt) {
 				out = append(out, fp)
 			}
 		}
@@ -436,15 +479,14 @@ func parseClaudeSessionUsage(workDir string, startedAt, endedAt time.Time) *runs
 	win := usageWindow{startedAt.Add(-5 * time.Second), endedAt.Add(15 * time.Second)}
 	type msgUsage struct {
 		in, cacheRead, cacheCreate, out int64
-		model                           string
+		model, session                  string
 		cost                            float64
 	}
 	byMsg := map[string]msgUsage{}
-	var sessionCost float64 // harness-reported totals, one per session log
+	reported := map[string]float64{} // harness-reported total per session, covering its messages
 	anon := 0
 
-	for _, session := range findClaudeSessions(workDir, startedAt) {
-		var reported float64
+	for _, session := range findClaudeSessions(workDir, startedAt, endedAt) {
 		for _, fp := range append([]string{session}, claudeSubagentLogs(session)...) {
 			f, err := os.Open(fp)
 			if err != nil {
@@ -472,7 +514,7 @@ func parseClaudeSessionUsage(workDir string, startedAt, endedAt time.Time) *runs
 				if json.Unmarshal(sc.Bytes(), &rec) != nil || win.before(rec.Timestamp) || win.after(rec.Timestamp) {
 					continue
 				}
-				reported = max(reported, rec.TotalCostUSD)
+				reported[session] = max(reported[session], rec.TotalCostUSD)
 				u := rec.Message.Usage
 				if rec.Type != "assistant" || (u.InputTokens == 0 && u.OutputTokens == 0 && u.CacheReadInputTokens == 0 && u.CacheCreationInputTokens == 0) {
 					continue
@@ -482,9 +524,13 @@ func parseClaudeSessionUsage(workDir string, startedAt, endedAt time.Time) *runs
 					anon++
 					key = fmt.Sprintf("anon:%d", anon)
 				}
-				cur := byMsg[key]
-				// Early records of a response carry partial usage; the largest output is final.
-				if u.OutputTokens >= cur.out {
+				cur, dup := byMsg[key]
+				if !dup {
+					cur.session = session
+				}
+				// Early or copied records of a response carry partial usage; keep the fullest.
+				in, curIn := u.InputTokens+u.CacheCreationInputTokens+u.CacheReadInputTokens, cur.in+cur.cacheCreate+cur.cacheRead
+				if u.OutputTokens > cur.out || (u.OutputTokens == cur.out && in >= curIn) {
 					cur.in, cur.cacheCreate, cur.cacheRead, cur.out = u.InputTokens, u.CacheCreationInputTokens, u.CacheReadInputTokens, u.OutputTokens
 					if rec.Message.Model != "" {
 						cur.model = rec.Message.Model
@@ -495,38 +541,40 @@ func parseClaudeSessionUsage(workDir string, startedAt, endedAt time.Time) *runs
 			}
 			_ = f.Close()
 		}
-		sessionCost += reported
-	}
-	if len(byMsg) == 0 && sessionCost == 0 {
-		return nil
 	}
 	var out runstore.UsageInfo
-	var directCost, tableCost float64
+	var harnessCost, tableCost float64
+	for _, c := range reported {
+		harnessCost += c
+	}
+	if len(byMsg) == 0 && harnessCost == 0 {
+		return nil
+	}
 	unpriced := map[string]bool{}
 	for _, mu := range byMsg {
 		out.InputTokens += mu.in + mu.cacheCreate
 		out.CachedInputTokens += mu.cacheRead
 		out.OutputTokens += mu.out
-		directCost += mu.cost
-		if mu.cost == 0 {
-			// Each response is priced at its own model: subagents may run on another one.
-			if c, ok := estimateWithCacheWrite(mu.model, mu.in, mu.cacheRead, mu.cacheCreate, mu.out, false); ok {
-				tableCost += c
-			} else {
-				unpriced[mu.model] = true
-			}
+		if reported[mu.session] > 0 {
+			continue
+		}
+		if mu.cost > 0 {
+			harnessCost += mu.cost
+			continue
+		}
+		// Each response is priced at its own model: subagents may run on another one.
+		if c, ok := estimateWithCacheWrite(mu.model, mu.in, mu.cacheRead, mu.cacheCreate, mu.out, false); ok {
+			tableCost += c
+		} else {
+			unpriced[mu.model] = true
 		}
 	}
+	warnUnpriced(unpriced)
 	out.TotalTokens = out.InputTokens + out.CachedInputTokens + out.OutputTokens
-	switch {
-	case sessionCost > 0:
-		out.CostUSD, out.CostSource = max(sessionCost, directCost), "harness"
-	case tableCost > 0:
-		out.CostUSD, out.CostSource = directCost+tableCost, "pricing_table"
-		warnUnpriced(unpriced)
-	case directCost > 0:
-		out.CostUSD, out.CostSource = directCost, "harness"
-		warnUnpriced(unpriced)
+	if out.CostUSD = harnessCost + tableCost; tableCost > 0 {
+		out.CostSource = "pricing_table"
+	} else if harnessCost > 0 {
+		out.CostSource = "harness"
 	}
 	return &out
 }
@@ -569,18 +617,14 @@ func scanAgyTranscript(fp string, visit func(agyRecord) (more bool)) error {
 	return nil
 }
 
-// containsPath reports whether s holds dir as a whole path or as a parent directory.
-func containsPath(s, dir string) bool {
-	for i := 0; ; {
-		j := strings.Index(s[i:], dir)
-		if j < 0 {
-			return false
-		}
-		i += j + len(dir)
-		if i == len(s) || strings.IndexByte(`/"'\ ,;:)`+"\n", s[i]) >= 0 {
-			return true
-		}
+// workDirPattern matches any of dirs in JSON text as a whole path or a parent directory, not as
+// part of a longer path.
+func workDirPattern(dirs []string) *regexp.Regexp {
+	quoted := make([]string, len(dirs))
+	for i, d := range dirs {
+		quoted[i] = regexp.QuoteMeta(filepath.ToSlash(d))
 	}
+	return regexp.MustCompile(`(?:^|://|\\[nt]|[^\w./~-])(?:` + strings.Join(quoted, "|") + `)(?:$|[^\w.~-])`)
 }
 
 // findAgyRoot returns the transcript of the conversation agy opened for this run, or "".
@@ -592,7 +636,7 @@ func findAgyRoot(workDir string, startedAt, endedAt time.Time) string {
 	if err != nil {
 		return ""
 	}
-	workDirs := canonicalWorkDirs(workDir)
+	inWorkDir := workDirPattern(canonicalWorkDirs(workDir))
 	earliest := startedAt.Truncate(time.Second) // created_at has one-second precision
 	best := ""
 	var bestStart time.Time
@@ -611,12 +655,10 @@ func findAgyRoot(workDir string, startedAt, endedAt time.Time) string {
 					began = rec.CreatedAt
 					return rec.Source == "USER_EXPLICIT" && !began.Before(earliest) && !began.After(endedAt)
 				}
-				if rec.Source != "MODEL" || len(rec.ToolCalls) == 0 {
-					return true
+				if rec.CreatedAt.After(endedAt) {
+					return false
 				}
-				for _, d := range workDirs {
-					acts = acts || containsPath(string(rec.ToolCalls), filepath.ToSlash(d))
-				}
+				acts = rec.Source == "MODEL" && inWorkDir.Match(rec.ToolCalls)
 				return !acts
 			})
 			if !acts {
@@ -654,7 +696,7 @@ func parseAgySessionUsage(workDir, fallbackModel string, startedAt, endedAt time
 			if win.before(rec.CreatedAt) || win.after(rec.CreatedAt) {
 				return true
 			}
-			if rec.Source == "MODEL" && agySubagentCreated.MatchString(rec.Content) {
+			if rec.Source == "MODEL" && rec.Type == "GENERIC" && agySubagentCreated.MatchString(rec.Content) {
 				for _, m := range agyConversationID.FindAllStringSubmatch(rec.Content, -1) {
 					if child := filepath.Join(brain, m[1], logPath); !seen[child] {
 						seen[child] = true

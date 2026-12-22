@@ -25,7 +25,10 @@ func at(d time.Duration) string { return usageStart.Add(d).Format(time.RFC3339Na
 
 func usageHome(t *testing.T) (home, workDir string) {
 	t.Helper()
-	home = t.TempDir()
+	home, err := filepath.EvalSymlinks(t.TempDir()) // harnesses record resolved paths
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("HOME", home)
 	workDir = filepath.Join(home, ".bench", ".staging", "scene", "20260310-120000_h_model-1.5", "workspace")
 	if err := os.MkdirAll(workDir, 0o755); err != nil {
@@ -128,6 +131,27 @@ func TestCodexUsageCountsParentAndSubagentsOnce(t *testing.T) {
 	}
 }
 
+func TestCodexRolloutLinks(t *testing.T) {
+	home, wd := usageHome(t)
+	elsewhere := filepath.Join(home, "elsewhere")
+	log := func(id, meta string, in int) {
+		writeLog(t, codexLog(home, id), meta, codexTurn(2*time.Second, "gpt-6-x"), codexTokens(3*time.Second, in, 0, 0, in, 0, 0))
+	}
+	meta := func(ts, payload string) string {
+		return fmt.Sprintf(`{"timestamp":%q,"type":"session_meta","payload":{%s}}`, ts, payload)
+	}
+	log("root", codexMeta("root", "root", "", wd, 0), 1)
+	log("by-source", meta(at(0), fmt.Sprintf(`"id":"by-source","cwd":%q,"source":{"subagent":{"thread_spawn":{"parent_thread_id":"root"}}}`, elsewhere)), 10)
+	log("by-session", meta(at(0), fmt.Sprintf(`"id":"by-session","session_id":"root","source":"exec","cwd":%q`, elsewhere)), 100)
+	log("no-id", meta(at(0), fmt.Sprintf(`"cwd":%q`, wd)), 1000)
+
+	log("unrelated", meta(at(0), fmt.Sprintf(`"id":"unrelated","parent_thread_id":"gone","cwd":%q`, elsewhere)), 1e6)
+	log("fork", meta(at(0), fmt.Sprintf(`"id":"fork","session_id":"fork","forked_from_id":"root","cwd":%q`, elsewhere)), 1e6)
+	log("judge", meta(at(20*time.Minute+5*time.Second), fmt.Sprintf(`"id":"judge","cwd":%q`, wd)), 1e6)
+
+	wantUsage(t, parseCodexSessionUsage(wd, "gpt-6-x", usageStart, usageEnd), 1111, 0, 0)
+}
+
 func TestCodexUsageExcludesInheritedTotals(t *testing.T) {
 	turn := codexTurn(2*time.Second, "gpt-6-x")
 	for name, log := range map[string][]string{
@@ -191,13 +215,61 @@ func TestClaudeUsageCountsEachResponseOnce(t *testing.T) {
 	// Not part of the run: a directory whose encoded name collides, and a later judge.
 	other := strings.Replace(wd, "model-1.5", "model-1-5", 1)
 	writeLog(t, filepath.Join(proj, "s3.jsonl"), claudeMsg(5*time.Second, "x1", other, opus, 1e6, 0, 0, 1e6))
-	writeLog(t, filepath.Join(proj, "s4.jsonl"), claudeMsg(21*time.Minute, "j1", wd, opus, 1e6, 0, 0, 1e6))
+	writeLog(t, filepath.Join(proj, "s4.jsonl"), claudeMsg(20*time.Minute+5*time.Second, "j1", wd, opus, 1e6, 0, 0, 1e6),
+		fmt.Sprintf(`{"type":"assistant","timestamp":%q,"cwd":%q,"message":{"id":"j2","content":[{"type":"tool_use","id":"t9","name":"Agent"}]}}`, at(21*time.Minute), wd))
 
 	got := parseClaudeSessionUsage(wd, usageStart, usageEnd)
 	wantUsage(t, got, 110+1+20+30+2, 200, 50+5+7+3+2)
 	haikuUSD := 13*0.10 + 100*0.125 + 200*0.01 + 57*0.50
 	opusUSD := 50*4.0 + 10*20.0
 	wantCost(t, got, (haikuUSD+opusUSD)/1e6)
+
+	if o := parseClaudeOrchestration(wd, usageStart, usageEnd); o != nil {
+		t.Fatalf("orchestration = %+v, want none: only the judge used a tool", o)
+	}
+}
+
+func TestClaudeUsageCostAndDuplicates(t *testing.T) {
+	home, wd := usageHome(t)
+	link := strings.Replace(wd, "model-1.5", "model_1.5", 1) // same encoded project directory
+	if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(wd, link); err != nil {
+		t.Fatal(err)
+	}
+	proj := filepath.Join(home, ".claude", "projects", encodeClaudeDir(link))
+	const opus = "claude-opus-5-5"
+	writeLog(t, filepath.Join(proj, "s1.jsonl"),
+		claudeMsg(time.Second, "", wd, opus, 10, 0, 0, 1),
+		fmt.Sprintf(`{"type":"result","timestamp":%q,"total_cost_usd":0.05}`, at(2*time.Second)))
+	writeLog(t, filepath.Join(proj, "s2.jsonl"),
+		claudeMsg(3*time.Second, "m1", wd, opus, 500, 1000, 2000, 50),
+		claudeMsg(3*time.Second, "m1", wd, opus, 0, 0, 0, 50))
+	got := parseClaudeSessionUsage(link, usageStart, usageEnd)
+	wantUsage(t, got, 10+1500, 2000, 1+50)
+	wantCost(t, got, 0.05+(500*4.0+1000*5.0+2000*0.20+50*20.0)/1e6)
+}
+
+func TestUsageWarnsWhenNothingIsPriced(t *testing.T) {
+	home, wd := usageHome(t)
+	writeLog(t, codexLog(home, "root"), codexMeta("root", "root", "", wd, 0), codexTurn(time.Second, "mystery-1"), codexTokens(2*time.Second, 10, 0, 1, 10, 0, 1))
+	writeLog(t, filepath.Join(home, ".claude", "projects", encodeClaudeDir(wd), "s.jsonl"), claudeMsg(time.Second, "m", wd, "mystery-2", 1, 0, 0, 1))
+	stderr := os.Stderr
+	defer func() { os.Stderr = stderr }()
+	f, err := os.Create(filepath.Join(home, "stderr"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	os.Stderr = f
+	parseCodexSessionUsage(wd, "", usageStart, usageEnd)
+	parseClaudeSessionUsage(wd, usageStart, usageEnd)
+	os.Stderr = stderr
+	raw, _ := os.ReadFile(f.Name())
+	if !strings.Contains(string(raw), "mystery-1") || !strings.Contains(string(raw), "mystery-2") {
+		t.Fatalf("unpriced models not reported: %q", raw)
+	}
 }
 
 // ---- agy fixtures ----
@@ -229,6 +301,7 @@ func TestAgyUsageFollowsSubagentLinks(t *testing.T) {
 		agyResult(3*time.Second, agyCreated("kid")),
 		agyResult(3*time.Second, "Showing lines 1 to 9\n"+agyCreated("quoted")),
 		`{"source":"MODEL","type":"GENERIC","content":"`+strings.Repeat("x", 5<<20)+`"}`,
+		strings.Replace(agyResult(4*time.Second, agyCreated("quoted")), "GENERIC", "PLANNER_RESPONSE", 1), // model prose
 		agyStep(60*time.Second, "x", 50, 100, 20))
 	writeLog(t, log("kid"), agyFirst(3*time.Second, "SYSTEM", "task"), agyStep(4*time.Second, "x", 7, 70, 3),
 		agyResult(5*time.Second, agyCreated("grandkid")), agyResult(5*time.Second, agyCreated("root")))
@@ -239,6 +312,8 @@ func TestAgyUsageFollowsSubagentLinks(t *testing.T) {
 	writeLog(t, log("quoted"), agyFirst(5*time.Second, "SYSTEM", wd), huge)
 	writeLog(t, log("supervisor"), agyFirst(-time.Hour, "USER_EXPLICIT", "watch "+wd), huge)
 	writeLog(t, log("mention"), agyFirst(time.Second, "USER_EXPLICIT", "about "+wd), agyStep(2*time.Second, wd+"-other/x", 1e6, 0, 1e6))
+	writeLog(t, log("backup"), agyFirst(time.Second, "USER_EXPLICIT", "copy"), agyStep(2*time.Second, "/backup"+wd+"/x", 1e6, 0, 1e6))
+	writeLog(t, log("later"), agyFirst(0, "USER_EXPLICIT", "wait"), agyStep(time.Second, "x", 1e6, 0, 1e6), agyStep(21*time.Minute, wd+"/x", 1, 0, 1))
 	writeLog(t, log("inspector"), agyFirst(9*time.Second, "USER_EXPLICIT", "inspect"), huge)
 	writeLog(t, log("judge"), agyFirst(20*time.Minute+5*time.Second, "USER_EXPLICIT", "judge"), agyStep(20*time.Minute+6*time.Second, wd, 1e6, 0, 1e6))
 
@@ -258,6 +333,17 @@ func TestJSONLScanner(t *testing.T) {
 		t.Fatalf("records %v, err %v", sizes, sc.Err())
 	}
 
+	// An oversized record is skipped; the ones after it are still read.
+	huge := io.LimitReader(zeros{}, maxJSONLLine+1)
+	sc = newJSONLScanner(io.MultiReader(strings.NewReader("one\n"), huge, strings.NewReader("\nlast\n")), "log")
+	got := ""
+	for sc.Scan() {
+		got += sc.Text()
+	}
+	if got != "one\nlast\n" || sc.Err() != nil {
+		t.Fatalf("read %d bytes, err %v; want the records around the oversized one", len(got), sc.Err())
+	}
+
 	broken := errors.New("disk gone")
 	sc = newJSONLScanner(io.MultiReader(strings.NewReader("one\n"), iotest.ErrReader(broken)), "log")
 	for sc.Scan() {
@@ -265,4 +351,13 @@ func TestJSONLScanner(t *testing.T) {
 	if !errors.Is(sc.Err(), broken) {
 		t.Fatalf("read error lost: %v", sc.Err())
 	}
+}
+
+type zeros struct{}
+
+func (zeros) Read(p []byte) (int, error) {
+	for i := range p {
+		p[i] = '0'
+	}
+	return len(p), nil
 }
