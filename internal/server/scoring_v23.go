@@ -158,9 +158,13 @@ type panelReport struct {
 	Overall      float64   `json:"overall"`
 	Correction   float64   `json:"correction"`
 	Summary      string    `json:"summary"`
-	Blind        bool      `json:"blind"`
-	Counted      bool      `json:"counted"`
-	Reason       string    `json:"reason,omitempty"` // why it does not count
+	// The judge's notes, with the names and shapes of the v2.2 "judge" block.
+	Strengths []string                  `json:"strengths,omitempty"`
+	Issues    []string                  `json:"issues,omitempty"`
+	Criteria  []runstore.CriterionScore `json:"criteria"`
+	Blind     bool                      `json:"blind"`
+	Counted   bool                      `json:"counted"`
+	Reason    string                    `json:"reason,omitempty"` // why it does not count
 }
 
 // judgeVerdict is what Visual Craft needs to know about the judging of one run.
@@ -194,6 +198,7 @@ func (p judgePanel) judge(b *runstore.RunBundle) judgeVerdict {
 		rep := panelReport{
 			RunID: runstore.PublicRunID(b.Meta), JudgeHarness: jr.JudgeHarness, JudgeModel: jr.JudgeModel, JudgeEffort: jr.JudgeEffort,
 			JudgedAt: jr.JudgedAt, Overall: jr.Overall, Correction: seat.Correction, Summary: jr.Summary, Blind: jr.Blind,
+			Strengths: jr.Strengths, Issues: jr.Issues, Criteria: jr.Criteria,
 		}
 		switch {
 		case !seated:
