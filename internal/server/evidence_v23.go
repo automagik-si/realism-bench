@@ -85,13 +85,6 @@ func (c correction) validate() error {
 		return fmt.Errorf("energy can only be %q", energyNotMeasured)
 	}
 	u := c.Usage
-	if u != nil {
-		for _, tokens := range u.ModelsServed {
-			if tokens < 0 {
-				return errors.New("models_served cannot have negative values")
-			}
-		}
-	}
 	switch {
 	case u == nil:
 	case u.TotalTokens <= 0 || u.InputTokens < 0 || u.CachedInputTokens < 0 || u.OutputTokens < 0 || u.ReasoningTokens < 0 || u.CostUSD < 0:
@@ -105,7 +98,7 @@ func (c correction) validate() error {
 	case u.CostCoverage != "" && u.CostSource == "":
 		return errors.New("cost_coverage needs a cost")
 	}
-	return nil
+	return u.CheckModelsServed()
 }
 
 var fieldName = regexp.MustCompile(`^[a-z0-9_]+$`)
@@ -146,12 +139,12 @@ func parseCorrection(line []byte) (correction, error) {
 	if dec.Decode(&struct{}{}) != io.EOF {
 		return c, errors.New("one JSON object per line")
 	}
-	if err := c.validate(); err != nil {
-		return c, err
-	}
 	keys := json.NewDecoder(bytes.NewReader(line))
 	_, _ = keys.Token()
-	return c, checkKeys(keys, true)
+	if err := checkKeys(keys, true); err != nil {
+		return c, err
+	}
+	return c, c.validate()
 }
 
 // corrections are the checked records of a store, resolved to its runs.

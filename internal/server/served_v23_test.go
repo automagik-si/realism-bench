@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"mime/multipart"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -19,8 +22,10 @@ func TestMixedModels(t *testing.T) {
 	opus := runstore.RunMeta{Model: "claude-opus-5-6-high"}
 	neon := runstore.RunMeta{Model: "google/gemini-4-neon"}
 	sol := runstore.RunMeta{Model: "gpt-6.2-sol"}
-	local := runstore.RunMeta{Model: "local/swarm", ProducingRoute: "local/swarm", ModelAliases: []string{"nightly"},
+	local := runstore.RunMeta{Model: "local/swarm", IsLocal: true, ProducingRoute: "local/swarm", ModelAliases: []string{"nightly"},
 		Recipe: &runstore.RecipeInfo{Model: "Qwen/Qwen4-35B", WeightsRepo: "example/Qwen4-35B-AWQ@4e5f06d72b5a"}}
+	remote := local
+	remote.IsLocal = false
 	for _, tc := range []struct {
 		name   string
 		meta   runstore.RunMeta
@@ -38,11 +43,13 @@ func TestMixedModels(t *testing.T) {
 		{"no names", opus, map[string]int64{"unknown": 9}, false},
 		{"no tokens", opus, map[string]int64{"claude-opus-5-6": 9, "claude-haiku-5-5": 0}, false},
 		{"recipe, weights, route and alias", local, map[string]int64{"qwen4-35b": 9, "local/qwen4-35b-awq": 9, "swarm": 9, "nightly": 9}, false},
-		{"one unrelated local route", local, map[string]int64{"vllm/main": 9}, false},
-		{"two unrelated local routes", local, map[string]int64{"main": 9, "side": 9}, true},
-		{"own route and another", local, map[string]int64{"swarm": 9, "side": 9}, true},
+		{"unrelated local routes", local, map[string]int64{"vllm/main": 9, "side": 9}, false},
+		{"own route and another", local, map[string]int64{"swarm": 9, "side": 9}, false},
+		{"unrelated route of an API", remote, map[string]int64{"vllm/main": 9}, true},
+		{"a name that says nothing", opus, map[string]int64{"-high": 9}, true},
+		{"two names that say nothing", local, map[string]int64{"/": 1, "vllm/main": 9}, false},
 	} {
-		tc.meta.Usage = &runstore.UsageInfo{ModelsServed: tc.served}
+		tc.meta.SuiteVersion, tc.meta.Usage = "2.0", &runstore.UsageInfo{ModelsServed: tc.served}
 		if got := server.MixedModels(tc.meta); got != tc.want {
 			t.Errorf("%s: mixed = %v, want %v", tc.name, got, tc.want)
 		}
@@ -52,14 +59,217 @@ func TestMixedModels(t *testing.T) {
 	}
 }
 
-// setServed records which models served a fixture run.
+// The label does not depend on how much the other model served, from one token to all of them.
+func TestMixedModelsAtEveryShare(t *testing.T) {
+	const total = 3000
+	qwen := runstore.RunMeta{Model: "qwen/qwen4-35b-a3b"}
+	localQwen := qwen
+	localQwen.IsLocal = true
+	for _, tc := range []struct {
+		meta         runstore.RunMeta
+		own, another string
+		want         bool
+	}{
+		{localQwen, "qwen4-35b-a3b", "claude-opus-5-6", true},
+		{localQwen, "qwen4-35b-a3b", "gpt-oss-120b", true},
+		{localQwen, "qwen4-35b-a3b", "local/gemma-4-31b-it", true},
+		{localQwen, "qwen4-35b-a3b", "vllm/main", false},
+		{qwen, "qwen4-35b-a3b", "claude-opus-5-6", true},
+		{qwen, "qwen4-35b-a3b", "deepseek-v4-flash", true},
+		{runstore.RunMeta{Model: "claude-opus-5-6"}, "claude-opus-5-6", "qwen4-35b-a3b", true},
+		{runstore.RunMeta{Model: "claude-opus-5-6"}, "claude-opus-5-6", "gpt-6.3-astra", true},
+		{runstore.RunMeta{Model: "gpt-6.3-astra"}, "gpt-6.3-astra", "gpt-6-luna", true},
+	} {
+		for _, share := range []int64{0, 1, total / 2, total - 1, total} {
+			served := map[string]int64{tc.own: total - share, tc.another: share}
+			tc.meta.SuiteVersion, tc.meta.Usage = "2.0", &runstore.UsageInfo{TotalTokens: total, ModelsServed: served}
+			if got := server.MixedModels(tc.meta); got != (tc.want && share > 0) {
+				t.Errorf("%s, local=%v, %v: mixed = %v", tc.meta.Model, tc.meta.IsLocal, served, got)
+			}
+		}
+	}
+}
+
+// A route of a local server that nobody can place leaves the rank alone and is shown by name.
+func TestUnrecognizedLocalRouteIsShown(t *testing.T) {
+	st := seedPanelStore(t)
+	id := v23RunID(v23Neutral, "r-wet-lot")
+	_, before := v23BoardOf(t, st)
+	setServed(t, st, id, map[string]int64{"qwen4-35b-a3b": 1000, "vllm/main": 1500, "/home/alice-secret/side.gguf": 500})
+	b, err := st.Load(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !b.Meta.EffectiveIsLocal() {
+		t.Fatal("the fixture run must be local")
+	}
+	const want = `["local/side.gguf","vllm/main"]`
+	type named struct {
+		ID     string          `json:"id"`
+		Model  string          `json:"model"`
+		Rank   int             `json:"rank"`
+		Mixed  bool            `json:"mixed_models"`
+		Names  json.RawMessage `json:"unrecognized_models"`
+		Scenes []named         `json:"scene_scores"`
+	}
+	_, body := v23Get(t, st, false, "/api/v1/leaderboard?suite=2.0&scoring=v2.3")
+	var board struct{ Rows []named }
+	if err := json.Unmarshal(body, &board); err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range board.Rows {
+		wantNames := ""
+		if r.Model == v23Neutral {
+			wantNames = want
+		}
+		if string(r.Names) != wantNames || r.Mixed || r.Rank != before[r.Model].Rank {
+			t.Errorf("row %s: names %s, mixed %v, rank %d, was %d", r.Model, r.Names, r.Mixed, r.Rank, before[r.Model].Rank)
+		}
+		for _, sc := range r.Scenes {
+			if (string(sc.Names) == want) != (r.Model == v23Neutral && sc.ID == "r-wet-lot") {
+				t.Errorf("row %s, scene %s: names %s", r.Model, sc.ID, sc.Names)
+			}
+		}
+	}
+	_, body = v23Get(t, st, false, "/api/v1/runs/"+id+"?scoring=v2.3")
+	var page struct{ Score named }
+	if err := json.Unmarshal(body, &page); err != nil || string(page.Score.Names) != want || page.Score.Mixed {
+		t.Errorf("run page (%v): %s, mixed %v", err, page.Score.Names, page.Score.Mixed)
+	}
+	if _, body = v23Get(t, st, false, "/api/v1/leaderboard?suite=2.0&scoring=v2.2"); bytes.Contains(body, []byte("unrecognized")) {
+		t.Error("v2.2 names the routes")
+	}
+}
+
+// privateNames are names that a session log can hold, each with a part that must stay private.
+var privateNames = []string{
+	"/home/alice-secret/qwen4.gguf", "/Users/alice-secret/models/qwen4.gguf", "~/alice-secret/qwen4.gguf", "/srv/alice-secret/qwen4",
+	"home/alice-secret/qwen4", "local/alice-secret/qwen4", "http://user:alice-secret@10.0.0.5:8000/qwen4", "https://alice-secret.example/v1/qwen4",
+	`C:\Users\alice-secret\models\qwen4.gguf`, "C:/Users/alice-secret/qwen4.gguf", `\\alice-secret\share\qwen4`,
+	"alice-secret.ts.net:8000/qwen4", "alice-secret.local/qwen4", "alice-secret:8000/qwen4", "10.0.0.5:8000/qwen4", "10.0.0.5", "alice-secret@10.0.0.5",
+}
+
+func holdsPrivateName(body []byte) bool {
+	return bytes.Contains(body, []byte("alice-secret")) || bytes.Contains(body, []byte("10.0.0.5"))
+}
+
+// Names from the logs are cleaned in uploads, stored runs and corrections, and no token is lost.
+func TestServedModelNamesKeepSecrets(t *testing.T) {
+	served, total := map[string]int64{}, int64(0)
+	for i, name := range privateNames {
+		served[name] = int64(1) << i
+		total += served[name]
+	}
+	check := func(what string, st *runstore.Store, id string) {
+		t.Helper()
+		for _, path := range []string{"/api/v1/runs/" + id + "?scoring=v2.3", "/api/v1/runs/" + id, "/api/v1/runs", "/api/v1/leaderboard?suite=2.0&scoring=v2.3"} {
+			if code, body := v23Get(t, st, false, path); code != http.StatusOK || holdsPrivateName(body) {
+				t.Errorf("%s: %s = %d: %s", what, path, code, body)
+			}
+		}
+		var page struct {
+			Score struct{ Usage runstore.UsageInfo }
+		}
+		_, body := v23Get(t, st, false, "/api/v1/runs/"+id+"?scoring=v2.3")
+		_ = json.Unmarshal(body, &page)
+		sum := int64(0)
+		for _, tokens := range page.Score.Usage.ModelsServed {
+			sum += tokens
+		}
+		if sum != total {
+			t.Errorf("%s: %d of %d tokens left: %v", what, sum, total, page.Score.Usage.ModelsServed)
+		}
+	}
+	for _, local := range []bool{false, true} {
+		st := seedPanelStore(t)
+		id := v23RunID(v23OpenAI, "r-wet-lot")
+		setServed(t, st, id, served)
+		b, err := st.Load(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.Meta.IsLocal, b.Meta.Usage.TotalTokens = local, total
+		if err := st.SaveMeta(b.Dir, b.Meta); err != nil {
+			t.Fatal(err)
+		}
+		check("stored", st, id)
+
+		uploaded := uploadRun(t, st, b.Meta)
+		if raw, err := os.ReadFile(filepath.Join(st.RunsDir(), filepath.FromSlash(uploaded), "meta.json")); err != nil || holdsPrivateName(raw) {
+			t.Errorf("the upload is stored as %s (%v)", raw, err)
+		}
+		check("uploaded", st, uploaded)
+
+		usage, _ := json.Marshal(b.Meta.Usage)
+		id = v23RunID(v23Claude, "r-wet-lot")
+		writeCorrections(t, st, `{"run_id":"`+id+`","date":"2026-01-02","source":"x","reason":"y","usage":`+string(usage)+`}`)
+		check("corrected", st, id)
+	}
+}
+
+// What a run says about its models must add up, or the server does not take it.
+func TestInconsistentServedModelsAreRefused(t *testing.T) {
+	for name, tc := range map[string]struct {
+		total  int64
+		served string
+		ok     bool
+	}{
+		"adds up":                    {3000, `{"gpt-6.3-astra":2000,"unknown":1000}`, true},
+		"negative":                   {3000, `{"gpt-6.3-astra":3500,"claude-opus-5-6":-500}`, false},
+		"negative that cancels":      {3000, `{"gpt-6.3-astra":3000,"/srv/a/claude-opus-5-6":500,"/srv/b/claude-opus-5-6":-500}`, false},
+		"zero":                       {3000, `{"gpt-6.3-astra":3000,"claude-opus-5-6":0}`, false},
+		"empty name":                 {3000, `{"":3000}`, false},
+		"blank name":                 {3000, `{" ":1,"gpt-6.3-astra":2999}`, false},
+		"no names":                   {3000, `{}`, false},
+		"no total":                   {0, `{"gpt-6.3-astra":5000}`, false},
+		"tokens nobody accounts for": {3000, `{"gpt-6.3-astra":1}`, false},
+		"more than the total":        {3000, `{"gpt-6.3-astra":2000,"unknown":1001}`, false},
+		"more than fits in a number": {3000, `{"a":9223372036854775807,"b":9223372036854775807,"c":3002}`, false},
+	} {
+		usage := fmt.Sprintf(`{"input_tokens":1000,"output_tokens":2000,"total_tokens":%d,"models_served":%s}`, tc.total, tc.served)
+		st := seedV23Store(t)
+		runs := func() int {
+			list, err := st.List("")
+			if err != nil {
+				t.Fatal(err)
+			}
+			return len(list)
+		}
+		stored := runs()
+		var body bytes.Buffer
+		mw := multipart.NewWriter(&body)
+		_ = mw.WriteField("meta", `{"task":"r-wet-lot","suite_version":"2.0","user":"bench","harness":"codex","model":"gpt-6.3-astra","usage":`+usage+`}`)
+		_ = mw.WriteField("eval", `{"passed":true}`)
+		_ = mw.Close()
+		srv := server.New(server.Options{Store: st, AllowSubmit: true, SubmitToken: "tok"})
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, submission(&body, mw))
+		srv.Close()
+		want, added := http.StatusBadRequest, 0
+		if tc.ok {
+			want, added = http.StatusCreated, 1
+		}
+		if rec.Code != want || runs() != stored+added || (!tc.ok && !strings.Contains(rec.Body.String(), "models_served")) {
+			t.Errorf("%s: upload = %d, %d new runs: %s", name, rec.Code, runs()-stored, rec.Body)
+		}
+
+		id := v23RunID(v23OpenAI, "r-wet-lot")
+		writeCorrections(t, st, `{"run_id":"`+id+`","date":"2026-01-02","source":"x","reason":"y","usage":`+usage+`}`)
+		code, raw := v23Get(t, st, false, "/api/v1/runs/"+id+"?scoring=v2.3")
+		if (code == http.StatusOK) != tc.ok || (!tc.ok && !bytes.Contains(raw, []byte("line 1"))) {
+			t.Errorf("%s: corrected run page = %d: %.200s", name, code, raw)
+		}
+	}
+}
+
+// setServed records what really ran in a fixture run.
 func setServed(t *testing.T, st *runstore.Store, id string, served map[string]int64) {
 	t.Helper()
 	b, err := st.Load(id)
 	if err != nil {
 		t.Fatal(err)
 	}
-	b.Meta.Usage.ModelsServed = served
+	b.Meta.Usage.ModelsServed, b.Meta.Sandbox = served, "none"
 	if err := st.SaveMeta(b.Dir, b.Meta); err != nil {
 		t.Fatal(err)
 	}
@@ -148,7 +358,7 @@ func TestMixedRunHasNoRankAndNoAward(t *testing.T) {
 		t.Errorf("run page: %+v", page)
 	}
 	if _, after := v23Get(t, st, false, v22); !bytes.Equal(after, v22Before) {
-		t.Error("the served models changed the v2.2 board")
+		t.Error("the fields about what really ran changed the v2.2 board")
 	}
 }
 
@@ -159,7 +369,7 @@ func TestServedModelNamesAreHostNeutral(t *testing.T) {
 	setServed(t, st, id, map[string]int64{"/srv/private/weights/qwen4-35b": 2000, "/mnt/private/weights/qwen4-35b": 1000})
 	for _, path := range []string{"/api/v1/runs/" + id + "?scoring=v2.3", "/api/v1/runs/" + id, "/api/v1/runs"} {
 		_, body := v23Get(t, st, false, path)
-		if bytes.Contains(body, []byte("private")) || !bytes.Contains(body, []byte(`"models_served":{"local/weights/qwen4-35b":3000}`)) {
+		if bytes.Contains(body, []byte("private")) || !bytes.Contains(body, []byte(`"models_served":{"hidden-name":3000}`)) {
 			t.Errorf("%s: %s", path, body)
 		}
 	}

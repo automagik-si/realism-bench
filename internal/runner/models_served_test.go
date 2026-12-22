@@ -30,7 +30,7 @@ func TestUsageNamesTheModelsServed(t *testing.T) {
 			session := filepath.Join(home, ".claude", "projects", encodeClaudeDir(wd), "s")
 			writeLog(t, session+".jsonl",
 				claudeMsg(time.Second, "m1", wd, "claude-opus-5-6[1m]", 1, 20, 300, 4000),
-				claudeMsg(2*time.Second, "m2", wd, "", 5, 0, 0, 0),
+				claudeMsg(2*time.Second, "m2", wd, " ", 5, 0, 0, 0),
 				claudeMsg(3*time.Second, "m3", wd, "<synthetic>", 0, 0, 0, 0))
 			writeLog(t, filepath.Join(session, "subagents", "agent-a.jsonl"), claudeMsg(4*time.Second, "a1", wd, "claude-haiku-5-5", 6, 0, 0, 1))
 			return parseClaudeSessionUsage(wd, usageStart, usageEnd, local)
@@ -48,10 +48,11 @@ func TestUsageNamesTheModelsServed(t *testing.T) {
 				return fmt.Sprintf(`{"type":"message","message":{"model":%q,"usage":{"input":1,"output":20,"cacheRead":300,"cacheWrite":4000,"reasoningTokens":9}}}`, model)
 			}
 			top, sub := filepath.Join(home, "top.jsonl"), filepath.Join(home, "sub.jsonl")
-			writeLog(t, top, `{"type":"model_change","model":"zai/glm-5.2"}`, msg("glm-5.2"), msg("glm-5.2"))
+			writeLog(t, top, `{"type":"model_change","model":"zai/glm-5.2"}`, msg("glm-5.2"), msg("glm-5.2"),
+				`{"type":"model_change","model":"zai/glm-5.2-air"}`, `{"type":"message","message":{"usage":{"input":7}}}`)
 			writeLog(t, sub, msg("deepseek-v4-flash"))
 			return parseOmpStyleUsageFiles([]string{top, sub})
-		}, map[string]int64{"glm-5.2": 8642, "deepseek-v4-flash": 4321}},
+		}, map[string]int64{"glm-5.2": 8642, "zai/glm-5.2-air": 7, "deepseek-v4-flash": 4321}},
 		"alex": {func(home, _ string, _ bool) *runstore.UsageInfo {
 			const msg = `{"type":"message","message":{"usage":{"input":10,"output":1}}}`
 			top, sub, bare := filepath.Join(home, "top.jsonl"), filepath.Join(home, "sub.jsonl"), filepath.Join(home, "bare.jsonl")
@@ -79,13 +80,37 @@ func TestUsageNamesTheModelsServed(t *testing.T) {
 			if !maps.Equal(got.ModelsServed, tc.want) {
 				t.Errorf("%s, local=%v: served %v, want %v", name, local, got.ModelsServed, tc.want)
 			}
-			sum := int64(0)
-			for _, tokens := range got.ModelsServed {
-				sum += tokens
+			if err := got.CheckModelsServed(); err != nil {
+				t.Errorf("%s, local=%v: the server would refuse this run: %v", name, local, err)
 			}
-			if sum != got.TotalTokens {
-				t.Errorf("%s, local=%v: tokens per model add up to %d of %d", name, local, sum, got.TotalTokens)
+		}
+	}
+}
+
+// A log with impossible counts still gives a run that the server accepts.
+func TestUsageOfABrokenLogCanBeSubmitted(t *testing.T) {
+	const good, negative = `{"type":"message","message":{"model":"glm-5.2","usage":{"input":100}}}`, `{"type":"message","message":{"model":"glm-5.2-air","usage":{"input":-30}}}`
+	for name, tc := range map[string]struct {
+		lines []string
+		want  map[string]int64
+	}{
+		"good":             {[]string{good}, map[string]int64{"glm-5.2": 100}},
+		"negative request": {[]string{good, negative}, nil},
+		"nothing left":     {[]string{negative}, nil},
+	} {
+		home, wd := usageHome(t)
+		sessions := filepath.Join(home, "sessions")
+		t.Setenv("ALEX_SESSIONS_DIR", sessions)
+		writeLog(t, filepath.Join(sessions, encodeSessionDir(wd), "s.jsonl"), append([]string{fmt.Sprintf(`{"type":"session_meta","cwd":%q,"timestamp":%q}`, wd, at(time.Second))}, tc.lines...)...)
+		got := CollectUsage(TelemetryOpts{Harness: "alex", WorkDir: wd, Model: "glm-5.2"}, usageStart, usageEnd, false, vllmSnapshot{}, vllmSnapshot{}, nil)
+		if got == nil {
+			if name == "good" {
+				t.Error("the log was not read")
 			}
+			continue
+		}
+		if err := got.CheckModelsServed(); err != nil || !maps.Equal(got.ModelsServed, tc.want) {
+			t.Errorf("%s: %+v: %v", name, got, err)
 		}
 	}
 }

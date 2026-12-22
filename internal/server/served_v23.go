@@ -2,6 +2,7 @@ package server
 
 import (
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/automagik-si/realism-bench/v2/internal/runstore"
@@ -48,24 +49,28 @@ func servedModels(meta runstore.RunMeta) []string {
 	return names
 }
 
-// mixedModels reports whether another model served any of the run's tokens.
-func mixedModels(meta runstore.RunMeta) bool {
+// foreignModels sorts the names that served tokens of the run and are not its own. Another model
+// makes the run mixed, however few or many tokens it served. A name of no known vendor can be a
+// route of the local server, which says nothing about the weights: on a local run it is only
+// listed, by its public name.
+func foreignModels(meta runstore.RunMeta) (mixed bool, unrecognized []string) {
+	if len(servedModels(meta)) == 0 {
+		return false, nil
+	}
+	meta = runstore.SanitizeMetaForPublic(meta) // so that every server decides alike
 	own := map[string]bool{}
 	for _, name := range ownModelNames(meta) {
 		own[comparableModel(name)] = true
 	}
-	ownServed, others := false, map[string]bool{}
 	for _, name := range servedModels(meta) {
-		if key := comparableModel(name); own[key] {
-			ownServed = true
-		} else {
-			others[key] = true
+		switch {
+		case own[comparableModel(name)]:
+		case meta.EffectiveIsLocal() && len(modelFamilies(name)) == 0:
+			unrecognized = append(unrecognized, name)
+		default:
+			mixed = true
 		}
 	}
-	if ownServed || len(others) != 1 {
-		return len(others) > 0
-	}
-	// One foreign name for everything. A local server often answers under a route name that says
-	// nothing about the weights, so it takes two names of known vendors to tell models apart.
-	return len(modelFamilies(servedModels(meta)...)) > 0 && len(modelFamilies(ownModelNames(meta)...)) > 0
+	slices.Sort(unrecognized)
+	return mixed, unrecognized
 }
