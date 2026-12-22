@@ -321,6 +321,23 @@ export function pairsText(row: LeaderboardRow): string {
   );
 }
 
+/* The models that answered */
+
+export interface Served {
+  /** Tokens for each name in the log, largest first. */
+  models: [name: string, tokens: number][];
+  /** Tokens for which the log gives no name. */
+  unnamed: number;
+}
+
+export function runServed(run: RunBundle): Served {
+  const all = Object.entries(usageOf(run)?.models_served ?? {}).filter(([, n]) => amount(n) !== null);
+  return {
+    models: all.filter(([name]) => name !== "unknown").sort((a, b) => b[1] - a[1]),
+    unnamed: all.find(([name]) => name === "unknown")?.[1] ?? 0,
+  };
+}
+
 /* Attempts */
 
 /** Empty when the server does not count attempts, as in v2.2. That says nothing about failures. */

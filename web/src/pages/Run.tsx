@@ -6,7 +6,7 @@ import { CopyButton, Facts, Parts, TooLow } from "../components/Parts";
 import { Link, runLink } from "../nav";
 import { WRONG_CHIP_ENERGY } from "../power.ts";
 import {
-  costText, failureCounts, fpsText, helpersText, join, mark as given, NOT_MEASURED, ratingsText, runCost, runEnergy, runEnergyText, runFailure, runJudge, runTokens, sceneJudge, takenForRealText, timeText, tokensText,
+  costText, failureCounts, fpsText, helpersText, join, mark as given, NOT_MEASURED, ratingsText, runCost, runEnergy, runEnergyText, runFailure, runJudge, runServed, runTokens, sceneJudge, takenForRealText, timeText, tokensText,
 } from "../values.ts";
 import {
   countText, criterionName, criterionText, effortText, failureFacts, failureNotes, idText, isSuite2Scoring, judgeWord, modelName, notCountedText, points,
@@ -116,7 +116,7 @@ export function RunView({ run, voteCutoff, counts }: { run: RunBundle; voteCutof
   const mark = runJudge(run);
   const failure = runFailure(run);
   const failed = failure !== null;
-  const notes = runNotes(run, failure, counts);
+  const notes = runNotes(run, failure, runServed(run), counts);
   const cost = runCost(run);
   const costNote = cost && join(!cost.low && cost.note, cost.before && `corrected from ${costText(cost.before)}`);
   // The total of a failure is always 0. Only one that counts has a score.
@@ -467,7 +467,7 @@ function Making({ run, scored }: { run: RunBundle; scored: boolean }) {
             ["Why it is too low", runEnergy(run)?.low && !runCost(run)?.low && WRONG_CHIP_ENERGY],
             ["Helpers", helpersText(meta.orchestration)],
             ["Speed of writing", speed && `${speed.toFixed(1)} tokens a second`],
-            ["AI models that answered", servedText(run)],
+            ["AI models that answered", servedText(runServed(run))],
             ["Sandbox", meta.sandbox ? (meta.sandbox === "none" ? "No" : "Yes, the agent was closed off from the rest of the computer") : ""],
             ["Plays at", ev?.avg_fps ? `${fpsText(ev.avg_fps)}${ev.realtime ? ", real time" : ""}` : ""],
             ["Human ratings", ratingsText(score)],

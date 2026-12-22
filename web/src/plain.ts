@@ -1,7 +1,7 @@
 // Turns the API's codes and raw numbers into plain English. Nothing here changes a value.
 import { formatTokens, friendlyModelName } from "./types.ts";
 import type { CorrectionNote, LeaderboardResponse, LeaderboardRow, RunBundle, SceneScore } from "./types.ts";
-import type { Failure } from "./values.ts";
+import type { Failure, Served } from "./values.ts";
 
 type Named = { model: string; effort?: string; recipe?: { model?: string } | null };
 
@@ -75,7 +75,7 @@ const REASONS: Record<string, string> = {
   incomplete_wall: "build time is missing for some scenes",
   incomplete_cost: "cost is missing for some scenes",
   mixed_row_judges: "its scenes were scored by different judges",
-  mixed_models: "more than one AI model worked on it",
+  mixed_models: "some or all of the work was logged under another model name",
   pending_eval: "some scenes have not been checked yet",
   unclassified_failure: "nobody has decided yet why one of its attempts failed",
   missing_started_at: "the start time is missing for some scenes",
@@ -126,7 +126,7 @@ export function countText(n: number, one: string, many = `${one}s`): string {
 /** What a reader must know before comparing this row with another one. */
 export function rowTags(row: LeaderboardRow): string[] {
   const tags: string[] = [];
-  if (row.mixed_models || row.exclusion_reasons?.includes("mixed_models")) tags.push("More than one AI model worked on it");
+  if (row.mixed_models || row.exclusion_reasons?.includes("mixed_models")) tags.push("No rank: work logged under another model name");
   if (!row.is_reality && row.scenes_total > 0 && (row.scenes_passed ?? row.scenes_total) < row.scenes_total) {
     tags.push(`${row.scenes_passed ?? 0} of ${row.scenes_total} scenes passed`);
   }
@@ -152,7 +152,7 @@ export function sceneNotes(s: SceneScore): string[] {
   if (!s.completed) notes.push("Not finished");
   else if (!s.evaluated) notes.push("Not checked yet");
   else if (!s.passed) notes.push(`Failed${s.failure_reason ? `: ${s.failure_reason}` : ""}`);
-  if (s.mixed_models) notes.push("More than one AI model worked on it");
+  if (s.mixed_models) notes.push("Some or all of the work was logged under another model name");
   if (s.passed && judgingProblem(s.judge_status)) notes.push(judgingProblem(s.judge_status));
   for (const c of s.corrections ?? []) notes.push(`Corrected: ${correctedText(c)} (${c.reason.replace(/\.$/, "")})`);
   return notes;
@@ -222,23 +222,62 @@ function failureNote({ category, reason }: Failure, counts?: boolean | null): st
 }
 
 /** What a reader must know before looking at the numbers of a run. */
-export function runNotes({ score }: RunBundle, failure: Failure | null, counts?: boolean | null): string[] {
+export function runNotes({ score }: RunBundle, failure: Failure | null, served: Served, counts?: boolean | null): string[] {
   const notes = failure ? [failureNote(failure, counts)] : [];
-  if (score?.mixed_models) {
-    notes.push("More than one AI model worked on this scene. The score stays, but the model gets no rank and no award.");
-  }
+  if (score?.mixed_models) notes.push(`${mixedNote(served)} The score stays, but the model gets no rank and no award.`);
   if (score?.energy_status === "not_measured") {
     notes.push("Energy counts as not measured, because the stored reading cannot be trusted.");
   }
   return [...notes, ...correctionNotes(score)];
 }
 
-/** The AI models that answered, with their tokens, largest first. Empty when nobody recorded it. */
-export function servedText({ meta, score }: RunBundle): string {
-  return Object.entries((score?.usage ?? meta.usage)?.models_served ?? {})
-    .sort((a, b) => b[1] - a[1])
-    .map(([m, n]) => `${m === "unknown" ? "Name not recorded" : friendlyModelName(m)}${n > 0 ? `, ${formatTokens(n)} tokens` : ""}`)
-    .join("; ");
+// The server puts these in the place of a name that could hold a path, a user or a private host.
+const HIDDEN: Record<string, string> = {
+  "hidden-anthropic": "a Claude model",
+  "hidden-google": "a Google model",
+  "hidden-openai": "an OpenAI model",
+  "hidden-name": "a model of an unknown company",
+};
+
+function servedName(name: string): string {
+  return HIDDEN[name] ? `${HIDDEN[name]} (name hidden because it could contain private details)` : friendlyModelName(name);
+}
+
+const SAME_MODEL = /(\[1m\]|-latest|-tiered|-fast|-minimal|-low|-medium|-high|-xhigh|-max|-ultra|-off|-auto|-\d{8}|-\d{4}-\d{2}-\d{2})$/;
+
+/** Two names of one model give the same key. The server compares them in this way too. */
+export function modelKey(name: string): string {
+  let key = name.trim().toLowerCase();
+  if (key.indexOf("@") > key.indexOf("/")) key = key.slice(0, key.indexOf("@"));
+  key = key.slice(key.lastIndexOf("/") + 1);
+  while (SAME_MODEL.test(key)) key = key.replace(SAME_MODEL, "");
+  return key.replaceAll(".", "-");
+}
+
+function listed(names: string[]): string {
+  return names.length < 2 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
+}
+
+/** What the log says about a run that another model did, or helped with. Nobody can check a hidden name. */
+function mixedNote({ models, unnamed }: Served): string {
+  const names = models.map(([name]) => name).filter((name, i, all) => all.findIndex((other) => modelKey(other) === modelKey(name)) === i);
+  const known = names.filter((name) => !HIDDEN[name]).length;
+  const rest = unnamed > 0 ? ` For ${formatTokens(unnamed)} tokens the log gives no name.` : "";
+  if (!names.length) return "Some or all of the work was logged under another model name.";
+  if (names.length === 1) {
+    const did = `According to the log, ${servedName(names[0])} did ${unnamed > 0 ? "the" : "all of the"} work`;
+    return `${did}${known ? ", not the model that this run is named after." : ". Nobody can check whether it is the model that this run is named after."}${rest}`;
+  }
+  const doubt = known > 1 ? "Not all of them are the model that this run is named after." : "Nobody can check whether all of them are the model that this run is named after.";
+  return `According to the log, several AI models did the work: ${listed(names.map(servedName))}. ${doubt}${rest}`;
+}
+
+/** Every name in the log, with its tokens. Empty when nobody recorded them. */
+export function servedText({ models, unnamed }: Served): string {
+  const text = models.map(([name, n]) => `${servedName(name)}, ${formatTokens(n)} tokens`);
+  if (unnamed > 0) text.push(`${text.length ? "name" : "Name"} not recorded for ${formatTokens(unnamed)} tokens`);
+  const all = text.join("; ");
+  return all.charAt(0).toUpperCase() + all.slice(1);
 }
 
 /** The pictures keep the server's order, which puts models with a rank before those without. */
@@ -248,8 +287,7 @@ export function orderText(rows: LeaderboardRow[]): string {
 }
 
 export function judgeNames(models?: string[]): string {
-  const names = (models ?? []).map((m) => friendlyModelName(m));
-  return names.length < 2 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
+  return listed((models ?? []).map((m) => friendlyModelName(m)));
 }
 
 /**
