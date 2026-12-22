@@ -110,6 +110,9 @@ type Server struct {
 	// one pair or challenge is recorded once and one verified human votes once per matchup.
 	voteMu sync.Mutex
 
+	// failureMu keeps two uploads of one failed attempt from storing two records.
+	failureMu sync.Mutex
+
 	allowedOrigins map[string]bool
 
 	// arenas holds the manifest arenas under <store>/arenas, their open blind pairs and asset
@@ -245,6 +248,11 @@ func publicBundle(b *runstore.RunBundle) *runstore.RunBundle {
 	cp.Meta.PublicID = ""
 	cp.Meta.ModelAliases = nil  // internal comparison identities only
 	cp.Meta.ProducingRoute = "" // internal routing metadata only
+	if cp.Meta.Failure != nil {
+		f := *cp.Meta.Failure
+		f.Reason = sanitizeFailureText(f.Reason)
+		cp.Meta.Failure = &f
+	}
 	isV2 := effectiveSuiteVersion(cp.Meta.SuiteVersion) == tasks.SuiteVersionV2
 	if !isV2 {
 		cp.Meta = stripV22FieldsForLegacyMeta(cp.Meta)
@@ -2527,11 +2535,11 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 	var allStoreRunsForSharedEnergy []runstore.RunBundle
 	loadedFullStoreForSharedEnergy := false
 	ensureSharedEnergyPool := func() []runstore.RunBundle {
-		if taskFilter == "" {
-			return rawAllRuns
-		}
 		if scoring == scoringVersionV23 {
 			return scored.all
+		}
+		if taskFilter == "" {
+			return rawAllRuns
 		}
 		if !loadedFullStoreForSharedEnergy {
 			loadedFullStoreForSharedEnergy = true
@@ -3283,7 +3291,9 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 			r.ScoringVersion = scoringVersionV22 // relabelled with the requested version at the end
 			if scoring == scoringVersionV23 {
 				r.JudgePanel = currentSeason.Panel.ID
-				r.AttemptTally = scored.attempts[agg.key]
+				r.AttemptTally = scored.tallyOf(agg.key, func(task string) bool {
+					return tierFilter == "" || strings.ToLower(taskTiers[task]) == tierFilter
+				})
 			}
 			r.verifiedLocal = v2AllSelectedVerifiedLocal
 			r.HardwareGPU = selectedHardwareGPU
@@ -4159,6 +4169,9 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 			} else if v22CostDocumentedPassed < len(activeScenes) {
 				reasons = append(reasons, "unverified_cost_provenance")
 			}
+			if r.needsReview() {
+				reasons = append(reasons, "unclassified_failure")
+			}
 			r.ExclusionReasons = reasons
 			if len(reasons) == 0 {
 				r.Eligible = true
@@ -4236,7 +4249,7 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 	sort.Strings(boardJudgeModels)
 	crossJudgeHeterogeneous := len(boardJudgeModels) > 1 && scoring == scoringVersionV22
 	boardProvisional := crossJudgeHeterogeneous || exploratory
-	boardProvisionalReason := ""
+	boardProvisionalReason, needReview := "", false
 	if exploratory {
 		boardProvisionalReason = "Exploratory best-of-history attempt selection is active; official ranks use earliest pinned attempts."
 	} else if crossJudgeHeterogeneous {
@@ -4244,17 +4257,20 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 	}
 	for i := range rows {
 		if rows[i].ScoringVersion == scoringVersionV22 && !rows[i].IsReality {
-			rows[i].Provisional = crossJudgeHeterogeneous || exploratory || !rows[i].Eligible || rows[i].CostBasis == "provisional_proxy" || rows[i].needsReview()
+			rows[i].Provisional = crossJudgeHeterogeneous || exploratory || !rows[i].Eligible || rows[i].CostBasis == "provisional_proxy"
 			if crossJudgeHeterogeneous || exploratory {
 				rows[i].Competitive = false
 			}
-			if rows[i].Provisional && !boardProvisional {
-				boardProvisional = true
-				if boardProvisionalReason == "" {
-					boardProvisionalReason = "Some configurations have pending evaluation, partial judging, or incomplete telemetry."
-				}
+			boardProvisional = boardProvisional || rows[i].Provisional
+			needReview = needReview || rows[i].needsReview()
+			onlyReview := rows[i].needsReview() && len(rows[i].ExclusionReasons) == 1 && rows[i].CostBasis != "provisional_proxy"
+			if rows[i].Provisional && !onlyReview && boardProvisionalReason == "" {
+				boardProvisionalReason = "Some configurations have pending evaluation, partial judging, or incomplete telemetry."
 			}
 		}
+	}
+	if needReview {
+		boardProvisionalReason = strings.TrimSpace(boardProvisionalReason + " A configuration with an unclassified failure is not ranked until someone classifies it.")
 	}
 	categories, paretoConfigs := computeV22OutlierCategoriesAndBadges(rows, scoreMode, crossJudgeHeterogeneous || exploratory, voteCutoffStr)
 
@@ -4793,6 +4809,9 @@ func (s *Server) handleRunDetail(w http.ResponseWriter, r *http.Request) {
 			out["judges"] = verdict.reports
 			scoreOut["energy_status"] = scored.corrections.energyStatus(stored, b.Meta)
 			scoreOut["usage"] = b.Meta.Usage
+			if category := failureCategory(b); category != "" {
+				scoreOut["failure_category"] = category
+			}
 			scoreOut["corrections"] = scored.corrections.notes(b.Meta)
 		}
 		writeJSON(w, http.StatusOK, out)

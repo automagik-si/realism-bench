@@ -1054,7 +1054,7 @@ func cmdSubmit(args []string) error {
 		}
 		f := runstore.FailureInfo{Category: *failure, Reason: strings.TrimSpace(*failureReason)}
 		if f.Reason == "" && bundle.Eval != nil {
-			f.Reason = bundle.Eval.FailureReason
+			f.Reason = strings.TrimSpace(bundle.Eval.FailureReason)
 		}
 		if !runstore.ValidFailureCategory(f.Category) || f.Reason == "" {
 			return fmt.Errorf("--failure needs a known category, and --failure-reason when the evaluator gave none")
@@ -1143,7 +1143,9 @@ func cmdSubmit(args []string) error {
 	if err := client.ValidatePublishable(bundle); err != nil {
 		return err
 	}
-	if resolvedRecipe != nil {
+	// A failure record is a copy of the run's metadata. The run itself stays as it is.
+	keepLocal := *failure != ""
+	if resolvedRecipe != nil && !keepLocal {
 		if err := store.SaveMeta(bundle.Dir, bundle.Meta); err != nil {
 			return fmt.Errorf("save local meta with recipe: %w", err)
 		}
@@ -1156,8 +1158,10 @@ func cmdSubmit(args []string) error {
 	if err != nil {
 		return err
 	}
-	bundle.Meta.SubmittedURL = res.URL
-	_ = store.SaveMeta(bundle.Dir, bundle.Meta)
+	if !keepLocal {
+		bundle.Meta.SubmittedURL = res.URL
+		_ = store.SaveMeta(bundle.Dir, bundle.Meta)
+	}
 	fmt.Printf("✓ Submitted! Cloud run ID: %s\n  %s\n", res.RunID, res.URL)
 	for i := range bundle.Judges {
 		// The run is published either way, so a server without panel reports is not an error.

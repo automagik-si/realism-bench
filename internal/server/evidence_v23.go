@@ -270,10 +270,10 @@ func (cs corrections) correct(b *runstore.RunBundle) {
 type scoredStore struct {
 	runs []runstore.RunBundle // of the requested task
 	// v2.3 only:
-	all         []runstore.RunBundle // every run, whatever the task
+	all         []runstore.RunBundle // every run, whatever the task, without failure records
 	corrections corrections
 	batches     map[string]*runstore.SuiteBatchRecord // suite records by suite ID
-	attempts    map[string]*AttemptTally              // of the runs of the requested task, by v22ConfigKey
+	attempts    map[sceneOfSetup]*AttemptTally        // of the requested task
 }
 
 // scoredRuns loads the store as version scores it. v2.3 always reads all of it, so that its
@@ -300,20 +300,24 @@ func (s *Server) scoredRuns(r *http.Request, version, taskFilter string) (scored
 	if err != nil {
 		return out, err
 	}
-	out.all = append(out.all, failures...)
-	if out.corrections, err = loadCorrections(r, s.opts.Store, out.all); err != nil {
+	every := slices.Concat(out.all, failures)
+	if out.corrections, err = loadCorrections(r, s.opts.Store, every); err != nil {
 		return out, err
 	}
-	for i := range out.all {
-		b := &out.all[i]
+	// A failure record says nothing about the energy of a suite, so only runs count there.
+	for _, b := range out.all {
 		out.addToSuite(s.opts.Store, b.Meta)
-		out.corrections.correct(b)
-		if taskFilter == "" || filepath.Base(filepath.Dir(b.Dir)) == taskFilter {
-			out.runs = append(out.runs, *b)
-		}
 	}
-	out.runs, out.attempts = settleFailures(out.runs)
-	out.all, _ = settleFailures(out.all)
+	for i := range every {
+		out.corrections.correct(&every[i])
+	}
+	out.all, _ = s.settleAttempts(every[:len(out.all)])
+	if taskFilter != "" {
+		every = slices.DeleteFunc(every, func(b runstore.RunBundle) bool {
+			return filepath.Base(filepath.Dir(b.Dir)) != taskFilter
+		})
+	}
+	out.runs, out.attempts = s.settleAttempts(every)
 	return out, nil
 }
 

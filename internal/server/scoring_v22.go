@@ -1342,7 +1342,9 @@ func computeV22OutlierCategoriesAndBadges(
 			continue
 		}
 		rows[i].BadgeScope = v22BadgeScopeAllConfigs
-		v2Idx = append(v2Idx, i)
+		if !rows[i].needsReview() { // never in v2.2
+			v2Idx = append(v2Idx, i)
+		}
 	}
 	if len(v2Idx) == 0 {
 		return []OutlierCategory{}, []OutlierCategoryWinner{}

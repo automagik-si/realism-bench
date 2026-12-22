@@ -20,3 +20,11 @@ func SetSubmitMemory(t *testing.T, bytes int64) {
 	submitMemory = bytes
 	t.Cleanup(func() { submitMemory = old })
 }
+
+// PublishV23 makes v2.3 the version that every server answers with, for one test.
+func PublishV23(t *testing.T) {
+	t.Helper()
+	old := defaultScoringVersion
+	defaultScoringVersion = scoringVersionV23
+	t.Cleanup(func() { defaultScoringVersion = old })
+}

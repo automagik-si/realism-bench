@@ -9,7 +9,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -56,12 +58,16 @@ func postFailureForm(t *testing.T, st *runstore.Store, meta runstore.RunMeta, ex
 	_ = mw.Close()
 	srv := server.New(server.Options{Store: st, AllowSubmit: true, SubmitToken: "tok", ValidRunsOnly: true})
 	defer srv.Close()
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/submissions", &body)
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, submission(&body, mw))
+	return rec.Code, rec.Body.String()
+}
+
+func submission(body *bytes.Buffer, mw *multipart.Writer) *http.Request {
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/submissions", body)
 	req.Header.Set("Content-Type", mw.FormDataContentType())
 	req.Header.Set("Authorization", "Bearer tok")
-	rec := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(rec, req)
-	return rec.Code, rec.Body.String()
+	return req
 }
 
 func mustPostFailure(t *testing.T, st *runstore.Store, meta runstore.RunMeta) string {
@@ -79,6 +85,11 @@ type attemptsRow struct {
 	Score          int           `json:"score"`
 	Provisional    bool          `json:"provisional"`
 	Eligible       bool          `json:"eligible"`
+	Competitive    bool          `json:"competitive"`
+	Rank           int           `json:"rank"`
+	Badges         []string      `json:"badges"`
+	Reasons        []string      `json:"exclusion_reasons"`
+	RunsCount      int           `json:"runs_count"`
 	Passed         *int          `json:"attempts_passed"`
 	Attempts       *int          `json:"attempts"`
 	Infrastructure *int          `json:"infrastructure_failures"`
@@ -88,6 +99,8 @@ type attemptsRow struct {
 
 type failedScene struct {
 	ID            string `json:"id"`
+	RunID         string `json:"run_id"`
+	Runs          int    `json:"runs"`
 	Score         int    `json:"score"`
 	Passed        bool   `json:"passed"`
 	FailureReason string `json:"failure_reason"`
@@ -115,7 +128,12 @@ func (r attemptsRow) scene(id string) failedScene {
 // attemptRow returns the high-effort row of a model, and how many rows the board has.
 func attemptRow(t *testing.T, st *runstore.Store, model string) (attemptsRow, int) {
 	t.Helper()
-	code, body := v23Get(t, st, false, "/api/v1/leaderboard?suite=2.0&scoring=v2.3")
+	return attemptRowOf(t, st, model, false, "&scoring=v2.3")
+}
+
+func attemptRowOf(t *testing.T, st *runstore.Store, model string, public bool, query string) (attemptsRow, int) {
+	t.Helper()
+	code, body := v23Get(t, st, public, "/api/v1/leaderboard?suite=2.0"+query)
 	if code != http.StatusOK {
 		t.Fatalf("leaderboard = %d: %s", code, body)
 	}
@@ -168,6 +186,8 @@ func TestFailuresBeforeTheSeasonAreOnlyCounted(t *testing.T) {
 	check("started before the opening")
 }
 
+func sameStart(m *runstore.RunMeta) { m.StartedAt = v23Stamp }
+
 func TestFirstFailurePinsItsSceneOnceTheSeasonIsOpen(t *testing.T) {
 	for name, tc := range map[string]struct {
 		model, category string
@@ -181,6 +201,12 @@ func TestFirstFailurePinsItsSceneOnceTheSeasonIsOpen(t *testing.T) {
 		"local setup with recipe": {v23Neutral, "model_failure", nil, true, true, 0},
 		"infrastructure":          {v23OpenAI, "infrastructure", nil, false, false, 0},
 		"unclassified":            {v23OpenAI, "unclassified", nil, false, true, 0},
+		"same start":              {v23OpenAI, "model_failure", sameStart, true, true, 0},
+		"unclassified same start": {v23OpenAI, "unclassified", sameStart, false, true, 0},
+		"infrastructure at start": {v23OpenAI, "infrastructure", sameStart, false, false, 0},
+		"unclassified later":      {v23OpenAI, "unclassified", func(m *runstore.RunMeta) { m.StartedAt = v23Stamp.Add(time.Hour) }, false, false, 0},
+		"unclassified, no recipe": {v23Neutral, "unclassified", func(m *runstore.RunMeta) { m.Recipe = nil }, false, false, 0},
+		"unclassified, own task":  {v23OpenAI, "unclassified", func(m *runstore.RunMeta) { m.Task = "blackjack" }, false, false, 0},
 		"after the passing run":   {v23OpenAI, "model_failure", func(m *runstore.RunMeta) { m.StartedAt = v23Stamp.Add(time.Hour) }, false, false, 0},
 		"another effort":          {v23OpenAI, "model_failure", func(m *runstore.RunMeta) { m.Effort = "low" }, false, false, 1},
 		"local without recipe":    {v23Neutral, "model_failure", func(m *runstore.RunMeta) { m.Recipe = nil }, false, false, 0},
@@ -204,6 +230,9 @@ func TestFirstFailurePinsItsSceneOnceTheSeasonIsOpen(t *testing.T) {
 			}
 			if !tc.pins && after.Score != before.Score {
 				t.Errorf("score %d, was %d", after.Score, before.Score)
+			}
+			if review := slices.Contains(after.Reasons, "unclassified_failure"); review != (tc.provisional && !tc.pins) {
+				t.Errorf("exclusion reasons %v", after.Reasons)
 			}
 			if after.Provisional != tc.provisional {
 				t.Errorf("provisional %v, want %v", after.Provisional, tc.provisional)
@@ -309,6 +338,9 @@ func TestFailureSubmissionRefusals(t *testing.T) {
 		"unknown category": {func(m *runstore.RunMeta) { m.Failure.Category = "bad_luck" }, nil},
 		"no reason":        {func(m *runstore.RunMeta) { m.Failure.Reason = " " }, nil},
 		"no start time":    {func(m *runstore.RunMeta) { m.StartedAt = time.Time{} }, nil},
+		"empty reason":     {func(m *runstore.RunMeta) { m.Failure.Reason = "\x00" }, nil},
+		"Suite 1.0":        {func(m *runstore.RunMeta) { m.SuiteVersion = "1.0" }, nil},
+		"no suite":         {func(m *runstore.RunMeta) { m.SuiteVersion = "" }, nil},
 	} {
 		meta := failedMeta(t, st, v23OpenAI, "r-wet-lot", "model_failure")
 		if tc.edit != nil {
@@ -414,4 +446,381 @@ func TestUnbufferedSubmissionNamesNoPath(t *testing.T) {
 		t.Errorf("submission = %d: %s", code, body)
 	}
 	checkCauseLogged(t, logged, "submission", code, "/api/v1/submissions", "no such file", body)
+}
+
+// putRun stores a run in the runs folder. A nil evaluation leaves it unevaluated.
+func putRun(t *testing.T, st *runstore.Store, m runstore.RunMeta, ev *runstore.EvalReport) {
+	t.Helper()
+	dir := filepath.Join(st.RunsDir(), filepath.FromSlash(m.ID))
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveMeta(dir, m); err != nil {
+		t.Fatal(err)
+	}
+	if ev != nil {
+		if err := st.SaveEval(dir, *ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// Nobody has decided whether the first attempt failed, so the row has no place in the ranking yet,
+// and it takes no win from another row.
+func TestUnclassifiedFailureTakesTheRowOutOfTheRanking(t *testing.T) {
+	st := seedPanelStore(t)
+	server.OpenSeasonAt(t, v23Stamp.Add(-2*time.Hour))
+	before, _ := attemptRow(t, st, v23Claude)
+	other, _ := attemptRow(t, st, v23Neutral)
+	if !before.Competitive || before.Rank != 1 || !slices.Contains(before.Badges, "overall") || other.Rank != 2 {
+		t.Fatalf("rows before: %+v, %+v", before, other)
+	}
+	mustPostFailure(t, st, failedMeta(t, st, v23Claude, "r-wet-lot", "unclassified"))
+	got, _ := attemptRow(t, st, v23Claude)
+	if got.Eligible || got.Competitive || !got.Provisional || got.Rank != 0 || len(got.Badges) != 0 || fmt.Sprint(got.Reasons) != "[unclassified_failure]" {
+		t.Errorf("row %+v", got)
+	}
+	if other, _ = attemptRow(t, st, v23Neutral); other.Rank != 1 || !slices.Contains(other.Badges, "overall") {
+		t.Errorf("the other row has rank %d and badges %v", other.Rank, other.Badges)
+	}
+	var board struct {
+		Reason     string            `json:"provisional_reason"`
+		Categories []json.RawMessage `json:"categories"`
+		Pareto     json.RawMessage   `json:"pareto_frontier_configs"`
+	}
+	read := func(query string) {
+		t.Helper()
+		_, body := v23Get(t, st, false, "/api/v1/leaderboard?suite=2.0&scoring=v2.3"+query)
+		if err := json.Unmarshal(body, &board); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read("")
+	if wins := fmt.Sprintf("%s %s", board.Categories, board.Pareto); len(board.Categories) == 0 || strings.Contains(wins, v23Claude) {
+		t.Errorf("the row wins one of %d categories", len(board.Categories))
+	}
+	// The Google row lacks scenes, which is the other reason that the board names.
+	const incomplete, review = "Some configurations have pending", "unclassified failure"
+	if !strings.HasPrefix(board.Reason, incomplete) || !strings.Contains(board.Reason, review) {
+		t.Errorf("reason %q", board.Reason)
+	}
+	if read("&model=" + v23Claude); strings.Contains(board.Reason, incomplete) || !strings.Contains(board.Reason, review) {
+		t.Errorf("reason %q for this row alone", board.Reason)
+	}
+}
+
+// withoutCounts returns an answer without the fields that failure records may change before the
+// opening: how many attempts there were.
+func withoutCounts(t *testing.T, body []byte) string {
+	t.Helper()
+	var v map[string]any
+	if err := json.Unmarshal(body, &v); err != nil {
+		t.Fatalf("%v: %.200s", err, body)
+	}
+	rows, _ := v["rows"].([]any)
+	for _, r := range rows {
+		for _, field := range []string{"attempts_passed", "attempts", "infrastructure_failures", "unclassified_failures"} {
+			delete(r.(map[string]any), field)
+		}
+	}
+	out, _ := json.MarshalIndent(v, "", " ")
+	return string(out)
+}
+
+// While the season has no opening time, failure records change how many attempts a row shows, and
+// nothing else on any board or run page.
+func TestFailureRecordsChangeNothingBeforeTheOpening(t *testing.T) {
+	for _, source := range []string{"power-cmd", "nvidia-smi"} {
+		st := seedPanelStore(t)
+		seedSuite(t, st, source)
+		seedSuite1Run(t, st)
+		runs, err := st.List("")
+		if err != nil {
+			t.Fatal(err)
+		}
+		const cutoff = "scoring=v2.3&vote_cutoff=2026-02-01T00:00:00Z"
+		var paths []string
+		for _, q := range []string{"suite=2.0", "suite=1.0", "suite=all", "suite=2.0&task=r-wet-lot", "suite=2.0&tier=anchored", "suite=2.0&selection=best_of_history", "suite=2.0&best_per_model=1", "suite=1.0&task=blackjack"} {
+			paths = append(paths, "/api/v1/leaderboard?"+cutoff+"&"+q)
+		}
+		for _, b := range runs {
+			paths = append(paths, "/api/v1/runs/"+b.Meta.ID+"?"+cutoff)
+		}
+		answers := func() []string {
+			var out []string
+			for _, path := range paths {
+				code, body := v23Get(t, st, false, path)
+				if code != http.StatusOK {
+					t.Fatalf("%s = %d: %.200s", path, code, body)
+				}
+				out = append(out, withoutCounts(t, body))
+			}
+			return out
+		}
+		before := answers()
+
+		var withdrawn string
+		post := func(model, scene, category string, edit func(*runstore.RunMeta)) string {
+			m := failedMeta(t, st, model, scene, category)
+			if edit != nil {
+				edit(&m)
+			}
+			return mustPostFailure(t, st, m)
+		}
+		for i, category := range []string{"model_failure", "leftover_files", "infrastructure", "unclassified"} {
+			post(v23OpenAI, canonicalV2Scenes[i], category, nil)
+			post(v23OpenAI, canonicalV2Scenes[i], category, func(m *runstore.RunMeta) { m.Effort = "low" })
+			// These carry the suite of the passing runs, one of them with another total.
+			withdrawn = post(v23Neutral, canonicalV2Scenes[i], category, func(m *runstore.RunMeta) {
+				m.Energy.SharedBatch, m.Energy.SuiteEnergyWh = true, 5
+			})
+			post(v23Neutral, canonicalV2Scenes[i], category, func(m *runstore.RunMeta) { m.Recipe = nil })
+		}
+		// Records of other suites cannot be uploaded, but an operator can have one on disk.
+		for i, suite := range []string{"1.0", ""} {
+			m := failedMeta(t, st, v23OpenAI, "r-wet-lot", "model_failure")
+			m.ID, m.SuiteVersion, m.Failure.ReceivedAt = fmt.Sprintf("r-wet-lot/old-%d", i), suite, v23Stamp
+			putRun(t, st.Failures(), m, nil)
+		}
+		writeCorrections(t, st, `{"run_id":"`+withdrawn+`","date":"2026-01-02","source":"x","reason":"y","energy":"not_measured"}`)
+
+		for i, after := range answers() {
+			if after != before[i] {
+				a, b := strings.Split(after, "\n"), strings.Split(before[i], "\n")
+				n := 0
+				for n < len(a) && n < len(b) && a[n] == b[n] {
+					n++
+				}
+				t.Errorf("%s: %s differs at line %d: %d lines, was %d", source, paths[i], n, len(a), len(b))
+			}
+		}
+		if r, _ := attemptRow(t, st, v23OpenAI); r.counts() != [4]int{5, 8, 1, 1} {
+			t.Errorf("counts %v", r.counts())
+		}
+	}
+}
+
+// A public server keeps the v2.2 rule for runs it does not show: they pin their scene, and nothing
+// tells of them. The opening changes nothing about that.
+func TestHiddenRunsKeepTheirPinAndStayHidden(t *testing.T) {
+	server.PublishV23(t)
+	st := seedPanelStore(t)
+	failed := failedMeta(t, st, v23OpenAI, "r-wet-lot", "")
+	failed.Failure = nil
+	putRun(t, st, failed, &runstore.EvalReport{RunID: failed.ID, Task: failed.Task, FailureReason: "scene is black"})
+	pending := failedMeta(t, st, v23OpenAI, "r-glass-counter", "")
+	pending.Failure = nil
+	putRun(t, st, pending, nil)
+
+	const path = "/api/v1/leaderboard?suite=2.0&vote_cutoff=2026-02-01T00:00:00Z"
+	check := func(name string) string {
+		t.Helper()
+		got, _ := attemptRowOf(t, st, v23OpenAI, true, "")
+		old, _ := attemptRowOf(t, st, v23OpenAI, true, "&scoring=v2.2")
+		if got.counts() != [4]int{5, 5, 0, 0} || slices.Contains(got.Reasons, "unclassified_failure") {
+			t.Errorf("%s: counts %v, reasons %v", name, got.counts(), got.Reasons)
+		}
+		if got.RunsCount != old.RunsCount || got.Eligible {
+			t.Errorf("%s: %d runs, v2.2 has %d; eligible %v", name, got.RunsCount, old.RunsCount, got.Eligible)
+		}
+		for _, scene := range []string{"r-wet-lot", "r-glass-counter"} {
+			s, o := got.scene(scene), old.scene(scene)
+			if s.Passed || s.Score != 0 || s != o {
+				t.Errorf("%s: scene %+v, v2.2 has %+v", name, s, o)
+			}
+		}
+		_, body := v23Get(t, st, true, path)
+		return string(body)
+	}
+	before := check("no opening time")
+	server.OpenSeasonAt(t, v23Stamp.Add(-2*time.Hour))
+	if check("open") != before {
+		t.Error("the opening changed a board without failure records")
+	}
+}
+
+// The stored text can come from anywhere, so every answer cleans it.
+func TestStoredFailureReasonIsCleanedOnEveryAnswer(t *testing.T) {
+	st := seedV23Store(t)
+	m := failedMeta(t, st, v23OpenAI, "r-wet-lot", "model_failure")
+	m.Failure.Reason, m.Failure.ReceivedAt = "crashed at /srv/example/private/scene.js", v23Stamp
+	putRun(t, st.Failures(), m, nil)
+	local := failedMeta(t, st, v23OpenAI, "r-rain-window", "model_failure")
+	local.Failure.Reason = m.Failure.Reason
+	putRun(t, st, local, &runstore.EvalReport{RunID: local.ID, Task: local.Task, FailureReason: "scene is black"})
+	for path, public := range map[string]bool{
+		"/api/v1/runs?failures=1": true, "/api/v1/runs/" + m.ID: true,
+		"/api/v1/runs": false, "/api/v1/runs/" + local.ID: false, "/api/v1/runs/" + local.ID + "?scoring=v2.3": false,
+	} {
+		code, body := v23Get(t, st, public, path)
+		if code != http.StatusOK || strings.Contains(string(body), "/srv/example") || !strings.Contains(string(body), `"category":"model_failure"`) {
+			t.Errorf("%s = %d: %s", path, code, body)
+		}
+	}
+}
+
+// The run page shows the category in effect next to the stored one.
+func TestRunPageShowsTheCategoryInEffect(t *testing.T) {
+	st := seedV23Store(t)
+	id := mustPostFailure(t, st, failedMeta(t, st, v23OpenAI, "r-wet-lot", "unclassified"))
+	category := func(id string) any {
+		t.Helper()
+		_, body := v23Get(t, st, false, "/api/v1/runs/"+id+"?scoring=v2.3")
+		var page struct {
+			Score map[string]any `json:"score"`
+		}
+		if err := json.Unmarshal(body, &page); err != nil || page.Score == nil {
+			t.Fatalf("%v: %.200s", err, body)
+		}
+		return page.Score["failure_category"]
+	}
+	if got := category(id); got != "unclassified" {
+		t.Errorf("category %v before the correction", got)
+	}
+	writeCorrections(t, st, `{"run_id":"`+id+`","date":"2026-01-02","source":"x","reason":"y","failure":"model_failure"}`)
+	if got := category(id); got != "model_failure" {
+		t.Errorf("category %v after the correction", got)
+	}
+	unknown := failedMeta(t, st, v23OpenAI, "r-rain-window", "bad_luck")
+	unknown.Failure.ReceivedAt = v23Stamp
+	putRun(t, st.Failures(), unknown, nil)
+	if got := category(unknown.ID); got != "unclassified" {
+		t.Errorf("an unknown stored category reads as %v", got)
+	}
+	if got := category(v23RunID(v23OpenAI, "r-wet-lot")); got != nil {
+		t.Errorf("a passing run has the failure category %v", got)
+	}
+}
+
+func TestAttemptCountsFollowTheFilters(t *testing.T) {
+	st := seedPanelStore(t)
+	server.OpenSeasonAt(t, v23Stamp.Add(-2*time.Hour))
+	mustPostFailure(t, st, failedMeta(t, st, v23OpenAI, "last-call", "unclassified"))
+	all, _ := attemptRow(t, st, v23OpenAI)
+	sum := 0
+	for _, tier := range []string{"anchored", "cinema"} {
+		r, _ := attemptRowOf(t, st, v23OpenAI, false, "&scoring=v2.3&tier="+tier)
+		sum += *r.Attempts
+		has := r.scene("last-call").ID != ""
+		if *r.Passed != len(r.SceneScores) || (*r.Unclassified == 1) != has || slices.Contains(r.Reasons, "unclassified_failure") != has {
+			t.Errorf("tier %s: counts %v for %d scenes, reasons %v", tier, r.counts(), len(r.SceneScores), r.Reasons)
+		}
+	}
+	if all.counts() != [4]int{5, 6, 0, 1} || sum != 6 {
+		t.Errorf("counts %v, %d attempts over the tiers", all.counts(), sum)
+	}
+	if r, _ := attemptRowOf(t, st, v23OpenAI, false, "&scoring=v2.3&task=r-wet-lot"); r.counts() != [4]int{1, 1, 0, 0} {
+		t.Errorf("one scene: counts %v", r.counts())
+	}
+}
+
+// Uploading an attempt again answers with the record that is there.
+func TestRepeatedFailureUploadIsOneRecord(t *testing.T) {
+	st := seedV23Store(t)
+	m := failedMeta(t, st, v23OpenAI, "r-wet-lot", "model_failure")
+	ids := make([]string, 4)
+	var wg sync.WaitGroup
+	srv := server.New(server.Options{Store: st, AllowSubmit: true, SubmitToken: "tok", ValidRunsOnly: true})
+	defer srv.Close()
+	for i := range ids {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			raw, _ := json.Marshal(m)
+			var body bytes.Buffer
+			mw := multipart.NewWriter(&body)
+			_ = mw.WriteField("meta", string(raw))
+			_ = mw.Close()
+			rec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(rec, submission(&body, mw))
+			var out struct {
+				RunID string `json:"run_id"`
+			}
+			_ = json.Unmarshal(rec.Body.Bytes(), &out)
+			ids[i] = out.RunID
+		}()
+	}
+	wg.Wait()
+	if slices.Sort(ids); ids[0] == "" || ids[0] != ids[3] {
+		t.Errorf("one attempt has the records %v", ids)
+	}
+	m.StartedAt = m.StartedAt.Add(time.Second)
+	if again := mustPostFailure(t, st, m); again == ids[0] {
+		t.Error("another attempt was taken for the same one")
+	}
+	files, err := os.ReadDir(filepath.Join(st.Failures().RunsDir(), filepath.FromSlash(ids[0])))
+	if err != nil || len(files) != 1 || files[0].Name() != "meta.json" {
+		t.Errorf("the record holds %v (%v)", files, err)
+	}
+}
+
+// Without its recipe a local setup is not exact, so its failure cannot pin. Then there is nothing
+// to decide either.
+func TestUnclassifiedFailureOfAnInexactSetupDecidesNothing(t *testing.T) {
+	st := seedPanelStore(t)
+	server.OpenSeasonAt(t, v23Stamp.Add(-2*time.Hour))
+	for _, scene := range canonicalV2Scenes {
+		editMeta(t, st, v23RunID(v23Neutral, scene), func(m *runstore.RunMeta) { m.Recipe = nil })
+	}
+	mustPostFailure(t, st, failedMeta(t, st, v23Neutral, "r-wet-lot", "unclassified"))
+	if r, _ := attemptRow(t, st, v23Neutral); r.counts() != [4]int{5, 6, 0, 1} || slices.Contains(r.Reasons, "unclassified_failure") {
+		t.Errorf("counts %v, reasons %v", r.counts(), r.Reasons)
+	}
+}
+
+// A failure that pins has settled the scene, so a later unclassified one leaves nothing to decide.
+func TestUnclassifiedFailureAfterAPinnedOneDecidesNothing(t *testing.T) {
+	st := seedPanelStore(t)
+	server.OpenSeasonAt(t, v23Stamp.Add(-2*time.Hour))
+	mustPostFailure(t, st, failedMeta(t, st, v23OpenAI, "r-wet-lot", "model_failure"))
+	later := failedMeta(t, st, v23OpenAI, "r-wet-lot", "unclassified")
+	later.StartedAt = v23Stamp.Add(-time.Minute)
+	mustPostFailure(t, st, later)
+	if r, _ := attemptRow(t, st, v23OpenAI); r.counts() != [4]int{5, 7, 0, 1} || r.scene("r-wet-lot").Passed || slices.Contains(r.Reasons, "unclassified_failure") {
+		t.Errorf("counts %v, reasons %v, scene %+v", r.counts(), r.Reasons, r.scene("r-wet-lot"))
+	}
+}
+
+// A failure that pins its scene still says nothing about the energy of the suite it names.
+func TestPinnedFailureStaysOutOfTheSuiteEnergy(t *testing.T) {
+	st := seedPanelStore(t)
+	server.OpenSeasonAt(t, v23Stamp.Add(-2*time.Hour))
+	total := 0.0
+	for _, scene := range canonicalV2Scenes {
+		editMeta(t, st, v23RunID(v23Neutral, scene), func(m *runstore.RunMeta) {
+			m.Orchestration = &runstore.OrchestrationInfo{SuiteID: "suite-x"}
+			m.Energy.SharedBatch = true
+			total += m.Energy.EnergyWh
+		})
+	}
+	for _, scene := range canonicalV2Scenes {
+		editMeta(t, st, v23RunID(v23Neutral, scene), func(m *runstore.RunMeta) { m.Energy.SuiteEnergyWh = total })
+	}
+	efficiency := func() string {
+		t.Helper()
+		out := fmt.Sprint(v23DetailOf(t, st, v23RunID(v23Neutral, "last-call")).Score.Efficiency)
+		for _, query := range []string{"suite=2.0", "suite=2.0&task=last-call"} {
+			for _, row := range evidenceBoardOf(t, st, query).Rows {
+				for _, sc := range row.Scenes {
+					if row.Model == v23Neutral && sc.ID == "last-call" {
+						out += fmt.Sprint(" ", sc.Efficiency)
+					}
+				}
+			}
+		}
+		return out
+	}
+	before := efficiency()
+	if strings.Contains(before, " 0") || len(strings.Fields(before)) != 3 {
+		t.Fatalf("efficiency %s before the failure", before)
+	}
+	m := failedMeta(t, st, v23Neutral, "r-wet-lot", "model_failure")
+	m.Energy.EnergyWh, m.Energy.SuiteEnergyWh = 1, 5
+	mustPostFailure(t, st, m)
+	if r, _ := attemptRow(t, st, v23Neutral); r.scene("r-wet-lot").Passed {
+		t.Fatal("the failure did not pin")
+	}
+	if after := efficiency(); after != before {
+		t.Errorf("efficiency of another scene %s, was %s", after, before)
+	}
 }
