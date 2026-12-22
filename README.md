@@ -74,6 +74,8 @@ realism-bench run last-call     --harness custom --cmd 'my-agent --prompt {promp
 realism-bench run all --suite 2.0 --sequential --headless --harness omp --model Qwen/Qwen4-35B-A3B --local \
   --recipe strata-swarm-6x131k-pipedmtp \
   --power-cmd "nvidia-smi --query-gpu=power.draw --format=csv,noheader,nounits"
+# --power-cmd must print the watts of the machine doing the inference (use ssh for a remote rig), or pass --watts.
+# Without either, energy is recorded only if the recipe names hardware found on this machine; otherwise it is unmeasured.
 
 # Re-evaluate, capture deterministic frame-by-frame BT.709 showcase.mp4 + segments + separate FPS pass
 realism-bench eval <run-id>

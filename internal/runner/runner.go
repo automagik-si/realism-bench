@@ -552,7 +552,14 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 	}
 	var energyMon *EnergyMonitor
 	if !req.SkipPower {
+		if req.Recipe != nil {
+			telOpts.HardwareGPUs = req.Recipe.HardwareGPUs
+		}
+		if isQwenHarness {
+			telOpts.QwenSettings = &qwenSettingsSnap
+		}
 		energyMon = StartEnergyMonitor(telOpts, effectiveIsLocal)
+		energyMon.WarnIfUnmeasured(os.Stderr)
 	}
 
 	var res hud.Result
@@ -664,6 +671,7 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 	// workspace stats are collected while the workspace is still at the staged path the agent
 	// ran in; the run is published only after its final meta.json is written.
 	energyInfo := energyMon.Stop(res.WallS)
+	energyMon.WarnIfUnmeasured(os.Stderr) // again: the agent's screen has scrolled the first one away
 	var (
 		vllmAfter           vllmSnapshot
 		metricsEndNS        int64
