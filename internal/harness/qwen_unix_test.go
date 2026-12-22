@@ -948,14 +948,14 @@ func TestFix18HarnessPIDUUIDv4PinnedAbsenceTrustAndBounceBackUnix(t *testing.T) 
 
 	t.Run("Finding 2: canonical decimal PID (1..10 digits, no leading zero) and RFC 4122 UUIDv4", func(t *testing.T) {
 		nonSensitive := []string{
-			"oauth_creds.lock.stale.00000000-0000-0000-0000-000000000000",          // nil UUID (not v4)
-			"oauth_creds.lock.stale.12345678-1234-1123-8123-123456789abc",          // version 1, not 4
-			"oauth_creds.lock.stale.12345678-1234-4123-0123-123456789abc",          // invalid variant 0
-			"oauth_creds.lock.stale.12345678-1234-4123-c123-123456789abc",          // invalid variant c
-			"oauth_creds.json.tmp.0.12345678-1234-4123-8123-123456789abc",          // PID 0
-			"oauth_creds.json.tmp.01234.12345678-1234-4123-8123-123456789abc",      // zero-padded PID
+			"oauth_creds.lock.stale.00000000-0000-0000-0000-000000000000",           // nil UUID (not v4)
+			"oauth_creds.lock.stale.12345678-1234-1123-8123-123456789abc",           // version 1, not 4
+			"oauth_creds.lock.stale.12345678-1234-4123-0123-123456789abc",           // invalid variant 0
+			"oauth_creds.lock.stale.12345678-1234-4123-c123-123456789abc",           // invalid variant c
+			"oauth_creds.json.tmp.0.12345678-1234-4123-8123-123456789abc",           // PID 0
+			"oauth_creds.json.tmp.01234.12345678-1234-4123-8123-123456789abc",       // zero-padded PID
 			"oauth_creds.json.tmp.12345678901.12345678-1234-4123-8123-123456789abc", // 11-digit PID
-			"oauth_creds.json.tmp.4242.00000000-0000-0000-0000-000000000000",       // valid PID + nil UUID
+			"oauth_creds.json.tmp.4242.00000000-0000-0000-0000-000000000000",        // valid PID + nil UUID
 			"oauth_creds.md",
 		}
 		for _, name := range nonSensitive {
@@ -2946,8 +2946,8 @@ func TestFix26OperatorExecutionSandboxAndENOTDIR(t *testing.T) {
 
 	t.Run("Finding 2: preserve ENOTDIR vs ENOENT on workspace-local, home, and external operator settings paths", func(t *testing.T) {
 		enotdirCases := []struct {
-			name   string
-			setup  func(t *testing.T, extDir, wsDir string)
+			name  string
+			setup func(t *testing.T, extDir, wsDir string)
 		}{
 			{
 				name: "workspace_local_system_settings_enotdir",
@@ -3506,12 +3506,12 @@ func TestFix29ExternalRelativePathLimitAndFIFODetection(t *testing.T) {
 
 	t.Run("finding2_external_relative_paths_crossing_workspace_boundary", func(t *testing.T) {
 		type relCase struct {
-			name        string
-			rawPath     string
-			wantErr     bool
-			wantErrIs   error
-			wantEP      string
-			linuxOnly   bool
+			name      string
+			rawPath   string
+			wantErr   bool
+			wantErrIs error
+			wantEP    string
+			linuxOnly bool
 		}
 		cases := []relCase{
 			{
@@ -3897,9 +3897,9 @@ func TestFix30FIFOPreflightParity(t *testing.T) {
 
 		t.Run("folder_trust_enabled_refuses_active_trust_fifo", func(t *testing.T) {
 			for _, tc := range []struct {
-				name          string
-				wantLocalErr  bool
-				setup         func(t *testing.T, homeDir, qHome, parentDir, wsDir string)
+				name         string
+				wantLocalErr bool
+				setup        func(t *testing.T, homeDir, qHome, parentDir, wsDir string)
 			}{
 				{
 					name:         "active_override_abs_bare_fifo",
@@ -5703,13 +5703,13 @@ process.stdout.write(JSON.stringify(results));
 
 	t.Run("Finding 3: string-valued advanced.excludedEnvVars parity", func(t *testing.T) {
 		decodeCases := []struct {
-			name        string
-			rawJSON     string
-			wantArrNil  bool
-			wantArr     []string
-			wantStr     string
-			wantExcl    []string
-			wantAdmit   []string
+			name       string
+			rawJSON    string
+			wantArrNil bool
+			wantArr    []string
+			wantStr    string
+			wantExcl   []string
+			wantAdmit  []string
 		}{
 			{
 				name:       "scalar_string_exact_name",
@@ -7829,9 +7829,9 @@ func writeMinimalELF64WithInterp(t *testing.T, path, interp string) {
 	ph := buf[ehdrSize : ehdrSize+phdrSize]
 	binary.LittleEndian.PutUint32(ph[0:4], uint32(elf.PT_INTERP))
 	binary.LittleEndian.PutUint32(ph[4:8], uint32(elf.PF_R))
-	binary.LittleEndian.PutUint64(ph[8:16], dataOff)                  // p_offset
-	binary.LittleEndian.PutUint64(ph[16:24], dataOff)                 // p_vaddr
-	binary.LittleEndian.PutUint64(ph[24:32], dataOff)                 // p_paddr
+	binary.LittleEndian.PutUint64(ph[8:16], dataOff)                   // p_offset
+	binary.LittleEndian.PutUint64(ph[16:24], dataOff)                  // p_vaddr
+	binary.LittleEndian.PutUint64(ph[24:32], dataOff)                  // p_paddr
 	binary.LittleEndian.PutUint64(ph[32:40], uint64(len(interpBytes))) // p_filesz
 	binary.LittleEndian.PutUint64(ph[40:48], uint64(len(interpBytes))) // p_memsz
 	binary.LittleEndian.PutUint64(ph[48:56], 1)                        // p_align

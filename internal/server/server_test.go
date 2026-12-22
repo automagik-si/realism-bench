@@ -532,7 +532,6 @@ func TestVoterDeduplicationStopsRepeatingAndMarksAllDone(t *testing.T) {
 	}
 }
 
-
 func TestHonestScoringCraftVsTuringAndTelemetry(t *testing.T) {
 	st, err := runstore.Open(t.TempDir())
 	if err != nil {
@@ -556,12 +555,12 @@ func TestHonestScoringCraftVsTuringAndTelemetry(t *testing.T) {
 	rLocal.Meta.SuiteVersion = "1.0"
 	rLocal.Meta.WallSeconds = 420
 	rLocal.Meta.Usage = &runstore.UsageInfo{
-		InputTokens:    95000,
-		OutputTokens:   14000,
-		TotalTokens:    109000,
-		CostUSD:        0.0031,
-		CostSource:     "electricity",
-		IsLocal:        true,
+		InputTokens:  95000,
+		OutputTokens: 14000,
+		TotalTokens:  109000,
+		CostUSD:      0.0031,
+		CostSource:   "electricity",
+		IsLocal:      true,
 	}
 	rLocal.Meta.Energy = &runstore.EnergyInfo{
 		EnergyWh:       20.5,
@@ -724,7 +723,9 @@ func TestHonestScoringCraftVsTuringAndTelemetry(t *testing.T) {
 	// 4. Verify deployment=local filter returns only the local model
 	locResp, _ := http.Get(ts.URL + "/api/v1/leaderboard?suite=1.0&deployment=local")
 	var locLB struct {
-		Rows []struct{ Model string `json:"model"` } `json:"rows"`
+		Rows []struct {
+			Model string `json:"model"`
+		} `json:"rows"`
 	}
 	_ = json.NewDecoder(locResp.Body).Decode(&locLB)
 	_ = locResp.Body.Close()
@@ -732,7 +733,6 @@ func TestHonestScoringCraftVsTuringAndTelemetry(t *testing.T) {
 		t.Fatalf("deployment=local filter failed: %+v", locLB.Rows)
 	}
 }
-
 
 func TestSystemKeyMergesRedundantEffortSuffix(t *testing.T) {
 	a := runstore.RunMeta{User: "u", Harness: "agy", Model: "model-alpha-high", Effort: ""}
@@ -2819,7 +2819,6 @@ func testRecipePatchKeepsPublishedRunID(t *testing.T, model string) {
 		t.Fatalf("raw ID no longer resolves: %d", code)
 	}
 }
-
 
 // TestMediaServesOnlyPublicAssets covers a historical run whose stored meta.json carries the
 // raw, host-bearing ID, the pinned public_id and the recorded command: the media route must

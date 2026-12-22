@@ -92,18 +92,18 @@ type protocolTestFaults struct {
 	prematureMidListEndpoint       bool
 	prematureIncompleteClauseReply bool
 	// Astra Round 5 findings + Part A multi-cue real-speech regressions:
-	gv4EnumTTSClauseError             bool
-	gv4DelayedCandidateEndsBeforeSeg4 bool
-	gv4ExtraSplitFragment             bool
-	gv4SilentDropIncompleteClauses    bool
-	gv4DuplicateReplyOnFinal          bool
-	gv4DirectPlusDelegatedOnFinal     bool
-	gv4GenericReplyMissingFamily      bool
+	gv4EnumTTSClauseError              bool
+	gv4DelayedCandidateEndsBeforeSeg4  bool
+	gv4ExtraSplitFragment              bool
+	gv4SilentDropIncompleteClauses     bool
+	gv4DuplicateReplyOnFinal           bool
+	gv4DirectPlusDelegatedOnFinal      bool
+	gv4GenericReplyMissingFamily       bool
 	brainSurviveIsolatedHops100msApart bool
-	dispatchABPCMbaCompletionAB       bool
-	duplicateAckOverwritesUnspoken    bool
-	gv2UnrelatedFarEndSentence        bool
-	multiCueFirstQuietThenStrong      bool
+	dispatchABPCMbaCompletionAB        bool
+	duplicateAckOverwritesUnspoken     bool
+	gv2UnrelatedFarEndSentence         bool
+	multiCueFirstQuietThenStrong       bool
 	// Astra Round 6 findings regressions:
 	gv4CandidateDuringHold1          bool
 	gv4CandidateDuringQuietHold1     bool
