@@ -13,6 +13,7 @@ var modelDate = regexp.MustCompile(`-(\d{8}|\d{4}-\d{2}-\d{2})$`)
 // harness logged them, and compared only through this function.
 func comparableModel(name string) string {
 	name = strings.ToLower(strings.TrimSpace(name))
+	name, _, _ = strings.Cut(name, "@") // the revision of a weights repository
 	name = name[strings.LastIndex(name, "/")+1:]
 	for before := ""; before != name; {
 		before = name

@@ -14,7 +14,7 @@ The six axes, their points and their formulas stay as in v2.2. v2.3 changes the 
 | Energy | Any stored reading counts | Readings from a sensor that cannot be the right one are "not measured" |
 | Token costs | As stored | Corrected by a dated record; the original stays readable |
 | Failed runs | Not published | Published as records without media; rows show passed/attempted |
-| What ran | Not recorded | `models_served` and `sandbox` in the run metadata |
+| What ran | Not recorded | `usage.models_served` and `sandbox` in the run metadata |
 
 v2.3 is computed when it is read, like v2.2. It first builds a corrected copy of each run in memory, then applies the v2.2 formulas to that copy. Stored bundles are never edited.
 
@@ -62,7 +62,7 @@ A report counts when all of these hold:
 3. Its judge has a seat on the panel. Reasoning-effort suffixes are ignored: `gemini-4-neon-medium` is `gemini-4-neon`.
 4. The judge's model family did not produce the run.
 
-Families are Google (`gemini`, `gemma`), OpenAI (`gpt`, `codex`, OpenAI's `o` series) and Anthropic (`claude`). A run belongs to every family found in its model, recipe model, weights repository, aliases, orchestration roles and `models_served`. The harness does not count: Qwen inside Claude Code is not a Claude model.
+Families are Google (`gemini`, `gemma`), OpenAI (`gpt`, `codex`, OpenAI's `o` series) and Anthropic (`claude`). A run belongs to every family found in its model, recipe model, weights repository, aliases, orchestration roles and `usage.models_served`. The harness does not count: Qwen inside Claude Code is not a Claude model.
 
 Reports that do not count are still returned, each with its reason.
 
@@ -127,7 +127,7 @@ Known limit: an `nvidia-smi` reading made before the sensor rules, on a client w
  "usage": {"input_tokens": 1, "cached_input_tokens": 2, "output_tokens": 3, "total_tokens": 6, "cost_usd": 0.01, "cost_source": "pricing_table"}}
 ```
 
-- `run_id`, `date`, `source` and `reason` are required, and at least one correction: `usage` (replaces the stored block), `energy: "not_measured"`, `models_served`, or `failure` (section 6).
+- `run_id`, `date`, `source` and `reason` are required, and at least one correction: `usage` (replaces the stored block, but keeps the stored `models_served` when it has none itself), `energy: "not_measured"`, or `failure` (section 6).
 - `run_id` is the stored or the public ID. If two records correct the same thing, the later line wins.
 - An invalid line is an error for v2.3, not a skipped line: a silently missing correction would look like a correct score.
 - `meta` in API responses keeps the original values. The v2.3 `score` block uses the corrected ones and lists the records applied, with source and date.
@@ -179,20 +179,21 @@ A local store can be classified without publishing or editing anything, through 
 
 The runner fills two optional fields in `meta.json`:
 
-- `models_served`: tokens per model name, read from the same session logs as the token totals. It is absent when the logs do not name the model.
+- `usage.models_served`: tokens per model name, exactly as the session logs name it, subagents included. It adds up to `total_tokens`. Tokens without a name in the log are counted under `unknown`. It is absent when no session log was read. Public responses shorten local paths and host names in these names, as they do for the model itself.
 - `sandbox`: `"bwrap"` or `"none"`. Absent for older runs. It is shown, not scored.
 
-A run is **mixed** when another model served any of its tokens. Names are compared after removing the provider path, letter case, a `[1m]` suffix, a date (`-20260101`, `-2026-01-01`), `-latest`, effort suffixes and the `-tiered` marker that one harness adds. `.` and `-` are treated alike. Then:
+A run is **mixed** when another model served any of its tokens. `unknown` does not count as another model. Names are compared after removing the provider path, a repository revision (`@…`), letter case, a `[1m]` suffix, a date (`-20260101`, `-2026-01-01`), `-latest`, effort suffixes and the `-tiered` marker that one harness adds. `.` and `-` are treated alike. Then:
 
 1. Names that match the run's own model, recipe model, weights repository, route or aliases are the run's model.
 2. Two or more different models: mixed.
 3. One model, not the run's: mixed if both names belong to a known vendor family of section 3.2. Otherwise it is not mixed, because local servers often answer under a route name that says nothing about the weights.
 
-A row with a mixed run is labelled `mixed_models`, has no rank and cannot win a category. A run without `models_served` is unknown and ranks as before.
+A row with a mixed run is labelled `mixed_models`, keeps its score, has no rank and cannot win a category. The scene and the run page carry the same label. A run without `models_served` is unknown and ranks as before.
 
 ## 8. Order of work
 
 1. This document, the season record with its judge panel, version selection and `list --compare`.
 2. Corrections and energy.
-3. Failure records, their pinning rule, `received_at`, `models_served` and `sandbox`.
-4. The website. It treats any version other than v2.2 as the old Suite 1.0 layout, so it must be updated before the default changes.
+3. Failure records, their pinning rule and `received_at`.
+4. `models_served`, the mixed label and `sandbox`.
+5. The website. It treats any version other than v2.2 as the old Suite 1.0 layout, so it must be updated before the default changes.

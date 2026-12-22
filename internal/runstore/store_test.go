@@ -1713,3 +1713,23 @@ func TestSanitizeOrchestrationSourceAndSuiteID(t *testing.T) {
 		t.Fatalf("SanitizeOrchestrationForPublic not idempotent: %+v vs %+v", san, again)
 	}
 }
+
+func TestSanitizeMetaForPublicWhatReallyRan(t *testing.T) {
+	stored := RunMeta{Model: "local/m", IsLocal: true, Sandbox: "/srv/private/bin/bwrap", Usage: &UsageInfo{
+		TotalTokens: 6, ModelsServed: map[string]int64{"/srv/private/w/m": 1, "/mnt/private/w/m": 2, UnknownModel: 3}}}
+	pub := SanitizeMetaForPublic(stored)
+	if want := map[string]int64{"local/w/m": 3, UnknownModel: 3}; !reflect.DeepEqual(pub.Usage.ModelsServed, want) || pub.Sandbox != "" {
+		t.Errorf("public: %v, sandbox %q", pub.Usage.ModelsServed, pub.Sandbox)
+	}
+	if again := SanitizeMetaForPublic(pub); !reflect.DeepEqual(again, pub) {
+		t.Errorf("a second pass changed %+v to %+v", pub, again)
+	}
+	if len(stored.Usage.ModelsServed) != 3 {
+		t.Errorf("the stored names were changed: %v", stored.Usage.ModelsServed)
+	}
+	for _, s := range []string{"bwrap", "none"} {
+		if got := SanitizeMetaForPublic(RunMeta{Sandbox: s}).Sandbox; got != s {
+			t.Errorf("sandbox %q became %q", s, got)
+		}
+	}
+}

@@ -18,7 +18,7 @@ func TestMixedModels(t *testing.T) {
 	neon := runstore.RunMeta{Model: "google/gemini-4-neon"}
 	sol := runstore.RunMeta{Model: "gpt-6.2-sol"}
 	local := runstore.RunMeta{Model: "local/swarm", ProducingRoute: "local/swarm", ModelAliases: []string{"nightly"},
-		Recipe: &runstore.RecipeInfo{Model: "Qwen/Qwen4-35B", WeightsRepo: "example/Qwen4-35B-AWQ"}}
+		Recipe: &runstore.RecipeInfo{Model: "Qwen/Qwen4-35B", WeightsRepo: "example/Qwen4-35B-AWQ@4e5f06d72b5a"}}
 	for _, tc := range []struct {
 		name   string
 		meta   runstore.RunMeta
@@ -198,6 +198,29 @@ func TestUsageCorrectionAndServedModels(t *testing.T) {
 		code, body := v23Get(t, st, false, "/api/v1/runs/"+id+"?scoring=v2.3")
 		if got := bytes.Contains(body, []byte(`"mixed_models":true`)); code != http.StatusOK || got != tc.want {
 			t.Errorf("%s: %d, mixed = %v, want %v", name, code, got, tc.want)
+		}
+	}
+}
+
+// Suite 1.0 responses are frozen, also for a run made with a newer client.
+func TestSuite1RunPageHasNoNewFields(t *testing.T) {
+	st := seedV23Store(t)
+	id := v23RunID(v23OpenAI, "r-wet-lot")
+	for suite, want := range map[string]bool{"2.0": true, "1.0": false} {
+		b, err := st.Load(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.Meta.SuiteVersion, b.Meta.Sandbox = suite, "bwrap"
+		b.Meta.Usage.ModelsServed = map[string]int64{"gpt-6.3-astra": 3000}
+		if err := st.SaveMeta(b.Dir, b.Meta); err != nil {
+			t.Fatal(err)
+		}
+		_, body := v23Get(t, st, false, "/api/v1/runs/"+id)
+		for _, field := range []string{`"sandbox":"bwrap"`, `"models_served"`} {
+			if bytes.Contains(body, []byte(field)) != want {
+				t.Errorf("Suite %s: %s shown = %v, want %v", suite, field, !want, want)
+			}
 		}
 	}
 }
