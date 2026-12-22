@@ -336,7 +336,7 @@ func runWizard(ctx context.Context, binName string) error {
 				if err := runForm(ctx, huh.NewGroup(
 					huh.NewInput().
 						Title("Model ID").
-						Placeholder("Enter model ID for " + selectedHarness).
+						Placeholder("Enter model ID for "+selectedHarness).
 						Value(&model),
 				)); err != nil {
 					return err

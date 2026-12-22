@@ -43,12 +43,12 @@ type Policy struct {
 	RailVFovTolDeg float64
 
 	// Seek & real-time performance
-	SeekRandomTimeout  time.Duration
-	SeekStepTimeout    time.Duration
-	RealtimeMinAvgFPS  float64
-	RealtimeMaxP95Ms   float64
-	StallThresholdMs   float64
-	MaxWindowStalls    int
+	SeekRandomTimeout time.Duration
+	SeekStepTimeout   time.Duration
+	RealtimeMinAvgFPS float64
+	RealtimeMaxP95Ms  float64
+	StallThresholdMs  float64
+	MaxWindowStalls   int
 
 	// Master video encode (identical for synthetic & real takes)
 	FFmpegPreset string

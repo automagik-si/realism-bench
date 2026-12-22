@@ -1367,8 +1367,8 @@ func TestFix1High3AttemptPinningBeforeFiltersJudgingAndClipParity(t *testing.T) 
 	})
 	// Create valid dummy mp4 files with distinct payloads so blind Reality video_url proves which clip was selected!
 	for _, pair := range []struct {
-		rid  string
-		tag  string
+		rid string
+		tag string
 	}{
 		{earlyNonRTID, "EARLY-PINNED-CLIP"},
 		{lateRTID, "LATE-RERUN-CLIP"},
@@ -4411,12 +4411,12 @@ func TestV22Round5RegressionFixtures(t *testing.T) {
 		// the unreconciled 1 Wh shared-batch candidate (E = 0) on both full and task exploratory boards!
 		validGlassID := seedV22Run(t, st, v22FixtureOpts{
 			Task: "r-glass-counter", Model: "org/exp-parity", IsLocal: true, EndpointLocality: "local", WallS: 200,
-			StartedAt:     t0.Add(15 * time.Minute),
-			EndedAt:       t0.Add(15*time.Minute + 200*time.Second),
-			Usage:         &runstore.UsageInfo{CostUSD: 0.0075, CostSource: "electricity", IsLocal: true},
-			Energy:        &runstore.EnergyInfo{EnergyWh: 50.0, Source: "nvidia-smi"},
-			Eval:          passEval,
-			Judge:         &runstore.JudgeReport{JudgeModel: "judge/neutral", Overall: 90},
+			StartedAt: t0.Add(15 * time.Minute),
+			EndedAt:   t0.Add(15*time.Minute + 200*time.Second),
+			Usage:     &runstore.UsageInfo{CostUSD: 0.0075, CostSource: "electricity", IsLocal: true},
+			Energy:    &runstore.EnergyInfo{EnergyWh: 50.0, Source: "nvidia-smi"},
+			Eval:      passEval,
+			Judge:     &runstore.JudgeReport{JudgeModel: "judge/neutral", Overall: 90},
 		})
 		validGlassBundle, err := st.Load(validGlassID)
 		if err != nil {

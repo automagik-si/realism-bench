@@ -154,17 +154,17 @@ type GV3SuiteResult struct {
 
 // GV4SuiteResult records G-V4 Audio Continuity results.
 type GV4SuiteResult struct {
-	Passed                      bool     `json:"passed"`
-	Executed                    bool     `json:"executed"`
-	NegotiatedSampleRateHz      int      `json:"negotiated_sample_rate_hz"`
-	TotalAudioFramesVerified    int      `json:"total_audio_frames_verified"`
-	TTSDispatchCount            int      `json:"tts_dispatch_count"`
-	TTSCompleteCount            int      `json:"tts_complete_count"`
-	SampleRateMismatches        int      `json:"sample_rate_mismatches"`
-	TruncatedMarkedCompleted    int      `json:"truncated_marked_completed"`
-	MidWordVADClips             int      `json:"mid_word_vad_clips"`
-	MuteUnmuteCycles            int      `json:"mute_unmute_cycles"`
-	MuteUnmuteDeadlocks         int      `json:"mute_unmute_deadlocks"`
+	Passed                        bool     `json:"passed"`
+	Executed                      bool     `json:"executed"`
+	NegotiatedSampleRateHz        int      `json:"negotiated_sample_rate_hz"`
+	TotalAudioFramesVerified      int      `json:"total_audio_frames_verified"`
+	TTSDispatchCount              int      `json:"tts_dispatch_count"`
+	TTSCompleteCount              int      `json:"tts_complete_count"`
+	SampleRateMismatches          int      `json:"sample_rate_mismatches"`
+	TruncatedMarkedCompleted      int      `json:"truncated_marked_completed"`
+	MidWordVADClips               int      `json:"mid_word_vad_clips"`
+	MuteUnmuteCycles              int      `json:"mute_unmute_cycles"`
+	MuteUnmuteDeadlocks           int      `json:"mute_unmute_deadlocks"`
 	PostMuteMicRecoveryVerified   bool     `json:"post_mute_mic_recovery_verified"`
 	WordBoundaryVADVerified       bool     `json:"word_boundary_vad_verified"`
 	MidListPrematureInterruptions int      `json:"mid_list_premature_interruptions"`

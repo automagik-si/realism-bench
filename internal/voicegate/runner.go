@@ -107,14 +107,14 @@ type cueState struct {
 
 // continuityTracker accumulates strict per-cue G-V4 audio continuity evidence across all live turns.
 type continuityTracker struct {
-	negotiatedRate              int
-	totalFrames                 int
-	ttsDispatches               int
-	ttsCompletes                int
-	sampleRateMismatches        int
-	truncatedMarkedCompleted    int
-	midWordClips                int
-	muteCycles                  int
+	negotiatedRate                int
+	totalFrames                   int
+	ttsDispatches                 int
+	ttsCompletes                  int
+	sampleRateMismatches          int
+	truncatedMarkedCompleted      int
+	midWordClips                  int
+	muteCycles                    int
 	muteDeadlocks                 int
 	postMuteMicRecoveryVerified   bool
 	wordBoundaryVADVerified       bool

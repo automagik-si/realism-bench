@@ -128,34 +128,34 @@ func writeAgentDoneIfActive(sceneID string) {
 }
 
 type SuitePaneOpts struct {
-	SuiteVersion string // "1.0" | "2.0"
-	SuiteID      string
-	Concurrency  int
-	Harness      string
-	Profile      string
+	SuiteVersion  string // "1.0" | "2.0"
+	SuiteID       string
+	Concurrency   int
+	Harness       string
+	Profile       string
 	Model         string
 	WorkerModel   string
 	VerifierModel string
 	Effort        string
-	User         string
-	CustomCmd    string
-	Yolo         bool
-	Headless     bool
-	DisableHUD   bool
-	NoEval       bool
-	NoSubmit     bool
-	ForceSub     bool
-	VideoSec     int
-	Spawner      string // auto | headless | tmux | wezterm | kitty | iterm | terminal | ghostty
-	IsLocal      bool
-	CostUSD      float64
-	PowerCmd     string
-	Watts        float64
-	KWhRate      float64
-	VLLMMetrics  string
-	Recipe       string
-	Sandbox      string // agent sandbox mode; workers in new terminals do not inherit the environment
-	SandboxBind  string
+	User          string
+	CustomCmd     string
+	Yolo          bool
+	Headless      bool
+	DisableHUD    bool
+	NoEval        bool
+	NoSubmit      bool
+	ForceSub      bool
+	VideoSec      int
+	Spawner       string // auto | headless | tmux | wezterm | kitty | iterm | terminal | ghostty
+	IsLocal       bool
+	CostUSD       float64
+	PowerCmd      string
+	Watts         float64
+	KWhRate       float64
+	VLLMMetrics   string
+	Recipe        string
+	Sandbox       string // agent sandbox mode; workers in new terminals do not inherit the environment
+	SandboxBind   string
 }
 
 type PaneJob struct {
@@ -559,13 +559,13 @@ type parallelChildTelemetryState struct {
 	matchedSourceID    string
 	matchedEffectiveID string
 	wallS              float64
-	hasTelemetry      bool
-	telemetry         runner.SuiteChildTelemetry
-	hasDirect         bool
-	directInput       int64
-	directCachedInput int64
-	directOutput      int64
-	directTotal       int64
+	hasTelemetry       bool
+	telemetry          runner.SuiteChildTelemetry
+	hasDirect          bool
+	directInput        int64
+	directCachedInput  int64
+	directOutput       int64
+	directTotal        int64
 }
 
 func childOutputTokens(c *parallelChildTelemetryState) int64 {
@@ -1437,14 +1437,14 @@ func RunHeadlessParallelSuite(ctx context.Context, sceneIDs []string, opts Suite
 	fmt.Printf("  Logs: %s  (GPU eval serialized via eval.lock)\n", suiteDir)
 
 	var (
-		mu              sync.Mutex
-		agentDoneMap    = make(map[string]bool, len(jobs))
-		codingWallS     float64
-		suiteEnergy     *runstore.EnergyInfo
-		metricsAfter    runner.MetricsSnapshot
-		telemetryStop   sync.Once
-		results         = make([]*paneResultSummary, len(jobs))
-		hardErrors      []string
+		mu            sync.Mutex
+		agentDoneMap  = make(map[string]bool, len(jobs))
+		codingWallS   float64
+		suiteEnergy   *runstore.EnergyInfo
+		metricsAfter  runner.MetricsSnapshot
+		telemetryStop sync.Once
+		results       = make([]*paneResultSummary, len(jobs))
+		hardErrors    []string
 	)
 
 	stopSuiteTelemetry := func() {

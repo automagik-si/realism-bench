@@ -62,23 +62,23 @@ var (
 
 	// Qwen 0.29.5 INHERITED_LOADER_ENV_KEYS (canonicalized: lowercase, '_' -> '-').
 	qwenLoaderEnvKeys = map[string]bool{
-		"node-options":               true,
-		"bun-options":                true,
-		"npm-config-node-options":    true,
-		"npm-config-userconfig":      true,
-		"npm-config-globalconfig":    true,
-		"npm-config-script-shell":    true,
-		"npm-config-prefix":          true,
-		"node-path":                  true,
-		"openssl-conf":               true,
-		"node-repl-external-module":  true,
-		"npm-config-node-gyp":        true,
-		"npm-config-init-module":     true,
-		"ld-preload":                 true,
-		"ld-audit":                   true,
-		"dyld-insert-libraries":      true,
-		"bash-env":                   true,
-		"zdotdir":                    true,
+		"node-options":              true,
+		"bun-options":               true,
+		"npm-config-node-options":   true,
+		"npm-config-userconfig":     true,
+		"npm-config-globalconfig":   true,
+		"npm-config-script-shell":   true,
+		"npm-config-prefix":         true,
+		"node-path":                 true,
+		"openssl-conf":              true,
+		"node-repl-external-module": true,
+		"npm-config-node-gyp":       true,
+		"npm-config-init-module":    true,
+		"ld-preload":                true,
+		"ld-audit":                  true,
+		"dyld-insert-libraries":     true,
+		"bash-env":                  true,
+		"zdotdir":                   true,
 	}
 
 	// Qwen 0.29.5 PRIVATE_PROVENANCE_ENV_KEYS (lowercased).
@@ -2586,11 +2586,11 @@ const (
 //   - empty names and leading '=' return not found;
 //   - without '=', exact env[name] lookup is performed;
 //   - with '=' at eq > 0:
-//     - qwenEnvEqualsValuePrefix (Linux glibc): matches env[K] with prefix P+"=" and returns suffix;
-//     - qwenEnvEqualsBaseKey (Darwin Apple Libc __findenv): stops at first '=' and returns full env[K];
-//     - qwenEnvEqualsReject (Linux musl, FreeBSD, Windows): rejects '=' and returns not found;
-//     - qwenEnvEqualsUnknown (opaque Linux launcher): marks ambiguous=true iff glibc and musl would
-//       diverge on this exact input (env[K] exists and has prefix P+"="), never asserting a resolved value.
+//   - qwenEnvEqualsValuePrefix (Linux glibc): matches env[K] with prefix P+"=" and returns suffix;
+//   - qwenEnvEqualsBaseKey (Darwin Apple Libc __findenv): stops at first '=' and returns full env[K];
+//   - qwenEnvEqualsReject (Linux musl, FreeBSD, Windows): rejects '=' and returns not found;
+//   - qwenEnvEqualsUnknown (opaque Linux launcher): marks ambiguous=true iff glibc and musl would
+//     diverge on this exact input (env[K] exists and has prefix P+"="), never asserting a resolved value.
 //
 // Returns baseKey (the underlying environ key when matched or probed) so callers can enforce
 // protected-variable checks on the underlying key in all four modes.
@@ -3034,23 +3034,23 @@ var qwenNodeNonNegatableBoolOpts = map[string]bool{
 // on CLI (hyphen or underscore) but reject `=<val>` with exit 9 (`illegal value for flag ...
 // of type bool`) and reject compact `--nofoo` inside NODE_OPTIONS with exit 9.
 var qwenSafeNodeV8BoolOpts = map[string]bool{
-	"--expose-gc":                             true,
-	"--expose-wasm":                           true,
+	"--expose-gc":   true,
+	"--expose-wasm": true,
 	"--disallow-code-generation-from-strings": true,
-	"--jitless":                               true,
-	"--huge-max-old-generation-size":          true,
-	"--abort-on-uncaught-exception":           true,
-	"--prof":                                  true,
-	"--logfile-per-isolate":                   true,
-	"--interpreted-frames-native-stack":       true,
-	"--log-ic":                                true,
-	"--log-maps":                              true,
-	"--log-code":                              true,
-	"--log-all":                               true,
-	"--log-function-events":                   true,
-	"--log-source-code":                       true,
-	"--log-deopt":                             true,
-	"--log-internal-timer-events":             true,
+	"--jitless":                         true,
+	"--huge-max-old-generation-size":    true,
+	"--abort-on-uncaught-exception":     true,
+	"--prof":                            true,
+	"--logfile-per-isolate":             true,
+	"--interpreted-frames-native-stack": true,
+	"--log-ic":                          true,
+	"--log-maps":                        true,
+	"--log-code":                        true,
+	"--log-all":                         true,
+	"--log-function-events":             true,
+	"--log-source-code":                 true,
+	"--log-deopt":                       true,
+	"--log-internal-timer-events":       true,
 }
 
 // resolveNodeBoolOpt resolves a normalized long boolean option (`--foo`, `--no-foo`, or V8
@@ -3152,39 +3152,39 @@ var qwenNodeNonExecNonBoolOpts = map[string]bool{
 // positive and negated boolean spellings (e.g. --version and --no-version, --prof and --no-prof)
 // are rejected identically to Node v22.
 var qwenNodeDisallowedInNodeOptions = map[string]bool{
-	"-v":                                        true,
-	"--version":                                 true,
-	"-h":                                        true,
-	"--help":                                    true,
-	"--v8-options":                              true,
-	"--completion-bash":                         true,
-	"--prof-process":                            true,
-	"--build-snapshot":                          true,
-	"--build-snapshot-config":                   true,
-	"--experimental-sea-config":                 true,
-	"-c":                                        true,
-	"--check":                                   true,
-	"-i":                                        true,
-	"--interactive":                             true,
-	"-e":                                        true,
-	"--eval":                                    true,
-	"-p":                                        true,
-	"--print":                                   true,
-	"--prof":                                    true,
-	"--logfile":                                 true,
-	"--logfile-per-isolate":                     true,
-	"--log-ic":                                  true,
-	"--log-maps":                                true,
-	"--log-code":                                true,
-	"--log-all":                                 true,
-	"--log-function-events":                     true,
-	"--log-source-code":                         true,
-	"--log-deopt":                               true,
-	"--log-internal-timer-events":               true,
-	"--expose-wasm":                             true,
-	"--test":                                    true,
-	"--watch":                                   true,
-	"--run":                                     true,
+	"-v":                          true,
+	"--version":                   true,
+	"-h":                          true,
+	"--help":                      true,
+	"--v8-options":                true,
+	"--completion-bash":           true,
+	"--prof-process":              true,
+	"--build-snapshot":            true,
+	"--build-snapshot-config":     true,
+	"--experimental-sea-config":   true,
+	"-c":                          true,
+	"--check":                     true,
+	"-i":                          true,
+	"--interactive":               true,
+	"-e":                          true,
+	"--eval":                      true,
+	"-p":                          true,
+	"--print":                     true,
+	"--prof":                      true,
+	"--logfile":                   true,
+	"--logfile-per-isolate":       true,
+	"--log-ic":                    true,
+	"--log-maps":                  true,
+	"--log-code":                  true,
+	"--log-all":                   true,
+	"--log-function-events":       true,
+	"--log-source-code":           true,
+	"--log-deopt":                 true,
+	"--log-internal-timer-events": true,
+	"--expose-wasm":               true,
+	"--test":                      true,
+	"--watch":                     true,
+	"--run":                       true,
 	"--experimental-inspector-network-resource": true,
 	"--experimental-network-inspection":         true,
 	"--experimental-test-module-mocks":          true,
@@ -3243,32 +3243,32 @@ sign:
 // Known safe Node v22 1-arg execution options (accept either --opt=val or --opt val,
 // subject to per-option value validation in validateNodeOneArgOptValue).
 var qwenSafeNodeOneArgOpts = map[string]bool{
-	"-C":                                             true,
-	"--conditions":                                   true,
-	"--disable-warning":                              true,
-	"--disable-proto":                                true,
-	"--dns-result-order":                             true,
-	"--redirect-warnings":                            true,
-	"--title":                                        true,
-	"--unhandled-rejections":                         true,
-	"--icu-data-dir":                                 true,
-	"--openssl-config":                               true,
-	"--tls-cipher-list":                              true,
-	"--tls-keylog":                                   true,
-	"--max-http-header-size":                         true,
-	"--max-old-space-size-percentage":                true,
-	"--v8-pool-size":                                 true,
-	"--diagnostic-dir":                               true,
-	"--heapsnapshot-near-heap-limit":                 true,
-	"--localstorage-file":                            true,
-	"--report-directory":                             true,
-	"--report-dir":                                   true,
-	"--report-filename":                              true,
-	"--report-signal":                                true,
-	"--trace-event-categories":                       true,
-	"--trace-event-file-pattern":                     true,
-	"--trace-require-module":                         true,
-	"--use-largepages":                               true,
+	"-C":                              true,
+	"--conditions":                    true,
+	"--disable-warning":               true,
+	"--disable-proto":                 true,
+	"--dns-result-order":              true,
+	"--redirect-warnings":             true,
+	"--title":                         true,
+	"--unhandled-rejections":          true,
+	"--icu-data-dir":                  true,
+	"--openssl-config":                true,
+	"--tls-cipher-list":               true,
+	"--tls-keylog":                    true,
+	"--max-http-header-size":          true,
+	"--max-old-space-size-percentage": true,
+	"--v8-pool-size":                  true,
+	"--diagnostic-dir":                true,
+	"--heapsnapshot-near-heap-limit":  true,
+	"--localstorage-file":             true,
+	"--report-directory":              true,
+	"--report-dir":                    true,
+	"--report-filename":               true,
+	"--report-signal":                 true,
+	"--trace-event-categories":        true,
+	"--trace-event-file-pattern":      true,
+	"--trace-require-module":          true,
+	"--use-largepages":                true,
 	"--network-family-autoselection-attempt-timeout": true,
 	"--experimental-default-type":                    true,
 	"--input-type":                                   true,
@@ -8188,8 +8188,10 @@ func qwenTrustPathDepth(p string) int {
 }
 
 // qwenTrustPathVariantsInRoot mirrors Qwen 0.29.5 getPathComparisonVariants (chunk-IDXJIDME.js):
-//   const variants = new Set([path.normalize(path.resolve(rawPath))]);
-//   try { variants.add(path.normalize(fs.realpathSync(rawPath))); } catch {}
+//
+//	const variants = new Set([path.normalize(path.resolve(rawPath))]);
+//	try { variants.add(path.normalize(fs.realpathSync(rawPath))); } catch {}
+//
 // Because Node.js fs.realpathSync lexically normalizes via path.resolve BEFORE resolving
 // symlinks, we normalize lexically first and then resolve symlinks strictly on that normalized
 // path (with workspace-local resolution anchored to root and propagating root identity errors).
