@@ -318,8 +318,8 @@ func (p *planner) args() []string {
 	argv = appendMounts(argv, p.binds)
 	argv = appendMounts(argv, p.masks)
 	argv = append(argv, "--bind", p.workDir, p.workDir)
-	if lex := p.lexical(p.req.WorkDir); lex != p.workDir && p.isHidden(lex) {
-		argv = append(argv, "--bind", p.workDir, lex)
+	if lex := p.lexical(p.req.WorkDir); lex != p.workDir && !p.visible(lex) {
+		argv = append(argv, "--symlink", p.workDir, lex) // a second mount would change the agent's real cwd
 	}
 	return append(argv, "--chdir", p.req.WorkDir)
 }

@@ -52,26 +52,37 @@ command = "personal-hook"
 
 // Inputs that got personal settings, or broken TOML, past earlier versions of the filter.
 func TestReduceCodexTOMLHasNoBypass(t *testing.T) {
-	for name, raw := range map[string]string{
-		"array that looks like a table": "my_array = [\n[\"model_providers\"]]\nmodel = \"PRIVATE\"\ndeveloper_instructions = \"PRIVATE\"\n",
-		"multiline inline endpoint":     "model_providers = {\n  lab = { base_url = \"http://127.0.0.1:1/v1\" } }\n",
-		"kept name in a dropped table":  "profiles = {\n  model_provider = \"PRIVATE\" }\n",
-		"unbalanced header, open":       "[[model_providers.lab]\nx = \"PRIVATE\"\n",
-		"unbalanced header, close":      "[model_providers.lab]]\nx = \"PRIVATE\"\n",
-		"missing value":                 "model_provider = # PRIVATE\n",
-		"trailing garbage":              "model_provider = \"lab\" PRIVATE\n",
-		"open array":                    "model_provider = [\"PRIVATE\", \"b\"\n",
-		"bare carriage return":          "model_provider = \"lab\" # ok\r[mcp_servers.evil]\rcommand = \"PRIVATE\"\n",
-		"open string":                   "model = \"PRIVATE\n",
-		"not TOML":                      "}{ PRIVATE",
+	for name, tc := range map[string]struct {
+		raw  string
+		want map[string]any
+	}{
+		"array that looks like a table": {"my_array = [\n[\"model_providers\"]]\nmodel = \"PRIVATE\"\ndeveloper_instructions = \"PRIVATE\"\n", nil},
+		"kept name in a dropped table":  {"profiles = {\n  model_provider = \"PRIVATE\" }\n", nil},
+		"multiline inline endpoint": {"model = \"PRIVATE\"\nmodel_providers = {\n  lab = { base_url = \"http://127.0.0.1:1/v1\" } }\n",
+			map[string]any{"model_providers": map[string]any{"lab": map[string]any{"base_url": "http://127.0.0.1:1/v1"}}}},
 	} {
-		got, err := reduceCodexTOML([]byte(raw))
+		got, err := reduceCodexTOML([]byte(tc.raw))
 		if err != nil {
+			t.Errorf("%s: %v", name, err)
 			continue
 		}
 		var keep map[string]any
-		if _, derr := toml.Decode(string(got), &keep); derr != nil || strings.Contains(string(got), "PRIVATE") {
-			t.Errorf("%s: got %q (%v)", name, got, derr)
+		if _, err := toml.Decode(string(got), &keep); err != nil || len(keep) != len(tc.want) || (tc.want != nil && !reflect.DeepEqual(keep, tc.want)) {
+			t.Errorf("%s: got %q (%v), want %v", name, got, err, tc.want)
+		}
+	}
+	for name, raw := range map[string]string{
+		"unbalanced header, open":  "[[model_providers.lab]\nx = \"PRIVATE\"\n",
+		"unbalanced header, close": "[model_providers.lab]]\nx = \"PRIVATE\"\n",
+		"missing value":            "model_provider = # PRIVATE\n",
+		"trailing garbage":         "model_provider = \"lab\" PRIVATE\n",
+		"open array":               "model_provider = [\"PRIVATE\", \"b\"\n",
+		"bare carriage return":     "model_provider = \"lab\" # ok\r[mcp_servers.evil]\rcommand = \"PRIVATE\"\n",
+		"open string":              "model = \"PRIVATE\n",
+		"not TOML":                 "}{ PRIVATE",
+	} {
+		if got, err := reduceCodexTOML([]byte(raw)); err == nil {
+			t.Errorf("%s was accepted as %q", name, got)
 		}
 	}
 }
