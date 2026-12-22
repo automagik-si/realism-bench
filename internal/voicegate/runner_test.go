@@ -261,6 +261,14 @@ func startTestStudioV2Server(t *testing.T, faults protocolTestFaults) *httptest.
 			} else {
 				pcm = pcmForPhrase(text, 700)
 			}
+			survivalAck := activeBrainID == "job-gv2-brain-survive"
+			if survivalAck {
+				// The runner barges in on this ack while its 1ms/hop sink is still playing, but it may first
+				// process the whole cue, and the clip check at tts_complete can take ~100ms under -race:
+				// longer than the 84ms the speech lasts. Trailing silence adds 600ms of playout and, unlike
+				// more speech, costs that check almost nothing.
+				pcm = append(pcm, make([]int16, 600*HopSamples)...)
+			}
 			if faults.gv2PartBSilentCue && speakCount == 21 {
 				pcm = make([]int16, 40*HopSamples)
 			}
@@ -368,8 +376,12 @@ func startTestStudioV2Server(t *testing.T, faults protocolTestFaults) *httptest.
 					sentSamples = 0
 				}
 			} else {
-				for seq, off := 0, 0; off < len(pcmBytes); seq, off = seq+1, off+OutputChunkBytes {
-					end := off + OutputChunkBytes
+				chunkBytes := OutputChunkBytes
+				if survivalAck {
+					chunkBytes = len(pcmBytes) // one delta, so the sink cannot run dry between chunks
+				}
+				for seq, off := 0, 0; off < len(pcmBytes); seq, off = seq+1, off+chunkBytes {
+					end := off + chunkBytes
 					if end > len(pcmBytes) {
 						end = len(pcmBytes)
 					}
