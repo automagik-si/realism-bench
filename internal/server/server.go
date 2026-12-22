@@ -609,7 +609,7 @@ func (s *Server) handleRealityNext(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		if sv == tasks.SuiteVersionV2 {
-			k := v22ConfigKey(b.Meta) + "|" + b.Meta.Task
+			k := setupKeyOf(defaultScoringVersion)(b.Meta) + "|" + b.Meta.Task
 			if isEarlierPinnedAttemptV22(v2PinnedByCfgTask[k], b) {
 				bCopy := b
 				v2PinnedByCfgTask[k] = &bCopy
@@ -5124,9 +5124,10 @@ func (s *Server) handleArenaPair(w http.ResponseWriter, r *http.Request) {
 	realTakes, _ := s.opts.Store.ListRealTakes(taskFilter)
 	allVotes, _ := s.opts.Store.ListVotes(taskFilter)
 
+	// Blind clips have no ?scoring=, so they tell setups apart as the default version does.
 	arenaKeyForRun := func(b runstore.RunBundle) string {
 		if effectiveSuiteVersion(b.Meta.SuiteVersion) == tasks.SuiteVersionV2 {
-			return v22ConfigKey(b.Meta)
+			return setupKeyOf(defaultScoringVersion)(b.Meta)
 		}
 		return b.Meta.SystemKey()
 	}
@@ -5187,7 +5188,7 @@ func (s *Server) handleArenaPair(w http.ResponseWriter, r *http.Request) {
 				byCfg = map[string]*runstore.RunBundle{}
 				v2PinnedByTaskCfg[b.Meta.Task] = byCfg
 			}
-			ck := v22ConfigKey(b.Meta)
+			ck := arenaKeyForRun(b)
 			if isEarlierPinnedAttemptV22(byCfg[ck], b) {
 				bCopy := b
 				byCfg[ck] = &bCopy

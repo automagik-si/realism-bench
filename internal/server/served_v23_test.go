@@ -3,11 +3,13 @@ package server_test
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/automagik-si/realism-bench/v2/internal/runstore"
 	"github.com/automagik-si/realism-bench/v2/internal/server"
@@ -223,4 +225,44 @@ func TestSuite1RunPageHasNoNewFields(t *testing.T) {
 			}
 		}
 	}
+}
+
+// Two setups whose joined names read the same are two blind clips once v2.3 is the default. In
+// v2.2 the earlier run stands for both.
+func TestBlindClipsKeepSetupsApartInV23(t *testing.T) {
+	st, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, names := range [][2]string{{"a / b", "c"}, {"a", "b / c"}} {
+		m := runstore.RunMeta{ID: fmt.Sprintf("r-wet-lot/20260101-00000%d_x_y", i), Task: "r-wet-lot", SuiteVersion: "2.0",
+			User: names[0], Harness: names[1], Model: v23OpenAI, StartedAt: v23Stamp.Add(time.Duration(i) * time.Second)}
+		putRun(t, st, m, &runstore.EvalReport{RunID: m.ID, Task: m.Task, SuiteVersion: "2.0", Passed: true, VideoFile: "showcase.mp4"})
+		if err := os.WriteFile(filepath.Join(st.RunsDir(), filepath.FromSlash(m.ID), "showcase.mp4"), []byte("video"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(version string, clips int, pair bool) {
+		t.Helper()
+		var answer struct {
+			Available bool `json:"available"`
+			Clips     int  `json:"total_clips"`
+		}
+		for _, path := range []string{"/api/v1/reality/next", "/api/v1/arena/pair"} {
+			_, body := v23Get(t, st, true, path+"?suite=2.0&task=r-wet-lot")
+			answer.Available = false
+			if err := json.Unmarshal(body, &answer); err != nil {
+				t.Fatalf("%s: %v: %.200s", path, err, body)
+			}
+			if path == "/api/v1/arena/pair" && answer.Available != pair {
+				t.Errorf("%s: a pair is offered: %v, want %v: %.300s", version, answer.Available, pair, body)
+			}
+		}
+		if answer.Clips != clips {
+			t.Errorf("%s: %d clips, want %d", version, answer.Clips, clips)
+		}
+	}
+	check("v2.2", 1, false)
+	server.PublishV23(t)
+	check("v2.3", 2, true)
 }
