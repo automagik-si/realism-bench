@@ -87,7 +87,7 @@ func addServed(u *runstore.UsageInfo, model string, tokens int64) {
 	if tokens <= 0 {
 		return
 	}
-	if model == "" {
+	if strings.TrimSpace(model) == "" {
 		model = runstore.UnknownModel
 	}
 	if u.ModelsServed == nil {

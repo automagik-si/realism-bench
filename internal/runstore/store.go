@@ -48,8 +48,50 @@ type UsageInfo struct {
 	ModelsServed map[string]int64 `json:"models_served,omitempty"`
 }
 
-// UnknownModel is the ModelsServed entry for tokens that the log gives no model name.
-const UnknownModel = "unknown"
+// ModelsServed entries that are no model names.
+const (
+	UnknownModel = "unknown"     // tokens that the log gives no model name
+	HiddenModel  = "hidden-name" // in public metadata: a name that could hold a path or a host
+)
+
+// CheckModelsServed reports what is wrong with ModelsServed. It must be called before the names
+// are cleaned for the public, because cleaning adds up the entries whose names become the same.
+func (u *UsageInfo) CheckModelsServed() error {
+	if u == nil || u.ModelsServed == nil {
+		return nil
+	}
+	left := u.TotalTokens
+	for name, tokens := range u.ModelsServed {
+		if strings.TrimSpace(name) == "" || tokens <= 0 {
+			return errors.New("every entry of models_served needs a name and a positive number of tokens")
+		}
+		if tokens > left {
+			return errors.New("models_served adds up to more than total_tokens")
+		}
+		left -= tokens
+	}
+	if left != 0 {
+		return fmt.Errorf("models_served must add up to total_tokens; list tokens without a model name as %q", UnknownModel)
+	}
+	return nil
+}
+
+// SettleModelsServed makes ModelsServed fit a total that was counted in another way: tokens that
+// no entry covers are unknown. Entries that exceed the total cannot be right and are dropped.
+func (u *UsageInfo) SettleModelsServed() {
+	if u.ModelsServed == nil {
+		return
+	}
+	left := u.TotalTokens
+	for _, tokens := range u.ModelsServed {
+		left -= tokens
+	}
+	if left > 0 {
+		u.ModelsServed[UnknownModel] += left
+	} else if left < 0 {
+		u.ModelsServed = nil
+	}
+}
 
 // EnergyInfo records electrical power and energy spent during a run (primarily for local models).
 type EnergyInfo struct {
@@ -497,7 +539,7 @@ func SanitizeMetaForPublic(m RunMeta) RunMeta {
 		u := *m.Usage
 		u.ModelsServed = map[string]int64{}
 		for name, tokens := range m.Usage.ModelsServed {
-			u.ModelsServed[CanonicalModel(name, nil, sanitizeLocal)] += tokens
+			u.ModelsServed[publicServedName(name, sanitizeLocal)] += tokens
 		}
 		m.Usage = &u
 	}
@@ -664,6 +706,32 @@ func SanitizeRoleModelForPublic(raw string) string {
 		return ""
 	}
 	return "local/" + leaf
+}
+
+// modelRegistries are the public prefixes under which anybody can publish a model.
+var modelRegistries = map[string]bool{"openrouter": true, "huggingface": true, "hf": true}
+
+// servedNameSuffix is what a model name can end with that is no part of a role model: the marker
+// of a long context, and the revision that Bedrock appends.
+var servedNameSuffix = regexp.MustCompile(`(\[1m\]|:\d)$`)
+
+// publicServedName cleans a model name from a session log as SanitizeRoleModelForPublic does, and
+// also keeps "<prefix>/<org>/<model>" when the organisation is known or the prefix is a registry.
+func publicServedName(name string, isLocal bool) string {
+	name = strings.TrimSpace(name)
+	suffix := servedNameSuffix.FindString(name)
+	name = strings.TrimSuffix(name, suffix)
+	clean := SanitizeRoleModelForPublic(name)
+	if parts := strings.Split(name, "/"); clean == "" && len(parts) == 3 {
+		prefix, org := strings.ToLower(parts[0]), strings.ToLower(parts[1])
+		if tail := parts[1] + "/" + parts[2]; SanitizeRoleModelForPublic(tail) == tail && (modelRegistries[prefix] || knownPublicModelPrefixes[org]) {
+			clean = name
+		}
+	}
+	if clean == "" {
+		return HiddenModel
+	}
+	return CanonicalModel(clean, nil, isLocal) + suffix
 }
 
 var (

@@ -1718,7 +1718,7 @@ func TestSanitizeMetaForPublicWhatReallyRan(t *testing.T) {
 	stored := RunMeta{Model: "local/m", IsLocal: true, Sandbox: "/srv/private/bin/bwrap", Usage: &UsageInfo{
 		TotalTokens: 6, ModelsServed: map[string]int64{"/srv/private/w/m": 1, "/mnt/private/w/m": 2, UnknownModel: 3}}}
 	pub := SanitizeMetaForPublic(stored)
-	if want := map[string]int64{"local/w/m": 3, UnknownModel: 3}; !reflect.DeepEqual(pub.Usage.ModelsServed, want) || pub.Sandbox != "" {
+	if want := map[string]int64{HiddenModel: 3, UnknownModel: 3}; !reflect.DeepEqual(pub.Usage.ModelsServed, want) || pub.Sandbox != "" {
 		t.Errorf("public: %v, sandbox %q", pub.Usage.ModelsServed, pub.Sandbox)
 	}
 	if again := SanitizeMetaForPublic(pub); !reflect.DeepEqual(again, pub) {
@@ -1730,6 +1730,50 @@ func TestSanitizeMetaForPublicWhatReallyRan(t *testing.T) {
 	for _, s := range []string{"bwrap", "none"} {
 		if got := SanitizeMetaForPublic(RunMeta{Sandbox: s}).Sandbox; got != s {
 			t.Errorf("sandbox %q became %q", s, got)
+		}
+	}
+}
+
+func TestPublicServedName(t *testing.T) {
+	for name, want := range map[string][2]string{ // on a remote and on a local run
+		"claude-opus-5-6[1m]":                  {"claude-opus-5-6[1m]", "claude-opus-5-6[1m]"},
+		"anthropic.claude-opus-5-6-v1:0":       {"anthropic.claude-opus-5-6-v1:0", "anthropic.claude-opus-5-6-v1:0"},
+		"Qwen/Qwen4-35B-A3B":                   {"Qwen/Qwen4-35B-A3B", "Qwen/Qwen4-35B-A3B"},
+		"openrouter/anthropic/claude-opus-5-6": {"openrouter/anthropic/claude-opus-5-6", "openrouter/anthropic/claude-opus-5-6"},
+		"hf/TheOrg/Some-7B":                    {"hf/TheOrg/Some-7B", "hf/TheOrg/Some-7B"},
+		"my-host/Qwen/Qwen4-35B":               {"Qwen/Qwen4-35B", "Qwen/Qwen4-35B"},
+		"my-host/qwen4":                        {"my-host/qwen4", "local/qwen4"},
+		"local/alice/qwen4":                    {HiddenModel, HiddenModel},
+		"/home/alice/w/claude-opus-5-6":        {"local/claude-opus-5-6", "local/claude-opus-5-6"},
+		`C:\Users\alice\qwen4.gguf`:            {HiddenModel, HiddenModel},
+		"http://10.0.0.5:8000/v1/qwen4":        {"local/qwen4", "local/qwen4"},
+		"gpt-oss:20b":                          {"gpt-oss:20b", "gpt-oss:20b"},
+		HiddenModel:                            {HiddenModel, HiddenModel},
+		UnknownModel:                           {UnknownModel, UnknownModel},
+	} {
+		for i, local := range []bool{false, true} {
+			got := publicServedName(name, local)
+			if got != want[i] || publicServedName(got, local) != got {
+				t.Errorf("%s, local=%v: %s, then %s, want %s", name, local, got, publicServedName(got, local), want[i])
+			}
+		}
+	}
+}
+
+func TestSettleModelsServed(t *testing.T) {
+	for _, tc := range []struct {
+		total        int64
+		served, want map[string]int64
+	}{
+		{5, nil, nil},
+		{5, map[string]int64{"a": 5}, map[string]int64{"a": 5}},
+		{5, map[string]int64{"a": 2, UnknownModel: 1}, map[string]int64{"a": 2, UnknownModel: 3}},
+		{5, map[string]int64{"a": 6}, nil},
+	} {
+		u := UsageInfo{TotalTokens: tc.total, ModelsServed: tc.served}
+		u.SettleModelsServed()
+		if err := u.CheckModelsServed(); err != nil || !reflect.DeepEqual(u.ModelsServed, tc.want) {
+			t.Errorf("%d: %v, want %v (%v)", tc.total, u.ModelsServed, tc.want, err)
 		}
 	}
 }

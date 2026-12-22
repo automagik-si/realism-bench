@@ -24,7 +24,7 @@ v2.3 is computed when it is read, like v2.2. It first builds a corrected copy of
 - The default is one constant in the server. Changing it is the switch.
 - The public server (`serve`) refuses a version newer than the default, so a deployment cannot reveal v2.3 scores early. The local server (`view`) accepts both. After the switch, v2.2 stays selectable everywhere.
 - `realism-bench list --compare [--json]` prints both leaderboards side by side from the local store. It only reads. `REALISM_BENCH_HOME` selects another store.
-- **v2.2 stays reproducible.** It does not read any of the new files or fields, and it ignores failure records. A test compares its full response, over fixtures that contain all of them, with the response recorded before v2.3 existed.
+- **v2.2 stays reproducible.** Its scores do not use any of the new files or fields, and it ignores failure records. A test compares its full answers, over a store with panel reports, corrections and failure records, with the answers recorded before v2.3 existed. Runs made with a newer client carry `usage.models_served` and `sandbox` in their `meta`, and `/api/v1/runs` and the run pages show these two fields of a Suite 2.0 run in every version. The v2.2 leaderboard does not change with them.
 
 ## 3. Judges
 
@@ -205,14 +205,16 @@ A local store can be classified without publishing or editing anything, through 
 
 The runner fills two optional fields in `meta.json`:
 
-- `usage.models_served`: tokens per model name, exactly as the session logs name it, subagents included. It adds up to `total_tokens`. Tokens without a name in the log are counted under `unknown`. It is absent when no session log was read. Public responses shorten local paths and host names in these names, as they do for the model itself.
+- `usage.models_served`: tokens per model name, exactly as the session logs name it, subagents included. It adds up to `total_tokens`. Tokens without a name in the log are counted under `unknown`. It is absent when no session log was read.
 - `sandbox`: `"bwrap"` or `"none"`. Absent for older runs. It is shown, not scored.
 
-A run is **mixed** when another model served any of its tokens. `unknown` does not count as another model. Names are compared after removing the provider path, a repository revision (`@…`), letter case, a `[1m]` suffix, a date (`-20260101`, `-2026-01-01`), `-latest`, effort suffixes and the `-tiered` marker that one harness adds. `.` and `-` are treated alike. Then:
+**The server refuses a `models_served` that does not add up,** with a `400` at upload and as an invalid line in `corrections.jsonl`. Every entry needs a name and a positive number of tokens, and the sum must be `total_tokens`. The server does not fill in missing tokens; the client lists them under `unknown`. A `usage` correction without `models_served` keeps the stored entries with their old counts, so that a new total cannot hide a model.
 
-1. Names that match the run's own model, recipe model, weights repository, route or aliases are the run's model.
-2. Two or more different models: mixed.
-3. One model, not the run's: mixed if both names belong to a known vendor family of section 3.2. Otherwise it is not mixed, because local servers often answer under a route name that says nothing about the weights.
+**Names are cleaned** in uploads, stored runs and corrections before anybody sees them. A path in a home folder or a route on a private host becomes `local/<model>`. A name that cannot be shown safely becomes `hidden-name`. No tokens are lost.
+
+A run is **mixed** when a model that is not its own served any of its tokens, even one, unless the run is local and the name belongs to no known vendor family of section 3.2. Such a name can be a route of the local server that says nothing about the weights, so it does not make the run mixed, and the row, the scene and the run page list it in `unrecognized_models`.
+
+`unknown` does not count as another model. The run's own names are its model, recipe model, weights repository, route and aliases. Names are compared after removing the provider path, a repository revision (`@…`), letter case, a `[1m]` suffix, a date (`-20260101`, `-2026-01-01`), `-latest`, effort suffixes and the `-tiered` marker that one harness adds. `.` and `-` are treated alike.
 
 A row with a mixed run is labelled `mixed_models`, keeps its score, has no rank and cannot win a category. The scene and the run page carry the same label. A run without `models_served` is unknown and ranks as before.
 

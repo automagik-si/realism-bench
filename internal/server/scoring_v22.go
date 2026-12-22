@@ -594,7 +594,8 @@ type v22SceneResult struct {
 	JudgeScore               float64
 	JudgeModel               string
 	Judging                  judgeVerdict
-	Mixed                    bool // v2.3: another model served part of the run
+	Mixed                    bool     // v2.3: another model served part of the run
+	Unrecognized             []string // v2.3: names of local routes that served it
 	WallValid                bool
 	WallS                    float64
 	Cost                     v22CostResolution
@@ -613,7 +614,9 @@ func scoreScene(version string, b *runstore.RunBundle, votes *v22RunVotes) v22Sc
 		return res
 	}
 	res.Completed = true
-	res.Mixed = version == scoringVersionV23 && mixedModels(b.Meta)
+	if version == scoringVersionV23 {
+		res.Mixed, res.Unrecognized = foreignModels(b.Meta)
+	}
 	res.MissingStartedAt = b.Meta.StartedAt.IsZero()
 	if isFinitePos(b.Meta.WallSeconds) {
 		res.WallValid = true

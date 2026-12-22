@@ -2051,6 +2051,8 @@ func collectUsageWithDirectMeta(opts TelemetryOpts, startedAt, endedAt time.Time
 		u.TotalTokens = u.InputTokens + u.CachedInputTokens + u.OutputTokens
 	}
 
+	u.SettleModelsServed()
+
 	if opts.ManualCostUSD > 0 {
 		u.CostUSD = round5(opts.ManualCostUSD)
 		u.CostSource, u.CostCoverage = "manual", ""
@@ -2600,7 +2602,7 @@ func parseOmpStyleUsageFiles(allFiles []string) *runstore.UsageInfo {
 			if json.Unmarshal(sc.Bytes(), &rec) != nil {
 				continue
 			}
-			if rec.Type == "session_meta" {
+			if rec.Type == "session_meta" || rec.Type == "model_change" {
 				sessionModel = rec.Model
 			}
 			if rec.Type != "message" {

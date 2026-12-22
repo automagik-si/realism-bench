@@ -612,6 +612,7 @@ func applyFallbackCounterFamilyTokens(meta *runstore.RunMeta, r *paneResultSumma
 		meta.Usage.InputTokens = alloc
 	}
 	meta.Usage.TotalTokens = meta.Usage.InputTokens + meta.Usage.CachedInputTokens + meta.Usage.OutputTokens
+	meta.Usage.SettleModelsServed()
 	if isGen {
 		r.OutputTokens = meta.Usage.OutputTokens
 		if meta.Usage.OutputTokens > 0 && meta.WallSeconds > 0 {
