@@ -122,7 +122,7 @@ func TestCodexUsageCountsParentAndSubagentsOnce(t *testing.T) {
 	writeLog(t, codexLog(home, "judge"), codexMeta("judge", "judge", "", wd, 20*time.Minute+5*time.Second), codexTurn(20*time.Minute+5*time.Second, "gpt-6.2-sol"),
 		codexTokens(20*time.Minute+10*time.Second, 1e6, 0, 1e6, 1e6, 0, 1e6))
 
-	got := parseCodexSessionUsage(wd, "gpt-6.2-sol", usageStart, usageEnd)
+	got := parseCodexSessionUsage(wd, "gpt-6.2-sol", usageStart, usageEnd, false)
 	wantUsage(t, got, 150+100+10, 150+900, 30+5+1)
 	wantCost(t, got, (260*2.0+1050*0.10+36*10.0)/1e6)
 
@@ -149,7 +149,7 @@ func TestCodexRolloutLinks(t *testing.T) {
 	log("fork", meta(at(0), fmt.Sprintf(`"id":"fork","session_id":"fork","forked_from_id":"root","cwd":%q`, elsewhere)), 1e6)
 	log("judge", meta(at(20*time.Minute+5*time.Second), fmt.Sprintf(`"id":"judge","cwd":%q`, wd)), 1e6)
 
-	wantUsage(t, parseCodexSessionUsage(wd, "gpt-6.2-sol", usageStart, usageEnd), 1111, 0, 0)
+	wantUsage(t, parseCodexSessionUsage(wd, "gpt-6.2-sol", usageStart, usageEnd, false), 1111, 0, 0)
 }
 
 func TestCodexUsageExcludesInheritedTotals(t *testing.T) {
@@ -173,7 +173,7 @@ func TestCodexUsageExcludesInheritedTotals(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			home, wd := usageHome(t)
 			writeLog(t, codexLog(home, "root"), append([]string{codexMeta("root", "root", "", wd, 0)}, log...)...)
-			wantUsage(t, parseCodexSessionUsage(wd, "gpt-6.2-sol", usageStart, usageEnd), 40, 60, 7)
+			wantUsage(t, parseCodexSessionUsage(wd, "gpt-6.2-sol", usageStart, usageEnd, false), 40, 60, 7)
 		})
 	}
 }
@@ -218,7 +218,7 @@ func TestClaudeUsageCountsEachResponseOnce(t *testing.T) {
 	writeLog(t, filepath.Join(proj, "s4.jsonl"), claudeMsg(20*time.Minute+5*time.Second, "j1", wd, opus, 1e6, 0, 0, 1e6),
 		fmt.Sprintf(`{"type":"assistant","timestamp":%q,"cwd":%q,"message":{"id":"j2","content":[{"type":"tool_use","id":"t9","name":"Agent"}]}}`, at(21*time.Minute), wd))
 
-	got := parseClaudeSessionUsage(wd, usageStart, usageEnd)
+	got := parseClaudeSessionUsage(wd, usageStart, usageEnd, false)
 	wantUsage(t, got, 110+1+20+30+2, 200, 50+5+7+3+2)
 	haikuUSD := 13*0.10 + 100*0.125 + 200*0.01 + 57*0.50
 	opusUSD := 50*4.0 + 10*20.0
@@ -246,7 +246,7 @@ func TestClaudeUsageCostAndDuplicates(t *testing.T) {
 	writeLog(t, filepath.Join(proj, "s2.jsonl"),
 		claudeMsg(3*time.Second, "m1", wd, opus, 500, 1000, 2000, 50),
 		claudeMsg(3*time.Second, "m1", wd, opus, 0, 0, 0, 50))
-	got := parseClaudeSessionUsage(link, usageStart, usageEnd)
+	got := parseClaudeSessionUsage(link, usageStart, usageEnd, false)
 	wantUsage(t, got, 10+1500, 2000, 1+50)
 	wantCost(t, got, 0.05+(500*4.0+1000*5.0+2000*0.20+50*20.0)/1e6)
 }
@@ -263,8 +263,8 @@ func TestUsageWarnsWhenNothingIsPriced(t *testing.T) {
 	}
 	defer f.Close()
 	os.Stderr = f
-	parseCodexSessionUsage(wd, "", usageStart, usageEnd)
-	parseClaudeSessionUsage(wd, usageStart, usageEnd)
+	parseCodexSessionUsage(wd, "", usageStart, usageEnd, false)
+	parseClaudeSessionUsage(wd, usageStart, usageEnd, false)
 	os.Stderr = stderr
 	raw, _ := os.ReadFile(f.Name())
 	if !strings.Contains(string(raw), "mystery-1") || !strings.Contains(string(raw), "mystery-2") {
@@ -317,7 +317,7 @@ func TestAgyUsageFollowsSubagentLinks(t *testing.T) {
 	writeLog(t, log("inspector"), agyFirst(9*time.Second, "USER_EXPLICIT", "inspect"), huge)
 	writeLog(t, log("judge"), agyFirst(20*time.Minute+5*time.Second, "USER_EXPLICIT", "judge"), agyStep(20*time.Minute+6*time.Second, wd, 1e6, 0, 1e6))
 
-	got := parseAgySessionUsage(wd, "gemini-4-neon", usageStart, usageEnd)
+	got := parseAgySessionUsage(wd, "gemini-4-neon", usageStart, usageEnd, false)
 	wantUsage(t, got, 100+50+7+1, 100+70, 10+20+3+1)
 	wantCost(t, got, (158*3.0+170*0.15+34*15.0)/1e6)
 }
