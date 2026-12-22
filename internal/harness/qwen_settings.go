@@ -11371,6 +11371,9 @@ func isJSONASCIIWhitespace(c byte) bool {
 	return c == ' ' || c == '\t' || c == '\r' || c == '\n'
 }
 
+// PlainJSON converts JSON with comments, as harness settings files may be, to standard JSON.
+func PlainJSON(raw []byte) ([]byte, error) { return sanitizeJSONC(raw) }
+
 // sanitizeJSONC strips at most one leading UTF-8 BOM, single-line // (CR or LF terminated)
 // and closed block /* */ comments outside JSON string literals, and valid trailing commas
 // before } or ] outside JSON string literals, returning an error on unterminated block comments.

@@ -153,6 +153,8 @@ type SuitePaneOpts struct {
 	KWhRate      float64
 	VLLMMetrics  string
 	Recipe       string
+	Sandbox      string // agent sandbox mode; workers in new terminals do not inherit the environment
+	SandboxBind  string
 }
 
 type PaneJob struct {
@@ -262,6 +264,12 @@ func BuildPaneJobs(sceneIDs []string, opts SuitePaneOpts) []PaneJob {
 		}
 		if opts.Recipe != "" {
 			args = append(args, "--recipe", opts.Recipe)
+		}
+		if opts.Sandbox != "" {
+			args = append(args, "--sandbox", opts.Sandbox)
+		}
+		if opts.SandboxBind != "" {
+			args = append(args, "--sandbox-bind", opts.SandboxBind)
 		}
 		jobs = append(jobs, PaneJob{
 			SceneID: id,

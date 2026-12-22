@@ -28,6 +28,7 @@ type Options struct {
 	Effort     string
 	RunID      string
 	Env        []string
+	BaseEnv    []string // environment Env is laid over; nil means this process's environment
 	DisableHUD bool
 }
 
@@ -48,7 +49,11 @@ func Run(ctx context.Context, argv []string, opts Options) (Result, error) {
 
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	cmd.Dir = opts.WorkDir
-	cmd.Env = mergeEnv(os.Environ(), opts.Env)
+	base := opts.BaseEnv
+	if base == nil {
+		base = os.Environ()
+	}
+	cmd.Env = mergeEnv(base, opts.Env)
 
 	isTTY := term.IsTerminal(int(os.Stdin.Fd())) && term.IsTerminal(int(os.Stdout.Fd()))
 	if !isTTY || opts.DisableHUD {

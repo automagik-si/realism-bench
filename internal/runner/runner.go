@@ -25,6 +25,7 @@ import (
 	"github.com/automagik-si/realism-bench/v2/internal/harness"
 	"github.com/automagik-si/realism-bench/v2/internal/hud"
 	"github.com/automagik-si/realism-bench/v2/internal/runstore"
+	"github.com/automagik-si/realism-bench/v2/internal/sandbox"
 	"github.com/automagik-si/realism-bench/v2/internal/tasks"
 )
 
@@ -97,6 +98,8 @@ type RunRequest struct {
 	SuiteMetricsURL      string               // optional legacy raw suite metrics URL (converted to opaque source ID)
 	SuiteTelemetry       *SuiteChildTelemetry // optional local-only coordination output for parallel suite parent
 	Recipe           *runstore.RecipeInfo
+	Sandbox          string // auto | on | off; empty means $REALISM_BENCH_SANDBOX, then auto
+	SandboxBind      string // extra paths for sandbox.ParseBinds
 }
 
 // runAgent launches the agent inside the HUD; tests replace it to simulate a failing HUD.
@@ -132,6 +135,10 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 	modelLabel := req.Model
 	if modelLabel == "" {
 		modelLabel = "default"
+	}
+	sandboxed, sandboxBinds, err := resolveSandbox(req)
+	if err != nil {
+		return runstore.RunBundle{}, err
 	}
 	// Materialize the isolated CLI binary (<store>/bin/realism-bench) ONCE before locality
 	// hinting and the staging convergence loop so operator overrides targeting
@@ -523,6 +530,27 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 		return runstore.RunBundle{}, err
 	}
 
+	var agentSandbox *sandbox.Sandbox
+	if sandboxed {
+		agentSandbox, err = sandbox.Prepare(sandbox.Request{
+			StoreRoot: store.Root,
+			WorkDir:   workDir,
+			Harness:   req.Harness,
+			Profile:   req.Profile,
+			CustomCmd: req.CustomCmd,
+			Binary:    argv[0],
+			CLIPath:   isolatedBinPath,
+			TasksDir:  tasks.FindTasksDir(),
+			QwenDirs:  dirsOutside(workDir, telOpts.QwenRuntimeDirs),
+			Binds:     sandboxBinds,
+		})
+		if err != nil {
+			return runstore.RunBundle{}, unpublishedRunError(runDir, err)
+		}
+		defer func() { _ = agentSandbox.Finish() }()
+		argv = agentSandbox.Wrap(argv)
+	}
+
 	suiteMetricsKey := NormalizeMetricsSourceID(req.SuiteMetricsSourceID)
 	if suiteMetricsKey == "" {
 		suiteMetricsKey = NormalizeMetricsSourceID(os.Getenv("REALISM_BENCH_SUITE_METRICS_SOURCE_ID"))
@@ -584,6 +612,11 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 		if req.Yolo {
 			env = append(env, "DSH_PERMISSION_MODE=danger-full-access")
 		}
+		baseEnv := agentBaseEnv(os.Environ(), storedCloudToken(store.Root))
+		if agentSandbox != nil {
+			baseEnv = sandbox.DropPersonalEnv(baseEnv)
+			env = append(env, agentSandbox.Env()...)
+		}
 		res, err = runAgent(ctx, argv, hud.Options{
 			WorkDir:    workDir,
 			Task:       req.Task.ID,
@@ -594,7 +627,12 @@ func Execute(ctx context.Context, store *runstore.Store, req RunRequest) (runsto
 			RunID:      runID,
 			DisableHUD: req.DisableHUD,
 			Env:        env,
+			BaseEnv:    baseEnv,
 		})
+		// The agent is gone; put its session logs where telemetry looks for them.
+		if ferr := agentSandbox.Finish(); ferr != nil {
+			fmt.Fprintf(os.Stderr, "WARN: %v (token and cost telemetry may be missing)\n", ferr)
+		}
 		if err != nil {
 			_ = energyMon.Stop(0)
 			// Even a failed agent run is published so eval or submit can load it later, but only

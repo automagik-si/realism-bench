@@ -526,7 +526,7 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 		SuiteVersion:    task.SuiteVersion,
 		ProtocolVersion: task.ProtocolVersion,
 		EvaluatedAt:     time.Now().UTC(),
-		EvalSeed:        DeriveEvalSeed(bundle.Meta.ID),
+		EvalSeed:        evalSeedFor(bundle),
 		ConsoleErrors:   []string{},
 		PageErrors:      []string{},
 	}

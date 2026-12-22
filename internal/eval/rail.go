@@ -1,6 +1,7 @@
 package eval
 
 import (
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -10,6 +11,8 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+
+	"github.com/automagik-si/realism-bench/v2/internal/runstore"
 )
 
 type RailKey struct {
@@ -182,7 +185,27 @@ func CompareCameraPose(gotPos, gotTarget [3]float64, gotVFov float64, exp RailSa
 	return true, ""
 }
 
-// DeriveEvalSeed deterministically hashes a run ID into a hidden uint32 eval seed (never zero).
+// evalSeedFor picks the seed for evaluating a run. The first evaluation draws it at random after
+// the agent has exited, so the agent cannot know it. A later one repeats the recorded seed, and a
+// report from before seeds were recorded repeats the formula used then.
+func evalSeedFor(bundle runstore.RunBundle) uint32 {
+	if bundle.Eval != nil {
+		if bundle.Eval.EvalSeed != 0 {
+			return bundle.Eval.EvalSeed
+		}
+		return DeriveEvalSeed(bundle.Meta.ID)
+	}
+	var b [4]byte
+	for {
+		_, _ = rand.Read(b[:]) // crypto/rand.Read never returns an error
+		if v := binary.BigEndian.Uint32(b[:]); v != 0 {
+			return v
+		}
+	}
+}
+
+// DeriveEvalSeed deterministically hashes an ID into a uint32 seed (never zero). Anyone who knows
+// the ID can compute it, so it is only for local checks and old reports.
 func DeriveEvalSeed(runID string) uint32 {
 	sum := sha256.Sum256([]byte("realism-bench-v1:" + runID))
 	v := binary.BigEndian.Uint32(sum[:4])
