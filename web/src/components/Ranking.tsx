@@ -3,7 +3,7 @@ import { SCENES, sceneName } from "../scenes.ts";
 import { buildAgentCopyText, formatContextSlots, formatTokens, formatWh, localHardwareComparePerSceneUSD } from "../types";
 import type { LeaderboardRow } from "../types";
 import {
-  badgeText, costKind, countText, effortText, idText, isSuite2Scoring, judgeNames, missingPicture, modelName, plainCost, plainTime, points, programText, rankText, reasonText,
+  badgeText, costKind, effortText, idText, isSuite2Scoring, judgeNames, missingPicture, modelName, plainCost, plainTime, points, programText, rankText, reasonText,
   rowTags, sceneNotes, scoreParts, severalJudges,
 } from "../plain.ts";
 import { Link, runLink } from "../nav";
@@ -209,9 +209,6 @@ export function Details({ row: r, withoutVotes, hardwareRate, cutoff, score }: O
             ["Energy of all scenes", r.has_energy && r.total_energy_wh ? `${formatWh(r.total_energy_wh)}${lowEnergy ? ", too low" : ""}` : ""],
             ["Mean power", r.has_energy && r.avg_watts ? `${Math.round(r.avg_watts)} W${lowEnergy ? ", of the wrong chip" : ""}` : ""],
             ["Extra attempts", (r.retry_runs_count ?? 0) > 0 ? `${r.retry_runs_count}, ${plainCost(r.total_attempted_cost_usd)} for all attempts` : ""],
-            ["Attempts that passed", r.attempts ? `${r.attempts_passed ?? 0} of ${r.attempts}` : ""],
-            ["Not explained yet", r.unclassified_failures ? `${countText(r.unclassified_failures, "failed attempt")}. Nobody has decided yet why.` : ""],
-            ["Never reached a model", r.infrastructure_failures ? `${countText(r.infrastructure_failures, "attempt")}, not counted` : ""],
             ["Five scenes at once", r.suite_wall_verified && r.suite_wall_s ? `${plainTime(r.suite_wall_s)} in total, ${r.throughput_per_hour?.toFixed(1)} scenes an hour, ${r.overlap?.toFixed(2)}× overlap, ${plainTime(r.amortized_s)} each` : ""],
           ]}
         />

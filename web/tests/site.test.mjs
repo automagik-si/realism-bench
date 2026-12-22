@@ -4,7 +4,7 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { DOT_RADIUS, overlaps, placeLabels } from "../src/chart.ts";
 import { orderRows } from "../src/order.ts";
 import { costKind, criterionName, criterionText, judgeScore, missingPicture, plainCost, plainTime, programText, rankText, scoreParts, standingText, withoutReferences } from "../src/plain.ts";
-import { costTooLow, energyTooLow, runCostTooLow, winnerTooLow } from "../src/power.ts";
+import { costTooLow, energyTooLow, needsRuns, runCostTooLow, winnerTooLow } from "../src/power.ts";
 import { frameAt, SCENES } from "../src/scenes.ts";
 
 test("the scenes on the site match the task files", () => {
@@ -150,4 +150,13 @@ test("a cost is marked too low only where the run's own data shows the wrong chi
   assert.equal(costKind("partial", true), "some scenes missing, too low");
   assert.equal(costKind("electricity", true), "electricity, too low");
   assert.equal(costKind("electricity"), "electricity only");
+});
+
+test("the large list of runs is asked for only when a v2.2 list has costs that rest on power", () => {
+  const list = (scoring_version, cost_basis, categories) => ({ scoring_version, rows: [{ is_local: true, scene_scores: [{ run_id: "a", cost_basis }] }], categories });
+  assert.equal(needsRuns(list("v2.2", "electricity")), true);
+  assert.equal(needsRuns(list("v2.3", "electricity")), false, "the server has withdrawn the wrong readings");
+  assert.equal(needsRuns(list("v2.2", "billed")), false);
+  assert.equal(needsRuns(list("v2.2", "missing", [{ winners: [{ cost_basis: "electricity" }] }])), true, "a winner that the list leaves out");
+  assert.equal(needsRuns(null), false);
 });

@@ -6,7 +6,7 @@ import { CopyButton, Facts, Parts, TooLow } from "../components/Parts";
 import { Link, runLink } from "../nav";
 import { runCostTooLow, wrongChip } from "../power.ts";
 import {
-  costKind, countText, criterionName, criterionText, effortText, idText, isSuite2Scoring, judgeScore, judgeWord, modelName, notCountedText, plainCost, plainTime, points,
+  costKind, countText, criterionName, criterionText, effortText, idText, isSuite2Scoring, judgeScore, judgeWord, modelName, notCountedText, numberBefore, plainCost, plainTime, points,
   orderText, programText, runNotes, scoreParts, servedText, severalJudges, withoutReferences,
 } from "../plain.ts";
 import { findScene, sceneName, sceneOf, timecode, type Scene } from "../scenes.ts";
@@ -68,6 +68,7 @@ export function RunView({ run, voteCutoff }: { run: RunBundle; voteCutoff?: stri
   const notes = runNotes(run);
   const failed = Boolean(meta.failure) || ev?.passed === false;
   const tooLow = runCostTooLow(run);
+  const costBefore = numberBefore(run, "cost_usd");
 
   return (
     <>
@@ -91,7 +92,7 @@ export function RunView({ run, voteCutoff }: { run: RunBundle; voteCutoff?: stri
               <dt>Cost</dt>
               <dd>
                 {plainCost(score ? score.cost_effective_usd : meta.usage?.cost_usd)}
-                {tooLow ? <TooLow>{costKind(score?.cost_basis, true)}</TooLow> : <small>{costKind(score?.cost_basis)}</small>}
+                {tooLow ? <TooLow>{costKind(score?.cost_basis, true)}</TooLow> : <small>{costKind(score?.cost_basis)}{costBefore ? `, corrected from ${plainCost(costBefore)}` : ""}</small>}
               </dd>
             </div>
           </dl>
@@ -399,7 +400,10 @@ function Making({ run }: { run: RunBundle }) {
   const team = meta.orchestration;
   const recipe = meta.recipe;
   // From v2.3 on the server says whether a stored energy reading can be trusted.
-  const energy = score?.energy_status && score.energy_status !== "measured" ? null : meta.energy;
+  const status = score?.energy_status ?? "measured";
+  const energy = ["measured", "estimated"].includes(status) ? meta.energy : null;
+  const energyNote = status === "estimated" ? ", an estimate from a wattage that somebody typed in. It earns no points" : wrongChip(meta) ? ", read from the wrong chip" : "";
+  const tokensBefore = numberBefore(run, "total_tokens");
   return (
     <section aria-labelledby="made">
       <h2 id="made">How it was made</h2>
@@ -409,8 +413,8 @@ function Making({ run }: { run: RunBundle }) {
           items={[
             ["Agent program", programText(meta.harness, meta.harness_version)],
             ["Code written", meta.source_loc ? `${points(meta.source_loc)} lines, ${meta.files_changed} files changed` : ""],
-            ["Tokens", usage?.total_tokens ? `${formatTokens(usage.total_tokens)} in total, ${formatTokens(usage.output_tokens)} written` : ""],
-            ["Energy", energy?.energy_wh ? `${formatWh(energy.energy_wh)}, ${Math.round(energy.avg_watts ?? 0)} W on average${wrongChip(meta) ? ", read from the wrong chip" : ""}` : "Not measured"],
+            ["Tokens", usage?.total_tokens ? `${formatTokens(usage.total_tokens)} in total, ${formatTokens(usage.output_tokens)} written${tokensBefore ? `. Corrected from ${formatTokens(tokensBefore)} in total` : ""}` : ""],
+            ["Energy", energy?.energy_wh ? `${formatWh(energy.energy_wh)}, ${Math.round(energy.avg_watts ?? 0)} W on average${energyNote}` : "Not measured"],
             ["Helpers", team?.subagents_spawned ? `${team.subagents_spawned} started, ${team.max_parallel_subagents ?? 0} at once` : "Worked alone"],
             ["Speed of writing", team?.effective_tok_per_s ? `${team.effective_tok_per_s.toFixed(1)} tokens a second` : ""],
             ["AI models that answered", servedText(run)],
