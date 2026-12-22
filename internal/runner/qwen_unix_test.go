@@ -3660,12 +3660,12 @@ func TestFix24SettingsFallbackCorruptedScrubAndCrossFileGitAttrMacros(t *testing
 			}
 		}
 		for rel, body := range map[string]string{
-			"package.json":                          `{"name":"demo"}`,
-			"index.html":                            "<!doctype html>\n",
-			"app.corrupted":                         "preserve-app",
-			"notes.json.corrupted":                  "preserve-notes-json",
-			".qwen/notes.corrupted":                 "preserve-qwen-notes",
-			".qwen/settings.json.corrupted":         `{"pre":"existing-recovery-fixture",}`,
+			"package.json":                             `{"name":"demo"}`,
+			"index.html":                               "<!doctype html>\n",
+			"app.corrupted":                            "preserve-app",
+			"notes.json.corrupted":                     "preserve-notes-json",
+			".qwen/notes.corrupted":                    "preserve-qwen-notes",
+			".qwen/settings.json.corrupted":            `{"pre":"existing-recovery-fixture",}`,
 			"custom-qwen-home/settings.json.corrupted": `{"pre":"custom-home-recovery",}`,
 		} {
 			if err := os.WriteFile(filepath.Join(starterDir, rel), []byte(body), 0o644); err != nil {
@@ -3713,8 +3713,8 @@ func TestFix24SettingsFallbackCorruptedScrubAndCrossFileGitAttrMacros(t *testing
 		}
 		// Unrelated *.corrupted files must be preserved untouched!
 		for rel, want := range map[string]string{
-			"app.corrupted":        "preserve-app",
-			"notes.json.corrupted": "preserve-notes-json",
+			"app.corrupted":         "preserve-app",
+			"notes.json.corrupted":  "preserve-notes-json",
 			".qwen/notes.corrupted": "preserve-qwen-notes",
 		} {
 			got, err := os.ReadFile(filepath.Join(pubWS, rel))
@@ -3776,13 +3776,13 @@ func TestFix24SettingsFallbackCorruptedScrubAndCrossFileGitAttrMacros(t *testing
 		}, "\n")
 		subGitAttrs := "nested.html release-id\n"
 		starterFiles := map[string]string{
-			"package.json":     `{"name":"demo"}`,
-			"index.html":       idBlob,
-			"sub/nested.html":  idBlob,
-			"attr-check.txt":   idBlob,
-			"ws-macro.txt":     "hello\n",
-			"spaced file.html": idBlob,
-			".gitattributes":   rootGitAttrs,
+			"package.json":       `{"name":"demo"}`,
+			"index.html":         idBlob,
+			"sub/nested.html":    idBlob,
+			"attr-check.txt":     idBlob,
+			"ws-macro.txt":       "hello\n",
+			"spaced file.html":   idBlob,
+			".gitattributes":     rootGitAttrs,
 			"sub/.gitattributes": subGitAttrs,
 		}
 		for rel, body := range starterFiles {
@@ -4583,11 +4583,11 @@ func TestFix26GitAttributesCUnquoteFallbackAndDirDescent(t *testing.T) {
 			t.Fatal(err)
 		}
 		files := map[string]string{
-			"package.json":                          `{"name":"demo"}`,
-			"index.html":                            idBlob,
-			`"chapter.html`:                         idBlob,
-			"a b":                                   idBlob,
-			".gitattributes":                        "\"chapter.html nested-id\n\"a b\"extra nested-id\n\"a\\qb\" nested-id\n\"\\042chapter.html\" nested-id\n",
+			"package.json":   `{"name":"demo"}`,
+			"index.html":     idBlob,
+			`"chapter.html`:  idBlob,
+			"a b":            idBlob,
+			".gitattributes": "\"chapter.html nested-id\n\"a b\"extra nested-id\n\"a\\qb\" nested-id\n\"\\042chapter.html\" nested-id\n",
 			"sub/.gitattributes/inner/.gitattributes": "nested.html nested-id\n",
 			"sub/.gitattributes/inner/nested.html":    idBlob,
 		}
@@ -7932,31 +7932,76 @@ func TestFix39RunnerQwenInterpolationEqualsProcessEnv(t *testing.T) {
 		wantLocality   string
 	}{
 		{
-			name:           "matching_equals_prefix_local",
-			userSettings:   `{"$version":4,"advanced":{"excludedEnvVars":false},"env":{"OPENAI_BASE_URL":"${D15_PAIR=west}"}}`,
-			extraEnv:       map[string]string{"D15_PAIR": "west=" + loopbackURL},
-			wantLocal:      wantPrefixLocal,
-			wantMetricsURL: func() string { if wantPrefixLocal { return loopbackURL + "/metrics" }; return "" }(),
-			wantModel:      func() string { if wantPrefixLocal { return "local/weights" }; return "station/weights" }(),
-			wantLocality:   func() string { if wantPrefixLocal { return "local" }; return "" }(),
+			name:         "matching_equals_prefix_local",
+			userSettings: `{"$version":4,"advanced":{"excludedEnvVars":false},"env":{"OPENAI_BASE_URL":"${D15_PAIR=west}"}}`,
+			extraEnv:     map[string]string{"D15_PAIR": "west=" + loopbackURL},
+			wantLocal:    wantPrefixLocal,
+			wantMetricsURL: func() string {
+				if wantPrefixLocal {
+					return loopbackURL + "/metrics"
+				}
+				return ""
+			}(),
+			wantModel: func() string {
+				if wantPrefixLocal {
+					return "local/weights"
+				}
+				return "station/weights"
+			}(),
+			wantLocality: func() string {
+				if wantPrefixLocal {
+					return "local"
+				}
+				return ""
+			}(),
 		},
 		{
-			name:           "matching_equals_prefix_nul_suffix_local",
-			userSettings:   `{"$version":4,"advanced":{"excludedEnvVars":false},"env":{"OPENAI_BASE_URL":"${D15_PAIR=west\u0000suffix}"}}`,
-			extraEnv:       map[string]string{"D15_PAIR": "west=" + loopbackURL},
-			wantLocal:      wantPrefixLocal,
-			wantMetricsURL: func() string { if wantPrefixLocal { return loopbackURL + "/metrics" }; return "" }(),
-			wantModel:      func() string { if wantPrefixLocal { return "local/weights" }; return "station/weights" }(),
-			wantLocality:   func() string { if wantPrefixLocal { return "local" }; return "" }(),
+			name:         "matching_equals_prefix_nul_suffix_local",
+			userSettings: `{"$version":4,"advanced":{"excludedEnvVars":false},"env":{"OPENAI_BASE_URL":"${D15_PAIR=west\u0000suffix}"}}`,
+			extraEnv:     map[string]string{"D15_PAIR": "west=" + loopbackURL},
+			wantLocal:    wantPrefixLocal,
+			wantMetricsURL: func() string {
+				if wantPrefixLocal {
+					return loopbackURL + "/metrics"
+				}
+				return ""
+			}(),
+			wantModel: func() string {
+				if wantPrefixLocal {
+					return "local/weights"
+				}
+				return "station/weights"
+			}(),
+			wantLocality: func() string {
+				if wantPrefixLocal {
+					return "local"
+				}
+				return ""
+			}(),
 		},
 		{
-			name:           "base_key_equals_darwin_control",
-			userSettings:   `{"$version":4,"advanced":{"excludedEnvVars":false},"env":{"OPENAI_BASE_URL":"${D15_ROUTE=east}"}}`,
-			extraEnv:       map[string]string{"D15_ROUTE": loopbackURL},
-			wantLocal:      wantBaseKeyLocal,
-			wantMetricsURL: func() string { if wantBaseKeyLocal { return loopbackURL + "/metrics" }; return "" }(),
-			wantModel:      func() string { if wantBaseKeyLocal { return "local/weights" }; return "station/weights" }(),
-			wantLocality:   func() string { if wantBaseKeyLocal { return "local" }; return "" }(),
+			name:         "base_key_equals_darwin_control",
+			userSettings: `{"$version":4,"advanced":{"excludedEnvVars":false},"env":{"OPENAI_BASE_URL":"${D15_ROUTE=east}"}}`,
+			extraEnv:     map[string]string{"D15_ROUTE": loopbackURL},
+			wantLocal:    wantBaseKeyLocal,
+			wantMetricsURL: func() string {
+				if wantBaseKeyLocal {
+					return loopbackURL + "/metrics"
+				}
+				return ""
+			}(),
+			wantModel: func() string {
+				if wantBaseKeyLocal {
+					return "local/weights"
+				}
+				return "station/weights"
+			}(),
+			wantLocality: func() string {
+				if wantBaseKeyLocal {
+					return "local"
+				}
+				return ""
+			}(),
 		},
 		{
 			name:           "plain_process_env_control_local",
@@ -8783,15 +8828,15 @@ func TestFix43RunnerQwenPerFieldAmbiguityNodeFlagsAndDiagnostics(t *testing.T) {
 	}
 
 	cases := []struct {
-		name               string
-		setupBinDir        func(t *testing.T, homeDir string) string
-		userSettingsJSON   string
-		inheritOpenAIBase  bool
-		childExitCode      int
-		wantLocal          bool
-		wantModel          string
-		wantLocality       string
-		wantMetricsHits    int64
+		name              string
+		setupBinDir       func(t *testing.T, homeDir string) string
+		userSettingsJSON  string
+		inheritOpenAIBase bool
+		childExitCode     int
+		wantLocal         bool
+		wantModel         string
+		wantLocality      string
+		wantMetricsHits   int64
 	}{
 		{
 			name:              "HIGH1a_inherited_OPENAI_BASE_URL_shadows_ambiguous_user_env",

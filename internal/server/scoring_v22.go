@@ -565,42 +565,42 @@ func canonicalJudgeCohortKey(model string) string {
 // --- Per-scene audited v2.2 scoring ---
 
 type v22SceneResult struct {
-	Completed        bool
-	Evaluated        bool
-	Passed           bool
-	MissingStartedAt bool
-	Gate             int
-	Perf             int
-	Craft            int
-	CraftCold        int
-	CraftHigh        int
-	Turing           int
-	Human            int
-	Speed            int
-	Efficiency       int
-	Orch             int
-	Total            int
-	AutomationTotal  int
-	TotalLow         int
-	TotalHigh        int
-	CraftQ           float64
-	CraftQHigh       float64
-	CraftSource      string
-	Realtime         bool
-	RTSource         string
-	AvgFPS           float64
-	JudgeValid       bool
-	JudgeScore       float64
-	JudgeModel       string
+	Completed                bool
+	Evaluated                bool
+	Passed                   bool
+	MissingStartedAt         bool
+	Gate                     int
+	Perf                     int
+	Craft                    int
+	CraftCold                int
+	CraftHigh                int
+	Turing                   int
+	Human                    int
+	Speed                    int
+	Efficiency               int
+	Orch                     int
+	Total                    int
+	AutomationTotal          int
+	TotalLow                 int
+	TotalHigh                int
+	CraftQ                   float64
+	CraftQHigh               float64
+	CraftSource              string
+	Realtime                 bool
+	RTSource                 string
+	AvgFPS                   float64
+	JudgeValid               bool
+	JudgeScore               float64
+	JudgeModel               string
 	WallValid                bool
 	WallS                    float64
 	Cost                     v22CostResolution
 	UnreconciledSharedEnergy bool
 	TierVotes                int
-	AvgTier          float64
-	RealityVotes     int
-	FooledCount      int
-	DistinctVot      int
+	AvgTier                  float64
+	RealityVotes             int
+	FooledCount              int
+	DistinctVot              int
 }
 
 func scoreSceneV22(b *runstore.RunBundle, votes *v22RunVotes) v22SceneResult {
@@ -1170,39 +1170,39 @@ func isCanonicalSceneID(id string) bool {
 // allowlistedOpenWeightsLicenses lists normalized license identifiers accepted as independently
 // verified open weights. Exact match only (never substring).
 var allowlistedOpenWeightsLicenses = map[string]bool{
-	"apache-2.0":              true,
-	"apache 2.0":              true,
-	"mit":                     true,
-	"bsd-2-clause":            true,
-	"bsd-3-clause":            true,
-	"cc-by-4.0":               true,
-	"cc0-1.0":                 true,
-	"mpl-2.0":                 true,
-	"gpl-3.0":                 true,
-	"lgpl-3.0":                true,
-	"agpl-3.0":                true,
-	"isc":                     true,
-	"zlib":                    true,
-	"unlicense":               true,
-	"openrail":                true,
-	"openrail++":              true,
-	"open-weights":            true,
-	"osi-approved":            true,
-	"llama-3":                 true,
-	"llama-3.1":               true,
-	"llama-3.2":               true,
-	"llama-3.3":               true,
-	"llama-4":                 true,
-	"llama3":                  true,
-	"llama3.1":                true,
-	"llama3.2":                true,
-	"llama3.3":                true,
-	"gemma":                   true,
-	"qwen":                    true,
-	"qwen-research":           true,
-	"deepseek":                true,
-	"mistral-non-production":  true,
-	"mistral-research":        true,
+	"apache-2.0":             true,
+	"apache 2.0":             true,
+	"mit":                    true,
+	"bsd-2-clause":           true,
+	"bsd-3-clause":           true,
+	"cc-by-4.0":              true,
+	"cc0-1.0":                true,
+	"mpl-2.0":                true,
+	"gpl-3.0":                true,
+	"lgpl-3.0":               true,
+	"agpl-3.0":               true,
+	"isc":                    true,
+	"zlib":                   true,
+	"unlicense":              true,
+	"openrail":               true,
+	"openrail++":             true,
+	"open-weights":           true,
+	"osi-approved":           true,
+	"llama-3":                true,
+	"llama-3.1":              true,
+	"llama-3.2":              true,
+	"llama-3.3":              true,
+	"llama-4":                true,
+	"llama3":                 true,
+	"llama3.1":               true,
+	"llama3.2":               true,
+	"llama3.3":               true,
+	"gemma":                  true,
+	"qwen":                   true,
+	"qwen-research":          true,
+	"deepseek":               true,
+	"mistral-non-production": true,
+	"mistral-research":       true,
 }
 
 func isVerifiedOpenWeightsLicense(lic string) bool {
