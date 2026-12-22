@@ -1,13 +1,13 @@
 import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { FamilyDrawer } from "./components/FamilyDrawer";
 import { PRIVACY_POLICY_URL, PrivacyNotice } from "./components/PrivacyNotice";
-import { Link, navigate, onNavigate } from "./nav";
+import { Link, onNavigate } from "./nav";
 import { Home } from "./pages/Home";
 
 const Run = lazy(() => import("./pages/Run").then((m) => ({ default: m.Run })));
-const Arena = lazy(() => import("./pages/Arena").then((m) => ({ default: m.Arena })));
-const RealityTest = lazy(() => import("./pages/RealityTest").then((m) => ({ default: m.RealityTest })));
-const Methodology = lazy(() => import("./pages/Methodology").then((m) => ({ default: m.Methodology })));
+const Compare = lazy(() => import("./pages/Compare").then((m) => ({ default: m.Compare })));
+const Rate = lazy(() => import("./pages/Rate").then((m) => ({ default: m.Rate })));
+const About = lazy(() => import("./pages/About").then((m) => ({ default: m.About })));
 
 const ALEXANDRIA_REPO_URL = "https://github.com/automagik-si/alexandria";
 
@@ -146,27 +146,9 @@ export function App() {
           <Suspense fallback={<div className="empty tall">Loading</div>}>
             {route.page === "home" && <Home voteCutoff={route.voteCutoff} />}
             {route.page === "run" && <Run key={route.id} id={route.id} voteCutoff={route.voteCutoff} />}
-            {route.page === "compare" && (
-              <div className="page earlier">
-                <Arena
-                  initialTask=""
-                  onOpenRun={(id) => navigate(`/runs/${id}`)}
-                  onOpenLeaderboard={() => navigate("/")}
-                  onOpenReality={() => navigate("/rate")}
-                />
-              </div>
-            )}
-            {route.page === "rate" && (
-              <div className="page earlier">
-                <RealityTest
-                  onOpenRun={(id) => navigate(`/runs/${id}`)}
-                  onOpenArena={() => navigate("/compare")}
-                  onOpenLeaderboard={() => navigate("/")}
-                  onOpenMethodology={() => navigate("/about")}
-                />
-              </div>
-            )}
-            {route.page === "about" && <div className="page earlier"><Methodology /></div>}
+            {route.page === "compare" && <Compare />}
+            {route.page === "rate" && <Rate />}
+            {route.page === "about" && <About />}
           </Suspense>
         </main>
 

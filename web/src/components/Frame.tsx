@@ -13,10 +13,11 @@ interface Props {
   sizes: string;
   eager?: boolean;
   missing?: string;
+  onMissing?: () => void;
 }
 
 /** A still of a film. It always takes the space of a 16:9 picture, also before it has loaded. */
-export function Frame({ src, alt, sizes, eager, missing = "No picture" }: Props) {
+export function Frame({ src, alt, sizes, eager, missing = "No picture", onMissing }: Props) {
   const [failed, setFailed] = useState("");
   useEffect(() => setFailed(""), [src]);
   if (!src || failed === src) return <span className="frame frame-missing">{missing}</span>;
@@ -30,7 +31,10 @@ export function Frame({ src, alt, sizes, eager, missing = "No picture" }: Props)
       height={1080}
       loading={eager ? "eager" : "lazy"}
       decoding="async"
-      onError={() => setFailed(src)}
+      onError={() => {
+        setFailed(src);
+        onMissing?.();
+      }}
     />
   );
 }
