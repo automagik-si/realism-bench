@@ -187,9 +187,9 @@ echo changed > "$HOME/.claude.new" && mv "$HOME/.claude.new" "$HOME/.claude.json
 dir="$HOME/.claude/projects/$(pwd | tr /. --)"
 mkdir -p "$dir"
 ln -s /etc/hostname "$dir/link.jsonl"
-echo '{"type":"assistant","message":{"id":"m1","model":"claude-haiku-5-5","usage":{"input_tokens":1200,"output_tokens":340}}}' > "$dir/session.jsonl"
+echo '{"type":"assistant","cwd":"'"$(pwd)"'","timestamp":"'"$(date -u +%Y-%m-%dT%H:%M:%SZ)"'","message":{"id":"m1","model":"claude-opus-5-6","usage":{"input_tokens":1200,"output_tokens":340}}}' > "$dir/session.jsonl"
 `)
-	bundle := h.run(t, RunRequest{Harness: "claude", Model: "claude-haiku-5-5", Headless: true})
+	bundle := h.run(t, RunRequest{Harness: "claude", Model: "claude-opus-5-6", Headless: true})
 
 	report := readWorkspace(t, bundle, "report.txt")
 	if strings.Contains(report, "PRIVATE") {
