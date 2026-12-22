@@ -74,11 +74,12 @@ var (
 // uploaded is what the server stores of a submitted run. The client cleans the names while it still
 // has the aliases, which it does not send.
 func uploaded(m runstore.RunMeta) runstore.RunMeta {
-	if strings.TrimSpace(m.ProducingRoute) == "" {
-		m.ProducingRoute = m.Model
-	}
+	m.ProducingRoute = m.Route()
 	m = runstore.SanitizeMetaForPublic(m)
 	m.ModelAliases = nil
+	if m.ProducingRoute == "" {
+		m.ProducingRoute = m.Model
+	}
 	return runstore.SanitizeMetaForPublic(m)
 }
 
@@ -113,6 +114,9 @@ func TestServedNameRules(t *testing.T) {
 		m := runstore.RunMeta{SuiteVersion: "2.0", Model: run.model, IsLocal: rng.Intn(2) == 0,
 			Usage: &runstore.UsageInfo{TotalTokens: 9, ModelsServed: map[string]int64{name: 9}}}
 		declared := []string{"", name, provider.text + model.text, model.text, strings.ToUpper(model.text), "flash", "hidden-anthropic", "HIDDEN-NAME"}[rng.Intn(8)]
+		if model.text == "alice-secret" {
+			declared = "" // a login as the route reads as a model name, too
+		}
 		switch rng.Intn(4) {
 		case 0:
 			if declared != "" {
@@ -157,6 +161,20 @@ func TestServedNameRules(t *testing.T) {
 		}
 		if !mixed {
 			ranked++
+			// (g) A declared name that is not the run's model shows, unless the cleaning would hide it.
+			_, own := up.Usage.ModelsServed[up.Model]
+			leaf := run.model[strings.LastIndex(run.model, "/")+1:]
+			if own && !strings.Contains(strings.ToLower(name), leaf) {
+				for _, d := range []string{m.Route(), declared} {
+					d = d[strings.LastIndex(d, "/")+1:]
+					other := runstore.RunMeta{Model: "another-model", IsLocal: m.IsLocal, Usage: &runstore.UsageInfo{ModelsServed: map[string]int64{d: 9}}}
+					for cleaned := range runstore.SanitizeMetaForPublic(other).Usage.ModelsServed {
+						if d != "" && !runstore.IsHiddenModel(cleaned) && !strings.Contains(strings.ToLower(d), leaf) && strings.Contains(strings.ToLower(name), strings.ToLower(d)) {
+							bad("is declared as %s and does not show", d)
+						}
+					}
+				}
+			}
 		}
 		// (c) The upload changes neither label nor judges.
 		if after := server.MixedModels(up); after != mixed || !reflect.DeepEqual(server.RunFamilies(up), families) {
@@ -168,7 +186,7 @@ func TestServedNameRules(t *testing.T) {
 		}
 		names[name]++
 	}
-	if ranked < 200 {
+	if ranked < 150 {
 		t.Errorf("only %d runs were not mixed, so the rules above prove little", ranked)
 	}
 

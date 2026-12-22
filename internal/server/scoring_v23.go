@@ -110,6 +110,7 @@ func parseSeason(raw []byte) (season, error) {
 // runFamilies returns every family that had a part in the run. The harness does not count:
 // Qwen inside Claude Code is not a Claude model.
 func runFamilies(meta runstore.RunMeta) map[string]bool {
+	meta.ProducingRoute = meta.Route()
 	meta = runstore.SanitizeMetaForPublic(meta) // the same before and after the upload
 	names := append(meta.DeclaredModels(), servedModels(meta)...)
 	if o := meta.Orchestration; o != nil {

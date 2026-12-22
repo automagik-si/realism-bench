@@ -53,7 +53,19 @@ func TestMixedModels(t *testing.T) {
 		{"part without a name", opus, map[string]int64{"claude-opus-5-6": 9, "unknown": 9}, false},
 		{"no names", opus, map[string]int64{"unknown": 9}, false},
 		{"no tokens", opus, map[string]int64{"claude-opus-5-6": 9, "claude-haiku-5-5": 0}, false},
-		{"recipe, weights, route and alias", local, map[string]int64{"qwen4-35b": 9, "local/qwen4-35b-awq": 9, "swarm": 9, "nightly": 9}, false},
+		{"recipe, weights and route", local, map[string]int64{"qwen4-35b": 9, "local/qwen4-35b-awq": 9, "swarm": 9}, false},
+		{"an alias that an upload does not carry", local, map[string]int64{"nightly": 9}, true},
+		{"the only alias of an older run", runstore.RunMeta{Model: "Qwen/Qwen4-35B", IsLocal: true, ModelAliases: []string{"local/nightly"}}, map[string]int64{"nightly": 9}, false},
+		{"the only alias of an older run with a recipe", runstore.RunMeta{Model: "local/swarm", IsLocal: true, ModelAliases: []string{"local/nightly"}, Recipe: &runstore.RecipeInfo{Model: "Qwen/Qwen4-35B"}}, map[string]int64{"nightly": 9}, false},
+		{"own model at a pull request behind a route", runstore.RunMeta{Model: "example/side-model@refs/pr/1", ProducingRoute: "vllm/main"}, map[string]int64{"example/side-model@refs/pr/1": 9}, false},
+		{"one of two aliases", runstore.RunMeta{Model: "Qwen/Qwen4-35B", IsLocal: true, ModelAliases: []string{"local/nightly", "local/other"}}, map[string]int64{"nightly": 9}, true},
+		{"another model with a prefix that is no provider", runstore.RunMeta{Model: "example/Side.Model"}, map[string]int64{"other/model": 9}, true},
+		{"the same with a dot", runstore.RunMeta{Model: "example/Side.Model"}, map[string]int64{"evil.model": 9}, true},
+		{"another version in Bedrock", runstore.RunMeta{Model: "us.deepseek.r1-v1:0"}, map[string]int64{"us.deepseek.r1-v2:0": 9}, true},
+		{"gpt-oss in Bedrock", runstore.RunMeta{Model: "openai/gpt-oss-120b"}, map[string]int64{"openai.gpt-oss-120b-1:0": 9}, false},
+		{"weights without their precision", runstore.RunMeta{Model: "ollama/qwen4:fp16"}, map[string]int64{"qwen4": 9}, false},
+		{"a tag that only starts like a precision", runstore.RunMeta{Model: "qwen/qwen4-35b-a3b"}, map[string]int64{"qwen4-35b-a3b:q4_k_m_evil": 9}, true},
+		{"a published model of its own with a tag", runstore.RunMeta{Model: "qwen/qwen4-35b-a3b"}, map[string]int64{"Qwen/Qwen4-35B-A3B-FP8:latest": 9}, true},
 		{"a local route that nobody declared", local, map[string]int64{"vllm/main": 9}, true},
 		{"unrelated local routes", local, map[string]int64{"vllm/main": 9, "side": 9}, true},
 		{"own route and another", local, map[string]int64{"swarm": 9, "side": 9}, true},
@@ -91,6 +103,51 @@ func TestMixedModels(t *testing.T) {
 	}
 	if server.MixedModels(opus) {
 		t.Error("a run without usage is unknown, not mixed")
+	}
+}
+
+// A name that the run only declares is its own, but everybody sees it.
+func TestDeclaredNamesShow(t *testing.T) {
+	const qwen, haiku = "qwen/qwen4-35b-a3b", "claude-haiku-5-5"
+	for _, tc := range []struct{ model, route, weights, served, shown string }{
+		{qwen, "deepseek-v4", "", "deepseek-v4", "deepseek-v4"},
+		{haiku, "claude-opus-5-6", "", "claude-opus-5-6", "claude-opus-5-6"},
+		{qwen, "", "deepseek-ai/deepseek-v4", "deepseek-v4", "deepseek-v4"},
+		{qwen, "vllm/main", "", "/srv/alice-secret/main", "main"},
+		{qwen, "/srv/alice-secret/main", "", "/srv/alice-secret/main", "main"},
+		{qwen, "/home/alice-secret/Side.gguf", "", "side", "Side.gguf"},
+		{qwen, "Qwen4-35B-A3B.BF16.gguf", "", "Qwen4-35B-A3B.BF16.gguf", qwen}, // its own model
+		{qwen, "main:alice-secret", "", "main:alice-secret", qwen},             // the cleaning would hide it
+	} {
+		st := seedPanelStore(t)
+		id := v23RunID(v23Neutral, "r-wet-lot")
+		b, err := st.Load(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.Meta.Model, b.Meta.ProducingRoute, b.Meta.IsLocal, b.Meta.Recipe = tc.model, tc.route, tc.model == qwen, nil
+		b.Meta.Usage.TotalTokens, b.Meta.Usage.ModelsServed = 3000, map[string]int64{tc.served: 3000}
+		if tc.weights != "" {
+			b.Meta.Recipe = &runstore.RecipeInfo{ID: "x", Model: tc.model, WeightsRepo: tc.weights}
+		}
+		if err := st.SaveMeta(b.Dir, b.Meta); err != nil {
+			t.Fatal(err)
+		}
+		for _, id := range []string{id, uploadRun(t, st, b.Meta)} {
+			code, body := v23Get(t, st, false, "/api/v1/runs/"+id+"?scoring=v2.3")
+			var page struct {
+				Score struct {
+					Usage runstore.UsageInfo `json:"usage"`
+					Mixed bool               `json:"mixed_models"`
+				} `json:"score"`
+			}
+			if err := json.Unmarshal(body, &page); err != nil || code != http.StatusOK {
+				t.Fatalf("%s = %d (%v)", id, code, err)
+			}
+			if page.Score.Mixed || !maps.Equal(page.Score.Usage.ModelsServed, map[string]int64{tc.shown: 3000}) || holdsPrivateName(body) {
+				t.Errorf("%+v, %s: mixed %v, shown %v", tc, id, page.Score.Mixed, page.Score.Usage.ModelsServed)
+			}
+		}
 	}
 }
 
@@ -200,6 +257,7 @@ func TestServedModelNames(t *testing.T) {
 
 		{"/srv/models/claude-opus-5-6", "hidden-anthropic", anthropic, true},
 		{"claude-opus-5-6@20260101", "", anthropic, true},
+		{"claude-opus-5-6@20260101[1m]", "", anthropic, true},
 		{"https://api.anthropic.com/v1/claude-opus-5-6", "hidden-anthropic", anthropic, true},
 		{`C:\models\claude-opus-5-6`, "hidden-anthropic", anthropic, true},
 		{"10.0.0.5:8000/google/pro", "hidden-google", google, true}, // "local/pro" would lose the vendor
@@ -278,6 +336,14 @@ func TestModelFamilies(t *testing.T) {
 				t.Errorf("%s: %q, want %q", name, got, vendor)
 			}
 		}
+	}
+}
+
+// The only alias of an older run becomes its route in an upload, so its vendor counts before it, too.
+func TestAliasOfAnOlderRunKeepsItsVendor(t *testing.T) {
+	m := runstore.RunMeta{SuiteVersion: "2.0", Model: "local/swarm", IsLocal: true, ModelAliases: []string{"google/gemma-4-31b-it"}, Recipe: &runstore.RecipeInfo{Model: "Qwen/Qwen4-35B"}}
+	if before, after := server.RunFamilies(m), server.RunFamilies(uploaded(m)); !before["google"] || !maps.Equal(before, after) {
+		t.Errorf("vendors %v before the upload and %v after", before, after)
 	}
 }
 
