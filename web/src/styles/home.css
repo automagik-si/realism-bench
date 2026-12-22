@@ -99,6 +99,7 @@
 .leader { stroke: var(--border-hi); }
 .axis-title { margin: 2px 0 0 52px; color: var(--muted); font-size: 14px; }
 .legend { display: flex; flex-wrap: wrap; gap: 4px 22px; margin: 10px 0 0 52px; color: var(--muted); font-size: var(--size-small); }
+.tradeoff .too-low { margin: 6px 0 0 52px; }
 .key { display: inline-block; width: 11px; height: 11px; margin-right: 7px; border-radius: 50%; background: var(--text); border: 2px solid var(--text); vertical-align: -1px; }
 .key.local { background: transparent; }
 .readout { display: grid; gap: 14px; }
@@ -110,5 +111,5 @@
 .readout-facts small { display: block; color: var(--muted); }
 @media (max-width: 999px) {
   .tradeoff-in { grid-template-columns: minmax(0, 1fr); }
-  .axis-title, .legend { margin-left: 0; }
+  .axis-title, .legend, .tradeoff .too-low { margin-left: 0; }
 }

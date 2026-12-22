@@ -31,3 +31,7 @@
 .more > summary { cursor: pointer; padding: 13px 0; font-weight: 600; font-size: var(--size-lead); }
 .more > p { color: var(--muted); max-width: 76ch; margin-bottom: 12px; }
 .more h4 { margin: 28px 0 6px; }
+
+.too-low { color: var(--muted); font: 400 var(--size-small)/1.5 var(--sans); }
+.too-low summary { cursor: pointer; width: fit-content; padding: 4px 0; }
+.too-low p { max-width: 46ch; }

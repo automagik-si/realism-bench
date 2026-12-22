@@ -2,8 +2,9 @@ import "../styles/run.css";
 import { useEffect, useRef, useState } from "react";
 import { NO_FILTERS, useBoard } from "../board";
 import { Frame } from "../components/Frame";
-import { CopyButton, Facts, Parts } from "../components/Parts";
+import { CopyButton, Facts, Parts, TooLow } from "../components/Parts";
 import { Link, runLink } from "../nav";
+import { runCostTooLow, wrongChip } from "../power.ts";
 import {
   costKind, countText, criterionName, criterionText, effortText, idText, isSuite2Scoring, judgeScore, judgeWord, modelName, notCountedText, plainCost, plainTime, points,
   orderText, programText, runNotes, scoreParts, servedText, severalJudges, withoutReferences,
@@ -66,6 +67,7 @@ export function RunView({ run, voteCutoff }: { run: RunBundle; voteCutoff?: stri
   const mark = judgeScore(run);
   const notes = runNotes(run);
   const failed = Boolean(meta.failure) || ev?.passed === false;
+  const tooLow = runCostTooLow(run);
 
   return (
     <>
@@ -89,7 +91,7 @@ export function RunView({ run, voteCutoff }: { run: RunBundle; voteCutoff?: stri
               <dt>Cost</dt>
               <dd>
                 {plainCost(score ? score.cost_effective_usd : meta.usage?.cost_usd)}
-                <small>{costKind(score?.cost_basis)}</small>
+                {tooLow ? <TooLow>{costKind(score?.cost_basis, true)}</TooLow> : <small>{costKind(score?.cost_basis)}</small>}
               </dd>
             </div>
           </dl>
@@ -408,7 +410,7 @@ function Making({ run }: { run: RunBundle }) {
             ["Agent program", programText(meta.harness, meta.harness_version)],
             ["Code written", meta.source_loc ? `${points(meta.source_loc)} lines, ${meta.files_changed} files changed` : ""],
             ["Tokens", usage?.total_tokens ? `${formatTokens(usage.total_tokens)} in total, ${formatTokens(usage.output_tokens)} written` : ""],
-            ["Energy", energy?.energy_wh ? `${formatWh(energy.energy_wh)}, ${Math.round(energy.avg_watts ?? 0)} W on average` : "Not measured"],
+            ["Energy", energy?.energy_wh ? `${formatWh(energy.energy_wh)}, ${Math.round(energy.avg_watts ?? 0)} W on average${wrongChip(meta) ? ", read from the wrong chip" : ""}` : "Not measured"],
             ["Helpers", team?.subagents_spawned ? `${team.subagents_spawned} started, ${team.max_parallel_subagents ?? 0} at once` : "Worked alone"],
             ["Speed of writing", team?.effective_tok_per_s ? `${team.effective_tok_per_s.toFixed(1)} tokens a second` : ""],
             ["AI models that answered", servedText(run)],

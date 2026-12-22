@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { DOT_RADIUS, overlaps, placeLabels } from "../src/chart.ts";
 import { orderRows } from "../src/order.ts";
-import { criterionName, criterionText, judgeScore, missingPicture, plainCost, plainTime, programText, rankText, scoreParts, standingText, withoutReferences } from "../src/plain.ts";
+import { costKind, criterionName, criterionText, judgeScore, missingPicture, plainCost, plainTime, programText, rankText, scoreParts, standingText, withoutReferences } from "../src/plain.ts";
+import { costTooLow, energyTooLow, runCostTooLow, winnerTooLow } from "../src/power.ts";
 import { frameAt, SCENES } from "../src/scenes.ts";
 
 test("the scenes on the site match the task files", () => {
@@ -123,4 +124,30 @@ test("time, cost and program names in plain words", () => {
 
 test("file references are left out of a judge's text, other brackets stay", () => {
   assert.equal(withoutReferences("Good rain (src/rain.js, lines 4-9). It glows (a bit)."), "Good rain. It glows (a bit).");
+});
+
+test("a cost is marked too low only where the run's own data shows the wrong chip", () => {
+  const card = { hardware_gpus: "1x NVIDIA RTX PRO 6000 Blackwell 96GB" };
+  const run = (source, recipe = card, score = { cost_basis: "electricity" }) => ({ meta: { id: "a", energy: { source, energy_wh: 9 }, recipe }, score });
+  assert.equal(runCostTooLow(run("hwmon")), true);
+  assert.equal(runCostTooLow(run("rapl")), true);
+  for (const source of ["power-cmd", "nvidia-smi", "manual", "", undefined]) assert.equal(runCostTooLow(run(source)), false, String(source));
+  assert.equal(runCostTooLow(run("hwmon", null)), false, "nobody knows which card did the work");
+  assert.equal(runCostTooLow(run("hwmon", { hardware_gpus: "AMD Radeon 890M" })), false, "hwmon can read this one");
+  assert.equal(runCostTooLow(run("hwmon", card, { cost_basis: "billed" })), false, "an API price does not rest on the reading");
+  // v2.3 withdraws the reading itself; a reading it accepts is still checked.
+  assert.equal(runCostTooLow(run("hwmon", card, { cost_basis: "electricity", energy_status: "not_measured" })), false);
+  assert.equal(runCostTooLow(run("hwmon", card, { cost_basis: "electricity", energy_status: "measured" })), true);
+
+  const wrong = new Set(["a"]);
+  const scenes = (...list) => ({ scene_scores: list.map(([run_id, cost_basis, energy_wh]) => ({ run_id, cost_basis, energy_wh })) });
+  assert.equal(costTooLow(scenes(["b", "electricity"], ["a", "electricity"]), wrong), true);
+  assert.equal(costTooLow(scenes(["b", "electricity"], ["a", "missing", 9]), wrong), false, "the scene with the wrong reading has no cost");
+  assert.equal(energyTooLow(scenes(["b", "electricity"], ["a", "missing", 9]), wrong), true);
+  assert.equal(energyTooLow(scenes(["a", "missing"]), wrong), false, "a withdrawn reading is not shown");
+  assert.equal(winnerTooLow({ cost_basis: "hybrid", selected_run_ids: ["a"] }, wrong), true);
+  assert.equal(winnerTooLow({ cost_basis: "electricity", selected_run_ids: ["b"] }, wrong), false);
+  assert.equal(costKind("partial", true), "some scenes missing, too low");
+  assert.equal(costKind("electricity", true), "electricity, too low");
+  assert.equal(costKind("electricity"), "electricity only");
 });

@@ -8,13 +8,14 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { createServer } from "vite";
 
 const v23 = JSON.parse(readFileSync(new URL("./fixtures/v23.json", import.meta.url), "utf8"));
-let vite, Run, Ranking, Wall;
+let vite, Run, Ranking, Wall, Power;
 
 before(async () => {
   vite = await createServer({ root: fileURLToPath(new URL("..", import.meta.url)), server: { middlewareMode: true, hmr: false, ws: false }, appType: "custom", logLevel: "error" });
   globalThis.window = { location: new URL("http://localhost/"), history: { state: null } }; // links read the address
   Run = await vite.ssrLoadModule("/src/pages/Run.tsx");
   Ranking = await vite.ssrLoadModule("/src/components/Ranking.tsx");
+  Power = await vite.ssrLoadModule("/src/power.ts");
   Wall = await vite.ssrLoadModule("/src/components/Wall.tsx");
 });
 after(() => vite.close());
@@ -121,4 +122,28 @@ test("a panel's criteria stand once, with the score of every judge that counts",
   // The server sends null when a judge gave no criteria.
   const older = { ...run, judges: run.judges.map((j) => (j.judge_model === "claude-opus-5-6" ? { ...j, criteria: null } : j)) };
   assert.match(text(Run.RunView, { run: older }), /The steel counter Gemini 4 Neon \d+\.\d of 10 Steam/);
+});
+
+test("a cost from the wrong chip says so, on the run page and in the list, and never beside \"Not measured\"", () => {
+  const { meta, score, ...rest } = v23.mixed_run;
+  const run = {
+    ...rest,
+    meta: { ...meta, energy: { source: "hwmon", energy_wh: 9.5, avg_watts: 32 }, recipe: { ...meta.recipe, hardware_gpus: "1x NVIDIA RTX PRO 6000 Blackwell 96GB" } },
+    score: { ...score, cost_basis: "electricity", cost_effective_usd: 0.0014, energy_status: undefined },
+  };
+  const page = text(Run.RunView, { run });
+  assert.match(page, /\$0\.0014 electricity, too low The power was read from the wrong chip/);
+  assert.match(page, /32 W on average, read from the wrong chip/);
+  const withdrawn = text(Run.RunView, { run: { ...run, score: { ...run.score, cost_basis: "missing", cost_effective_usd: 0, energy_status: "not_measured" } } });
+  assert.match(withdrawn, /Energy Not measured/);
+  assert.doesNotMatch(withdrawn, /too low|wrong chip/);
+
+  const row = { ...v23.leaderboard.rows[0], cost_basis: "electricity", has_cost: true, avg_cost_usd: 0.0014, has_energy: true, avg_energy_wh: 9.5, avg_watts: 32, scene_scores: v23.leaderboard.rows[0].scene_scores.map((s) => ({ ...s, cost_basis: "electricity", energy_wh: 9.5 })) };
+  const list = (ids) => {
+    const Page = () => createElement(Power.WrongChipRuns, { value: new Set(ids) }, createElement(Ranking.Details, { row, withoutVotes: false, hardwareRate: 0, cutoff: "", score: row.score }));
+    return text(Page, {});
+  };
+  assert.match(list([row.scene_scores[0].run_id]), /Kind of cost electricity, too low Why it is too low The power was read/);
+  assert.match(list([]), /Kind of cost electricity only/);
+  assert.doesNotMatch(list([]), /too low/);
 });

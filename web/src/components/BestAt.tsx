@@ -2,6 +2,7 @@ import type { LeaderboardResponse, OutlierCategoryWinner } from "../types";
 import { formatContextSlots, formatWh, localHardwareComparePerSceneUSD } from "../types";
 import { costKind, effortText, modelName, plainCost, plainTime, points } from "../plain.ts";
 import { Link, runLink } from "../nav";
+import { useWrongRuns, winnerTooLow, WRONG_CHIP } from "../power.ts";
 
 const each = (w: OutlierCategoryWinner) => `${plainCost(w.avg_cost_usd)} per scene`;
 
@@ -24,12 +25,15 @@ const LINES: [string, string, (w: OutlierCategoryWinner) => string][] = [
 
 /** The winners of each category, and the setups that no other one beats on both price and picture. */
 export function BestAt({ data, hardwareRate, cutoff }: { data: LeaderboardResponse; hardwareRate: number; cutoff: string }) {
+  const wrong = useWrongRuns();
+  const tooLow = (w: OutlierCategoryWinner) => winnerTooLow(w, wrong);
   const lines = LINES.flatMap(([id, label, result]) => {
     const found = data.categories?.find((c) => c.id === id);
     return found?.winners.length ? [{ id, label, result, found }] : [];
   });
   const frontier = data.pareto_frontier_configs ?? [];
   if (!lines.length && !frontier.length) return null;
+  const anyLow = [...frontier, ...lines.filter((l) => l.result === each).flatMap((l) => l.found.winners)].some(tooLow);
 
   const who = (w: OutlierCategoryWinner) => {
     const setup = [effortText(w.effort), w.recipe_badge, w.hardware_gpu, formatContextSlots(w.context_window, w.parallel_slots).replace("—", "")].filter(Boolean).join(" · ");
@@ -48,6 +52,7 @@ export function BestAt({ data, hardwareRate, cutoff }: { data: LeaderboardRespon
         Among all setups that passed all five scenes, including the ones the list above leaves out. These add no points.
         {data.provisional ? " They are as provisional as the scores." : ""}
       </p>
+      {anyLow && <p><strong>Where a cost is marked too low:</strong> {WRONG_CHIP} With the real cost, another setup could be the cheapest.</p>}
       <div className="scroll" tabIndex={0} role="region" aria-label="Best at one thing, scrolls sideways">
         <table className="grid text">
           <tbody>
@@ -56,7 +61,7 @@ export function BestAt({ data, hardwareRate, cutoff }: { data: LeaderboardRespon
                 <tr key={`${id}-${w.system_key}`}>
                   <th scope="row">{i === 0 ? label : "Tied with"}</th>
                   <td>{who(w)}</td>
-                  <td>{result(w)}</td>
+                  <td>{result(w)}{result === each && tooLow(w) && <small>{costKind(w.cost_basis, true)}</small>}</td>
                 </tr>
               )),
             )}
@@ -81,14 +86,14 @@ export function BestAt({ data, hardwareRate, cutoff }: { data: LeaderboardRespon
                   return (
                     <tr key={w.system_key}>
                       <th scope="row">{who(w)}</th>
-                      <td>{plainCost(w.total_cost_usd)}<small>{costKind(w.cost_basis)}</small></td>
+                      <td>{plainCost(w.total_cost_usd)}<small>{costKind(w.cost_basis, tooLow(w))}</small></td>
                       <td>{plainCost(w.avg_cost_usd)}{estimate > 0 && <small>{plainCost(estimate)} with hardware</small>}</td>
                       <td>
                         {points(w.score_craft)}
                         {w.score_craft_cold !== undefined && w.score_craft_cold !== w.score_craft && <small>{points(w.score_craft_cold)} without votes</small>}
                       </td>
                       <td>{typeof w.avg_judge_score === "number" ? w.avg_judge_score.toFixed(1) : "–"}</td>
-                      <td>{formatWh(w.total_energy_wh).replace("—", "–")}</td>
+                      <td>{formatWh(w.total_energy_wh).replace("—", "–")}{tooLow(w) && <small>too low</small>}</td>
                     </tr>
                   );
                 })}
