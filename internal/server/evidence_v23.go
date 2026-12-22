@@ -1,16 +1,16 @@
 package server
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -31,138 +31,283 @@ type correction struct {
 	Reason string              `json:"reason"`
 	Usage  *runstore.UsageInfo `json:"usage,omitempty"`  // replaces the stored block
 	Energy string              `json:"energy,omitempty"` // "not_measured" withdraws the reading
+
+	line int
 }
 
+// CorrectionNote is what an answer says about a correction in effect.
+type CorrectionNote struct {
+	Date   string   `json:"date"`
+	Source string   `json:"source"`
+	Reason string   `json:"reason"`
+	Fields []string `json:"fields"` // what it corrects
+}
+
+// fields names what the record corrects.
+func (c correction) fields() []string {
+	var out []string
+	if c.Usage != nil {
+		out = append(out, "usage")
+	}
+	if c.Energy != "" {
+		out = append(out, "energy")
+	}
+	return out
+}
+
+// Costs that a correction can state: the ones that the v2.2 cost rules know.
+var (
+	costSources   = []string{"harness", "pricing_table", "manual", "billed", "api", "hybrid", "electricity"}
+	costCoverages = []string{"", "complete", "partial", "incomplete"}
+)
+
 func (c correction) validate() error {
-	if c.RunID == "" || c.Source == "" || c.Reason == "" {
-		return errors.New("run_id, source and reason are required")
+	for _, text := range []string{c.RunID, c.Source, c.Reason} {
+		if strings.TrimSpace(text) == "" {
+			return errors.New("run_id, source and reason are required")
+		}
 	}
 	if _, err := time.Parse(time.DateOnly, c.Date); err != nil {
 		return errors.New("date must look like 2026-01-31")
 	}
-	if c.Usage == nil && c.Energy == "" {
+	if len(c.fields()) == 0 {
 		return errors.New("nothing to correct")
 	}
 	if c.Energy != "" && c.Energy != energyNotMeasured {
 		return fmt.Errorf("energy can only be %q", energyNotMeasured)
 	}
-	if u := c.Usage; u != nil && (u.TotalTokens <= 0 || u.InputTokens < 0 || u.CachedInputTokens < 0 || u.OutputTokens < 0 || u.ReasoningTokens < 0 ||
-		u.CostUSD < 0 || math.IsInf(u.CostUSD, 0) || math.IsNaN(u.CostUSD)) {
+	u := c.Usage
+	switch {
+	case u == nil:
+	case u.TotalTokens <= 0 || u.InputTokens < 0 || u.CachedInputTokens < 0 || u.OutputTokens < 0 || u.ReasoningTokens < 0 || u.CostUSD < 0:
 		return errors.New("usage needs total_tokens and no negative values")
+	case (u.CostUSD > 0) != (u.CostSource != ""):
+		return errors.New("a positive cost_usd and its cost_source need each other")
+	case u.CostSource != "" && !slices.Contains(costSources, u.CostSource):
+		return fmt.Errorf("unknown cost_source %q", u.CostSource)
+	case !slices.Contains(costCoverages, u.CostCoverage):
+		return fmt.Errorf("unknown cost_coverage %q", u.CostCoverage)
+	case u.CostCoverage != "" && u.CostSource == "":
+		return errors.New("cost_coverage needs a cost")
 	}
 	return nil
 }
 
-// loadCorrections reads the store's correction records. An invalid line is an error, because a
-// correction that is silently skipped looks like a correct score. The cause is logged, and the
-// error is fit to publish.
-func loadCorrections(r *http.Request, st *runstore.Store) ([]correction, error) {
+var fieldName = regexp.MustCompile(`^[a-z0-9_]+$`)
+
+// checkKeys refuses what encoding/json accepts silently: a repeated key, and a known one in other
+// letters. It reads one object, after its opening brace, that has already been decoded.
+func checkKeys(dec *json.Decoder) error {
+	seen := map[string]bool{}
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		key, _ := tok.(string)
+		if seen[key] || !fieldName.MatchString(key) {
+			return fmt.Errorf("repeated or unknown field %q", key)
+		}
+		seen[key] = true
+		if tok, err = dec.Token(); err == nil && tok == json.Delim('{') {
+			err = checkKeys(dec)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	_, err := dec.Token()
+	return err
+}
+
+func parseCorrection(line []byte) (correction, error) {
+	var c correction
+	dec := json.NewDecoder(bytes.NewReader(line))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&c); err != nil {
+		return c, err
+	}
+	if dec.Decode(&struct{}{}) != io.EOF {
+		return c, errors.New("one JSON object per line")
+	}
+	if err := c.validate(); err != nil {
+		return c, err
+	}
+	keys := json.NewDecoder(bytes.NewReader(line))
+	_, _ = keys.Token()
+	return c, checkKeys(keys)
+}
+
+// corrections are the checked records of a store, resolved to its runs.
+type corrections struct {
+	byRun     map[string][]correction // by stored run ID, in file order
+	unmatched []string                // targets that are no Suite 2.0 run of the store
+}
+
+// loadCorrections reads the store's correction records and finds their runs among all of its runs.
+// An invalid line is an error, because a correction that is silently skipped looks like a correct
+// score. The cause is logged, and the error is fit to publish.
+func loadCorrections(r *http.Request, st *runstore.Store, runs []runstore.RunBundle) (corrections, error) {
 	raw, err := os.ReadFile(filepath.Join(st.Root, "corrections.jsonl"))
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
+		return corrections{}, nil
 	}
 	if err != nil {
 		logStoreError(r, err)
-		return nil, errors.New("could not read corrections.jsonl")
+		return corrections{}, errors.New("could not read corrections.jsonl")
 	}
-	var out []correction
-	lines := bufio.NewScanner(bytes.NewReader(raw))
-	lines.Buffer(nil, len(raw)+1)
-	for n := 1; lines.Scan(); n++ {
-		if len(bytes.TrimSpace(lines.Bytes())) == 0 {
-			continue
-		}
-		var c correction
-		dec := json.NewDecoder(bytes.NewReader(lines.Bytes()))
-		dec.DisallowUnknownFields()
-		err := dec.Decode(&c)
-		if err == nil && dec.Decode(&struct{}{}) != io.EOF {
-			err = errors.New("one JSON object per line")
-		}
-		if err == nil {
-			err = c.validate()
-		}
-		if err != nil {
-			err = fmt.Errorf("corrections.jsonl line %d: %w", n, err)
-			logStoreError(r, err)
-			return nil, err
-		}
-		out = append(out, c)
+	out, err := resolveCorrections(raw, runs)
+	if err != nil {
+		err = fmt.Errorf("corrections.jsonl %w", err)
+		logStoreError(r, err)
 	}
-	return out, lines.Err()
+	return out, err
 }
 
-// scoredRuns lists the runs as version scores them. unmatched names the runs of correction
-// records that the list does not hold. Its errors are fit to publish.
-func (s *Server) scoredRuns(r *http.Request, version, taskFilter string) (runs []runstore.RunBundle, unmatched []string, err error) {
-	runs, err = s.opts.Store.List(taskFilter)
-	if err != nil {
-		_, msg := publicLoadError(r, err)
-		return nil, nil, errors.New(msg)
-	}
-	if version != scoringVersionV23 {
-		return runs, nil, nil
-	}
-	corrections, err := loadCorrections(r, s.opts.Store)
-	if err != nil {
-		return nil, nil, err
-	}
-	known := map[string]bool{}
+func resolveCorrections(raw []byte, runs []runstore.RunBundle) (corrections, error) {
+	byID := map[string]*runstore.RunBundle{}
 	for i := range runs {
-		known[runs[i].Meta.ID], known[runstore.PublicRunID(runs[i].Meta)] = true, true
-		correctRun(&runs[i], corrections)
+		byID[runstore.PublicRunID(runs[i].Meta)] = &runs[i]
 	}
-	for _, c := range corrections {
-		if !known[c.RunID] {
-			known[c.RunID] = true
-			unmatched = append(unmatched, c.RunID)
-		}
+	for i := range runs {
+		byID[runs[i].Meta.ID] = &runs[i]
 	}
-	return runs, unmatched, nil
-}
-
-// correctRun applies the correction records of a Suite 2.0 run, the later line winning, and then
-// the sensor rule. It replaces the blocks it changes, so other holders keep the originals, and
-// returns the records in effect.
-func correctRun(b *runstore.RunBundle, corrections []correction) []correction {
-	if effectiveSuiteVersion(b.Meta.SuiteVersion) != tasks.SuiteVersionV2 {
-		return nil
-	}
-	var usage, energy *correction
-	for i := range corrections {
-		c := &corrections[i]
-		if c.RunID != b.Meta.ID && c.RunID != runstore.PublicRunID(b.Meta) {
+	out := corrections{byRun: map[string][]correction{}}
+	correctedOn := map[string]int{} // line by run and field
+	n := 0
+	for line := range bytes.Lines(raw) {
+		n++
+		if len(bytes.TrimSpace(line)) == 0 {
 			continue
 		}
+		c, err := parseCorrection(line)
+		if err != nil {
+			return corrections{}, fmt.Errorf("line %d: %w", n, err)
+		}
+		c.line = n
+		id, run := c.RunID, byID[c.RunID]
+		if run != nil {
+			id = run.Meta.ID
+		}
+		for _, field := range c.fields() {
+			key := field + " " + id
+			if first := correctedOn[key]; first > 0 {
+				return corrections{}, fmt.Errorf("line %d: line %d already corrects the %s of this run", n, first, field)
+			}
+			correctedOn[key] = n
+		}
+		if run != nil && effectiveSuiteVersion(run.Meta.SuiteVersion) == tasks.SuiteVersionV2 {
+			out.byRun[id] = append(out.byRun[id], c)
+			continue
+		}
+		if run != nil {
+			id = runstore.PublicRunID(run.Meta)
+		}
+		if !slices.Contains(out.unmatched, id) {
+			out.unmatched = append(out.unmatched, id)
+		}
+	}
+	return out, nil
+}
+
+// notes describes the records in effect on a run, in file order.
+func (cs corrections) notes(meta runstore.RunMeta) []CorrectionNote {
+	out := []CorrectionNote{}
+	for _, c := range cs.byRun[meta.ID] {
+		out = append(out, CorrectionNote{Date: c.Date, Source: c.Source, Reason: c.Reason, Fields: c.fields()})
+	}
+	return out
+}
+
+// withdrawn reports whether a record withdraws the run's energy reading.
+func (cs corrections) withdrawn(meta runstore.RunMeta) bool {
+	return slices.ContainsFunc(cs.byRun[meta.ID], func(c correction) bool { return c.Energy != "" })
+}
+
+// correct applies the records of a Suite 2.0 run and then the sensor rule. It replaces the blocks
+// it changes, so other holders keep the originals.
+func (cs corrections) correct(b *runstore.RunBundle) {
+	if effectiveSuiteVersion(b.Meta.SuiteVersion) != tasks.SuiteVersionV2 {
+		return
+	}
+	for _, c := range cs.byRun[b.Meta.ID] {
 		if c.Usage != nil {
-			usage = c
+			u := *c.Usage
+			u.IsLocal = u.IsLocal || (b.Meta.Usage != nil && b.Meta.Usage.IsLocal)
+			b.Meta.Usage = &u
 		}
-		if c.Energy != "" {
-			energy = c
-		}
 	}
-	var applied []correction
-	if usage != nil {
-		u := *usage.Usage
-		u.IsLocal = u.IsLocal || (b.Meta.Usage != nil && b.Meta.Usage.IsLocal)
-		b.Meta.Usage = &u
-		applied = append(applied, *usage)
-	}
-	if energy != nil && energy != usage {
-		applied = append(applied, *energy)
-	}
-	if e := b.Meta.Energy; e != nil && (energy != nil || !isInferenceSensor(e.Source, b.Meta.Recipe)) {
+	if e := b.Meta.Energy; e != nil && (cs.withdrawn(b.Meta) || !isInferenceSensor(e.Source, b.Meta.Recipe)) {
 		rejectEnergy(&b.Meta)
 	}
-	return applied
+}
+
+// scoredStore is a store as one scoring version reads it.
+type scoredStore struct {
+	runs []runstore.RunBundle // of the requested task
+	// v2.3 only:
+	all         []runstore.RunBundle // every run, whatever the task
+	corrections corrections
+	batches     map[string]*runstore.SuiteBatchRecord // suite records by suite ID
+}
+
+// scoredRuns loads the store as version scores it. v2.3 always reads all of it, so that its
+// answers do not depend on the filter. The errors are fit to publish.
+func (s *Server) scoredRuns(r *http.Request, version, taskFilter string) (scoredStore, error) {
+	list := func(task string) ([]runstore.RunBundle, error) {
+		runs, err := s.opts.Store.List(task)
+		if err != nil {
+			_, msg := publicLoadError(r, err)
+			err = errors.New(msg)
+		}
+		return runs, err
+	}
+	out := scoredStore{batches: map[string]*runstore.SuiteBatchRecord{}}
+	var err error
+	if version != scoringVersionV23 {
+		out.runs, err = list(taskFilter)
+		return out, err
+	}
+	if out.all, err = list(""); err != nil {
+		return out, err
+	}
+	if out.corrections, err = loadCorrections(r, s.opts.Store, out.all); err != nil {
+		return out, err
+	}
+	for i := range out.all {
+		b := &out.all[i]
+		out.addToSuite(s.opts.Store, b.Meta)
+		out.corrections.correct(b)
+		if taskFilter == "" || filepath.Base(filepath.Dir(b.Dir)) == taskFilter {
+			out.runs = append(out.runs, *b)
+		}
+	}
+	return out, nil
+}
+
+// addToSuite loads the record of a run's suite. Its energy total counts only if every run of the
+// suite accepts the sensor and none of their readings is withdrawn.
+func (sc *scoredStore) addToSuite(st *runstore.Store, meta runstore.RunMeta) {
+	sid := runSuiteIDV22(meta)
+	if sid == "" || effectiveSuiteVersion(meta.SuiteVersion) != tasks.SuiteVersionV2 {
+		return
+	}
+	batch, seen := sc.batches[sid]
+	if !seen {
+		batch, _ = st.LoadSuiteBatch(sid) // nil when the suite has no record
+		sc.batches[sid] = batch
+	}
+	if batch != nil && (sc.corrections.withdrawn(meta) || !isInferenceSensor(batch.EnergySource, meta.Recipe)) {
+		batch.TotalEnergyWh = 0
+	}
 }
 
 // isInferenceSensor reports whether a stored reading can be the inference hardware: a meter the
 // operator named, or an NVIDIA GPU when the recipe names the hardware. hwmon and rapl measure
-// the client's own CPU package or integrated GPU.
+// the client's own CPU package or integrated GPU, and manual is a wattage that somebody typed in.
 func isInferenceSensor(source string, recipe *runstore.RecipeInfo) bool {
 	switch strings.TrimSpace(source) {
-	case "power-cmd", "manual":
+	case "power-cmd":
 		return true
 	case "nvidia-smi":
 		return recipe != nil && strings.TrimSpace(recipe.HardwareGPUs) != ""
@@ -186,35 +331,15 @@ func rejectEnergy(meta *runstore.RunMeta) {
 	meta.Usage = &u
 }
 
-// scoredSuiteBatches preloads the suite records of runs without the totals of a rejected sensor.
-func (s *Server) scoredSuiteBatches(version string, runs []runstore.RunBundle) map[string]*runstore.SuiteBatchRecord {
-	cache := map[string]*runstore.SuiteBatchRecord{}
-	if version != scoringVersionV23 {
-		return cache
-	}
-	for i := range runs {
-		sid := runSuiteIDV22(runs[i].Meta)
-		if _, seen := cache[sid]; seen || sid == "" {
-			continue
-		}
-		cache[sid] = nil
-		if batch, err := s.opts.Store.LoadSuiteBatch(sid); err == nil {
-			if !isInferenceSensor(batch.EnergySource, runs[i].Meta.Recipe) {
-				batch.TotalEnergyWh = 0
-			}
-			cache[sid] = batch
-		}
-	}
-	return cache
-}
-
 // energyStatus says what v2.3 made of a run's stored energy reading.
-func energyStatus(stored, scored *runstore.EnergyInfo) string {
+func (cs corrections) energyStatus(stored, scored runstore.RunMeta) string {
 	switch {
-	case stored == nil:
+	case stored.Energy == nil:
 		return "none"
-	case scored == nil:
-		return energyNotMeasured
+	case scored.Energy != nil:
+		return "measured"
+	case strings.TrimSpace(stored.Energy.Source) == "manual" && !cs.withdrawn(stored):
+		return "estimated"
 	}
-	return "measured"
+	return energyNotMeasured
 }

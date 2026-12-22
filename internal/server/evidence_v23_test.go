@@ -2,6 +2,7 @@ package server_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"math"
 	"net/http"
 	"os"
@@ -46,8 +47,10 @@ type v23Detail struct {
 		Usage        *runstore.UsageInfo `json:"usage"`
 		Corrections  []struct {
 			Date, Source, Reason string
+			Fields               []string
 		} `json:"corrections"`
 	} `json:"score"`
+	Unmatched []string `json:"corrections_unmatched"`
 }
 
 func v23DetailOf(t *testing.T, st *runstore.Store, id string) v23Detail {
@@ -69,11 +72,11 @@ func TestV23EnergyRuleBySource(t *testing.T) {
 	for _, tc := range []struct {
 		source   string
 		hardware bool
-		measured bool
+		status   string
 	}{
-		{"power-cmd", false, true}, {"manual", false, true},
-		{"nvidia-smi", true, true}, {"nvidia-smi", false, false},
-		{"hwmon", true, false}, {"rapl", true, false}, {"", true, false}, {"something-new", true, false},
+		{"power-cmd", false, "measured"}, {"manual", true, "estimated"},
+		{"nvidia-smi", true, "measured"}, {"nvidia-smi", false, "not_measured"},
+		{"hwmon", true, "not_measured"}, {"rapl", true, "not_measured"}, {"", true, "not_measured"}, {"something-new", true, "not_measured"},
 	} {
 		editMeta(t, st, id, func(m *runstore.RunMeta) {
 			m.Energy = &runstore.EnergyInfo{EnergyWh: 100, Source: tc.source, KWhRateUSD: 0.2, ElectricityUSD: 0.02}
@@ -84,16 +87,20 @@ func TestV23EnergyRuleBySource(t *testing.T) {
 			}
 		})
 		d := v23DetailOf(t, st, id)
-		status, basis := "not_measured", "missing"
-		if tc.measured {
-			status, basis = "measured", "electricity"
+		measured, basis := tc.status == "measured", "missing"
+		if measured {
+			basis = "electricity"
 		}
-		if d.Score.EnergyStatus != status || d.Score.CostBasis != basis || (d.Score.Efficiency > 0) != tc.measured || (d.Score.CostUSD != nil) != tc.measured {
-			t.Errorf("%q hardware=%v: %+v, want %s", tc.source, tc.hardware, d.Score, status)
+		if d.Score.EnergyStatus != tc.status || d.Score.CostBasis != basis || (d.Score.Efficiency > 0) != measured || (d.Score.CostUSD != nil) != measured {
+			t.Errorf("%q hardware=%v: %+v, want %s", tc.source, tc.hardware, d.Score, tc.status)
 		}
 		if d.Meta.Energy == nil || d.Meta.Energy.EnergyWh != 100 || d.Score.Gate == 0 {
 			t.Errorf("%q: the original reading and the other axes must stay: %+v", tc.source, d.Meta.Energy)
 		}
+	}
+	editMeta(t, st, id, func(m *runstore.RunMeta) { m.Energy = nil })
+	if d := v23DetailOf(t, st, id); d.Score.EnergyStatus != "none" {
+		t.Errorf("no reading: %+v", d.Score)
 	}
 }
 
@@ -123,32 +130,111 @@ func TestV23UsageCorrectionKeepsLocalRunLocal(t *testing.T) {
 	}
 }
 
+// seedSuite puts the runs of one setup in a suite whose own meter disagrees with them.
+func seedSuite(t *testing.T, st *runstore.Store, source string) {
+	t.Helper()
+	for _, scene := range canonicalV2Scenes {
+		editMeta(t, st, v23RunID(v23Neutral, scene), func(m *runstore.RunMeta) {
+			m.Orchestration = &runstore.OrchestrationInfo{SuiteID: "suite-x"}
+		})
+	}
+	dir := filepath.Join(st.SuitesDir(), "suite-x")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(runstore.SuiteBatchRecord{SuiteID: "suite-x", SuiteVersion: "2.0", TotalEnergyWh: 9999, EnergySource: source})
+	if err := os.WriteFile(filepath.Join(dir, "suite.json"), raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type evidenceBoard struct {
+	Rows []struct {
+		Model           string  `json:"model"`
+		AttemptedEnergy float64 `json:"total_attempted_energy_wh"`
+		Scenes          []struct {
+			ID          string `json:"id"`
+			Passed      bool   `json:"passed"`
+			Efficiency  int    `json:"score_efficiency"`
+			Corrections []struct {
+				Source, Reason string
+				Fields         []string
+			} `json:"corrections"`
+		} `json:"scene_scores"`
+	} `json:"rows"`
+	Unmatched []string `json:"corrections_unmatched"`
+}
+
+func evidenceBoardOf(t *testing.T, st *runstore.Store, query string) evidenceBoard {
+	t.Helper()
+	code, body := v23Get(t, st, false, "/api/v1/leaderboard?scoring=v2.3&"+query)
+	var board evidenceBoard
+	if err := json.Unmarshal(body, &board); err != nil || code != http.StatusOK {
+		t.Fatalf("board %s = %d: %v %.200s", query, code, err, body)
+	}
+	return board
+}
+
+// checkSuiteTotal checks on the board, the board of one scene and the run page whether the suite
+// total counts. When it does, it contradicts the runs' own readings and takes their points.
+func checkSuiteTotal(t *testing.T, st *runstore.Store, what string, counts bool) {
+	t.Helper()
+	got := map[string]int{"run page": v23DetailOf(t, st, v23RunID(v23Neutral, "r-wet-lot")).Score.Efficiency}
+	for _, query := range []string{"suite=2.0", "suite=2.0&task=r-wet-lot"} {
+		for _, row := range evidenceBoardOf(t, st, query).Rows {
+			for _, sc := range row.Scenes {
+				if row.Model == v23Neutral && sc.ID == "r-wet-lot" && sc.Passed {
+					got[query] = sc.Efficiency
+				}
+			}
+		}
+	}
+	if len(got) != 3 {
+		t.Fatalf("%s: scene missing: %v", what, got)
+	}
+	for where, efficiency := range got {
+		if (efficiency == 0) != counts {
+			t.Errorf("%s: efficiency %d on %s, want the suite total to count: %v", what, efficiency, where, counts)
+		}
+	}
+}
+
 // A suite total from the wrong sensor must not reject, or stand in for, a good run reading.
 func TestV23SuiteTotalFollowsTheSensorRule(t *testing.T) {
-	for source, efficient := range map[string]bool{"hwmon": true, "power-cmd": false} {
+	for source, counts := range map[string]bool{"hwmon": false, "manual": false, "power-cmd": true, "nvidia-smi": true} {
 		st := seedV23Store(t)
-		for _, scene := range canonicalV2Scenes {
-			editMeta(t, st, v23RunID(v23Neutral, scene), func(m *runstore.RunMeta) {
-				m.Orchestration = &runstore.OrchestrationInfo{SuiteID: "suite-x"}
-			})
-		}
-		dir := filepath.Join(st.SuitesDir(), "suite-x")
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		raw, _ := json.Marshal(runstore.SuiteBatchRecord{SuiteID: "suite-x", SuiteVersion: "2.0", TotalEnergyWh: 9999, EnergySource: source})
-		if err := os.WriteFile(filepath.Join(dir, "suite.json"), raw, 0o644); err != nil {
-			t.Fatal(err)
-		}
-		d := v23DetailOf(t, st, v23RunID(v23Neutral, "r-wet-lot"))
-		if (d.Score.Efficiency > 0) != efficient {
-			t.Errorf("%s suite total: %+v", source, d.Score)
-		}
-		_, rows := v23BoardOf(t, st)
-		for _, sc := range rows[v23Neutral].SceneScores {
-			if sc.ID == "r-wet-lot" && sc.Score != d.Score.Total {
-				t.Errorf("%s suite total: board %d, detail %d", source, sc.Score, d.Score.Total)
-			}
+		seedSuite(t, st, source)
+		checkSuiteTotal(t, st, source, counts)
+	}
+}
+
+// One run without named hardware is enough to reject an nvidia-smi suite total, whichever it is.
+func TestV23SuiteTotalNeedsEveryRun(t *testing.T) {
+	for _, scene := range canonicalV2Scenes {
+		st := seedV23Store(t)
+		seedSuite(t, st, "nvidia-smi")
+		editMeta(t, st, v23RunID(v23Neutral, scene), func(m *runstore.RunMeta) { m.Recipe.HardwareGPUs = "" })
+		checkSuiteTotal(t, st, scene+" without hardware", false)
+	}
+}
+
+// A withdrawn reading takes the total of its suite with it.
+func TestV23WithdrawnSuiteEnergyIsGone(t *testing.T) {
+	st := seedV23Store(t)
+	seedSuite(t, st, "power-cmd")
+	withdraw := func(scene string) string {
+		return `{"run_id":"` + v23RunID(v23Neutral, scene) + `","date":"2026-01-03","source":"s","reason":"r","energy":"not_measured"}`
+	}
+	writeCorrections(t, st, withdraw("last-call"))
+	checkSuiteTotal(t, st, "another run withdrawn", false)
+	var lines []string
+	for _, scene := range canonicalV2Scenes {
+		lines = append(lines, withdraw(scene))
+	}
+	writeCorrections(t, st, lines...)
+	for _, row := range evidenceBoardOf(t, st, "suite=2.0").Rows {
+		if row.Model == v23Neutral && row.AttemptedEnergy != 0 {
+			t.Errorf("withdrawn energy is still counted: %v Wh", row.AttemptedEnergy)
 		}
 	}
 }
@@ -156,56 +242,153 @@ func TestV23SuiteTotalFollowsTheSensorRule(t *testing.T) {
 func TestV23Corrections(t *testing.T) {
 	st := seedV23Store(t)
 	id, other := v23RunID(v23OpenAI, "r-rain-window"), v23RunID(v23Neutral, "r-wet-lot")
+	editMeta(t, st, other, func(m *runstore.RunMeta) { m.PublicID = "r-wet-lot/public-name" })
 	before := v23DetailOf(t, st, id)
-	writeCorrections(t, st,
-		strings.Replace(usageCorrection, `"cost_usd":45`, `"cost_usd":1`, 1),
-		usageCorrection, // the later line wins
-		`{"run_id":"`+other+`","date":"2026-01-03","source":"meter check","reason":"the meter covered two machines","energy":"not_measured"}`,
-		`{"run_id":"r-wet-lot/gone","date":"2026-01-03","source":"x","reason":"y","energy":"not_measured"}`)
+	writeCorrections(t, st, usageCorrection, "",
+		`{"run_id":"r-wet-lot/public-name","date":"2026-01-04","source":"meter check","reason":"the meter covered two machines","energy":"not_measured"}`,
+		`{"run_id":"`+other+`","date":"2026-01-03","source":"session logs","reason":"recount","usage":{"total_tokens":9}}`)
 	d := v23DetailOf(t, st, id)
 	if d.Score.CostUSD == nil || math.Abs(*d.Score.CostUSD-45) > 1e-9 || d.Score.Efficiency >= before.Score.Efficiency || d.Score.Usage == nil || d.Score.Usage.TotalTokens != 14000 {
 		t.Fatalf("corrected score: %+v", d.Score)
 	}
-	if len(d.Score.Corrections) != 1 || d.Score.Corrections[0].Source != "session logs" || d.Score.Corrections[0].Date != "2026-01-02" {
-		t.Fatalf("applied records: %+v", d.Score.Corrections)
+	if got := fmt.Sprint(d.Score.Corrections); got != "[{2026-01-02 session logs subagents were not counted [usage]}]" {
+		t.Fatalf("applied records: %s", got)
 	}
 	if d.Meta.Usage.TotalTokens != 3000 || d.Meta.Usage.CostUSD != 1.5 {
 		t.Fatalf("original usage was replaced: %+v", d.Meta.Usage)
 	}
-	if d := v23DetailOf(t, st, other); d.Score.EnergyStatus != "not_measured" || d.Score.Efficiency != 0 {
-		t.Fatalf("withdrawn reading: %+v", d.Score)
+	d = v23DetailOf(t, st, other)
+	if d.Score.EnergyStatus != "not_measured" || d.Score.Efficiency != 0 || d.Score.Usage.TotalTokens != 9 || len(d.Unmatched) != 0 {
+		t.Fatalf("withdrawn reading: %+v %v", d.Score, d.Unmatched)
 	}
-	_, body := v23Get(t, st, false, "/api/v1/leaderboard?suite=2.0&scoring=v2.3")
-	var board struct {
-		Unmatched []string `json:"corrections_unmatched"`
+	if got := fmt.Sprint(d.Score.Corrections); got != "[{2026-01-04 meter check the meter covered two machines [energy]} {2026-01-03 session logs recount [usage]}]" {
+		t.Fatalf("applied records, in file order: %s", got)
 	}
-	if err := json.Unmarshal(body, &board); err != nil || len(board.Unmatched) != 1 || board.Unmatched[0] != "r-wet-lot/gone" {
-		t.Fatalf("unmatched records: %v %v", board.Unmatched, err)
+	marked := map[string]string{}
+	for _, row := range evidenceBoardOf(t, st, "suite=2.0").Rows {
+		for _, sc := range row.Scenes {
+			if len(sc.Corrections) > 0 {
+				marked[row.Model+" "+sc.ID] = fmt.Sprint(sc.Corrections)
+			}
+		}
+	}
+	if len(marked) != 2 || marked[v23OpenAI+" r-rain-window"] != "[{session logs subagents were not counted [usage]}]" {
+		t.Fatalf("corrected scenes on the board: %v", marked)
 	}
 	_, rows := v23BoardOf(t, st)
 	for _, sc := range rows[v23OpenAI].SceneScores {
-		if sc.ID == "r-rain-window" && sc.Score != d.Score.Total {
-			t.Fatalf("board %d, detail %d", sc.Score, d.Score.Total)
+		if want := v23DetailOf(t, st, id).Score.Total; sc.ID == "r-rain-window" && sc.Score != want {
+			t.Fatalf("board %d, detail %d", sc.Score, want)
+		}
+	}
+}
+
+// v2.3 reads the whole store for every board, but a board of one scene still shows only its runs.
+func TestV23TaskFilterKeepsOtherScenesOut(t *testing.T) {
+	st := seedV23Store(t)
+	total := func(query string) int {
+		_, body := v23Get(t, st, false, "/api/v1/leaderboard?suite=2.0&"+query)
+		var board struct {
+			Runs int `json:"total_runs"`
+		}
+		if err := json.Unmarshal(body, &board); err != nil {
+			t.Fatal(err)
+		}
+		return board.Runs
+	}
+	all, one, want := total("scoring=v2.3"), total("scoring=v2.3&task=last-call"), total("scoring=v2.2&task=last-call")
+	if one != want || one == 0 || one >= all {
+		t.Errorf("%d runs of last-call and %d in all, want %d as in v2.2", one, all, want)
+	}
+}
+
+// seedSuite1Run adds a run of the frozen suite, which v2.3 never corrects.
+func seedSuite1Run(t *testing.T, st *runstore.Store) string {
+	t.Helper()
+	id := "blackjack/20260101-000000_codex_gpt-6.3-astra"
+	dir := filepath.Join(st.RunsDir(), filepath.FromSlash(id))
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveMeta(dir, runstore.RunMeta{ID: id, PublicID: "blackjack/public-name", Task: "blackjack", SuiteVersion: "1.0", Harness: "codex", Model: v23OpenAI, StartedAt: v23Stamp}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveEval(dir, runstore.EvalReport{RunID: id, Task: "blackjack", SuiteVersion: "1.0", Passed: true}); err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+// A record that corrects nothing is reported on every v2.3 answer, and on no other.
+func TestV23UnmatchedCorrectionsAreAlwaysReported(t *testing.T) {
+	st := seedV23Store(t)
+	suite1 := seedSuite1Run(t, st)
+	writeCorrections(t, st, usageCorrection,
+		`{"run_id":"r-wet-lot/gone","date":"2026-01-03","source":"x","reason":"y","energy":"not_measured"}`,
+		`{"run_id":"r-wet-lot/gone","date":"2026-01-03","source":"x","reason":"y","usage":{"total_tokens":9}}`,
+		`{"run_id":"`+suite1+`","date":"2026-01-03","source":"x","reason":"y","usage":{"total_tokens":9}}`)
+	for _, path := range []string{
+		"/api/v1/leaderboard?suite=2.0", "/api/v1/leaderboard?suite=2.0&task=last-call", "/api/v1/leaderboard?suite=1.0",
+		"/api/v1/runs/" + v23RunID(v23Neutral, "last-call") + "?", "/api/v1/runs/" + suite1 + "?",
+	} {
+		for version, want := range map[string]string{"v2.3": "[r-wet-lot/gone blackjack/public-name]", "v2.2": "[]"} {
+			code, body := v23Get(t, st, false, path+"&scoring="+version)
+			var got struct {
+				Unmatched []string `json:"corrections_unmatched"`
+			}
+			if err := json.Unmarshal(body, &got); err != nil || code != http.StatusOK || fmt.Sprint(got.Unmatched) != want {
+				t.Errorf("%s of %s = %d %v, want %s (%v)", version, path, code, got.Unmatched, want, err)
+			}
 		}
 	}
 }
 
 func TestV23InvalidCorrectionIsAnError(t *testing.T) {
 	st := seedV23Store(t)
-	for name, line := range map[string]string{
-		"not JSON":       `{"run_id":`,
-		"no source":      `{"run_id":"a/b","date":"2026-01-02","reason":"r","energy":"not_measured"}`,
-		"bad date":       `{"run_id":"a/b","date":"yesterday","source":"s","reason":"r","energy":"not_measured"}`,
-		"no correction":  `{"run_id":"a/b","date":"2026-01-02","source":"s","reason":"r"}`,
-		"unknown field":  `{"run_id":"a/b","date":"2026-01-02","source":"s","reason":"r","usage":{"total_tokens":5},"enrgy":"not_measured"}`,
-		"unknown energy": `{"run_id":"a/b","date":"2026-01-02","source":"s","reason":"r","energy":"5"}`,
-		"negative cost":  `{"run_id":"a/b","date":"2026-01-02","source":"s","reason":"r","usage":{"total_tokens":5,"cost_usd":-1}}`,
-		"empty usage":    `{"run_id":"a/b","date":"2026-01-02","source":"s","reason":"r","usage":{}}`,
+	suite1 := seedSuite1Run(t, st)
+	record := func(rest string) string {
+		return `{"run_id":"a/b","date":"2026-01-02","source":"s","reason":"r",` + rest + `}`
+	}
+	usage := func(rest string) string { return record(`"usage":{"total_tokens":5,` + rest + `}`) }
+	again := strings.Replace(usageCorrection, `"cost_usd":45`, `"cost_usd":1`, 1)
+	public := strings.Replace(again, v23RunID(v23OpenAI, "r-rain-window"), "r-rain-window/public-name", 1)
+	editMeta(t, st, v23RunID(v23OpenAI, "r-rain-window"), func(m *runstore.RunMeta) { m.PublicID = "r-rain-window/public-name" })
+	for name, tc := range map[string]struct{ line, want string }{
+		"not JSON":                {`{"run_id":`, "unexpected EOF"},
+		"no source":               {`{"run_id":"a/b","date":"2026-01-02","reason":"r","energy":"not_measured"}`, "required"},
+		"blank source":            {strings.Replace(record(`"energy":"not_measured"`), `"s"`, `"  "`, 1), "required"},
+		"blank reason":            {strings.Replace(record(`"energy":"not_measured"`), `"r"`, `"\t"`, 1), "required"},
+		"blank run":               {strings.Replace(record(`"energy":"not_measured"`), `"a/b"`, `" "`, 1), "required"},
+		"bad date":                {strings.Replace(record(`"energy":"not_measured"`), "2026-01-02", "yesterday", 1), "date"},
+		"no correction":           {`{"run_id":"a/b","date":"2026-01-02","source":"s","reason":"r"}`, "nothing to correct"},
+		"unknown field":           {record(`"usage":{"total_tokens":5},"enrgy":"not_measured"`), "enrgy"},
+		"unknown usage field":     {usage(`"cost":5`), "cost"},
+		"unknown energy":          {record(`"energy":"5"`), "energy"},
+		"negative cost":           {usage(`"cost_usd":-1,"cost_source":"manual"`), "negative"},
+		"empty usage":             {record(`"usage":{}`), "total_tokens"},
+		"unknown cost source":     {usage(`"cost_usd":1,"cost_source":"prcing_table"`), "prcing_table"},
+		"unknown cost coverage":   {usage(`"cost_usd":1,"cost_source":"manual","cost_coverage":"full"`), "full"},
+		"cost without source":     {usage(`"cost_usd":1`), "cost_source"},
+		"source without cost":     {usage(`"cost_source":"pricing_table"`), "cost_source"},
+		"coverage without cost":   {usage(`"cost_coverage":"partial"`), "cost_coverage"},
+		"repeated key":            {record(`"energy":"not_measured","reason":"other"`), `"reason"`},
+		"repeated usage key":      {usage(`"cost_usd":1,"cost_usd":9.9,"cost_source":"manual"`), `"cost_usd"`},
+		"key in other case":       {usage(`"cost_usd":1,"Cost_USD":9.9,"cost_source":"manual"`), `"Cost_USD"`},
+		"two records on one line": {record(`"energy":"not_measured"`) + record(`"energy":"not_measured"`), "one JSON object"},
+		"second correction":       {again, "line 1"},
+		"second one by public ID": {public, "line 1"},
+		"second one, two fields":  {strings.Replace(again, `"usage"`, `"energy":"not_measured","usage"`, 1), "line 1"},
 	} {
-		writeCorrections(t, st, usageCorrection, line)
-		for _, path := range []string{"/api/v1/leaderboard?scoring=v2.3", "/api/v1/runs/" + v23RunID(v23Neutral, "r-wet-lot") + "?scoring=v2.3"} {
-			if code, body := v23Get(t, st, false, path); code != http.StatusInternalServerError || !strings.Contains(string(body), "line 2") {
-				t.Errorf("%s: %s = %d %.120s", name, path, code, body)
+		writeCorrections(t, st, usageCorrection, "", tc.line) // the empty line counts
+		for _, path := range []string{
+			"/api/v1/leaderboard?scoring=v2.3", "/api/v1/leaderboard?suite=1.0&scoring=v2.3", "/api/v1/leaderboard?task=last-call&scoring=v2.3",
+			"/api/v1/runs/" + v23RunID(v23Neutral, "r-wet-lot") + "?scoring=v2.3", "/api/v1/runs/" + suite1 + "?scoring=v2.3",
+		} {
+			code, raw := v23Get(t, st, false, path)
+			var body struct{ Error string }
+			_ = json.Unmarshal(raw, &body)
+			if code != http.StatusInternalServerError || !strings.Contains(body.Error, "line 3") || !strings.Contains(body.Error, tc.want) {
+				t.Errorf("%s: %s = %d %q, want line 3 and %q", name, path, code, body.Error, tc.want)
 			}
 		}
 		if code, _ := v23Get(t, st, false, "/api/v1/leaderboard"); code != http.StatusOK {

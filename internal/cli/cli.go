@@ -1235,9 +1235,6 @@ func printScoringComparison(store *runstore.Store, taskFilter string, asJSON boo
 	if err != nil {
 		return err
 	}
-	if asJSON {
-		return json.NewEncoder(os.Stdout).Encode(map[string]json.RawMessage{"v2.2": v22, "v2.3": v23})
-	}
 	type row struct {
 		SystemKey  string `json:"system_key"`
 		IsReality  bool   `json:"is_reality"`
@@ -1254,6 +1251,12 @@ func printScoringComparison(store *runstore.Store, taskFilter string, asJSON boo
 	if err := errors.Join(json.Unmarshal(v22, &before), json.Unmarshal(v23, &after)); err != nil {
 		return err
 	}
+	for _, id := range after.Unmatched {
+		fmt.Fprintf(os.Stderr, "warning: a record in corrections.jsonl fits no Suite 2.0 run of this store: %s\n", id)
+	}
+	if asJSON {
+		return json.NewEncoder(os.Stdout).Encode(map[string]json.RawMessage{"v2.2": v22, "v2.3": v23})
+	}
 	old := map[string]row{}
 	for _, r := range before.Rows {
 		old[r.SystemKey] = r
@@ -1268,13 +1271,7 @@ func printScoringComparison(store *runstore.Store, taskFilter string, asJSON boo
 		fmt.Fprintf(tw, "%d\t%d\t%d\t%d\t%+d\t%+d\t%+d\t%s\t%s\n",
 			o.Rank, r.Rank, o.Score, r.Score, r.Score-o.Score, r.Craft-o.Craft, r.Efficiency-o.Efficiency, r.Judging, r.SystemKey)
 	}
-	if err := tw.Flush(); err != nil {
-		return err
-	}
-	for _, id := range after.Unmatched {
-		fmt.Printf("warning: corrections.jsonl names a run that is not in this store: %s\n", id)
-	}
-	return nil
+	return tw.Flush()
 }
 
 func cmdLogin(args []string) error {
