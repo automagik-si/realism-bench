@@ -288,7 +288,7 @@ export function RunDetail({ runID, voteCutoff, onBack }: Props) {
         </div>
       )}
 
-      {/* Automated Visual Rubric Breakdown card (separate from human score — feeds inference quality loop) */}
+      {/* Automated Visual Rubric Breakdown card (Suite 2.0: feeds Visual Craft points; Suite 1.0: separate from the human score) */}
       {judge && validatedJudgeScore !== null && (
         <div className="card rubric-card">
           <div className="video-head" style={{ flexWrap: "wrap", gap: 10 }}>
@@ -297,7 +297,9 @@ export function RunDetail({ runID, voteCutoff, onBack }: Props) {
               <div className="muted" style={{ fontSize: 12.5, marginTop: 2 }}>
                 Automated visual inspection by{" "}
                 {judge.judge_model ? friendlyModelName(judge.judge_model) : judge.judge_harness || "AI judge"}
-                {" · "}separate from human realism score
+                {score?.scoring_version === "v2.2"
+                  ? " · scores Visual Craft; verified human ratings blend in when they exist"
+                  : " · separate from human realism score"}
               </div>
             </div>
             <div className="stat-pill" style={{ fontSize: 15 }}>

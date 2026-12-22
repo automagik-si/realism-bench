@@ -156,6 +156,7 @@ type SuitePaneOpts struct {
 	Recipe        string
 	Sandbox       string // agent sandbox mode; workers in new terminals do not inherit the environment
 	SandboxBind   string
+	RecipeGPUs    string // hardware_gpus of the resolved Recipe: the hardware doing the inference
 }
 
 type PaneJob struct {
@@ -1420,12 +1421,15 @@ func RunHeadlessParallelSuite(ctx context.Context, sceneIDs []string, opts Suite
 		ManualWatts:     opts.Watts,
 		KWhRateUSD:      opts.KWhRate,
 		VLLMMetricsURL:  opts.VLLMMetrics,
+		HardwareGPUs:    opts.RecipeGPUs,
 	}
 	isLocal, metricsURL := runner.DetectLocalEndpoint(telOpts)
 	canonSuiteMetricsURL := runner.CanonicalMetricsURL(metricsURL)
 	suiteMetricsSourceID := runner.MetricsSourceID(canonSuiteMetricsURL)
 	metricsBefore := runner.ScrapeInferenceMetrics(canonSuiteMetricsURL)
-	suiteEnergyMon := runner.StartEnergyMonitor(telOpts, isLocal)
+	// A recipe that names GPUs makes every child local, so the parent must meter (or refuse) for them.
+	suiteEnergyMon := runner.StartEnergyMonitor(telOpts, isLocal || strings.TrimSpace(opts.RecipeGPUs) != "")
+	suiteEnergyMon.WarnIfUnmeasured(os.Stderr)
 
 	childOpts := buildParallelChildOpts(opts, suiteVer, suiteID, conc, explicitLocal)
 
@@ -1844,6 +1848,7 @@ func RunHeadlessParallelSuite(ctx context.Context, sceneIDs []string, opts Suite
 	}
 
 	printParallelSuiteSummary(jobs, suiteDir, &report)
+	suiteEnergyMon.WarnIfUnmeasured(os.Stderr)
 
 	if len(hardErrors) > 0 {
 		return fmt.Errorf("%d/%d scene(s) errored: %s", len(hardErrors), len(jobs), strings.Join(hardErrors, "; "))
