@@ -82,7 +82,7 @@ The **expected judges** of a run are the seats whose family did not produce it. 
 
 **Where they come from.** The constants are measured on a fixed set of reference runs, made by models that no judge is related to: open-weight models, without Gemma. Every seat scores all of them. Until the full panel has been run, all corrections are 0 and v2.3 scores are drafts.
 
-**If an expected report is missing, the run has no valid judgement.** It is never averaged over the reports that happen to exist. As with a missing judge in v2.2, craft gets `j = 0`, `score_high` shows the ceiling, the row is `provisional` and it has no rank. `judge_status` is `partial` when some expected reports exist and `pending` when none do.
+**If an expected report is missing, the run has no valid judgement.** It is never averaged over the reports that happen to exist. As with a missing judge in v2.2, craft gets `j = 0`, `score_high` shows the ceiling, the row is `provisional` and it has no rank. `judge_status` is `partial` when some expected reports exist and `pending` when none do. It is `error`, on the run and on its leaderboard row, when the stored reports cannot be read, because the run may have been judged.
 
 All rows judged by the same panel are comparable, so different judges on different rows no longer make the whole board provisional.
 
@@ -136,7 +136,7 @@ Known limit: an `nvidia-smi` reading made before the sensor rules, on a client w
 - **An invalid file is an error on every v2.3 answer,** with status 500 and the line number: a silently missing correction would look like a correct score. Unknown and repeated keys are invalid at every level, and so are blank texts. A positive `cost_usd` and its `cost_source` need each other, and `cost_source` and `cost_coverage` must be values that v2.2 knows.
 - `meta` in API responses keeps the original values. The v2.3 `score` block uses the corrected ones and lists the records applied in file order, with date, source, reason and the `fields` they changed. A corrected scene on the leaderboard has the same list.
 - A corrected `usage` block keeps the run local if it was local before, so a token correction cannot remove a measured electricity cost.
-- A record that fits no Suite 2.0 run of the store is listed as `corrections_unmatched` on every v2.3 leaderboard and run page, whatever the filter, so a mistyped ID is visible. It is not an error, because a run can be removed later. The texts and IDs in the file are public.
+- A record that fits no Suite 2.0 run of the store, or gives a `failure` for a run that passed, is listed as `corrections_unmatched` on every v2.3 leaderboard and run page, whatever the filter, so a mistyped ID is visible. It is not an error, because a run can be removed later. The texts and IDs in the file are public.
 - `effective_tok_per_s` is not recomputed. It carries no points.
 
 ## 6. Failed runs
@@ -148,25 +148,39 @@ A failure is published as a record: `failure` in the run metadata, with a `categ
 | `model_failure` | The scene broke a rule or did not work | Yes |
 | `leftover_files` | The check failed only on scratch files the agent left behind | Yes |
 | `infrastructure` | The attempt never reached a model | No |
-| `unclassified` | Nobody has decided yet | Yes, and the row stays provisional |
+| `unclassified` | Nobody has decided yet | Yes. It can hold the row back (section 6.1) |
 
 - **`infrastructure` has one test for every model, and it needs positive evidence:** a non-zero exit, and either a session log that shows no tokens from any model, or no session log and an exit within a few seconds. Missing tokens in `meta.json` are not proof, because some harnesses do not report them there. Anything else stays `unclassified` until a person decides.
 - The operator gives the category: `realism-bench submit <run> --failure <category> [--failure-reason <text>]`. The reason defaults to the evaluator's. A run that was never evaluated needs one.
-- The client sends no media. The server refuses media, judge reports and a passing evaluation on a failure record, and keeps only a path-free summary of the evaluation.
-- Failure records appear only in the v2.3 leaderboard, in `GET /api/v1/runs?failures=1` and on their own run page. Every other endpoint, including video, voting, arenas and blind clips, does not see them.
-- A row shows `attempts_passed` and `attempts` over all runs of that exact setup, plus `infrastructure_failures`.
-- **A failure must be submitted with its recipe,** so that its setup is the same as the row's. Without one it is shown, but it cannot pin a scene.
+- A failure record is metadata only. The client sends no evaluation, judge report or media, and the server refuses a record that has any. Submitting one does not change the local run. The reason is cleaned of local paths when it is stored and again on every answer.
+- **Suite 2.0 only.** The server refuses a record without `suite_version` 2.0 and ignores any other one in the folder.
+- **One attempt has one record.** An upload is a repeated one when its user, harness, model, effort, recipe, hardware, scene and `started_at` all equal those of a stored record, each compared on its own. It answers with the public ID of that record and changes nothing in it. To change its category, add a correction record.
+- The server keeps failure records in their own folder, `<store>/failures`, apart from the runs. Their IDs look like `<task>/failed_<timestamp>_<harness>_<model>`. The ID of a run starts with its timestamp and the server makes every ID, so no run can have the ID of a record.
+- Failure records appear only in the v2.3 leaderboard, in `GET /api/v1/runs?failures=1` and on their own run page. Every other endpoint, including video, voting, arenas and blind clips, reads only the runs folder, so it cannot see them. On the leaderboard they take no part in arena ratings and human votes. The same holds for v2.2 and for an older server on the same store.
+- A row shows `attempts_passed` and `attempts` over all runs of that exact setup, plus `infrastructure_failures` and `unclassified_failures`. `attempts` does not include infrastructure failures. The counts follow the task and tier filters of the board.
+- The rules also hold for a failed run in the operator's own store. It is `unclassified` until a correction record classifies it. A scene that has only failed there stays visible on the local board, with 0 points.
+- A run in the runs folder that a public server does not show, because it failed or was never evaluated, keeps the v2.2 rule: it pins its scene, before and after the opening, and no attempt count or reason of this section includes it.
+- **Two setups never share a row.** v2.2 joins the names of a setup with ` / `, so names that hold that separator can make two setups read the same. The same goes for an effort with a `:` and a GPU name with an `@`. For those, the v2.3 `system_key` also spells out the fields. Every other `system_key` is the v2.2 one.
+- **A failure must be submitted with its recipe,** so that its setup is the same as the row's. Without one, the failure of a local model is shown, but it cannot pin a scene. A recipe without an `id` is no recipe. A model behind an API has no recipe, so its setup is exact without one.
 
 ### 6.1 Which failures pin a scene
 
 | Run started | A failure that reached a model |
 | --- | --- |
 | Before Season 1 opens | Is shown in passed/attempted. It never pins a scene and never changes a score |
-| From the opening on | Pins its scene if it is the first attempt of that exact setup. The scene scores 0, also for leftover scratch files |
+| From the opening on | Pins its scene if it is a scene of the suite and the first attempt of that exact setup. The scene scores 0, also for leftover scratch files |
 
-Infrastructure failures never pin. An unclassified failure from the opening on does not pin yet, but it keeps its row provisional until someone classifies it. While `opens_at` is unset, no failure pins.
+Infrastructure failures never pin. While `opens_at` is unset, no failure pins, and failure records change only the attempt counts.
 
-**Which side of the opening a run is on.** `started_at` comes from the submitter, so the server prefers its own fact where one exists. It stamps `received_at` on every new submission:
+**Only Suite 2.0 runs are attempts.** Suite 1.0 has scenes of the same names, and its runs have no part in the decision.
+
+**Equal start times.** If a failure and another attempt started at the same time, the failure is the first. IDs, names and upload order do not decide.
+
+**Unclassified failures.** One that would pin its scene as a `model_failure` does not pin yet, but it takes its row out of the ranking until someone classifies it. The row has the exclusion reason `unclassified_failure`, is not eligible or competitive, and has no rank, badge or category win. `provisional_reason` on the board says so too. Any other unclassified failure is only counted: one from before the opening, after the first attempt that counts, without an exact setup, or on another scene.
+
+**Suite energy.** Failure records never take part in the energy total of a suite. It is reconciled over the runs alone.
+
+**Which side of the opening a run is on.** `started_at` comes from the submitter, so the server prefers its own fact where one exists. It stamps `received_at` on every failure record:
 
 1. Received before the opening: the run belongs before it, whatever `started_at` says.
 2. Received after the opening: `started_at` decides. This is the submitter's claim, so a failure that claims an earlier start is shown with both times.

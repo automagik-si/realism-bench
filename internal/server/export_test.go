@@ -1,0 +1,36 @@
+package server
+
+import (
+	"testing"
+	"time"
+)
+
+// The keys that tell the rows of Suite 2.0 apart, in v2.2 and in v2.3.
+var (
+	V22ConfigKey = v22ConfigKey
+	SetupKey     = setupKey
+)
+
+// OpenSeasonAt sets the opening of the current season for one test.
+func OpenSeasonAt(t *testing.T, at time.Time) {
+	t.Helper()
+	old := currentSeason
+	currentSeason.OpensAt = &at
+	t.Cleanup(func() { currentSeason = old })
+}
+
+// SetSubmitMemory changes how much of a submission is held in memory for one test.
+func SetSubmitMemory(t *testing.T, bytes int64) {
+	t.Helper()
+	old := submitMemory
+	submitMemory = bytes
+	t.Cleanup(func() { submitMemory = old })
+}
+
+// PublishV23 makes v2.3 the version that every server answers with, for one test.
+func PublishV23(t *testing.T) {
+	t.Helper()
+	old := defaultScoringVersion
+	defaultScoringVersion = scoringVersionV23
+	t.Cleanup(func() { defaultScoringVersion = old })
+}

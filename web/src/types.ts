@@ -248,12 +248,13 @@ export interface CorrectionNote {
   date: string;
   source: string;
   reason: string;
-  fields?: string[]; // "usage", "energy"
+  fields?: string[]; // "usage", "energy", "failure"
 }
 
 export interface RunScoreSummary {
   scoring_version?: string;
   judge_panel?: string;
+  failure_category?: string; // from v2.3 on, after corrections, only when the run did not pass
   energy_status?: string; // "measured" | "estimated" | "not_measured" | "none"
   usage?: UsageInfo | null;
   corrections?: CorrectionNote[];
@@ -499,7 +500,11 @@ export interface LeaderboardRow {
   judge_models?: string[];
   judge_status?: string;
   judge_panel?: string;
+  /** Attempts of this setup, from v2.3 on. attempts leaves out the ones that never reached the model. */
+  attempts_passed?: number;
   attempts?: number;
+  infrastructure_failures?: number;
+  unclassified_failures?: number;
   mixed_models?: boolean;
   provisional?: boolean;
   eligible?: boolean;

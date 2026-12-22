@@ -31,6 +31,8 @@ type correction struct {
 	Reason string              `json:"reason"`
 	Usage  *runstore.UsageInfo `json:"usage,omitempty"`  // replaces the stored block
 	Energy string              `json:"energy,omitempty"` // "not_measured" withdraws the reading
+	// Failure is the category of a failed run.
+	Failure string `json:"failure,omitempty"`
 
 	line int
 }
@@ -52,6 +54,9 @@ func (c correction) fields() []string {
 	if c.Energy != "" {
 		out = append(out, "energy")
 	}
+	if c.Failure != "" {
+		out = append(out, "failure")
+	}
 	return out
 }
 
@@ -72,6 +77,9 @@ func (c correction) validate() error {
 	}
 	if len(c.fields()) == 0 {
 		return errors.New("nothing to correct")
+	}
+	if c.Failure != "" && !runstore.ValidFailureCategory(c.Failure) {
+		return fmt.Errorf("unknown failure category %q", c.Failure)
 	}
 	if c.Energy != "" && c.Energy != energyNotMeasured {
 		return fmt.Errorf("energy can only be %q", energyNotMeasured)
@@ -141,7 +149,7 @@ func parseCorrection(line []byte) (correction, error) {
 // corrections are the checked records of a store, resolved to its runs.
 type corrections struct {
 	byRun     map[string][]correction // by stored run ID, in file order
-	unmatched []string                // targets that are no Suite 2.0 run of the store
+	unmatched []string                // targets that are no Suite 2.0 run, or no failed one
 }
 
 // loadCorrections reads the store's correction records and finds their runs among all of its runs.
@@ -197,8 +205,16 @@ func resolveCorrections(raw []byte, runs []runstore.RunBundle) (corrections, err
 			correctedOn[key] = n
 		}
 		if run != nil && effectiveSuiteVersion(run.Meta.SuiteVersion) == tasks.SuiteVersionV2 {
-			out.byRun[id] = append(out.byRun[id], c)
-			continue
+			fits := c.Failure == "" || !hasPassed(*run)
+			if !fits {
+				c.Failure = "" // the rest of the record still applies
+			}
+			if len(c.fields()) > 0 {
+				out.byRun[id] = append(out.byRun[id], c)
+			}
+			if fits {
+				continue
+			}
 		}
 		if run != nil {
 			id = runstore.PublicRunID(run.Meta)
@@ -236,8 +252,16 @@ func (cs corrections) correct(b *runstore.RunBundle) {
 			u.IsLocal = u.IsLocal || (b.Meta.Usage != nil && b.Meta.Usage.IsLocal)
 			b.Meta.Usage = &u
 		}
+		if c.Failure != "" {
+			f := runstore.FailureInfo{Reason: c.Reason}
+			if b.Meta.Failure != nil {
+				f = *b.Meta.Failure
+			}
+			f.Category = c.Failure
+			b.Meta.Failure = &f
+		}
 	}
-	if e := b.Meta.Energy; e != nil && (cs.withdrawn(b.Meta) || !isInferenceSensor(e.Source, b.Meta.Recipe)) {
+	if e := b.Meta.Energy; cs.withdrawn(b.Meta) || (e != nil && !isInferenceSensor(e.Source, b.Meta.Recipe)) {
 		rejectEnergy(&b.Meta)
 	}
 }
@@ -246,16 +270,17 @@ func (cs corrections) correct(b *runstore.RunBundle) {
 type scoredStore struct {
 	runs []runstore.RunBundle // of the requested task
 	// v2.3 only:
-	all         []runstore.RunBundle // every run, whatever the task
+	all         []runstore.RunBundle // every run, whatever the task, without failure records
 	corrections corrections
 	batches     map[string]*runstore.SuiteBatchRecord // suite records by suite ID
+	attempts    map[sceneOfSetup]*AttemptTally        // of the requested task
 }
 
 // scoredRuns loads the store as version scores it. v2.3 always reads all of it, so that its
 // answers do not depend on the filter. The errors are fit to publish.
 func (s *Server) scoredRuns(r *http.Request, version, taskFilter string) (scoredStore, error) {
-	list := func(task string) ([]runstore.RunBundle, error) {
-		runs, err := s.opts.Store.List(task)
+	list := func(from func(string) ([]runstore.RunBundle, error), task string) ([]runstore.RunBundle, error) {
+		runs, err := from(task)
 		if err != nil {
 			_, msg := publicLoadError(r, err)
 			err = errors.New(msg)
@@ -265,23 +290,34 @@ func (s *Server) scoredRuns(r *http.Request, version, taskFilter string) (scored
 	out := scoredStore{batches: map[string]*runstore.SuiteBatchRecord{}}
 	var err error
 	if version != scoringVersionV23 {
-		out.runs, err = list(taskFilter)
+		out.runs, err = list(s.opts.Store.List, taskFilter)
 		return out, err
 	}
-	if out.all, err = list(""); err != nil {
+	if out.all, err = list(s.opts.Store.List, ""); err != nil {
 		return out, err
 	}
-	if out.corrections, err = loadCorrections(r, s.opts.Store, out.all); err != nil {
+	failures, err := list(s.failureRecords, "")
+	if err != nil {
 		return out, err
 	}
-	for i := range out.all {
-		b := &out.all[i]
+	every := slices.Concat(out.all, failures)
+	if out.corrections, err = loadCorrections(r, s.opts.Store, every); err != nil {
+		return out, err
+	}
+	// A failure record says nothing about the energy of a suite, so only runs count there.
+	for _, b := range out.all {
 		out.addToSuite(s.opts.Store, b.Meta)
-		out.corrections.correct(b)
-		if taskFilter == "" || filepath.Base(filepath.Dir(b.Dir)) == taskFilter {
-			out.runs = append(out.runs, *b)
-		}
 	}
+	for i := range every {
+		out.corrections.correct(&every[i])
+	}
+	out.all, _ = s.settleAttempts(every[:len(out.all)])
+	if taskFilter != "" {
+		every = slices.DeleteFunc(every, func(b runstore.RunBundle) bool {
+			return filepath.Base(filepath.Dir(b.Dir)) != taskFilter
+		})
+	}
+	out.runs, out.attempts = s.settleAttempts(every)
 	return out, nil
 }
 

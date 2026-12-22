@@ -253,10 +253,12 @@ func TestSharedLinkToAHiddenRunSaysNothing(t *testing.T) {
 	}
 	suite1 := seedRun(t, st, "r-wet-lot", "demo", "codex", "example-model", 60, 50).Meta.ID
 	shown := v23RunID(v23OpenAI, "r-wet-lot")
+	// A published failure has a page, but no film and no score that a preview could show.
+	failure := mustPostFailure(t, st, failedMeta(t, st, v23OpenAI, "last-call", "model_failure"))
 
 	_, home := sharePage(t, st, true, "/")
 	for _, path := range []string{
-		failed, pending, untouched, suite1, "r-wet-lot/unknown", "r-wet-lot", "", "x", "..%2f..%2fetc", "%00", "r-wet-lot%5cx",
+		failed, failure, pending, untouched, suite1, "r-wet-lot/unknown", "r-wet-lot", "", "x", "..%2f..%2fetc", "%00", "r-wet-lot%5cx",
 		shown[:len(shown)-2], shown + "x", shown + "/screenshots/cp_1.png",
 	} {
 		code, page := sharePage(t, st, true, "/runs/"+path)

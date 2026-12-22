@@ -159,9 +159,12 @@ export function AboutView({ data, wrong }: { data: LeaderboardResponse | null; w
                   : "Some of the judging is not finished."}
               </li>
             )}
-            <li><strong>One attempt counts.</strong> It is the first published attempt of each model at a scene. Another attempt could score higher or lower.</li>
-            {single && <li><strong>You do not see the failures.</strong> Only attempts that passed the checks are published, so the list does not show how often a model failed.</li>}
-            {panel && <li><strong>Failures count on trust.</strong> Failed attempts are published too, but we cannot know of one that somebody leaves out.</li>}
+            <li><strong>One attempt counts.</strong> For each model and scene it is the first published one, and before Season 1 the first that passed the checks. Another attempt could score higher or lower.</li>
+            <li>
+              <strong>Failures do not change scores before Season 1.</strong> A failed attempt can be published with its reason, but nobody can know of one that was left
+              out. Scoring v2.3 shows how many known attempts of a model passed; v2.2 does not. Once Season 1 opens, a model whose first attempt at a scene fails gets 0 for
+              that scene, unless the attempt never reached the model.
+            </li>
             <li><strong>Local models look cheap.</strong> Their cost is only the electricity, at ${RULES.electricityUSDPerKWh.toFixed(2)} per kilowatt hour, without the price of the computer.</li>
             {low > 0 && (
               <li>
