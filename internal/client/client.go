@@ -215,6 +215,11 @@ func AttachJudge(cloudURL, token, runID string, jr *runstore.JudgeReport) error 
 	return patchSubmissionJSON(context.Background(), cloudURL, token, runID, "judge", "attach judge", jr)
 }
 
+// AttachPanelReport adds one report to the panel reports of a published run.
+func AttachPanelReport(cloudURL, token, runID string, jr *runstore.JudgeReport) error {
+	return patchSubmissionJSON(context.Background(), cloudURL, token, runID, "judges", "attach panel report", jr)
+}
+
 // sanitizeOrchestrationForWire builds a public-safe copy of orch without mutating the caller's
 // struct, rejecting any nonempty role identity that cannot be safely represented so
 // judge-independence evidence is never silently stripped before upload.

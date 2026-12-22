@@ -1377,6 +1377,7 @@ func TestSubmitStoreFailureDoesNotLeakPathsInHTTP500(t *testing.T) {
 		},
 	}
 
+	logged := captureLog(t)
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			st, err := runstore.Open(t.TempDir())
@@ -1401,6 +1402,9 @@ func TestSubmitStoreFailureDoesNotLeakPathsInHTTP500(t *testing.T) {
 			}
 			if strings.Contains(body, st.Root) || strings.Contains(body, st.RunsDir()) || strings.Contains(body, "/") {
 				t.Fatalf("HTTP 500 body leaked filesystem path: %s", body)
+			}
+			if lines := logged.take(); len(lines) != 1 || !strings.Contains(lines[0], "/api/v1/submissions") || !strings.Contains(lines[0], task) {
+				t.Fatalf("logged %q, want one line with the endpoint and the cause", lines)
 			}
 		})
 	}
