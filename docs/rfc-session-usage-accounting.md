@@ -49,7 +49,16 @@ A session belongs to a run through its recorded working directory or an explicit
 
 An inherited Codex total is either one written before the rollout's first turn, or the part of the first total that exceeds that request's own usage.
 
-Cost uses the existing price table, per request, at the model that served the request. Codex keeps its long-context rate, chosen from each request's input size.
+Cost uses the price table in `internal/runner/prices.go`, per request, at the model that served the request:
+
+- Models match by exact name, after removing a provider path and a reasoning-effort suffix. A model that is not in the table has no price; it never takes the price of a similar name. Neither does a route to a local runtime, such as `ollama/`.
+- Prices are standard list prices, each with its source page and the date it was checked. Fast, batch and regional rates are not applied.
+- OpenAI models above 272,000 prompt tokens and Claude Haiku 5.5 above 100,000 charge the whole request at a higher rate. Cached tokens count towards the size.
+- Claude Code logs separate 5-minute and 1-hour cache writes, and each has its own price. In the logs checked, the main session writes 1-hour entries and most subagents 5-minute ones.
+- Codex logs have a `cache_write_input_tokens` field, which is priced. It is 0 in all of the 1,494 rollouts checked, so any cache writes, which OpenAI bills at 1.25x input, are counted as ordinary input.
+- agy logs do not report cache writes. Google charges them as ordinary input until 2027-01-12.
+- Local runs never use the table, and a dollar total from the harness is ignored for them: harnesses compute it from cloud prices. Electricity or an explicit manual cost applies.
+- A harness that reports only run totals is priced at the lower tier. If the total could have reached the higher one, the cost is a minimum and is stored with `cost_coverage: "partial"`. Cache writes in such totals are counted as ordinary input.
 
 A total reported by Claude Code itself covers that session only; other sessions are still priced from the table.
 
@@ -67,7 +76,8 @@ Orchestration counters read the same files, so they now use the same root sessio
 - agy transcripts do not record a workspace. A second `agy` process started by the agent from a shell is not counted; a warning is printed when more than one conversation matches.
 - For Codex and Claude Code, any session started by hand in the private run workspace during the run is counted.
 - Requests that a harness does not log cannot be counted. Claude Code compaction calls, for example, are kept in a separate file and are not included.
-- Tokens of a model without a list price are in the token totals but not in the cost. The result is marked only by the stderr warning.
+- Tokens of a model without a list price are in the token totals but not in the cost. The cost of the other tokens is then stored with `cost_coverage: "partial"`, which v2.2 does not score, and a warning is printed.
+- A local server that is set only through `ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL` or a harness configuration file is not recognised as local for Claude Code and Codex. Such runs need `--local`.
 - A subagent still running when the run ends is counted up to a short grace period (30 seconds, or 15 for Claude Code).
 - The next three cases need a reused workspace or an unusual log. Each run gets a fresh workspace, and none of them affects an existing local run:
   - Two Codex runs in one workspace within 10 seconds can share the first run's last tokens and mix orchestration counters. A Codex session started more than a day before the run and resumed during it is not found.

@@ -97,7 +97,7 @@ func codexLog(home, id string) string {
 func TestCodexUsageCountsParentAndSubagentsOnce(t *testing.T) {
 	home, wd := usageHome(t)
 	rootMeta := codexMeta("root", "root", "", wd, time.Second)
-	writeLog(t, codexLog(home, "root"), rootMeta, codexTurn(2*time.Second, "gpt-6-x"),
+	writeLog(t, codexLog(home, "root"), rootMeta, codexTurn(2*time.Second, "gpt-6.2-sol"),
 		codexTokens(3*time.Second, 100, 0, 10, 100, 0, 10),
 		codexTokens(3*time.Second, 100, 0, 10, 100, 0, 10), // restated total
 		// A record larger than bufio.Scanner's old 4 MiB limit must not end the file.
@@ -109,20 +109,20 @@ func TestCodexUsageCountsParentAndSubagentsOnce(t *testing.T) {
 	writeLog(t, codexLog(home, "kid"), codexMeta("kid", "root", "root", wd, 10*time.Second), rootMeta,
 		`{"type":"response_item","payload":{"type":"function_call","name":"spawn_agent"}}`,
 		`{"type":"response_item","payload":{"type":"function_call","name":"spawn_agent"}}`,
-		codexTurn(11*time.Second, "gpt-6-x"),
+		codexTurn(11*time.Second, "gpt-6.2-sol"),
 		codexTokens(12*time.Second, 1000, 900, 5, 1000, 900, 5))
 	// Nested subagent working in another directory: linked by id, not by path.
 	writeLog(t, codexLog(home, "grandkid"), codexMeta("grandkid", "root", "kid", filepath.Join(home, "elsewhere"), 20*time.Second),
-		codexTurn(21*time.Second, "gpt-6-x"), codexTokens(22*time.Second, 10, 0, 1, 10, 0, 1))
+		codexTurn(21*time.Second, "gpt-6.2-sol"), codexTokens(22*time.Second, 10, 0, 1, 10, 0, 1))
 
 	// Not part of the run:
 	big := codexTokens(30*time.Second, 1e6, 0, 1e6, 1e6, 0, 1e6)
-	writeLog(t, codexLog(home, "other"), codexMeta("other", "other", "", filepath.Dir(wd), 5*time.Second), codexTurn(6*time.Second, "gpt-6-x"), `{"type":"response_item","payload":{"text":"`+wd+`"}}`, big)
-	writeLog(t, codexLog(home, "otherkid"), codexMeta("otherkid", "other", "other", wd, 5*time.Second), codexTurn(6*time.Second, "gpt-6-x"), big)
-	writeLog(t, codexLog(home, "judge"), codexMeta("judge", "judge", "", wd, 20*time.Minute+5*time.Second), codexTurn(20*time.Minute+5*time.Second, "gpt-6-x"),
+	writeLog(t, codexLog(home, "other"), codexMeta("other", "other", "", filepath.Dir(wd), 5*time.Second), codexTurn(6*time.Second, "gpt-6.2-sol"), `{"type":"response_item","payload":{"text":"`+wd+`"}}`, big)
+	writeLog(t, codexLog(home, "otherkid"), codexMeta("otherkid", "other", "other", wd, 5*time.Second), codexTurn(6*time.Second, "gpt-6.2-sol"), big)
+	writeLog(t, codexLog(home, "judge"), codexMeta("judge", "judge", "", wd, 20*time.Minute+5*time.Second), codexTurn(20*time.Minute+5*time.Second, "gpt-6.2-sol"),
 		codexTokens(20*time.Minute+10*time.Second, 1e6, 0, 1e6, 1e6, 0, 1e6))
 
-	got := parseCodexSessionUsage(wd, "gpt-6-x", usageStart, usageEnd)
+	got := parseCodexSessionUsage(wd, "gpt-6.2-sol", usageStart, usageEnd, false)
 	wantUsage(t, got, 150+100+10, 150+900, 30+5+1)
 	wantCost(t, got, (260*2.0+1050*0.10+36*10.0)/1e6)
 
@@ -135,7 +135,7 @@ func TestCodexRolloutLinks(t *testing.T) {
 	home, wd := usageHome(t)
 	elsewhere := filepath.Join(home, "elsewhere")
 	log := func(id, meta string, in int) {
-		writeLog(t, codexLog(home, id), meta, codexTurn(2*time.Second, "gpt-6-x"), codexTokens(3*time.Second, in, 0, 0, in, 0, 0))
+		writeLog(t, codexLog(home, id), meta, codexTurn(2*time.Second, "gpt-6.2-sol"), codexTokens(3*time.Second, in, 0, 0, in, 0, 0))
 	}
 	meta := func(ts, payload string) string {
 		return fmt.Sprintf(`{"timestamp":%q,"type":"session_meta","payload":{%s}}`, ts, payload)
@@ -149,11 +149,11 @@ func TestCodexRolloutLinks(t *testing.T) {
 	log("fork", meta(at(0), fmt.Sprintf(`"id":"fork","session_id":"fork","forked_from_id":"root","cwd":%q`, elsewhere)), 1e6)
 	log("judge", meta(at(20*time.Minute+5*time.Second), fmt.Sprintf(`"id":"judge","cwd":%q`, wd)), 1e6)
 
-	wantUsage(t, parseCodexSessionUsage(wd, "gpt-6-x", usageStart, usageEnd), 1111, 0, 0)
+	wantUsage(t, parseCodexSessionUsage(wd, "gpt-6.2-sol", usageStart, usageEnd, false), 1111, 0, 0)
 }
 
 func TestCodexUsageExcludesInheritedTotals(t *testing.T) {
-	turn := codexTurn(2*time.Second, "gpt-6-x")
+	turn := codexTurn(2*time.Second, "gpt-6.2-sol")
 	for name, log := range map[string][]string{
 		// A continued reviewer session restates its predecessor's total before its first turn.
 		"restated before first turn": {
@@ -166,14 +166,14 @@ func TestCodexUsageExcludesInheritedTotals(t *testing.T) {
 			turn, codexTokens(3*time.Second, 5100, 4060, 57, 100, 60, 7)},
 		// Resume appends to the same rollout, so earlier turns sit before the run window.
 		"resumed": {
-			codexTurn(-2*time.Hour, "gpt-6-x"), codexTokens(-2*time.Hour, 5000, 4000, 50, 5000, 4000, 50), turn,
+			codexTurn(-2*time.Hour, "gpt-6.2-sol"), codexTokens(-2*time.Hour, 5000, 4000, 50, 5000, 4000, 50), turn,
 			codexTokens(3*time.Second, 5100, 4060, 57, 100, 60, 7)},
 		"no turn markers": {codexTokens(3*time.Second, 100, 60, 7, 100, 60, 7)},
 	} {
 		t.Run(name, func(t *testing.T) {
 			home, wd := usageHome(t)
 			writeLog(t, codexLog(home, "root"), append([]string{codexMeta("root", "root", "", wd, 0)}, log...)...)
-			wantUsage(t, parseCodexSessionUsage(wd, "gpt-6-x", usageStart, usageEnd), 40, 60, 7)
+			wantUsage(t, parseCodexSessionUsage(wd, "gpt-6.2-sol", usageStart, usageEnd, false), 40, 60, 7)
 		})
 	}
 }
@@ -218,7 +218,7 @@ func TestClaudeUsageCountsEachResponseOnce(t *testing.T) {
 	writeLog(t, filepath.Join(proj, "s4.jsonl"), claudeMsg(20*time.Minute+5*time.Second, "j1", wd, opus, 1e6, 0, 0, 1e6),
 		fmt.Sprintf(`{"type":"assistant","timestamp":%q,"cwd":%q,"message":{"id":"j2","content":[{"type":"tool_use","id":"t9","name":"Agent"}]}}`, at(21*time.Minute), wd))
 
-	got := parseClaudeSessionUsage(wd, usageStart, usageEnd)
+	got := parseClaudeSessionUsage(wd, usageStart, usageEnd, false)
 	wantUsage(t, got, 110+1+20+30+2, 200, 50+5+7+3+2)
 	haikuUSD := 13*0.10 + 100*0.125 + 200*0.01 + 57*0.50
 	opusUSD := 50*4.0 + 10*20.0
@@ -246,7 +246,7 @@ func TestClaudeUsageCostAndDuplicates(t *testing.T) {
 	writeLog(t, filepath.Join(proj, "s2.jsonl"),
 		claudeMsg(3*time.Second, "m1", wd, opus, 500, 1000, 2000, 50),
 		claudeMsg(3*time.Second, "m1", wd, opus, 0, 0, 0, 50))
-	got := parseClaudeSessionUsage(link, usageStart, usageEnd)
+	got := parseClaudeSessionUsage(link, usageStart, usageEnd, false)
 	wantUsage(t, got, 10+1500, 2000, 1+50)
 	wantCost(t, got, 0.05+(500*4.0+1000*5.0+2000*0.20+50*20.0)/1e6)
 }
@@ -263,8 +263,8 @@ func TestUsageWarnsWhenNothingIsPriced(t *testing.T) {
 	}
 	defer f.Close()
 	os.Stderr = f
-	parseCodexSessionUsage(wd, "", usageStart, usageEnd)
-	parseClaudeSessionUsage(wd, usageStart, usageEnd)
+	parseCodexSessionUsage(wd, "", usageStart, usageEnd, false)
+	parseClaudeSessionUsage(wd, usageStart, usageEnd, false)
 	os.Stderr = stderr
 	raw, _ := os.ReadFile(f.Name())
 	if !strings.Contains(string(raw), "mystery-1") || !strings.Contains(string(raw), "mystery-2") {
@@ -279,7 +279,7 @@ func agyFirst(d time.Duration, source, content string) string {
 }
 
 func agyStep(d time.Duration, path string, in, cached, out int) string {
-	return fmt.Sprintf(`{"source":"MODEL","type":"PLANNER_RESPONSE","created_at":%q,"model":"gemini-4-x","input_tokens":%d,"cache_read_tokens":%d,"output_tokens":%d,"tool_calls":[{"name":"read_file","args":{"Path":"\"%s\""}}]}`,
+	return fmt.Sprintf(`{"source":"MODEL","type":"PLANNER_RESPONSE","created_at":%q,"model":"gemini-4-neon","input_tokens":%d,"cache_read_tokens":%d,"output_tokens":%d,"tool_calls":[{"name":"read_file","args":{"Path":"\"%s\""}}]}`,
 		at(d), in, cached, out, path)
 }
 
@@ -317,9 +317,9 @@ func TestAgyUsageFollowsSubagentLinks(t *testing.T) {
 	writeLog(t, log("inspector"), agyFirst(9*time.Second, "USER_EXPLICIT", "inspect"), huge)
 	writeLog(t, log("judge"), agyFirst(20*time.Minute+5*time.Second, "USER_EXPLICIT", "judge"), agyStep(20*time.Minute+6*time.Second, wd, 1e6, 0, 1e6))
 
-	got := parseAgySessionUsage(wd, "gemini-4-x", usageStart, usageEnd)
+	got := parseAgySessionUsage(wd, "gemini-4-neon", usageStart, usageEnd, false)
 	wantUsage(t, got, 100+50+7+1, 100+70, 10+20+3+1)
-	wantCost(t, got, (158*2.0+170*0.10+34*10.0)/1e6)
+	wantCost(t, got, (158*3.0+170*0.15+34*15.0)/1e6)
 }
 
 func TestJSONLScanner(t *testing.T) {
