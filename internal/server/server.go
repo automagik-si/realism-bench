@@ -274,7 +274,7 @@ func publicBundle(b *runstore.RunBundle) *runstore.RunBundle {
 // isRunVisible reports whether b may be exposed by read endpoints. When ValidRunsOnly is enabled
 // (the public `serve` mode), only evaluated passing runs are visible.
 func (s *Server) isRunVisible(b runstore.RunBundle) bool {
-	if !s.opts.ValidRunsOnly {
+	if !s.opts.ValidRunsOnly || isPublishedFailure(b.Meta) {
 		return true
 	}
 	return b.Eval != nil && b.Eval.Passed && !b.Eval.StarterUnmodified
@@ -1582,6 +1582,7 @@ type LeaderboardRow struct {
 	JudgeModels            []string `json:"judge_models,omitempty"`
 	JudgeStatus            string   `json:"judge_status,omitempty"`
 	JudgePanel             string   `json:"judge_panel,omitempty"`
+	*AttemptTally                   // v2.3 only
 	Provisional            bool     `json:"provisional"`
 	Eligible               bool     `json:"eligible"`
 	ExclusionReasons       []string `json:"exclusion_reasons,omitempty"`
@@ -1813,6 +1814,7 @@ type leaderboardRowV22 struct {
 	JudgeModels            []string             `json:"judge_models"`
 	JudgeStatus            string               `json:"judge_status"`
 	JudgePanel             string               `json:"judge_panel,omitempty"`
+	*AttemptTally                               // v2.3 only
 	Provisional            bool                 `json:"provisional"`
 	Eligible               bool                 `json:"eligible"`
 	ExclusionReasons       []string             `json:"exclusion_reasons"`
@@ -2083,6 +2085,7 @@ func (r LeaderboardRow) MarshalJSON() ([]byte, error) {
 		JudgeModels:            jm,
 		JudgeStatus:            r.JudgeStatus,
 		JudgePanel:             r.JudgePanel,
+		AttemptTally:           r.AttemptTally,
 		Provisional:            r.Provisional,
 		Eligible:               r.Eligible,
 		ExclusionReasons:       ex,
@@ -2224,7 +2227,7 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rawAllRuns, unmatchedCorrections, err := s.scoredRuns(r, scoring, taskFilter)
+	rawAllRuns, notes, err := s.scoredRuns(r, scoring, taskFilter)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error()) // names no path, see scoredRuns
 		return
@@ -3270,6 +3273,7 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 			r.ScoringVersion = scoringVersionV22 // relabelled with the requested version at the end
 			if scoring == scoringVersionV23 {
 				r.JudgePanel = currentSeason.Panel.ID
+				r.AttemptTally = notes.attempts[agg.key]
 			}
 			r.verifiedLocal = v2AllSelectedVerifiedLocal
 			r.HardwareGPU = selectedHardwareGPU
@@ -3383,7 +3387,7 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 		selectedRunIDs := make([]string, 0, len(activeScenes))
 		craftSourceSet := map[string]bool{}
 		judgeModelSet := map[string]bool{}
-		judgingPartial := false
+		judgingPartial, judgingError := false, false
 		rtSourceSet := map[string]bool{}
 		costBasisCounts := map[string]int{}
 		costSourceRawSet := map[string]bool{}
@@ -3561,6 +3565,7 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 					ss.JudgeValid = &judgeOK
 					ss.JudgePanel, ss.JudgeStatus = res.Judging.panel, res.Judging.status
 					judgingPartial = judgingPartial || res.Judging.status == "partial"
+					judgingError = judgingError || res.Judging.status == "error"
 
 					var missReasons []string
 					if res.MissingStartedAt {
@@ -4053,6 +4058,8 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 			switch {
 			case passedCount == 0:
 				r.JudgeStatus = "none"
+			case judgingError:
+				r.JudgeStatus = "error"
 			case v22JudgeValidPassed == 0 && !judgingPartial:
 				r.JudgeStatus = "pending"
 			case v22JudgeValidPassed < len(activeScenes):
@@ -4224,7 +4231,7 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 	}
 	for i := range rows {
 		if rows[i].ScoringVersion == scoringVersionV22 && !rows[i].IsReality {
-			rows[i].Provisional = crossJudgeHeterogeneous || exploratory || !rows[i].Eligible || rows[i].CostBasis == "provisional_proxy"
+			rows[i].Provisional = crossJudgeHeterogeneous || exploratory || !rows[i].Eligible || rows[i].CostBasis == "provisional_proxy" || rows[i].needsReview()
 			if crossJudgeHeterogeneous || exploratory {
 				rows[i].Competitive = false
 			}
@@ -4500,8 +4507,8 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 		if scoring == scoringVersionV23 {
 			respBody["season"] = currentSeason.ID
 			respBody["judge_panel"] = currentSeason.Panel.ID
-			if len(unmatchedCorrections) > 0 && taskFilter == "" {
-				respBody["corrections_unmatched"] = unmatchedCorrections
+			if len(notes.unmatched) > 0 && taskFilter == "" {
+				respBody["corrections_unmatched"] = notes.unmatched
 			}
 		}
 		respBody["provisional"] = boardProvisional
@@ -4527,7 +4534,11 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleRuns(w http.ResponseWriter, r *http.Request) {
 	taskFilter := strings.TrimSpace(r.URL.Query().Get("task"))
 	suiteFilter := strings.TrimSpace(r.URL.Query().Get("suite"))
-	runs, err := s.opts.Store.List(taskFilter)
+	list := s.opts.Store.List
+	if r.URL.Query().Get("failures") == "1" {
+		list = s.failureRecords
+	}
+	runs, err := list(taskFilter)
 	if err != nil {
 		code, msg := publicLoadError(r, err)
 		writeErr(w, code, msg)
@@ -4563,6 +4574,11 @@ func (s *Server) handleRunDetail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	b, err := s.loadRun(id)
+	if err != nil {
+		if failed, ok, ferr := s.loadFailure(id); ok || ferr != nil {
+			b, err = failed, ferr
+		}
+	}
 	if err != nil {
 		code, msg := publicLoadError(r, err)
 		writeErr(w, code, msg)
@@ -5620,6 +5636,10 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 	// (zero orphan run directories).
 	if !isPublishableModel(rawMeta, meta) {
 		writeErr(w, http.StatusUnprocessableEntity, "submission rejected: model must name a specific model, not a placeholder")
+		return
+	}
+	if meta.Failure != nil {
+		s.submitFailure(w, r, meta)
 		return
 	}
 	if query.Has("eval") || (r.MultipartForm != nil && len(r.MultipartForm.File["eval"]) > 0) {

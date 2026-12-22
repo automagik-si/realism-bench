@@ -82,7 +82,7 @@ The **expected judges** of a run are the seats whose family did not produce it. 
 
 **Where they come from.** The constants are measured on a fixed set of reference runs, made by models that no judge is related to: open-weight models, without Gemma. Every seat scores all of them. Until the full panel has been run, all corrections are 0 and v2.3 scores are drafts.
 
-**If an expected report is missing, the run has no valid judgement.** It is never averaged over the reports that happen to exist. As with a missing judge in v2.2, craft gets `j = 0`, `score_high` shows the ceiling, the row is `provisional` and it has no rank. `judge_status` is `partial` when some expected reports exist and `pending` when none do.
+**If an expected report is missing, the run has no valid judgement.** It is never averaged over the reports that happen to exist. As with a missing judge in v2.2, craft gets `j = 0`, `score_high` shows the ceiling, the row is `provisional` and it has no rank. `judge_status` is `partial` when some expected reports exist and `pending` when none do. It is `error`, on the run and on its leaderboard row, when the stored reports cannot be read, because the run may have been judged.
 
 All rows judged by the same panel are comparable, so different judges on different rows no longer make the whole board provisional.
 
@@ -148,10 +148,12 @@ A failure is published as a record: `failure` in the run metadata, with a `categ
 
 - **`infrastructure` has one test for every model, and it needs positive evidence:** a non-zero exit, and either a session log that shows no tokens from any model, or no session log and an exit within a few seconds. Missing tokens in `meta.json` are not proof, because some harnesses do not report them there. Anything else stays `unclassified` until a person decides.
 - The operator gives the category: `realism-bench submit <run> --failure <category> [--failure-reason <text>]`. The reason defaults to the evaluator's. A run that was never evaluated needs one.
-- The client sends no media. The server refuses media, judge reports and a passing evaluation on a failure record, and keeps only a path-free summary of the evaluation.
-- Failure records appear only in the v2.3 leaderboard, in `GET /api/v1/runs?failures=1` and on their own run page. Every other endpoint, including video, voting, arenas and blind clips, does not see them.
-- A row shows `attempts_passed` and `attempts` over all runs of that exact setup, plus `infrastructure_failures`.
-- **A failure must be submitted with its recipe,** so that its setup is the same as the row's. Without one it is shown, but it cannot pin a scene.
+- A failure record is metadata only. The client sends no evaluation, judge report or media, and the server refuses a record that has any. The reason is stored without local paths.
+- The server keeps failure records in their own folder, `<store>/failures`, apart from the runs.
+- Failure records appear only in the v2.3 leaderboard, in `GET /api/v1/runs?failures=1` and on their own run page. Every other endpoint, including video, voting, arenas and blind clips, reads only the runs folder, so it cannot see them. The same holds for v2.2 and for an older server on the same store.
+- A row shows `attempts_passed` and `attempts` over all runs of that exact setup, plus `infrastructure_failures` and `unclassified_failures`. `attempts` does not include infrastructure failures.
+- The rules also hold for a failed run in the operator's own store. It is `unclassified` until a correction record classifies it. A scene that has only failed there stays visible on the local board, with 0 points.
+- **A failure must be submitted with its recipe,** so that its setup is the same as the row's. Without one, the failure of a local model is shown, but it cannot pin a scene. A model behind an API has no recipe, so its setup is exact without one.
 
 ### 6.1 Which failures pin a scene
 
@@ -162,7 +164,7 @@ A failure is published as a record: `failure` in the run metadata, with a `categ
 
 Infrastructure failures never pin. An unclassified failure from the opening on does not pin yet, but it keeps its row provisional until someone classifies it. While `opens_at` is unset, no failure pins.
 
-**Which side of the opening a run is on.** `started_at` comes from the submitter, so the server prefers its own fact where one exists. It stamps `received_at` on every new submission:
+**Which side of the opening a run is on.** `started_at` comes from the submitter, so the server prefers its own fact where one exists. It stamps `received_at` on every failure record:
 
 1. Received before the opening: the run belongs before it, whatever `started_at` says.
 2. Received after the opening: `started_at` decides. This is the submitter's claim, so a failure that claims an earlier start is shown with both times.

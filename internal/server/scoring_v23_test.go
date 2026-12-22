@@ -187,7 +187,11 @@ func TestV22ResponsesUnchanged(t *testing.T) {
 	withEvidence := seedV23Store(t)
 	seedPanelReports(t, withEvidence)
 	writeCorrections(t, withEvidence, usageCorrection)
-	check("store with panel reports and corrections", withEvidence)
+	server.OpenSeasonAt(t, v23Stamp.Add(-2*time.Hour))
+	for _, category := range []string{"model_failure", "leftover_files", "infrastructure", "unclassified"} {
+		mustPostFailure(t, withEvidence, failedMeta(t, withEvidence, v23OpenAI, "r-wet-lot", category))
+	}
+	check("store with panel reports, corrections and failure records", withEvidence)
 }
 
 func panelReport(judge string, score float64, blind bool) runstore.JudgeReport {
@@ -331,6 +335,67 @@ func TestV23WithoutPanelReportsIsPending(t *testing.T) {
 	_, rows := v23BoardOf(t, seedV23Store(t))
 	if r := rows[v23Neutral]; r.JudgeStatus != "pending" || r.Eligible || r.Rank > 0 {
 		t.Fatalf("judge.json alone must not judge a v2.3 row: %+v", r)
+	}
+}
+
+// A run whose reports cannot be read was perhaps judged, so neither page may call it pending.
+func TestV23UnreadablePanelReportsAreAnErrorState(t *testing.T) {
+	id := v23RunID(v23Neutral, "r-wet-lot")
+	v22Page := "/api/v1/runs/" + id + "?scoring=v2.2&vote_cutoff=2026-02-01T00:00:00Z"
+	for name, breakFile := range map[string]func(file string) error{
+		"corrupt":    func(file string) error { return os.WriteFile(file, []byte("[{"), 0o644) },
+		"unreadable": func(file string) error { return errors.Join(os.Remove(file), os.Mkdir(file, 0o755)) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			st := seedV23Store(t)
+			seedPanelReports(t, st)
+			_, before := v23BoardOf(t, st)
+			_, v22Before := v23Get(t, st, false, v22Page)
+			b, err := st.Load(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := breakFile(filepath.Join(b.Dir, "judges.json")); err != nil {
+				t.Fatal(err)
+			}
+
+			_, rows := v23BoardOf(t, st)
+			row := rows[v23Neutral]
+			if row.JudgeStatus != "error" || row.Eligible || !row.Provisional || row.Rank > 0 {
+				t.Errorf("row: %+v", row)
+			}
+			for _, sc := range row.SceneScores {
+				want := "complete"
+				if sc.ID == "r-wet-lot" {
+					want = "error"
+				}
+				if sc.JudgeStatus != want {
+					t.Errorf("scene %s has judge status %q, want %q", sc.ID, sc.JudgeStatus, want)
+				}
+			}
+			for _, model := range []string{v23OpenAI, v23Google, v23Claude} {
+				if got, want := rows[model], before[model]; got.Score != want.Score || got.JudgeStatus != want.JudgeStatus || got.Eligible != want.Eligible {
+					t.Errorf("%s changed: %+v, was %+v", model, got, want)
+				}
+			}
+
+			code, body := v23Get(t, st, false, "/api/v1/runs/"+id+"?scoring=v2.3")
+			var page struct {
+				Score struct {
+					JudgeStatus string `json:"judge_status"`
+					JudgeValid  bool   `json:"judge_valid"`
+				} `json:"score"`
+			}
+			if err := json.Unmarshal(body, &page); err != nil {
+				t.Fatal(err)
+			}
+			if code != http.StatusOK || page.Score.JudgeStatus != "error" || page.Score.JudgeValid || strings.Contains(string(body), st.Root) {
+				t.Errorf("run page = %d: %+v", code, page)
+			}
+			if _, body := v23Get(t, st, false, v22Page); !bytes.Equal(body, v22Before) {
+				t.Errorf("v2.2 run page changed: %s", body)
+			}
+		})
 	}
 }
 

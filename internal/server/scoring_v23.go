@@ -170,7 +170,7 @@ type judgeVerdict struct {
 	valid   bool
 	score   float64 // 0..100
 	models  []string
-	status  string // v2.3: complete | partial | pending
+	status  string // v2.3: complete | partial | pending | error (the reports cannot be read)
 	panel   string
 	reports []panelReport
 }
@@ -217,6 +217,8 @@ func (p judgePanel) judge(b *runstore.RunBundle) judgeVerdict {
 		v.reports = append(v.reports, rep)
 	}
 	switch {
+	case b.JudgesErr != nil:
+		v.status = "error"
 	case len(v.models) == 0:
 	case len(expected) > 0:
 		v.status = "partial"

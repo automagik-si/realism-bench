@@ -38,10 +38,13 @@ type SubmitResult struct {
 // server: it must have a passing evaluation (eval.passed == true) and a concrete non-placeholder
 // model identifier (after canonicalizing any attached recipe model).
 func ValidatePublishable(b runstore.RunBundle) error {
-	if b.Eval == nil || !b.Eval.Passed {
+	if b.Meta.Failure != nil {
+		if b.Eval != nil && b.Eval.Passed && !b.Eval.StarterUnmodified {
+			return fmt.Errorf("cannot publish this run as a failure: it passed its evaluation")
+		}
+	} else if b.Eval == nil || !b.Eval.Passed {
 		return fmt.Errorf("cannot publish failed or unevaluated run; only valid passing runs (eval.passed=true) may be published")
-	}
-	if b.Eval.StarterUnmodified {
+	} else if b.Eval.StarterUnmodified {
 		return fmt.Errorf("cannot publish run with unmodified starter scene (starter_unmodified=true)")
 	}
 	sanitized := runstore.SanitizeMetaForPublic(b.Meta)
@@ -65,6 +68,9 @@ func Submit(cloudURL, token string, bundle runstore.RunBundle) (SubmitResult, er
 	}
 	if err := ValidatePublishable(bundle); err != nil {
 		return SubmitResult{}, err
+	}
+	if bundle.Meta.Failure != nil {
+		bundle.Eval, bundle.Judge = nil, nil // a failure record is metadata only
 	}
 	if err := validateBundleMediaPaths(bundle.Eval); err != nil {
 		return SubmitResult{}, err

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -31,6 +32,8 @@ type correction struct {
 	Reason string              `json:"reason"`
 	Usage  *runstore.UsageInfo `json:"usage,omitempty"`  // replaces the stored block
 	Energy string              `json:"energy,omitempty"` // "not_measured" withdraws the reading
+	// Failure is the category of a failed run.
+	Failure string `json:"failure,omitempty"`
 }
 
 func (c correction) validate() error {
@@ -40,8 +43,11 @@ func (c correction) validate() error {
 	if _, err := time.Parse(time.DateOnly, c.Date); err != nil {
 		return errors.New("date must look like 2026-01-31")
 	}
-	if c.Usage == nil && c.Energy == "" {
+	if c.Usage == nil && c.Energy == "" && c.Failure == "" {
 		return errors.New("nothing to correct")
+	}
+	if c.Failure != "" && !runstore.ValidFailureCategory(c.Failure) {
+		return fmt.Errorf("unknown failure category %q", c.Failure)
 	}
 	if c.Energy != "" && c.Energy != energyNotMeasured {
 		return fmt.Errorf("energy can only be %q", energyNotMeasured)
@@ -92,33 +98,46 @@ func loadCorrections(r *http.Request, st *runstore.Store) ([]correction, error) 
 	return out, lines.Err()
 }
 
-// scoredRuns lists the runs as version scores them. unmatched names the runs of correction
-// records that the list does not hold. Its errors are fit to publish.
-func (s *Server) scoredRuns(r *http.Request, version, taskFilter string) (runs []runstore.RunBundle, unmatched []string, err error) {
-	runs, err = s.opts.Store.List(taskFilter)
+// scoringNotes is what v2.3 reports beside the runs. It is empty for v2.2.
+type scoringNotes struct {
+	unmatched []string                 // runs of correction records that fit no run
+	attempts  map[string]*AttemptTally // by v22ConfigKey
+}
+
+// scoredRuns lists the runs as version scores them. Its errors are fit to publish.
+func (s *Server) scoredRuns(r *http.Request, version, taskFilter string) ([]runstore.RunBundle, scoringNotes, error) {
+	var notes scoringNotes
+	runs, err := s.opts.Store.List(taskFilter)
+	var failures []runstore.RunBundle
+	if err == nil && version == scoringVersionV23 {
+		failures, err = s.failureRecords(taskFilter)
+	}
 	if err != nil {
 		_, msg := publicLoadError(r, err)
-		return nil, nil, errors.New(msg)
+		return nil, notes, errors.New(msg)
 	}
 	if version != scoringVersionV23 {
-		return runs, nil, nil
+		return runs, notes, nil
 	}
 	corrections, err := loadCorrections(r, s.opts.Store)
 	if err != nil {
-		return nil, nil, err
+		return nil, notes, err
 	}
-	known := map[string]bool{}
+	runs = append(runs, failures...)
+	known, passing := map[string]bool{}, map[string]bool{}
 	for i := range runs {
-		known[runs[i].Meta.ID], known[runstore.PublicRunID(runs[i].Meta)] = true, true
+		id, public := runs[i].Meta.ID, runstore.PublicRunID(runs[i].Meta)
+		known[id], known[public] = true, true
+		passing[id], passing[public] = hasPassed(runs[i]), hasPassed(runs[i])
 		correctRun(&runs[i], corrections)
 	}
 	for _, c := range corrections {
-		if !known[c.RunID] {
-			known[c.RunID] = true
-			unmatched = append(unmatched, c.RunID)
+		if (!known[c.RunID] || (c.Failure != "" && passing[c.RunID])) && !slices.Contains(notes.unmatched, c.RunID) {
+			notes.unmatched = append(notes.unmatched, c.RunID)
 		}
 	}
-	return runs, unmatched, nil
+	runs, notes.attempts = settleFailures(runs)
+	return runs, notes, nil
 }
 
 // correctRun applies the correction records of a Suite 2.0 run, the later line winning, and then
@@ -128,7 +147,7 @@ func correctRun(b *runstore.RunBundle, corrections []correction) []correction {
 	if effectiveSuiteVersion(b.Meta.SuiteVersion) != tasks.SuiteVersionV2 {
 		return nil
 	}
-	var usage, energy *correction
+	var usage, energy, failure *correction
 	for i := range corrections {
 		c := &corrections[i]
 		if c.RunID != b.Meta.ID && c.RunID != runstore.PublicRunID(b.Meta) {
@@ -140,6 +159,9 @@ func correctRun(b *runstore.RunBundle, corrections []correction) []correction {
 		if c.Energy != "" {
 			energy = c
 		}
+		if c.Failure != "" && !hasPassed(*b) {
+			failure = c
+		}
 	}
 	var applied []correction
 	if usage != nil {
@@ -150,6 +172,17 @@ func correctRun(b *runstore.RunBundle, corrections []correction) []correction {
 	}
 	if energy != nil && energy != usage {
 		applied = append(applied, *energy)
+	}
+	if failure != nil {
+		f := runstore.FailureInfo{Reason: failure.Reason}
+		if b.Meta.Failure != nil {
+			f = *b.Meta.Failure
+		}
+		f.Category = failure.Failure
+		b.Meta.Failure = &f
+		if failure != usage && failure != energy {
+			applied = append(applied, *failure)
+		}
 	}
 	if e := b.Meta.Energy; e != nil && (energy != nil || !isInferenceSensor(e.Source, b.Meta.Recipe)) {
 		rejectEnergy(&b.Meta)
