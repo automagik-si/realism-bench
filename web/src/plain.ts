@@ -173,6 +173,9 @@ function plainDate(day = ""): string {
 /** True before and after Season 1 opens. From then on a first attempt that fails costs its scene. */
 export const FAILURES_AND_SCORES = "Failures from before Season 1 do not change any score. Later ones can.";
 
+/** Also true before the season opens, when nothing is held back. */
+const UNDECIDED = "Once Season 1 is open, such a failure can keep the model out of the ranking until somebody decides.";
+
 const FAILURES: Record<string, string> = {
   model_failure: "The scene broke a rule or did not work.",
   leftover_files: "Only files that the agent left behind failed the check.",
@@ -187,7 +190,7 @@ export function failureFacts({ meta, score }: RunBundle, { category, reason }: F
     : category === "infrastructure" ? "No."
     : score?.scoring_version === "v2.2" ? `No, scoring v2.2 does not count attempts. ${FAILURES_AND_SCORES}`
     : counts === null ? "Yes, as an attempt. The list of scores could not be loaded, so we do not know whether it also costs points."
-    : `Only as an attempt, not in the score. ${FAILURES_AND_SCORES}`;
+    : `Only as an attempt, not in the score. ${FAILURES_AND_SCORES}${category === "unclassified" ? ` ${UNDECIDED}` : ""}`;
   return [
     ["Reported reason", reason || "Not recorded"],
     ["Kind of failure", FAILURES[category] ?? "Not recorded"],
@@ -213,6 +216,7 @@ function failureNote({ category, reason }: Failure, counts?: boolean | null): st
     FAILURES[category],
     counts === true && "It counts as 0 for this scene.",
     counts === false && (category === "infrastructure" ? "It does not count." : "It has no score, and it does not change the score of the model."),
+    category === "unclassified" && counts !== true && UNDECIDED,
   ].filter(Boolean).join(" ");
 }
 

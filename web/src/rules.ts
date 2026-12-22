@@ -29,7 +29,7 @@ export function pointsPerStep(max: number, full: number, none: number, step: num
 /** What each part of a score needs for all of its points, and what earns none. */
 export const EARNING: Record<string, { full: string; none: string; between?: string }> = {
   craft: { full: "100 of 100 from the judging", none: "0 of 100" },
-  gate: { full: "Every check passed", none: "One check failed. The whole scene then scores zero" },
+  gate: { full: "Every check passed", none: "One check failed. The whole scene then gets no points" },
   efficiency: {
     full: "$0.0001 or less for a scene, for the API or the electricity",
     none: "$10 or more, or a cost without a reliable source",

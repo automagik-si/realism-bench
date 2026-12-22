@@ -97,7 +97,7 @@ test("the page of a published failure says what failed and why, and shows no fil
   const now = page();
   assert.match(now, /Failed attempt: Wet parking lot by GPT-6\.3 Astra, high effort\. There is no film and no score\./);
   assert.match(now, /Reported reason &lt;b&gt;the page stayed black&lt;\/b&gt; Kind of failure Nobody has decided yet why it failed\./);
-  assert.match(now, /Does it count\? Only as an attempt, not in the score\. Failures from before Season 1 do not change any score\. Later ones can\. Started 18 December 2026 Published 22 December 2026/);
+  assert.match(now, /Does it count\? Only as an attempt, not in the score\. Failures from before Season 1 do not change any score\. Later ones can\. Once Season 1 is open, such a failure can keep the model out of the ranking until somebody decides\. Started 18 December 2026 Published 22 December 2026/);
   assert.doesNotMatch(now, /10,000|\$|tokens|Helpers|How it was|Judg|undefined|NaN|\b0\b/);
   assert.match(page({}, { scoring_version: "v2.2", failure_category: undefined }), /Does it count\? No, scoring v2\.2 does not count attempts\. Failures from before Season 1/);
 
@@ -165,6 +165,7 @@ test("a corrected failure is explained by its new kind, in every direction", () 
     for (const corrected of Object.keys(kinds)) {
       const page = text(Run.RunView, { run: failedRun(stored, { corrected }), counts: false });
       for (const [kind, words] of Object.entries(kinds)) assert.equal(words.test(page), kind === corrected, `${stored} to ${corrected}: ${kind}`);
+      assert.equal(/can keep the model out of the ranking until somebody decides/.test(page), corrected === "unclassified", `${stored} to ${corrected}`);
       assert.equal(/It does not count\./.test(page), corrected === "infrastructure", `${stored} to ${corrected}`);
       if (stored !== corrected) assert.match(page, /Corrected on 21 December 2026: the kind of failure\. Reason: seen in the logs/);
     }
@@ -180,7 +181,7 @@ test("a failure shows 0 points only where the server's list counts it", () => {
   const run = failedRun("model_failure");
   assert.equal(failureCounts(run.meta.id, list(run.meta.id)), true);
   assert.equal(failureCounts(run.meta.id, list("other")), false);
-  assert.equal(failureCounts(run.meta.id, null), null);
+  for (const broken of [null, undefined, {}, { rows: null }]) assert.equal(failureCounts(run.meta.id, broken), null, "an answer without a list says nothing");
 
   const page = (counts) => text(Run.RunView, { run, counts });
   assert.match(page(true), /Score 0 of 10,000 .*It counts as 0 for this scene\./);
@@ -204,6 +205,22 @@ test("the chart does not call a failed attempt a film", async () => {
   assert.match(failed, /See the failed attempt/);
   assert.doesNotMatch(failed, /film|No picture/);
   assert.match(chart({ passed: false, evaluated: false, screenshot_url: undefined }), /See the attempt/);
+});
+
+test("the large picture view links to a failed attempt as an attempt", async () => {
+  const { Screen } = await vite.ssrLoadModule("/src/components/Screen.tsx");
+  const { SCENES } = await vite.ssrLoadModule("/src/scenes.ts");
+  const base = row("gpt-6.3-astra");
+  const moment = { scene: SCENES[0], stop: 0 };
+  const screen = (more) => {
+    const scene_scores = base.scene_scores.map((s) => (s.id === SCENES[0].id ? { ...s, run_id: "r-wet-lot/x", completed: true, evaluated: true, ...more } : s));
+    return text(Screen, { rows: [{ ...base, scene_scores }], index: 0, moment, shown: moment, cutoff: "", onMoment() {}, onIndex() {}, onClose() {} });
+  };
+  assert.match(screen({ passed: true }), /Watch the film/);
+  const failed = screen({ passed: false, screenshot_url: undefined });
+  assert.match(failed, /Failed the checks/);
+  assert.match(failed, /See the failed attempt/);
+  assert.doesNotMatch(failed, /Watch the film|No picture/);
 });
 
 test("a v2.3 row shows mixed models, corrections and unreadable reports", () => {
