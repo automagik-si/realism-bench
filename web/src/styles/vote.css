@@ -30,7 +30,9 @@
 .maker strong { font-weight: 600; }
 .maker span { color: var(--room-muted); }
 
-.vote-foot { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: end; gap: 12px 32px; min-height: 104px; }
+/* Where the films need more room than the window has, the answers stay at its bottom edge. At the
+   end of the page they stand in their own place and cover nothing. */
+.vote-foot { position: sticky; bottom: 0; z-index: 1; margin: 0 calc(-1 * var(--gutter)) -20px; padding: 0 var(--gutter) 20px; background: var(--room); display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: end; gap: 12px 32px; min-height: 104px; }
 .vote-transport { display: flex; align-items: center; gap: 14px; min-height: 58px; }
 .answers { display: grid; gap: 8px; }
 .answers.three { grid-template-columns: repeat(3, minmax(0, 1fr)); }
@@ -66,6 +68,11 @@
 
 @media (max-width: 899px) {
   .vote-head { grid-template-columns: minmax(0, 1fr); }
+  .vote-foot { position: static; }
+  /* Only the answers stay, not the play button: a tap on a film does the same. */
+  .vote-films.two ~ .vote-foot { display: contents; }
+  .vote-films.two ~ .vote-foot > .vote-bar { position: sticky; bottom: 0; z-index: 1; margin: 0 calc(-1 * var(--gutter)) -20px; padding: 10px var(--gutter) calc(14px + env(safe-area-inset-bottom)); border-top: 1px solid var(--room-line); background: var(--room); }
+  .vote-films.two :is(input, a, button) { scroll-margin-bottom: 140px; }
   .vote-foot { grid-template-columns: minmax(0, 1fr); align-items: start; align-content: start; }
   .vote-transport { min-height: 44px; }
   .answers.five { grid-template-columns: minmax(0, 1fr); gap: 6px; }

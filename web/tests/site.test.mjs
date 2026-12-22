@@ -5,7 +5,7 @@ import { DOT_RADIUS, overlaps, placeLabels } from "../src/chart.ts";
 import { orderRows } from "../src/order.ts";
 import { EARNING, RULES } from "../src/rules.ts";
 import { angleOf, frameAt, SCENES } from "../src/scenes.ts";
-import { costKind, criterionName, criterionText, judgeScore, missingPicture, plainCost, plainTime, programText, rankText, scoreParts, standingText, withoutReferences } from "../src/plain.ts";
+import { costKind, criterionName, criterionText, judgedByOthers, judgeScore, missingPicture, plainCost, plainTime, programText, rankText, scoreParts, standingText, withoutReferences } from "../src/plain.ts";
 import { costTooLow, energyTooLow, runCostTooLow, winnerTooLow } from "../src/power.ts";
 
 test("the scenes on the site match the task files", () => {
@@ -184,4 +184,14 @@ test("a cost is marked too low only where the run's own data shows the wrong chi
   assert.equal(costKind("partial", true), "some scenes missing, too low");
   assert.equal(costKind("electricity", true), "electricity, too low");
   assert.equal(costKind("electricity"), "electricity only");
+});
+
+test("the site says that judges scored only other companies' models only when the list shows it", () => {
+  const row = (provider, ...judge_models) => ({ provider, judge_models });
+  assert.equal(judgedByOthers([row("Alibaba", "claude-sonnet-5-5", "gemini-4-neon-medium"), row("OpenAI", "gemini-4-neon-medium"), { is_reality: true }]), true);
+  assert.equal(judgedByOthers([row("Google", "gpt-6.3-astra"), row("OpenAI", "openai/gpt-6.3-astra")]), false, "the same company");
+  assert.equal(judgedByOthers([row("Google", "some-new-judge")]), false, "a judge nobody knows here");
+  assert.equal(judgedByOthers([row("", "gpt-6.3-astra")]), false, "a model without a company");
+  assert.equal(judgedByOthers([row("Google")]), false, "not judged");
+  assert.equal(judgedByOthers([]), false);
 });

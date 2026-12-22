@@ -126,25 +126,31 @@ test("a panel's criteria stand once, with the score of every judge that counts",
 });
 
 test("How it works says only what is true for the version that is served", () => {
-  const panelOnly = /own company|fixed panel|not told who made|Failed attempts are published/;
+  const panelOnly = /also never scores a model|fixed panel|not told who made|Failed attempts are published/;
   const singleOnly = /One judge for each scene|not hidden from it|You do not see the failures/;
   const { judge_panel, season, ...board } = v23.leaderboard;
   const v22 = { ...board, scoring_version: "v2.2", judge_models: ["gemini-4-neon-medium", "gpt-6.3-astra"], provisional: true, verified_reality_votes: 0 };
-  v22.rows = v22.rows.map((r, i) => (i ? r : { ...r, is_local: true, has_energy: true }));
+  v22.rows = v22.rows.map((r) => ({ ...r, is_reality: false, provider: "Alibaba", judge_models: ["gpt-6.3-astra"], scene_scores: r.scene_scores.map((s) => ({ ...s, cost_basis: "electricity" })) }));
+  const none = new Set();
 
-  const now = text(About.AboutView, { data: v22 });
+  const now = text(About.AboutView, { data: v22, wrong: new Set([v22.rows[0].scene_scores[0].run_id]) });
   assert.match(now, singleOnly);
   assert.doesNotMatch(now, panelOnly);
   assert.match(now, /In this list the judges are Gemini 4 Neon Medium and GPT-6\.3 Astra/);
-  assert.match(now, /power was read from the wrong chip/);
+  assert.match(now, /too low: 1 in this list\. The power was read from the wrong chip/);
+  assert.match(now, /In this list, no judge scored a model from its own company either/);
+  // Both sentences come from the data. They go away with it, whatever the version.
+  const other = { ...v22, rows: v22.rows.map((r, i) => (i ? r : { ...r, provider: "OpenAI" })) };
+  assert.doesNotMatch(text(About.AboutView, { data: other, wrong: none }), /no judge scored|wrong chip/);
+  assert.match(text(About.AboutView, { data: { ...v22, scoring_version: "v2.3" }, wrong: new Set([v22.rows[0].scene_scores[0].run_id]) }), /wrong chip/);
   assert.match(now, /There are none yet, so today the picture score comes only from AI/);
 
-  const later = text(About.AboutView, { data: v23.leaderboard });
-  assert.match(later, /a judge also never scores a model from its own company/);
+  const later = text(About.AboutView, { data: v23.leaderboard, wrong: none });
+  assert.match(later, /A judge also never scores a model from its own company/);
   assert.match(later, /fixed panel\. It is made up of/);
   assert.doesNotMatch(later, singleOnly);
 
-  const offline = text(About.AboutView, { data: null });
+  const offline = text(About.AboutView, { data: null, wrong: none });
   assert.doesNotMatch(offline, panelOnly);
   assert.doesNotMatch(offline, singleOnly);
   for (const page of [now, later, offline]) {

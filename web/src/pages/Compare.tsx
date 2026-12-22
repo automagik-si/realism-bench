@@ -124,7 +124,7 @@ export function Compare() {
           <VoteProblem ballot={ballot} next={<button type="button" className="button quiet" onClick={() => next()}>Show other films</button>} />
         ) : (
           <fieldset className="answers three" disabled={!open || phase === "saving"}>
-            <legend>{phase === "saving" ? "Saving your answer" : open ? "Your answer" : phase === "loading" ? "Loading two films" : "Watch film A for three seconds to answer"}</legend>
+            <legend>{phase === "saving" ? "Saving your answer" : open ? "Your answer" : phase === "loading" ? "Loading two films" : "Watch both films for three seconds to answer"}</legend>
             <button type="button" className="answer" onClick={() => choose("A")}><b>A is better</b><kbd>A</kbd></button>
             <button type="button" className="answer" onClick={() => choose("tie")}><b>About the same</b><kbd>T</kbd></button>
             <button type="button" className="answer" onClick={() => choose("B")}><b>B is better</b><kbd>B</kbd></button>

@@ -332,3 +332,18 @@ export function programText(harness?: string, version?: string): string {
   if (!version) return harness ?? "";
   return !harness || version.startsWith(harness) ? version : `${harness} ${version}`;
 }
+
+const COMPANIES: [RegExp, string][] = [[/^gpt-/, "openai"], [/^claude-/, "anthropic"], [/^(gemini|gemma)-/, "google"], [/^qwen/, "alibaba"]];
+
+/**
+ * True when the served list itself shows that no judge scored a model from its own company. A judge
+ * or a company that is not known here makes it false, so the site never claims it by mistake.
+ */
+export function judgedByOthers(rows: Pick<LeaderboardRow, "is_reality" | "provider" | "judge_models">[]): boolean {
+  const models = rows.filter((r) => !r.is_reality);
+  return models.length > 0 && models.every((r) => {
+    const maker = r.provider?.trim().toLowerCase();
+    const judges = (r.judge_models ?? []).map((j) => COMPANIES.find(([name]) => name.test(j.split("/").pop()!.toLowerCase()))?.[1]);
+    return Boolean(maker) && judges.length > 0 && judges.every((company) => company && company !== maker);
+  });
+}

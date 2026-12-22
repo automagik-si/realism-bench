@@ -21,7 +21,7 @@ interface Props {
   tools?: ReactNode;
   /** Names what is put to the vote. Empty while the next one is loading. */
   round: string;
-  /** One film, or two that play together. Watching the first one opens the voting. */
+  /** One film, or two that play together. Voting opens when every one has been watched. */
   films: VotingFilm[];
   /** Offered when a film does not load. */
   onSkip: () => void;
@@ -48,15 +48,15 @@ export function VotingRoom({ title, note, tools, round, films, onSkip, onKey, st
   const started = useRef(new Set<number>());
   const [calm] = useState(wantsCalm);
   const [playing, setPlaying] = useState(false);
-  const [watched, setWatched] = useState(false);
+  const [watched, setWatched] = useState<number[]>([]);
   const [broken, setBroken] = useState<number[]>([]);
   const [tries, setTries] = useState<Record<number, number>>({});
-  const open = watched && broken.length === 0;
+  const open = films.every((f, i) => f.src && watched.includes(i)) && broken.length === 0;
 
   const mounted = useRef(false);
   useEffect(() => {
     started.current.clear();
-    setWatched(false);
+    setWatched([]);
     setPlaying(false);
     setBroken([]);
     setTries({});
@@ -85,6 +85,8 @@ export function VotingRoom({ title, note, tools, round, films, onSkip, onKey, st
     if (videos.current.some((v) => v?.paused)) play();
     else each((v) => v.pause());
   }, [each, play]);
+
+  const fail = (i: number) => setBroken((b) => (b.includes(i) ? b : [...b, i]));
 
   /** The film that loaded first goes back to where the other one starts, so that they run together. */
   function together(i: number) {
@@ -162,9 +164,10 @@ export function VotingRoom({ title, note, tools, round, films, onSkip, onKey, st
                 onPause={() => setPlaying(false)}
                 onPlaying={() => together(i)}
                 onTimeUpdate={(e) => {
-                  if (i === 0 && !watched && watchedEnough(e.currentTarget.currentTime, e.currentTarget.duration)) setWatched(true);
+                  if (!watched.includes(i) && watchedEnough(e.currentTarget.currentTime, e.currentTarget.duration)) setWatched((w) => (w.includes(i) ? w : [...w, i]));
                 }}
-                onError={() => setBroken((b) => (b.includes(i) ? b : [...b, i]))}
+                onError={() => fail(i)}
+                onStuck={() => fail(i)}
               />
             )}
             {film.under && <figcaption>{film.under}</figcaption>}
@@ -181,17 +184,41 @@ export function VotingRoom({ title, note, tools, round, films, onSkip, onKey, st
           </button>
           <button type="button" className="linklike" onClick={() => play(0)}>Play from the start</button>
         </div>
-        {children(open)}
+        <div className="vote-bar">{children(open)}</div>
       </div>
       <p className="sr" aria-live="polite">{status || (open ? "You can answer now." : "")}</p>
     </div>
   );
 }
 
-type FilmProps = VideoHTMLAttributes<HTMLVideoElement> & { src: string; label: string; hold: (v: HTMLVideoElement | null) => void };
+type FilmProps = VideoHTMLAttributes<HTMLVideoElement> & { src: string; label: string; hold: (v: HTMLVideoElement | null) => void; onStuck: () => void };
 
-function Film({ src, label, hold, ...events }: FilmProps) {
+/** So long may a film that should play receive nothing at all. */
+const STUCK_MS = 15_000;
+
+function Film({ src, label, hold, onStuck, ...events }: FilmProps) {
   const video = useRef<HTMLVideoElement>(null);
+  const stuck = useRef(onStuck);
+  stuck.current = onStuck;
+  // A connection that hangs raises no error in the browser, so the film would wait for ever.
+  useEffect(() => {
+    const v = video.current;
+    if (!v) return;
+    let last = Date.now();
+    const alive = () => (last = Date.now());
+    const signs = ["progress", "loadedmetadata", "timeupdate", "play"];
+    signs.forEach((s) => v.addEventListener(s, alive));
+    const timer = window.setInterval(() => {
+      // A film that waits to start by itself still counts as paused.
+      const wanted = !v.paused || v.autoplay;
+      if (!wanted || document.hidden || v.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA) alive();
+      else if (Date.now() - last > STUCK_MS) stuck.current();
+    }, 1000);
+    return () => {
+      window.clearInterval(timer);
+      signs.forEach((s) => v.removeEventListener(s, alive));
+    };
+  }, []);
   useEffect(() => {
     const v = video.current;
     if (!v) return;

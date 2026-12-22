@@ -4,7 +4,8 @@ import { NO_FILTERS, useBoard } from "../board";
 import { Frame } from "../components/Frame";
 import { Facts } from "../components/Parts";
 import { Link, runLink } from "../nav";
-import { isSuite2Scoring, judgeNames, modelName, points, scoreParts } from "../plain.ts";
+import { isSuite2Scoring, judgedByOthers, judgeNames, modelName, points, scoreParts } from "../plain.ts";
+import { costTooLow, useWrongChipRuns, WRONG_CHIP } from "../power.ts";
 import { EARNING, RULES } from "../rules.ts";
 import { angleOf, ANGLES, CHECKS, SCENES, sceneOf } from "../scenes.ts";
 import type { LeaderboardResponse } from "../types";
@@ -14,11 +15,11 @@ const ANGLE_SCENE = SCENES[0];
 
 export function About() {
   const { data } = useBoard(NO_FILTERS);
-  return <AboutView data={data} />;
+  return <AboutView data={data} wrong={useWrongChipRuns(data)} />;
 }
 
 /** Without data, for example while it loads, the page says only what is true for every version. */
-export function AboutView({ data }: { data: LeaderboardResponse | null }) {
+export function AboutView({ data, wrong }: { data: LeaderboardResponse | null; wrong: ReadonlySet<string> }) {
   const [flat, setFlat] = useState(false); // no pictures from other angles
   const version = data?.scoring_version ?? "";
   const panel = isSuite2Scoring(version) && version !== "v2.2"; // from v2.3 on
@@ -26,6 +27,7 @@ export function AboutView({ data }: { data: LeaderboardResponse | null }) {
   const example = data?.rows.find((r) => !r.is_reality && SCENES.every((s) => sceneOf(r, s.id)?.screenshot_url));
   const angled = example && sceneOf(example, ANGLE_SCENE.id)?.screenshot_url;
   const parts = scoreParts({}, version || "v2.2");
+  const low = data?.rows.filter((r) => costTooLow(r, wrong)).length ?? 0;
   const total = parts.reduce((sum, p) => sum + p.max, 0);
   const judges = panel ? "AI judges score" : "an AI judge scores";
 
@@ -117,7 +119,10 @@ export function AboutView({ data }: { data: LeaderboardResponse | null }) {
             then gives the picture 0 to 100. That is an opinion, not a measurement.
           </p>
           <ul className="points-list">
-            <li><strong>No model judges itself.</strong> {panel && "From this version on, a judge also never scores a model from its own company."}</li>
+            <li>
+              <strong>No model judges itself.</strong> {panel && "A judge also never scores a model from its own company."}
+              {single && data && judgedByOthers(data.rows) && "In this list, no judge scored a model from its own company either."}
+            </li>
             {single && (
               <>
                 <li>
@@ -157,10 +162,9 @@ export function AboutView({ data }: { data: LeaderboardResponse | null }) {
             {single && <li><strong>You do not see the failures.</strong> Only attempts that passed the checks are published, so the list does not show how often a model failed.</li>}
             {panel && <li><strong>Failures count on trust.</strong> Failed attempts are published too, but we cannot know of one that somebody leaves out.</li>}
             <li><strong>Local models look cheap.</strong> Their cost is only the electricity, at ${RULES.electricityUSDPerKWh.toFixed(2)} per kilowatt hour, without the price of the computer.</li>
-            {single && data?.rows.some((r) => r.is_local && r.has_energy) && (
+            {low > 0 && (
               <li>
-                <strong>Many local costs are too low.</strong> For most local models, the power was read from the wrong chip and not from the graphics card
-                that did the work. Their real cost is higher, so they have too many points for cost. New runs no longer make this mistake.
+                <strong>Some local costs are too low: {low} in this list.</strong> {WRONG_CHIP} They are marked wherever the site shows them.
               </li>
             )}
             <li><strong>One model can be listed several times.</strong> The same open model can run with other software, or in a smaller and less exact form. That changes the result, so each setup has its own row.</li>
@@ -180,7 +184,7 @@ export function AboutView({ data }: { data: LeaderboardResponse | null }) {
               ["Film", `1920 by 1080, H.264 (CRF ${RULES.filmQuality}, BT.709), recorded frame by frame, so that a slow computer does not spoil it`],
               ["Smooth playback", `Measured separately, live. No stutter means at least ${RULES.realTimeFPS} frames a second, 95% of frames within ${RULES.realTimeSlowMs} ms and at most ${RULES.stalls} pause over ${RULES.stallMs} ms in each measured part`],
               ["Tokens and helpers", "Read from the log files of the agent program, or from the local model server. Helpers earn no points"],
-              ["Energy", "Read from the graphics cards named in the setup, from a meter that the operator connects, or entered by hand. Older runs could read the wrong chip"],
+              ["Energy", "Read from the graphics cards named in the setup, from a meter that the operator connects, or entered by hand"],
               ["Suite", "2.0. Results of suite 1.0 are archived and not on this site"],
               ["Scoring", version],
               [
