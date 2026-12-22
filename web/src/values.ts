@@ -55,7 +55,7 @@ export function runFailure({ meta, score, eval: ev }: RunBundle): Failure | null
  * its list tells: there, a scene names the attempt that counts. null: the list could not be read.
  */
 export function failureCounts(id: string, list: Pick<LeaderboardResponse, "rows"> | null): boolean | null {
-  return list && list.rows.some((r) => r.scene_scores?.some((s) => s.run_id === id));
+  return Array.isArray(list?.rows) ? list.rows.some((r) => r.scene_scores?.some((s) => s.run_id === id)) : null;
 }
 
 /* Cost */

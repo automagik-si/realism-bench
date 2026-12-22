@@ -71,7 +71,7 @@ export function AboutView({ data, wrong }: { data: LeaderboardResponse | null; w
       <div className="page about-body">
         <section aria-labelledby="checks">
           <h2 id="checks">First, the program must pass every check</h2>
-          <p className="lead">The checks run by themselves, without a judge. If one of them fails, the scene scores zero.</p>
+          <p className="lead">The checks run by themselves, without a judge. Only a scene that passes all of them gets points.</p>
           <ul className="checks">{CHECKS.map(([key, label]) => <li key={key}>{label}</li>)}</ul>
         </section>
       </div>
