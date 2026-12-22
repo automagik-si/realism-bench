@@ -1283,6 +1283,24 @@ func testRunnerConfig(t *testing.T, wsURL, corpusPath, corpusSHA string) RunnerC
 	}
 }
 
+// runGate calls Run and logs why the gate did not pass. A suite that fails, or a protocol that
+// stops before a later suite starts, is otherwise visible only as a missing result.
+func runGate(t *testing.T, ctx context.Context, cfg RunnerConfig) (*Receipt, []byte, error) {
+	t.Helper()
+	var progress strings.Builder
+	cfg.Log = &progress
+	receipt, signed, err := Run(ctx, cfg)
+	s := receipt.Suites
+	t.Logf("voice gate run: err=%v live_execution=%v failures: G-V1=%q G-V2=%q G-V3=%q G-V4=%q", err, receipt.LiveExecution,
+		s.GV1.Failures, s.GV2.Failures, s.GV3.Failures, s.GV4.Failures)
+	t.Cleanup(func() {
+		if t.Failed() {
+			t.Logf("voice gate progress:\n%s", progress.String())
+		}
+	})
+	return receipt, signed, err
+}
+
 func getCorpusForTest(t *testing.T) (path, sha string, isPinned bool) {
 	t.Helper()
 	const pinnedPath = "/var/tmp/eugenia-gv1-ptbr-spoken-corpus.jsonl"
@@ -1306,7 +1324,7 @@ func TestRunnerFullProtocolPassPathWith20x6Matrix(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 
-	receipt, signed, err := Run(ctx, cfg)
+	receipt, signed, err := runGate(t, ctx, cfg)
 	if isPinned {
 		if err != nil {
 			t.Fatalf("Run failed unexpectedly on pinned corpus: %v (receipt=%+v)", err, receipt)
@@ -1357,7 +1375,7 @@ func TestRunnerGV2PassesWithRealisticBurstyLeadingSilenceTTS(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 
-	receipt, signed, _ := Run(ctx, cfg)
+	receipt, signed, _ := runGate(t, ctx, cfg)
 	if !receipt.Suites.GV2.Passed ||
 		receipt.Suites.GV2.EchoOnlyFalseTriggers != 0 ||
 		!receipt.Suites.GV2.PositiveMicSpeechVerified ||
@@ -1465,7 +1483,7 @@ func TestRunnerGV2Allow19Of20MeasuredMissAndFail18Of20(t *testing.T) {
 		defer srv.Close()
 		wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/v1/live"
 		cfg := testRunnerConfig(t, wsURL, corpusPath, sha)
-		receipt, _, err := Run(context.Background(), cfg)
+		receipt, _, err := runGate(t, context.Background(), cfg)
 		if isPinned && err != nil {
 			t.Fatalf("19/20 measured cell should pass, got err=%v gv2=%+v", err, receipt.Suites.GV2)
 		}
@@ -1484,7 +1502,7 @@ func TestRunnerGV2Allow19Of20MeasuredMissAndFail18Of20(t *testing.T) {
 		defer srv.Close()
 		wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/v1/live"
 		cfg := testRunnerConfig(t, wsURL, corpusPath, sha)
-		receipt, _, err := Run(context.Background(), cfg)
+		receipt, _, err := runGate(t, context.Background(), cfg)
 		if err == nil || receipt.OverallPass || receipt.Suites.GV2.Passed {
 			t.Fatalf("expected G-V2 FAIL with 18/20 cell, got err=%v pass=%v gv2=%+v", err, receipt.OverallPass, receipt.Suites.GV2)
 		}
@@ -1501,7 +1519,7 @@ func TestRunnerGV2Allow19Of20MeasuredMissAndFail18Of20(t *testing.T) {
 		wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/v1/live"
 		cfg := testRunnerConfig(t, wsURL, corpusPath, sha)
 		cfg.WebEchoModule = testWebEchoModuleWithUndetectedMisses(t, 1)
-		receipt, signed, err := Run(context.Background(), cfg)
+		receipt, signed, err := runGate(t, context.Background(), cfg)
 		if isPinned && err != nil {
 			t.Fatalf("19/20 undetected valid trial cell should pass, got err=%v gv2=%+v", err, receipt.Suites.GV2)
 		}
@@ -1527,7 +1545,7 @@ func TestRunnerGV2Allow19Of20MeasuredMissAndFail18Of20(t *testing.T) {
 		wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/v1/live"
 		cfg := testRunnerConfig(t, wsURL, corpusPath, sha)
 		cfg.WebEchoModule = testWebEchoModuleWithUndetectedMisses(t, 2)
-		receipt, _, err := Run(context.Background(), cfg)
+		receipt, _, err := runGate(t, context.Background(), cfg)
 		if err == nil || receipt.OverallPass || receipt.Suites.GV2.Passed {
 			t.Fatalf("expected G-V2 FAIL with 18/20 undetected cell, got err=%v pass=%v gv2=%+v", err, receipt.OverallPass, receipt.Suites.GV2)
 		}
@@ -1544,7 +1562,7 @@ func TestRunnerGV2Allow19Of20MeasuredMissAndFail18Of20(t *testing.T) {
 		wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/v1/live"
 		cfg := testRunnerConfig(t, wsURL, corpusPath, sha)
 		cfg.WebEchoModule = testWebEchoModuleWithUndetectedMisses(t, 1)
-		receipt, _, err := Run(context.Background(), cfg)
+		receipt, _, err := runGate(t, context.Background(), cfg)
 		if err == nil || receipt.OverallPass || receipt.Suites.GV2.Passed {
 			t.Fatalf("expected G-V2 FAIL when integrity fault occurs alongside undetected miss, got err=%v pass=%v gv2=%+v", err, receipt.OverallPass, receipt.Suites.GV2)
 		}
@@ -1573,7 +1591,7 @@ func TestRunnerAdversarialBypassesAllFailClosed(t *testing.T) {
 		defer srv.Close()
 		wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/v1/live"
 		cfg := testRunnerConfig(t, wsURL, synthPath, synthSHA)
-		receipt, signed, err := Run(context.Background(), cfg)
+		receipt, signed, err := runGate(t, context.Background(), cfg)
 		if err == nil || receipt.OverallPass || receipt.Suites.GV1.CorpusSHA256Verified {
 			t.Fatalf("expected unpinned corpus to block overall_pass, got err=%v overall=%v verified=%v",
 				err, receipt.OverallPass, receipt.Suites.GV1.CorpusSHA256Verified)
@@ -1586,7 +1604,7 @@ func TestRunnerAdversarialBypassesAllFailClosed(t *testing.T) {
 	t.Run("unreachable_ws_redacts_raw_dial_address", func(t *testing.T) {
 		cfg := testRunnerConfig(t, "ws://127.0.0.1:1/v1/live", synthPath, synthSHA)
 		cfg.TurnTimeout = 2 * time.Second
-		receipt, signed, err := Run(context.Background(), cfg)
+		receipt, signed, err := runGate(t, context.Background(), cfg)
 		if err == nil || receipt.OverallPass || receipt.LiveExecution {
 			t.Fatalf("expected fail-closed on unreachable ws, got err=%v pass=%v live=%v", err, receipt.OverallPass, receipt.LiveExecution)
 		}
@@ -1603,7 +1621,7 @@ func TestRunnerAdversarialBypassesAllFailClosed(t *testing.T) {
 		defer srv.Close()
 		wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/v1/live"
 		cfg := testRunnerConfig(t, wsURL, synthPath, synthSHA)
-		receipt, signed, err := Run(context.Background(), cfg)
+		receipt, signed, err := runGate(t, context.Background(), cfg)
 		if err == nil || receipt.OverallPass || receipt.LiveExecution {
 			t.Fatalf("expected fail-closed on audio_unconfigured, got err=%v pass=%v live=%v", err, receipt.OverallPass, receipt.LiveExecution)
 		}
@@ -1622,14 +1640,14 @@ func TestRunnerAdversarialBypassesAllFailClosed(t *testing.T) {
 		cfg := testRunnerConfig(t, wsURL, synthPath, synthSHA)
 		cfg.EchoControlTrials = 1
 		cfg.BargeInTrialsCell = 1
-		receipt, _, err := Run(context.Background(), cfg)
+		receipt, _, err := runGate(t, context.Background(), cfg)
 		if err == nil || receipt.OverallPass || receipt.Suites.GV2.Passed {
 			t.Fatalf("expected reduced trials rejected, got err=%v overall=%v gv2=%+v", err, receipt.OverallPass, receipt.Suites.GV2)
 		}
 
 		// Even with DebugNonPassing=true, overall_pass and GV2.Passed MUST stay false!
 		cfg.DebugNonPassing = true
-		receipt2, _, err2 := Run(context.Background(), cfg)
+		receipt2, _, err2 := runGate(t, context.Background(), cfg)
 		if err2 == nil || receipt2.OverallPass || receipt2.Suites.GV2.Passed {
 			t.Fatalf("expected debug mode to block overall_pass and GV2.Passed, got err=%v overall=%v gv2=%+v", err2, receipt2.OverallPass, receipt2.Suites.GV2)
 		}
@@ -1856,7 +1874,7 @@ func TestRunnerAdversarialBypassesAllFailClosed(t *testing.T) {
 		writeTestWAV24k(t, filepath.Join(dir, "en", "01.wav"), base)
 		cfg := testRunnerConfig(t, "ws"+strings.TrimPrefix(srv.URL, "http")+"/v1/live", synthPath, synthSHA)
 		cfg.NearEndClipsDir = dir
-		r, _, err := Run(context.Background(), cfg)
+		r, _, err := runGate(t, context.Background(), cfg)
 		expectSuiteFail("G-V2")(t, r, nil, err)
 	})
 
@@ -1871,7 +1889,7 @@ func TestRunnerAdversarialBypassesAllFailClosed(t *testing.T) {
 		}
 		cfg := testRunnerConfig(t, "ws"+strings.TrimPrefix(srv.URL, "http")+"/v1/live", corpusPath, sha)
 		cfg.EnumerationClip = enumDir
-		r, _, err := Run(context.Background(), cfg)
+		r, _, err := runGate(t, context.Background(), cfg)
 		if !r.Suites.GV4.Passed || r.Suites.GV4.MidListPrematureInterruptions != 0 || !r.Suites.GV4.MultiPauseEnumerationVerified || (isPinned && (err != nil || !r.OverallPass)) {
 			t.Fatalf("expected G-V4 enumeration clip dir to pass, err=%v gv4=%+v", err, r.Suites.GV4)
 		}
@@ -1895,7 +1913,7 @@ func TestRunnerAdversarialBypassesAllFailClosed(t *testing.T) {
 		writeTestWAV24k(t, contPath, SynthesizeSpeechLikePCM(8801, "pt-BR", 700, SampleRateHz))
 		cfgBad := testRunnerConfig(t, wsURL, corpusPath, sha)
 		cfgBad.EnumerationClip = contPath
-		rBad, _, errBad := Run(context.Background(), cfgBad)
+		rBad, _, errBad := runGate(t, context.Background(), cfgBad)
 		expectSuiteFail("G-V4")(t, rBad, nil, errBad)
 
 		// Single prerecorded WAV with 4 distinct voiced segments separated by 3 silence gaps >= 600ms MUST pass!
@@ -1911,7 +1929,7 @@ func TestRunnerAdversarialBypassesAllFailClosed(t *testing.T) {
 		writeTestWAV24k(t, pausedPath, pausedPCM)
 		cfgGood := testRunnerConfig(t, wsURL, corpusPath, sha)
 		cfgGood.EnumerationClip = pausedPath
-		rGood, _, errGood := Run(context.Background(), cfgGood)
+		rGood, _, errGood := runGate(t, context.Background(), cfgGood)
 		if !rGood.Suites.GV4.Passed || rGood.Suites.GV4.MidListPrematureInterruptions != 0 || !rGood.Suites.GV4.MultiPauseEnumerationVerified || (isPinned && (errGood != nil || !rGood.OverallPass)) {
 			t.Fatalf("expected 4-segment paused WAV to pass G-V4, err=%v gv4=%+v", errGood, rGood.Suites.GV4)
 		}
@@ -1931,7 +1949,7 @@ func TestRunnerAdversarialBypassesAllFailClosed(t *testing.T) {
 		}
 		cfgFiveSeg := testRunnerConfig(t, "ws"+strings.TrimPrefix(srv.URL, "http")+"/v1/live", synthPath, synthSHA)
 		cfgFiveSeg.EnumerationClip = fiveSegDir
-		rFiveSeg, _, errFiveSeg := Run(context.Background(), cfgFiveSeg)
+		rFiveSeg, _, errFiveSeg := runGate(t, context.Background(), cfgFiveSeg)
 		expectSuiteFail("G-V4")(t, rFiveSeg, nil, errFiveSeg)
 	})
 
@@ -1945,7 +1963,7 @@ func TestRunnerAdversarialBypassesAllFailClosed(t *testing.T) {
 		}
 		cfgWeather := testRunnerConfig(t, "ws"+strings.TrimPrefix(srvWeather.URL, "http")+"/v1/live", synthPath, synthSHA)
 		cfgWeather.EnumerationClip = goodDir
-		rWeather, _, errWeather := Run(context.Background(), cfgWeather)
+		rWeather, _, errWeather := runGate(t, context.Background(), cfgWeather)
 		expectSuiteFail("G-V4")(t, rWeather, nil, errWeather)
 	})
 
@@ -1959,7 +1977,7 @@ func TestRunnerAdversarialBypassesAllFailClosed(t *testing.T) {
 		}
 		cfgWeather := testRunnerConfig(t, "ws"+strings.TrimPrefix(srvWeather.URL, "http")+"/v1/live", synthPath, synthSHA)
 		cfgWeather.EnumerationClip = goodDir
-		rWeather, _, errWeather := Run(context.Background(), cfgWeather)
+		rWeather, _, errWeather := runGate(t, context.Background(), cfgWeather)
 		expectSuiteFail("G-V4")(t, rWeather, nil, errWeather)
 	})
 
@@ -1969,7 +1987,7 @@ func TestRunnerAdversarialBypassesAllFailClosed(t *testing.T) {
 		srv := startTestStudioV2Server(t, protocolTestFaults{multiCueFirstQuietThenStrong: true})
 		defer srv.Close()
 		cfg := testRunnerConfig(t, "ws"+strings.TrimPrefix(srv.URL, "http")+"/v1/live", corpusPath, sha)
-		r, _, err := Run(context.Background(), cfg)
+		r, _, err := runGate(t, context.Background(), cfg)
 		if !r.Suites.GV2.Passed || (isPinned && (err != nil || !r.OverallPass)) {
 			t.Fatalf("expected multi-cue quiet-first strong-second G-V2 to pass, err=%v gv2=%+v", err, r.Suites.GV2)
 		}
@@ -1982,7 +2000,7 @@ func TestRunnerAdversarialBypassesAllFailClosed(t *testing.T) {
 		wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/v1/live"
 		cfg := testRunnerConfig(t, wsURL, synthPath, synthSHA)
 		cfg.NearEndClipsDir, cfg.WebEchoModule = "", ""
-		r, _, err := Run(context.Background(), cfg)
+		r, _, err := runGate(t, context.Background(), cfg)
 		expectSuiteFail("G-V2")(t, r, nil, err)
 	})
 
@@ -1992,7 +2010,7 @@ func TestRunnerAdversarialBypassesAllFailClosed(t *testing.T) {
 		srv := startTestStudioV2Server(t, protocolTestFaults{delegatedGV1Turn: true, raiiTruncAfterBargeIn: true})
 		defer srv.Close()
 		cfg := testRunnerConfig(t, "ws"+strings.TrimPrefix(srv.URL, "http")+"/v1/live", corpusPath, sha)
-		r, _, err := Run(context.Background(), cfg)
+		r, _, err := runGate(t, context.Background(), cfg)
 		gv1Passed := r.Suites.GV1.Passed
 		if !isPinned {
 			// G-V1 always refuses a corpus other than the pinned one. That must be its only complaint:
@@ -2015,7 +2033,7 @@ func TestRunnerAdversarialBypassesAllFailClosed(t *testing.T) {
 		}
 		for _, flt := range []protocolTestFaults{{gv1ExtraPostWaitSentence: true}, {gv1WaitEllipsisTwoSentences: true}, {gv1WaitNBSPTwoSentences: true}} {
 			srv := startTestStudioV2Server(t, flt)
-			receipt, _, err := Run(context.Background(), testRunnerConfig(t, "ws"+strings.TrimPrefix(srv.URL, "http")+"/v1/live", corpusPath, sha))
+			receipt, _, err := runGate(t, context.Background(), testRunnerConfig(t, "ws"+strings.TrimPrefix(srv.URL, "http")+"/v1/live", corpusPath, sha))
 			srv.Close()
 			expectSuiteFail("G-V1")(t, receipt, nil, err)
 		}
@@ -2061,7 +2079,7 @@ func TestRunnerAdversarialBypassesAllFailClosed(t *testing.T) {
 			defer srv.Close()
 			wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/v1/live"
 			cfg := testRunnerConfig(t, wsURL, synthPath, synthSHA)
-			receipt, signed, err := Run(context.Background(), cfg)
+			receipt, signed, err := runGate(t, context.Background(), cfg)
 			tc.check(t, receipt, signed, err)
 			if len(signed) > 0 {
 				if vErr := VerifyReceipt(signed); vErr != nil {
