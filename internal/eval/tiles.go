@@ -9,11 +9,11 @@ import (
 )
 
 type TileDiffStats struct {
-	MaxTileMAE  float64 // max RGB MAE across all 40x40 tiles (0..255)
-	P99TileMAE  float64 // 99th-percentile tile MAE (0..255)
-	MeanMAE     float64 // global mean RGB MAE (0..255)
-	DiffFrac2   float64 // fraction of tiles with MAE > 2/255
-	TotalTiles  int
+	MaxTileMAE float64 // max RGB MAE across all 40x40 tiles (0..255)
+	P99TileMAE float64 // 99th-percentile tile MAE (0..255)
+	MeanMAE    float64 // global mean RGB MAE (0..255)
+	DiffFrac2  float64 // fraction of tiles with MAE > 2/255
+	TotalTiles int
 }
 
 func decodePNGImage(raw []byte) (image.Image, error) {

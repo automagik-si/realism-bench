@@ -46,7 +46,7 @@ const (
 var (
 	cgnatPrefix             = netip.MustParsePrefix("100.64.0.0/10")
 	unresolvedEnvVarPattern = regexp.MustCompile(`\$(?:(\w+)|\{([^}]+)\})`)
-	whatwgIDNAProfile = idna.New(
+	whatwgIDNAProfile       = idna.New(
 		idna.MapForLookup(),
 		idna.Transitional(false),
 		idna.StrictDomainName(false),
@@ -67,14 +67,14 @@ type TelemetryOpts struct {
 	WorkerModel       string
 	VerifierModel     string
 	WorkDir           string
-	QwenRuntimeDir  string
-	QwenRuntimeDirs []string
-	IsLocalOverride bool
-	ManualCostUSD   float64
-	PowerCmd        string
-	ManualWatts     float64
-	KWhRateUSD      float64
-	VLLMMetricsURL  string
+	QwenRuntimeDir    string
+	QwenRuntimeDirs   []string
+	IsLocalOverride   bool
+	ManualCostUSD     float64
+	PowerCmd          string
+	ManualWatts       float64
+	KWhRateUSD        float64
+	VLLMMetricsURL    string
 }
 
 // EnergyMonitor samples GPU/SoC power draw in the background during an agent run

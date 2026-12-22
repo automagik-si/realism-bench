@@ -61,26 +61,26 @@ type EnergyInfo struct {
 // OrchestrationInfo records parallel execution, subagent delegation, and modular architecture
 // telemetry observed during a run (key metric for Realism-Bench Suite v2.0).
 type OrchestrationInfo struct {
-	SuiteID              string  `json:"suite_id,omitempty"`
-	SuiteConcurrency     int     `json:"suite_concurrency,omitempty"`
-	SuiteWallSeconds     float64 `json:"suite_wall_s,omitempty"`
-	SubagentsSpawned     int     `json:"subagents_spawned,omitempty"`
-	MaxParallelSubagents int     `json:"max_parallel_subagents,omitempty"`
-	ParallelToolBatches  int     `json:"parallel_tool_batches,omitempty"`
-	ToolCallsTotal       int     `json:"tool_calls_total,omitempty"`
-	ModularFilesCreated  int     `json:"modular_files_created,omitempty"`
-	EffectiveTokPerSec   float64 `json:"effective_tok_per_s,omitempty"`
+	SuiteID                 string  `json:"suite_id,omitempty"`
+	SuiteConcurrency        int     `json:"suite_concurrency,omitempty"`
+	SuiteWallSeconds        float64 `json:"suite_wall_s,omitempty"`
+	SubagentsSpawned        int     `json:"subagents_spawned,omitempty"`
+	MaxParallelSubagents    int     `json:"max_parallel_subagents,omitempty"`
+	ParallelToolBatches     int     `json:"parallel_tool_batches,omitempty"`
+	ToolCallsTotal          int     `json:"tool_calls_total,omitempty"`
+	ModularFilesCreated     int     `json:"modular_files_created,omitempty"`
+	EffectiveTokPerSec      float64 `json:"effective_tok_per_s,omitempty"`
 	OrchestratorModel       string  `json:"orchestrator_model,omitempty"`
 	OrchestratorModelSource string  `json:"orchestrator_model_source,omitempty"`
 	WorkerModel             string  `json:"worker_model,omitempty"`
-	VerifierModel        string  `json:"verifier_model,omitempty"`
-	SubagentsSucceeded   int     `json:"subagents_succeeded,omitempty"`
-	SubagentsFailed      int     `json:"subagents_failed,omitempty"`
-	WorkerHandoffs       int     `json:"worker_handoffs,omitempty"`
-	Escalations          int     `json:"escalations,omitempty"`
-	VerifierRounds       int     `json:"verifier_rounds,omitempty"`
-	VerifierRescues      int     `json:"verifier_rescues,omitempty"`
-	Source               string  `json:"source,omitempty"` // "omp" | "claude" | "codex" | "agy" | "alex" | "qwen" | "workspace"
+	VerifierModel           string  `json:"verifier_model,omitempty"`
+	SubagentsSucceeded      int     `json:"subagents_succeeded,omitempty"`
+	SubagentsFailed         int     `json:"subagents_failed,omitempty"`
+	WorkerHandoffs          int     `json:"worker_handoffs,omitempty"`
+	Escalations             int     `json:"escalations,omitempty"`
+	VerifierRounds          int     `json:"verifier_rounds,omitempty"`
+	VerifierRescues         int     `json:"verifier_rescues,omitempty"`
+	Source                  string  `json:"source,omitempty"` // "omp" | "claude" | "codex" | "agy" | "alex" | "qwen" | "workspace"
 }
 
 // RecipeInfo records the exact reproducible inference stack (engine, quant, KV cache,
@@ -834,9 +834,9 @@ type BriefItemResult struct {
 }
 
 type TemporalSpike struct {
-	Frame    int     `json:"frame"`
-	TimeS    float64 `json:"time_s"`
-	TileMAE  float64 `json:"tile_mae"`
+	Frame   int     `json:"frame"`
+	TimeS   float64 `json:"time_s"`
+	TileMAE float64 `json:"tile_mae"`
 }
 
 type EvalReport struct {

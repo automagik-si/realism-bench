@@ -1376,22 +1376,22 @@ func TestFix47StarterGateNewlyAddedSceneFiles(t *testing.T) {
 			t.Fatalf("CopyStarter: %v", err)
 		}
 		extraFiles := map[string]string{
-			"PROMPT.md":                   "prompt\n",
-			"rail.json":                   `{"scene":"r-rain-window"}`,
-			"package-lock.json":           `{"lockfileVersion":3}`,
-			"node_modules/foo/index.js":   "export const x = 1;\n",
-			"dist/bundle.js":              "console.log('dist');\n",
-			".git/HEAD":                   "ref: refs/heads/main\n",
-			".qwen/tmp.json":              `{"ok":true}`,
-			".claude/settings.json":       `{"ok":true}`,
-			".env":                        "KEY=val\n",
-			".env.local":                  "KEY=local\n",
-			".DS_Store":                   "os-meta",
-			"src/.DS_Store":               "nested-os-meta",
-			"src/Thumbs.db":               "win-meta",
-			"CLAUDE.md":                   "# claude\n",
-			"AGENTS.md":                   "# agents\n",
-			"lmark.json":                  `{"serve":"node inactive.mjs"}`,
+			"PROMPT.md":                 "prompt\n",
+			"rail.json":                 `{"scene":"r-rain-window"}`,
+			"package-lock.json":         `{"lockfileVersion":3}`,
+			"node_modules/foo/index.js": "export const x = 1;\n",
+			"dist/bundle.js":            "console.log('dist');\n",
+			".git/HEAD":                 "ref: refs/heads/main\n",
+			".qwen/tmp.json":            `{"ok":true}`,
+			".claude/settings.json":     `{"ok":true}`,
+			".env":                      "KEY=val\n",
+			".env.local":                "KEY=local\n",
+			".DS_Store":                 "os-meta",
+			"src/.DS_Store":             "nested-os-meta",
+			"src/Thumbs.db":             "win-meta",
+			"CLAUDE.md":                 "# claude\n",
+			"AGENTS.md":                 "# agents\n",
+			"lmark.json":                `{"serve":"node inactive.mjs"}`,
 		}
 		for rel, content := range extraFiles {
 			p := filepath.Join(dir, filepath.FromSlash(rel))
@@ -1486,24 +1486,24 @@ func TestFix47StarterGateNewlyAddedSceneFiles(t *testing.T) {
 		// Excluded generated Node/V8 profiling, coverage & diagnostic outputs must keep untouched starter unmodified.
 		validV8Log := "v8-version,12,4,254,21,-node.56,0\nv8-platform,linux,linux\ntick,0x1,100,0,0x0,0\n"
 		excludedFiles := map[string]string{
-			"CPU.20261207.153012.12345.0.001.cpuprofile":           "{}\n",
-			"Heap.20261207.153012.12345.0.001.heapprofile":         "{}\n",
-			"Heap.20261207.153012.12345.0.001.heapsnapshot":        "{}\n",
-			"profiles/CPU.20261207.153012.12345.0.002.CPUPROFILE":  "{}\n",
+			"CPU.20261207.153012.12345.0.001.cpuprofile":             "{}\n",
+			"Heap.20261207.153012.12345.0.001.heapprofile":           "{}\n",
+			"Heap.20261207.153012.12345.0.001.heapsnapshot":          "{}\n",
+			"profiles/CPU.20261207.153012.12345.0.002.CPUPROFILE":    "{}\n",
 			"profiles/Heap.20261207.153012.12345.0.002.HeapSnapshot": "{}\n",
-			"coverage/coverage-12345-1765123456789-0.json":         "{}\n",
-			"coverage-99-1765123456789-1.json":                     "{}\n",
-			"isolate-0x555-1234-v8.log":                            validV8Log,
-			"diag/isolate-0x555-1234-v8.log":                       validV8Log,
-			"node_trace.1.log":                                     `{"traceEvents":[]}` + "\n",
-			"diag/node_trace.42.log":                               `{"traceEvents":[]}` + "\n",
-			"report.20261207.153012.12345.0.001.json":              "{}\n",
-			"reports/report.20261207.153012.12345.0.001.json":      "{}\n",
-			"npm-debug.log":                                        "{}\n",
-			"npm-debug.log.1":                                      "{}\n",
-			"yarn-debug.log":                                       "{}\n",
-			"yarn-error.log":                                       "{}\n",
-			"pnpm-debug.log":                                       "{}\n",
+			"coverage/coverage-12345-1765123456789-0.json":           "{}\n",
+			"coverage-99-1765123456789-1.json":                       "{}\n",
+			"isolate-0x555-1234-v8.log":                              validV8Log,
+			"diag/isolate-0x555-1234-v8.log":                         validV8Log,
+			"node_trace.1.log":                                       `{"traceEvents":[]}` + "\n",
+			"diag/node_trace.42.log":                                 `{"traceEvents":[]}` + "\n",
+			"report.20261207.153012.12345.0.001.json":                "{}\n",
+			"reports/report.20261207.153012.12345.0.001.json":        "{}\n",
+			"npm-debug.log":   "{}\n",
+			"npm-debug.log.1": "{}\n",
+			"yarn-debug.log":  "{}\n",
+			"yarn-error.log":  "{}\n",
+			"pnpm-debug.log":  "{}\n",
 		}
 		dir := t.TempDir()
 		if err := task.CopyStarter(dir); err != nil {
@@ -1689,11 +1689,11 @@ func TestFix51StarterDiagnosticJSONSchemaDetection(t *testing.T) {
 	}
 
 	validSchemas := map[string]string{
-		"qwen-profile.json":         `{"nodes":[{"id":1,"callFrame":{"functionName":"(root)","scriptId":"0","url":"","lineNumber":-1,"columnNumber":-1}}],"startTime":1000,"endTime":2000,"samples":[1],"timeDeltas":[100]}`,
-		"profiles/heap.json":        `{"head":{"callFrame":{"functionName":"(root)","scriptId":"0","url":""},"selfSize":0,"id":1,"children":[]},"samples":[]}`,
-		"timeline.json":             `{"traceEvents":[{"pid":123,"tid":123,"ts":1000,"ph":"X","cat":"v8","name":"V8.DeserializeIsolate","dur":10,"args":{}}]}`,
-		"traces/empty-trace.json":   `{"traceEvents":[],"metadata":{"clock-domain":"LINUX_CLOCK_MONOTONIC"}}`,
-		"custom-report.json":        `{"header":{"reportVersion":5,"event":"JavaScript API","nodejsVersion":"v22.23.1"},"javascriptHeap":{},"sharedObjects":[]}`,
+		"qwen-profile.json":          `{"nodes":[{"id":1,"callFrame":{"functionName":"(root)","scriptId":"0","url":"","lineNumber":-1,"columnNumber":-1}}],"startTime":1000,"endTime":2000,"samples":[1],"timeDeltas":[100]}`,
+		"profiles/heap.json":         `{"head":{"callFrame":{"functionName":"(root)","scriptId":"0","url":""},"selfSize":0,"id":1,"children":[]},"samples":[]}`,
+		"timeline.json":              `{"traceEvents":[{"pid":123,"tid":123,"ts":1000,"ph":"X","cat":"v8","name":"V8.DeserializeIsolate","dur":10,"args":{}}]}`,
+		"traces/empty-trace.json":    `{"traceEvents":[],"metadata":{"clock-domain":"LINUX_CLOCK_MONOTONIC"}}`,
+		"custom-report.json":         `{"header":{"reportVersion":5,"event":"JavaScript API","nodejsVersion":"v22.23.1"},"javascriptHeap":{},"sharedObjects":[]}`,
 		"snapshots/custom-snap.json": `{"snapshot":{"meta":{"node_fields":[]},"node_count":1,"edge_count":0},"nodes":[],"edges":[],"strings":[]}`,
 	}
 
@@ -1752,18 +1752,18 @@ func TestFix51StarterDiagnosticJSONSchemaDetection(t *testing.T) {
 
 	t.Run("ordinary scene JSON, unknown top-level keys, malformed fields, symlinks, and FIFOs never discounted", func(t *testing.T) {
 		nonDiagnosticJSON := map[string]string{
-			"scene_data.json":         `{"drops":20,"wind":0.5}`,
-			"nodes_numbers.json":      `{"nodes":[1,2,3]}`,
-			"empty_cpu_nodes.json":    `{"nodes":[],"startTime":1,"endTime":2}`,
-			"cpu_extra_key.json":      `{"nodes":[{"id":1,"callFrame":{"functionName":"(root)","scriptId":"0","url":""}}],"startTime":1,"endTime":2,"extra":true}`,
-			"heap_extra_key.json":     `{"head":{"callFrame":{"functionName":"(root)","scriptId":"0","url":""},"selfSize":0,"id":1,"children":[]},"samples":[],"extra":1}`,
-			"trace_extra_key.json":    `{"traceEvents":[],"extra":true}`,
-			"trace_null_events.json":  `{"traceEvents":null}`,
-			"trace_bad_event.json":    `{"traceEvents":[{"pid":"1","tid":1,"ts":1,"ph":"X","cat":"v8","name":"x"}]}`,
-			"report_extra_key.json":   `{"header":{"reportVersion":5,"event":"e","nodejsVersion":"v22"},"scene":true}`,
-			"snap_extra_key.json":     `{"snapshot":{"meta":{},"node_count":1,"edge_count":0},"nodes":[],"edges":[],"strings":[],"extra":1}`,
-			"json_array.json":         `[{"nodes":[]}]`,
-			"invalid.json":            `{not valid json`,
+			"scene_data.json":        `{"drops":20,"wind":0.5}`,
+			"nodes_numbers.json":     `{"nodes":[1,2,3]}`,
+			"empty_cpu_nodes.json":   `{"nodes":[],"startTime":1,"endTime":2}`,
+			"cpu_extra_key.json":     `{"nodes":[{"id":1,"callFrame":{"functionName":"(root)","scriptId":"0","url":""}}],"startTime":1,"endTime":2,"extra":true}`,
+			"heap_extra_key.json":    `{"head":{"callFrame":{"functionName":"(root)","scriptId":"0","url":""},"selfSize":0,"id":1,"children":[]},"samples":[],"extra":1}`,
+			"trace_extra_key.json":   `{"traceEvents":[],"extra":true}`,
+			"trace_null_events.json": `{"traceEvents":null}`,
+			"trace_bad_event.json":   `{"traceEvents":[{"pid":"1","tid":1,"ts":1,"ph":"X","cat":"v8","name":"x"}]}`,
+			"report_extra_key.json":  `{"header":{"reportVersion":5,"event":"e","nodejsVersion":"v22"},"scene":true}`,
+			"snap_extra_key.json":    `{"snapshot":{"meta":{},"node_count":1,"edge_count":0},"nodes":[],"edges":[],"strings":[],"extra":1}`,
+			"json_array.json":        `[{"nodes":[]}]`,
+			"invalid.json":           `{not valid json`,
 		}
 		for rel, body := range nonDiagnosticJSON {
 			t.Run(rel, func(t *testing.T) {

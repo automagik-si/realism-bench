@@ -1510,18 +1510,18 @@ func TestSanitizeRoleModelForPublic(t *testing.T) {
 	}
 
 	projected := map[string]string{
-		"http://127.0.0.1:8000/v1/qwen":          "local/qwen",
-		"http://127.0.0.1:8000/v1/qwen?key=1#f":  "local/qwen",
-		"~/models/qwen":                          "local/qwen",
-		"/home/alice/weights/Qwen4-35B":          "local/Qwen4-35B",
-		"gpu-box.local/Qwen4-35B":                "local/Qwen4-35B",
-		"box.home.arpa/qwen4:35b":                "local/qwen4:35b",
-		"box.internal:8000/qwen4:35b":            "local/qwen4:35b",
-		"node.ts.net/Qwen4-35B-A3B":              "local/Qwen4-35B-A3B",
-		"10.0.0.5:8000/Qwen4-35B":                "local/Qwen4-35B",
-		"[::1]:8000/qwen4":                       "local/qwen4",
-		"[::1]./qwen4:35b":                       "local/qwen4:35b",
-		"localhost/Qwen4-35B":                    "local/Qwen4-35B",
+		"http://127.0.0.1:8000/v1/qwen":         "local/qwen",
+		"http://127.0.0.1:8000/v1/qwen?key=1#f": "local/qwen",
+		"~/models/qwen":                         "local/qwen",
+		"/home/alice/weights/Qwen4-35B":         "local/Qwen4-35B",
+		"gpu-box.local/Qwen4-35B":               "local/Qwen4-35B",
+		"box.home.arpa/qwen4:35b":               "local/qwen4:35b",
+		"box.internal:8000/qwen4:35b":           "local/qwen4:35b",
+		"node.ts.net/Qwen4-35B-A3B":             "local/Qwen4-35B-A3B",
+		"10.0.0.5:8000/Qwen4-35B":               "local/Qwen4-35B",
+		"[::1]:8000/qwen4":                      "local/qwen4",
+		"[::1]./qwen4:35b":                      "local/qwen4:35b",
+		"localhost/Qwen4-35B":                   "local/Qwen4-35B",
 	}
 	for raw, want := range projected {
 		if got := SanitizeRoleModelForPublic(raw); got != want {
