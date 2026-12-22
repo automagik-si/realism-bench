@@ -5,7 +5,8 @@ import { Frame } from "../components/Frame";
 import { Facts } from "../components/Parts";
 import { Link, runLink } from "../nav";
 import { isSuite2Scoring, judgedByOthers, judgeNames, modelName, points, scoreParts } from "../plain.ts";
-import { costTooLow, useWrongChipRuns, WRONG_CHIP } from "../power.ts";
+import { useWrongChipRuns, WRONG_CHIP } from "../power.ts";
+import { rowCost } from "../values.ts";
 import { EARNING, RULES } from "../rules.ts";
 import { angleOf, ANGLES, CHECKS, SCENES, sceneOf } from "../scenes.ts";
 import type { LeaderboardResponse } from "../types";
@@ -27,7 +28,7 @@ export function AboutView({ data, wrong }: { data: LeaderboardResponse | null; w
   const example = data?.rows.find((r) => !r.is_reality && SCENES.every((s) => sceneOf(r, s.id)?.screenshot_url));
   const angled = example && sceneOf(example, ANGLE_SCENE.id)?.screenshot_url;
   const parts = scoreParts({}, version || "v2.2");
-  const low = data?.rows.filter((r) => costTooLow(r, wrong)).length ?? 0;
+  const low = data?.rows.filter((r) => rowCost(r, wrong)?.low).length ?? 0;
   const total = parts.reduce((sum, p) => sum + p.max, 0);
   const judges = panel ? "AI judges score" : "an AI judge scores";
 

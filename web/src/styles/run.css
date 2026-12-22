@@ -4,7 +4,7 @@
 .film-gone { display: grid; place-content: center; justify-items: center; aspect-ratio: 16 / 9; padding: 0 20px; }
 .film-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px 32px; padding: 14px var(--gutter) 0; }
 .film-foot > a { padding: 6px 0; }
-.film-title { flex: 1 1 auto; }
+.film-title { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
 .film-title h1 { font-size: clamp(25px, 2.5vw, 34px); }
 .film-title p { margin-top: 3px; font-size: var(--size-lead); color: var(--room-muted); }
 .film-title strong { color: var(--room-text); font-weight: 600; }

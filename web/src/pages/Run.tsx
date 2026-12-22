@@ -4,14 +4,17 @@ import { NO_FILTERS, useBoard } from "../board";
 import { Frame } from "../components/Frame";
 import { CopyButton, Facts, Parts, TooLow } from "../components/Parts";
 import { Link, runLink } from "../nav";
-import { runCostTooLow, wrongChip } from "../power.ts";
+import { WRONG_CHIP_ENERGY } from "../power.ts";
 import {
-  costKind, countText, criterionName, criterionText, effortText, idText, isSuite2Scoring, judgeScore, judgeWord, modelName, notCountedText, numberBefore, plainCost, plainTime, points,
+  costText, fpsText, helpersText, join, mark as given, NOT_MEASURED, ratingsText, runCost, runEnergy, runEnergyText, runJudge, runTokens, sceneJudge, takenForRealText, timeText, tokensText,
+} from "../values.ts";
+import {
+  countText, criterionName, criterionText, effortText, idText, isSuite2Scoring, judgeWord, modelName, notCountedText, points,
   orderText, programText, runNotes, scoreParts, servedText, severalJudges, withoutReferences,
 } from "../plain.ts";
 import { ANGLES, CHECKS, findScene, sceneName, sceneOf, timecode, type Scene } from "../scenes.ts";
 import type { EvalReport, PanelReport, RunBundle, RunScoreSummary } from "../types";
-import { buildAgentCopyText, formatContextSlots, formatDetailRealityFooling, formatTokens, formatWh, friendlyModelName } from "../types";
+import { buildAgentCopyText, formatContextSlots, formatTokens, friendlyModelName } from "../types";
 
 interface Props {
   id: string;
@@ -29,7 +32,7 @@ export function Run({ id, voteCutoff }: Props) {
     const query = voteCutoff ? `?vote_cutoff=${encodeURIComponent(voteCutoff)}` : "";
     fetch(`/api/v1/runs/${id}${query}`)
       .then(async (r) => {
-        if (r.status === 404) throw new Error("There is no published run at this address.");
+        if (r.status === 404 || r.status === 400) throw new Error("There is no published run at this address.");
         if (!r.ok) throw new Error("The run could not be loaded. Reload the page to try again.");
         return (await r.json()) as RunBundle;
       })
@@ -64,11 +67,12 @@ export function Run({ id, voteCutoff }: Props) {
 export function RunView({ run, voteCutoff }: { run: RunBundle; voteCutoff?: string }) {
   const { meta, eval: ev, score } = run;
   const scene = findScene(meta.task);
-  const mark = judgeScore(run);
+  const mark = runJudge(run);
   const notes = runNotes(run);
   const failed = Boolean(meta.failure) || ev?.passed === false;
-  const tooLow = runCostTooLow(run);
-  const costBefore = numberBefore(run, "cost_usd");
+  const cost = runCost(run);
+  const costNote = cost && join(!cost.low && cost.note, cost.before && `corrected from ${costText(cost.before)}`);
+  const total = given(score?.total);
 
   return (
     <>
@@ -78,7 +82,7 @@ export function RunView({ run, voteCutoff }: { run: RunBundle; voteCutoff?: stri
           <dl className="run-marks">
             <div>
               <dt>Score</dt>
-              <dd>{points(score?.total)}<small>of 10,000{ev?.passed && isSuite2Scoring(score?.scoring_version) && mark === null ? ", still without the picture score" : ""}</small></dd>
+              <dd>{total === null ? <span className="none">No score</span> : points(total)}{total !== null && <small>of 10,000{ev?.passed && isSuite2Scoring(score?.scoring_version) && mark === null ? ", still without the picture score" : ""}</small>}</dd>
             </div>
             <div>
               <dt>{judgeWord(score)}</dt>
@@ -86,13 +90,14 @@ export function RunView({ run, voteCutoff }: { run: RunBundle; voteCutoff?: stri
             </div>
             <div>
               <dt>Build time</dt>
-              <dd>{plainTime(meta.wall_s)}</dd>
+              <dd>{timeText(meta.wall_s)}</dd>
             </div>
             <div>
               <dt>Cost</dt>
               <dd>
-                {plainCost(score ? score.cost_effective_usd : meta.usage?.cost_usd)}
-                {tooLow ? <TooLow>{costKind(score?.cost_basis, true)}</TooLow> : <small>{costKind(score?.cost_basis)}{costBefore ? `, corrected from ${plainCost(costBefore)}` : ""}</small>}
+                {costText(cost)}
+                {cost?.low && <TooLow>{cost.note}</TooLow>}
+                {costNote && <small>{costNote}</small>}
               </dd>
             </div>
           </dl>
@@ -367,9 +372,9 @@ function Seat({ report: j }: { report: PanelReport }) {
     <article className="seat">
       <h3>{friendlyModelName(j.judge_model)}</h3>
       <p className="seat-mark">
-        {j.overall.toFixed(1)}
+        {given(j.overall) === null ? "No score" : j.overall.toFixed(1)}
         <small>
-          of 100
+          {given(j.overall) !== null && "of 100"}
           {j.counted && j.correction ? `, corrected by ${j.correction > 0 ? "+" : ""}${j.correction} because judges use the scale differently` : ""}
         </small>
       </p>
@@ -380,7 +385,7 @@ function Seat({ report: j }: { report: PanelReport }) {
 
 /* How it was made */
 
-function parts(score: RunScoreSummary) {
+function parts(run: RunBundle, score: RunScoreSummary) {
   return scoreParts(
     {
       score_gate: score.score_gate ?? score.gate,
@@ -391,44 +396,33 @@ function parts(score: RunScoreSummary) {
       score_efficiency: score.score_efficiency ?? score.efficiency,
     },
     score.scoring_version,
+    { judging: runJudge(run) === null, cost: !runCost(run), time: timeText(run.meta.wall_s) === NOT_MEASURED, frames: fpsText(run.eval?.avg_fps) === NOT_MEASURED },
   );
 }
 
 function Making({ run }: { run: RunBundle }) {
   const { meta, score, eval: ev } = run;
-  const usage = score?.usage ?? meta.usage;
-  const team = meta.orchestration;
+  const { speed } = runTokens(run);
   const recipe = meta.recipe;
-  // From v2.3 on the server says whether a stored energy reading can be trusted.
-  const status = score?.energy_status ?? "measured";
-  const energy = ["measured", "estimated"].includes(status) ? meta.energy : null;
-  const energyNote = status === "estimated" ? ", an estimate from a wattage that somebody typed in. It earns no points" : wrongChip(meta) ? ", read from the wrong chip" : "";
-  const tokensBefore = numberBefore(run, "total_tokens");
   return (
     <section aria-labelledby="made">
       <h2 id="made">How it was made</h2>
       <div className="made">
-        {score && <Parts parts={parts(score)} total={score.total} />}
+        {score && <Parts parts={parts(run, score)} total={given(score.total)} />}
         <Facts
           items={[
             ["Agent program", programText(meta.harness, meta.harness_version)],
-            ["Code written", meta.source_loc ? `${points(meta.source_loc)} lines, ${meta.files_changed} files changed` : ""],
-            ["Tokens", usage?.total_tokens ? `${formatTokens(usage.total_tokens)} in total, ${formatTokens(usage.output_tokens)} written${tokensBefore ? `. Corrected from ${formatTokens(tokensBefore)} in total` : ""}` : ""],
-            ["Energy", energy?.energy_wh ? `${formatWh(energy.energy_wh)}, ${Math.round(energy.avg_watts ?? 0)} W on average${energyNote}` : "Not measured"],
-            ["Helpers", team?.subagents_spawned ? `${team.subagents_spawned} started, ${team.max_parallel_subagents ?? 0} at once` : "Worked alone"],
-            ["Speed of writing", team?.effective_tok_per_s ? `${team.effective_tok_per_s.toFixed(1)} tokens a second` : ""],
+            ["Code written", meta.source_loc ? `${points(meta.source_loc)} lines${meta.files_changed ? `, ${countText(meta.files_changed, "file")} changed` : ""}` : ""],
+            ["Tokens", tokensText(run)],
+            ["Energy", runEnergyText(run)],
+            ["Why it is too low", runEnergy(run)?.low && !runCost(run)?.low && WRONG_CHIP_ENERGY],
+            ["Helpers", helpersText(meta.orchestration)],
+            ["Speed of writing", speed && `${speed.toFixed(1)} tokens a second`],
             ["AI models that answered", servedText(run)],
             ["Sandbox", meta.sandbox ? (meta.sandbox === "none" ? "No" : "Yes, the agent was closed off from the rest of the computer") : ""],
-            ["Plays at", ev?.avg_fps ? `${Math.round(ev.avg_fps)} fps${ev.realtime ? ", real time" : ""}` : ""],
-            [
-              "Human ratings",
-              score && (score.tier_votes ?? 0) > 0
-                ? `${score.avg_realism_tier?.toFixed(1)} of 5, ${score.tier_votes} ratings`
-                : score && score.reality_votes > 0
-                  ? formatDetailRealityFooling(score, "human_rating")
-                  : "None verified",
-            ],
-            ["Taken for real", score && score.reality_votes > 0 ? formatDetailRealityFooling(score, "real_camera") : ""],
+            ["Plays at", ev?.avg_fps ? `${fpsText(ev.avg_fps)}${ev.realtime ? ", real time" : ""}` : ""],
+            ["Human ratings", ratingsText(score)],
+            ["Taken for real", takenForRealText(score && { ...score, fooling_total: score.fooling_total ?? score.reality_votes })],
           ]}
         />
       </div>
@@ -466,6 +460,8 @@ function Making({ run }: { run: RunBundle }) {
 
 function Checks({ run, ev, scene }: { run: RunBundle; ev: EvalReport; scene?: Scene }) {
   const { meta } = run;
+  const cost = runCost(run);
+  const { input } = runTokens(run);
   const base = `/media/${meta.id}/`;
   const broken = [
     ...(ev.dep_violations ?? []), ...(ev.import_violations ?? []), ...(ev.zero_asset_violations ?? []),
@@ -528,15 +524,15 @@ function Checks({ run, ev, scene }: { run: RunBundle; ev: EvalReport; scene?: Sc
             ["Model id", <code>{meta.model}</code>],
             ["Suite and scoring", [meta.suite_version, run.score?.scoring_version].filter(Boolean).join(", ")],
             ["Judge program", run.judge?.judge_harness],
-            ["Cost, not rounded", run.score?.cost_effective_usd ? `$${run.score.cost_effective_usd}` : ""],
+            ["Cost, not rounded", cost && `$${cost.usd}`],
             ["Sandbox program", meta.sandbox && meta.sandbox !== "none" ? meta.sandbox : ""],
             ["Score without human votes", run.score?.score_automation !== undefined && isSuite2Scoring(run.score.scoring_version) ? points(run.score.score_automation) : ""],
             ["Graphics card used for the film", ev.gpu_adapter || meta.hardware.gpu || `${meta.hardware.os}/${meta.hardware.arch}`],
             ["Frame time, slowest 5%", ev.p95_frame_ms ? `${ev.p95_frame_ms} ms or more` : ""],
             ["Build fingerprint", ev.build_sha256 && <code>{ev.build_sha256}</code>],
             ["Random seed", ev.eval_seed],
-            ["Input tokens", formatTokens(meta.usage?.input_tokens).replace("—", "")],
-            ["Files made by helpers", meta.orchestration?.modular_files_created],
+            ["Input tokens", input && formatTokens(input)],
+            ["Added source files", meta.orchestration?.modular_files_created || ""],
             ["Download size", ev.transfer_kib ? `${Math.round(ev.transfer_kib)} KiB` : ""],
           ]}
         />
@@ -558,13 +554,14 @@ function Others({ scene, current, voteCutoff }: { scene: Scene; current: string;
         {rows.map((r) => {
           const s = sceneOf(r, scene.id)!;
           const here = s.run_id === current;
+          const judged = sceneJudge(s);
           return (
             <li key={r.system_key} className={here ? "tile here" : "tile"}>
               <Link {...runLink(s.run_id!, cutoff)} aria-current={here ? "page" : undefined}>
                 <Frame src={s.screenshot_url!} alt={`${scene.name} by ${modelName(r)}`} sizes="(max-width: 639px) 46vw, 200px" />
                 <span className="tile-foot">
                   <span className="tile-name">{modelName(r)}</span>
-                  <span className="tile-score">{typeof s.judge_score === "number" ? Math.round(s.judge_score) : ""}</span>
+                  <span className="tile-score">{judged === null ? "" : Math.round(judged)}</span>
                 </span>
               </Link>
             </li>

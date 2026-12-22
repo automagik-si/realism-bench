@@ -7,8 +7,12 @@
 
 html { -webkit-text-size-adjust: 100%; }
 
+/* A name without spaces breaks instead of widening the page. */
+h1, h2, h3, h4, dd, .notes, .empty, .lead { overflow-wrap: anywhere; }
+select { max-width: 100%; }
 body {
   margin: 0;
+  overflow-wrap: break-word;
   background: var(--bg);
   color: var(--text);
   font-family: var(--sans);

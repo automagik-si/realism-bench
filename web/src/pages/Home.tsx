@@ -132,7 +132,7 @@ function List({ voteCutoff, moment }: { voteCutoff?: string; moment: Moment }) {
             <p>
               The score runs from 0 to 10,000. Most of it is how real the picture looks to {data?.judge_panel ? "a panel of AI judges" : "an AI judge"}; the
               rest is passing the checks, speed, cost and smooth playback.{" "}
-              {data && !data.rows.some((r) => (r.score_turing ?? 0) > 0) && "No human votes are counted yet. "}
+              {data && !data.rows.some((r) => (r.tier_votes ?? 0) > 0 || (r.fooling_total ?? 0) > 0) && "No human votes are counted yet. "}
               {data?.rows.some((r) => r.rank > 0) && data.rows.some((r) => !r.is_reality && r.rank <= 0) && "Models without a rank come after the ranked ones; their details say why. "}
               <Link href="/about">How it works</Link>
             </p>
@@ -141,8 +141,8 @@ function List({ voteCutoff, moment }: { voteCutoff?: string; moment: Moment }) {
                 <summary>Judging and votes</summary>
                 {data.judge_models?.length ? <p>{severalJudges(data) ? "Judges" : "Judge"}: {judgeNames(data.judge_models)}.{!data.judge_panel && severalJudges(data) && " Each scene was scored by one of them."}</p> : null}
                 {data.provisional_reason && <p>The server&apos;s note: {data.provisional_reason}</p>}
-                {(data.real_control_votes ?? 0) > 0 && (
-                  <p>Real footage was called real in {(data.real_control_rate ?? 0).toFixed(0)}% of {data.real_control_votes} verified votes.</p>
+                {(data.real_control_votes ?? 0) > 0 && typeof data.real_control_rate === "number" && (
+                  <p>Real footage was called real in {data.real_control_rate.toFixed(0)}% of {data.real_control_votes} verified votes.</p>
                 )}
                 {counted && (
                   <p>
@@ -240,7 +240,7 @@ function List({ voteCutoff, moment }: { voteCutoff?: string; moment: Moment }) {
           {data && <BestAt data={data} hardwareRate={hardwareRate} cutoff={cutoff} />}
         </section>
 
-        {data && rows.length > 1 && <Tradeoff rows={rows} scene={filters.task ? findScene(filters.task) ?? moment.scene : moment.scene} cutoff={cutoff} />}
+        {data && rows.length > 1 && <Tradeoff rows={rows} scene={filters.task ? findScene(filters.task) ?? moment.scene : moment.scene} cutoff={cutoff} withoutVotes={withoutVotes} />}
       </div>
     </WrongChipRuns>
   );

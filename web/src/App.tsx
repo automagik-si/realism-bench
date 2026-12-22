@@ -19,6 +19,15 @@ interface Route {
   voteCutoff?: string;
 }
 
+/** An address with a broken % sign stays as it is; no run has such a name. */
+function decoded(text: string): string {
+  try {
+    return decodeURIComponent(text);
+  } catch {
+    return text;
+  }
+}
+
 function readRoute(): Route {
   const p = window.location.pathname.replace(/\/+$/, "") || "/";
   const voteCutoff = new URLSearchParams(window.location.search).get("vote_cutoff")?.trim() || undefined;
@@ -28,7 +37,7 @@ function readRoute(): Route {
   if (p.startsWith("/runs/")) {
     // The list hands over its cutoff, so that both pages count the same votes.
     const handed = (window.history.state as { cutoff?: string } | null)?.cutoff || undefined;
-    return { page: "run", id: decodeURIComponent(p.slice("/runs/".length)), voteCutoff: voteCutoff ?? handed };
+    return { page: "run", id: decoded(p.slice("/runs/".length)), voteCutoff: voteCutoff ?? handed };
   }
   return { page: "home", id: "", voteCutoff };
 }

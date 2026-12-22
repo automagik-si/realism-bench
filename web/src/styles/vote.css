@@ -27,6 +27,7 @@
 .vote-broken .buttons, .vote-notice .buttons { justify-content: center; }
 
 .maker { flex-basis: 100%; display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 14px; }
+.maker > * { min-width: 0; overflow-wrap: anywhere; }
 .maker strong { font-weight: 600; }
 .maker span { color: var(--room-muted); }
 

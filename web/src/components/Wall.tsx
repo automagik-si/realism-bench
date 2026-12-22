@@ -3,6 +3,7 @@ import type { Moment } from "./MomentPicker";
 import { frameAt, sceneOf, timecode } from "../scenes.ts";
 import type { LeaderboardRow } from "../types";
 import { effortText, judgeWord, missingPicture, modelName, orderText, severalJudges } from "../plain.ts";
+import { sceneJudge } from "../values.ts";
 import { Frame } from "./Frame";
 
 export const WALL_SIZES = "(max-width: 639px) 50vw, (max-width: 999px) 33vw, (max-width: 1699px) 25vw, 20vw";
@@ -67,6 +68,7 @@ export function Wall({ rows, shown, all, onAll, onOpen }: Props) {
       {rows.map((row, i) => {
         const scene = sceneOf(row, shown.scene.id);
         const name = modelName(row);
+        const judged = sceneJudge(scene);
         return (
           <li key={row.system_key} className="tile">
             <button type="button" onClick={() => onOpen(i)}>
@@ -84,7 +86,7 @@ export function Wall({ rows, shown, all, onAll, onOpen }: Props) {
                 </span>
                 <span className="tile-score">
                   <span className="sr">{judgeWord(panel)}: </span>
-                  {typeof scene?.judge_score === "number" ? Math.round(scene.judge_score) : <span className="none">Not judged</span>}
+                  {judged === null ? <span className="none">Not judged</span> : Math.round(judged)}
                 </span>
               </span>
             </button>

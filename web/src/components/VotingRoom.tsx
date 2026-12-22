@@ -2,7 +2,8 @@ import "../styles/vote.css";
 import { useCallback, useEffect, useRef, useState, type ReactNode, type VideoHTMLAttributes } from "react";
 import type { Ballot } from "../ballot.ts";
 import { watchedEnough } from "../ballot.ts";
-import { modelName, plainTime, effortText } from "../plain.ts";
+import { modelName, effortText } from "../plain.ts";
+import { timeText } from "../values.ts";
 import { SCENES, sceneName } from "../scenes.ts";
 import type { RealTake, RunBundle } from "../types";
 import { Link, runLink } from "../nav";
@@ -274,7 +275,8 @@ export function VoteProblem({ ballot, next }: { ballot: Pick<Ballot<unknown, unk
 export function Maker({ isReal, run, take }: { isReal?: boolean; run?: RunBundle | null; take?: RealTake | null }) {
   if (isReal) return <div className="maker"><strong>Real camera footage</strong><span>{take?.camera_info}</span></div>;
   if (!run) return null;
-  const facts = [effortText(run.meta.effort), run.meta.wall_s ? `built in ${plainTime(run.meta.wall_s)}` : "", run.meta.recipe?.badge];
+  const time = timeText(run.meta.wall_s, "");
+  const facts = [effortText(run.meta.effort), time && `built in ${time}`, run.meta.recipe?.badge];
   return (
     <div className="maker">
       <strong>{modelName(run.meta)}</strong>

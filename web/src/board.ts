@@ -27,6 +27,16 @@ const seen = new Map<string, LeaderboardResponse>();
 const asked = new Map<string, Promise<LeaderboardResponse>>();
 let pinned = "";
 
+/** An address can ask for the votes up to an instant. That holds for as long as the address does, and never for the visit. */
+export function boardRequest(f: Filters, askedCutoff: string): { key: string; url: string } {
+  return { key: `${JSON.stringify(f)}|${askedCutoff}`, url: boardURL(f, askedCutoff || pinned) };
+}
+
+/** The first answer without such a wish fixes the votes for the whole visit. */
+export function pin(askedCutoff: string, data: Pick<LeaderboardResponse, "vote_cutoff_at">) {
+  if (!askedCutoff && !pinned) pinned = data.vote_cutoff_at ?? "";
+}
+
 /** The wall and the list ask for the same thing at the start; they share one request. */
 function load(key: string, url: string): Promise<LeaderboardResponse> {
   const running = asked.get(key);
@@ -47,7 +57,7 @@ export interface Board {
   data: LeaderboardResponse | null;
   failed: boolean;
   loading: boolean;
-  /** Votes are counted up to this instant, in every request of this visit. */
+  /** The votes in these data are counted up to this instant. */
   cutoff: string;
   reload: () => void;
 }
@@ -57,16 +67,15 @@ export interface Board {
  * filter never mixes two states of the votes; reload asks for a new one.
  */
 export function useBoard(filters: Filters, askedCutoff = ""): Board {
-  const [cutoff, setCutoff] = useState(askedCutoff || pinned);
   const [round, setRound] = useState(0);
-  const key = `${JSON.stringify(filters)}|${askedCutoff}`;
+  const { key, url } = boardRequest(filters, askedCutoff);
   const [state, setState] = useState<{ key: string; data: LeaderboardResponse | null; failed: boolean }>(() => ({
     key,
     data: seen.get(key) ?? null,
     failed: false,
   }));
-  const cutoffRef = useRef(cutoff);
-  cutoffRef.current = askedCutoff || cutoff;
+  const latest = useRef(url);
+  latest.current = url;
 
   useEffect(() => {
     const known = seen.get(key);
@@ -75,13 +84,10 @@ export function useBoard(filters: Filters, askedCutoff = ""): Board {
       return;
     }
     let stale = false;
-    load(key, boardURL(JSON.parse(key.slice(0, key.lastIndexOf("|"))), cutoffRef.current))
+    load(key, latest.current)
       .then((data) => {
         if (stale) return;
-        if (!cutoffRef.current && data.vote_cutoff_at) {
-          pinned = data.vote_cutoff_at;
-          setCutoff(pinned);
-        }
+        pin(askedCutoff, data);
         setState({ key, data, failed: false });
       })
       .catch(() => {
@@ -96,12 +102,11 @@ export function useBoard(filters: Filters, askedCutoff = ""): Board {
     data: state.data,
     failed: state.failed && state.key === key,
     loading: state.key !== key,
-    cutoff: askedCutoff || cutoff,
+    cutoff: askedCutoff || state.data?.vote_cutoff_at || pinned,
     reload: () => {
       seen.clear();
       pinned = "";
-      cutoffRef.current = askedCutoff;
-      setCutoff(askedCutoff);
+      latest.current = boardURL(filters, askedCutoff);
       setRound((n) => n + 1);
     },
   };

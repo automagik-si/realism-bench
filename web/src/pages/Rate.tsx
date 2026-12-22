@@ -2,8 +2,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useBallot } from "../ballot.ts";
 import { Maker, SceneOf, VoteProblem, VotingNotice, VotingRoom } from "../components/VotingRoom";
 import { Link } from "../nav";
-import { points } from "../plain.ts";
 import type { RealityNextResponse, RealityVoteResponse } from "../types";
+import { progressText } from "../values.ts";
 import { getVoterID } from "../voter";
 
 const TIERS = [
@@ -75,13 +75,13 @@ export function Rate() {
   }
 
   const done = phase === "done" && answer;
-  const seen = Math.min((clip?.judged_by_voter ?? 0) + (done ? 1 : 0), clip?.total_clips ?? Infinity);
+  const progress = progressText(clip?.judged_by_voter, clip?.total_clips, Boolean(done), "films rated");
 
   return (
     <VotingRoom
       title="How realistic does this film look?"
       note={<><SceneOf task={clip?.task} /> Choose 5 only if it looks like real camera footage. Ratings are not verified yet, so they do not change scores.</>}
-      tools={<p className={clip ? "vote-count" : "vote-count waiting"}>{points(clip ? seen : 0)} of {points(clip?.total_clips ?? 100)} films rated</p>}
+      tools={<p className={progress ? "vote-count" : "vote-count waiting"}>{progress || "0 of 100 films rated"}</p>}
       round={clip?.challenge_id ?? ""}
       onSkip={() => next()}
       onKey={onKey}

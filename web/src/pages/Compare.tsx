@@ -2,9 +2,9 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useBallot } from "../ballot.ts";
 import { Maker, SceneOf, VoteProblem, VotingNotice, VotingRoom } from "../components/VotingRoom";
 import { Link } from "../nav";
-import { points } from "../plain.ts";
 import { SCENES } from "../scenes.ts";
 import type { ArenaPairResponse, ArenaVoteResponse } from "../types";
+import { progressText } from "../values.ts";
 import { getVoterID } from "../voter";
 
 type Outcome = "A" | "B" | "tie";
@@ -75,8 +75,9 @@ export function Compare() {
   }
 
   const done = phase === "done" && answer;
-  const outcome = (answer?.outcome ?? "tie") as Outcome;
-  const seen = Math.min((pair?.judged_by_voter ?? 0) + (done ? 1 : 0), pair?.total_pairs ?? Infinity);
+  const outcome = answer?.outcome as Outcome | undefined;
+  const picked = (outcome && PICKED[outcome]) ?? "";
+  const progress = progressText(pair?.judged_by_voter, pair?.total_pairs, Boolean(done), "pairs compared");
   const sides = [
     { side: "A" as const, src: pair?.side_a?.video_url, isReal: answer?.is_real_a, run: answer?.reveal_a, take: answer?.real_take_a, marked: answer?.fooled_a },
     { side: "B" as const, src: pair?.side_b?.video_url, isReal: answer?.is_real_b, run: answer?.reveal_b, take: answer?.real_take_b, marked: answer?.fooled_b },
@@ -88,14 +89,14 @@ export function Compare() {
       note={<><SceneOf task={pair?.task} /> Choose the better one, even if neither looks real yet. Your choice never changes a model&apos;s score.</>}
       tools={
         <>
-          <p className={pair ? "vote-count" : "vote-count waiting"}>{points(pair ? seen : 0)} of {points(pair?.total_pairs ?? 100)} pairs compared</p>
+          <p className={progress ? "vote-count" : "vote-count waiting"}>{progress || "0 of 100 pairs compared"}</p>
           {scenes}
         </>
       }
       round={id}
       onSkip={() => next()}
       onKey={onKey}
-      status={done ? `Your answer is saved. ${PICKED[outcome]}` : phase === "saving" ? "Saving your answer" : ""}
+      status={done ? `Your answer is saved. ${picked}` : phase === "saving" ? "Saving your answer" : ""}
       films={sides.map(({ side, src, isReal, run, take, marked }) => ({
         src: src ?? "",
         label: `Film ${side}`,
@@ -117,7 +118,7 @@ export function Compare() {
       {(open) =>
         done ? (
           <div className="vote-result">
-            <p><strong>{PICKED[outcome]}</strong> Your answer is saved.</p>
+            <p><strong>{picked}</strong> Your answer is saved.</p>
             <button ref={after} type="button" className="button" onClick={() => next()}>Next pair</button>
           </div>
         ) : phase === "problem" ? (

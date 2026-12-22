@@ -1,9 +1,9 @@
 import { useEffect, useState } from "react";
 import { points, type Part } from "../plain.ts";
-import { WRONG_CHIP } from "../power.ts";
+import { WRONG_CHIP, WRONG_CHIP_ENERGY } from "../power.ts";
 
 /** What a score is made of. The bars share one scale, so their lengths can be compared. */
-export function Parts({ parts, total, of = 10000 }: { parts: Part[]; total: number; of?: number }) {
+export function Parts({ parts, total, of = 10000 }: { parts: Part[]; total: number | null; of?: number }) {
   const widest = Math.max(...parts.map((p) => p.max));
   return (
     <table className="parts">
@@ -17,12 +17,12 @@ export function Parts({ parts, total, of = 10000 }: { parts: Part[]; total: numb
             </th>
             <td className="parts-bar" aria-hidden="true">
               <span style={{ width: `${(p.max / widest) * 100}%` }}>
-                <i style={{ width: `${p.max ? (p.value / p.max) * 100 : 0}%` }} />
+                <i style={{ width: `${p.max ? ((p.value ?? 0) / p.max) * 100 : 0}%` }} />
               </span>
             </td>
             <td className="num">
               {points(p.value)}
-              <span> of {points(p.max)}</span>
+              {p.value !== null && <span> of {points(p.max)}</span>}
             </td>
           </tr>
         ))}
@@ -33,7 +33,7 @@ export function Parts({ parts, total, of = 10000 }: { parts: Part[]; total: numb
           <td aria-hidden="true" />
           <td className="num">
             {points(total)}
-            <span> of {points(of)}</span>
+            {typeof total === "number" && <span> of {points(of)}</span>}
           </td>
         </tr>
       </tfoot>
@@ -57,12 +57,12 @@ export function Facts({ items }: { items: [string, React.ReactNode][] }) {
   );
 }
 
-/** A cost that is known to be too low, with the reason on request. */
-export function TooLow({ children }: { children: React.ReactNode }) {
+/** A cost or a reading that is known to be too low, with the reason on request. */
+export function TooLow({ children, energy = false }: { children: React.ReactNode; energy?: boolean }) {
   return (
     <details className="too-low">
       <summary>{children}</summary>
-      <p>{WRONG_CHIP}</p>
+      <p>{energy ? WRONG_CHIP_ENERGY : WRONG_CHIP}</p>
     </details>
   );
 }

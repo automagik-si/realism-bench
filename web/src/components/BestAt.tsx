@@ -1,15 +1,20 @@
 import type { LeaderboardResponse, OutlierCategoryWinner } from "../types";
-import { formatContextSlots, formatWh, localHardwareComparePerSceneUSD } from "../types";
-import { costKind, effortText, modelName, plainCost, plainTime, points } from "../plain.ts";
+import { formatContextSlots, localHardwareComparePerSceneUSD } from "../types";
+import { effortText, modelName, points } from "../plain.ts";
 import { Link, runLink } from "../nav";
-import { useWrongRuns, winnerTooLow, WRONG_CHIP } from "../power.ts";
+import { useWrongRuns, WRONG_CHIP } from "../power.ts";
+import { costText, energyText, mark, timeText, winnerCost, winnerEnergy } from "../values.ts";
 
-const each = (w: OutlierCategoryWinner) => `${plainCost(w.avg_cost_usd)} per scene`;
+const nothing: ReadonlySet<string> = new Set();
+/** A value with the words around it, or a dash alone. */
+const said = (value: string, after: string) => (value ? `${value} ${after}` : "–");
+const outOf = (n: number | null | undefined, all: string) => said(mark(n) === null ? "" : points(n), `of ${all}`);
+const each = (w: OutlierCategoryWinner) => said(costText(winnerCost(w, nothing), ""), "per scene");
 
 // One line per category of the API, in plain words. The server decides who is named.
 const LINES: [string, string, (w: OutlierCategoryWinner) => string][] = [
-  ["overall", "Highest score", (w) => `${points(w.score)} of 10,000`],
-  ["visual_craft", "Most realistic picture, by AI judging", (w) => `${(w.avg_judge_score ?? w.mean_craft_q ?? 0).toFixed(1)} of 100`],
+  ["overall", "Highest score", (w) => outOf(w.score, "10,000")],
+  ["visual_craft", "Most realistic picture, by AI judging", (w) => said(mark(w.avg_judge_score)?.toFixed(1) ?? "", "of 100")],
   ["value_75", "Cheapest with a picture score of 75 or more", each],
   ["value_55", "Cheapest with a picture score of 55 or more", each],
   ["value_40", "Cheapest with a picture score of 40 or more", each],
@@ -17,16 +22,16 @@ const LINES: [string, string, (w: OutlierCategoryWinner) => string][] = [
   ["lowest_spend_billed", "Cheapest through an API", each],
   ["lowest_spend_electricity", "Cheapest run locally, electricity only", each],
   ["lowest_spend_hybrid", "Cheapest with API and electricity together", each],
-  ["fastest_scene", "Fastest to build a scene", (w) => `${plainTime(w.avg_wall_s)} on average`],
-  ["fastest_suite", "Fastest to build all five at once", (w) => `${plainTime(w.suite_wall_s)} for five scenes`],
-  ["best_local", "Highest score run locally", (w) => `${points(w.score)} of 10,000`],
-  ["best_open_weights", "Highest score with open weights", (w) => `${points(w.score)} of 10,000`],
+  ["fastest_scene", "Fastest to build a scene", (w) => said(timeText(w.avg_wall_s, ""), "on average")],
+  ["fastest_suite", "Fastest to build all five at once", (w) => said(timeText(w.suite_wall_s, ""), "for five scenes")],
+  ["best_local", "Highest score run locally", (w) => outOf(w.score, "10,000")],
+  ["best_open_weights", "Highest score with open weights", (w) => outOf(w.score, "10,000")],
 ];
 
 /** The winners of each category, and the setups that no other one beats on both price and picture. */
 export function BestAt({ data, hardwareRate, cutoff }: { data: LeaderboardResponse; hardwareRate: number; cutoff: string }) {
   const wrong = useWrongRuns();
-  const tooLow = (w: OutlierCategoryWinner) => winnerTooLow(w, wrong);
+  const tooLow = (w: OutlierCategoryWinner) => winnerCost(w, wrong)?.low;
   const lines = LINES.flatMap(([id, label, result]) => {
     const found = data.categories?.find((c) => c.id === id);
     return found?.winners.length ? [{ id, label, result, found }] : [];
@@ -61,7 +66,7 @@ export function BestAt({ data, hardwareRate, cutoff }: { data: LeaderboardRespon
                 <tr key={`${id}-${w.system_key}`}>
                   <th scope="row">{i === 0 ? label : "Tied with"}</th>
                   <td>{who(w)}</td>
-                  <td>{result(w)}{result === each && tooLow(w) && <small>{costKind(w.cost_basis, true)}</small>}</td>
+                  <td>{result(w)}{result === each && tooLow(w) && <small>{winnerCost(w, wrong)?.note}</small>}</td>
                 </tr>
               )),
             )}
@@ -80,20 +85,21 @@ export function BestAt({ data, hardwareRate, cutoff }: { data: LeaderboardRespon
               </thead>
               <tbody>
                 {frontier.map((w) => {
-                  const estimate = localHardwareComparePerSceneUSD(
-                    w.is_local, hardwareRate, w.avg_cost_usd || 0, w.avg_wall_s, w.suite_wall_verified, w.suite_wall_s, w.amortized_s,
-                  );
+                  const cost = winnerCost(w, wrong);
+                  const energy = winnerEnergy(w, data.rows, wrong);
+                  const judged = mark(w.avg_judge_score);
+                  const estimate = cost ? localHardwareComparePerSceneUSD(w.is_local, hardwareRate, cost.usd, w.avg_wall_s, w.suite_wall_verified, w.suite_wall_s, w.amortized_s) : 0;
                   return (
                     <tr key={w.system_key}>
                       <th scope="row">{who(w)}</th>
-                      <td>{plainCost(w.total_cost_usd)}<small>{costKind(w.cost_basis, tooLow(w))}</small></td>
-                      <td>{plainCost(w.avg_cost_usd)}{estimate > 0 && <small>{plainCost(estimate)} with hardware</small>}</td>
+                      <td>{costText(cost && cost.total, "–")}{cost?.total && <small>{cost.note}</small>}</td>
+                      <td>{costText(cost, "–")}{estimate > 0 && <small>{costText(estimate)} with hardware</small>}</td>
                       <td>
                         {points(w.score_craft)}
                         {w.score_craft_cold !== undefined && w.score_craft_cold !== w.score_craft && <small>{points(w.score_craft_cold)} without votes</small>}
                       </td>
-                      <td>{typeof w.avg_judge_score === "number" ? w.avg_judge_score.toFixed(1) : "–"}</td>
-                      <td>{formatWh(w.total_energy_wh).replace("—", "–")}{tooLow(w) && <small>too low</small>}</td>
+                      <td>{judged === null ? "–" : judged.toFixed(1)}</td>
+                      <td>{energyText(energy, "–")}{energy?.low && <small>too low</small>}</td>
                     </tr>
                   );
                 })}
