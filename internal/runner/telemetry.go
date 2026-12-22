@@ -75,6 +75,11 @@ type TelemetryOpts struct {
 	ManualWatts       float64
 	KWhRateUSD        float64
 	VLLMMetricsURL    string
+	// HardwareGPUs names the hardware doing the inference (the recipe's hardware_gpus). Automatic
+	// energy sampling needs it: without a name no sensor is known to belong to the run.
+	HardwareGPUs string
+	// QwenSettings is the settings snapshot the run launches with; nil loads it from WorkDir.
+	QwenSettings *harness.QwenSettings
 }
 
 // EnergyMonitor samples GPU/SoC power draw in the background during an agent run
@@ -93,16 +98,19 @@ type EnergyMonitor struct {
 	peakWatts  float64
 	samples    int
 
-	raplPath    string
-	raplStartUJ uint64
-	raplMaxUJ   uint64
+	host       sensorHost      // energyHost when the run started
+	gpuUUIDs   map[string]bool // the cards metered when source is "nvidia-smi"
+	unmeasured string          // why there is no reading; see WarnIfUnmeasured
 
 	stopCh chan struct{}
 	doneCh chan struct{}
 }
 
-// StartEnergyMonitor begins background power sampling if local energy tracking is active
-// (explicit power-cmd/watts, or running a local model with local nvidia-smi / RAPL / hwmon).
+// StartEnergyMonitor begins background power sampling for a run. An explicit power command or
+// watts figure always wins. Otherwise a run that counts as local (isLocal) is sampled only from
+// the NVIDIA cards that selectEnergySensor matches to its inference hardware; with none, the
+// returned monitor records no energy and WarnIfUnmeasured says why. It returns nil for a run that
+// is neither local nor explicitly metered.
 func StartEnergyMonitor(opts TelemetryOpts, isLocal bool) *EnergyMonitor {
 	kwh := opts.KWhRateUSD
 	if kwh <= 0 {
@@ -134,20 +142,15 @@ func StartEnergyMonitor(opts TelemetryOpts, isLocal bool) *EnergyMonitor {
 		m.source = "manual"
 		return m
 	} else if !isLocal {
-		// Only auto-sample host GPU/CPU energy when running a local model (or when explicitly asked).
+		// Only auto-sample host GPU energy when running a local model (or when explicitly asked).
 		return nil
-	} else if hasLocalNvidiaPower() {
-		m.source = "nvidia-smi"
-	} else if p, startUJ, maxUJ, ok := readLinuxRAPL(); ok {
-		m.source = "rapl"
-		m.raplPath = p
-		m.raplStartUJ = startUJ
-		m.raplMaxUJ = maxUJ
-		return m
-	} else if _, ok := readLinuxHwmonWatts(); ok {
-		m.source = "hwmon"
 	} else {
-		return nil
+		m.source = "nvidia-smi"
+		m.host = energyHost
+		m.gpuUUIDs, m.unmeasured = selectEnergySensor(opts, m.host)
+		if m.unmeasured != "" {
+			return m
+		}
 	}
 
 	m.stopCh = make(chan struct{})
@@ -190,6 +193,14 @@ func (m *EnergyMonitor) Stop(wallS float64) *runstore.EnergyInfo {
 	if m == nil {
 		return nil
 	}
+	e := m.stop(wallS)
+	if e == nil && m.unmeasured == "" {
+		m.unmeasured = m.source + " returned no usable reading"
+	}
+	return e
+}
+
+func (m *EnergyMonitor) stop(wallS float64) *runstore.EnergyInfo {
 	if m.stopCh != nil {
 		close(m.stopCh)
 		<-m.doneCh
@@ -213,33 +224,6 @@ func (m *EnergyMonitor) Stop(wallS float64) *runstore.EnergyInfo {
 			ElectricityUSD: round5((wh / 1000.0) * m.kwhRate),
 			Source:         "manual",
 		}
-
-	case "rapl":
-		if raw, err := os.ReadFile(m.raplPath); err == nil {
-			if endUJ, err := strconv.ParseUint(strings.TrimSpace(string(raw)), 10, 64); err == nil {
-				var diffUJ uint64
-				if endUJ >= m.raplStartUJ {
-					diffUJ = endUJ - m.raplStartUJ
-				} else if m.raplMaxUJ > m.raplStartUJ {
-					diffUJ = (m.raplMaxUJ - m.raplStartUJ) + endUJ
-				}
-				if diffUJ > 0 && wallS > 0 {
-					joules := float64(diffUJ) / 1e6
-					wh := joules / 3600.0
-					avgW := joules / wallS
-					return &runstore.EnergyInfo{
-						EnergyWh:       round3(wh),
-						AvgWatts:       round1(avgW),
-						PeakWatts:      round1(avgW),
-						Samples:        2,
-						KWhRateUSD:     m.kwhRate,
-						ElectricityUSD: round5((wh / 1000.0) * m.kwhRate),
-						Source:         "rapl",
-					}
-				}
-			}
-		}
-		return nil
 	}
 
 	m.mu.Lock()
@@ -292,15 +276,7 @@ func (m *EnergyMonitor) sampleWatts() (float64, bool) {
 		}
 		return parseWattsSum(string(out))
 	case "nvidia-smi":
-		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
-		defer cancel()
-		out, err := exec.CommandContext(ctx, "nvidia-smi", "--query-gpu=power.draw", "--format=csv,noheader,nounits").Output()
-		if err != nil {
-			return 0, false
-		}
-		return parseWattsSum(string(out))
-	case "hwmon":
-		return readLinuxHwmonWatts()
+		return sumNvidiaWatts(m.host.nvidiaGPUs(), m.gpuUUIDs)
 	}
 	return 0, false
 }
@@ -317,73 +293,6 @@ func parseWattsSum(raw string) (float64, bool) {
 		v, err := strconv.ParseFloat(clean, 64)
 		if err == nil && v > 0 && v < 10000 {
 			sum += v
-			found = true
-		}
-	}
-	return sum, found
-}
-
-func hasLocalNvidiaPower() bool {
-	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
-	defer cancel()
-	out, err := exec.CommandContext(ctx, "nvidia-smi", "--query-gpu=power.draw", "--format=csv,noheader,nounits").Output()
-	if err != nil {
-		return false
-	}
-	_, ok := parseWattsSum(string(out))
-	return ok
-}
-
-func readLinuxRAPL() (path string, uj uint64, maxUJ uint64, ok bool) {
-	if runtime.GOOS != "linux" {
-		return "", 0, 0, false
-	}
-	candidates := []string{
-		"/sys/class/powercap/intel-rapl:0/energy_uj",
-		"/sys/class/powercap/amd-rapl:0/energy_uj",
-	}
-	for _, p := range candidates {
-		raw, err := os.ReadFile(p)
-		if err != nil {
-			continue
-		}
-		v, err := strconv.ParseUint(strings.TrimSpace(string(raw)), 10, 64)
-		if err != nil {
-			continue
-		}
-		maxPath := filepath.Join(filepath.Dir(p), "max_energy_range_uj")
-		var maxV uint64
-		if mraw, err := os.ReadFile(maxPath); err == nil {
-			maxV, _ = strconv.ParseUint(strings.TrimSpace(string(mraw)), 10, 64)
-		}
-		return p, v, maxV, true
-	}
-	return "", 0, 0, false
-}
-
-func readLinuxHwmonWatts() (float64, bool) {
-	if runtime.GOOS != "linux" {
-		return 0, false
-	}
-	matches, _ := filepath.Glob("/sys/class/hwmon/hwmon*/power1_average")
-	if len(matches) == 0 {
-		matches, _ = filepath.Glob("/sys/class/hwmon/hwmon*/power1_input")
-	}
-	var sum float64
-	found := false
-	for _, p := range matches {
-		nameRaw, _ := os.ReadFile(filepath.Join(filepath.Dir(p), "name"))
-		name := strings.ToLower(strings.TrimSpace(string(nameRaw)))
-		if !strings.Contains(name, "amdgpu") && !strings.Contains(name, "nouveau") && !strings.Contains(name, "k10temp") && !strings.Contains(name, "coretemp") && !strings.Contains(name, "zenpower") {
-			continue
-		}
-		raw, err := os.ReadFile(p)
-		if err != nil {
-			continue
-		}
-		uw, err := strconv.ParseFloat(strings.TrimSpace(string(raw)), 64)
-		if err == nil && uw > 0 {
-			sum += uw / 1e6 // microwatts -> watts
 			found = true
 		}
 	}
