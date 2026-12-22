@@ -4,7 +4,8 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { DOT_RADIUS, overlaps, placeLabels } from "../src/chart.ts";
 import { orderRows } from "../src/order.ts";
 import { criterionName, criterionText, judgeScore, missingPicture, plainCost, plainTime, programText, rankText, scoreParts, standingText, withoutReferences } from "../src/plain.ts";
-import { frameAt, SCENES } from "../src/scenes.ts";
+import { EARNING, RULES } from "../src/rules.ts";
+import { angleOf, frameAt, SCENES } from "../src/scenes.ts";
 
 test("the scenes on the site match the task files", () => {
   const tasks = new URL("../../tasks/", import.meta.url);
@@ -34,6 +35,8 @@ test("everything the judges are asked to score has a plain name", () => {
 test("frameAt changes only the number of the frame", () => {
   assert.equal(frameAt("/media/a/cp_1.png/screenshots/cp_1.png", 2), "/media/a/cp_1.png/screenshots/cp_2.png");
   assert.equal(frameAt(undefined, 2), "");
+  assert.equal(angleOf("/media/a/b/screenshots/cp_1.png", "left"), "/media/a/b/offrail/cp_1_left.png");
+  assert.equal(angleOf("/elsewhere.png", "left"), "");
 });
 
 test("chart labels never cover each other or a dot, however crowded the chart is", () => {
@@ -123,4 +126,35 @@ test("time, cost and program names in plain words", () => {
 
 test("file references are left out of a judge's text, other brackets stay", () => {
   assert.equal(withoutReferences("Good rain (src/rain.js, lines 4-9). It glows (a bit)."), "Good rain. It glows (a bit).");
+});
+
+test("the numbers on How it works are those of the scoring and the checks", () => {
+  const go = (file) => readFileSync(new URL(`../../internal/${file}`, import.meta.url), "utf8");
+  const scoring = go("server/scoring_v22.go");
+  const policy = go("eval/policy.go");
+  const constant = (name) => Number(scoring.match(new RegExp(`^\\s*${name}\\s*=\\s*([\\d.]+)`, "m"))[1]);
+  const limit = (name) => policy.match(new RegExp(`^\\s*${name}:\\s*"?([\\d.]+)`, "m"))[1];
+  assert.deepEqual(
+    scoreParts({}, "v2.2").map((p) => p.max),
+    ["Craft", "Gate", "Efficiency", "Speed", "Perf", "Turing"].map((n) => constant(`v22Max${n}`)),
+  );
+  assert.equal(scoreParts({}, "v2.2").reduce((n, p) => n + p.max, 0), 10000);
+  assert.deepEqual([RULES.speedFullS, RULES.speedNoneS, RULES.costFullUSD, RULES.costNoneUSD], ["v22SpeedMinS", "v22SpeedMaxS", "v22CostMin", "v22CostMax"].map(constant));
+  assert.deepEqual([RULES.frameRatePoints, RULES.realTimePoints, RULES.electricityUSDPerKWh], ["v22MaxPerfFPS", "v22MaxPerfRT", "referenceKWhRateUSD"].map(constant));
+  assert.ok(scoring.includes(`clip01(b.Eval.AvgFPS/${RULES.fullFrameRate}.0)`));
+  assert.ok(scoring.includes(`(${RULES.judgeWeight}.0*jVal + sumH) / (${RULES.judgeWeight}.0 + float64(n))`));
+  assert.ok(scoring.includes("clip01(2.0*f/(m+8.0))"), "all points when half of the raters and four more take it for real");
+  assert.equal(limit("PinnedThreeVersion"), RULES.three);
+  assert.equal(RULES.pathTolerance, `${limit("RailPosTolM") * 1000} mm and ${limit("RailDirTolDeg")} degrees`);
+  assert.deepEqual(
+    [RULES.filmQuality, RULES.tilePx, RULES.realTimeFPS, RULES.realTimeSlowMs, RULES.stallMs, RULES.stalls],
+    ["FFmpegCRF", "TileSizePx", "RealtimeMinAvgFPS", "RealtimeMaxP95Ms", "StallThresholdMs", "MaxWindowStalls"].map((n) => Number(limit(n))),
+  );
+  // The words quote the same numbers.
+  assert.match(EARNING.efficiency.full, new RegExp(`\\$${RULES.costFullUSD} `));
+  assert.match(EARNING.efficiency.between, / 160 points/);
+  assert.match(EARNING.speed.full, new RegExp(`^${RULES.speedFullS / 60} minutes`));
+  assert.match(EARNING.speed.none, new RegExp(`^${RULES.speedNoneS / 3600} hours`));
+  assert.match(EARNING.speed.between, / 113 points/);
+  assert.match(EARNING.perf.full, new RegExp(`${RULES.fullFrameRate} frames a second \\(${RULES.frameRatePoints} points\\).*\\(${RULES.realTimePoints} points\\)`));
 });

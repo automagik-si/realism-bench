@@ -8,7 +8,7 @@ import {
   costKind, countText, criterionName, criterionText, effortText, idText, isSuite2Scoring, judgeScore, judgeWord, modelName, notCountedText, plainCost, plainTime, points,
   orderText, programText, runNotes, scoreParts, servedText, severalJudges, withoutReferences,
 } from "../plain.ts";
-import { findScene, sceneName, sceneOf, timecode, type Scene } from "../scenes.ts";
+import { ANGLES, CHECKS, findScene, sceneName, sceneOf, timecode, type Scene } from "../scenes.ts";
 import type { EvalReport, PanelReport, RunBundle, RunScoreSummary } from "../types";
 import { buildAgentCopyText, formatContextSlots, formatDetailRealityFooling, formatTokens, formatWh, friendlyModelName } from "../types";
 
@@ -457,20 +457,6 @@ function Making({ run }: { run: RunBundle }) {
 }
 
 /* The checks */
-
-const CHECKS: [keyof EvalReport, string][] = [
-  ["zero_asset_ok", "Uses no photos, models or fonts from outside"],
-  ["rail_ok", "Follows the set camera path"],
-  ["determinism_ok", "Draws the same picture every time"],
-  ["reload_ok", "Looks the same after a reload"],
-  ["seed_sensitive_ok", "Changes when the random seed changes"],
-  ["parity_ok", "Plays live as it was filmed"],
-  ["counterfactual_ok", "The light changes when the sign is switched off"],
-  ["motion_ok", "Moves"],
-  ["offrail_ok", "Is solid 3D from other angles"],
-];
-
-const ANGLES: [string, string][] = [["left", "From the left"], ["right", "From the right"], ["high", "From above"], ["reverse", "From behind"]];
 
 function Checks({ run, ev, scene }: { run: RunBundle; ev: EvalReport; scene?: Scene }) {
   const { meta } = run;

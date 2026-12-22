@@ -15,7 +15,6 @@
 
 .run section { margin-top: clamp(48px, 6vw, 84px); }
 .run h2 { margin-bottom: 12px; }
-.lead { max-width: 74ch; color: var(--muted); font-size: var(--size-lead); text-wrap: pretty; }
 
 .run-head { padding-top: 28px; }
 .run-marks { display: flex; flex-wrap: wrap; gap: 14px clamp(24px, 3.4vw, 52px); }
@@ -63,8 +62,6 @@
 .made { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 24px clamp(32px, 5vw, 80px); align-items: start; }
 .run pre { margin: 14px 0 0; padding: 14px 16px; border-radius: 10px; background: var(--st-sunk); overflow-x: auto; white-space: pre-wrap; }
 
-.checks { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr)); gap: 0 40px; }
-.checks li { padding: 9px 0; border-top: 1px solid var(--border); }
 .checks strong { margin-right: 6px; font-weight: 600; }
 .checks .pass strong { color: var(--good); }
 .checks .fail strong { color: var(--bad); }

@@ -8,13 +8,14 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { createServer } from "vite";
 
 const v23 = JSON.parse(readFileSync(new URL("./fixtures/v23.json", import.meta.url), "utf8"));
-let vite, Run, Ranking, Wall;
+let vite, Run, Ranking, Wall, About;
 
 before(async () => {
   vite = await createServer({ root: fileURLToPath(new URL("..", import.meta.url)), server: { middlewareMode: true, hmr: false, ws: false }, appType: "custom", logLevel: "error" });
   globalThis.window = { location: new URL("http://localhost/"), history: { state: null } }; // links read the address
   Run = await vite.ssrLoadModule("/src/pages/Run.tsx");
   Ranking = await vite.ssrLoadModule("/src/components/Ranking.tsx");
+  About = await vite.ssrLoadModule("/src/pages/About.tsx");
   Wall = await vite.ssrLoadModule("/src/components/Wall.tsx");
 });
 after(() => vite.close());
@@ -121,4 +122,33 @@ test("a panel's criteria stand once, with the score of every judge that counts",
   // The server sends null when a judge gave no criteria.
   const older = { ...run, judges: run.judges.map((j) => (j.judge_model === "claude-opus-5-6" ? { ...j, criteria: null } : j)) };
   assert.match(text(Run.RunView, { run: older }), /The steel counter Gemini 4 Neon \d+\.\d of 10 Steam/);
+});
+
+test("How it works says only what is true for the version that is served", () => {
+  const panelOnly = /own company|fixed panel|not told who made|Failed attempts are published/;
+  const singleOnly = /One judge for each scene|not hidden from it|You do not see the failures/;
+  const { judge_panel, season, ...board } = v23.leaderboard;
+  const v22 = { ...board, scoring_version: "v2.2", judge_models: ["gemini-4-neon-medium", "gpt-6.3-astra"], provisional: true, verified_reality_votes: 0 };
+  v22.rows = v22.rows.map((r, i) => (i ? r : { ...r, is_local: true, has_energy: true }));
+
+  const now = text(About.AboutView, { data: v22 });
+  assert.match(now, singleOnly);
+  assert.doesNotMatch(now, panelOnly);
+  assert.match(now, /In this list the judges are Gemini 4 Neon Medium and GPT-6\.3 Astra/);
+  assert.match(now, /power was read from the wrong chip/);
+  assert.match(now, /There are none yet, so today the picture score comes only from AI/);
+
+  const later = text(About.AboutView, { data: v23.leaderboard });
+  assert.match(later, /a judge also never scores a model from its own company/);
+  assert.match(later, /fixed panel\. It is made up of/);
+  assert.doesNotMatch(later, singleOnly);
+
+  const offline = text(About.AboutView, { data: null });
+  assert.doesNotMatch(offline, panelOnly);
+  assert.doesNotMatch(offline, singleOnly);
+  for (const page of [now, later, offline]) {
+    assert.match(page, /That is an opinion, not a measurement/);
+    assert.match(page, /up to 10,000 points/);
+    assert.doesNotMatch(page, /100% fair|undefined|NaN/);
+  }
 });
