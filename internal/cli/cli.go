@@ -1077,7 +1077,7 @@ func cmdSubmit(args []string) error {
 			targetID = bundle.Meta.ID
 		}
 		explicitOrchOnly := *patchOrch && resolvedRecipe == nil && !*patchJudge
-		wantJudge := *patchJudge || (!explicitOrchOnly && resolvedRecipe == nil && bundle.Meta.Recipe == nil && bundle.Judge != nil)
+		wantJudge := *patchJudge || (!explicitOrchOnly && resolvedRecipe == nil && bundle.Meta.Recipe == nil && (bundle.Judge != nil || len(bundle.Judges) > 0))
 		wantRecipe := resolvedRecipe != nil || (!*patchJudge && !explicitOrchOnly && bundle.Meta.Recipe != nil)
 		wantOrch := (*patchOrch || recomputedOrch) && bundle.Meta.Orchestration != nil
 		if *patchOrch && bundle.Meta.Orchestration == nil {
