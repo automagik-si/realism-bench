@@ -10,3 +10,4 @@ __pycache__/
 web/node_modules/
 tasks/_starter-scene/node_modules/
 tasks/_starter-scene/dist/
+go-test.json
