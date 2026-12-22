@@ -1,6 +1,10 @@
 package runner
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/automagik-si/realism-bench/v2/internal/runstore"
+)
 
 // tokenPrice is in USD per 1M tokens.
 type tokenPrice struct{ in, cacheRead, cacheWrite, out float64 }
@@ -29,14 +33,20 @@ const (
 // Cache writes are the default lifetime: 5 minutes at Anthropic, 30 minutes at OpenAI. Google
 // charges them as ordinary input until 2027-01-12, then 1.25x input on Gemini 4 models.
 var modelPrices = map[string]modelPrice{
-	"claude-fable-5-2":  {tokenPrice{8, 0.20, 10, 40}, 0, tokenPrice{}, anthropicPrices, "2026-12-22"},
-	"claude-opus-5-6":   {tokenPrice{4, 0.20, 5, 20}, 0, tokenPrice{}, anthropicPrices, "2026-12-22"},
-	"claude-opus-5-5":   {tokenPrice{4, 0.20, 5, 20}, 0, tokenPrice{}, anthropicPrices, "2026-12-22"},
-	"claude-opus-5":     {tokenPrice{5, 0.50, 6.25, 25}, 0, tokenPrice{}, anthropicPrices, "2026-12-22"},
-	"claude-sonnet-5-6": {tokenPrice{2, 0.10, 2.50, 10}, 0, tokenPrice{}, anthropicPrices, "2026-12-22"},
-	"claude-sonnet-5-5": {tokenPrice{2, 0.10, 2.50, 10}, 0, tokenPrice{}, anthropicPrices, "2026-12-22"},
-	"claude-sonnet-5":   {tokenPrice{2, 0.20, 2.50, 10}, 0, tokenPrice{}, anthropicPrices, "2026-12-22"},
-	"claude-haiku-5-5":  {tokenPrice{0.10, 0.01, 0.125, 0.50}, 100_000, tokenPrice{0.50, 0.05, 0.625, 2.50}, anthropicPrices, "2026-12-22"},
+	"claude-fable-5-2":          {tokenPrice{8, 0.20, 10, 40}, 0, tokenPrice{}, anthropicPrices, "2026-12-22"},
+	"claude-fable-5-1":          {tokenPrice{10, 0.25, 12.50, 50}, 0, tokenPrice{}, anthropicPrices, "2026-12-22"},
+	"claude-fable-5":            {tokenPrice{10, 1, 12.50, 50}, 0, tokenPrice{}, anthropicPrices, "2026-12-22"},
+	"claude-opus-5-6":           {tokenPrice{4, 0.20, 5, 20}, 0, tokenPrice{}, anthropicPrices, "2026-12-22"},
+	"claude-opus-5-5":           {tokenPrice{4, 0.20, 5, 20}, 0, tokenPrice{}, anthropicPrices, "2026-12-22"},
+	"claude-opus-5":             {tokenPrice{5, 0.50, 6.25, 25}, 0, tokenPrice{}, anthropicPrices, "2026-12-22"},
+	"claude-opus-4-8":           {tokenPrice{5, 0.50, 6.25, 25}, 0, tokenPrice{}, anthropicPrices, "2026-12-22"},
+	"claude-opus-4-7":           {tokenPrice{5, 0.50, 6.25, 25}, 0, tokenPrice{}, anthropicPrices, "2026-12-22"},
+	"claude-sonnet-5-6":         {tokenPrice{2, 0.10, 2.50, 10}, 0, tokenPrice{}, anthropicPrices, "2026-12-22"},
+	"claude-sonnet-5-5":         {tokenPrice{2, 0.10, 2.50, 10}, 0, tokenPrice{}, anthropicPrices, "2026-12-22"},
+	"claude-sonnet-5":           {tokenPrice{2, 0.20, 2.50, 10}, 0, tokenPrice{}, anthropicPrices, "2026-12-22"},
+	"claude-haiku-5-5":          {tokenPrice{0.10, 0.01, 0.125, 0.50}, 100_000, tokenPrice{0.50, 0.05, 0.625, 2.50}, anthropicPrices, "2026-12-22"},
+	"claude-haiku-4-5":          {tokenPrice{1, 0.10, 1.25, 5}, 0, tokenPrice{}, anthropicPrices, "2026-12-22"},
+	"claude-haiku-4-5-20251001": {tokenPrice{1, 0.10, 1.25, 5}, 0, tokenPrice{}, anthropicPrices, "2026-12-22"},
 
 	"gpt-6.3-astra": {tokenPrice{8, 0.40, 10, 40}, openAILongContext, tokenPrice{16, 0.80, 20, 60}, openAIPrices, "2026-12-22"},
 	"gpt-6.2-astra": {tokenPrice{8, 0.40, 10, 40}, openAILongContext, tokenPrice{16, 0.80, 20, 60}, openAIPrices, "2026-12-22"},
@@ -54,14 +64,17 @@ var modelPrices = map[string]modelPrice{
 }
 
 // findModelPrice looks up a model as harnesses name it: with or without a provider path in front
-// and a reasoning effort behind.
+// and a reasoning effort behind. A route to a local runtime ("ollama/...") never has a price.
 func findModelPrice(model string) (modelPrice, bool) {
+	if runstore.ModelHintsLocal(model) {
+		return modelPrice{}, false
+	}
 	m := strings.ToLower(strings.TrimSpace(model))
 	m = m[strings.LastIndex(m, "/")+1:]
 	if p, ok := modelPrices[m]; ok {
 		return p, true
 	}
-	for _, effort := range []string{"-minimal", "-low", "-medium", "-high", "-xhigh", "-max"} {
+	for _, effort := range runstore.ModelEffortSuffixes {
 		if base, found := strings.CutSuffix(m, effort); found {
 			p, ok := modelPrices[base]
 			return p, ok
@@ -98,17 +111,18 @@ func requestCostUSD(model string, prompt int64, t requestTokens) (float64, bool)
 
 // EstimateCloudCostUSD prices the token totals of a whole run at list price, for harnesses that
 // report neither a cost nor the size of each request. Without request sizes the higher tier cannot
-// be applied, so a total that is large enough to have reached it gives a minimum, with a warning.
-func EstimateCloudCostUSD(model string, inputTok, cachedTok, outputTok int64) (float64, bool) {
+// be applied, so a total that is large enough to have reached it gives a minimum: a warning, and
+// coverage "partial".
+func EstimateCloudCostUSD(model string, inputTok, cachedTok, outputTok int64) (usd float64, coverage string, ok bool) {
 	p, ok := findModelPrice(model)
 	if !ok {
 		warnUnpriced(map[string]bool{model: true})
-		return 0, false
+		return 0, "", false
 	}
 	t := requestTokens{in: inputTok, cacheRead: cachedTok, out: outputTok}
 	if p.tierAbove > 0 && t.prompt() > p.tierAbove {
 		warnUsage("%s costs more for requests above %d prompt tokens, and this harness does not report request sizes; cost is a minimum", model, p.tierAbove)
+		coverage = "partial"
 	}
-	usd := p.cost(t)
-	return usd, usd > 0
+	return p.cost(t), coverage, true
 }

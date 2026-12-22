@@ -1994,13 +1994,13 @@ func collectUsageWithDirectMeta(opts TelemetryOpts, startedAt, endedAt time.Time
 	case "qwen", "qwen-code":
 		u = parseQwenSessionUsageWithRuntimeDirs(opts.WorkDir, collectQwenCandidateRuntimeDirs(opts.QwenRuntimeDir, opts.QwenRuntimeDirs), startedAt, endedAt)
 	case "claude":
-		u = parseClaudeSessionUsage(opts.WorkDir, startedAt, endedAt)
+		u = parseClaudeSessionUsage(opts.WorkDir, startedAt, endedAt, isLocal)
 		pricedByRequest = u != nil
 	case "codex":
-		u = parseCodexSessionUsage(opts.WorkDir, opts.Model, startedAt, endedAt)
+		u = parseCodexSessionUsage(opts.WorkDir, opts.Model, startedAt, endedAt, isLocal)
 		pricedByRequest = u != nil
 	case "agy":
-		u = parseAgySessionUsage(opts.WorkDir, opts.Model, startedAt, endedAt)
+		u = parseAgySessionUsage(opts.WorkDir, opts.Model, startedAt, endedAt, isLocal)
 		pricedByRequest = u != nil
 	}
 	if u == nil {
@@ -2008,9 +2008,7 @@ func collectUsageWithDirectMeta(opts TelemetryOpts, startedAt, endedAt time.Time
 	}
 	if isLocal {
 		u.IsLocal = true
-		if u.CostSource == "pricing_table" { // a local server has no list price, whatever name it answers to
-			u.CostUSD, u.CostSource = 0, ""
-		}
+		u.CostUSD, u.CostSource, u.CostCoverage = 0, "", "" // harnesses report cloud prices for local servers too
 	}
 
 	var directMeta directUsageMeta
@@ -2055,7 +2053,7 @@ func collectUsageWithDirectMeta(opts TelemetryOpts, startedAt, endedAt time.Time
 
 	if opts.ManualCostUSD > 0 {
 		u.CostUSD = round5(opts.ManualCostUSD)
-		u.CostSource = "manual"
+		u.CostSource, u.CostCoverage = "manual", ""
 	} else if u.CostUSD > 0 {
 		u.CostUSD = round5(u.CostUSD)
 		if u.CostSource == "" {
@@ -2066,11 +2064,14 @@ func collectUsageWithDirectMeta(opts TelemetryOpts, startedAt, endedAt time.Time
 			u.CostUSD = round5(energy.ElectricityUSD)
 			u.CostSource = "electricity"
 		}
-	} else if !pricedByRequest && (u.InputTokens > 0 || u.OutputTokens > 0) {
-		if est, ok := EstimateCloudCostUSD(opts.Model, u.InputTokens, u.CachedInputTokens, u.OutputTokens); ok {
+	} else if !pricedByRequest && (u.InputTokens > 0 || u.CachedInputTokens > 0 || u.OutputTokens > 0) {
+		if est, coverage, ok := EstimateCloudCostUSD(opts.Model, u.InputTokens, u.CachedInputTokens, u.OutputTokens); ok {
 			u.CostUSD = round5(est)
-			u.CostSource = "pricing_table"
+			u.CostSource, u.CostCoverage = "pricing_table", coverage
 		}
+	}
+	if u.CostUSD == 0 { // nothing was priced, or the cost rounds to zero
+		u.CostSource, u.CostCoverage = "", ""
 	}
 
 	if !u.IsLocal && u.TotalTokens == 0 && u.CostUSD == 0 {

@@ -28,7 +28,7 @@ func TestMixedModels(t *testing.T) {
 		{"not recorded", opus, nil, false},
 		{"same name", opus, map[string]int64{"claude-opus-5-6": 9}, false},
 		{"long context, date and latest", opus, map[string]int64{"claude-opus-5-6[1m]": 9, "Claude-Opus-5.6-20260101": 9, "anthropic/claude-opus-5-6-2026-01-01": 9, "claude-opus-5-6-latest": 9}, false},
-		{"tiered and effort", neon, map[string]int64{"gemini-4-neon-tiered": 9, "gemini-4-neon-medium": 9, "gemini-4-neon-tiered-high": 9}, false},
+		{"tiered and effort", neon, map[string]int64{"gemini-4-neon-tiered": 9, "gemini-4-neon-medium": 9, "gemini-4-neon-tiered-high": 9, "gemini-4-neon-off": 9, "gemini-4-neon-fast": 9}, false},
 		{"small helper", opus, map[string]int64{"claude-opus-5-6": 900, "claude-haiku-5-5": 1}, true},
 		{"other version", sol, map[string]int64{"gpt-6.1-sol": 9}, true},
 		{"other vendor only", opus, map[string]int64{"gpt-6.2-sol": 9}, true},

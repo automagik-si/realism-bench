@@ -18,7 +18,7 @@ func comparableModel(name string) string {
 	for before := ""; before != name; {
 		before = name
 		// "-tiered" is agy's marker for a price that depends on the prompt size.
-		for _, suffix := range append([]string{"[1m]", "-latest", "-tiered"}, judgeEffortSuffixes...) {
+		for _, suffix := range append([]string{"[1m]", "-latest", "-tiered", "-fast"}, runstore.ModelEffortSuffixes...) {
 			name = strings.TrimSuffix(name, suffix)
 		}
 		name = modelDate.ReplaceAllString(name, "")

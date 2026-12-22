@@ -334,7 +334,8 @@ func readCodexTokenEvents(fp, fallbackModel string) []codexTokenEvent {
 // parseCodexSessionUsage sums what each rollout of the run spent itself. total_token_usage is
 // cumulative per rollout and never includes other rollouts, but a rollout can open with a total
 // inherited from an earlier one, so spending is counted as increases over that baseline.
-func parseCodexSessionUsage(workDir, fallbackModel string, startedAt, endedAt time.Time) *runstore.UsageInfo {
+// A local run is only counted, not priced.
+func parseCodexSessionUsage(workDir, fallbackModel string, startedAt, endedAt time.Time, local bool) *runstore.UsageInfo {
 	roots, children := findCodexRollouts(workDir, startedAt, endedAt)
 	win := usageWindow{startedAt.Add(-10 * time.Second), endedAt.Add(30 * time.Second)}
 	var out runstore.UsageInfo
@@ -379,6 +380,9 @@ func parseCodexSessionUsage(workDir, fallbackModel string, startedAt, endedAt ti
 				ctxIn = ev.last.Input
 			}
 			write := min(d.CacheWrite, fresh)
+			if local {
+				continue
+			}
 			if c, ok := requestCostUSD(ev.model, ctxIn, requestTokens{in: fresh - write, cacheRead: d.Cached, cacheWrite: write, out: d.Output}); ok {
 				cost += c
 			} else if d.size() > 0 {
@@ -389,6 +393,7 @@ func parseCodexSessionUsage(workDir, fallbackModel string, startedAt, endedAt ti
 	return finishTableUsage(out, cost, unpriced)
 }
 
+// finishTableUsage completes the usage of a harness that never reports a cost itself.
 func finishTableUsage(out runstore.UsageInfo, cost float64, unpriced map[string]bool) *runstore.UsageInfo {
 	out.TotalTokens = out.InputTokens + out.CachedInputTokens + out.OutputTokens
 	if out.TotalTokens == 0 {
@@ -399,7 +404,16 @@ func finishTableUsage(out runstore.UsageInfo, cost float64, unpriced map[string]
 		out.CostUSD = round5(cost)
 		out.CostSource = "pricing_table"
 	}
+	out.CostCoverage = costCoverage(unpriced)
 	return &out
+}
+
+// costCoverage marks a cost that leaves out the tokens of unpriced models.
+func costCoverage(unpriced map[string]bool) string {
+	if len(unpriced) > 0 {
+		return "partial"
+	}
+	return ""
 }
 
 // ---- Claude Code ----
@@ -496,7 +510,8 @@ func claudeSubagentLogs(session string) []string {
 // parseClaudeSessionUsage counts each API response of the run once, by message id, across the
 // session log and its subagent logs. One response spans several records, and a forked subagent or
 // session starts with a copy of its parent's records, so ids repeat within and between files.
-func parseClaudeSessionUsage(workDir string, startedAt, endedAt time.Time) *runstore.UsageInfo {
+// A local run is not priced from the table.
+func parseClaudeSessionUsage(workDir string, startedAt, endedAt time.Time, local bool) *runstore.UsageInfo {
 	win := usageWindow{startedAt.Add(-5 * time.Second), endedAt.Add(15 * time.Second)}
 	type msgUsage struct {
 		in, cacheRead, cacheCreate, out int64
@@ -554,10 +569,14 @@ func parseClaudeSessionUsage(workDir string, startedAt, endedAt time.Time) *runs
 					cur.session = session
 				}
 				// Early or copied records of a response carry partial usage; keep the fullest.
+				oneHour := min(max(u.CacheCreation.OneHour, 0), u.CacheCreationInputTokens)
+				if u.CacheCreationInputTokens == cur.cacheCreate { // copies can lack the breakdown
+					oneHour = max(oneHour, cur.cacheCreate1h)
+				}
 				in, curIn := u.InputTokens+u.CacheCreationInputTokens+u.CacheReadInputTokens, cur.in+cur.cacheCreate+cur.cacheRead
 				if u.OutputTokens > cur.out || (u.OutputTokens == cur.out && in >= curIn) {
 					cur.in, cur.cacheCreate, cur.cacheRead, cur.out = u.InputTokens, u.CacheCreationInputTokens, u.CacheReadInputTokens, u.OutputTokens
-					cur.cacheCreate1h = min(u.CacheCreation.OneHour, u.CacheCreationInputTokens)
+					cur.cacheCreate1h = oneHour
 					if rec.Message.Model != "" {
 						cur.model = rec.Message.Model
 					}
@@ -582,7 +601,7 @@ func parseClaudeSessionUsage(workDir string, startedAt, endedAt time.Time) *runs
 		out.CachedInputTokens += mu.cacheRead
 		out.OutputTokens += mu.out
 		addServed(&out, mu.model, mu.in+mu.cacheCreate+mu.cacheRead+mu.out)
-		if reported[mu.session] > 0 {
+		if local || reported[mu.session] > 0 {
 			continue
 		}
 		if mu.cost > 0 {
@@ -604,6 +623,7 @@ func parseClaudeSessionUsage(workDir string, startedAt, endedAt time.Time) *runs
 	} else if harnessCost > 0 {
 		out.CostSource = "harness"
 	}
+	out.CostCoverage = costCoverage(unpriced)
 	return &out
 }
 
@@ -706,7 +726,8 @@ func findAgyRoot(workDir string, startedAt, endedAt time.Time) string {
 
 // parseAgySessionUsage sums the per-request token rows of the run's root conversation and of
 // every subagent conversation reachable from it through the ids agy records at creation.
-func parseAgySessionUsage(workDir, fallbackModel string, startedAt, endedAt time.Time) *runstore.UsageInfo {
+// A local run is only counted, not priced.
+func parseAgySessionUsage(workDir, fallbackModel string, startedAt, endedAt time.Time, local bool) *runstore.UsageInfo {
 	root := findAgyRoot(workDir, startedAt, endedAt)
 	if root == "" {
 		return nil
@@ -740,6 +761,9 @@ func parseAgySessionUsage(workDir, fallbackModel string, startedAt, endedAt time
 			out.OutputTokens += rec.OutputTokens
 			out.ReasoningTokens += rec.ThinkingTokens
 			addServed(&out, rec.Model, rec.InputTokens+rec.CacheReadTokens+rec.OutputTokens)
+			if local {
+				return true
+			}
 			model := rec.Model
 			if model == "" {
 				model = fallbackModel
