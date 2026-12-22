@@ -2659,8 +2659,7 @@ func parseOmpStyleUsageFiles(allFiles []string) *runstore.UsageInfo {
 		if err != nil {
 			continue
 		}
-		sc := bufio.NewScanner(f)
-		sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
+		sc := newJSONLScanner(f, fp)
 		for sc.Scan() {
 			var rec struct {
 				Type    string `json:"type"`
@@ -2706,352 +2705,10 @@ func parseOmpStyleUsageFiles(allFiles []string) *runstore.UsageInfo {
 	return &out
 }
 
-// parseClaudeSessionUsage reads Claude Code JSONL logs for workDir, deduplicating streaming chunks by message.id.
-func parseClaudeSessionUsage(workDir string, startedAt, endedAt time.Time) *runstore.UsageInfo {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return nil
-	}
-	encoded := encodeClaudeDir(workDir)
-	projDir := filepath.Join(home, ".claude", "projects", encoded)
-	candidates, _ := filepath.Glob(filepath.Join(projDir, "*.jsonl"))
-	if len(candidates) == 0 {
-		candidates, _ = filepath.Glob(filepath.Join(home, ".claude", "projects", "*"+filepath.Base(workDir)+"*", "*.jsonl"))
-	}
-
-	winStart := startedAt.Add(-5 * time.Second)
-	winEnd := endedAt.Add(15 * time.Second)
-
-	type msgUsage struct {
-		in, cacheRead, cacheCreate, out int64
-		model                           string
-		cost                            float64
-	}
-	byMsg := map[string]msgUsage{}
-	var anonCost float64
-	matched := false
-
-	for _, fp := range candidates {
-		st, err := os.Stat(fp)
-		if err != nil || st.ModTime().Before(winStart) || st.ModTime().After(winEnd) {
-			continue
-		}
-		f, err := os.Open(fp)
-		if err != nil {
-			continue
-		}
-		sc := bufio.NewScanner(f)
-		sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
-		for sc.Scan() {
-			var rec struct {
-				Type         string  `json:"type"`
-				CWD          string  `json:"cwd"`
-				CostUSD      float64 `json:"costUSD"`
-				TotalCostUSD float64 `json:"total_cost_usd"`
-				Message      struct {
-					ID    string `json:"id"`
-					Model string `json:"model"`
-					Usage struct {
-						InputTokens              int64 `json:"input_tokens"`
-						CacheCreationInputTokens int64 `json:"cache_creation_input_tokens"`
-						CacheReadInputTokens     int64 `json:"cache_read_input_tokens"`
-						OutputTokens             int64 `json:"output_tokens"`
-					} `json:"usage"`
-				} `json:"message"`
-			}
-			if json.Unmarshal(sc.Bytes(), &rec) != nil {
-				continue
-			}
-			if rec.CWD != "" && filepath.Clean(rec.CWD) != filepath.Clean(workDir) {
-				continue
-			}
-			if rec.TotalCostUSD > anonCost {
-				anonCost = rec.TotalCostUSD
-				matched = true
-			}
-			u := rec.Message.Usage
-			if rec.Type == "assistant" && (u.InputTokens > 0 || u.OutputTokens > 0 || u.CacheReadInputTokens > 0 || u.CacheCreationInputTokens > 0) {
-				matched = true
-				key := rec.Message.ID
-				if key == "" {
-					key = strconv.Itoa(len(byMsg))
-				}
-				cur := byMsg[key]
-				if u.OutputTokens >= cur.out {
-					cur.in = u.InputTokens
-					cur.cacheCreate = u.CacheCreationInputTokens
-					cur.cacheRead = u.CacheReadInputTokens
-					cur.out = u.OutputTokens
-					if rec.Message.Model != "" {
-						cur.model = rec.Message.Model
-					}
-				}
-				if rec.CostUSD > cur.cost {
-					cur.cost = rec.CostUSD
-				}
-				byMsg[key] = cur
-			}
-		}
-		_ = f.Close()
-	}
-	if !matched {
-		return nil
-	}
-	var out runstore.UsageInfo
-	var directCost, tableCost float64
-	for _, mu := range byMsg {
-		out.InputTokens += mu.in + mu.cacheCreate
-		out.CachedInputTokens += mu.cacheRead
-		out.OutputTokens += mu.out
-		directCost += mu.cost
-		if mu.cost == 0 && mu.model != "" {
-			if c, ok := estimateWithCacheWrite(mu.model, mu.in, mu.cacheRead, mu.cacheCreate, mu.out, false); ok {
-				tableCost += c
-			}
-		}
-	}
-	if anonCost > directCost {
-		directCost = anonCost
-	}
-	out.TotalTokens = out.InputTokens + out.CachedInputTokens + out.OutputTokens
-	if directCost > 0 {
-		out.CostUSD = directCost
-		out.CostSource = "harness"
-	} else if tableCost > 0 {
-		out.CostUSD = tableCost
-		out.CostSource = "pricing_table"
-	}
-	return &out
-}
-
-// parseAgySessionUsage reads Antigravity CLI transcripts matching workDir and sums token usage & list-price cost.
-func parseAgySessionUsage(workDir, fallbackModel string, startedAt, endedAt time.Time) *runstore.UsageInfo {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return nil
-	}
-	winStart := startedAt.Add(-10 * time.Second)
-	winEnd := endedAt.Add(30 * time.Second)
-	cleanWork := filepath.ToSlash(filepath.Clean(workDir))
-	// Also match by trailing "<task>/<slug>" run folder in case symlinks differ
-	runTail := ""
-	if parts := strings.Split(cleanWork, "/"); len(parts) >= 3 && parts[len(parts)-1] == "workspace" {
-		runTail = parts[len(parts)-3] + "/" + parts[len(parts)-2]
-	}
-
-	var candidates []string
-	for _, root := range []string{"antigravity-cli", "antigravity"} {
-		m1, _ := filepath.Glob(filepath.Join(home, ".gemini", root, "brain", "*", ".system_generated", "logs", "transcript.jsonl"))
-		candidates = append(candidates, m1...)
-	}
-
-	var best *runstore.UsageInfo
-	for _, fp := range candidates {
-		st, err := os.Stat(fp)
-		if err != nil || st.ModTime().Before(winStart) || st.ModTime().After(winEnd) {
-			continue
-		}
-		f, err := os.Open(fp)
-		if err != nil {
-			continue
-		}
-		sc := bufio.NewScanner(f)
-		sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
-		var u runstore.UsageInfo
-		var costSum float64
-		matchedDir := false
-		for sc.Scan() {
-			line := sc.Text()
-			if !matchedDir {
-				if strings.Contains(line, cleanWork) || (runTail != "" && strings.Contains(line, runTail)) {
-					matchedDir = true
-				}
-			}
-			if !strings.Contains(line, `"input_tokens"`) {
-				continue
-			}
-			var rec struct {
-				Model           string `json:"model"`
-				InputTokens     int64  `json:"input_tokens"`
-				CacheReadTokens int64  `json:"cache_read_tokens"`
-				OutputTokens    int64  `json:"output_tokens"`
-				ThinkingTokens  int64  `json:"thinking_tokens"`
-			}
-			if json.Unmarshal([]byte(line), &rec) != nil {
-				continue
-			}
-			u.InputTokens += rec.InputTokens
-			u.CachedInputTokens += rec.CacheReadTokens
-			u.OutputTokens += rec.OutputTokens
-			u.ReasoningTokens += rec.ThinkingTokens
-			m := rec.Model
-			if m == "" {
-				m = fallbackModel
-			}
-			if c, ok := estimateWithCacheWrite(m, rec.InputTokens, rec.CacheReadTokens, 0, rec.OutputTokens, false); ok {
-				costSum += c
-			}
-		}
-		_ = f.Close()
-		if matchedDir && (u.InputTokens > 0 || u.CachedInputTokens > 0 || u.OutputTokens > 0) {
-			u.TotalTokens = u.InputTokens + u.CachedInputTokens + u.OutputTokens
-			if costSum > 0 {
-				u.CostUSD = round5(costSum)
-				u.CostSource = "pricing_table"
-			}
-			if best == nil || u.TotalTokens > best.TotalTokens {
-				cp := u
-				best = &cp
-			}
-		}
-	}
-	return best
-}
-
-// parseCodexSessionUsage reads Codex rollout JSONL logs matching workDir and computes exact
-// per-turn token deltas with >272K long-context pricing awareness (matching worthit).
-func parseCodexSessionUsage(workDir, fallbackModel string, startedAt, endedAt time.Time) *runstore.UsageInfo {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return nil
-	}
-	dayDir := filepath.Join(home, ".codex", "sessions", startedAt.Format("2006"), startedAt.Format("01"), startedAt.Format("02"))
-	candidates, _ := filepath.Glob(filepath.Join(dayDir, "*.jsonl"))
-	if endedAt.Format("2006-01-02") != startedAt.Format("2006-01-02") {
-		endDir := filepath.Join(home, ".codex", "sessions", endedAt.Format("2006"), endedAt.Format("01"), endedAt.Format("02"))
-		more, _ := filepath.Glob(filepath.Join(endDir, "*.jsonl"))
-		candidates = append(candidates, more...)
-	}
-
-	winStart := startedAt.Add(-10 * time.Second)
-	winEnd := endedAt.Add(30 * time.Second)
-	cleanWork := filepath.Clean(workDir)
-
-	var best *runstore.UsageInfo
-	for _, fp := range candidates {
-		st, err := os.Stat(fp)
-		if err != nil || st.ModTime().Before(winStart) || st.ModTime().After(winEnd) {
-			continue
-		}
-		f, err := os.Open(fp)
-		if err != nil {
-			continue
-		}
-		sc := bufio.NewScanner(f)
-		sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
-		cwdMatch := false
-		curModel := fallbackModel
-		var prevIn, prevCR, prevOut int64
-		var hasPrev bool
-		var costSum float64
-		var last runstore.UsageInfo
-		hasTok := false
-		for sc.Scan() {
-			line := sc.Bytes()
-			var header struct {
-				Type    string `json:"type"`
-				Payload struct {
-					Type  string `json:"type"`
-					CWD   string `json:"cwd"`
-					Model string `json:"model"`
-					Info  *struct {
-						TotalTokenUsage *struct {
-							InputTokens           int64 `json:"input_tokens"`
-							CachedInputTokens     int64 `json:"cached_input_tokens"`
-							OutputTokens          int64 `json:"output_tokens"`
-							ReasoningOutputTokens int64 `json:"reasoning_output_tokens"`
-							TotalTokens           int64 `json:"total_tokens"`
-						} `json:"total_token_usage"`
-						LastTokenUsage *struct {
-							InputTokens int64 `json:"input_tokens"`
-						} `json:"last_token_usage"`
-					} `json:"info"`
-				} `json:"payload"`
-			}
-			if json.Unmarshal(line, &header) != nil {
-				continue
-			}
-			if header.Type == "session_meta" {
-				if filepath.Clean(header.Payload.CWD) == cleanWork {
-					cwdMatch = true
-				} else if header.Payload.CWD != "" {
-					break
-				}
-			}
-			if header.Type == "turn_context" && header.Payload.Model != "" {
-				curModel = header.Payload.Model
-			}
-			if header.Type == "event_msg" && header.Payload.Type == "token_count" && header.Payload.Info != nil && header.Payload.Info.TotalTokenUsage != nil {
-				tu := header.Payload.Info.TotalTokenUsage
-				if hasPrev && tu.InputTokens == prevIn && tu.CachedInputTokens == prevCR && tu.OutputTokens == prevOut {
-					continue
-				}
-				var dInAll, dCR, dOut int64
-				if !hasPrev {
-					dInAll, dCR, dOut = tu.InputTokens, tu.CachedInputTokens, tu.OutputTokens
-					hasPrev = true
-				} else {
-					if tu.InputTokens > prevIn {
-						dInAll = tu.InputTokens - prevIn
-					}
-					if tu.CachedInputTokens > prevCR {
-						dCR = tu.CachedInputTokens - prevCR
-					}
-					if tu.OutputTokens > prevOut {
-						dOut = tu.OutputTokens - prevOut
-					}
-				}
-				prevIn, prevCR, prevOut = tu.InputTokens, tu.CachedInputTokens, tu.OutputTokens
-
-				dIn := dInAll - dCR
-				if dIn < 0 {
-					dIn = dInAll
-				}
-				ctxIn := dInAll
-				if header.Payload.Info.LastTokenUsage != nil && header.Payload.Info.LastTokenUsage.InputTokens > 0 {
-					ctxIn = header.Payload.Info.LastTokenUsage.InputTokens
-				}
-				if c, ok := estimateWithCacheWrite(curModel, dIn, dCR, 0, dOut, ctxIn > 272000); ok {
-					costSum += c
-				}
-
-				nonCached := tu.InputTokens - tu.CachedInputTokens
-				if nonCached < 0 {
-					nonCached = tu.InputTokens
-				}
-				last = runstore.UsageInfo{
-					InputTokens:       nonCached,
-					CachedInputTokens: tu.CachedInputTokens,
-					OutputTokens:      tu.OutputTokens,
-					ReasoningTokens:   tu.ReasoningOutputTokens,
-					TotalTokens:       tu.TotalTokens,
-				}
-				hasTok = true
-			}
-		}
-		_ = f.Close()
-		if cwdMatch && hasTok {
-			if costSum > 0 {
-				last.CostUSD = round5(costSum)
-				last.CostSource = "pricing_table"
-			}
-			cp := last
-			best = &cp
-		}
-	}
-	return best
-}
-
 func encodeSessionDir(workDir string) string {
 	clean := filepath.Clean(workDir)
 	clean = strings.TrimPrefix(clean, "/")
 	return strings.ReplaceAll(clean, "/", "-")
-}
-
-func encodeClaudeDir(workDir string) string {
-	clean := filepath.Clean(workDir)
-	clean = strings.ReplaceAll(clean, "/", "-")
-	return strings.ReplaceAll(clean, ".", "-")
 }
 
 // encodeQwenPathSegment matches Qwen Code 0.29.5's JS sanitizeCwd encoding:
@@ -3304,8 +2961,7 @@ func qwenFileMatchesWorkDir(fp string, canonWorkDirs []string) (bool, error) {
 		return false, nil
 	}
 
-	sc := bufio.NewScanner(bytes.NewReader(raw))
-	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	sc := newJSONLScanner(bytes.NewReader(raw), fp)
 	matched := false
 	for sc.Scan() {
 		var rec struct {
@@ -3368,8 +3024,7 @@ func parseQwenSessionUsageWithRuntimeDirs(workDir string, runtimeDirs []string, 
 		if err != nil {
 			continue
 		}
-		sc := bufio.NewScanner(bytes.NewReader(raw))
-		sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
+		sc := newJSONLScanner(bytes.NewReader(raw), fp)
 		for sc.Scan() {
 			var rec struct {
 				Type          string     `json:"type"`
@@ -3984,8 +3639,7 @@ func parseOmpOrchestrationFiles(topFiles, subFiles []string) *runstore.Orchestra
 		if err != nil {
 			continue
 		}
-		sc := bufio.NewScanner(f)
-		sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
+		sc := newJSONLScanner(f, fp)
 		for sc.Scan() {
 			var rec struct {
 				Type    string `json:"type"`
@@ -4044,8 +3698,7 @@ func parseOmpOrchestrationFiles(topFiles, subFiles []string) *runstore.Orchestra
 		if err != nil {
 			continue
 		}
-		sc := bufio.NewScanner(f)
-		sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
+		sc := newJSONLScanner(f, fp)
 		for sc.Scan() {
 			var rec struct {
 				Type    string `json:"type"`
@@ -4124,8 +3777,7 @@ func parseQwenOrchestrationWithRuntimeDirs(workDir string, runtimeDirs []string,
 		if err != nil {
 			continue
 		}
-		sc := bufio.NewScanner(bytes.NewReader(raw))
-		sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
+		sc := newJSONLScanner(bytes.NewReader(raw), fp)
 		for sc.Scan() {
 			var rec qwenRecord
 			if json.Unmarshal(sc.Bytes(), &rec) != nil || rec.Type != "assistant" {
@@ -4172,8 +3824,7 @@ func parseQwenOrchestrationWithRuntimeDirs(workDir string, runtimeDirs []string,
 			continue
 		}
 		validSubFiles++
-		sc := bufio.NewScanner(bytes.NewReader(raw))
-		sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
+		sc := newJSONLScanner(bytes.NewReader(raw), fp)
 		roundCalls := map[childRoundKey]int{}
 		consecCalls := 0
 		flushConsec := func() {
@@ -4240,27 +3891,8 @@ func parseQwenOrchestrationWithRuntimeDirs(workDir string, runtimeDirs []string,
 }
 
 func parseClaudeOrchestration(workDir string, startedAt, endedAt time.Time) *runstore.OrchestrationInfo {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return nil
-	}
-	encoded := encodeClaudeDir(workDir)
-	projDir := filepath.Join(home, ".claude", "projects", encoded)
-	candidates, _ := filepath.Glob(filepath.Join(projDir, "*.jsonl"))
-	if len(candidates) == 0 {
-		candidates, _ = filepath.Glob(filepath.Join(home, ".claude", "projects", "*"+filepath.Base(workDir)+"*", "*.jsonl"))
-	}
-	winStart := startedAt.Add(-5 * time.Second)
-	winEnd := endedAt.Add(15 * time.Second)
-	var files []string
-	for _, fp := range candidates {
-		st, err := os.Stat(fp)
-		if err != nil || st.ModTime().Before(winStart) || st.ModTime().After(winEnd) {
-			continue
-		}
-		files = append(files, fp)
-	}
-	return parseClaudeOrchestrationFiles(files, workDir)
+	// Sessions are already matched to workDir; later records may carry another cwd.
+	return parseClaudeOrchestrationFiles(findClaudeSessions(workDir, startedAt), "")
 }
 
 func parseClaudeOrchestrationFiles(files []string, workDir string) *runstore.OrchestrationInfo {
@@ -4280,8 +3912,7 @@ func parseClaudeOrchestrationFiles(files []string, workDir string) *runstore.Orc
 		if err != nil {
 			continue
 		}
-		sc := bufio.NewScanner(f)
-		sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
+		sc := newJSONLScanner(f, fp)
 		for sc.Scan() {
 			var rec struct {
 				Type    string `json:"type"`
@@ -4352,28 +3983,12 @@ func parseClaudeOrchestrationFiles(files []string, workDir string) *runstore.Orc
 }
 
 func parseCodexOrchestration(workDir string, startedAt, endedAt time.Time) *runstore.OrchestrationInfo {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return nil
+	roots, _ := findCodexRollouts(workDir, startedAt, endedAt)
+	files := make([]string, len(roots))
+	for i, r := range roots {
+		files[i] = r.path
 	}
-	dayDir := filepath.Join(home, ".codex", "sessions", startedAt.Format("2006"), startedAt.Format("01"), startedAt.Format("02"))
-	candidates, _ := filepath.Glob(filepath.Join(dayDir, "*.jsonl"))
-	if endedAt.Format("2006-01-02") != startedAt.Format("2006-01-02") {
-		endDir := filepath.Join(home, ".codex", "sessions", endedAt.Format("2006"), endedAt.Format("01"), endedAt.Format("02"))
-		more, _ := filepath.Glob(filepath.Join(endDir, "*.jsonl"))
-		candidates = append(candidates, more...)
-	}
-	winStart := startedAt.Add(-10 * time.Second)
-	winEnd := endedAt.Add(30 * time.Second)
-	var files []string
-	for _, fp := range candidates {
-		st, err := os.Stat(fp)
-		if err != nil || st.ModTime().Before(winStart) || st.ModTime().After(winEnd) {
-			continue
-		}
-		files = append(files, fp)
-	}
-	return parseCodexOrchestrationFiles(files, workDir)
+	return parseCodexOrchestrationFiles(files, "")
 }
 
 func parseCodexOrchestrationFiles(files []string, workDir string) *runstore.OrchestrationInfo {
@@ -4390,8 +4005,7 @@ func parseCodexOrchestrationFiles(files []string, workDir string) *runstore.Orch
 		if err != nil {
 			continue
 		}
-		sc := bufio.NewScanner(f)
-		sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
+		sc := newJSONLScanner(f, fp)
 		cwdMatch := cleanWork == ""
 		out := runstore.OrchestrationInfo{Source: "codex"}
 		batchCalls := 0
@@ -4454,24 +4068,11 @@ func parseCodexOrchestrationFiles(files []string, workDir string) *runstore.Orch
 }
 
 func parseAgyOrchestration(workDir string, startedAt, endedAt time.Time) *runstore.OrchestrationInfo {
-	home, err := os.UserHomeDir()
-	if err != nil {
+	root := findAgyRoot(workDir, startedAt, endedAt)
+	if root == "" {
 		return nil
 	}
-	winStart := startedAt.Add(-10 * time.Second)
-	winEnd := endedAt.Add(30 * time.Second)
-	var files []string
-	for _, root := range []string{"antigravity-cli", "antigravity"} {
-		m1, _ := filepath.Glob(filepath.Join(home, ".gemini", root, "brain", "*", ".system_generated", "logs", "transcript.jsonl"))
-		for _, fp := range m1 {
-			st, err := os.Stat(fp)
-			if err != nil || st.ModTime().Before(winStart) || st.ModTime().After(winEnd) {
-				continue
-			}
-			files = append(files, fp)
-		}
-	}
-	return parseAgyOrchestrationFiles(files, workDir)
+	return parseAgyOrchestrationFiles([]string{root}, "")
 }
 
 func parseAgyOrchestrationFiles(files []string, workDir string) *runstore.OrchestrationInfo {
@@ -4492,8 +4093,7 @@ func parseAgyOrchestrationFiles(files []string, workDir string) *runstore.Orches
 		if err != nil {
 			continue
 		}
-		sc := bufio.NewScanner(f)
-		sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
+		sc := newJSONLScanner(f, fp)
 		matchedDir := cleanWork == ""
 		out := runstore.OrchestrationInfo{Source: "agy"}
 		for sc.Scan() {

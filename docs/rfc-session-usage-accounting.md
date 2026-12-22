@@ -1,0 +1,69 @@
+# RFC: Session Usage Accounting
+
+- **Status:** Proposed
+- **Scope:** Token and cost collection for the Codex, Claude Code and Antigravity (`agy`) harnesses in `internal/runner`. The stored JSON schema and all scoring formulas are unchanged.
+
+## Problem
+
+One benchmark run normally opens several sessions: the agent's own and one per subagent. The old parsers recorded only part of them:
+
+- **Codex:** only the last matching rollout, usually a subagent's. Nine of ten published Suite 2.0 runs had 4 or 5 rollouts.
+- **Claude Code:** only top-level session logs, not `<session>/subagents/`. Records written after the agent changed directory were also dropped.
+- **agy:** only the largest transcript, matched by searching for the workspace path anywhere in the text.
+
+All three also stopped reading a log, without an error, at the first line over 4 MiB. Seven of the ten published Codex runs have such a line in the parent rollout; reading stopped with between 20% and 88% of its tokens counted.
+
+## Do sessions overlap?
+
+Findings come from the session logs of one machine: 1,326 Codex rollouts, about 3,900 Claude Code logs and 1,831 agy transcripts.
+
+**Codex: totals do not overlap between parent and subagent, with one exception.**
+
+- In all but two of the 1,295 rollouts that report tokens, the sum of the per-request `last_token_usage` values equals the final `total_token_usage`. A parent's total therefore covers its own requests only.
+- A forked subagent rollout starts with a copy of its parent's `session_meta` and history, but no token events are copied. Its first total equals its first request.
+- The two exceptions are approval-review sessions that continued an earlier one. Before their first turn they restate the predecessor's final total, exactly. Adding final totals would count that amount twice.
+- A resumed session appends to the same rollout and keeps counting from its old total.
+
+**Claude Code: message ids overlap.**
+
+- One API response is written as several records with the same message id, and early ones can carry partial usage.
+- A forked subagent's log begins with a copy of the parent message that spawned it, with partial usage. A forked session copies earlier messages under their original ids. Adding files together would count these again.
+- Each record names the model that served it. Subagents can run on a different model from the parent.
+
+**agy: no overlap.**
+
+- Each model step carries the tokens of one request, and a subagent transcript starts at step 0 without copied history.
+- The parent transcript records each subagent's `conversationId` in the tool result that creates it. This held for all 449 parent/child pairs in agy's own database.
+- Path matching is unsafe. One long supervising conversation of 241 million tokens mentions every agy run's workspace, and only its modification time kept it out.
+
+## Counting rules
+
+A session belongs to a run through its recorded working directory or an explicit parent id. Time only excludes requests made before the run started or after it ended.
+
+| Harness | Root session | Subagents | Counted once by |
+|---|---|---|---|
+| Codex | `session_meta.cwd` equals the run workspace, no known parent, started before the run ended | `parent_thread_id`, or `session_id` equal to a root, at any depth and in any directory | Increases of `total_token_usage` within each rollout, above any inherited total |
+| Claude Code | First recorded `cwd` equals the run workspace | Every `.jsonl` under `<session>/subagents/` | Message id across all files; the record with the most output wins |
+| agy | First user-started conversation that begins during the run and whose own tool calls use the workspace path | `conversationId` in subagent creation results, followed recursively | Conversation id; each step's tokens are added |
+
+An inherited Codex total is either one written before the rollout's first turn, or the part of the first total that exceeds that request's own usage.
+
+Cost uses the existing price table, per request, at the model that served the request. Codex keeps its long-context rate, chosen from each request's input size.
+
+JSONL records may now have any length. If a log cannot be read to the end, a session file is missing, or a model has no list price, the runner prints a `WARN: usage telemetry:` line on stderr.
+
+## Orchestration telemetry
+
+Orchestration counters read the same files, so they now use the same root session lookup and reader. Two gaps have other causes and remain:
+
+- Codex shell calls are logged as `custom_tool_call`, which `tool_calls_total` does not count.
+- `max_parallel_subagents` is 1 for Codex even when subagents overlap, because each spawn returns before the next one starts.
+
+## Known limits
+
+- agy transcripts do not record a workspace. A second `agy` process started by the agent from a shell is not counted; a warning is printed when more than one conversation matches.
+- For Codex and Claude Code, any session started by hand in the private run workspace during the run is counted.
+- Requests that a harness does not log cannot be counted. Claude Code compaction calls, for example, are kept in a separate file and are not included.
+- Tokens of a model without a list price are in the token totals but not in the cost. The result is marked only by the stderr warning.
+- A subagent still running when the run ends is counted up to a short grace period (30 seconds, or 15 for Claude Code).
+- Stored runs are not changed by this RFC. Correcting published values is a separate decision.
