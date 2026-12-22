@@ -32,6 +32,16 @@ func failedMeta(t *testing.T, st *runstore.Store, model, scene, category string)
 
 func postFailure(t *testing.T, st *runstore.Store, meta runstore.RunMeta, extra func(*multipart.Writer)) (int, string) {
 	t.Helper()
+	code, body := postFailureForm(t, st, meta, extra)
+	var out struct {
+		RunID string `json:"run_id"`
+	}
+	_ = json.Unmarshal([]byte(body), &out)
+	return code, out.RunID
+}
+
+func postFailureForm(t *testing.T, st *runstore.Store, meta runstore.RunMeta, extra func(*multipart.Writer)) (int, string) {
+	t.Helper()
 	raw, err := json.Marshal(meta)
 	if err != nil {
 		t.Fatal(err)
@@ -50,11 +60,7 @@ func postFailure(t *testing.T, st *runstore.Store, meta runstore.RunMeta, extra 
 	req.Header.Set("Authorization", "Bearer tok")
 	rec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec, req)
-	var out struct {
-		RunID string `json:"run_id"`
-	}
-	_ = json.Unmarshal(rec.Body.Bytes(), &out)
-	return rec.Code, out.RunID
+	return rec.Code, rec.Body.String()
 }
 
 func mustPostFailure(t *testing.T, st *runstore.Store, meta runstore.RunMeta) string {
@@ -374,4 +380,26 @@ func TestPublishedFailureIsClassifiedByCorrection(t *testing.T) {
 	if r, _ := attemptRow(t, st, v23OpenAI); r.counts() != [4]int{5, 6, 0, 0} || r.scene("r-wet-lot").Passed {
 		t.Errorf("counts %v, scene %+v", r.counts(), r.scene("r-wet-lot"))
 	}
+}
+
+// A submission that the server cannot buffer is the server's fault, and the answer does not name
+// the temporary folder.
+func TestUnbufferedSubmissionNamesNoPath(t *testing.T) {
+	st := seedV23Store(t)
+	meta := failedMeta(t, st, v23OpenAI, "r-wet-lot", "model_failure")
+	server.SetSubmitMemory(t, 1)
+	tmp := filepath.Join(t.TempDir(), "missing")
+	t.Setenv("TMPDIR", tmp)
+	logged := captureLog(t)
+	code, body := postFailureForm(t, st, meta, func(mw *multipart.Writer) {
+		f, err := mw.CreateFormFile("video", "a.mp4")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = f.Write(bytes.Repeat([]byte("x"), 11<<20)) // the parser adds 10 MiB to the limit
+	})
+	if code != http.StatusInternalServerError || !strings.Contains(body, "failed to store submission") || strings.Contains(body, tmp) {
+		t.Errorf("submission = %d: %s", code, body)
+	}
+	checkCauseLogged(t, logged, "submission", code, "/api/v1/submissions", "no such file", body)
 }
