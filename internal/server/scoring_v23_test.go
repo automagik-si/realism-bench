@@ -130,7 +130,8 @@ func v22GoldenResponses(t *testing.T, st *runstore.Store) map[string]json.RawMes
 		if public {
 			mode = "serve "
 		}
-		code, body := v23Get(t, st, public, path)
+		// The recorded requests are from before v2.3, when v2.2 was what they got without asking.
+		code, body := v23Get(t, st, public, path+"&scoring=v2.2")
 		if code != http.StatusOK && code != http.StatusNotFound {
 			t.Fatalf("GET %s = %d: %s", path, code, body)
 		}
@@ -834,21 +835,51 @@ func TestV23RunWithoutReportsHasAnEmptyList(t *testing.T) {
 func TestScoringVersionSelection(t *testing.T) {
 	st := seedV23Store(t)
 	run := "/api/v1/runs/" + v23RunID(v23Neutral, "r-wet-lot")
-	for _, tc := range []struct {
+	type request struct {
 		public bool
 		path   string
 		want   int
-	}{
-		{false, "/api/v1/leaderboard?scoring=v2.3", 200},
-		{false, "/api/v1/leaderboard?scoring=v2.2", 200},
-		{false, "/api/v1/leaderboard?scoring=v9", 400},
-		{false, run + "?scoring=v9", 400},
-		{true, "/api/v1/leaderboard?scoring=v2.2", 200},
-		{true, "/api/v1/leaderboard?scoring=v2.3", 400}, // not public before the switch
-		{true, run + "?scoring=v2.3", 400},
-	} {
-		if code, body := v23Get(t, st, tc.public, tc.path); code != tc.want {
-			t.Errorf("public=%v %s = %d, want %d: %.200s", tc.public, tc.path, code, tc.want, body)
+	}
+	check := func(requests ...request) {
+		t.Helper()
+		for _, tc := range requests {
+			if code, body := v23Get(t, st, tc.public, tc.path); code != tc.want {
+				t.Errorf("public=%v %s = %d, want %d: %.200s", tc.public, tc.path, code, tc.want, body)
+			}
+		}
+	}
+	check(
+		request{false, "/api/v1/leaderboard?scoring=v9", 400},
+		request{false, run + "?scoring=v9", 400},
+		request{true, "/api/v1/leaderboard?scoring=v2.2", 200},
+		request{true, run + "?scoring=v2.2", 200},
+		request{true, "/api/v1/leaderboard?scoring=v2.3", 200},
+		request{true, run + "?scoring=v2.3", 200},
+	)
+	server.KeepV22Default(t)
+	check( // a public server refuses a version newer than its default
+		request{false, "/api/v1/leaderboard?scoring=v2.3", 200},
+		request{true, "/api/v1/leaderboard?scoring=v2.2", 200},
+		request{true, "/api/v1/leaderboard?scoring=v2.3", 400},
+		request{true, run + "?scoring=v2.3", 400},
+	)
+}
+
+// Without ?scoring= every endpoint answers with v2.3, also in a store without a corrections file.
+func TestV23IsTheDefault(t *testing.T) {
+	st := seedV23Store(t)
+	seedPanelReports(t, st)
+	if _, err := os.Stat(filepath.Join(st.Root, "corrections.jsonl")); !os.IsNotExist(err) {
+		t.Fatalf("the store has a corrections file: %v", err)
+	}
+	const cutoff = "vote_cutoff=2026-02-01T00:00:00Z"
+	for _, public := range []bool{false, true} {
+		for _, path := range []string{"/api/v1/leaderboard?suite=2.0&" + cutoff, "/api/v1/runs/" + v23RunID(v23Neutral, "r-wet-lot") + "?" + cutoff} {
+			code, got := v23Get(t, st, public, path)
+			_, want := v23Get(t, st, public, path+"&scoring=v2.3")
+			if code != http.StatusOK || !bytes.Equal(got, want) || !bytes.Contains(got, []byte(`"scoring_version":"v2.3"`)) || bytes.Contains(got, []byte(`"scoring_version":"v2.2"`)) {
+				t.Errorf("public=%v %s = %d: %.300s", public, path, code, got)
+			}
 		}
 	}
 }

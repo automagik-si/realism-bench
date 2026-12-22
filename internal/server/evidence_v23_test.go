@@ -447,7 +447,7 @@ func TestV23InvalidCorrectionIsAnError(t *testing.T) {
 				t.Errorf("%s: %s = %d %q, want line 3 and %q", name, path, code, body.Error, tc.want)
 			}
 		}
-		if code, _ := v23Get(t, st, false, "/api/v1/leaderboard"); code != http.StatusOK {
+		if code, _ := v23Get(t, st, false, "/api/v1/leaderboard?scoring=v2.2"); code != http.StatusOK {
 			t.Errorf("%s: v2.2 read the corrections file", name)
 		}
 	}

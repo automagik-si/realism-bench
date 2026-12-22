@@ -137,7 +137,7 @@ type v22LBResp struct {
 
 func fetchV22LB(t *testing.T, tsURL, query string) (v22LBResp, map[string]any) {
 	t.Helper()
-	resp, err := http.Get(tsURL + "/api/v1/leaderboard" + query)
+	resp, err := http.Get(tsURL + "/api/v1/leaderboard" + query + "&scoring=v2.2")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -768,7 +768,7 @@ func TestRFCv22DeduplicatedRealityVotesArenaIsolationAndDetailParity(t *testing.
 		{runA, rowA},
 		{runB, rowB},
 	} {
-		resp, err := http.Get(ts.URL + "/api/v1/runs/" + tc.id)
+		resp, err := http.Get(ts.URL + "/api/v1/runs/" + tc.id + "?scoring=v2.2")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1214,7 +1214,7 @@ func TestFix1High1Suite10FullJSONGoldenAndPrecision(t *testing.T) {
 	}
 
 	// 5. Suite 2.0 preserves sub-millidollar 6-decimal precision (0.000867)!
-	v2Raw := fetchRawJSONMap(t, ts.URL+"/api/v1/leaderboard?suite=2.0&task=r-rain-window")
+	v2Raw := fetchRawJSONMap(t, ts.URL+"/api/v1/leaderboard?suite=2.0&scoring=v2.2&task=r-rain-window")
 	v2Row := v2Raw["rows"].([]any)[0].(map[string]any)
 	if elec := v2Row["electricity_usd"].(float64); elec != 0.000867 {
 		t.Fatalf("Suite 2.0 electricity_usd = %v, want 0.000867", elec)
@@ -1435,7 +1435,7 @@ func TestFix1High3AttemptPinningBeforeFiltersJudgingAndClipParity(t *testing.T) 
 	}
 
 	// 3. Explicit exploratory best_of_history selects latePassID and marks exploratory=true, provisional=true
-	rawExp := fetchRawJSONMap(t, ts.URL+"/api/v1/leaderboard?suite=2.0&task=r-rain-window&selection=best_of_history")
+	rawExp := fetchRawJSONMap(t, ts.URL+"/api/v1/leaderboard?suite=2.0&scoring=v2.2&task=r-rain-window&selection=best_of_history")
 	if rawExp["exploratory"] != true || rawExp["attempt_selection"] != "best_of_history" || rawExp["provisional"] != true {
 		t.Fatalf("best_of_history must be explicitly marked exploratory & provisional: %v %v %v",
 			rawExp["exploratory"], rawExp["attempt_selection"], rawExp["provisional"])
@@ -1509,7 +1509,7 @@ func TestFix1High4MissingJudgeOverallVsMeasuredZeroAndRunIDMatch(t *testing.T) {
 	defer ts.Close()
 
 	lb, _ := fetchV22LB(t, ts.URL, "?suite=2.0")
-	rawLB := fetchRawJSONMap(t, ts.URL+"/api/v1/leaderboard?suite=2.0")
+	rawLB := fetchRawJSONMap(t, ts.URL+"/api/v1/leaderboard?suite=2.0&scoring=v2.2")
 	rawByModel := map[string]map[string]any{}
 	for _, item := range rawLB["rows"].([]any) {
 		rm := item.(map[string]any)
@@ -1582,7 +1582,7 @@ func TestFix1High5VoteEvidenceParityBlankTaskSuiteAndCutoff(t *testing.T) {
 
 	lbFull, _ := fetchV22LB(t, ts.URL, "?suite=2.0")
 	lbTask, _ := fetchV22LB(t, ts.URL, "?suite=2.0&task=r-rain-window")
-	detRaw := fetchRawJSONMap(t, ts.URL+"/api/v1/runs/"+runID)
+	detRaw := fetchRawJSONMap(t, ts.URL+"/api/v1/runs/"+runID+"?scoring=v2.2")
 	detScore := detRaw["score"].(map[string]any)
 
 	if lbFull.Rows[0].ScoreTuring != 0 || lbTask.Rows[0].ScoreTuring != 0 || detScore["turing"].(float64) != 0 {
@@ -1609,7 +1609,7 @@ func TestFix1High5VoteEvidenceParityBlankTaskSuiteAndCutoff(t *testing.T) {
 
 	qCut := url.QueryEscape(cutoff.Format(time.RFC3339))
 	lbTaskCut, _ := fetchV22LB(t, ts.URL, "?suite=2.0&task=r-rain-window&vote_cutoff="+qCut)
-	detCut := fetchRawJSONMap(t, ts.URL+"/api/v1/runs/"+runID+"?vote_cutoff="+qCut)
+	detCut := fetchRawJSONMap(t, ts.URL+"/api/v1/runs/"+runID+"?scoring=v2.2&vote_cutoff="+qCut)
 	detCutScore := detCut["score"].(map[string]any)
 	// 1 fooled out of 1 vote before cutoff => T = R(400 * 2 / 9) = 89 (NOT 2 votes => 160!)
 	if lbTaskCut.Rows[0].ScoreTuring != 89 || int(detCutScore["turing"].(float64)) != 89 {
@@ -1887,7 +1887,7 @@ func TestFix1High8PreviewRankZeroSingleFilteredPassRawValueThresholdAndArenaTieS
 	defer ts.Close()
 
 	lb, _ := fetchV22LB(t, ts.URL, "?suite=2.0")
-	rawLB := fetchRawJSONMap(t, ts.URL+"/api/v1/leaderboard?suite=2.0")
+	rawLB := fetchRawJSONMap(t, ts.URL+"/api/v1/leaderboard?suite=2.0&scoring=v2.2")
 	byModel := map[string]server.LeaderboardRow{}
 	for _, r := range lb.Rows {
 		byModel[r.Model] = r
@@ -2015,7 +2015,7 @@ func TestFix2High1Suite10NestedWireFreeze(t *testing.T) {
 
 	// 2. Suite 1.0 run detail must NOT emit recipe.weights_license, usage.cost_coverage,
 	//    energy.shared_batch, or energy.suite_energy_wh
-	resp, err := http.Get(ts.URL + "/api/v1/runs/" + id)
+	resp, err := http.Get(ts.URL + "/api/v1/runs/" + id + "?scoring=v2.2")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2384,7 +2384,7 @@ func TestFix2High5RFC3339NanoCutoffReplayAndConsistentTaskTrimming(t *testing.T)
 		}
 	}
 
-	resp, err := http.Get(ts.URL + "/api/v1/runs/" + id + "?vote_cutoff=" + url.QueryEscape(lbFull.VoteCutoffAt))
+	resp, err := http.Get(ts.URL + "/api/v1/runs/" + id + "?scoring=v2.2&vote_cutoff=" + url.QueryEscape(lbFull.VoteCutoffAt))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2507,7 +2507,7 @@ func TestFix2High6IndependentLocalEvidenceAndSharedEnergyReconciliation(t *testi
 	}
 
 	// Detail endpoint must also flag unreconciled shared batch as E=0 unverified
-	dResp, err := http.Get(ts.URL + "/api/v1/runs/" + unrecIDs[0])
+	dResp, err := http.Get(ts.URL + "/api/v1/runs/" + unrecIDs[0] + "?scoring=v2.2")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2794,7 +2794,7 @@ func TestFix2Medium1To3APIMissingnessDetailEvidenceAndCategoryControls(t *testin
 	}
 
 	// MEDIUM #2: Run detail must return judge=null (not Rubric 0.0) and positive binary Reality evidence (T=89, reality_votes=1)
-	dResp, err := http.Get(ts.URL + "/api/v1/runs/" + idMiss)
+	dResp, err := http.Get(ts.URL + "/api/v1/runs/" + idMiss + "?scoring=v2.2")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3215,7 +3215,7 @@ func TestV22Round3CanonicalSharedEnergyReconciliationSuiteJSONAndCustomMask(t *t
 		}
 	}
 	for _, rid := range []string{customMaskFirstID, runnerUnrecFirstID} {
-		resp, err := http.Get(ts.URL + "/api/v1/runs/" + rid)
+		resp, err := http.Get(ts.URL + "/api/v1/runs/" + rid + "?scoring=v2.2")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -3359,7 +3359,7 @@ func TestV22Round3LegacyV1DetailAndVoteParity(t *testing.T) {
 	defer ts.Close()
 
 	// Suite 1.0 detail: exact task match ignores padded vote, AND null overall projects as legacy numeric 0!
-	resp1, err := http.Get(ts.URL + "/api/v1/runs/" + id1)
+	resp1, err := http.Get(ts.URL + "/api/v1/runs/" + id1 + "?scoring=v2.2")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3378,7 +3378,7 @@ func TestV22Round3LegacyV1DetailAndVoteParity(t *testing.T) {
 	}
 
 	// Suite 2.0 detail + board + task view: padded Reality vote IS counted (T=89)!
-	resp2, err := http.Get(ts.URL + "/api/v1/runs/" + id2)
+	resp2, err := http.Get(ts.URL + "/api/v1/runs/" + id2 + "?scoring=v2.2")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3751,7 +3751,7 @@ func TestV22Round4RunnerMeterUploadAndSuiteWideReconciliation(t *testing.T) {
 
 		// Verify handleRunDetail agrees for scene 1 (r-glass-counter, which carried NO suite_energy_wh) of both A and C!
 		for _, runID := range []string{partIDs[1], customCanonIDs[1]} {
-			resp, err := http.Get(ts.URL + "/api/v1/runs/" + runID)
+			resp, err := http.Get(ts.URL + "/api/v1/runs/" + runID + "?scoring=v2.2")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -4380,7 +4380,7 @@ func TestV22Round5RegressionFixtures(t *testing.T) {
 		fullGlass := findScene(lbExpFull.Rows[0], "r-glass-counter")
 		taskGlass := findScene(lbExpTask.Rows[0], "r-glass-counter")
 
-		resp, err := http.Get(ts.URL + "/api/v1/runs/" + glassID)
+		resp, err := http.Get(ts.URL + "/api/v1/runs/" + glassID + "?scoring=v2.2")
 		if err != nil {
 			t.Fatalf("GET detail: %v", err)
 		}

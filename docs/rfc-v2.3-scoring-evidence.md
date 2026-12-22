@@ -1,6 +1,6 @@
 # RFC v2.3: Better Evidence for Suite 2.0 Scoring
 
-- **Status:** Design approved. v2.2 stays the default until the owner approves the switch. Still to be set, as data: the opening time of Season 1 (section 3.4).
+- **Status:** v2.3 is the default. v2.2 stays available with `?scoring=v2.2`. Still to be set, as data: the opening time of Season 1 (section 3.4).
 - **Scope:** Suite 2.0 only. Suite 1.0 and v2.2 results do not change.
 - **Base:** [`rfc-v2.2-outcome-first-scoring.md`](rfc-v2.2-outcome-first-scoring.md). Everything not mentioned here works as in v2.2.
 
@@ -20,9 +20,9 @@ v2.3 is computed when it is read, like v2.2. It first builds a corrected copy of
 
 ## 2. Selecting a version
 
-- `GET /api/v1/leaderboard?scoring=v2.3` and `GET /api/v1/runs/<id>?scoring=v2.3`. Without the parameter the default applies, which is v2.2. An unknown version is a `400`.
-- The default is one constant in the server. Changing it is the switch.
-- The public server (`serve`) refuses a version newer than the default, so a deployment cannot reveal v2.3 scores early. The local server (`view`) accepts both. After the switch, v2.2 stays selectable everywhere.
+- `GET /api/v1/leaderboard?scoring=v2.3` and `GET /api/v1/runs/<id>?scoring=v2.3`. Without the parameter the default applies, which is v2.3. An unknown version is a `400`.
+- The default is one constant in the server.
+- The public server (`serve`) refuses a version newer than the default, so a deployment cannot reveal the scores of a later version early. The local server (`view`) accepts every version. v2.2 stays selectable everywhere.
 - `realism-bench list --compare [--json]` prints both leaderboards side by side from the local store. It only reads. `REALISM_BENCH_HOME` selects another store.
 - **v2.2 stays reproducible.** It does not read any of the new files or fields, and it ignores failure records. A test compares its full response, over fixtures that contain all of them, with the response recorded before v2.3 existed.
 
@@ -104,7 +104,7 @@ Frontier models change quickly, and a score should not move because a judge was 
 {"id": "season-1", "opens_at": null, "panel": {"id": "panel-2", "seats": []}}
 ```
 
-- `opens_at` is the opening time. It is unset for now; the owner sets it at the switch. It matters only for failed runs (section 6).
+- `opens_at` is the opening time. It is unset for now; the owner sets it. It matters only for failed runs (section 6).
 - Changing a seat or a correction means a new panel `id`, and every run is rescored by the new panel. `panel-1` had the same seats with corrections of 0 and was never the default; `panel-2` has the measured ones. The old season's board stays archived and is not compared with the new one.
 - A new judge must first pass an **entry test**: it scores the reference runs, and its order, slope and spread are compared with the seated judges before it gets a seat and a correction.
 
@@ -170,7 +170,7 @@ A failure is published as a record: `failure` in the run metadata, with a `categ
 - A row shows `attempts_passed` and `attempts` over all runs of that exact setup, plus `infrastructure_failures` and `unclassified_failures`. `attempts` does not include infrastructure failures. The counts follow the task and tier filters of the board.
 - The rules also hold for a failed run in the operator's own store. It is `unclassified` until a correction record classifies it. A scene that has only failed there stays visible on the local board, with 0 points.
 - A run in the runs folder that a public server does not show, because it failed or was never evaluated, keeps the v2.2 rule: it pins its scene, before and after the opening, and no attempt count or reason of this section includes it.
-- **Two setups never share a row.** v2.2 joins the names of a setup with ` / `, so names that hold that separator can make two setups read the same. The same goes for an effort with a `:` and a GPU name with an `@`. For those, the v2.3 `system_key` also spells out the fields. Every other `system_key` is the v2.2 one. The choice of blind clips changes to this rule together with the default version.
+- **Two setups never share a row.** v2.2 joins the names of a setup with ` / `, so names that hold that separator can make two setups read the same. The same goes for an effort with a `:` and a GPU name with an `@`. For those, the v2.3 `system_key` also spells out the fields. Every other `system_key` is the v2.2 one. The choice of blind clips has no version parameter and follows the default version.
 - **A failure must be submitted with its recipe,** so that its setup is the same as the row's. Without one, the failure of a local model is shown, but it cannot pin a scene. A recipe without an `id` is no recipe. A model behind an API has no recipe, so its setup is exact without one.
 
 ### 6.1 Which failures pin a scene
@@ -222,4 +222,4 @@ A row with a mixed run is labelled `mixed_models`, keeps its score, has no rank 
 2. Corrections and energy.
 3. Failure records, their pinning rule and `received_at`.
 4. `models_served`, the mixed label and `sandbox`.
-5. The website. It treats any version other than v2.2 as the old Suite 1.0 layout, so it must be updated before the default changes.
+5. The website. It treats any version other than v2.2 as the old Suite 1.0 layout, so it had to be updated before the default changed.

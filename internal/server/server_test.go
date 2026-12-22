@@ -863,7 +863,7 @@ func TestSuiteV2SpeedOrchestrationScoringAndIsolation(t *testing.T) {
 	}
 
 	// 3. RunDetail exposes audited v2.2 breakdown matching leaderboard identically
-	detResp, err := http.Get(ts.URL + "/api/v1/runs/" + v2PassID)
+	detResp, err := http.Get(ts.URL + "/api/v1/runs/" + v2PassID + "?scoring=v2.2")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1279,7 +1279,7 @@ func TestJudgePatchAttachAndLeaderboardAvg(t *testing.T) {
 	}
 
 	// Verify leaderboard has 1 row (no duplication), avg_judge_score populated, and human craft stays 0
-	lr, err := http.Get(ts.URL + "/api/v1/leaderboard?suite=2.0&task=r-rain-window")
+	lr, err := http.Get(ts.URL + "/api/v1/leaderboard?suite=2.0&scoring=v2.2&task=r-rain-window")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -4121,7 +4121,7 @@ func TestLeaderboardBestPerModelCompleteAndScreenshots(t *testing.T) {
 	defer ts.Close()
 
 	getLB := func(q string) []server.LeaderboardRow {
-		resp, err := http.Get(ts.URL + "/api/v1/leaderboard?" + q)
+		resp, err := http.Get(ts.URL + "/api/v1/leaderboard?scoring=v2.2&" + q)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -4473,7 +4473,7 @@ func TestLeaderboardParetoAndSubagentCompletionRate(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
-	resp, err := http.Get(ts.URL + "/api/v1/leaderboard?suite=2.0")
+	resp, err := http.Get(ts.URL + "/api/v1/leaderboard?suite=2.0&scoring=v2.2")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -4523,7 +4523,7 @@ func TestLeaderboardParetoAndSubagentCompletionRate(t *testing.T) {
 	seedScene("r-rain-window", "model-d", 60, 80, 50, 500_000, 1, 0, 1)
 	seedScene("r-glass-counter", "model-d", 60, 80, 50, 0, 1, 0, 1)
 
-	resp2, err := http.Get(ts.URL + "/api/v1/leaderboard?suite=2.0")
+	resp2, err := http.Get(ts.URL + "/api/v1/leaderboard?suite=2.0&scoring=v2.2")
 	if err != nil {
 		t.Fatal(err)
 	}

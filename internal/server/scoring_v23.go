@@ -22,9 +22,8 @@ import (
 
 const scoringVersionV23 = "v2.3"
 
-// defaultScoringVersion is what every endpoint answers without ?scoring=. Changing it to v2.3 is
-// the switch described in docs/rfc-v2.3-scoring-evidence.md. Only tests assign it.
-var defaultScoringVersion = scoringVersionV22
+// defaultScoringVersion is what every endpoint answers without ?scoring=. Only tests assign it.
+var defaultScoringVersion = scoringVersionV23
 
 // isSuite2Scoring reports whether version names a Suite 2.0 score, whose JSON has the v2.2 shape.
 func isSuite2Scoring(version string) bool {
@@ -40,7 +39,7 @@ func newerScoring(a, b string) bool {
 }
 
 // scoringVersion returns the version a request asks for. The public server refuses one newer
-// than the default, so that a deployment cannot show v2.3 scores before the switch.
+// than the default, so that a deployment cannot show scores before their version is the default.
 func (s *Server) scoringVersion(q url.Values) (string, error) {
 	version := strings.TrimSpace(q.Get("scoring"))
 	switch {
