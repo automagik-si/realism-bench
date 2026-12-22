@@ -11,8 +11,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
+	"github.com/automagik-si/realism-bench/v2/internal/hangtest"
 	"github.com/automagik-si/realism-bench/v2/internal/runstore"
 	"golang.org/x/sys/unix"
 )
@@ -117,8 +117,8 @@ func TestSubmitRejectsHardlinksAndFIFOsInBothUploadModesUnix(t *testing.T) {
 						if err == nil {
 							t.Fatalf("Submit(%s) = nil error, want rejection", tc.name)
 						}
-					case <-time.After(500 * time.Millisecond):
-						t.Fatalf("Submit(%s) blocked (>500ms)", tc.name)
+					case <-hangtest.TimedOut():
+						hangtest.Fatalf(t, "Submit(%s) blocked", tc.name)
 					}
 					if uploadHits.Load() != before {
 						t.Fatalf("Submit(%s) issued HTTP upload despite invalid media", tc.name)

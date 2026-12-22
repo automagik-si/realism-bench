@@ -303,7 +303,7 @@ const runtimeAntiCheatJS = `(() => {
 })();`
 
 type chromeSession struct {
-	cmd      *exec.Cmd
+	chrome   *chromeProcess
 	cdp      *cdpClient
 	userData string
 }
@@ -315,9 +315,8 @@ func (s *chromeSession) Close() {
 	if s.cdp != nil {
 		s.cdp.Close()
 	}
-	if s.cmd != nil && s.cmd.Process != nil {
-		_ = s.cmd.Process.Kill()
-		_ = s.cmd.Wait()
+	if s.chrome != nil {
+		s.chrome.stop()
 	}
 	if s.userData != "" {
 		_ = os.RemoveAll(s.userData)
@@ -361,35 +360,18 @@ func launchSceneChrome(ctx context.Context, width, height int, uncapped bool) (*
 	}
 	args = append(args, "about:blank")
 
-	var chromeErr bytes.Buffer
-	cmd := exec.CommandContext(ctx, chromeBin, args...)
-	cmd.Stderr = &chromeErr
-	if err := cmd.Start(); err != nil {
-		_ = os.RemoveAll(userData)
-		return nil, fmt.Errorf("start chrome: %w", err)
-	}
-	wsURL, err := waitDevToolsWS(dbgPort, 15*time.Second)
+	chrome, wsURL, err := startChrome(ctx, chromeBin, args, dbgPort)
 	if err != nil {
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
 		_ = os.RemoveAll(userData)
-		detail := strings.TrimSpace(chromeErr.String())
-		if len(detail) > 400 {
-			detail = detail[len(detail)-400:]
-		}
-		if detail != "" {
-			return nil, fmt.Errorf("%w (stderr: %s)", err, detail)
-		}
 		return nil, err
 	}
 	cdp, err := dialCDP(wsURL)
 	if err != nil {
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
+		chrome.stop()
 		_ = os.RemoveAll(userData)
 		return nil, err
 	}
-	sess := &chromeSession{cmd: cmd, cdp: cdp, userData: userData}
+	sess := &chromeSession{chrome: chrome, cdp: cdp, userData: userData}
 
 	_, _ = cdp.call("Page.enable", nil)
 	_, _ = cdp.call("Runtime.enable", nil)
@@ -660,6 +642,9 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 	_ = os.MkdirAll(segDir, 0o755)
 
 	sess, err := launchSceneChrome(ctx, capW, capH, false)
+	if errors.Is(err, errChromeStart) {
+		return runstore.EvalReport{}, notEvaluated(bundle, err)
+	}
 	if err != nil {
 		rep.FailureReason = fmt.Sprintf("chrome launch: %v", err)
 		_ = store.SaveEval(bundle.Dir, rep)

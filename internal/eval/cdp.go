@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image/png"
 	"io"
@@ -387,30 +388,11 @@ func inspectWithChrome(ctx context.Context, baseURL string, task tasks.Task, sho
 		fmt.Sprintf("--user-data-dir=%s", userData),
 		"about:blank",
 	}
-	var chromeErr bytes.Buffer
-	cmd := exec.CommandContext(ctx, chromeBin, args...)
-	cmd.Stderr = &chromeErr
-	if err := cmd.Start(); err != nil {
-		return cdpResult{}, fmt.Errorf("start chrome: %w", err)
-	}
-	defer func() {
-		if cmd.Process != nil {
-			_ = cmd.Process.Kill()
-		}
-		_ = cmd.Wait()
-	}()
-
-	wsURL, err := waitDevToolsWS(dbgPort, 15*time.Second)
+	chrome, wsURL, err := startChrome(ctx, chromeBin, args, dbgPort)
 	if err != nil {
-		detail := strings.TrimSpace(chromeErr.String())
-		if len(detail) > 400 {
-			detail = detail[len(detail)-400:]
-		}
-		if detail != "" {
-			return cdpResult{}, fmt.Errorf("%w (stderr: %s)", err, detail)
-		}
 		return cdpResult{}, err
 	}
+	defer chrome.stop()
 	cdp, err := dialCDP(wsURL)
 	if err != nil {
 		return cdpResult{}, err
@@ -689,10 +671,67 @@ func nonBlankPixelRatio(pngBytes []byte) float64 {
 	return 1.0 - float64(maxBucket)/float64(total)
 }
 
-func waitDevToolsWS(port int, timeout time.Duration) (string, error) {
+// chromeStartTimeout is how long Chrome may take to open its DevTools endpoint. Chrome starts on
+// about:blank, so a slow start is a slow machine and never the fault of the page under test.
+const chromeStartTimeout = 2 * time.Minute
+
+// chromeProcess is a started Chrome. exited is closed when it has ended; only then may stderr be read.
+type chromeProcess struct {
+	cmd    *exec.Cmd
+	stderr bytes.Buffer
+	exited chan struct{}
+}
+
+// errChromeStart means that Chrome never got as far as the page under test. It says nothing about the
+// submission, so Run returns it as an error and saves no verdict.
+var errChromeStart = errors.New("chrome did not start")
+
+// startChrome starts Chrome and returns the DevTools address of its page. It gives up after
+// chromeStartTimeout, or as soon as Chrome exits. Its errors wrap errChromeStart.
+func startChrome(ctx context.Context, bin string, args []string, port int) (*chromeProcess, string, error) {
+	c := &chromeProcess{cmd: exec.CommandContext(ctx, bin, args...), exited: make(chan struct{})}
+	c.cmd.Stderr = &c.stderr
+	c.cmd.WaitDelay = time.Second // a helper process that keeps stderr open must not hide the exit
+	if err := c.cmd.Start(); err != nil {
+		return nil, "", fmt.Errorf("%w: %w", errChromeStart, err)
+	}
+	go func() {
+		_ = c.cmd.Wait()
+		close(c.exited)
+	}()
+
+	wsURL, err := waitDevToolsWS(port, chromeStartTimeout, c.exited)
+	if err == nil {
+		return c, wsURL, nil
+	}
+	c.stop()
+	switch {
+	case ctx.Err() != nil:
+		err = fmt.Errorf("stopped before its DevTools endpoint was ready: %w", ctx.Err())
+	case errors.Is(err, errChromeExited):
+		err = fmt.Errorf("%w: %v", err, c.cmd.ProcessState)
+	}
+	detail := strings.TrimSpace(c.stderr.String())
+	if len(detail) > 400 {
+		detail = detail[len(detail)-400:]
+	}
+	if detail != "" {
+		err = fmt.Errorf("%w (stderr: %s)", err, detail)
+	}
+	return nil, "", fmt.Errorf("%w: %w", errChromeStart, err)
+}
+
+func (c *chromeProcess) stop() {
+	_ = c.cmd.Process.Kill()
+	<-c.exited
+}
+
+var errChromeExited = errors.New("it exited before its DevTools endpoint was ready")
+
+func waitDevToolsWS(port int, timeout time.Duration, exited <-chan struct{}) (string, error) {
 	deadline := time.Now().Add(timeout)
 	client := &http.Client{
-		Timeout:   1 * time.Second,
+		Timeout:   5 * time.Second,
 		Transport: &http.Transport{Proxy: nil},
 	}
 	for time.Now().Before(deadline) {
@@ -712,9 +751,13 @@ func waitDevToolsWS(port int, timeout time.Duration) (string, error) {
 				}
 			}
 		}
-		time.Sleep(120 * time.Millisecond)
+		select {
+		case <-exited:
+			return "", errChromeExited
+		case <-time.After(120 * time.Millisecond):
+		}
 	}
-	return "", fmt.Errorf("chrome DevTools endpoint did not become ready on port %d", port)
+	return "", fmt.Errorf("still running after %v, but its DevTools endpoint did not become ready on port %d", timeout, port)
 }
 
 func joinQuery(baseURL, q string) string {

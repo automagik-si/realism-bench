@@ -7,7 +7,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
-	"time"
+
+	"github.com/automagik-si/realism-bench/v2/internal/hangtest"
 )
 
 func TestCanonicalModelStripsPrivateHostPrefixes(t *testing.T) {
@@ -948,8 +949,8 @@ func TestRunDirReservationReturnsLookupErrors(t *testing.T) {
 		select {
 		case err := <-done:
 			return err
-		case <-time.After(10 * time.Second):
-			t.Fatalf("%s kept retrying", name)
+		case <-hangtest.TimedOut():
+			hangtest.Fatalf(t, "%s kept retrying", name)
 			return nil
 		}
 	}

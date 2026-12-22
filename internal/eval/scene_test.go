@@ -162,7 +162,7 @@ func TestLiveChromeRuntimeAntiCheatHooks(t *testing.T) {
 	if _, err := findChrome(); err != nil {
 		t.Skip("Chrome not installed:", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
 	sess, err := launchSceneChrome(ctx, 640, 360, false)
@@ -191,7 +191,7 @@ srv.listen(%d, '127.0.0.1');`, port)), 0o644)
 	if _, err := sess.cdp.call("Page.navigate", map[string]any{"url": baseURL}); err != nil {
 		t.Fatal(err)
 	}
-	waitForCanvasPage(t, sess.cdp, baseURL, 15*time.Second)
+	waitForCanvasPage(t, sess.cdp, baseURL, time.Minute)
 
 	// Trigger every hooked API and verify each is recorded in window.__rbHookHits
 	var got struct {
@@ -227,7 +227,7 @@ func TestLiveChromeStarterE2EAndNegativeControl(t *testing.T) {
 	if _, err := findChrome(); err != nil {
 		t.Skip("Chrome not installed:", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
 
 	// Create a real store + run workspace for r-rain-window from the embedded/disk starter

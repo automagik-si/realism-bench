@@ -6,9 +6,10 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/automagik-si/realism-bench/v2/internal/hangtest"
 )
 
 func TestOpenAndReadRegularFileNonBlockInRootUnix(t *testing.T) {
@@ -93,7 +94,7 @@ func TestOpenAndReadRegularFileNonBlockInRootUnix(t *testing.T) {
 		t.Fatal("OpenRegularFileNonBlockInRoot(sub/sym.txt) = nil error, want symlink refusal")
 	}
 
-	// FIFO must fail immediately without blocking (<500ms).
+	// FIFO must fail without blocking.
 	done := make(chan error, 1)
 	go func() {
 		_, err := ReadBoundedRegularFileInRoot(root, "sub/pipe.fifo", 64)
@@ -104,8 +105,8 @@ func TestOpenAndReadRegularFileNonBlockInRootUnix(t *testing.T) {
 		if err == nil {
 			t.Fatal("ReadBoundedRegularFileInRoot(sub/pipe.fifo) = nil error, want non-regular error")
 		}
-	case <-time.After(500 * time.Millisecond):
-		t.Fatal("ReadBoundedRegularFileInRoot blocked on FIFO")
+	case <-hangtest.TimedOut():
+		hangtest.Fatalf(t, "ReadBoundedRegularFileInRoot blocked on FIFO")
 	}
 }
 
@@ -163,8 +164,8 @@ func TestCopyDiskTreeRejectsFIFOAndSymlinkNonBlocking(t *testing.T) {
 			if err == nil {
 				t.Fatal("copyDiskTree(FIFO) = nil error, want non-regular refusal")
 			}
-		case <-time.After(500 * time.Millisecond):
-			t.Fatal("copyDiskTree blocked on FIFO in disk starter")
+		case <-hangtest.TimedOut():
+			hangtest.Fatalf(t, "copyDiskTree blocked on FIFO in disk starter")
 		}
 	})
 
