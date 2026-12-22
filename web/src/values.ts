@@ -4,7 +4,7 @@
 // looks like a measurement. null means: there is nothing to show.
 import { costKind, isSuite2Scoring, plainCost, plainTime, points } from "./plain.ts";
 import { costTooLow, energyTooLow, runCostTooLow, winnerTooLow, winnerWrongChip, wrongChip } from "./power.ts";
-import type { LeaderboardRow, OrchestrationInfo, OutlierCategoryWinner, RunBundle, SceneScore, UsageInfo } from "./types.ts";
+import type { LeaderboardResponse, LeaderboardRow, OrchestrationInfo, OutlierCategoryWinner, RunBundle, SceneScore, UsageInfo } from "./types.ts";
 import { formatTokens, formatWh } from "./types.ts";
 
 type Maybe = number | null | undefined;
@@ -33,6 +33,29 @@ function some(have: number, all: number): string {
 
 function having(row: LeaderboardRow, value: (s: SceneScore) => number | null): number {
   return (row.scene_scores ?? []).filter((s) => value(s) !== null).length;
+}
+
+/* Failures */
+
+export interface Failure {
+  /** Empty when nobody recorded it, as in v2.2 for a run that only failed the checks. */
+  category: string;
+  reason: string;
+}
+
+/** The category that a correction gave comes before the stored one. null: the attempt did not fail. */
+export function runFailure({ meta, score, eval: ev }: RunBundle): Failure | null {
+  const category = score?.failure_category || meta.failure?.category || "";
+  if (!score?.failure_category && ev?.passed !== false && (ev || !meta.failure)) return null;
+  return { category, reason: meta.failure?.reason || ev?.failure_reason || "" };
+}
+
+/**
+ * Whether a failure counts as 0 for its scene. The server gives every failure a total of 0, so only
+ * its list tells: there, a scene names the attempt that counts. null: the list could not be read.
+ */
+export function failureCounts(id: string, list: Pick<LeaderboardResponse, "rows"> | null): boolean | null {
+  return list && list.rows.some((r) => r.scene_scores?.some((s) => s.run_id === id));
 }
 
 /* Cost */

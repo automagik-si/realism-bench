@@ -248,13 +248,13 @@ export interface CorrectionNote {
   date: string;
   source: string;
   reason: string;
-  fields?: string[]; // "usage", "energy"
+  fields?: string[]; // "usage", "energy", "failure"
 }
 
 export interface RunScoreSummary {
   scoring_version?: string;
   judge_panel?: string;
-  failure_category?: string; // after corrections, only on a run that did not pass
+  failure_category?: string; // from v2.3 on, after corrections, only when the run did not pass
   energy_status?: string; // "measured" | "estimated" | "not_measured" | "none"
   usage?: UsageInfo | null;
   corrections?: CorrectionNote[];

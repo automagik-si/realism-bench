@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { frameAt, sceneOf, timecode } from "../scenes.ts";
 import type { LeaderboardRow } from "../types";
-import { effortText, judgeWord, missingPicture, modelName, points } from "../plain.ts";
+import { attemptLinkText, effortText, judgeWord, missingPicture, modelName, points } from "../plain.ts";
 import { Link, runLink } from "../nav";
 import { mark, sceneJudge } from "../values.ts";
 import { Frame } from "./Frame";
@@ -124,7 +124,7 @@ export function Screen({ rows, index, moment, shown, cutoff, onMoment, onIndex, 
             </label>
             {scene?.run_id && (
               <Link className="button" {...runLink(scene.run_id, cutoff)}>
-                Watch the film
+                {attemptLinkText(scene)}
               </Link>
             )}
           </div>

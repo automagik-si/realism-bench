@@ -6,7 +6,7 @@ import { CopyButton, Facts, Parts, TooLow } from "../components/Parts";
 import { Link, runLink } from "../nav";
 import { WRONG_CHIP_ENERGY } from "../power.ts";
 import {
-  costText, fpsText, helpersText, join, mark as given, NOT_MEASURED, ratingsText, runCost, runEnergy, runEnergyText, runJudge, runTokens, sceneJudge, takenForRealText, timeText, tokensText,
+  costText, failureCounts, fpsText, helpersText, join, mark as given, NOT_MEASURED, ratingsText, runCost, runEnergy, runEnergyText, runFailure, runJudge, runTokens, sceneJudge, takenForRealText, timeText, tokensText,
 } from "../values.ts";
 import {
   countText, criterionName, criterionText, effortText, failureFacts, failureNotes, idText, isSuite2Scoring, judgeWord, modelName, notCountedText, points,
@@ -58,25 +58,35 @@ export function Run({ id, voteCutoff }: Props) {
     );
   }
   if (!run) {
-    return <div className="room film" aria-busy="true"><div className="film-box"><span className="frame" /></div></div>;
+    return <Waiting />;
   }
 
-  return run.meta.failure ? <FailedAttempt run={run} /> : <RunView run={run} voteCutoff={voteCutoff} />;
+  return runFailure(run) && isSuite2Scoring(run.score?.scoring_version) ? <FailedRun run={run} voteCutoff={voteCutoff} /> : <RunView run={run} voteCutoff={voteCutoff} />;
 }
 
-/** A published failure is a record without a film, an evaluation or a score. */
-export function FailedAttempt({ run }: { run: RunBundle }) {
+/** Asks the list of this scene whether the failure counts, before it shows a score. */
+function FailedRun({ run, voteCutoff }: { run: RunBundle; voteCutoff?: string }) {
+  const { data, failed } = useBoard({ ...NO_FILTERS, task: run.meta.task, allSetups: true, unfinished: true }, askedCutoff(voteCutoff));
+  if (!data && !failed) return <Waiting />;
+  const counts = failureCounts(run.meta.id, data);
+  return run.meta.failure ? <FailedAttempt run={run} counts={counts} /> : <RunView run={run} voteCutoff={voteCutoff} counts={counts} />;
+}
+
+/** A published failure is a record without a film or an evaluation. */
+export function FailedAttempt({ run, counts }: { run: RunBundle; counts: boolean | null }) {
   const { meta } = run;
+  const failure = runFailure(run);
+  if (!failure) return null;
   const notes = failureNotes(run);
   return (
     <div className="page failed">
       <h1>Failed attempt: {sceneName(meta.task)}</h1>
       <p className="lead">
-        by {modelName(meta)}{meta.effort ? `, ${effortText(meta.effort)}` : ""}. There is no film and no score.
+        by {modelName(meta)}{meta.effort ? `, ${effortText(meta.effort)}` : ""}. There is no film{counts === false && " and no score"}.
       </p>
       <Facts
         items={[
-          ...failureFacts(run),
+          ...failureFacts(run, failure, counts),
           ["Agent program", programText(meta.harness, meta.harness_version)],
           ["Setup", meta.recipe?.badge || meta.recipe?.id],
         ]}
@@ -90,15 +100,28 @@ export function FailedAttempt({ run }: { run: RunBundle }) {
   );
 }
 
-export function RunView({ run, voteCutoff }: { run: RunBundle; voteCutoff?: string }) {
+function Waiting() {
+  return <div className="room film" aria-busy="true"><div className="film-box"><span className="frame" /></div></div>;
+}
+
+/** The votes up to an instant, only when the address of the page asks for it. */
+function askedCutoff(voteCutoff?: string): string | undefined {
+  return voteCutoff && window.location.search.includes("vote_cutoff") ? voteCutoff : undefined;
+}
+
+/** counts says whether a failure counts as 0 for its scene; null when the server's list did not say. */
+export function RunView({ run, voteCutoff, counts }: { run: RunBundle; voteCutoff?: string; counts?: boolean | null }) {
   const { meta, eval: ev, score } = run;
   const scene = findScene(meta.task);
   const mark = runJudge(run);
-  const notes = runNotes(run);
-  const failed = ev?.passed === false;
+  const failure = runFailure(run);
+  const failed = failure !== null;
+  const notes = runNotes(run, failure, counts);
   const cost = runCost(run);
   const costNote = cost && join(!cost.low && cost.note, cost.before && `corrected from ${costText(cost.before)}`);
-  const total = given(score?.total);
+  // The total of a failure is always 0. Only one that counts has a score.
+  const scored = !failed || counts === true || !isSuite2Scoring(score?.scoring_version);
+  const total = scored ? given(score?.total) : null;
 
   return (
     <>
@@ -108,7 +131,7 @@ export function RunView({ run, voteCutoff }: { run: RunBundle; voteCutoff?: stri
           <dl className="run-marks">
             <div>
               <dt>Score</dt>
-              <dd>{total === null ? <span className="none">No score</span> : points(total)}{total !== null && <small>of 10,000{ev?.passed && isSuite2Scoring(score?.scoring_version) && mark === null ? ", still without the picture score" : ""}</small>}</dd>
+              <dd>{total === null ? <span className="none">{failed && counts === null ? "Not known" : "No score"}</span> : points(total)}{total !== null && <small>of 10,000{ev?.passed && isSuite2Scoring(score?.scoring_version) && mark === null ? ", still without the picture score" : ""}</small>}</dd>
             </div>
             <div>
               <dt>{judgeWord(score)}</dt>
@@ -130,8 +153,8 @@ export function RunView({ run, voteCutoff }: { run: RunBundle; voteCutoff?: stri
         </header>
         {notes.length > 0 && <ul className="notes">{notes.map((n) => <li key={n}>{n}</li>)}</ul>}
         <Judging run={run} mark={mark} failed={failed} />
-        <Making run={run} />
-        {ev && <Checks run={run} ev={ev} scene={scene} />}
+        <Making run={run} scored={scored} />
+        {ev && <Checks run={run} ev={ev} scene={scene} scored={scored} />}
       </div>
       {scene && meta.suite_version === "2.0" && <Others scene={scene} current={meta.id} voteCutoff={voteCutoff} />}
     </>
@@ -205,7 +228,7 @@ function Film({ run, scene }: { run: RunBundle; scene?: Scene }) {
             <source src={master} />
           </video>
         ) : (
-          <div className="empty">No film was recorded.</div>
+          <div className="empty">{runFailure(run) ? "This attempt failed, so there is no film." : "No film was recorded."}</div>
         )}
       </div>
       <div className="film-foot">
@@ -426,7 +449,7 @@ function parts(run: RunBundle, score: RunScoreSummary) {
   );
 }
 
-function Making({ run }: { run: RunBundle }) {
+function Making({ run, scored }: { run: RunBundle; scored: boolean }) {
   const { meta, score, eval: ev } = run;
   const { speed } = runTokens(run);
   const recipe = meta.recipe;
@@ -434,7 +457,7 @@ function Making({ run }: { run: RunBundle }) {
     <section aria-labelledby="made">
       <h2 id="made">How it was made</h2>
       <div className="made">
-        {score && <Parts parts={parts(run, score)} total={given(score.total)} />}
+        {score && scored && <Parts parts={parts(run, score)} total={given(score.total)} />}
         <Facts
           items={[
             ["Agent program", programText(meta.harness, meta.harness_version)],
@@ -484,7 +507,7 @@ function Making({ run }: { run: RunBundle }) {
 
 /* The checks */
 
-function Checks({ run, ev, scene }: { run: RunBundle; ev: EvalReport; scene?: Scene }) {
+function Checks({ run, ev, scene, scored }: { run: RunBundle; ev: EvalReport; scene?: Scene; scored: boolean }) {
   const { meta } = run;
   const cost = runCost(run);
   const { input } = runTokens(run);
@@ -552,7 +575,7 @@ function Checks({ run, ev, scene }: { run: RunBundle; ev: EvalReport; scene?: Sc
             ["Judge program", run.judge?.judge_harness],
             ["Cost, not rounded", cost && `$${cost.usd}`],
             ["Sandbox program", meta.sandbox && meta.sandbox !== "none" ? meta.sandbox : ""],
-            ["Score without human votes", run.score?.score_automation !== undefined && isSuite2Scoring(run.score.scoring_version) ? points(run.score.score_automation) : ""],
+            ["Score without human votes", scored && run.score?.score_automation !== undefined && isSuite2Scoring(run.score.scoring_version) ? points(run.score.score_automation) : ""],
             ["Graphics card used for the film", ev.gpu_adapter || meta.hardware.gpu || `${meta.hardware.os}/${meta.hardware.arch}`],
             ["Frame time, slowest 5%", ev.p95_frame_ms ? `${ev.p95_frame_ms} ms or more` : ""],
             ["Build fingerprint", ev.build_sha256 && <code>{ev.build_sha256}</code>],
@@ -570,7 +593,7 @@ function Checks({ run, ev, scene }: { run: RunBundle; ev: EvalReport; scene?: Sc
 /* The same scene by the other models */
 
 function Others({ scene, current, voteCutoff }: { scene: Scene; current: string; voteCutoff?: string }) {
-  const { data, cutoff } = useBoard(NO_FILTERS, voteCutoff && window.location.search.includes("vote_cutoff") ? voteCutoff : undefined);
+  const { data, cutoff } = useBoard(NO_FILTERS, askedCutoff(voteCutoff));
   const rows = (data?.rows ?? []).filter((r) => !r.is_reality && sceneOf(r, scene.id)?.screenshot_url);
   if (!rows.length) return null;
   return (

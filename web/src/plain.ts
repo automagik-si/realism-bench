@@ -1,6 +1,7 @@
 // Turns the API's codes and raw numbers into plain English. Nothing here changes a value.
 import { formatTokens, friendlyModelName } from "./types.ts";
 import type { CorrectionNote, LeaderboardResponse, LeaderboardRow, RunBundle, SceneScore } from "./types.ts";
+import type { Failure } from "./values.ts";
 
 type Named = { model: string; effort?: string; recipe?: { model?: string } | null };
 
@@ -75,7 +76,7 @@ const REASONS: Record<string, string> = {
   mixed_row_judges: "its scenes were scored by different judges",
   mixed_models: "more than one AI model worked on it",
   pending_eval: "some scenes have not been checked yet",
-  unclassified_failure: "nobody has classified one of its failures yet",
+  unclassified_failure: "nobody has decided yet why one of its attempts failed",
   missing_started_at: "the start time is missing for some scenes",
   unverified_cost_provenance: "the source of the cost is not documented",
   exploratory_selection: "the list was asked for a different choice of runs",
@@ -138,6 +139,12 @@ export function missingPicture(s?: SceneScore): string {
   return s.evaluated && !s.passed ? "Failed the checks" : "No picture";
 }
 
+/** The words of a link to the attempt at a scene. A failed one has no film. */
+export function attemptLinkText(s: SceneScore): string {
+  if (s.passed) return "Watch the film";
+  return s.completed && s.evaluated ? "See the failed attempt" : "See the attempt";
+}
+
 /** What stands under the name of a scene in the table of a row. */
 export function sceneNotes(s: SceneScore): string[] {
   const notes: string[] = [];
@@ -173,17 +180,18 @@ const FAILURES: Record<string, string> = {
   unclassified: "Nobody has decided yet why it failed.",
 };
 
-/** What a published failure says about itself, and whether it counts. A correction can change its kind. */
-export function failureFacts({ meta, score }: RunBundle): [string, string][] {
-  const kind = score?.failure_category ?? meta.failure?.category ?? "";
-  const counts =
-    kind === "infrastructure" ? "No."
-    : score?.scoring_version === "v2.2" ? `Not yet: scoring v2.2 does not count attempts. ${FAILURES_AND_SCORES}`
-    : `Yes, as an attempt. ${FAILURES_AND_SCORES}`;
+/** What a published failure says about itself. counts is what failureCounts says. */
+export function failureFacts({ meta, score }: RunBundle, { category, reason }: Failure, counts: boolean | null): [string, string][] {
+  const effect =
+    counts ? "Yes, as 0 for this scene."
+    : category === "infrastructure" ? "No."
+    : score?.scoring_version === "v2.2" ? `No, scoring v2.2 does not count attempts. ${FAILURES_AND_SCORES}`
+    : counts === null ? "Yes, as an attempt. The list of scores could not be loaded, so we do not know whether it also costs points."
+    : `Only as an attempt, not in the score. ${FAILURES_AND_SCORES}`;
   return [
-    ["Reported reason", meta.failure?.reason || "Not recorded"],
-    ["Kind of failure", FAILURES[kind] ?? "Not recorded"],
-    ["Does it count?", counts],
+    ["Reported reason", reason || "Not recorded"],
+    ["Kind of failure", FAILURES[category] ?? "Not recorded"],
+    ["Does it count?", effect],
     ["Started", plainDate(meta.started_at)],
     ["Published", plainDate(meta.failure?.received_at)],
   ];
@@ -198,11 +206,19 @@ export function failureNotes({ score }: RunBundle): string[] {
   return correctionNotes(score && { ...score, corrections: score.corrections?.filter((c) => c.fields?.includes("failure")) });
 }
 
+/** Why an attempt failed, and what that does to the score. counts is what failureCounts says. */
+function failureNote({ category, reason }: Failure, counts?: boolean | null): string {
+  return [
+    `This attempt failed${category ? "" : " the checks"}${reason ? `: ${reason.replace(/\.$/, "")}` : ""}.`,
+    FAILURES[category],
+    counts === true && "It counts as 0 for this scene.",
+    counts === false && (category === "infrastructure" ? "It does not count." : "It has no score, and it does not change the score of the model."),
+  ].filter(Boolean).join(" ");
+}
+
 /** What a reader must know before looking at the numbers of a run. */
-export function runNotes({ score, eval: ev }: RunBundle): string[] {
-  const notes: string[] = [];
-  const because = (reason?: string) => (reason ? `: ${reason.replace(/\.$/, "")}` : "");
-  if (ev && !ev.passed) notes.push(`This scene failed the checks${because(ev.failure_reason)}. It scores zero.`);
+export function runNotes({ score }: RunBundle, failure: Failure | null, counts?: boolean | null): string[] {
+  const notes = failure ? [failureNote(failure, counts)] : [];
   if (score?.mixed_models) {
     notes.push("More than one AI model worked on this scene. The score stays, but the model gets no rank and no award.");
   }
@@ -238,9 +254,15 @@ export function standingText(data: LeaderboardResponse): { title: string; body: 
   if (!data.provisional) {
     return ranked ? null : { title: "No official ranks yet.", body: "The models are listed by score." };
   }
+  const reasons = new Set(data.rows.flatMap((r) => r.exclusion_reasons ?? []));
+  const judging = ["incomplete_judging", "pending_eval", "mixed_row_judges"].some((r) => reasons.has(r));
+  // The server's own note also names a setup that this list leaves out.
+  const undecided = reasons.has("unclassified_failure") || Boolean(data.provisional_reason?.includes("unclassified failure"));
   const why = several
     ? "The models were not all scored by the same AI judge, so a small gap between two scores may mean nothing."
-    : "Some of the judging is not finished.";
+    : undecided && !judging
+      ? "Nobody has decided yet why some attempts failed."
+      : "Some of the judging is not finished.";
   return {
     title: "These scores are provisional.",
     body: `${why} ${ranked ? "Ranks can still change." : "That is why there are no rank numbers yet."}`,
