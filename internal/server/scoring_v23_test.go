@@ -742,7 +742,7 @@ func TestStoreLogCannotBeForgedOrFlooded(t *testing.T) {
 	long := strings.Repeat("Z", 1<<16)
 	opts := server.Options{Store: st, AllowSubmit: true, SubmitToken: "tok"}
 	for name, want := range map[string]int{
-		"x\n2026-12-22 15:00:00 FORGED": 400, "x\ry": 400, "x\x00": 400, "x\x1b[2J": 400, "x\u0085y": 400,
+		"x\n2026-12-22 15:00:00 FORGED": 400, "x\ry": 400, "x\x00": 400, "x\x1b[2J": 400, "x\u0085y": 400, "/": 400, " /// ": 400,
 		long: 400, strings.Repeat("Z", 256): 400, strings.Repeat("Z", 255): 200,
 	} {
 		for _, query := range []string{"/file?kind=screenshots&name=", "/file?kind=segments&copy_from=showcase.mp4&name="} {
