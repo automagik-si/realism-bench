@@ -193,6 +193,8 @@ func TestV22ResponsesUnchanged(t *testing.T) {
 		mustPostFailure(t, withEvidence, failedMeta(t, withEvidence, v23OpenAI, "r-wet-lot", category))
 	}
 	check("store with panel reports, corrections and failure records", withEvidence)
+	writeCorrections(t, withEvidence, "{")
+	check("store with an invalid corrections file", withEvidence)
 }
 
 func panelReport(judge string, score float64, blind bool) runstore.JudgeReport {

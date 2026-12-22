@@ -3,6 +3,7 @@ package server_test
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -368,6 +369,17 @@ func TestLocalFailedRunIsClassifiedByCorrection(t *testing.T) {
 	classify(passing, "model_failure")
 	if _, body := v23Get(t, st, false, "/api/v1/leaderboard?suite=2.0&scoring=v2.3"); !strings.Contains(string(body), `"corrections_unmatched":["`+passing) {
 		t.Error("a failure correction of a passing run was not reported")
+	}
+}
+
+// A category for a run that passed is reported and has no effect. The rest of its record has.
+func TestFailureCorrectionOfPassingRunIsReported(t *testing.T) {
+	st := seedV23Store(t)
+	id := v23RunID(v23OpenAI, "r-rain-window")
+	writeCorrections(t, st, strings.Replace(usageCorrection, `"usage"`, `"failure":"model_failure","usage"`, 1))
+	d := v23DetailOf(t, st, id)
+	if fmt.Sprint(d.Unmatched) != "["+id+"]" || len(d.Score.Corrections) != 1 || fmt.Sprint(d.Score.Corrections[0].Fields) != "[usage]" || d.Score.Usage.TotalTokens != 14000 {
+		t.Errorf("unmatched %v, score %+v", d.Unmatched, d.Score)
 	}
 }
 
