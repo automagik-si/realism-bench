@@ -2,7 +2,7 @@
 // null or zero for it, and it may send a stored number that it does not accept. Every page reads
 // costs, energy, times, tokens, helpers and judges' scores from here, so that none of those ever
 // looks like a measurement. null means: there is nothing to show.
-import { costKind, isSuite2Scoring, plainCost, plainTime } from "./plain.ts";
+import { costKind, isSuite2Scoring, plainCost, plainTime, points } from "./plain.ts";
 import { costTooLow, energyTooLow, runCostTooLow, winnerTooLow, winnerWrongChip, wrongChip } from "./power.ts";
 import type { LeaderboardResponse, LeaderboardRow, OrchestrationInfo, OutlierCategoryWinner, RunBundle, SceneScore, UsageInfo } from "./types.ts";
 import { formatTokens, formatWh } from "./types.ts";
@@ -55,7 +55,7 @@ export function runFailure({ meta, score, eval: ev }: RunBundle): Failure | null
  * its list tells: there, a scene names the attempt that counts. null: the list could not be read.
  */
 export function failureCounts(id: string, list: Pick<LeaderboardResponse, "rows"> | null): boolean | null {
-  return list && list.rows.some((r) => r.scene_scores?.some((s) => s.run_id === id));
+  return Array.isArray(list?.rows) ? list.rows.some((r) => r.scene_scores?.some((s) => s.run_id === id)) : null;
 }
 
 /* Cost */
@@ -108,7 +108,7 @@ export function sceneCost(row: LeaderboardRow, s: SceneScore, wrong: Runs): Cost
 
 export function rowCost(row: LeaderboardRow, wrong: Runs): Cost | null {
   const [have, all] = (row.cost_coverage ?? "").split("/").map(Number);
-  return cost(row.has_cost ? row.avg_cost_usd : null, row.cost_basis, costTooLow(row, wrong), { cover: some(have, all), total: row.total_cost_usd });
+  return cost(row.has_cost ? row.avg_cost_usd : null, row.cost_basis, costTooLow(row, wrong), { cover: some(have, all), total: have < all ? null : row.total_cost_usd });
 }
 
 export function winnerCost(w: OutlierCategoryWinner, wrong: Runs): Cost | null {
@@ -222,8 +222,9 @@ export function tokensText(run: RunBundle): string {
 
 export function rowTokensText(row: LeaderboardRow): string {
   const n = amount(row.avg_output_tokens);
-  // The server sends the sum only when every scene has its tokens.
-  return n === null ? NOT_RECORDED : join(formatTokens(n), amount(row.total_output_tokens) === null && "not recorded for every scene");
+  // The server sends the sum when every finished scene has its tokens. Some may not be finished.
+  const whole = amount(row.total_output_tokens) !== null && (row.scenes_completed ?? row.scenes_total) >= row.scenes_total;
+  return n === null ? NOT_RECORDED : join(formatTokens(n), !whole && "not recorded for every scene");
 }
 
 export function rowSpeedText(row: LeaderboardRow): string {
@@ -318,6 +319,38 @@ export function pairsText(row: LeaderboardRow): string {
     `${row.losses ?? 0} lost`,
     amount(row.arena_opponents) && `${row.arena_opponents} opponents`,
   );
+}
+
+/* Attempts */
+
+/** Empty when the server does not count attempts, as in v2.2. That says nothing about failures. */
+function passedText(row: LeaderboardRow): string {
+  const [passed, all] = [mark(row.attempts_passed), amount(row.attempts)];
+  return passed === null || all === null ? "" : `${passed} of ${all} known attempts passed`;
+}
+
+/** The same, only for a setup that failed at least once. */
+export function failuresText(row: LeaderboardRow): string {
+  return (row.attempts ?? 0) > (row.attempts_passed ?? 0) ? passedText(row) : "";
+}
+
+export function attemptsText(row: LeaderboardRow): string {
+  const [lost, open] = [amount(row.infrastructure_failures), amount(row.unclassified_failures)];
+  const passed = passedText(row);
+  return join(
+    passed,
+    lost && `${passed ? `${lost} more` : lost === 1 ? "1 attempt" : `${lost} attempts`} never reached the model and ${lost === 1 ? "does" : "do"} not count`,
+    open && `${open} ${open === 1 ? "failure is" : "failures are"} not classified yet`,
+  );
+}
+
+/** How far a visitor is: "3 of 40 films rated". Empty when the server did not say how many are done. */
+export function progressText(judged: Maybe, total: Maybe, justNow: boolean, what: string): string {
+  const before = mark(judged);
+  if (before === null) return "";
+  const all = amount(total);
+  const now = before + (justNow ? 1 : 0);
+  return all ? `${points(Math.min(now, all))} of ${points(all)} ${what}` : `${points(now)} ${what}`;
 }
 
 export function takenForRealText(r?: Rated | null): string {
