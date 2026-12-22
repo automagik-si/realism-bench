@@ -87,17 +87,14 @@ func TestSandboxHomeCannotBeUnmounted(t *testing.T) {
 		t.Errorf("the fixture on the host changed: %q %v", raw, err)
 	}
 
-	real, err := filepath.EvalSymlinks(h.home)
-	if err != nil {
-		t.Fatal(err)
-	}
 	// Control: an empty directory mounted over the same home comes off when the same script runs in
 	// the namespace that mounted it, and the secret shows up.
-	out, err := exec.Command("bwrap", "--unshare-user", "--uid", "0", "--gid", "0", "--cap-add", "CAP_SYS_ADMIN",
-		"--die-with-parent", "--ro-bind", "/", "/", "--tmpfs", real, "sh", "-c", unmountHome).CombinedOutput()
-	if raw, _ := os.ReadFile("/proc/sys/kernel/apparmor_restrict_unprivileged_userns"); strings.TrimSpace(string(raw)) == "1" {
-		t.Skipf("SKIP: the escape failed, but AppArmor blocks every unprivileged unmount on this host, so the control NOT tested:\n%s", out)
+	const namespace = "unshare --user --map-root-user --mount "
+	if out, err := exec.Command("sh", "-c", namespace+"true").CombinedOutput(); err != nil {
+		t.Skipf("SKIP: the escape failed, but this host refuses new namespaces outside the sandbox too, control NOT tested: %s", out)
 	}
+	out, err := exec.Command("sh", "-c", namespace+`sh -c 'mount -t tmpfs none "$HOME" && [ ! -e "$HOME/secret.txt" ] && eval "$1"' sh "$1"`,
+		"sh", unmountHome).CombinedOutput()
 	if err != nil || string(out) != "unmounted=yes\nsecret=yes\n" {
 		t.Fatalf("control: an unlocked mount over the home does not come off: %v\n%s", err, out)
 	}
