@@ -1,7 +1,7 @@
 import "../styles/vote.css";
 import { useCallback, useEffect, useRef, useState, type ReactNode, type VideoHTMLAttributes } from "react";
 import type { Ballot } from "../ballot.ts";
-import { watchedEnough } from "../ballot.ts";
+import { pressPlay, watchedEnough } from "../ballot.ts";
 import { modelName, effortText } from "../plain.ts";
 import { timeText } from "../values.ts";
 import { SCENES, sceneName } from "../scenes.ts";
@@ -69,11 +69,14 @@ export function VotingRoom({ title, note, tools, round, films, onSkip, onKey, st
     mounted.current = true;
   }, [round]);
 
-  const each = useCallback((what: (v: HTMLVideoElement) => void) => videos.current.forEach((v) => v && what(v)), []);
+  // A film that did not load is not there.
+  const live = useCallback(() => videos.current.filter((v) => v !== null), []);
+  const each = useCallback((what: (v: HTMLVideoElement) => void) => live().forEach(what), [live]);
+  const look = useCallback(() => setPlaying(live().some((v) => !v.paused)), [live]);
+  useEffect(look, [look, broken]);
 
   const play = useCallback(
-    (from?: number) => {
-      const at = from ?? videos.current[0]?.currentTime ?? 0;
+    (at: number) => {
       each((v) => {
         if (Math.abs(v.currentTime - at) > 0.05) v.currentTime = at;
         v.play().catch(() => {});
@@ -83,9 +86,11 @@ export function VotingRoom({ title, note, tools, round, films, onSkip, onKey, st
   );
 
   const toggle = useCallback(() => {
-    if (videos.current.some((v) => v?.paused)) play();
-    else each((v) => v.pause());
-  }, [each, play]);
+    if (!live().length) return;
+    const act = pressPlay(live());
+    if (act === "pause") each((v) => v.pause());
+    else play(act.from);
+  }, [live, each, play]);
 
   const fail = (i: number) => setBroken((b) => (b.includes(i) ? b : [...b, i]));
 
@@ -161,8 +166,8 @@ export function VotingRoom({ title, note, tools, round, films, onSkip, onKey, st
                 autoPlay={!calm}
                 hold={(v) => (videos.current[i] = v)}
                 onClick={toggle}
-                onPlay={() => setPlaying(true)}
-                onPause={() => setPlaying(false)}
+                onPlay={look}
+                onPause={look}
                 onPlaying={() => together(i)}
                 onTimeUpdate={(e) => {
                   if (!watched.includes(i) && watchedEnough(e.currentTarget.currentTime, e.currentTarget.duration)) setWatched((w) => (w.includes(i) ? w : [...w, i]));

@@ -336,9 +336,10 @@ export function failuresText(row: LeaderboardRow): string {
 
 export function attemptsText(row: LeaderboardRow): string {
   const [lost, open] = [amount(row.infrastructure_failures), amount(row.unclassified_failures)];
+  const passed = passedText(row);
   return join(
-    passedText(row),
-    lost && `${lost} more never reached the model and ${lost === 1 ? "does" : "do"} not count`,
+    passed,
+    lost && `${passed ? `${lost} more` : lost === 1 ? "1 attempt" : `${lost} attempts`} never reached the model and ${lost === 1 ? "does" : "do"} not count`,
     open && `${open} ${open === 1 ? "failure is" : "failures are"} not classified yet`,
   );
 }

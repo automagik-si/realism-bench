@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useBallot } from "../ballot.ts";
+import { useBallot, type Ballot } from "../ballot.ts";
 import { Maker, SceneOf, VoteProblem, VotingNotice, VotingRoom } from "../components/VotingRoom";
 import { Link } from "../nav";
 import { SCENES } from "../scenes.ts";
@@ -14,9 +14,20 @@ const PICKED: Record<Outcome, string> = { A: "You chose film A.", B: "You chose 
 export function Compare() {
   const [voter] = useState(getVoterID);
   const [task, setTask] = useState("");
-  const [looksReal, setLooksReal] = useState({ A: false, B: false });
   const query = new URLSearchParams({ suite: "2.0", ...(task && { task }), voter });
   const ballot = useBallot<ArenaPairResponse, ArenaVoteResponse>(`/api/v1/arena/pair?${query}`, "/api/v1/arena/vote");
+  return <CompareView ballot={ballot} voter={voter} task={task} setTask={setTask} />;
+}
+
+interface Props {
+  ballot: Ballot<ArenaPairResponse, ArenaVoteResponse>;
+  voter: string;
+  task: string;
+  setTask: (task: string) => void;
+}
+
+export function CompareView({ ballot, voter, task, setTask }: Props) {
+  const [looksReal, setLooksReal] = useState({ A: false, B: false });
   const { phase, item: pair, answer, vote, next } = ballot;
   const after = useRef<HTMLButtonElement>(null);
 
@@ -125,7 +136,7 @@ export function Compare() {
           <VoteProblem ballot={ballot} next={<button type="button" className="button quiet" onClick={() => next()}>Show other films</button>} />
         ) : (
           <fieldset className="answers three" disabled={!open || phase === "saving"}>
-            <legend>{phase === "saving" ? "Saving your answer" : open ? "Your answer" : phase === "loading" ? "Loading two films" : "Watch both films for three seconds to answer"}</legend>
+            <legend>{phase === "saving" ? "Saving your answer" : open ? "Your answer" : phase === "loading" ? "Loading two films" : "Watch the start of both films to answer"}</legend>
             <button type="button" className="answer" onClick={() => choose("A")}><b>A is better</b><kbd>A</kbd></button>
             <button type="button" className="answer" onClick={() => choose("tie")}><b>About the same</b><kbd>T</kbd></button>
             <button type="button" className="answer" onClick={() => choose("B")}><b>B is better</b><kbd>B</kbd></button>

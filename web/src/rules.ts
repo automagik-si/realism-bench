@@ -32,12 +32,12 @@ export const EARNING: Record<string, { full: string; none: string; between?: str
   gate: { full: "Every check passed", none: "One check failed. The whole scene then gets no points" },
   efficiency: {
     full: "$0.0001 or less for a scene, for the API or the electricity",
-    none: "$10 or more, or a cost without a reliable source",
+    none: "$10 or more, or no usable cost",
     between: `Ten times cheaper is worth ${pointsPerStep(800, RULES.costFullUSD, RULES.costNoneUSD, 10)} points`,
   },
   speed: {
     full: "3 minutes or less to build a scene",
-    none: "2 hours or more",
+    none: "2 hours or more, or no recorded time",
     between: `Twice as fast is worth ${pointsPerStep(600, RULES.speedFullS, RULES.speedNoneS, 2)} points`,
   },
   perf: {

@@ -138,7 +138,8 @@ test("a row says how many known attempts passed only when the server counts them
   assert.match(some, /Attempts 5 of 7 known attempts passed, 1 more never reached the model and does not count, 2 failures are not classified yet Failures and scores Failures from before Season 1 do not change any score\. Later ones can\./);
   assert.equal(some.match(/5 of 7 known attempts passed/g).length, 2, "in the list and in the details");
   assert.match(both({ attempts: 2, attempts_passed: 0 }), /0 of 2 known attempts passed/);
-  assert.match(both({ attempts: 0, attempts_passed: 0, infrastructure_failures: 2 }), /Attempts 2 more never reached the model and do not count/);
+  assert.match(both({ attempts: 0, attempts_passed: 0, infrastructure_failures: 2 }), /Attempts 2 attempts never reached the model and do not count/);
+  assert.match(both({ attempts: 0, attempts_passed: 0, infrastructure_failures: 1 }), /Attempts 1 attempt never reached the model and does not count/);
 });
 
 /** A published failure as the server answers for it, with a total of 0 whatever the kind. */
@@ -280,28 +281,44 @@ test("a panel's criteria stand once, with the score of every judge that counts",
 });
 
 test("How it works says only what is true for the version that is served", () => {
-  const panelOnly = /also never scores a model|fixed panel|not told who made/;
-  const singleOnly = /One judge for each scene|not hidden from it/;
+  const panelOnly = /judge of the model's own company|fixed panel|not told who made/;
+  const singleOnly = /One judge for each scene|to be hidden from it/;
   const { judge_panel, season, ...board } = v23.leaderboard;
   const v22 = { ...board, scoring_version: "v2.2", judge_models: ["gemini-4-neon-medium", "gpt-6.3-astra"], provisional: true, verified_reality_votes: 0 };
-  v22.rows = v22.rows.map((r) => ({ ...r, is_reality: false, provider: "Alibaba", judge_models: ["gpt-6.3-astra"], scene_scores: r.scene_scores.map((s) => ({ ...s, cost_basis: "electricity" })) }));
+  v22.rows = v22.rows.map((r) => ({ ...r, is_reality: false, judge_models: ["gpt-6.3-astra"], scene_scores: r.scene_scores.map((s) => ({ ...s, cost_basis: "electricity" })) }));
   const none = new Set();
 
+  v22.rows[1].judge_models = ["gemini-4-neon-medium"];
   const now = text(About.AboutView, { data: v22, wrong: new Set([v22.rows[0].scene_scores[0].run_id]) });
   assert.match(now, singleOnly);
   assert.doesNotMatch(now, panelOnly);
-  assert.match(now, /In this list the judges are Gemini 4 Neon Medium and GPT-6\.3 Astra/);
+  assert.match(now, /Not every scene had the same one\. In this list, the judges are Gemini 4 Neon Medium and GPT-6\.3 Astra\./);
   assert.match(now, /too low: 1 in this list\. The power was read from the wrong chip/);
-  assert.match(now, /In this list, no judge scored a model from its own company either/);
-  // Both sentences come from the data. They go away with it, whatever the version.
-  const other = { ...v22, rows: v22.rows.map((r, i) => (i ? r : { ...r, provider: "OpenAI" })) };
-  assert.doesNotMatch(text(About.AboutView, { data: other, wrong: none }), /no judge scored|wrong chip/);
+  assert.match(now, /These scores are provisional\. Not every scene was scored by the same AI judge/);
+  // The sentences come from the data. They go away with it, whatever the version.
+  const same = { ...v22, rows: v22.rows.map((r) => ({ ...r, judge_models: ["gpt-6.3-astra"] })) };
+  const plain = text(About.AboutView, { data: same, wrong: none });
+  assert.match(plain, /One judge for each scene\. In this list, the judge is GPT-6\.3 Astra\./);
+  assert.doesNotMatch(plain, /Not every scene|wrong chip/);
+  // Nobody can tell the maker of every model from its name, so nothing is claimed about it.
+  assert.doesNotMatch(now + plain, /own company/);
   assert.match(text(About.AboutView, { data: { ...v22, scoring_version: "v2.3" }, wrong: new Set([v22.rows[0].scene_scores[0].run_id]) }), /wrong chip/);
   assert.match(now, /There are none yet, so today the picture score comes only from AI/);
 
   const later = text(About.AboutView, { data: v23.leaderboard, wrong: none });
-  assert.match(later, /A judge also never scores a model from its own company/);
-  assert.match(later, /fixed panel\. It is made up of/);
+  assert.match(later, /A score from a judge of the model's own company does not count either/);
+  assert.match(later, /fixed panel\. The judging result comes from the mean of their scores\. If a report is missing, there is no result yet\. In this list, the judges are Claude Opus 5\.6, Gemini 4 Neon and GPT-6\.3 Astra\./);
+  // A list without the runs of one judge does not make the panel smaller.
+  const few = text(About.AboutView, { data: { ...v23.leaderboard, rows: [row("gpt-6.3-astra")] }, wrong: none });
+  assert.match(few, /In this list, the judges are Claude Opus 5\.6 and Gemini 4 Neon\./);
+  assert.doesNotMatch(few + later, /made up of/);
+  // The reasons are those of the list on the home page.
+  assert.match(few, /These scores are provisional\. Some work was logged under another model name/);
+  assert.doesNotMatch(few, /judging is not finished|valid result/);
+  assert.match(later, /These scores are provisional\. Some work was .* Some scenes have no valid result from the judges yet\. Ranks can still change\./);
+  // Pictures get the name of a model only where nothing says that another one helped.
+  assert.match(later, /These pictures were coded by Qwen4/);
+  assert.doesNotMatch(few, /pictures were coded by/);
   assert.doesNotMatch(later, singleOnly);
 
   const offline = text(About.AboutView, { data: null, wrong: none });
@@ -310,8 +327,10 @@ test("How it works says only what is true for the version that is served", () =>
   for (const page of [now, later, offline]) {
     assert.match(page, /That is an opinion, not a measurement/);
     assert.match(page, /up to 10,000 points/);
-    assert.match(page, /Failures do not change scores before Season 1\. .* Once Season 1 opens, a model whose first attempt at a scene fails gets 0 for that scene/);
-    assert.doesNotMatch(page, /100% fair|undefined|NaN/);
+    assert.match(page, /A published failure from before Season 1 does not change a score\. From the opening of Season 1 on, a first attempt that fails counts as 0 for its scene, with a few exceptions/);
+    assert.match(page, /In the four scenes with a neon sign, the picture changes/);
+    assert.match(page, /Then AI scores the film/);
+    assert.doesNotMatch(page, /100% fair|undefined|NaN|each setup has its own row|Once Season 1/);
   }
 });
 
