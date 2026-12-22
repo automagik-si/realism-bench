@@ -103,3 +103,22 @@ test("where one judge scored, the page speaks of one judge", async () => {
   const run = { ...single, judge: { overall: 80, judge_model: "gemini-4-neon-medium", criteria: [] }, score: { ...single.score, scoring_version: "v2.2", judge_panel: undefined, judge_models: ["gemini-4-neon-medium"] } };
   for (const page of [wall, details(rows[0]), text(Run.RunView, { run })]) assert.doesNotMatch(page, /judges/i);
 });
+
+test("a panel's criteria stand once, with the score of every judge that counts", () => {
+  const run = v23.mixed_run;
+  const counted = run.judges.filter((j) => j.counted);
+  assert.equal(counted.length, 2);
+  const page = text(Run.RunView, { run });
+  const names = { "gemini-4-neon": "Gemini 4 Neon", "claude-opus-5-6": "Claude Opus 5\\.6" };
+  for (const [i, label] of ["Glass, whiskey and ice", "The steel counter", "Steam and napkin", "Solid from every side"].entries()) {
+    const marks = counted.map((j) => `${names[j.judge_model]} ${j.criteria[i].score.toFixed(1)} of 10`);
+    assert.match(page, new RegExp(`${label} ${marks.join(" ")}`));
+  }
+  assert.match(page, /The judge was asked about: Glass liquid ice optics/);
+  assert.ok(page.indexOf("The steel counter") < page.indexOf("What works"), "scores come first");
+  for (const j of counted) assert.ok(page.includes(j.summary.replace(/\s+/g, " ")), "the full text is there, word for word");
+
+  // The server sends null when a judge gave no criteria.
+  const older = { ...run, judges: run.judges.map((j) => (j.judge_model === "claude-opus-5-6" ? { ...j, criteria: null } : j)) };
+  assert.match(text(Run.RunView, { run: older }), /The steel counter Gemini 4 Neon \d+\.\d of 10 Steam/);
+});

@@ -247,6 +247,9 @@ export interface PanelReport {
   overall: number;
   correction?: number;
   summary?: string;
+  strengths?: string[];
+  issues?: string[];
+  criteria?: CriterionScore[] | null;
   blind?: boolean;
   counted: boolean;
   reason?: string; // why it does not count

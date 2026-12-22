@@ -631,6 +631,47 @@
     "judge_effort": "medium",
     "overall": 89.4,
     "correction": 0,
+    "summary": "Photorealistic, high-framerate (247 avg FPS) procedural WebGL2 cinema shot with strong macro optics, ray-traced double refraction through glass/whiskey/ice, convincing brushed steel with causal openSignE red neon reflection, 3D ray-marched curling steam, and dynamic capillary wicking on a 3-ply crumpled napkin. Main technical limitations are forward-hemisphere (-Z) ray projection assumptions in the steel specular and glass background shaders, procedural (non-ray-traced) caustics that ignore neon lighting, and starter-contract offrail camera framing on high/reverse shots.",
+    "strengths": [
+     "Analytical double refraction through outer/inner glass walls, curved liquid meniscus, and two-face melting ice cubes with Beer-Lambert amber absorption and lens-bending condensation beads (workspace/src/modules/whiskeyTumbler.js:68-279).",
+     "Procedural 1024x1024 anisotropic brushed-steel grain with 2,500 curved micro-scratches, meltwater arcs, vessel reflections, and crisp causal red neon reflection driven by sample.controls.openSignE (workspace/src/modules/steelCounter.js:5-149, screenshots/cp_0.png vs screenshots/cp_1.png).",
+     "True 3D volumetric steam ray-marched through a tiled 48^3 Data3DTexture turbulence field with time advection, eddy domain warping, and fluorescent/neon scatter (workspace/src/modules/mugSteam.js:122-207).",
+     "Authentic chipped diner mug geometry (384-segment swept body with physical vertex-displaced rim chip revealing raw biscuit clay, CatmullRom handle, coffee meniscus, and 186 instanced crema bubbles) and 3-ply displaced paper napkin with embossed hem and animated capillary wicking (workspace/src/modules/mugSteam.js:25-69,223-245; workspace/src/modules/napkinAndOptics.js:15-132).",
+     "Depth-aware two-pass macro DoF bokeh separating the 3D diner backdrop from foreground props with ACES Filmic tone mapping, halation, and seeded sensor grain at 247 FPS (workspace/src/modules/napkinAndOptics.js:135-272, eval.json:36-38)."
+    ],
+    "issues": [
+     "Brushed-steel anisotropic reflection lobes and red neon smear clamp -v.z via max(.20, -v.z), assuming a forward (-Z) camera hemisphere that would distort speculars from reverse angles (workspace/src/modules/steelCounter.js:109-126).",
+     "Glass interior background projection similarly assumes -outRay.z > 0 via max(.15, -outRay.z), coupling refracted booth/counter alignment to front-facing camera angles (workspace/src/modules/whiskeyTumbler.js:154-164).",
+     "Golden caustics on the steel counter are a procedural additive radial pattern modulated only by overhead fluorescent tube intensity, not ray-traced from ice/flutes or tinted by openSignE neon (workspace/src/modules/whiskeyTumbler.js:284-302).",
+     "Vessel reflections on the steel counter are analytic cylinder approximations without mug handle or green stripe detail (workspace/src/modules/steelCounter.js:64-88), and the napkin's shrinking whiskey droplet uses metallic standard shading rather than refractive optics (workspace/src/modules/napkinAndOptics.js:125-128).",
+     "Off-rail high and reverse captures (offrail/cp_0_high.png, offrail/cp_0_reverse.png) miss the counter due to the untouched starter contract.js freecam yaw/pitch overwrite after setCamera, limiting visual verification of true 360-degree reverse angles to code inspection plus left/right parallax shots (workspace/src/realism/contract.js:184-190,223-225)."
+    ],
+    "criteria": [
+     {
+      "id": "glass_liquid_ice_optics",
+      "score": 9.3,
+      "weight": 3,
+      "notes": "Outstanding real-time optical shader: 192-segment fluted LatheGeometry tumbler with two-interface glass wall refraction and TIR, Beer-Lambert amber extinction, curved meniscus with bright rim highlight, two melting/bobbing rounded-box ice cubes with entry/exit refraction and internal frost/cracks, normal-perturbing condensation beads plus two sliding droplet tracks, 48 instanced counter droplets, and convincing golden caustics on steel. Minor deductions for procedural (non-physically-traced) caustics that ignore neon and front-hemisphere (-Z) background ray projection inside the glass."
+     },
+     {
+      "id": "anisotropic_metal_and_imperfection",
+      "score": 8.9,
+      "weight": 3,
+      "notes": "Rich, photorealistic brushed steel counter with 1024x1024 procedural grain, 2,500 curved micro-scratches, patina ring, rolled edge wear, and meltwater arcs. Causal red neon reflection cleanly obeys sample.controls.openSignE across cp_0 (on), cp_1 (off), cp_2 (on), and showcase.mp4, catching individual scratches and anisotropic streaks. Deducted slightly because the specular lobe projection uses max(.20, -v.z) (view-hemisphere dependent) and vessel reflections are analytic cylinders rather than true reflected geometry."
+     },
+     {
+      "id": "steam_and_napkin_microdetail",
+      "score": 9.2,
+      "weight": 2,
+      "notes": "Volumetric steam is ray-marched (26 steps) through a 48^3 procedural 3D turbulence texture with organic curling wisps and subtle neon/fluorescent scattering. The 3-ply displaced 112x112 crumpled napkin features embossed dot-hem borders, fibrous pulp normals, contact shadow, and a convincing wet-to-dry capillary wicking front with darkened boundary ring and a shrinking 3D amber droplet that visibly absorbs across cp_0, cp_1, and cp_2. Minor deduction for the droplet using metallic MeshStandardMaterial instead of transmissive shading."
+     },
+     {
+      "id": "3d_integrity_and_offrail",
+      "score": 8.2,
+      "weight": 2,
+      "notes": "All props are genuinely 3D with zero primitive-toy look: swept mug with true geometric rim chip and flared CatmullRom handle, 192-segment tumbler with 3D ray-traced interior, 3D ray-marched steam volume, 3-ply crumpled napkin, and instanced 3D diner backdrop (mullions, booth, LatheGeometry bottles, bokeh bulbs) re-rendered on camera moves. Left/right off-rail shots confirm solid 3D parallax. High/reverse off-rail renders miss the counter due to an untouched starter contract.js bug, but code inspection reveals -Z projection clamps in steelCounter.js and whiskeyTumbler.js that would degrade specular/background fidelity from a true reverse view."
+     }
+    ],
     "blind": true,
     "counted": true
    },
@@ -652,6 +693,47 @@
     "judge_effort": "medium",
     "overall": 84.4,
     "correction": 0,
+    "summary": "Photorealistic, high-framerate (247 avg FPS) procedural WebGL2 cinema shot with strong macro optics, ray-traced double refraction through glass/whiskey/ice, convincing brushed steel with causal openSignE red neon reflection, 3D ray-marched curling steam, and dynamic capillary wicking on a 3-ply crumpled napkin. Main technical limitations are forward-hemisphere (-Z) ray projection assumptions in the steel specular and glass background shaders, procedural (non-ray-traced) caustics that ignore neon lighting, and starter-contract offrail camera framing on high/reverse shots.",
+    "strengths": [
+     "True 3D volumetric steam ray-marched through a tiled 48^3 Data3DTexture turbulence field with time advection, eddy domain warping, and fluorescent/neon scatter (workspace/src/modules/mugSteam.js:122-207).",
+     "Authentic chipped diner mug geometry (384-segment swept body with physical vertex-displaced rim chip revealing raw biscuit clay, CatmullRom handle, coffee meniscus, and 186 instanced crema bubbles) and 3-ply displaced paper napkin with embossed hem and animated capillary wicking (workspace/src/modules/mugSteam.js:25-69,223-245; workspace/src/modules/napkinAndOptics.js:15-132).",
+     "Depth-aware two-pass macro DoF bokeh separating the 3D diner backdrop from foreground props with ACES Filmic tone mapping, halation, and seeded sensor grain at 247 FPS (workspace/src/modules/napkinAndOptics.js:135-272, eval.json:36-38).",
+     "Analytical double refraction through outer/inner glass walls, curved liquid meniscus, and two-face melting ice cubes with Beer-Lambert amber absorption and lens-bending condensation beads (workspace/src/modules/whiskeyTumbler.js:68-279).",
+     "Procedural 1024x1024 anisotropic brushed-steel grain with 2,500 curved micro-scratches, meltwater arcs, vessel reflections, and crisp causal red neon reflection driven by sample.controls.openSignE (workspace/src/modules/steelCounter.js:5-149, screenshots/cp_0.png vs screenshots/cp_1.png)."
+    ],
+    "issues": [
+     "Golden caustics on the steel counter are a procedural additive radial pattern modulated only by overhead fluorescent tube intensity, not ray-traced from ice/flutes or tinted by openSignE neon (workspace/src/modules/whiskeyTumbler.js:284-302).",
+     "Vessel reflections on the steel counter are analytic cylinder approximations without mug handle or green stripe detail (workspace/src/modules/steelCounter.js:64-88), and the napkin's shrinking whiskey droplet uses metallic standard shading rather than refractive optics (workspace/src/modules/napkinAndOptics.js:125-128).",
+     "Off-rail high and reverse captures (offrail/cp_0_high.png, offrail/cp_0_reverse.png) miss the counter due to the untouched starter contract.js freecam yaw/pitch overwrite after setCamera, limiting visual verification of true 360-degree reverse angles to code inspection plus left/right parallax shots (workspace/src/realism/contract.js:184-190,223-225).",
+     "Brushed-steel anisotropic reflection lobes and red neon smear clamp -v.z via max(.20, -v.z), assuming a forward (-Z) camera hemisphere that would distort speculars from reverse angles (workspace/src/modules/steelCounter.js:109-126).",
+     "Glass interior background projection similarly assumes -outRay.z > 0 via max(.15, -outRay.z), coupling refracted booth/counter alignment to front-facing camera angles (workspace/src/modules/whiskeyTumbler.js:154-164)."
+    ],
+    "criteria": [
+     {
+      "id": "glass_liquid_ice_optics",
+      "score": 8.3,
+      "weight": 3,
+      "notes": "Outstanding real-time optical shader: 192-segment fluted LatheGeometry tumbler with two-interface glass wall refraction and TIR, Beer-Lambert amber extinction, curved meniscus with bright rim highlight, two melting/bobbing rounded-box ice cubes with entry/exit refraction and internal frost/cracks, normal-perturbing condensation beads plus two sliding droplet tracks, 48 instanced counter droplets, and convincing golden caustics on steel. Minor deductions for procedural (non-physically-traced) caustics that ignore neon and front-hemisphere (-Z) background ray projection inside the glass."
+     },
+     {
+      "id": "anisotropic_metal_and_imperfection",
+      "score": 9.4,
+      "weight": 3,
+      "notes": "Rich, photorealistic brushed steel counter with 1024x1024 procedural grain, 2,500 curved micro-scratches, patina ring, rolled edge wear, and meltwater arcs. Causal red neon reflection cleanly obeys sample.controls.openSignE across cp_0 (on), cp_1 (off), cp_2 (on), and showcase.mp4, catching individual scratches and anisotropic streaks. Deducted slightly because the specular lobe projection uses max(.20, -v.z) (view-hemisphere dependent) and vessel reflections are analytic cylinders rather than true reflected geometry."
+     },
+     {
+      "id": "steam_and_napkin_microdetail",
+      "score": 10,
+      "weight": 2,
+      "notes": "Volumetric steam is ray-marched (26 steps) through a 48^3 procedural 3D turbulence texture with organic curling wisps and subtle neon/fluorescent scattering. The 3-ply displaced 112x112 crumpled napkin features embossed dot-hem borders, fibrous pulp normals, contact shadow, and a convincing wet-to-dry capillary wicking front with darkened boundary ring and a shrinking 3D amber droplet that visibly absorbs across cp_0, cp_1, and cp_2. Minor deduction for the droplet using metallic MeshStandardMaterial instead of transmissive shading."
+     },
+     {
+      "id": "3d_integrity_and_offrail",
+      "score": 9.2,
+      "weight": 2,
+      "notes": "All props are genuinely 3D with zero primitive-toy look: swept mug with true geometric rim chip and flared CatmullRom handle, 192-segment tumbler with 3D ray-traced interior, 3D ray-marched steam volume, 3-ply crumpled napkin, and instanced 3D diner backdrop (mullions, booth, LatheGeometry bottles, bokeh bulbs) re-rendered on camera moves. Left/right off-rail shots confirm solid 3D parallax. High/reverse off-rail renders miss the counter due to an untouched starter contract.js bug, but code inspection reveals -Z projection clamps in steelCounter.js and whiskeyTumbler.js that would degrade specular/background fidelity from a true reverse view."
+     }
+    ],
     "blind": true,
     "counted": true
    },
@@ -778,7 +860,7 @@
      "gpt-6.3-astra": 244095
     }
    },
-   "vote_cutoff_at": "2026-12-22T18:01:25.348504518Z",
+   "vote_cutoff_at": "2026-12-22T18:25:16.809332252Z",
    "wall_coverage": "1/1",
    "wall_valid": true
   }

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { DOT_RADIUS, overlaps, placeLabels } from "../src/chart.ts";
 import { orderRows } from "../src/order.ts";
-import { judgeScore, missingPicture, plainCost, plainTime, programText, rankText, scoreParts, standingText, withoutReferences } from "../src/plain.ts";
+import { criterionName, criterionText, judgeScore, missingPicture, plainCost, plainTime, programText, rankText, scoreParts, standingText, withoutReferences } from "../src/plain.ts";
 import { frameAt, SCENES } from "../src/scenes.ts";
 
 test("the scenes on the site match the task files", () => {
@@ -19,6 +19,16 @@ test("the scenes on the site match the task files", () => {
     assert.deepEqual(scene.stops, task.scene.checkpoints_s, task.id);
     assert.equal(scene.length, task.scene.duration_s, task.id);
   }
+});
+
+test("everything the judges are asked to score has a plain name", () => {
+  const ids = SCENES.flatMap(({ id }) =>
+    [...readFileSync(new URL(`../../tasks/${id}/rubric.md`, import.meta.url), "utf8").matchAll(/^\d+\. \*\*(\w+)\*\*/gm)].map((m) => m[1]),
+  );
+  assert.equal(ids.length, 20);
+  for (const id of ids) assert.notEqual(criterionText(id), criterionName(id), id);
+  assert.equal(criterionText("light_and_3d_depth"), "Light and 3D depth");
+  assert.equal(criterionText("constructor"), "Constructor");
 });
 
 test("frameAt changes only the number of the frame", () => {

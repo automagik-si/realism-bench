@@ -216,7 +216,39 @@ export function idText(id?: string): string {
   return words.charAt(0).toUpperCase() + words.slice(1);
 }
 
+// Our words for what the judges are asked to score, by the ids in tasks/*/rubric.md.
+const CRITERIA: Record<string, string> = {
+  "3d_integrity_and_offrail": "Solid from every side",
+  // Wet parking lot
+  wet_asphalt_and_oil_puddles: "Wet ground and puddles",
+  procedural_sedan_craft: "The car",
+  volumetric_rain_and_beams: "Rain and headlight beams",
+  // Whiskey glass
+  glass_liquid_ice_optics: "Glass, whiskey and ice",
+  anisotropic_metal_and_imperfection: "The steel counter",
+  steam_and_napkin_microdetail: "Steam and napkin",
+  // Rainy window
+  optical_refraction_and_reflection: "Reflections and views through the glass",
+  droplet_and_trail_physics: "Drops and their trails",
+  rack_focus_and_bokeh: "The change of focus",
+  // Sunset sailboat
+  ocean_and_foam_realism: "Sea and foam",
+  atmosphere_and_squall_arc: "Sky and the coming storm",
+  sloop_craftsmanship: "The boat",
+  cinematography_and_3d_integrity: "Camera work, and solid from every side",
+  // Midnight diner
+  act1_macro_optics_and_imperfection: "The counter, close up",
+  act2_glass_rack_focus_and_neon: "The wet window and the neon sign",
+  act3_exterior_fluids_and_sedan: "The car and the wet ground",
+  bicycle_pelican_and_3d_integrity: "Pelican and bicycle, solid from every side",
+};
+
 export function criterionText(id: string): string {
+  return Object.hasOwn(CRITERIA, id) ? CRITERIA[id] : criterionName(id);
+}
+
+/** The name the judge was given. */
+export function criterionName(id: string): string {
   return idText(id).replace(/\b3d\b/i, "3D");
 }
 

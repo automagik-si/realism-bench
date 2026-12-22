@@ -5,11 +5,11 @@ import { Frame } from "../components/Frame";
 import { CopyButton, Facts, Parts } from "../components/Parts";
 import { Link, runLink } from "../nav";
 import {
-  costKind, countText, criterionText, effortText, idText, isSuite2Scoring, judgeScore, judgeWord, modelName, notCountedText, plainCost, plainTime, points,
+  costKind, countText, criterionName, criterionText, effortText, idText, isSuite2Scoring, judgeScore, judgeWord, modelName, notCountedText, plainCost, plainTime, points,
   orderText, programText, runNotes, scoreParts, servedText, severalJudges, withoutReferences,
 } from "../plain.ts";
 import { findScene, sceneName, sceneOf, timecode, type Scene } from "../scenes.ts";
-import type { EvalReport, JudgeReport, PanelReport, RunBundle, RunScoreSummary } from "../types";
+import type { EvalReport, PanelReport, RunBundle, RunScoreSummary } from "../types";
 import { buildAgentCopyText, formatContextSlots, formatDetailRealityFooling, formatTokens, formatWh, friendlyModelName } from "../types";
 
 interface Props {
@@ -210,15 +210,72 @@ function Film({ run, scene }: { run: RunBundle; scene?: Scene }) {
 
 /* What the judges said */
 
+type Notes = Pick<PanelReport, "judge_model" | "summary" | "strengths" | "issues" | "criteria">;
+
 /** A judge writes long and technical text. This shows how it begins, never other words. */
-function Beginnings({ title, items }: { title: string; items?: string[] }) {
+function Beginnings({ title, items, most = 3, as: Title = "h3" }: { title: string; items?: string[]; most?: number; as?: "h3" | "h4" }) {
   if (!items?.length) return null;
   return (
     <div className="prose">
-      <h3>{title}</h3>
-      <ul>{items.slice(0, 3).map((s, i) => <li key={i}><span className="cut">{withoutReferences(s)}</span></li>)}</ul>
+      <Title>{title}</Title>
+      <ul>{items.slice(0, most).map((s, i) => <li key={i}><span className="cut">{withoutReferences(s)}</span></li>)}</ul>
     </div>
   );
+}
+
+/** Every criterion once. With several judges, one bar for each, so that it shows where they differ. */
+function Criteria({ judges }: { judges: Notes[] }) {
+  const ids = [...new Set(judges.flatMap((j) => j.criteria?.map((c) => c.id) ?? []))];
+  if (!ids.length) return null;
+  const scoring = judges.filter((j) => j.criteria?.length);
+  return (
+    <ul className="criteria">
+      {ids.map((id) => (
+        <li key={id}>
+          <h3>{criterionText(id)}</h3>
+          <dl className={judges.length > 1 ? "marks several" : "marks"}>
+            {scoring.map((j) => {
+              const score = j.criteria?.find((c) => c.id === id)?.score;
+              return (
+                <div key={j.judge_model}>
+                  <dt className={judges.length > 1 ? undefined : "sr"}>{j.judge_model ? friendlyModelName(j.judge_model) : "AI judge"}</dt>
+                  <dd>
+                    <span className="meter" aria-hidden="true"><i style={{ width: `${Math.min(100, Math.max(0, (score ?? 0) * 10))}%` }} /></span>
+                    <span className="num">{typeof score !== "number" ? "No score" : <>{score.toFixed(1)}<small> of 10</small></>}</span>
+                  </dd>
+                </div>
+              );
+            })}
+          </dl>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function FullReport({ judge, named }: { judge: Notes; named?: boolean }) {
+  return (
+    <div className="report">
+      {named && <h3>{friendlyModelName(judge.judge_model)}</h3>}
+      {judge.summary && <p className="summary">{judge.summary}</p>}
+      {judge.criteria?.map((c) => c.notes && (
+        <div key={c.id}>
+          <h4>{criterionText(c.id)}{criterionText(c.id) !== criterionName(c.id) && <small>The judge was asked about: {criterionName(c.id)}</small>}</h4>
+          <p>{c.notes}</p>
+        </div>
+      ))}
+      {([["What works", judge.strengths], ["What gives it away", judge.issues]] as const).map(([title, items]) => items?.length ? (
+        <div key={title}>
+          <h4>{title}</h4>
+          <ul>{items.map((s, i) => <li key={i}>{s}</li>)}</ul>
+        </div>
+      ) : null)}
+    </div>
+  );
+}
+
+function hasPoints(j: Notes): boolean {
+  return Boolean(j.strengths?.length || j.issues?.length);
 }
 
 function Judging({ run, mark, failed }: { run: RunBundle; mark: number | null; failed: boolean }) {
@@ -246,15 +303,22 @@ function Judging({ run, mark, failed }: { run: RunBundle; mark: number | null; f
         <div className="panel">
           {counted.map((j) => <Seat key={j.judge_model} report={j} />)}
         </div>
-        {counted.some((j) => j.summary) && (
+        <Criteria judges={counted} />
+        {counted.some(hasPoints) && (
+          <div className="panel points">
+            {counted.filter(hasPoints).map((j) => (
+              <article key={j.judge_model}>
+                <h3>{friendlyModelName(j.judge_model)}</h3>
+                <Beginnings title="What works" items={j.strengths} most={2} as="h4" />
+                <Beginnings title="What gives it away" items={j.issues} most={2} as="h4" />
+              </article>
+            ))}
+          </div>
+        )}
+        {counted.some((j) => j.summary || hasPoints(j)) && (
           <details className="more">
             <summary>The full reports, word for word</summary>
-            {counted.map((j) => (
-              <div className="report" key={j.judge_model}>
-                <h4>{friendlyModelName(j.judge_model)}</h4>
-                <p>{j.summary}</p>
-              </div>
-            ))}
+            {counted.map((j) => <FullReport key={j.judge_model} judge={j} named />)}
           </details>
         )}
         {others.length > 0 && (
@@ -282,28 +346,14 @@ function Judging({ run, mark, failed }: { run: RunBundle; mark: number | null; f
         {judge.judge_model ? friendlyModelName(judge.judge_model) : "An AI judge"} gave the picture {mark.toFixed(1)} of 100. This is one AI&apos;s
         opinion, not a measurement.
       </p>
-      <Criteria judge={judge} />
+      <Criteria judges={[judge]} />
       <div className="verdict">
         <Beginnings title="What works" items={judge.strengths} />
         <Beginnings title="What gives it away" items={judge.issues} />
       </div>
       <details className="more">
         <summary>The full report, word for word</summary>
-        <div className="report">
-          {judge.summary && <p className="summary">{judge.summary}</p>}
-          {judge.criteria?.map((c) => c.notes && (
-            <div key={c.id}>
-              <h4>{criterionText(c.id)}</h4>
-              <p>{c.notes}</p>
-            </div>
-          ))}
-          {([["What works", judge.strengths], ["What gives it away", judge.issues]] as const).map(([title, items]) => items?.length ? (
-            <div key={title}>
-              <h4>{title}</h4>
-              <ul>{items.map((s, i) => <li key={i}>{s}</li>)}</ul>
-            </div>
-          ) : null)}
-        </div>
+        <FullReport judge={judge} />
       </details>
     </section>
   );
@@ -320,23 +370,8 @@ function Seat({ report: j }: { report: PanelReport }) {
           {j.counted && j.correction ? `, corrected by ${j.correction > 0 ? "+" : ""}${j.correction} because judges use the scale differently` : ""}
         </small>
       </p>
-      {j.counted ? j.summary && <p className="cut">{withoutReferences(j.summary)}</p> : <p className="none">{notCountedText(j.reason)}</p>}
+      {j.counted ? j.summary && !hasPoints(j) && <p className="cut">{withoutReferences(j.summary)}</p> : <p className="none">{notCountedText(j.reason)}</p>}
     </article>
-  );
-}
-
-function Criteria({ judge }: { judge: JudgeReport }) {
-  if (!judge.criteria?.length) return null;
-  return (
-    <ul className="criteria">
-      {judge.criteria.map((c) => (
-        <li key={c.id}>
-          <h3>{criterionText(c.id)}</h3>
-          <span className="num">{c.score.toFixed(1)}<small> of 10</small></span>
-          <span className="meter" aria-hidden="true"><i style={{ width: `${Math.min(100, Math.max(0, c.score * 10))}%` }} /></span>
-        </li>
-      ))}
-    </ul>
   );
 }
 
