@@ -49,7 +49,7 @@ test("a v2.3 run page names every model that answered and says what that means",
 
 test("a run that another model did names that model, and says no more than the log does", () => {
   const { meta, score, ...rest } = v23.mixed_run;
-  const page = (models_served, mixed_models = true, version = {}) => text(Run.RunView, { run: { ...rest, meta: { ...meta, usage: { ...meta.usage, models_served: undefined } }, score: { ...score, corrections: [], mixed_models, usage: { ...score.usage, models_served }, ...version } } });
+  const page = (models_served, mixed_models = true) => text(Run.RunView, { run: { ...rest, meta: { ...meta, usage: { ...meta.usage, models_served: undefined } }, score: { ...score, corrections: [], mixed_models: mixed_models ?? undefined, usage: { ...score.usage, models_served } } } });
   const RANK = "The score stays, but the model gets no rank and no award\\.";
   const says = (page, words) => assert.match(page, new RegExp(words));
 
@@ -58,7 +58,11 @@ test("a run that another model did names that model, and says no more than the l
   says(page({ "local/gpt-6.3-astra": 200000 }), "local/gpt-6\\.3-astra did all of the work, not the model that");
   says(page({ "gpt-6.3-astra": 100, "local/gpt-6.3-astra": 50 }), "names: gpt-6\\.3-astra and local/gpt-6\\.3-astra\\. Not all");
   // Which names belong together is for the server to say.
-  says(page({ "deepseek-v4": 200000 }, false), "AI models that answered DeepSeek V4, 200k tokens");
+  says(page({ "deepseek-v4": 200000 }, false), "AI models that answered DeepSeek V4 \\(the name this run gives for its own model\\), 200k tokens");
+  says(page({ "gpt-6.3-astra": 150000, "deepseek-v4": 50000 }, false), "AI models that answered GPT-6\\.3 Astra, 150k tokens; DeepSeek V4 \\(the name this run gives");
+  // v2.2 does not say whether a run is mixed, and in a mixed run nobody says whose name it is.
+  says(page({ "deepseek-v4": 200000 }, null), "AI models that answered DeepSeek V4, 200k tokens");
+  says(page({ "deepseek-v4": 200000 }, true), "AI models that answered DeepSeek V4, 200k tokens");
   assert.doesNotMatch(page({ "deepseek-v4": 200000 }, false), /According to the log|no rank/);
   // Tokens without a name are no model, and leave a doubt about "all".
   const part = page({ "gpt-6-luna": 188000, unknown: 12000 });

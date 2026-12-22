@@ -459,8 +459,14 @@ func TestSharedMixedRunIsNoResultOfItsModel(t *testing.T) {
 		check(name, b, "v2.3", tc.mixed)
 	}
 
+	b := load(map[string]int64{"deepseek-v4": 3000})
+	check("not declared", b, "v2.3", true)
+	b.Meta.ProducingRoute = "vllm/deepseek-v4" // a name that the run declares is its own model
+	check("declared", b, "v2.2", false)
+	check("declared", b, "v2.3", false)
+
 	// v2.3 learns from a correction what ran, as the run page does. v2.2 has no corrections.
-	b := load(nil)
+	b = load(nil)
 	line := fmt.Sprintf(`{"run_id":%q,"date":"2026-12-21","source":"session logs","reason":"subagents","usage":{"input_tokens":1000,"output_tokens":2000,"total_tokens":3000,"models_served":{"gpt-6-luna":3000}}}`, id)
 	records := filepath.Join(st.Root, "corrections.jsonl")
 	if err := os.WriteFile(records, []byte(line+"\n"), 0o644); err != nil {

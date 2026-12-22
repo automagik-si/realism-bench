@@ -467,7 +467,7 @@ function Making({ run, scored }: { run: RunBundle; scored: boolean }) {
             ["Why it is too low", runEnergy(run)?.low && !runCost(run)?.low && WRONG_CHIP_ENERGY],
             ["Helpers", helpersText(meta.orchestration)],
             ["Speed of writing", speed && `${speed.toFixed(1)} tokens a second`],
-            ["AI models that answered", servedText(runServed(run), run.meta)],
+            ["AI models that answered", servedText(runServed(run), run)],
             ["Sandbox", meta.sandbox ? (meta.sandbox === "none" ? "No" : "Yes, the agent was closed off from the rest of the computer") : ""],
             ["Plays at", ev?.avg_fps ? `${fpsText(ev.avg_fps)}${ev.realtime ? ", real time" : ""}` : ""],
             ["Human ratings", ratingsText(score)],

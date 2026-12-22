@@ -268,10 +268,16 @@ function mixedNote(served: Served, meta: Named): string {
   return `According to the log, the work was done under several model names: ${listed(names)}. ${doubt}${rest}`;
 }
 
-/** Every name in the log, with its tokens. Empty when nobody recorded them. */
-export function servedText(served: Served, meta: Named): string {
+/**
+ * Every name in the log, with its tokens. Empty when nobody recorded them. In a run that is not mixed
+ * they are all the run's own; one that is not its model's name was declared by the run.
+ */
+export function servedText(served: Served, { meta, score }: RunBundle): string {
   const { models, unnamed } = served;
-  const text = servedNames(served, meta).map((name, i) => `${name}, ${formatTokens(models[i][1])} tokens`);
+  const text = servedNames(served, meta).map((name, i) => {
+    const declared = score?.mixed_models === false && models[i][0] !== meta.model;
+    return `${name}${declared ? " (the name this run gives for its own model)" : ""}, ${formatTokens(models[i][1])} tokens`;
+  });
   if (unnamed > 0) text.push(`${text.length ? "name" : "Name"} not recorded for ${formatTokens(unnamed)} tokens`);
   const all = text.join("; ");
   return models.some(([name]) => Object.hasOwn(HIDDEN, name)) ? all.charAt(0).toUpperCase() + all.slice(1) : all;
