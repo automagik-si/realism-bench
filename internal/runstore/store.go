@@ -19,7 +19,7 @@ import (
 	"time"
 	"unicode"
 
-	"automagik.si/lmark/internal/config"
+	"github.com/automagik-si/realism-bench/v2/internal/config"
 )
 
 type HardwareInfo struct {

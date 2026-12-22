@@ -32,9 +32,9 @@ import (
 
 	"golang.org/x/net/idna"
 
-	"automagik.si/lmark/internal/harness"
-	"automagik.si/lmark/internal/runstore"
-	"automagik.si/lmark/internal/tasks"
+	"github.com/automagik-si/realism-bench/v2/internal/harness"
+	"github.com/automagik-si/realism-bench/v2/internal/runstore"
+	"github.com/automagik-si/realism-bench/v2/internal/tasks"
 )
 
 const (

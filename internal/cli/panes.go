@@ -18,11 +18,11 @@ import (
 
 	"golang.org/x/term"
 
-	"automagik.si/lmark/internal/client"
-	"automagik.si/lmark/internal/config"
-	"automagik.si/lmark/internal/runner"
-	"automagik.si/lmark/internal/runstore"
-	"automagik.si/lmark/internal/tasks"
+	"github.com/automagik-si/realism-bench/v2/internal/client"
+	"github.com/automagik-si/realism-bench/v2/internal/config"
+	"github.com/automagik-si/realism-bench/v2/internal/runner"
+	"github.com/automagik-si/realism-bench/v2/internal/runstore"
+	"github.com/automagik-si/realism-bench/v2/internal/tasks"
 )
 
 type paneResultSummary struct {

@@ -12,7 +12,7 @@ import (
 	"syscall"
 	"time"
 
-	"automagik.si/lmark/internal/app"
+	"github.com/automagik-si/realism-bench/v2/internal/app"
 )
 
 type Instance struct {

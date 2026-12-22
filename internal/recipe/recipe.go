@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"automagik.si/lmark/internal/runstore"
+	"github.com/automagik-si/realism-bench/v2/internal/runstore"
 )
 
 // DefaultCatalogURL points to the canonical Alexandria inference recipes catalog (schema v1.0).

@@ -8,7 +8,7 @@ import (
 	"strconv"
 	"strings"
 
-	"automagik.si/lmark/internal/idauth"
+	"github.com/automagik-si/realism-bench/v2/internal/idauth"
 )
 
 // serveAuthConfig is the Automagik ID verified-voting configuration of `serve` / `view`.

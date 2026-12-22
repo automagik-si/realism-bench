@@ -14,7 +14,7 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"automagik.si/lmark/internal/runstore"
+	"github.com/automagik-si/realism-bench/v2/internal/runstore"
 )
 
 func TestSubmitRefusesUnpublishableRunsLocallyWithoutHTTP(t *testing.T) {

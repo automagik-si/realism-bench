@@ -6,8 +6,8 @@ import (
 	"strings"
 	"time"
 
-	"automagik.si/lmark/internal/runstore"
-	"automagik.si/lmark/internal/tasks"
+	"github.com/automagik-si/realism-bench/v2/internal/runstore"
+	"github.com/automagik-si/realism-bench/v2/internal/tasks"
 )
 
 const (

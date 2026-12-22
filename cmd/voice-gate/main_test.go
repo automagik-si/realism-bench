@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"automagik.si/lmark/internal/voicegate"
+	"github.com/automagik-si/realism-bench/v2/internal/voicegate"
 )
 
 func TestCLIFailsClosedOnMissingWSAndWritesSignedFailingReceipt(t *testing.T) {

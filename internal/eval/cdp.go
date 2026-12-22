@@ -19,7 +19,7 @@ import (
 	"sync"
 	"time"
 
-	"automagik.si/lmark/internal/tasks"
+	"github.com/automagik-si/realism-bench/v2/internal/tasks"
 	"golang.org/x/net/websocket"
 )
 

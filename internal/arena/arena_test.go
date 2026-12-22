@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"automagik.si/lmark/internal/runstore"
+	"github.com/automagik-si/realism-bench/v2/internal/runstore"
 )
 
 // --- fixtures ---

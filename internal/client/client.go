@@ -20,8 +20,8 @@ import (
 	"strings"
 	"time"
 
-	"automagik.si/lmark/internal/runstore"
-	"automagik.si/lmark/internal/tasks"
+	"github.com/automagik-si/realism-bench/v2/internal/runstore"
+	"github.com/automagik-si/realism-bench/v2/internal/tasks"
 )
 
 // ChunkSize caps each raw HTTP upload chunk well below proxy/CDN limits (e.g. Cloudflare 100 MiB).

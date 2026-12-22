@@ -1,6 +1,6 @@
 # RFC: Go Module Identity Migration (`automagik.si/lmark` -> `realism-bench`)
 
-- **Status:** Draft (awaiting owner decision on target module path & independent review)
+- **Status:** Accepted (Option A — github.com/automagik-si/realism-bench/v2)
 - **Date:** 2026-12-21
 - **Owner:** Felipe
 - **Author:** Realism Bench Lead (`t9v0`)
@@ -133,7 +133,7 @@ Following Realism Bench Lead operating rules (no self-coding; independent cross-
 
 ## 7. Decision Log (To Be Filled on Owner Approval)
 
-- **Selected Module Path:** _Pending owner decision (Recommended: Option A — `github.com/automagik-si/realism-bench/v2`)_
-- **Approved By / Date:** _Pending_
-- **Implementation Branch / Commit:** _Pending_
-- **Independent Review Verdict / Report:** _Pending_
+- **Selected Module Path:** `github.com/automagik-si/realism-bench/v2`
+- **Approved By / Date:** Felipe / 2026-12-21
+- **Implementation Branch / Commit:** `chore/housekeep-go-module-v2`
+- **Independent Review Verdict / Report:** Pending Gemini 4 Neon sandbagging review

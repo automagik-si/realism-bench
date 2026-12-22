@@ -19,12 +19,12 @@ import (
 	"testing"
 	"time"
 
-	"automagik.si/lmark/internal/client"
-	"automagik.si/lmark/internal/runner"
-	"automagik.si/lmark/internal/runstore"
-	"automagik.si/lmark/internal/server"
-	"automagik.si/lmark/internal/tasks"
-	"automagik.si/lmark/web"
+	"github.com/automagik-si/realism-bench/v2/internal/client"
+	"github.com/automagik-si/realism-bench/v2/internal/runner"
+	"github.com/automagik-si/realism-bench/v2/internal/runstore"
+	"github.com/automagik-si/realism-bench/v2/internal/server"
+	"github.com/automagik-si/realism-bench/v2/internal/tasks"
+	"github.com/automagik-si/realism-bench/v2/web"
 )
 
 func seedRun(t *testing.T, st *runstore.Store, task, user, h, model string, fps, judgeScore float64) runstore.RunBundle {

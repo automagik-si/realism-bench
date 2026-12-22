@@ -10,9 +10,9 @@ import (
 	"strings"
 	"testing"
 
-	"automagik.si/lmark/internal/idauth"
-	"automagik.si/lmark/internal/runstore"
-	"automagik.si/lmark/internal/server"
+	"github.com/automagik-si/realism-bench/v2/internal/idauth"
+	"github.com/automagik-si/realism-bench/v2/internal/runstore"
+	"github.com/automagik-si/realism-bench/v2/internal/server"
 )
 
 func clearsSession(h http.Header) bool {

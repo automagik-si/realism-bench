@@ -17,14 +17,14 @@ import (
 	"github.com/charmbracelet/huh/spinner"
 	"github.com/charmbracelet/lipgloss"
 
-	"automagik.si/lmark/internal/client"
-	"automagik.si/lmark/internal/config"
-	"automagik.si/lmark/internal/eval"
-	"automagik.si/lmark/internal/harness"
-	"automagik.si/lmark/internal/judge"
-	"automagik.si/lmark/internal/runner"
-	"automagik.si/lmark/internal/runstore"
-	"automagik.si/lmark/internal/tasks"
+	"github.com/automagik-si/realism-bench/v2/internal/client"
+	"github.com/automagik-si/realism-bench/v2/internal/config"
+	"github.com/automagik-si/realism-bench/v2/internal/eval"
+	"github.com/automagik-si/realism-bench/v2/internal/harness"
+	"github.com/automagik-si/realism-bench/v2/internal/judge"
+	"github.com/automagik-si/realism-bench/v2/internal/runner"
+	"github.com/automagik-si/realism-bench/v2/internal/runstore"
+	"github.com/automagik-si/realism-bench/v2/internal/tasks"
 )
 
 var (

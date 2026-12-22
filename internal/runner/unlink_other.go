@@ -7,7 +7,7 @@ import (
 	"os"
 	"strings"
 
-	"automagik.si/lmark/internal/harness"
+	"github.com/automagik-si/realism-bench/v2/internal/harness"
 )
 
 // unlinkNonDirInRoot fails closed for leftover Qwen lock entries on non-Unix

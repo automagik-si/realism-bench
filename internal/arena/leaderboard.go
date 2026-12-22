@@ -11,8 +11,8 @@ import (
 	"strings"
 	"time"
 
-	"automagik.si/lmark/internal/rating"
-	"automagik.si/lmark/internal/runstore"
+	"github.com/automagik-si/realism-bench/v2/internal/rating"
+	"github.com/automagik-si/realism-bench/v2/internal/runstore"
 )
 
 // Vote tiers a leaderboard or receipt can be cut at.

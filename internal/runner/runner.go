@@ -22,10 +22,10 @@ import (
 	"syscall"
 	"time"
 
-	"automagik.si/lmark/internal/harness"
-	"automagik.si/lmark/internal/hud"
-	"automagik.si/lmark/internal/runstore"
-	"automagik.si/lmark/internal/tasks"
+	"github.com/automagik-si/realism-bench/v2/internal/harness"
+	"github.com/automagik-si/realism-bench/v2/internal/hud"
+	"github.com/automagik-si/realism-bench/v2/internal/runstore"
+	"github.com/automagik-si/realism-bench/v2/internal/tasks"
 )
 
 // SuiteChildTelemetry carries local-only parallel suite coordination telemetry written by a

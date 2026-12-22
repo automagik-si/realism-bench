@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"automagik.si/lmark/internal/runstore"
+	"github.com/automagik-si/realism-bench/v2/internal/runstore"
 	"golang.org/x/sys/unix"
 )
 

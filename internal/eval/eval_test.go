@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"automagik.si/lmark/internal/eval"
-	"automagik.si/lmark/internal/runstore"
+	"github.com/automagik-si/realism-bench/v2/internal/eval"
+	"github.com/automagik-si/realism-bench/v2/internal/runstore"
 )
 
 func TestEndToEndEvalCapturesScreenshotsAndShowcaseMP4(t *testing.T) {

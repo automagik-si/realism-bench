@@ -9,7 +9,7 @@ import (
 	"path/filepath"
 	"time"
 
-	"automagik.si/lmark/internal/runstore"
+	"github.com/automagik-si/realism-bench/v2/internal/runstore"
 )
 
 // metaSeal records the meta.json the runner wrote before launching the agent: the file's

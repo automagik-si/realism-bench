@@ -26,12 +26,12 @@ import (
 	"sync"
 	"time"
 
-	"automagik.si/lmark/internal/arena"
-	"automagik.si/lmark/internal/idauth"
-	"automagik.si/lmark/internal/preview"
-	"automagik.si/lmark/internal/rating"
-	"automagik.si/lmark/internal/runstore"
-	"automagik.si/lmark/internal/tasks"
+	"github.com/automagik-si/realism-bench/v2/internal/arena"
+	"github.com/automagik-si/realism-bench/v2/internal/idauth"
+	"github.com/automagik-si/realism-bench/v2/internal/preview"
+	"github.com/automagik-si/realism-bench/v2/internal/rating"
+	"github.com/automagik-si/realism-bench/v2/internal/runstore"
+	"github.com/automagik-si/realism-bench/v2/internal/tasks"
 )
 
 type Options struct {

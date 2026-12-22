@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"automagik.si/lmark/internal/idauth"
+	"github.com/automagik-si/realism-bench/v2/internal/idauth"
 )
 
 const testVoterSalt = "a-sufficiently-long-voter-salt"

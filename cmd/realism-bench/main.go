@@ -4,7 +4,7 @@ package main
 import (
 	"os"
 
-	"automagik.si/lmark/internal/cli"
+	"github.com/automagik-si/realism-bench/v2/internal/cli"
 )
 
 // Version is injected at build time via -ldflags "-X main.Version=x.y.z".

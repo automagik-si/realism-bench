@@ -1,4 +1,4 @@
-module automagik.si/lmark
+module github.com/automagik-si/realism-bench/v2
 
 go 1.26.9
 

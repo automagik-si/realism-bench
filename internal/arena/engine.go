@@ -9,7 +9,7 @@ import (
 	"sync"
 	"time"
 
-	"automagik.si/lmark/internal/runstore"
+	"github.com/automagik-si/realism-bench/v2/internal/runstore"
 )
 
 // Defaults for the open-pairs registry.

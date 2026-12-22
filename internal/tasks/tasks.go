@@ -14,7 +14,7 @@ import (
 	"sort"
 	"strings"
 
-	builtintasks "automagik.si/lmark/tasks"
+	builtintasks "github.com/automagik-si/realism-bench/v2/tasks"
 )
 
 const (

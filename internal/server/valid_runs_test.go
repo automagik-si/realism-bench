@@ -14,8 +14,8 @@ import (
 	"testing"
 	"time"
 
-	"automagik.si/lmark/internal/runstore"
-	"automagik.si/lmark/internal/server"
+	"github.com/automagik-si/realism-bench/v2/internal/runstore"
+	"github.com/automagik-si/realism-bench/v2/internal/server"
 )
 
 func postRawSubmission(t *testing.T, ts *httptest.Server, fields map[string]string) (int, string) {

@@ -19,17 +19,17 @@ import (
 	"github.com/charmbracelet/huh"
 	"golang.org/x/term"
 
-	"automagik.si/lmark/internal/client"
-	"automagik.si/lmark/internal/config"
-	"automagik.si/lmark/internal/eval"
-	"automagik.si/lmark/internal/idauth"
-	"automagik.si/lmark/internal/judge"
-	"automagik.si/lmark/internal/recipe"
-	"automagik.si/lmark/internal/runner"
-	"automagik.si/lmark/internal/runstore"
-	"automagik.si/lmark/internal/server"
-	"automagik.si/lmark/internal/tasks"
-	"automagik.si/lmark/web"
+	"github.com/automagik-si/realism-bench/v2/internal/client"
+	"github.com/automagik-si/realism-bench/v2/internal/config"
+	"github.com/automagik-si/realism-bench/v2/internal/eval"
+	"github.com/automagik-si/realism-bench/v2/internal/idauth"
+	"github.com/automagik-si/realism-bench/v2/internal/judge"
+	"github.com/automagik-si/realism-bench/v2/internal/recipe"
+	"github.com/automagik-si/realism-bench/v2/internal/runner"
+	"github.com/automagik-si/realism-bench/v2/internal/runstore"
+	"github.com/automagik-si/realism-bench/v2/internal/server"
+	"github.com/automagik-si/realism-bench/v2/internal/tasks"
+	"github.com/automagik-si/realism-bench/v2/web"
 )
 
 // Main executes the CLI with the given binary display name ("realism-bench" or "lmark") and version.

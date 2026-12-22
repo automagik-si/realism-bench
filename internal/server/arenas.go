@@ -8,8 +8,8 @@ import (
 	"strings"
 	"time"
 
-	"automagik.si/lmark/internal/arena"
-	"automagik.si/lmark/internal/runstore"
+	"github.com/automagik-si/realism-bench/v2/internal/arena"
+	"github.com/automagik-si/realism-bench/v2/internal/runstore"
 )
 
 // Manifest arenas (/api/v1/arenas/*): blind A/B human judging of voice, text and sandboxed web
