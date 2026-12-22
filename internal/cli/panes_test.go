@@ -5534,6 +5534,20 @@ func TestFix15Finding1ParentMatchedDirectReservationCarryOver(t *testing.T) {
 	})
 }
 
+// The wizard has no sandbox flags, and workers in new terminals do not inherit its environment.
+func TestBuildPaneJobsPassesSandboxEnvironment(t *testing.T) {
+	t.Setenv("REALISM_BENCH_SANDBOX", "on")
+	t.Setenv("REALISM_BENCH_SANDBOX_BIND", "~/tools")
+	args := strings.Join(BuildPaneJobs([]string{"r-rain-window"}, SuitePaneOpts{Harness: "claude"})[0].Args, " ")
+	if !strings.Contains(args, "--sandbox on --sandbox-bind ~/tools") {
+		t.Errorf("worker arguments lose the sandbox settings: %s", args)
+	}
+	args = strings.Join(BuildPaneJobs([]string{"r-rain-window"}, SuitePaneOpts{Harness: "claude", Sandbox: "off"})[0].Args, " ")
+	if !strings.Contains(args, "--sandbox off") {
+		t.Errorf("an explicit mode must win over the environment: %s", args)
+	}
+}
+
 func TestBuildPaneJobsPropagatesWorkerAndVerifierModels(t *testing.T) {
 	jobs := BuildPaneJobs([]string{"r-rain-window"}, SuitePaneOpts{
 		Harness:       "alex",

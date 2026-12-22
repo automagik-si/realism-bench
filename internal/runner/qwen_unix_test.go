@@ -7527,7 +7527,7 @@ func TestFix37RunnerQwenProcessEnvNULTruncation(t *testing.T) {
 			uk := strings.ToUpper(k)
 			if strings.HasPrefix(uk, "QWEN_") || strings.HasPrefix(uk, "OPENAI_") ||
 				strings.HasPrefix(uk, "ANTHROPIC_") || strings.HasPrefix(uk, "GEMINI_") ||
-				strings.HasPrefix(uk, "DASHSCOPE_") || strings.HasPrefix(uk, "REALISM_BENCH_") ||
+				strings.HasPrefix(uk, "DASHSCOPE_") || (strings.HasPrefix(uk, "REALISM_BENCH_") && uk != "REALISM_BENCH_SANDBOX") ||
 				uk == "HOME" || uk == "USERPROFILE" || uk == "XDG_CONFIG_HOME" {
 				t.Setenv(k, "")
 				_ = os.Unsetenv(k)
@@ -7689,7 +7689,7 @@ func TestFix38RunnerQwenInterpolationNULProcessEnvKey(t *testing.T) {
 			uk := strings.ToUpper(k)
 			if strings.HasPrefix(uk, "QWEN_") || strings.HasPrefix(uk, "OPENAI_") ||
 				strings.HasPrefix(uk, "ANTHROPIC_") || strings.HasPrefix(uk, "GEMINI_") ||
-				strings.HasPrefix(uk, "DASHSCOPE_") || strings.HasPrefix(uk, "REALISM_BENCH_") ||
+				strings.HasPrefix(uk, "DASHSCOPE_") || (strings.HasPrefix(uk, "REALISM_BENCH_") && uk != "REALISM_BENCH_SANDBOX") ||
 				uk == "HOME" || uk == "USERPROFILE" || uk == "XDG_CONFIG_HOME" ||
 				uk == "D15_ROUTE" || uk == "HOME_ONLY" {
 				t.Setenv(k, "")
@@ -7839,7 +7839,7 @@ func TestFix39RunnerQwenInterpolationEqualsProcessEnv(t *testing.T) {
 			uk := strings.ToUpper(k)
 			if strings.HasPrefix(uk, "QWEN_") || strings.HasPrefix(uk, "OPENAI_") ||
 				strings.HasPrefix(uk, "ANTHROPIC_") || strings.HasPrefix(uk, "GEMINI_") ||
-				strings.HasPrefix(uk, "DASHSCOPE_") || strings.HasPrefix(uk, "REALISM_BENCH_") ||
+				strings.HasPrefix(uk, "DASHSCOPE_") || (strings.HasPrefix(uk, "REALISM_BENCH_") && uk != "REALISM_BENCH_SANDBOX") ||
 				strings.HasPrefix(uk, "D15_") ||
 				uk == "HOME" || uk == "USERPROFILE" || uk == "XDG_CONFIG_HOME" ||
 				uk == "HOME_ONLY" || uk == "HOME_PAIR" {
@@ -8152,7 +8152,7 @@ func TestFix40RunnerQwenRuntimeLibcMetricsAndLocality(t *testing.T) {
 			uk := strings.ToUpper(k)
 			if strings.HasPrefix(uk, "QWEN_") || strings.HasPrefix(uk, "OPENAI_") ||
 				strings.HasPrefix(uk, "ANTHROPIC_") || strings.HasPrefix(uk, "GEMINI_") ||
-				strings.HasPrefix(uk, "DASHSCOPE_") || strings.HasPrefix(uk, "REALISM_BENCH_") ||
+				strings.HasPrefix(uk, "DASHSCOPE_") || (strings.HasPrefix(uk, "REALISM_BENCH_") && uk != "REALISM_BENCH_SANDBOX") ||
 				strings.HasPrefix(uk, "D15_") ||
 				uk == "HOME" || uk == "USERPROFILE" || uk == "XDG_CONFIG_HOME" {
 				t.Setenv(k, "")
@@ -8453,7 +8453,7 @@ func TestFix42RunnerQwenLauncherAmbiguityAndShebangMetricsLocality(t *testing.T)
 			uk := strings.ToUpper(k)
 			if strings.HasPrefix(uk, "QWEN_") || strings.HasPrefix(uk, "OPENAI_") ||
 				strings.HasPrefix(uk, "ANTHROPIC_") || strings.HasPrefix(uk, "GEMINI_") ||
-				strings.HasPrefix(uk, "DASHSCOPE_") || strings.HasPrefix(uk, "REALISM_BENCH_") ||
+				strings.HasPrefix(uk, "DASHSCOPE_") || (strings.HasPrefix(uk, "REALISM_BENCH_") && uk != "REALISM_BENCH_SANDBOX") ||
 				strings.HasPrefix(uk, "D15_") ||
 				uk == "HOME" || uk == "USERPROFILE" || uk == "XDG_CONFIG_HOME" {
 				t.Setenv(k, "")
@@ -8753,7 +8753,7 @@ func TestFix43RunnerQwenPerFieldAmbiguityNodeFlagsAndDiagnostics(t *testing.T) {
 			uk := strings.ToUpper(k)
 			if strings.HasPrefix(uk, "QWEN_") || strings.HasPrefix(uk, "OPENAI_") ||
 				strings.HasPrefix(uk, "ANTHROPIC_") || strings.HasPrefix(uk, "GEMINI_") ||
-				strings.HasPrefix(uk, "DASHSCOPE_") || strings.HasPrefix(uk, "REALISM_BENCH_") ||
+				strings.HasPrefix(uk, "DASHSCOPE_") || (strings.HasPrefix(uk, "REALISM_BENCH_") && uk != "REALISM_BENCH_SANDBOX") ||
 				strings.HasPrefix(uk, "D15_") ||
 				uk == "HOME" || uk == "USERPROFILE" || uk == "XDG_CONFIG_HOME" {
 				t.Setenv(k, "")

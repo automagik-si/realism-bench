@@ -119,7 +119,8 @@ func FindTasksDir() string {
 	for _, env := range []string{"REALISM_BENCH_TASKS_DIR", "LMARK_TASKS_DIR"} {
 		if v := strings.TrimSpace(os.Getenv(env)); v != "" {
 			if st, err := os.Stat(v); err == nil && st.IsDir() {
-				return v
+				abs, _ := filepath.Abs(v)
+				return abs
 			}
 		}
 	}
@@ -906,6 +907,49 @@ func sanitizeID(s string) string {
 		return "custom"
 	}
 	return res
+}
+
+// JudgeText is a text compiled into this binary that only judges may read.
+type JudgeText struct {
+	Name string
+	Data []byte
+}
+
+// EmbeddedJudgeTexts returns the rubrics and checklist questions exactly as they are stored in
+// this binary, so the copy of the CLI given to an agent can be stripped of them.
+func EmbeddedJudgeTexts() []JudgeText {
+	var out []JudgeText
+	seen := map[string]bool{}
+	add := func(name string, data []byte) {
+		if len(data) > 0 && !seen[string(data)] {
+			seen[string(data)] = true
+			out = append(out, JudgeText{Name: name, Data: data})
+		}
+	}
+	add("the custom-task rubric", []byte(defaultCustomRubric))
+	bFS := builtintasks.BuiltinFS()
+	rubrics, _ := fs.Glob(bFS, "*/*rubric*")
+	for _, name := range rubrics {
+		if raw, err := fs.ReadFile(bFS, name); err == nil {
+			add(name, raw)
+		}
+	}
+	defs, _ := fs.Glob(bFS, "*/task.json")
+	for _, name := range defs {
+		raw, err := fs.ReadFile(bFS, name)
+		if err != nil {
+			continue
+		}
+		var t Task
+		if json.Unmarshal(raw, &t) != nil || t.Scene == nil {
+			continue
+		}
+		for _, item := range t.Scene.Checklist {
+			// A question written with JSON escapes is not found verbatim, which stops the run.
+			add(name+" checklist", []byte(item.Question))
+		}
+	}
+	return out
 }
 
 const defaultCustomRubric = `# Custom Task — Judge Rubric

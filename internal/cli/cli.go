@@ -27,6 +27,7 @@ import (
 	"github.com/automagik-si/realism-bench/v2/internal/recipe"
 	"github.com/automagik-si/realism-bench/v2/internal/runner"
 	"github.com/automagik-si/realism-bench/v2/internal/runstore"
+	"github.com/automagik-si/realism-bench/v2/internal/sandbox"
 	"github.com/automagik-si/realism-bench/v2/internal/server"
 	"github.com/automagik-si/realism-bench/v2/internal/tasks"
 	"github.com/automagik-si/realism-bench/v2/web"
@@ -243,6 +244,8 @@ func cmdRun(ctx context.Context, args []string) error {
 		kwhRate       = fs.Float64("kwh-rate", runner.DefaultKWhRateUSD, "electricity rate in USD/kWh for local energy cost estimate")
 		metricsURL    = fs.String("metrics-url", "", "optional Prometheus /metrics URL for local token tracking (vLLM, SGLang, llama.cpp)")
 		vllmMetrics   = fs.String("vllm-metrics", "", "alias for --metrics-url")
+		sandboxMode   = fs.String("sandbox", "", "agent sandbox: auto|on|off (default $REALISM_BENCH_SANDBOX, then auto: on for Linux, refusing to run without bubblewrap)")
+		sandboxBind   = fs.String("sandbox-bind", "", "comma-separated extra paths the sandboxed agent may read (append :rw to allow writes)")
 		recipeSpec    = fs.String("recipe", "", "optional inference recipe ID, JSON path, or URL (resolves against Alexandria recipes.json catalog)")
 	)
 	posArgs, flagArgs := splitPositionalAndFlags(fs, args)
@@ -297,6 +300,19 @@ func cmdRun(ctx context.Context, args []string) error {
 		}
 	}
 
+	// Fail once here rather than in every suite worker.
+	mode, err := sandbox.ParseMode(*sandboxMode)
+	if err != nil {
+		return err
+	}
+	if h != "manual" {
+		if _, err := sandbox.Resolve(mode); err != nil {
+			return err
+		}
+	}
+	if *sandboxBind == "" {
+		*sandboxBind = os.Getenv(sandbox.BindEnv)
+	}
 	var runTasks []tasks.Task
 	if *allScenes {
 		allList, err := tasks.ListForSuite(suiteVer)
@@ -346,6 +362,8 @@ func cmdRun(ctx context.Context, args []string) error {
 				KWhRate:       *kwhRate,
 				VLLMMetrics:   effMetricsURL,
 				Recipe:        strings.TrimSpace(*recipeSpec),
+				Sandbox:       string(mode),
+				SandboxBind:   *sandboxBind,
 			}
 			if resolvedRecipe != nil {
 				paneOpts.RecipeGPUs = resolvedRecipe.HardwareGPUs
@@ -422,6 +440,8 @@ func cmdRun(ctx context.Context, args []string) error {
 				SuiteMetricsURL:      suiteMetricsURL,
 				SuiteTelemetry:       &suiteTelemetry,
 				Recipe:               resolvedRecipe,
+				Sandbox:              string(mode),
+				SandboxBind:          *sandboxBind,
 			})
 			writeAgentDoneIfActive(task.ID)
 			if err != nil {
