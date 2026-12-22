@@ -549,7 +549,8 @@ func (s *Server) handleRealityNext(w http.ResponseWriter, r *http.Request) {
 
 	rawRuns, err := s.opts.Store.List(taskFilter)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		code, msg := publicLoadError(err)
+		writeErr(w, code, msg)
 		return
 	}
 	realTakes, _ := s.opts.Store.ListRealTakes(taskFilter)
@@ -965,7 +966,7 @@ func (s *Server) handleRealityVote(w http.ResponseWriter, r *http.Request) {
 		CreatedAt:    time.Now().UTC(),
 	}
 	if err := s.opts.Store.AppendRealityVote(rv); err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeErr(w, http.StatusInternalServerError, "could not store the vote")
 		return
 	}
 	s.mu.Lock()
@@ -4526,7 +4527,8 @@ func (s *Server) handleRuns(w http.ResponseWriter, r *http.Request) {
 	suiteFilter := strings.TrimSpace(r.URL.Query().Get("suite"))
 	runs, err := s.opts.Store.List(taskFilter)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		code, msg := publicLoadError(err)
+		writeErr(w, code, msg)
 		return
 	}
 	runs = s.filterVisibleRuns(runs)
@@ -5038,7 +5040,8 @@ func (s *Server) handleArenaPair(w http.ResponseWriter, r *http.Request) {
 
 	rawRuns, err := s.opts.Store.List(taskFilter)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		code, msg := publicLoadError(err)
+		writeErr(w, code, msg)
 		return
 	}
 	realTakes, _ := s.opts.Store.ListRealTakes(taskFilter)
@@ -5509,7 +5512,7 @@ func (s *Server) handleArenaVote(w http.ResponseWriter, r *http.Request) {
 		CreatedAt:    time.Now().UTC(),
 	}
 	if err := s.opts.Store.AppendVote(vote); err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeErr(w, http.StatusInternalServerError, "could not store the vote")
 		return
 	}
 	s.mu.Lock()
@@ -5936,7 +5939,8 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 			defer s.patchMu.Unlock()
 			b, err := s.loadRun(runID)
 			if err != nil {
-				return runstore.RunMeta{}, http.StatusNotFound, err.Error()
+				code, msg := publicLoadError(err)
+				return runstore.RunMeta{}, code, msg
 			}
 			// Pin the alias the run is published under before replacing the recipe: the
 			// derivation reads the declared models, so a new recipe could otherwise turn a
@@ -5974,7 +5978,7 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			if err := s.opts.Store.SaveMeta(b.Dir, b.Meta); err != nil {
-				return runstore.RunMeta{}, http.StatusInternalServerError, err.Error()
+				return runstore.RunMeta{}, http.StatusInternalServerError, "could not store the recipe"
 			}
 			return b.Meta, http.StatusOK, ""
 		}()
@@ -6025,7 +6029,8 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 			defer s.patchMu.Unlock()
 			b, err := s.loadRun(runID)
 			if err != nil {
-				return runstore.RunMeta{}, runstore.JudgeReport{}, http.StatusNotFound, err.Error()
+				code, msg := publicLoadError(err)
+				return runstore.RunMeta{}, runstore.JudgeReport{}, code, msg
 			}
 			if err := validateJudgeIndependence(jr, b.Meta); err != nil {
 				return runstore.RunMeta{}, runstore.JudgeReport{}, http.StatusBadRequest, err.Error()
@@ -6035,7 +6040,7 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 				jr.JudgedAt = time.Now().UTC()
 			}
 			if err := s.opts.Store.SaveJudge(b.Dir, jr); err != nil {
-				return runstore.RunMeta{}, runstore.JudgeReport{}, http.StatusInternalServerError, err.Error()
+				return runstore.RunMeta{}, runstore.JudgeReport{}, http.StatusInternalServerError, "could not store the judge report"
 			}
 			return b.Meta, jr, http.StatusOK, ""
 		}()
@@ -6161,7 +6166,8 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 	runID := strings.TrimSuffix(rest, "/file")
 	dir, err := s.opts.Store.RunDir(runID)
 	if err != nil {
-		writeErr(w, http.StatusNotFound, err.Error())
+		code, msg := publicLoadError(err)
+		writeErr(w, code, msg)
 		return
 	}
 
@@ -6177,7 +6183,7 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err := os.MkdirAll(filepath.Join(dir, kind), 0o755); err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
+			writeErr(w, http.StatusInternalServerError, "could not store the file")
 			return
 		}
 		target = filepath.Join(dir, kind, name)
@@ -6199,13 +6205,13 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 		defer src.Close()
 		dst, err := os.Create(target)
 		if err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
+			writeErr(w, http.StatusInternalServerError, "could not store the file")
 			return
 		}
 		n, cerr := io.Copy(dst, src)
 		_ = dst.Close()
 		if cerr != nil {
-			writeErr(w, http.StatusInternalServerError, cerr.Error())
+			writeErr(w, http.StatusInternalServerError, "could not store the file")
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "copied": n})
@@ -6228,13 +6234,13 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 	}
 	dst, err := os.OpenFile(target, flags, 0o644)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeErr(w, http.StatusInternalServerError, "could not store the file")
 		return
 	}
 	if offset > 0 {
 		if _, err := dst.Seek(offset, io.SeekStart); err != nil {
 			_ = dst.Close()
-			writeErr(w, http.StatusInternalServerError, err.Error())
+			writeErr(w, http.StatusInternalServerError, "could not store the file")
 			return
 		}
 	}
@@ -6243,7 +6249,7 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 		cerr = err
 	}
 	if cerr != nil {
-		writeErr(w, http.StatusInternalServerError, cerr.Error())
+		writeErr(w, http.StatusInternalServerError, "could not store the file")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "written": n})
