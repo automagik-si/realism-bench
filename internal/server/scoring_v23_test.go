@@ -8,6 +8,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -557,6 +558,7 @@ func checkCauseLogged(t *testing.T, l *logBuffer, what string, code int, path, c
 func TestStoreErrorsNameNoPath(t *testing.T) {
 	const report = `{"judge_model":"claude-opus-5-6","overall":50,"blind":true}`
 	const recipe = `{"id":"some-recipe"}`
+	const orchestration = `{"subagents_spawned":2}`
 	id := v23RunID(v23Neutral, "r-wet-lot")
 	replace := func(file, content string) error {
 		if err := os.RemoveAll(file); err != nil {
@@ -567,15 +569,16 @@ func TestStoreErrorsNameNoPath(t *testing.T) {
 	for name, tc := range map[string]struct {
 		breakStore func(st *runstore.Store, meta string) error
 		run, board int
+		upload     int // a file upload needs the run's folder, not its meta.json
 		cause      string
 	}{
-		"missing run":       {func(st *runstore.Store, meta string) error { return os.RemoveAll(filepath.Dir(meta)) }, 404, 200, "no such file"},
-		"missing meta.json": {func(st *runstore.Store, meta string) error { return os.Remove(meta) }, 404, 200, "no such file"},
-		"corrupt meta.json": {func(st *runstore.Store, meta string) error { return replace(meta, `{"id":`) }, 500, 200, "unexpected end of JSON input"},
+		"missing run":       {func(st *runstore.Store, meta string) error { return os.RemoveAll(filepath.Dir(meta)) }, 404, 200, 404, "no such file"},
+		"missing meta.json": {func(st *runstore.Store, meta string) error { return os.Remove(meta) }, 404, 200, 200, "no such file"},
+		"corrupt meta.json": {func(st *runstore.Store, meta string) error { return replace(meta, `{"id":`) }, 500, 200, 200, "unexpected end of JSON input"},
 		"unreadable meta.json": {func(st *runstore.Store, meta string) error {
 			return errors.Join(os.Remove(meta), os.Mkdir(meta, 0o755))
-		}, 500, 200, "is a directory"},
-		"unreadable runs": {func(st *runstore.Store, meta string) error { return replace(st.RunsDir(), "x") }, 500, 500, "not a directory"},
+		}, 500, 200, 200, "is a directory"},
+		"unreadable runs": {func(st *runstore.Store, meta string) error { return replace(st.RunsDir(), "x") }, 500, 500, 500, "not a directory"},
 	} {
 		logged := captureLog(t)
 		st := seedV23Store(t)
@@ -590,17 +593,13 @@ func TestStoreErrorsNameNoPath(t *testing.T) {
 			}
 		}
 		opts := server.Options{Store: st, AllowSubmit: true, SubmitToken: "tok"}
-		for path, payload := range map[string]string{"/judges": report, "/judge": report, "/recipe": recipe} {
+		for path, payload := range map[string]string{"/judges": report, "/judge": report, "/recipe": recipe, "/orchestration": orchestration} {
 			code, body := sendSubmission(t, opts, "PATCH", "tok", id+path, payload)
 			check("PATCH "+path, code, tc.run, body, id+path)
 		}
 		for _, path := range []string{"/api/v1/runs", "/api/v1/reality/next", "/api/v1/arena/pair"} {
 			code, body := v23Get(t, st, false, path)
-			want := code
-			if tc.board != 200 || path == "/api/v1/runs" {
-				want = tc.board
-			}
-			check(path, code, want, string(body), path)
+			check(path, code, tc.board, string(body), path)
 		}
 		for _, scoring := range []string{"v2.2", "v2.3"} {
 			code, page := v23Get(t, st, false, "/api/v1/runs/"+id+"?scoring="+scoring)
@@ -608,6 +607,8 @@ func TestStoreErrorsNameNoPath(t *testing.T) {
 			code, board := v23Get(t, st, false, "/api/v1/leaderboard?suite=2.0&scoring="+scoring)
 			check("leaderboard "+scoring, code, tc.board, string(board), "/api/v1/leaderboard")
 		}
+		code, body := sendSubmission(t, opts, "POST", "tok", id+"/file?kind=video", "x")
+		check("upload", code, tc.upload, body, id+"/file")
 	}
 }
 
@@ -633,11 +634,17 @@ func TestStoreWriteErrorsNameNoPath(t *testing.T) {
 	}
 	st := seedV23Store(t)
 	id := v23RunID(v23Neutral, "r-wet-lot")
-	readOnly(filepath.Join(st.RunsDir(), filepath.FromSlash(id)), 0o555)
+	runDir := filepath.Join(st.RunsDir(), filepath.FromSlash(id))
+	if err := errors.Join(os.WriteFile(filepath.Join(runDir, "showcase.mp4"), []byte("x"), 0o444), os.Mkdir(filepath.Join(runDir, "segments"), 0o555)); err != nil {
+		t.Fatal(err)
+	}
+	readOnly(runDir, 0o555)
 	for _, tc := range [][3]string{
 		{"PATCH", "/judge", `{"judge_model":"claude-opus-5-6","overall":50}`},
 		{"PATCH", "/judges", `{"judge_model":"claude-opus-5-6","overall":50}`},
 		{"PATCH", "/recipe", `{"id":"some-recipe"}`},
+		{"PATCH", "/orchestration", `{"subagents_spawned":2}`},
+		{"POST", "/file?kind=segments&name=a.mp4&copy_from=showcase.mp4", ""},
 		{"POST", "/file?kind=video", "x"},
 		{"POST", "/file?kind=screenshots&name=a.png", "x"},
 	} {
@@ -659,6 +666,37 @@ func TestStoreWriteErrorsNameNoPath(t *testing.T) {
 	for path, vote := range map[string]any{"/api/v1/arena/vote": pair, "/api/v1/reality/vote": challenge} {
 		code, _, body := call(t, "POST", ts.URL+path, vote)
 		check(path, code, string(body), votes.Root)
+	}
+}
+
+// Whatever a visitor puts into a request, a failure is one short line in the log.
+func TestStoreLogCannotBeForgedOrFlooded(t *testing.T) {
+	logged := captureLog(t)
+	st := seedV23Store(t)
+	id := v23RunID(v23Neutral, "r-wet-lot")
+	long := strings.Repeat("Z", 1<<16)
+	opts := server.Options{Store: st, AllowSubmit: true, SubmitToken: "tok"}
+	for name, want := range map[string]int{
+		"x\n2026-12-22 15:00:00 FORGED": 400, "x\ry": 400, "x\x00": 400, "x\x1b[2J": 400, "x\u0085y": 400,
+		long: 400, strings.Repeat("Z", 256): 400, strings.Repeat("Z", 255): 200,
+	} {
+		for _, query := range []string{"/file?kind=screenshots&name=", "/file?kind=segments&copy_from=showcase.mp4&name="} {
+			code, body := sendSubmission(t, opts, "POST", "tok", id+query+url.QueryEscape(name), "x")
+			if strings.Contains(query, "copy_from") && want == 200 {
+				want = 404 // a good name gets as far as the missing video
+			}
+			if lines := logged.take(); code != want || len(lines) != 0 {
+				t.Errorf("name %.40q = %d, want %d: %.200s, logged %.300q", name, code, want, body, lines)
+			}
+		}
+	}
+
+	if err := errors.Join(os.RemoveAll(st.RunsDir()), os.WriteFile(st.RunsDir(), nil, 0o644)); err != nil {
+		t.Fatal(err)
+	}
+	code, _ := v23Get(t, st, false, "/api/v1/runs/"+long)
+	if lines := logged.take(); code != 500 || len(lines) != 1 || len(lines[0]) > 700 || !strings.Contains(lines[0], "/api/v1/runs/") || !strings.Contains(lines[0], "not a directory") {
+		t.Errorf("long run id = %d, logged %d lines: %.300q", code, len(lines), lines)
 	}
 }
 
