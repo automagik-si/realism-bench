@@ -58,6 +58,13 @@ func wantUsage(t *testing.T, got *runstore.UsageInfo, in, cached, out int64) {
 	if got.InputTokens != in || got.CachedInputTokens != cached || got.OutputTokens != out || got.TotalTokens != in+cached+out {
 		t.Fatalf("usage = %+v, want in=%d cached=%d out=%d", *got, in, cached, out)
 	}
+	sum := int64(0)
+	for _, tokens := range got.ModelsServed {
+		sum += tokens
+	}
+	if sum != got.TotalTokens {
+		t.Fatalf("tokens per model add up to %d of %d: %v", sum, got.TotalTokens, got.ModelsServed)
+	}
 }
 
 func wantCost(t *testing.T, got *runstore.UsageInfo, want float64) {
