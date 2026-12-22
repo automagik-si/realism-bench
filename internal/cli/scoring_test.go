@@ -123,6 +123,24 @@ func TestJudgeReportImportAndSubmit(t *testing.T) {
 	}
 }
 
+// A run judged only by the panel has no judge.json.
+func TestSubmitPatchSendsPanelReports(t *testing.T) {
+	st, id := seedScoredRun(t)
+	if _, err := server.AddPanelReport(st, id, runstore.JudgeReport{JudgeModel: "gemini-4-neon", Overall: 72, Blind: true}); err != nil {
+		t.Fatal(err)
+	}
+	var paths []string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.Method+" "+r.URL.Path)
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer ts.Close()
+	stdoutOf(t, func() error { return cmdSubmit([]string{id, "--patch", "--cloud", ts.URL, "--token", "tok"}) })
+	if want := "PATCH /api/v1/submissions/" + id + "/judges"; len(paths) != 1 || paths[0] != want {
+		t.Errorf("requests %v, want only %s", paths, want)
+	}
+}
+
 func TestListCompareReadsBothVersions(t *testing.T) {
 	st, id := seedScoredRun(t)
 	b, err := st.Load(id)

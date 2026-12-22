@@ -1101,7 +1101,9 @@ type RunBundle struct {
 	// Judges are the panel reports of judges.json, scored by v2.3 only. They are not part of a
 	// bundle's JSON, so no v2.2 response changes.
 	Judges []JudgeReport `json:"-"`
-	Dir    string        `json:"-"`
+	// JudgesErr is why an existing judges.json could not be read. It must not be overwritten then.
+	JudgesErr error  `json:"-"`
+	Dir       string `json:"-"`
 }
 
 type Store struct {
@@ -1580,7 +1582,9 @@ func (s *Store) loadDir(dir string) (RunBundle, error) {
 	if err := readJSON(filepath.Join(dir, "judge.json"), &jr); err == nil {
 		b.Judge = &jr
 	}
-	_ = readJSON(filepath.Join(dir, "judges.json"), &b.Judges)
+	if err := readJSON(filepath.Join(dir, "judges.json"), &b.Judges); err != nil && !errors.Is(err, os.ErrNotExist) {
+		b.Judges, b.JudgesErr = nil, err
+	}
 	return b, nil
 }
 

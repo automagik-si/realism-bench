@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -395,6 +396,11 @@ func TestAddPanelReportReplacesButNeverDowngrades(t *testing.T) {
 	if _, err := server.AddPanelReport(st, id, panelReport(v23Neutral, 99, true)); err == nil {
 		t.Fatal("a self-judging report was accepted")
 	}
+	noScore := panelReport("claude-opus-5-6", 0, true)
+	noScore.OverallMissing = true
+	if _, err := server.AddPanelReport(st, id, noScore); err == nil {
+		t.Fatal("a report without an overall score was accepted")
+	}
 	if b.Judge == nil || b.Judge.Overall == 70 {
 		t.Fatal("judge.json was touched")
 	}
@@ -414,6 +420,87 @@ func TestPanelReportEndpoint(t *testing.T) {
 	}
 	if b, _ := st.Load(id); len(b.Judges) != 1 || b.Judges[0].Overall != 42 || !b.Judges[0].Blind || b.Judges[0].JudgeEffort != "medium" {
 		t.Fatalf("stored reports: %+v", b.Judges)
+	}
+}
+
+func patchJudges(t *testing.T, opts server.Options, method, token, id, body string) (int, string) {
+	t.Helper()
+	srv := server.New(opts)
+	defer srv.Close()
+	req := httptest.NewRequest(method, "/api/v1/submissions/"+id+"/judges", strings.NewReader(body))
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	return rec.Code, rec.Body.String()
+}
+
+func TestPanelReportEndpointRefusals(t *testing.T) {
+	st := seedV23Store(t)
+	id := v23RunID(v23Neutral, "r-wet-lot")
+	open := server.Options{Store: st, AllowSubmit: true, SubmitToken: "tok"}
+	closed := server.Options{Store: st, SubmitToken: "tok"}
+	const good = `{"judge_model":"claude-opus-5-6","overall":0,"blind":true}`
+	for name, tc := range map[string]struct {
+		opts                    server.Options
+		method, token, id, body string
+		want                    int
+	}{
+		"no token":         {open, "PATCH", "", id, good, 401},
+		"wrong token":      {open, "PATCH", "nope", id, good, 401},
+		"submissions off":  {closed, "PATCH", "tok", id, good, 403},
+		"POST":             {open, "POST", "tok", id, good, 405},
+		"PUT":              {open, "PUT", "tok", id, good, 405},
+		"unknown run":      {open, "PATCH", "tok", "r-wet-lot/none", good, 404},
+		"missing overall":  {open, "PATCH", "tok", id, `{"judge_model":"claude-opus-5-6"}`, 400},
+		"null overall":     {open, "PATCH", "tok", id, `{"judge_model":"claude-opus-5-6","overall":null}`, 400},
+		"negative overall": {open, "PATCH", "tok", id, `{"judge_model":"claude-opus-5-6","overall":-1}`, 400},
+		"judges itself":    {open, "PATCH", "tok", id, `{"judge_model":"` + v23Neutral + `","overall":9}`, 400},
+	} {
+		if code, body := patchJudges(t, tc.opts, tc.method, tc.token, tc.id, tc.body); code != tc.want {
+			t.Errorf("%s = %d, want %d: %s", name, code, tc.want, body)
+		}
+	}
+	if b, _ := st.Load(id); len(b.Judges) != 0 {
+		t.Fatalf("a refused report was stored: %+v", b.Judges)
+	}
+	if code, body := patchJudges(t, open, "PATCH", "tok", id, good); code != 200 {
+		t.Fatalf("an overall of 0 = %d: %s", code, body)
+	}
+}
+
+func TestPanelReportStoreFailures(t *testing.T) {
+	const good = `{"judge_model":"claude-opus-5-6","overall":50,"blind":true}`
+	id := v23RunID(v23Neutral, "r-wet-lot")
+	for name, breakStore := range map[string]func(file string) error{
+		"corrupt file": func(file string) error { return os.WriteFile(file, []byte(`[{"judge_model":"gemini`), 0o644) },
+		"cannot save":  func(file string) error { return os.MkdirAll(filepath.Join(file, "in-the-way"), 0o755) },
+	} {
+		st := seedV23Store(t)
+		file := filepath.Join(st.RunsDir(), filepath.FromSlash(id), "judges.json")
+		if err := breakStore(file); err != nil {
+			t.Fatal(err)
+		}
+		code, body := patchJudges(t, server.Options{Store: st, AllowSubmit: true, SubmitToken: "tok"}, "PATCH", "tok", id, good)
+		if code != http.StatusInternalServerError || strings.Contains(body, st.Root) || strings.Contains(body, "judges.json") {
+			t.Errorf("%s = %d: %s", name, code, body)
+		}
+		if name == "corrupt file" {
+			if raw, _ := os.ReadFile(file); string(raw) != `[{"judge_model":"gemini` {
+				t.Errorf("the corrupt file was overwritten: %s", raw)
+			}
+		}
+		if _, err := server.AddPanelReport(st, id, panelReport("claude-opus-5-6", 50, true)); err == nil {
+			t.Errorf("%s: the CLI path reported success", name)
+		}
+	}
+}
+
+func TestV23RunWithoutReportsHasAnEmptyList(t *testing.T) {
+	_, body := v23Get(t, seedV23Store(t), false, "/api/v1/runs/"+v23RunID(v23Neutral, "r-wet-lot")+"?scoring=v2.3")
+	if !bytes.Contains(body, []byte(`"judges":[]`)) {
+		t.Errorf("no empty judges list in %s", body)
 	}
 }
 

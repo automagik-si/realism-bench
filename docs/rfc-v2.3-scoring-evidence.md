@@ -51,6 +51,8 @@ There is one report per judge model. A new report from the same judge replaces t
 
 `realism-bench judge <run> --report <file> --model <judge> [--blind]` adds a verdict made outside the CLI. `--blind` is the operator's statement. The CLI's own judge launch is not blind, because the run directory names the model.
 
+Whoever holds the submit token can write panel reports, and `blind` is their claim, which the server cannot check. A flow for outside submitters therefore needs its own credential for panel reports first.
+
 ### 3.2 Which reports count
 
 A report counts when all of these hold:

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/automagik-si/realism-bench/v2/internal/runstore"
@@ -50,6 +51,10 @@ func TestPanelIsData(t *testing.T) {
 	if v := sn.Panel.judge(panelRun("qwen/qwen4", blindReport("gemini-4-neon", 99), blindReport("gpt-6.3-astra", 99))); v.score != 100 {
 		t.Fatalf("score not clamped: %+v", v)
 	}
+	sn.Panel.Seats[0].Correction, sn.Panel.Seats[1].Correction = -50, -50
+	if v := sn.Panel.judge(panelRun("qwen/qwen4", blindReport("gemini-4-neon", 10), blindReport("gpt-6.3-astra", 10))); !v.valid || v.score != 0 {
+		t.Fatalf("score not clamped at 0: %+v", v)
+	}
 }
 
 func TestPanelCountsOnlyBlindValidReports(t *testing.T) {
@@ -72,6 +77,42 @@ func TestPanelCountsOnlyBlindValidReports(t *testing.T) {
 	}
 }
 
+// Reports as judges.json may hold them, whoever wrote the file.
+func TestPanelChecksStoredReports(t *testing.T) {
+	p := mustSeason(t, string(seasonJSON)).Panel
+	judge := func(first string) judgeVerdict {
+		var reports []runstore.JudgeReport
+		raw := `[` + first + `,{"judge_model":"gpt-6.3-astra","overall":60,"blind":true},{"judge_model":"claude-opus-5-6","overall":30,"blind":true}]`
+		if err := json.Unmarshal([]byte(raw), &reports); err != nil {
+			t.Fatal(err)
+		}
+		return p.judge(panelRun("qwen/qwen4", reports...))
+	}
+	for name, overall := range map[string]string{"missing": ``, "null": `"overall":null,`, "negative": `"overall":-1,`} {
+		if v := judge(`{"judge_model":"gemini-4-neon",` + overall + `"blind":true}`); v.valid || v.status != "partial" || v.reports[0].Reason != "invalid" {
+			t.Errorf("%s overall: %+v", name, v)
+		}
+	}
+	if v := judge(`{"judge_model":"gemini-4-neon","overall":0,"blind":true}`); !v.valid || v.score != 30 {
+		t.Errorf("an overall of 0 is a score: %+v", v)
+	}
+	// A second report of one seat neither counts nor fills the missing seat.
+	if v := judge(`{"judge_model":"gpt-6.3-astra-high","overall":90,"blind":true}`); v.valid || v.status != "partial" || v.reports[1].Reason != "duplicate" || v.reports[1].Counted {
+		t.Errorf("duplicate: %+v", v)
+	}
+}
+
+func TestScoringVersionOrder(t *testing.T) {
+	for _, tc := range []struct {
+		a, b string
+		want bool
+	}{{"v2.3", "v2.2", true}, {"v2.2", "v2.3", false}, {"v2.2", "v2.2", false}, {"v2.10", "v2.9", true}, {"v2.9", "v2.10", false}, {"v3.0", "v2.10", true}} {
+		if got := newerScoring(tc.a, tc.b); got != tc.want {
+			t.Errorf("newerScoring(%s, %s) = %v", tc.a, tc.b, got)
+		}
+	}
+}
+
 func TestRunFamilies(t *testing.T) {
 	recipe := func(model, weights string) runstore.RunMeta {
 		return runstore.RunMeta{Model: "local-route", Recipe: &runstore.RecipeInfo{Model: model, WeightsRepo: weights}}
@@ -84,6 +125,10 @@ func TestRunFamilies(t *testing.T) {
 		"gemini":                 {runstore.RunMeta{Model: "gemini-4-hydrogen-high"}, "google"},
 		"codex":                  {runstore.RunMeta{Model: "gpt-6.3-codex"}, "openai"},
 		"o series":               {runstore.RunMeta{Model: "o4-mini"}, "openai"},
+		"dotted o series":        {runstore.RunMeta{Model: "openai/o3.5"}, "openai"},
+		"dotted o series mini":   {runstore.RunMeta{Model: "o4.1-mini"}, "openai"},
+		"two-digit o series":     {runstore.RunMeta{Model: "o10"}, "openai"},
+		"version number":         {runstore.RunMeta{Model: "qwen-omni-v2.0"}, ""},
 		"claude":                 {runstore.RunMeta{Model: "claude-opus-5-5[1m]"}, "anthropic"},
 		"recipe model":           {recipe("google/gemma-4-26b", ""), "google"},
 		"weights repository":     {recipe("local/tune", "org/gemma-4-tune"), "google"},
@@ -106,6 +151,7 @@ func TestParseSeasonRejectsBadData(t *testing.T) {
 		"no seats":         `{"id":"s","panel":{"id":"p","seats":[]}}`,
 		"wrong family":     `{"id":"s","panel":{"id":"p","seats":[{"judge":"gemini-4-neon","family":"openai"}]}}`,
 		"two per provider": `{"id":"s","panel":{"id":"p","seats":[{"judge":"gemini-4-neon","family":"google"},{"judge":"gemini-3-pro","family":"google"}]}}`,
+		"no judge name":    `{"id":"s","panel":{"id":"p","seats":[{"judge":"gemini/default","family":"google"}]}}`,
 		"unknown field":    `{"id":"s","panel":{"id":"p","seats":[{"judge":"gemini-4-neon","family":"google","corection":3}]}}`,
 	} {
 		if _, err := parseSeason([]byte(raw)); err == nil {

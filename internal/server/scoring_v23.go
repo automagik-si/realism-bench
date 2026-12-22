@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -29,6 +30,14 @@ func isSuite2Scoring(version string) bool {
 	return version == scoringVersionV22 || version == scoringVersionV23
 }
 
+// newerScoring reports whether version a comes after b, comparing the numbers: v2.10 follows v2.9.
+func newerScoring(a, b string) bool {
+	var va, vb [2]int
+	_, _ = fmt.Sscanf(a, "v%d.%d", &va[0], &va[1])
+	_, _ = fmt.Sscanf(b, "v%d.%d", &vb[0], &vb[1])
+	return slices.Compare(va[:], vb[:]) > 0
+}
+
 // scoringVersion returns the version a request asks for. The public server refuses one newer
 // than the default, so that a deployment cannot show v2.3 scores before the switch.
 func (s *Server) scoringVersion(q url.Values) (string, error) {
@@ -38,7 +47,7 @@ func (s *Server) scoringVersion(q url.Values) (string, error) {
 		return defaultScoringVersion, nil
 	case !isSuite2Scoring(version):
 		return "", fmt.Errorf("unknown scoring version %q (want %s or %s)", version, scoringVersionV22, scoringVersionV23)
-	case s.opts.ValidRunsOnly && version > defaultScoringVersion:
+	case s.opts.ValidRunsOnly && newerScoring(version, defaultScoringVersion):
 		return "", fmt.Errorf("scoring version %s is not published yet", version)
 	}
 	return version, nil
@@ -90,15 +99,15 @@ func parseSeason(raw []byte) (season, error) {
 	}
 	seated := map[string]bool{}
 	for _, seat := range sn.Panel.Seats {
-		if !modelFamilies(seat.Judge)[seat.Family] || seated[seat.Family] {
-			return season{}, fmt.Errorf("season record: seat %q needs its own family, one seat per family", seat.Judge)
+		if judgeKey(seat.Judge) == "" || !modelFamilies(seat.Judge)[seat.Family] || seated[seat.Family] {
+			return season{}, fmt.Errorf("season record: seat %q needs a concrete model of its own family, one seat per family", seat.Judge)
 		}
 		seated[seat.Family] = true
 	}
 	return sn, nil
 }
 
-var openAISeries = regexp.MustCompile(`(^|[^a-z0-9])o[1-9]($|[^a-z0-9.])`)
+var openAISeries = regexp.MustCompile(`(^|[^a-z0-9])o[1-9][0-9]?($|[^a-z0-9])`)
 
 // modelFamilies returns the judge providers whose models a name mentions.
 func modelFamilies(names ...string) map[string]bool {
@@ -168,7 +177,7 @@ type judgeVerdict struct {
 // judge combines a run's reports: the mean of the corrected scores of every seat whose family
 // did not make the run. A missing seat leaves the run without a valid verdict.
 func (p judgePanel) judge(b *runstore.RunBundle) judgeVerdict {
-	v := judgeVerdict{status: "pending", panel: p.ID}
+	v := judgeVerdict{status: "pending", panel: p.ID, reports: []panelReport{}}
 	own := runFamilies(b.Meta)
 	expected := map[string]judgeSeat{}
 	seats := map[string]judgeSeat{}
@@ -226,17 +235,32 @@ func judgeVerdictFor(version string, b *runstore.RunBundle) judgeVerdict {
 	return judgeVerdict{valid: valid, score: score, models: []string{model}}
 }
 
+// errPanelStore marks a failure of the store, not of the report. Its cause can name local paths,
+// so the endpoint answers only this text.
+var errPanelStore = errors.New("could not store the panel report")
+
+// checkPanelReport runs the checks that need no stored run.
+func checkPanelReport(jr runstore.JudgeReport) error {
+	if jr.OverallMissing {
+		return errors.New("judge report must include a numeric overall score")
+	}
+	return validateJudgeReportShape(jr)
+}
+
 // AddPanelReport stores a judge report in the run's judges.json. It replaces an earlier report
 // of the same judge, except that a report that is not blind never replaces a blind one.
 func AddPanelReport(st *runstore.Store, runID string, jr runstore.JudgeReport) (runstore.JudgeReport, error) {
+	if err := checkPanelReport(jr); err != nil {
+		return jr, err
+	}
 	b, err := st.Load(runID)
 	if err != nil {
 		return jr, err
 	}
-	if jr.OverallMissing {
-		return jr, errors.New("judge report must include a numeric overall score")
+	if b.JudgesErr != nil {
+		return jr, fmt.Errorf("%w: judges.json is unreadable and was left as it is: %w", errPanelStore, b.JudgesErr)
 	}
-	if err := validateJudgeReport(jr, b.Meta); err != nil {
+	if err := validateJudgeIndependence(jr, b.Meta); err != nil {
 		return jr, err
 	}
 	jr.RunID = b.Meta.ID
@@ -251,7 +275,10 @@ func AddPanelReport(st *runstore.Store, runID string, jr runstore.JudgeReport) (
 			return jr, errors.New("a report that is not blind cannot replace a blind one")
 		}
 	}
-	return jr, st.SaveJudges(b.Dir, append(kept, jr))
+	if err := st.SaveJudges(b.Dir, append(kept, jr)); err != nil {
+		return jr, fmt.Errorf("%w: %w", errPanelStore, err)
+	}
+	return jr, nil
 }
 
 // handlePanelReport adds one report to a published run: PATCH /api/v1/submissions/<id>/judges.
@@ -261,6 +288,9 @@ func (s *Server) handlePanelReport(w http.ResponseWriter, r *http.Request, runID
 		return
 	}
 	jr, err := decodeJudgeReport(http.MaxBytesReader(w, r.Body, 512<<10))
+	if err == nil {
+		err = checkPanelReport(jr)
+	}
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -273,6 +303,9 @@ func (s *Server) handlePanelReport(w http.ResponseWriter, r *http.Request, runID
 			return jr, "", http.StatusNotFound, err
 		}
 		saved, err := AddPanelReport(s.opts.Store, b.Meta.ID, jr)
+		if errors.Is(err, errPanelStore) {
+			return saved, "", http.StatusInternalServerError, errPanelStore
+		}
 		return saved, runstore.PublicRunID(b.Meta), http.StatusBadRequest, err
 	}()
 	if err != nil {
