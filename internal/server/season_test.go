@@ -112,7 +112,7 @@ func TestParseSeasonRejectsBadData(t *testing.T) {
 			t.Errorf("%s: accepted", name)
 		}
 	}
-	if sn := mustSeason(t, string(seasonJSON)); len(sn.Panel.Seats) != 3 || sn.OpensAt != nil {
+	if sn := mustSeason(t, string(seasonJSON)); len(sn.Panel.Seats) != 3 || sn.OpensAt != nil || sn.Panel.Seats[1].Effort != "medium" {
 		t.Errorf("shipped season: %+v", sn)
 	}
 }

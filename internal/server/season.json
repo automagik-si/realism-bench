@@ -4,9 +4,9 @@
   "panel": {
     "id": "panel-1",
     "seats": [
-      {"judge": "gemini-4-neon", "family": "google", "correction": 0},
-      {"judge": "gpt-6.3-astra", "family": "openai", "correction": 0},
-      {"judge": "claude-opus-5-6", "family": "anthropic", "correction": 0}
+      {"judge": "gemini-4-neon", "family": "google", "effort": "medium", "correction": 0},
+      {"judge": "gpt-6.3-astra", "family": "openai", "effort": "medium", "correction": 0},
+      {"judge": "claude-opus-5-6", "family": "anthropic", "effort": "medium", "correction": 0}
     ]
   }
 }

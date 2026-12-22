@@ -71,10 +71,10 @@ The panel is data, not code. It is part of the season record (section 3.4) and h
 | Seat | Family | Effort used | Correction |
 | --- | --- | --- | --- |
 | `gemini-4-neon` | Google | medium | 0 until measured |
-| `gpt-6.3-astra` | OpenAI | not fixed yet | 0 until measured |
+| `gpt-6.3-astra` | OpenAI | medium, standard service tier | 0 until measured |
 | `claude-opus-5-6` | Anthropic | medium | 0 until measured |
 
-The **expected judges** of a run are the seats whose family did not produce it. The run's judge score is the mean of `raw score + correction` over the expected judges, clamped to 0-100. Visual Craft uses it divided by 100. A Google, OpenAI or Anthropic model is therefore judged by the other two seats, and any other model by all three. A panel with two seats, or other corrections, needs only a change to the data. Every leaderboard and every score names the panel's `id`.
+The **expected judges** of a run are the seats whose family did not produce it. The run's judge score is the mean of `raw score + correction` over the expected judges, clamped to 0-100. Visual Craft uses it divided by 100. A Google, OpenAI or Anthropic model is therefore judged by the other two seats, and any other model by all three. A panel with two seats, or other corrections, needs only a change to the data. Every leaderboard and every score names the panel's `id`. The effort is part of the record; the server does not check it against a report.
 
 **Why corrections.** Judges use the scale differently. On the same 20 runs, Claude Opus 5.6 at medium effort scored 4.4 points below the mean of the other two (95% interval 3.1 to 5.7), with almost the same slope (0.98) and nearly the same order (rank correlation 0.95 and 0.93). Because each model skips its own family's judge, a plain mean would favour the family whose judge is strictest. One constant per seat removes that.
 

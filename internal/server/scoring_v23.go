@@ -63,6 +63,7 @@ type judgePanel struct {
 type judgeSeat struct {
 	Judge      string  `json:"judge"`
 	Family     string  `json:"family"`
+	Effort     string  `json:"effort"` // the effort the seat is measured and run at; recorded, not checked
 	Correction float64 `json:"correction"`
 }
 
