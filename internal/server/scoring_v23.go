@@ -111,7 +111,7 @@ func parseSeason(raw []byte) (season, error) {
 // Qwen inside Claude Code is not a Claude model.
 func runFamilies(meta runstore.RunMeta) map[string]bool {
 	meta = runstore.SanitizeMetaForPublic(meta) // the same before and after the upload
-	names := append(ownModelNames(meta), servedModels(meta)...)
+	names := append(meta.DeclaredModels(), servedModels(meta)...)
 	if o := meta.Orchestration; o != nil {
 		names = append(names, o.OrchestratorModel, o.WorkerModel, o.VerifierModel)
 	}

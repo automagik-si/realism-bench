@@ -205,28 +205,26 @@ A local store can be classified without publishing or editing anything, through 
 
 The runner fills two optional fields in `meta.json`:
 
-- `usage.models_served`: tokens per model name, exactly as the session logs name it, subagents included. It adds up to `total_tokens`. Tokens without a name in the log are counted under `unknown`. It is absent when no session log was read.
+- `usage.models_served`: tokens per model name, subagents included. The local file has the names exactly as the session logs do. It adds up to `total_tokens`. Tokens without a name in the log are counted under `unknown`. It is absent when no session log was read.
 - `sandbox`: `"bwrap"` or `"none"`. Absent for older runs. It is shown, not scored.
 
 **The server refuses a `models_served` that does not add up,** with a `400` at upload and as an invalid line in `corrections.jsonl`. Every entry needs a name and a positive number of tokens, and the sum must be `total_tokens`. The server does not fill in missing tokens; the client lists them under `unknown`. A `usage` correction without `models_served` keeps the stored entries with their old counts, so that a new total cannot hide a model.
 
-**Names are cleaned** in uploads, stored runs and corrections before anybody sees them. A name is shown only when all of it reads as a model name. A path in a home folder or a route on a private host becomes `local/<model>`. Anything else becomes a hidden name, for example a name with a login, a query, or a dot that belongs to no version or weights file. An `@` stays only before a date, and only behind a model of a vendor of section 3.2 or the run's own model (`claude-opus-5-6@20260101`). No tokens are lost.
+**First: is it the run's own model?** This is decided on the name as the log has it, before any cleaning, at upload, for stored runs and for corrections. The rule has this order and fails closed:
 
-There are four hidden names: `hidden-anthropic`, `hidden-google` and `hidden-openai` when the name tells one vendor, and `hidden-name` for everything else, including names that only look like these four.
-
-**A run is mixed when any name that is not its own served any of its tokens, even one.** This fails closed: local runs, names nobody knows and a share of 100% are no exception. The rule has this order:
-
-1. A hidden name is never the run's own.
+1. A hidden name (below) is never the run's own. If the run's model is itself hidden or a placeholder, no name is.
 2. A name of a vendor of section 3.2 other than the vendor of the run's public model is never its own. No route, alias or recipe changes that. This includes `openai/<model>` from a local server of another model.
 3. Of the rest, the run's own names are its public model and the names it declares: producing route, aliases, recipe model and weights repository. A local server that answers as `vllm/main` needs that name as the run's route.
 
-`unknown` is not a name. It holds the tokens for which the log gives none, and does not make a run mixed.
+Both sides are compared without what does not make another model: the path and the provider, also in Bedrock's form (`us.anthropic.…-v1:0`), a revision (`@…`), letter case, `[1m]`, a date (`-20260101`, `-2026-01-01`), `-latest`, `-fast`, effort suffixes, the `-tiered` marker that one harness adds, `:latest`, the routes of OpenRouter (`:free`, `:nitro`, `:floor`, `:online`) and the ending of a weights file. `.` and `-` are treated alike. A precision in an Ollama tag or a file name (`:fp16`, `.Q4_K_M.gguf`) is the same model as the name without it. Any other tag is part of the name: `:35b` is not `:235b`.
 
-**What this cannot do.** Declared and served names both come from the uploader, so a Qwen run can declare `deepseek-v4`, or a Claude run another Claude model, and stay ranked; the run page lists every served name with its tokens. A login or host name that nothing marks as one, such as `alice-box/qwen4` on a remote run, reads as a model name and is shown.
+**Then: what do we show?** The run's own model has only its public name, and the tokens of all its spellings are added up under it. Of other names, one is shown only when all of it reads as a model name. Anything else becomes a hidden name, for example a name with a login, a query, a file path, or a dot that belongs to no version, weights file or Claude model of Bedrock. No tokens are lost. There are four hidden names: `hidden-anthropic`, `hidden-google` and `hidden-openai` when the name tells one vendor, and `hidden-name` for everything else, including names that only look like these four.
+
+**A run is mixed when any name that is not its own served any of its tokens, even one.** Local runs, names nobody knows and a share of 100% are no exception. `unknown` is not a name. It holds the tokens for which the log gives none, and does not make a run mixed.
+
+**What this cannot do.** Declared and served names both come from the uploader, so a Qwen run can declare `deepseek-v4`, or a Claude run another Claude model, and stay ranked; those tokens then show under the run's own model, and only the declared route or recipe tells. It also cannot see a model that the log does not name or that an upload leaves out. In a mixed run, a login or host name that nothing marks as one, such as `alice-box/qwen4` or `alice:free`, reads as a model name and is shown.
 
 **When the vendor of a hidden name is unknown,** any vendor could have served the run, so no judge on the panel counts. The run has no valid judgement: the judge's part of Visual Craft is 0, `score_high` shows the ceiling and `judge_status` stays `pending` (section 3.3). The row has no rank anyway, because the run is mixed.
-
-Names are compared without the provider path, a repository revision (`@…`), letter case, a `[1m]` suffix, a date (`-20260101`, `-2026-01-01`), `-latest`, `-fast`, effort suffixes and the `-tiered` marker that one harness adds. `.` and `-` are treated alike.
 
 A row with a mixed run is labelled `mixed_models`, keeps its score, has no rank and cannot win a category. The scene and the run page carry the same label. A run without `models_served` is unknown and ranks as before.
 

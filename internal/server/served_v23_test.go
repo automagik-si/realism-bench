@@ -63,6 +63,17 @@ func TestMixedModels(t *testing.T) {
 		{"a hidden name of the own vendor", hiddenRoute, map[string]int64{"hidden-anthropic": 9}, true},
 		{"the limit: a route that names no judge's vendor", launder("deepseek-v4"), map[string]int64{"deepseek-v4": 9}, false},
 		{"own model with an unusual dot", runstore.RunMeta{Model: "example/Side.Model"}, map[string]int64{"side.model": 9}, false},
+		{"weights of an owner with an @", weights("ex@mple/side-model"), map[string]int64{"side-model": 9}, false},
+		{"another size of the own model", runstore.RunMeta{Model: "ollama/qwen4:235b", IsLocal: true}, map[string]int64{"qwen4:35b": 9}, true},
+		{"a size that the run does not name", runstore.RunMeta{Model: "ollama/qwen4", IsLocal: true}, map[string]int64{"qwen4:35b": 9}, true},
+		{"unnamed tokens and an alias for them", launder("unknown"), map[string]int64{"unknown": 9}, false},
+		{"a run whose own model is hidden", runstore.RunMeta{Model: "hidden-name"}, map[string]int64{"hidden-name": 9}, true},
+		{"a run whose model is a placeholder", runstore.RunMeta{Model: "default"}, map[string]int64{"default": 9}, true},
+		{"a placeholder with an alias", runstore.RunMeta{Model: "default", IsLocal: true, ModelAliases: []string{"swarm"}}, map[string]int64{"swarm": 9}, true},
+		{"a declared name that says nothing", launder("-high"), map[string]int64{"-latest": 9}, true},
+		{"a route on a host with a vendor's name", runstore.RunMeta{Model: "Qwen/Qwen4-35B", IsLocal: true, ProducingRoute: "google_box/swarm"}, map[string]int64{"swarm": 9}, false},
+		{"own model at a pull request", runstore.RunMeta{Model: "example/side-model@refs/pr/1"}, map[string]int64{"example/side-model@refs/pr/1": 9}, false},
+		{"a run without a model and unnamed tokens", runstore.RunMeta{Model: "unknown"}, map[string]int64{"unknown": 9}, false},
 		{"weights at a pull request", weights("example/side-model@refs/pr/1"), map[string]int64{"side-model": 9}, false},
 		{"revision of an API model", opus, map[string]int64{"claude-opus-5-6@20260101": 9, "anthropic/claude-opus-5-6@2026-01-01": 9}, false},
 		{"another vendor behind a plain route", launder("flash"), map[string]int64{"google/flash": 9}, true},
@@ -123,12 +134,24 @@ func TestServedModelNames(t *testing.T) {
 		name, public, vendors string
 		mixed                 bool
 	}{
-		{"qwen4-35b-a3b", "", "", false},
-		{"Qwen/Qwen4-35B-A3B", "", "", false},
+		{"qwen4-35b-a3b", "qwen/qwen4-35b-a3b", "", false},
+		{"Qwen/Qwen4-35B-A3B", "qwen/qwen4-35b-a3b", "", false},
 		{"openai/qwen4-35b-a3b", "", openai, true},
-		{"/home/alice/weights/qwen4-35b-a3b", "local/qwen4-35b-a3b", "", false},
-		{"qwen4-35b-a3b@20260101", "", "", false},
-		{"qwen4-35b-a3b@main", "hidden-name", all, true},
+		{"/home/alice/weights/qwen4-35b-a3b", "qwen/qwen4-35b-a3b", "", false},
+		{"qwen4-35b-a3b@20260101", "qwen/qwen4-35b-a3b", "", false},
+		{"qwen4-35b-a3b@main", "qwen/qwen4-35b-a3b", "", false},
+		{"alice:secret@box/qwen4-35b-a3b", "qwen/qwen4-35b-a3b", "", false},
+		{"Qwen4-35B-A3B.BF16.gguf", "qwen/qwen4-35b-a3b", "", false},
+		{"/home/alice/models/Qwen4-35B-A3B.BF16.gguf", "qwen/qwen4-35b-a3b", "", false},
+		{"Qwen4-35B-A3B.UD-Q4_K_XL.gguf", "qwen/qwen4-35b-a3b", "", false},
+		{"Qwen4-35B-A3B.F16.gguf", "qwen/qwen4-35b-a3b", "", false},
+		{"Qwen4-35B-A3B.FP8.gguf", "qwen/qwen4-35b-a3b", "", false},
+		{"Qwen4-35B-A3B.MXFP4.gguf", "qwen/qwen4-35b-a3b", "", false},
+		{"llama.cpp/qwen4-35b-a3b", "qwen/qwen4-35b-a3b", "", false},
+		{"hf.co/unsloth/Qwen4-35B-A3B-GGUF:Q4_K_M", "qwen/qwen4-35b-a3b", "", false},
+		{"qwen4-35b-a3b:instruct", "hidden-name", all, true},
+		{"qwen4-35b-a3b  [1m]", "hidden-name", all, true}, // no log has it, and it must not become the own name later
+		{"Qwen/Qwen4-35B-A3B-FP8", "", "", true},          // a model of its own
 		{"unknown", "", "", false},
 		{"UNKNOWN", "unknown", "", false},
 
@@ -182,7 +205,8 @@ func TestServedModelNames(t *testing.T) {
 		{"10.0.0.5:8000/google/pro", "hidden-google", google, true}, // "local/pro" would lose the vendor
 		{"/srv/models/gpt-oss-120b", "hidden-openai", openai, true},
 		{"/srv/models/gpt-oss-120b-claude", "hidden-name", all, true},
-		{"/srv/models/qwen4-35b-a3b", "hidden-name", all, true}, // nobody can check it after the upload
+		{"/srv/models/qwen4-35b-a3b", "qwen/qwen4-35b-a3b", "", false},
+		{"/srv/models/qwen4-235b", "hidden-name", all, true},
 		{"hidden-name", "", all, true},
 		{"hidden-anthropic", "", anthropic, true},
 		{"user:password@host", "hidden-name", all, true},
@@ -191,6 +215,7 @@ func TestServedModelNames(t *testing.T) {
 		{"user:password@main[1m]", "hidden-name", all, true},
 		{"user:password@v1:0", "hidden-name", all, true},
 		{"%2Fgoogle/claude-opus-5-6", "hidden-name", all, true}, // Google is easy to miss in it
+		{"%2Fgoogle/qwen4-35b-a3b", "hidden-name", all, true},
 		{"claude-a:7password@20260101", "hidden-anthropic", anthropic, true},
 		{"claude-a:password@20260101", "hidden-anthropic", anthropic, true},
 		{"alice@20260101", "hidden-name", all, true},
