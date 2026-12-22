@@ -282,7 +282,11 @@ var placeholderModelNames = map[string]bool{
 	"n/a":     true,
 }
 
-var modelEffortSuffixes = []string{"-minimal", "-low", "-medium", "-high", "-xhigh", "-max", "-ultra", "-fast"}
+// ModelEffortSuffixes are the reasoning efforts that harnesses append to a model name.
+var ModelEffortSuffixes = []string{"-minimal", "-low", "-medium", "-high", "-xhigh", "-max", "-ultra", "-off", "-auto"}
+
+// modelEffortSuffixes adds the speed suffix, which names the same model at another price.
+var modelEffortSuffixes = append([]string{"-fast"}, ModelEffortSuffixes...)
 
 func stripModelEffortSuffixes(v string) string {
 	for changed := true; changed; {
