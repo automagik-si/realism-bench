@@ -376,3 +376,48 @@ func TestSandboxWithSymlinkedHome(t *testing.T) {
 		t.Errorf("sandbox with a symlinked home:\n%s", out)
 	}
 }
+
+// Telemetry matches a session log by the directory the agent worked in, so the sandbox has to
+// show the agent the same real path as the host, even when the home and the store are symlinks.
+func TestSandboxTelemetryWithSymlinkedHomeAndStore(t *testing.T) {
+	h := newSandboxHost(t)
+	moved := filepath.Join(t.TempDir(), "store")
+	if err := os.Rename(h.store.Root, moved); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(moved, h.store.Root); err != nil {
+		t.Fatal(err)
+	}
+	home := filepath.Join(t.TempDir(), "home-link")
+	if err := os.Symlink(h.home, home); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+	store, err := runstore.Open(filepath.Join(home, ".realism-bench"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.store = store
+	bin := filepath.Join(h.home, "tools", "bin")
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	for name, log := range map[string]string{
+		"claude": `dir="$HOME/.claude/projects/$(echo "$d" | tr -c 'A-Za-z0-9\n' -)"; mkdir -p "$dir"
+echo '{"type":"assistant","cwd":"'"$d"'","timestamp":"'"$ts"'","message":{"id":"m1","model":"claude-opus-5-6","usage":{"input_tokens":1200,"output_tokens":340}}}' > "$dir/s.jsonl"`,
+		"codex": `dir="$HOME/.codex/sessions/$(date +%Y/%m/%d)"; mkdir -p "$dir"
+{ echo '{"timestamp":"'"$ts"'","type":"session_meta","payload":{"id":"a1","session_id":"a1","cwd":"'"$d"'","timestamp":"'"$ts"'"}}'
+echo '{"timestamp":"'"$ts"'","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1200,"output_tokens":340},"last_token_usage":{"input_tokens":1200,"output_tokens":340}}}}'; } > "$dir/rollout-a1.jsonl"`,
+		"agy": `dir="$HOME/.gemini/antigravity-cli/brain/c1/.system_generated/logs"; mkdir -p "$dir"
+{ echo '{"source":"USER_EXPLICIT","created_at":"'"$ts"'"}'
+echo '{"source":"MODEL","created_at":"'"$ts"'","tool_calls":[{"args":{"path":"'"$d"'/main.js"}}],"input_tokens":1200,"output_tokens":340}'; } > "$dir/transcript.jsonl"`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			writeTestFile(t, filepath.Join(h.home, ".gemini", "antigravity-cli", "login-file"), "login")
+			writeTestFile(t, filepath.Join(bin, name), "#!/bin/sh\n[ \"$1\" = --version ] && { echo 1.0; exit; }\n"+
+				"d=$(pwd -P); ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)\n"+log+"\n")
+			bundle := h.run(t, RunRequest{Harness: name, Model: "claude-opus-5-6", Headless: true})
+			if u := bundle.Meta.Usage; u == nil || u.InputTokens != 1200 || u.OutputTokens != 340 {
+				t.Errorf("telemetry did not find the session log: %+v", u)
+			}
+		})
+	}
+}
