@@ -43,7 +43,9 @@ export function plainCost(usd?: number | null): string {
   return `$${usd.toFixed(Math.max(2, digits))}`;
 }
 
-export function costKind(basis?: string): string {
+/** tooLow: the power was read from the wrong chip, see power.ts. */
+export function costKind(basis?: string, tooLow = false): string {
+  if (tooLow) return basis === "electricity" ? "electricity, too low" : `${costKind(basis)}, too low`;
   switch (basis) {
     case "billed":
       return "API price";

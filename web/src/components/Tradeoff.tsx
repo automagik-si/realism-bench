@@ -2,10 +2,12 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { DOT_RADIUS, linearTicks, logScale, placeLabels, ticksWithin } from "../chart.ts";
 import { costKind, judgeWord, modelName, plainCost, plainTime, points } from "../plain.ts";
 import { Link, runLink } from "../nav";
+import { costTooLow, energyTooLow, useWrongRuns } from "../power.ts";
 import { sceneOf, type Scene } from "../scenes.ts";
 import type { LeaderboardRow } from "../types";
 import { formatWh } from "../types";
 import { Frame } from "./Frame";
+import { TooLow } from "./Parts";
 
 type X = "time" | "cost" | "energy";
 type Y = "score" | "judges";
@@ -72,6 +74,8 @@ export function Tradeoff({ rows, scene, cutoff }: Props) {
   const models = rows.filter((r) => !r.is_reality);
   const usable = models.filter((r) => axis.value(r) > 0 && Number.isFinite(quality(r)));
   const missing = models.length - usable.length;
+  const wrong = useWrongRuns();
+  const low = x === "time" ? 0 : usable.filter((r) => (x === "cost" ? costTooLow : energyTooLow)(r, wrong)).length;
 
   const narrow = width < 620;
   const height = narrow ? 380 : 500;
@@ -182,6 +186,7 @@ export function Tradeoff({ rows, scene, cutoff }: Props) {
             {missing > 0 && <li>{missing} not shown: {axis.label.toLowerCase()} not measured</li>}
             {chart && chart.labels.length < chart.dots.length && <li>Tap a dot without a name to see it</li>}
           </ul>
+          {low > 0 && <TooLow>{low} of these {x === "cost" ? "costs" : "readings"} {low === 1 ? "is" : "are"} too low</TooLow>}
         </div>
 
         {chosen && (
@@ -206,8 +211,8 @@ export function Tradeoff({ rows, scene, cutoff }: Props) {
               <div><dt>Score</dt><dd>{points(chosen.score)}</dd></div>
               <div><dt>{judgeWord(chosen)}</dt><dd>{typeof chosen.avg_judge_score === "number" ? `${chosen.avg_judge_score.toFixed(1)} of 100` : "–"}</dd></div>
               <div><dt>Build time</dt><dd>{plainTime(chosen.avg_wall_s)}</dd></div>
-              <div><dt>Cost</dt><dd>{plainCost(chosen.has_cost ? chosen.avg_cost_usd : 0)}<small>{costKind(chosen.cost_basis)}</small></dd></div>
-              <div><dt>Energy</dt><dd>{chosen.has_energy ? formatWh(chosen.avg_energy_wh) : "Not measured"}</dd></div>
+              <div><dt>Cost</dt><dd>{plainCost(chosen.has_cost ? chosen.avg_cost_usd : 0)}<small>{costKind(chosen.cost_basis, costTooLow(chosen, wrong))}</small></dd></div>
+              <div><dt>Energy</dt><dd>{chosen.has_energy ? formatWh(chosen.avg_energy_wh) : "Not measured"}{chosen.has_energy && energyTooLow(chosen, wrong) && <small>too low</small>}</dd></div>
             </dl>
             {shot?.run_id && <Link className="button" {...runLink(shot.run_id, cutoff)}>Watch the film</Link>}
           </div>

@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { points, type Part } from "../plain.ts";
+import { WRONG_CHIP } from "../power.ts";
 
 /** What a score is made of. The bars share one scale, so their lengths can be compared. */
 export function Parts({ parts, total, of = 10000 }: { parts: Part[]; total: number; of?: number }) {
@@ -53,6 +54,16 @@ export function Facts({ items }: { items: [string, React.ReactNode][] }) {
           </div>
         ))}
     </dl>
+  );
+}
+
+/** A cost that is known to be too low, with the reason on request. */
+export function TooLow({ children }: { children: React.ReactNode }) {
+  return (
+    <details className="too-low">
+      <summary>{children}</summary>
+      <p>{WRONG_CHIP}</p>
+    </details>
   );
 }
 

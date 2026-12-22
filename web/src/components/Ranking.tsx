@@ -7,6 +7,7 @@ import {
   rowTags, sceneNotes, scoreParts, severalJudges,
 } from "../plain.ts";
 import { Link, runLink } from "../nav";
+import { costTooLow, energyTooLow, useWrongRuns, WRONG_CHIP } from "../power.ts";
 import { Frame } from "./Frame";
 import { CopyButton, Facts, Parts } from "./Parts";
 
@@ -59,6 +60,7 @@ interface RowProps {
 function Row({ row, ranked, withoutVotes, hardwareRate, cutoff }: RowProps) {
   const [open, setOpen] = useState(false);
   const id = useId();
+  const tooLow = costTooLow(row, useWrongRuns());
   const name = row.is_reality ? "Real camera footage" : modelName(row);
   const scenes = SCENES.map((s) => row.scene_scores?.find((x) => x.id === s.id)).filter((s) => s !== undefined);
   const score = withoutVotes ? row.score_automation ?? row.score : row.score;
@@ -111,7 +113,7 @@ function Row({ row, ranked, withoutVotes, hardwareRate, cutoff }: RowProps) {
           {row.is_reality ? "" : <Measure value={plainTime(row.avg_wall_s)} note={coverage(row.wall_coverage)} />}
         </div>
         <div className="row-num">
-          {row.is_reality ? "" : <Measure value={row.has_cost ? plainCost(row.avg_cost_usd) : plainCost()} note={costKind(row.cost_basis)} />}
+          {row.is_reality ? "" : <Measure value={row.has_cost ? plainCost(row.avg_cost_usd) : plainCost()} note={costKind(row.cost_basis, tooLow)} />}
         </div>
         <button type="button" className="round" aria-expanded={open} aria-controls={id} onClick={() => setOpen((o) => !o)}>
           <span className="sr">
@@ -158,6 +160,9 @@ function Tags({ row }: { row: LeaderboardRow }) {
 
 export function Details({ row: r, withoutVotes, hardwareRate, cutoff, score }: Omit<RowProps, "ranked"> & { score: number }) {
   const v2 = isSuite2Scoring(r.scoring_version);
+  const wrong = useWrongRuns();
+  const low = costTooLow(r, wrong);
+  const lowEnergy = energyTooLow(r, wrong);
   const parts = scoreParts(
     withoutVotes ? { ...r, score_craft: r.score_craft_cold ?? r.score_craft, score_turing: 0 } : r,
     r.scoring_version,
@@ -196,12 +201,13 @@ export function Details({ row: r, withoutVotes, hardwareRate, cutoff, score }: O
             ["Scenes timed", r.wall_coverage],
             ["Cost per scene", plainCost(r.has_cost ? r.avg_cost_usd : 0)],
             ["Cost of all scenes", r.total_cost_usd ? plainCost(r.total_cost_usd) : ""],
-            ["Kind of cost", costKind(r.cost_basis)],
+            ["Kind of cost", costKind(r.cost_basis, low)],
+            ["Why it is too low", (low || lowEnergy) && WRONG_CHIP],
             ["Scenes with a cost", r.cost_coverage],
             [`With hardware at $${hardwareRate.toFixed(2)} an hour`, withHardware > 0 ? `${plainCost(withHardware)} per scene, an estimate` : ""],
-            ["Energy per scene", r.has_energy ? formatWh(r.avg_energy_wh) : "Not measured"],
-            ["Energy of all scenes", r.has_energy && r.total_energy_wh ? formatWh(r.total_energy_wh) : ""],
-            ["Mean power", r.has_energy && r.avg_watts ? `${Math.round(r.avg_watts)} W` : ""],
+            ["Energy per scene", r.has_energy ? `${formatWh(r.avg_energy_wh)}${lowEnergy ? ", too low" : ""}` : "Not measured"],
+            ["Energy of all scenes", r.has_energy && r.total_energy_wh ? `${formatWh(r.total_energy_wh)}${lowEnergy ? ", too low" : ""}` : ""],
+            ["Mean power", r.has_energy && r.avg_watts ? `${Math.round(r.avg_watts)} W${lowEnergy ? ", of the wrong chip" : ""}` : ""],
             ["Extra attempts", (r.retry_runs_count ?? 0) > 0 ? `${r.retry_runs_count}, ${plainCost(r.total_attempted_cost_usd)} for all attempts` : ""],
             ["Attempts that passed", r.attempts ? `${r.attempts_passed ?? 0} of ${r.attempts}` : ""],
             ["Not explained yet", r.unclassified_failures ? `${countText(r.unclassified_failures, "failed attempt")}. Nobody has decided yet why.` : ""],
@@ -267,8 +273,14 @@ export function Details({ row: r, withoutVotes, hardwareRate, cutoff, score }: O
                   <td>{points(s.score_speed)}</td>
                   <td>{points(s.score_efficiency)}</td>
                   <td>{plainTime(s.wall_s).replace("Not measured", "–")}</td>
-                  <td>{plainCost(s.cost_effective_usd ?? s.cost_usd).replace("Not measured", "–")}</td>
-                  <td>{formatWh(s.energy_wh).replace("—", "–")}</td>
+                  <td>
+                    {plainCost(s.cost_effective_usd ?? s.cost_usd).replace("Not measured", "–")}
+                    {costTooLow({ scene_scores: [s] }, wrong) && <small>too low</small>}
+                  </td>
+                  <td>
+                    {formatWh(s.energy_wh).replace("—", "–")}
+                    {energyTooLow({ scene_scores: [s] }, wrong) && <small>too low</small>}
+                  </td>
                   <td>{s.avg_fps ? `${Math.round(s.avg_fps)} fps` : "–"}</td>
                 </tr>
               ))}
