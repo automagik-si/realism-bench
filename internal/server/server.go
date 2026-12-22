@@ -1149,6 +1149,8 @@ type SceneScore struct {
 	RunID                string `json:"run_id,omitempty"`
 	ScreenshotURL        string `json:"screenshot_url,omitempty"`
 	FailureReason        string `json:"failure_reason,omitempty"`
+
+	Corrections []CorrectionNote `json:"corrections,omitempty"` // v2.3 only
 }
 
 // sceneScoreV10 mirrors the frozen Suite 1.0 JSON wire schema byte-for-byte.
@@ -1243,6 +1245,8 @@ type sceneScoreV22 struct {
 	RunID                string   `json:"run_id,omitempty"`
 	ScreenshotURL        string   `json:"screenshot_url,omitempty"`
 	FailureReason        string   `json:"failure_reason,omitempty"`
+
+	Corrections []CorrectionNote `json:"corrections,omitempty"` // v2.3 only
 }
 
 func (s SceneScore) MarshalJSON() ([]byte, error) {
@@ -1368,6 +1372,7 @@ func (s SceneScore) MarshalJSON() ([]byte, error) {
 		JudgePanel:           s.JudgePanel,
 		JudgeStatus:          s.JudgeStatus,
 		MixedModels:          s.MixedModels,
+		Corrections:          s.Corrections,
 		Runs:                 s.Runs,
 		RunID:                s.RunID,
 		ScreenshotURL:        s.ScreenshotURL,
@@ -2236,11 +2241,12 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rawAllRuns, notes, err := s.scoredRuns(r, scoring, taskFilter)
+	scored, err := s.scoredRuns(r, scoring, taskFilter)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error()) // names no path, see scoredRuns
 		return
 	}
+	rawAllRuns := scored.runs
 	visibleAllRuns := s.filterVisibleRuns(rawAllRuns)
 	taskTiers := map[string]string{}
 	if tList, err := tasks.List(); err == nil {
@@ -2532,15 +2538,18 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 		if taskFilter == "" {
 			return rawAllRuns
 		}
+		if scoring == scoringVersionV23 {
+			return scored.all
+		}
 		if !loadedFullStoreForSharedEnergy {
 			loadedFullStoreForSharedEnergy = true
-			if list, _, lerr := s.scoredRuns(r, scoring, ""); lerr == nil {
+			if list, lerr := s.opts.Store.List(""); lerr == nil {
 				allStoreRunsForSharedEnergy = list
 			}
 		}
 		return allStoreRunsForSharedEnergy
 	}
-	suiteBatchCache := s.scoredSuiteBatches(scoring, rawAllRuns)
+	suiteBatchCache := scored.batches
 	suiteEnergyCache := map[string]v22SuiteEnergyResolution{}
 	resolveSuiteEnergyForCfg := func(cfgKey, sid string) v22SuiteEnergyResolution {
 		sid = strings.TrimSpace(sid)
@@ -3282,7 +3291,7 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 			r.ScoringVersion = scoringVersionV22 // relabelled with the requested version at the end
 			if scoring == scoringVersionV23 {
 				r.JudgePanel = currentSeason.Panel.ID
-				r.AttemptTally = notes.attempts[agg.key]
+				r.AttemptTally = scored.attempts[agg.key]
 			}
 			r.verifiedLocal = v2AllSelectedVerifiedLocal
 			r.HardwareGPU = selectedHardwareGPU
@@ -3577,6 +3586,9 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 					r.MixedModels = r.MixedModels || res.Mixed
 					judgingPartial = judgingPartial || res.Judging.status == "partial"
 					judgingError = judgingError || res.Judging.status == "error"
+					if pinVisible && sa.bestRun != nil {
+						ss.Corrections = scored.corrections.notes(sa.bestRun.Meta)
+					}
 
 					var missReasons []string
 					if res.MissingStartedAt {
@@ -4521,9 +4533,6 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 		if scoring == scoringVersionV23 {
 			respBody["season"] = currentSeason.ID
 			respBody["judge_panel"] = currentSeason.Panel.ID
-			if len(notes.unmatched) > 0 && taskFilter == "" {
-				respBody["corrections_unmatched"] = notes.unmatched
-			}
 		}
 		respBody["provisional"] = boardProvisional
 		if boardProvisionalReason != "" {
@@ -4541,6 +4550,9 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 			respBody["real_control_votes"] = v22Ledger.realControlTotal
 			respBody["real_control_rate"] = roundPct(p)
 		}
+	}
+	if len(scored.corrections.unmatched) > 0 {
+		respBody["corrections_unmatched"] = scored.corrections.unmatched
 	}
 	writeJSON(w, http.StatusOK, respBody)
 }
@@ -4610,6 +4622,19 @@ func (s *Server) handleRunDetail(w http.ResponseWriter, r *http.Request) {
 	// Votes reference the stored ID; the public ID is only projected into the response.
 	pub := publicBundle(&b)
 	isV2Run := effectiveSuiteVersion(b.Meta.SuiteVersion) == tasks.SuiteVersionV2
+	out := map[string]any{"meta": pub.Meta, "eval": pub.Eval}
+	var scored scoredStore
+	stored := b.Meta
+	if scoring == scoringVersionV23 {
+		if scored, err = s.scoredRuns(r, scoring, ""); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		scored.corrections.correct(&b)
+		if len(scored.corrections.unmatched) > 0 {
+			out["corrections_unmatched"] = scored.corrections.unmatched
+		}
+	}
 	if isV2Run {
 		// Suite 2.0 (RFC v2.2): share the EXACT same run-specific deduplicated Reality ledger,
 		// error handling, and cutoff snapshot as handleLeaderboard so detail == selected leaderboard scene.
@@ -4623,16 +4648,6 @@ func (s *Server) handleRunDetail(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusInternalServerError, "could not read the reality vote ledger")
 			return
 		}
-		storedEnergy := b.Meta.Energy
-		var applied []correction
-		if scoring == scoringVersionV23 {
-			corrections, err := loadCorrections(r, s.opts.Store)
-			if err != nil {
-				writeErr(w, http.StatusInternalServerError, err.Error())
-				return
-			}
-			applied = correctRun(&b, corrections)
-		}
 		ledger := buildV22RealityLedger([]runstore.RunBundle{b}, rvs, voteCutoff)
 		res := scoreScene(scoring, &b, ledger.forRun(b.Meta.ID))
 		if b.Meta.Energy != nil && res.Cost.Basis == "electricity" {
@@ -4642,8 +4657,11 @@ func (s *Server) handleRunDetail(w http.ResponseWriter, r *http.Request) {
 					applyUnreconciledSharedEnergyV22(&res)
 				}
 			} else {
-				list, _, _ := s.scoredRuns(r, scoring, "")
-				sres := resolveSuiteEnergyV22(s.opts.Store, s.scoredSuiteBatches(scoring, list), v22ConfigKey(b.Meta), sid, list)
+				list := scored.all
+				if scoring != scoringVersionV23 {
+					list, _ = s.opts.Store.List("")
+				}
+				sres := resolveSuiteEnergyV22(s.opts.Store, scored.batches, v22ConfigKey(b.Meta), sid, list)
 				if sres.NeedsRecon && !sres.Reconciled {
 					applyUnreconciledSharedEnergyV22(&res)
 				}
@@ -4784,24 +4802,15 @@ func (s *Server) handleRunDetail(w http.ResponseWriter, r *http.Request) {
 		if jValid, _, _ := validateStoredJudgeForV22(&b); jValid {
 			pubJudge = pub.Judge
 		}
-		out := map[string]any{
-			"meta":  pub.Meta,
-			"eval":  pub.Eval,
-			"judge": pubJudge,
-			"score": scoreOut,
-		}
+		out["judge"], out["score"] = pubJudge, scoreOut
 		if scoring == scoringVersionV23 {
 			verdict := currentSeason.Panel.judge(&b)
 			scoreOut["judge_panel"] = verdict.panel
 			out["judges"] = verdict.reports
-			scoreOut["energy_status"] = energyStatus(storedEnergy, b.Meta.Energy)
+			scoreOut["energy_status"] = scored.corrections.energyStatus(stored, b.Meta)
 			scoreOut["usage"] = publicBundle(&b).Meta.Usage
 			scoreOut["mixed_models"] = res.Mixed
-			records := make([]map[string]string, len(applied))
-			for i, c := range applied {
-				records[i] = map[string]string{"date": c.Date, "source": c.Source, "reason": c.Reason}
-			}
-			scoreOut["corrections"] = records
+			scoreOut["corrections"] = scored.corrections.notes(b.Meta)
 		}
 		writeJSON(w, http.StatusOK, out)
 		return
@@ -4889,27 +4898,24 @@ func (s *Server) handleRunDetail(w http.ResponseWriter, r *http.Request) {
 		jr.OverallMissing = false
 		legacyJudge = &jr
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"meta":  pub.Meta,
-		"eval":  pub.Eval,
-		"judge": legacyJudge,
-		"score": map[string]any{
-			"total":            row.Score,
-			"human":            row.ScoreHuman,
-			"craft":            row.ScoreCraft,
-			"turing":           row.ScoreTuring,
-			"gate":             row.ScoreGate,
-			"perf":             row.ScorePerf,
-			"speed":            row.ScoreSpeed,
-			"orch":             row.ScoreOrch,
-			"avg_realism_tier": row.AvgRealismTier,
-			"tier_votes":       row.TierVotes,
-			"fooling_rate":     row.FoolingRate,
-			"fooling_ci_low":   row.FoolingCILow,
-			"fooling_ci_high":  row.FoolingCIHigh,
-			"reality_votes":    row.RealityVotes,
-		},
-	})
+	out["judge"] = legacyJudge
+	out["score"] = map[string]any{
+		"total":            row.Score,
+		"human":            row.ScoreHuman,
+		"craft":            row.ScoreCraft,
+		"turing":           row.ScoreTuring,
+		"gate":             row.ScoreGate,
+		"perf":             row.ScorePerf,
+		"speed":            row.ScoreSpeed,
+		"orch":             row.ScoreOrch,
+		"avg_realism_tier": row.AvgRealismTier,
+		"tier_votes":       row.TierVotes,
+		"fooling_rate":     row.FoolingRate,
+		"fooling_ci_low":   row.FoolingCILow,
+		"fooling_ci_high":  row.FoolingCIHigh,
+		"reality_votes":    row.RealityVotes,
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 // computeRealismScore computes the headline 0–10,000 Realism-Bench score from the 3 axes:

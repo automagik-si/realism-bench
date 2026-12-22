@@ -198,6 +198,20 @@ func TestListCompareReadsBothVersions(t *testing.T) {
 	if v22.ScoringVersion != "v2.2" || v23.ScoringVersion != "v2.3" || len(v22.Rows) != 1 || len(v23.Rows) != 1 || v22.Rows[0].Score <= v23.Rows[0].Score {
 		t.Fatalf("boards: %+v", both)
 	}
+	record := `{"run_id":"r-wet-lot/gone","date":"2026-01-02","source":"s","reason":"r","energy":"not_measured"}`
+	if err := os.WriteFile(filepath.Join(st.Root, "corrections.jsonl"), []byte(record), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"--compare"}, {"--compare", "--json"}, {"--compare", "--task", "last-call"}} {
+		var out string
+		warned := captureOf(t, &os.Stderr, func() error {
+			out = stdoutOf(t, func() error { return cmdList(args) })
+			return nil
+		})
+		if !strings.Contains(warned, "warning") || !strings.Contains(warned, "r-wet-lot/gone") || strings.Contains(out, "warning") {
+			t.Errorf("%v: stderr %q, stdout %q", args, warned, out)
+		}
+	}
 }
 
 func TestSubmitFailureSendsNoEvidence(t *testing.T) {

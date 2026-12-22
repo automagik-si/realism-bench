@@ -104,7 +104,8 @@ A stored reading counts only if its `source` shows that it can be the inference 
 
 | Stored `energy.source` | v2.3 |
 | --- | --- |
-| `power-cmd`, `manual` | Measured: the operator named the meter |
+| `power-cmd` | Measured: the operator named the meter |
+| `manual` | Estimated: somebody typed in a wattage and nothing was read |
 | `nvidia-smi`, and the recipe names the hardware | Measured |
 | `nvidia-smi`, no hardware named | Not measured |
 | `hwmon`, `rapl` | Not measured |
@@ -112,7 +113,9 @@ A stored reading counts only if its `source` shows that it can be the inference 
 
 This applies the rules of [`rfc-energy-sensor-ownership.md`](rfc-energy-sensor-ownership.md) to stored readings: `hwmon` and `rapl` measure a CPU package or integrated GPU and are no longer read for new runs, and unnamed hardware is unmeasured.
 
-"Not measured" removes the energy, power and electricity cost of the run, and the energy total of its suite when that came from such a source. Cost Efficiency is then 0 under section 3.5 of v2.2, with `cost_basis = "missing"`. The `score` block says `energy_status`: `measured`, `not_measured` or `none`. A cost that did not come from electricity is kept. A `hybrid` cost becomes `partial`, because part of it rests on the rejected reading.
+Only a measured reading earns points. An estimate is treated like "not measured", which removes the energy, power and electricity cost of the run. Cost Efficiency is then 0 under section 3.5 of v2.2, with `cost_basis = "missing"`. The `score` block says `energy_status`: `measured`, `estimated`, `not_measured` or `none`. A cost that did not come from electricity is kept. A `hybrid` cost becomes `partial`, because part of it rests on the rejected reading.
+
+The energy total of a suite follows the same rule. It counts only if its source passes for every run of the suite and none of their readings was withdrawn. All runs of the suite in the store are asked, whatever the request filters.
 
 **All 123 wrong published readings are recognised by this rule,** including the 11 whose run names no hardware, because every one has `source = "hwmon"`. The 15 `power-cmd` readings are kept. No correction list is needed for energy, but a correction record can withdraw a single reading if one is found later.
 
@@ -120,19 +123,20 @@ Known limit: an `nvidia-smi` reading made before the sensor rules, on a client w
 
 ## 5. Corrections
 
-`<store>/corrections.jsonl`, one JSON object per line, appended and never rewritten:
+`<store>/corrections.jsonl`, one JSON object per line:
 
 ```json
 {"run_id": "r-wet-lot/20260101-000000_codex_example", "date": "2026-12-22", "source": "session log recount", "reason": "subagent sessions were not counted",
  "usage": {"input_tokens": 1, "cached_input_tokens": 2, "output_tokens": 3, "total_tokens": 6, "cost_usd": 0.01, "cost_source": "pricing_table"}}
 ```
 
-- `run_id`, `date`, `source` and `reason` are required, and at least one correction: `usage` (replaces the stored block, but keeps the stored `models_served` when it has none itself), `energy: "not_measured"`, or `failure` (section 6).
-- `run_id` is the stored or the public ID. If two records correct the same thing, the later line wins.
-- An invalid line is an error for v2.3, not a skipped line: a silently missing correction would look like a correct score.
-- `meta` in API responses keeps the original values. The v2.3 `score` block uses the corrected ones and lists the records applied, with source and date.
+- `run_id`, `date`, `source` and `reason` are required, and at least one correction: `usage` (replaces the whole stored block, cost included, but keeps the stored `models_served` when it has none itself), `energy: "not_measured"`, or `failure` (section 6).
+- `run_id` is the stored or the public ID.
+- **One record per field of a run.** Two records that correct the same field of the same run are an error that names both lines, also when they use different IDs. To change a correction, edit its line; git or a copy of the file keeps the history.
+- **An invalid file is an error on every v2.3 answer,** with status 500 and the line number: a silently missing correction would look like a correct score. Unknown and repeated keys are invalid at every level, and so are blank texts. A positive `cost_usd` and its `cost_source` need each other, and `cost_source` and `cost_coverage` must be values that v2.2 knows.
+- `meta` in API responses keeps the original values. The v2.3 `score` block uses the corrected ones and lists the records applied in file order, with date, source, reason and the `fields` they changed. A corrected scene on the leaderboard has the same list.
 - A corrected `usage` block keeps the run local if it was local before, so a token correction cannot remove a measured electricity cost.
-- The leaderboard lists records whose run is not in the store as `corrections_unmatched`, so a mistyped ID is visible.
+- A record that fits no Suite 2.0 run of the store, or gives a `failure` for a run that passed, is listed as `corrections_unmatched` on every v2.3 leaderboard and run page, whatever the filter, so a mistyped ID is visible. It is not an error, because a run can be removed later. The texts and IDs in the file are public.
 - `effective_tok_per_s` is not recomputed. It carries no points.
 
 ## 6. Failed runs
