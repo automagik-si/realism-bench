@@ -103,6 +103,12 @@ jobs:
           scripts/ci-apt.sh /var/tmp/ci-apt/render $RENDER_PACKAGES
           google-chrome --version
           ffmpeg -version | head -1
+      # Without ffmpeg the web copy test skips itself.
+      - name: Provide ffmpeg
+        if: matrix.shard == 'internal/server'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends ffmpeg
       # The runner tests, and the internal/cli tests in the "rest" shard, start real bubblewrap sandboxes.
       # The runner image has the package already, so there is nothing to cache.
       - name: Provide bubblewrap

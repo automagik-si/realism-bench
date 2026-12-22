@@ -6166,17 +6166,26 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	runID := strings.TrimSuffix(rest, "/file")
+	kind := strings.TrimSpace(r.URL.Query().Get("kind"))
 	dir, err := s.opts.Store.RunDir(runID)
+	if err != nil && kind == "web" {
+		// A backfill only knows the public run IDs that the API lists.
+		if b, lerr := s.loadRun(runID); lerr == nil {
+			dir, err = b.Dir, nil
+		}
+	}
 	if err != nil {
 		code, msg := publicLoadError(r, err)
 		writeErr(w, code, msg)
 		return
 	}
 
-	kind := strings.TrimSpace(r.URL.Query().Get("kind"))
 	name := filepath.Base(strings.TrimSpace(r.URL.Query().Get("name")))
 	var target string
 	switch kind {
+	case "web":
+		s.saveWebCopy(w, r, dir)
+		return
 	case "video":
 		target = filepath.Join(dir, "showcase.mp4")
 	case "screenshots", "offrail", "segments":
@@ -6190,7 +6199,7 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 		}
 		target = filepath.Join(dir, kind, name)
 	default:
-		writeErr(w, http.StatusBadRequest, "kind must be video, screenshots, offrail, or segments")
+		writeErr(w, http.StatusBadRequest, "kind must be video, web, screenshots, offrail, or segments")
 		return
 	}
 
@@ -6228,6 +6237,16 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		offset = parsed
+	}
+
+	if kind == "video" {
+		// Any write to the master makes a stored web copy stale. It is removed again after the
+		// write, for a copy that was uploaded in between.
+		if err := s.removeWebCopy(dir); err != nil {
+			writeErr(w, http.StatusInternalServerError, "failed to remove the old web copy")
+			return
+		}
+		defer func() { _ = s.removeWebCopy(dir) }()
 	}
 
 	flags := os.O_CREATE | os.O_WRONLY
@@ -6359,8 +6378,8 @@ func hasEncodedMediaSeparator(escaped string) bool {
 }
 
 // isAllowedPublicMediaAsset reports whether assetRel, relative to a run directory, names a
-// public media asset: a top-level video (showcase.mp4), a screenshots/ or offrail/ image, or a
-// segments/ video. Everything else, including the stored run records, is refused.
+// public media asset: a top-level video (showcase.mp4), a screenshots/ or offrail/ image, a
+// segments/ video or the web copy. Everything else, including the stored run records, is refused.
 func isAllowedPublicMediaAsset(assetRel string) bool {
 	if assetRel == "" || strings.Contains(assetRel, "\\") || strings.Contains(assetRel, "..") {
 		return false
@@ -6380,6 +6399,9 @@ func isAllowedPublicMediaAsset(assetRel string) bool {
 		}
 		return false
 	}
+	if assetRel == runstore.WebCopyFile {
+		return true
+	}
 	switch len(segs) {
 	case 1:
 		return hasExt(segs[0], ".mp4", ".webm")
@@ -6397,7 +6419,8 @@ func isAllowedPublicMediaAsset(assetRel string) bool {
 // isAllowedVideoAsset reports whether assetRel, relative to a run or real-take directory,
 // names an allowlisted video file: a top-level .mp4/.webm (e.g. showcase.mp4 or take.mp4) or a
 // segments/<name>.mp4/.webm. Paths with "..", backslashes, leading/trailing slashes, empty
-// segments, or dot-prefixed segments are refused.
+// segments, or dot-prefixed segments are refused. So is the web copy: this list feeds the rating
+// pages, which must show every clip from its master.
 func isAllowedVideoAsset(assetRel string) bool {
 	if !isAllowedPublicMediaAsset(assetRel) {
 		return false
