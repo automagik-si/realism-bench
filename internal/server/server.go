@@ -5588,6 +5588,10 @@ func (s *Server) handleArenaVote(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// submitMemory is how much of a submission is held in memory. Files beyond it go to the
+// temporary folder.
+var submitMemory int64 = 512 << 20
+
 func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeErr(w, http.StatusMethodNotAllowed, "POST required")
@@ -5604,7 +5608,11 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if err := r.ParseMultipartForm(512 << 20); err != nil {
+	if err := r.ParseMultipartForm(submitMemory); err != nil {
+		if pathErr := (*os.PathError)(nil); errors.As(err, &pathErr) {
+			writeStoreErr(w, r, "failed to store submission", err)
+			return
+		}
 		writeErr(w, http.StatusBadRequest, "invalid multipart form: "+err.Error())
 		return
 	}
