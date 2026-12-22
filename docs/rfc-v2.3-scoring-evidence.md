@@ -1,6 +1,6 @@
 # RFC v2.3: Better Evidence for Suite 2.0 Scoring
 
-- **Status:** Proposed. v2.2 stays the default until the owner approves the switch. Open: the panel's final values and season rules (sections 3.3 and 3.4), and whether a published failure pins its scene (section 6).
+- **Status:** Design approved. v2.2 stays the default until the owner approves the switch. Still to be set, both as data: the judge corrections (section 3.3) and the opening time of Season 1 (section 3.4).
 - **Scope:** Suite 2.0 only. Suite 1.0 and v2.2 results do not change.
 - **Base:** [`rfc-v2.2-outcome-first-scoring.md`](rfc-v2.2-outcome-first-scoring.md). Everything not mentioned here works as in v2.2.
 
@@ -46,8 +46,8 @@ There is one report per judge model. A new report from the same judge replaces t
 | Client | Server | Result |
 | --- | --- | --- |
 | Old | New | Sends `judge` as before; stored as `judge.json` |
-| New | New | Also sends `judges`; `PATCH /api/v1/submissions/<id>/judges` adds one report |
-| New | Old | The extra field is ignored; the `PATCH` is refused |
+| New | New | After the upload, sends each panel report with `PATCH /api/v1/submissions/<id>/judges` |
+| New | Old | The run is published as before; the `PATCH` is refused and the client says so |
 
 `realism-bench judge <run> --report <file> --model <judge> [--blind]` adds a verdict made outside the CLI. `--blind` is the operator's statement. The CLI's own judge launch is not blind, because the run directory names the model.
 
@@ -66,17 +66,15 @@ Reports that do not count are still returned, each with its reason.
 
 ### 3.3 The panel
 
-The panel is a data file, not code. It has an `id` and a list of seats:
+The panel is data, not code. It is part of the season record (section 3.4) and has an `id` and a list of seats, one per provider, with equal votes:
 
-```json
-{"id": "2026-12-draft", "seats": [
-  {"judge": "gemini-4-neon", "family": "google", "correction": 0},
-  {"judge": "gpt-6.3-astra", "family": "openai", "correction": 0},
-  {"judge": "claude-opus-5-6", "family": "anthropic", "correction": 0}
-]}
-```
+| Seat | Family | Effort used | Correction |
+| --- | --- | --- | --- |
+| `gemini-4-neon` | Google | medium | 0 until measured |
+| `gpt-6.3-astra` | OpenAI | not fixed yet | 0 until measured |
+| `claude-opus-5-6` | Anthropic | medium | 0 until measured |
 
-The **expected judges** of a run are the seats whose family did not produce it. The run's judge score is the mean of `raw score + correction` over the expected judges, clamped to 0-100. Visual Craft uses it divided by 100. A Google, OpenAI or Anthropic model is therefore judged by the other two seats, and any other model by all three. A panel with two seats, or other corrections, needs only a change to the data. The leaderboard reports the panel's `id`.
+The **expected judges** of a run are the seats whose family did not produce it. The run's judge score is the mean of `raw score + correction` over the expected judges, clamped to 0-100. Visual Craft uses it divided by 100. A Google, OpenAI or Anthropic model is therefore judged by the other two seats, and any other model by all three. A panel with two seats, or other corrections, needs only a change to the data. Every leaderboard and every score names the panel's `id`.
 
 **Why corrections.** Judges use the scale differently. On the same 20 runs, Claude Opus 5.6 at medium effort scored 4.4 points below the mean of the other two (95% interval 3.1 to 5.7), with almost the same slope (0.98) and nearly the same order (rank correlation 0.95 and 0.93). Because each model skips its own family's judge, a plain mean would favour the family whose judge is strictest. One constant per seat removes that.
 
@@ -86,13 +84,17 @@ The **expected judges** of a run are the seats whose family did not produce it. 
 
 All rows judged by the same panel are comparable, so different judges on different rows no longer make the whole board provisional.
 
-### 3.4 Seasons (proposed, not decided)
+### 3.4 Seasons
 
-Frontier models change quickly, and a score should not move because a judge was replaced. The proposal:
+Frontier models change quickly, and a score should not move because a judge was replaced. So the panel is locked for a season. The season is one data record:
 
-- A panel, with its seats and corrections, is locked for a season.
-- Changing it starts a new season with a new `id`. Every published run is rescored by the new panel, and the corrections are measured again on the reference runs.
-- Scores from different seasons are not compared.
+```json
+{"id": "season-1", "opens_at": null, "panel": {"id": "panel-1", "seats": []}}
+```
+
+- `opens_at` is the opening time. It is unset for now; the owner sets it at the switch. It matters only for failed runs (section 6).
+- Changing a seat or a correction means a new panel `id`, and every run is rescored by the new panel. The old season's board stays archived and is not compared with the new one.
+- A new judge must first pass an **entry test**: it scores the reference runs, and its order, slope and spread are compared with the seated judges before it gets a seat and a correction.
 
 ## 4. Energy
 
@@ -138,22 +140,34 @@ A failure is published as a record: `failure` in the run metadata, with a `categ
 | `model_failure` | The scene broke a rule or did not work | Yes |
 | `leftover_files` | The check failed only on scratch files the agent left behind | Yes |
 | `infrastructure` | The attempt never reached a model | No |
+| `unclassified` | Nobody has decided yet | Yes, and the row stays provisional |
 
-- **`infrastructure` has one test for every model:** a non-zero exit, and no tokens from any model in the attempt's session logs. Missing tokens in `meta.json` are not proof, because some harnesses do not report them there.
-- The operator chooses the category: `realism-bench submit <run> --failure <category> [--failure-reason <text>]`. The reason defaults to the evaluator's. A run that was never evaluated needs one.
+- **`infrastructure` has one test for every model, and it needs positive evidence:** a non-zero exit, and either a session log that shows no tokens from any model, or no session log and an exit within a few seconds. Missing tokens in `meta.json` are not proof, because some harnesses do not report them there. Anything else stays `unclassified` until a person decides.
+- The operator gives the category: `realism-bench submit <run> --failure <category> [--failure-reason <text>]`. The reason defaults to the evaluator's. A run that was never evaluated needs one.
 - The client sends no media. The server refuses media, judge reports and a passing evaluation on a failure record, and keeps only a path-free summary of the evaluation.
 - Failure records appear only in the v2.3 leaderboard, in `GET /api/v1/runs?failures=1` and on their own run page. Every other endpoint, including video, voting, arenas and blind clips, does not see them.
 - A row shows `attempts_passed` and `attempts` over all runs of that exact setup, plus `infrastructure_failures`.
-- Infrastructure failures never pin a scene.
+- **A failure must be submitted with its recipe,** so that its setup is the same as the row's. Without one it is shown, but it cannot pin a scene.
 
-**Open: does a published failure pin its scene?** v2.2 scores the earliest attempt of each exact setup and scene. Two options:
+### 6.1 Which failures pin a scene
 
-- **(a) It pins.** The scene scores 0 even if a retry passed. This follows the existing rule.
-- **(b) It does not pin.** It counts in `attempts` only, and the earliest passing attempt is scored. No score changes, but a setup can retry until it passes, with only the attempt count to show it.
+| Run started | A failure that reached a model |
+| --- | --- |
+| Before Season 1 opens | Is shown in passed/attempted. It never pins a scene and never changes a score |
+| From the opening on | Pins its scene if it is the first attempt of that exact setup. The scene scores 0, also for leftover scratch files |
 
-On the board of 2026-12-22, (a) would lower five rows by one scene each: two for leftover files, two for other model failures and one for an agent that stopped before evaluation. (b) would lower none. This part is not implemented until the owner decides.
+Infrastructure failures never pin. An unclassified failure from the opening on does not pin yet, but it keeps its row provisional until someone classifies it. While `opens_at` is unset, no failure pins.
 
-A local store can be classified without publishing or editing anything, through `failure` in a correction record. 
+**Which side of the opening a run is on.** `started_at` comes from the submitter, so the server prefers its own fact where one exists. It stamps `received_at` on every new submission:
+
+1. Received before the opening: the run belongs before it, whatever `started_at` says.
+2. Received after the opening: `started_at` decides. This is the submitter's claim, so a failure that claims an earlier start is shown with both times.
+
+**What this cannot do.** The rule is enforceable only for runs we make ourselves. Outside submitters can leave a failure out, and the server cannot know.
+
+On the board of 2026-12-22, pinning would have lowered five rows by one scene each. Those runs are all from before Season 1, so their scores stay as they are.
+
+A local store can be classified without publishing or editing anything, through `failure` in a correction record.
 
 ## 7. What really ran
 
@@ -172,7 +186,7 @@ A row with a mixed run is labelled `mixed_models`, has no rank and cannot win a 
 
 ## 8. Order of work
 
-1. This document, the judge panel, version selection and `list --compare`.
+1. This document, the season record with its judge panel, version selection and `list --compare`.
 2. Corrections and energy.
-3. Failure records, `models_served` and `sandbox`.
+3. Failure records, their pinning rule, `received_at`, `models_served` and `sandbox`.
 4. The website. It treats any version other than v2.2 as the old Suite 1.0 layout, so it must be updated before the default changes.

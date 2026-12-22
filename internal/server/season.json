@@ -1,0 +1,12 @@
+{
+  "id": "season-1",
+  "opens_at": null,
+  "panel": {
+    "id": "panel-1",
+    "seats": [
+      {"judge": "gemini-4-neon", "family": "google", "correction": 0},
+      {"judge": "gpt-6.3-astra", "family": "openai", "correction": 0},
+      {"judge": "claude-opus-5-6", "family": "anthropic", "correction": 0}
+    ]
+  }
+}

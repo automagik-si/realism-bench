@@ -936,6 +936,8 @@ type JudgeReport struct {
 	JudgedAt       time.Time        `json:"judged_at"`
 	Overall        float64          `json:"overall"` // 0..100
 	OverallMissing bool             `json:"-"`       // true iff decoded JSON omitted "overall" or set it to null
+	JudgeEffort    string           `json:"judge_effort,omitempty"`
+	Blind          bool             `json:"blind,omitempty"` // the judge was not told who made the run
 	Summary        string           `json:"summary"`
 	Strengths      []string         `json:"strengths,omitempty"`
 	Issues         []string         `json:"issues,omitempty"`
@@ -955,6 +957,8 @@ func (j JudgeReport) MarshalJSON() ([]byte, error) {
 		Strengths    []string         `json:"strengths,omitempty"`
 		Issues       []string         `json:"issues,omitempty"`
 		Criteria     []CriterionScore `json:"criteria"`
+		JudgeEffort  string           `json:"judge_effort,omitempty"`
+		Blind        bool             `json:"blind,omitempty"`
 	}
 	var overallPtr *float64
 	if !j.OverallMissing {
@@ -971,6 +975,8 @@ func (j JudgeReport) MarshalJSON() ([]byte, error) {
 		Strengths:    j.Strengths,
 		Issues:       j.Issues,
 		Criteria:     j.Criteria,
+		JudgeEffort:  j.JudgeEffort,
+		Blind:        j.Blind,
 	})
 }
 
@@ -1092,7 +1098,10 @@ type RunBundle struct {
 	Meta  RunMeta      `json:"meta"`
 	Eval  *EvalReport  `json:"eval,omitempty"`
 	Judge *JudgeReport `json:"judge,omitempty"`
-	Dir   string       `json:"-"`
+	// Judges are the panel reports of judges.json, scored by v2.3 only. They are not part of a
+	// bundle's JSON, so no v2.2 response changes.
+	Judges []JudgeReport `json:"-"`
+	Dir    string        `json:"-"`
 }
 
 type Store struct {
@@ -1541,6 +1550,11 @@ func (s *Store) SaveJudge(dir string, j JudgeReport) error {
 	return writeJSONAtomic(dir, "judge.json", j)
 }
 
+// SaveJudges replaces the run's panel reports.
+func (s *Store) SaveJudges(dir string, reports []JudgeReport) error {
+	return writeJSONAtomic(dir, "judges.json", reports)
+}
+
 func (s *Store) Load(runID string) (RunBundle, error) {
 	dir, err := s.RunDir(runID)
 	if err != nil {
@@ -1566,6 +1580,7 @@ func (s *Store) loadDir(dir string) (RunBundle, error) {
 	if err := readJSON(filepath.Join(dir, "judge.json"), &jr); err == nil {
 		b.Judge = &jr
 	}
+	_ = readJSON(filepath.Join(dir, "judges.json"), &b.Judges)
 	return b, nil
 }
 
