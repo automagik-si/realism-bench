@@ -1,8 +1,11 @@
 package server
 
 import (
+	"slices"
 	"testing"
 	"time"
+
+	"github.com/automagik-si/realism-bench/v2/internal/runstore"
 )
 
 // The keys that tell the rows of Suite 2.0 apart, in v2.2 and in v2.3.
@@ -16,6 +19,24 @@ func OpenSeasonAt(t *testing.T, at time.Time) {
 	t.Helper()
 	old := currentSeason
 	currentSeason.OpensAt = &at
+	t.Cleanup(func() { currentSeason = old })
+}
+
+// MixedModels is the rule for runs that another model served.
+func MixedModels(meta runstore.RunMeta) bool { return mixedModels(meta) }
+
+// RunFamilies are the vendors whose judges do not judge the run.
+func RunFamilies(meta runstore.RunMeta) map[string]bool { return runFamilies(meta) }
+
+// DropJudgeCorrections sets the judge corrections of the current season to 0 for one test, so that
+// its expectations do not follow the shipped numbers.
+func DropJudgeCorrections(t *testing.T) {
+	t.Helper()
+	old := currentSeason
+	currentSeason.Panel.Seats = slices.Clone(old.Panel.Seats)
+	for i := range currentSeason.Panel.Seats {
+		currentSeason.Panel.Seats[i].Correction = 0
+	}
 	t.Cleanup(func() { currentSeason = old })
 }
 

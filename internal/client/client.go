@@ -147,13 +147,7 @@ func Submit(cloudURL, token string, bundle runstore.RunBundle) (SubmitResult, er
 // of the recipe model exactly as for a direct submission. A recipe without a model keeps the
 // run's model and still carries the route.
 func wireMeta(meta runstore.RunMeta) runstore.RunMeta {
-	if strings.TrimSpace(meta.ProducingRoute) == "" {
-		if len(meta.ModelAliases) == 1 && strings.TrimSpace(meta.ModelAliases[0]) != "" {
-			meta.ProducingRoute = meta.ModelAliases[0]
-		} else if len(meta.ModelAliases) == 0 && strings.TrimSpace(meta.Model) != "" {
-			meta.ProducingRoute = meta.Model
-		}
-	}
+	meta.ProducingRoute = meta.Route()
 	m := runstore.SanitizeMetaForPublic(meta)
 	m.ModelAliases = nil
 	if m.ProducingRoute != "" && m.Recipe != nil && strings.TrimSpace(m.Recipe.Model) != "" {

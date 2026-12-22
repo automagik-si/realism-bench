@@ -799,6 +799,9 @@ func TestExecuteQwenRemoteVLLMPrefixConsistencyAndLocalOverride(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Execute(remote): %v", err)
 	}
+	if bundle.Meta.Sandbox != "none" {
+		t.Errorf("meta.json says sandbox %q for a run without one", bundle.Meta.Sandbox)
+	}
 	if bundle.Meta.IsLocal {
 		t.Fatalf("expected stored meta.IsLocal=false for remote vllm/remote-model, got true")
 	}

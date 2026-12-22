@@ -82,6 +82,20 @@ func warnUsage(format string, args ...any) {
 	fmt.Fprintf(os.Stderr, "WARN: usage telemetry: "+format+"\n", args...)
 }
 
+// addServed counts tokens under the model name exactly as the log gives it.
+func addServed(u *runstore.UsageInfo, model string, tokens int64) {
+	if tokens <= 0 {
+		return
+	}
+	if strings.TrimSpace(model) == "" {
+		model = runstore.UnknownModel
+	}
+	if u.ModelsServed == nil {
+		u.ModelsServed = map[string]int64{}
+	}
+	u.ModelsServed[model] += tokens
+}
+
 func warnUnpriced(models map[string]bool) {
 	names := make([]string, 0, len(models))
 	for m := range models {
@@ -258,6 +272,7 @@ func (a codexTokenCounts) minus(b codexTokenCounts) codexTokenCounts {
 func (a codexTokenCounts) size() int64 { return a.Input + a.Output }
 
 type codexTokenEvent struct {
+	served  string // the model the log names, or ""
 	ts      time.Time
 	model   string
 	total   codexTokenCounts
@@ -275,6 +290,7 @@ func readCodexTokenEvents(fp, fallbackModel string) []codexTokenEvent {
 	defer f.Close()
 	var events []codexTokenEvent
 	model := fallbackModel
+	served := ""
 	turnStarted := false
 	sc := newJSONLScanner(f, fp)
 	for sc.Scan() {
@@ -296,12 +312,14 @@ func readCodexTokenEvents(fp, fallbackModel string) []codexTokenEvent {
 		switch {
 		case rec.Type == "turn_context" && rec.Payload.Model != "":
 			model = rec.Payload.Model
+			served = rec.Payload.Model
 		case rec.Type == "event_msg" && rec.Payload.Type == "task_started":
 			turnStarted = true
 		case rec.Type == "event_msg" && rec.Payload.Type == "token_count" && rec.Payload.Info != nil && rec.Payload.Info.Total != nil:
 			events = append(events, codexTokenEvent{
 				ts: rec.Timestamp, model: model, preTurn: !turnStarted,
 				total: *rec.Payload.Info.Total, last: rec.Payload.Info.Last,
+				served: served,
 			})
 		}
 	}
@@ -356,6 +374,7 @@ func parseCodexSessionUsage(workDir, fallbackModel string, startedAt, endedAt ti
 			out.CachedInputTokens += d.Cached
 			out.OutputTokens += d.Output
 			out.ReasoningTokens += d.Reasoning
+			addServed(&out, ev.served, fresh+d.Cached+d.Output)
 			ctxIn := d.Input
 			if ev.last != nil && ev.last.Input > 0 {
 				ctxIn = ev.last.Input
@@ -581,6 +600,7 @@ func parseClaudeSessionUsage(workDir string, startedAt, endedAt time.Time, local
 		out.InputTokens += mu.in + mu.cacheCreate
 		out.CachedInputTokens += mu.cacheRead
 		out.OutputTokens += mu.out
+		addServed(&out, mu.model, mu.in+mu.cacheCreate+mu.cacheRead+mu.out)
 		if local || reported[mu.session] > 0 {
 			continue
 		}
@@ -740,6 +760,7 @@ func parseAgySessionUsage(workDir, fallbackModel string, startedAt, endedAt time
 			out.CachedInputTokens += rec.CacheReadTokens
 			out.OutputTokens += rec.OutputTokens
 			out.ReasoningTokens += rec.ThinkingTokens
+			addServed(&out, rec.Model, rec.InputTokens+rec.CacheReadTokens+rec.OutputTokens)
 			if local {
 				return true
 			}

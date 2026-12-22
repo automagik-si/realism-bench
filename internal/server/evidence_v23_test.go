@@ -428,6 +428,8 @@ func TestV23InvalidCorrectionIsAnError(t *testing.T) {
 		"repeated key":            {record(`"energy":"not_measured","reason":"other"`), `"reason"`},
 		"repeated usage key":      {usage(`"cost_usd":1,"cost_usd":9.9,"cost_source":"manual"`), `"cost_usd"`},
 		"key in other case":       {usage(`"cost_usd":1,"Cost_USD":9.9,"cost_source":"manual"`), `"Cost_USD"`},
+		"repeated model":          {usage(`"models_served":{"gpt-6.3-astra":2,"gpt-6.3-astra":3}`), `"gpt-6.3-astra"`},
+		"negative model tokens":   {usage(`"models_served":{"gpt-6.3-astra":-5}`), "models_served"},
 		"two records on one line": {record(`"energy":"not_measured"`) + record(`"energy":"not_measured"`), "one JSON object"},
 		"second correction":       {again, "line 1"},
 		"second one by public ID": {public, "line 1"},

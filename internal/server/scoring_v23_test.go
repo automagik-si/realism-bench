@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -222,6 +223,7 @@ func savePanel(t *testing.T, st *runstore.Store, model, scene string, reports ..
 // seedPanelReports gives every run a blind report from all three seats, own family included.
 func seedPanelReports(t *testing.T, st *runstore.Store) {
 	t.Helper()
+	server.DropJudgeCorrections(t)
 	for _, model := range []string{v23Neutral, v23OpenAI, v23Google, v23Claude} {
 		for _, scene := range canonicalV2Scenes {
 			if model == v23Google && scene == "last-call" {
@@ -454,6 +456,56 @@ func TestV23RunDetailMatchesBoardAndExplainsReports(t *testing.T) {
 					t.Errorf("%s: reason %q (present %v), want %q", judge, got, ok, reason)
 				}
 			}
+		}
+	}
+}
+
+// TestV23RunDetailShowsJudgeNotes checks that the run page gets the judges' notes in the shape of
+// the v2.2 judge block, and that the board and the run list stay without them.
+func TestV23RunDetailShowsJudgeNotes(t *testing.T) {
+	st := seedV23Store(t)
+	id := v23RunID(v23Neutral, "r-wet-lot")
+	full := panelReport("gemini-4-neon", 90, true)
+	full.Strengths = []string{"note: puddles mirror the lamps"}
+	full.Issues = []string{"note: the car floats"}
+	full.Criteria = []runstore.CriterionScore{{ID: "lighting", Score: 8.5, Weight: 0.25, Notes: "note: soft shadows", Evidence: []string{"note: frame at 5s"}}}
+	savePanel(t, st, v23Neutral, "r-wet-lot", full, panelReport("gpt-6.3-astra", 60, true))
+	b, err := st.Load(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The same two reports as v2.2 judge blocks: one with notes, one without.
+	type notes struct{ Strengths, Issues, Criteria json.RawMessage }
+	var v22 []notes
+	for _, jr := range b.Judges {
+		if err := st.SaveJudge(b.Dir, jr); err != nil {
+			t.Fatal(err)
+		}
+		_, body := v23Get(t, st, false, "/api/v1/runs/"+id)
+		var d struct{ Judge *notes }
+		if err := json.Unmarshal(body, &d); err != nil || d.Judge == nil {
+			t.Fatalf("v2.2 detail: %v %s", err, body)
+		}
+		v22 = append(v22, *d.Judge)
+	}
+	if err := os.Remove(filepath.Join(b.Dir, "judge.json")); err != nil {
+		t.Fatal(err)
+	}
+	_, body := v23Get(t, st, false, "/api/v1/runs/"+id+"?scoring=v2.3")
+	var v23 struct{ Judges []notes }
+	if err := json.Unmarshal(body, &v23); err != nil {
+		t.Fatal(err)
+	}
+	if len(v22[0].Strengths) == 0 || len(v22[0].Issues) == 0 || !bytes.Contains(v22[0].Criteria, []byte(`"evidence"`)) || !reflect.DeepEqual(v23.Judges, v22) {
+		t.Errorf("notes in v2.3: %s\nwant the v2.2 ones: %s", v23.Judges, v22)
+	}
+	for _, path := range []string{"/api/v1/leaderboard?suite=2.0&scoring=v2.3", "/api/v1/runs?suite=2.0&scoring=v2.3"} {
+		code, body := v23Get(t, st, false, path)
+		if code != http.StatusOK || !bytes.Contains(body, []byte(`"`+v23Neutral+`"`)) {
+			t.Errorf("GET %s = %d, without the run's model", path, code)
+		}
+		if at := bytes.Index(body, []byte("note: ")); at >= 0 {
+			t.Errorf("GET %s has judge notes: %s", path, body[at:min(at+80, len(body))])
 		}
 	}
 }

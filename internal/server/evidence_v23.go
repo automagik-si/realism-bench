@@ -98,14 +98,15 @@ func (c correction) validate() error {
 	case u.CostCoverage != "" && u.CostSource == "":
 		return errors.New("cost_coverage needs a cost")
 	}
-	return nil
+	return u.CheckModelsServed()
 }
 
 var fieldName = regexp.MustCompile(`^[a-z0-9_]+$`)
 
 // checkKeys refuses what encoding/json accepts silently: a repeated key, and a known one in other
-// letters. It reads one object, after its opening brace, that has already been decoded.
-func checkKeys(dec *json.Decoder) error {
+// letters. It reads one object, after its opening brace, that has already been decoded. The keys of
+// models_served are model names, not fields.
+func checkKeys(dec *json.Decoder, fields bool) error {
 	seen := map[string]bool{}
 	for dec.More() {
 		tok, err := dec.Token()
@@ -113,12 +114,12 @@ func checkKeys(dec *json.Decoder) error {
 			return err
 		}
 		key, _ := tok.(string)
-		if seen[key] || !fieldName.MatchString(key) {
+		if seen[key] || (fields && !fieldName.MatchString(key)) {
 			return fmt.Errorf("repeated or unknown field %q", key)
 		}
 		seen[key] = true
 		if tok, err = dec.Token(); err == nil && tok == json.Delim('{') {
-			err = checkKeys(dec)
+			err = checkKeys(dec, key != "models_served")
 		}
 		if err != nil {
 			return err
@@ -138,12 +139,12 @@ func parseCorrection(line []byte) (correction, error) {
 	if dec.Decode(&struct{}{}) != io.EOF {
 		return c, errors.New("one JSON object per line")
 	}
-	if err := c.validate(); err != nil {
-		return c, err
-	}
 	keys := json.NewDecoder(bytes.NewReader(line))
 	_, _ = keys.Token()
-	return c, checkKeys(keys)
+	if err := checkKeys(keys, true); err != nil {
+		return c, err
+	}
+	return c, c.validate()
 }
 
 // corrections are the checked records of a store, resolved to its runs.
@@ -249,7 +250,12 @@ func (cs corrections) correct(b *runstore.RunBundle) {
 	for _, c := range cs.byRun[b.Meta.ID] {
 		if c.Usage != nil {
 			u := *c.Usage
-			u.IsLocal = u.IsLocal || (b.Meta.Usage != nil && b.Meta.Usage.IsLocal)
+			if stored := b.Meta.Usage; stored != nil {
+				u.IsLocal = u.IsLocal || stored.IsLocal
+				if u.ModelsServed == nil {
+					u.ModelsServed = stored.ModelsServed
+				}
+			}
 			b.Meta.Usage = &u
 		}
 		if c.Failure != "" {
