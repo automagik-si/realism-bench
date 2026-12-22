@@ -936,6 +936,8 @@ type JudgeReport struct {
 	JudgedAt       time.Time        `json:"judged_at"`
 	Overall        float64          `json:"overall"` // 0..100
 	OverallMissing bool             `json:"-"`       // true iff decoded JSON omitted "overall" or set it to null
+	JudgeEffort    string           `json:"judge_effort,omitempty"`
+	Blind          bool             `json:"blind,omitempty"` // the judge was not told who made the run
 	Summary        string           `json:"summary"`
 	Strengths      []string         `json:"strengths,omitempty"`
 	Issues         []string         `json:"issues,omitempty"`
@@ -955,6 +957,8 @@ func (j JudgeReport) MarshalJSON() ([]byte, error) {
 		Strengths    []string         `json:"strengths,omitempty"`
 		Issues       []string         `json:"issues,omitempty"`
 		Criteria     []CriterionScore `json:"criteria"`
+		JudgeEffort  string           `json:"judge_effort,omitempty"`
+		Blind        bool             `json:"blind,omitempty"`
 	}
 	var overallPtr *float64
 	if !j.OverallMissing {
@@ -971,6 +975,8 @@ func (j JudgeReport) MarshalJSON() ([]byte, error) {
 		Strengths:    j.Strengths,
 		Issues:       j.Issues,
 		Criteria:     j.Criteria,
+		JudgeEffort:  j.JudgeEffort,
+		Blind:        j.Blind,
 	})
 }
 
@@ -1092,12 +1098,21 @@ type RunBundle struct {
 	Meta  RunMeta      `json:"meta"`
 	Eval  *EvalReport  `json:"eval,omitempty"`
 	Judge *JudgeReport `json:"judge,omitempty"`
-	Dir   string       `json:"-"`
+	// Judges are the panel reports of judges.json, scored by v2.3 only. They are not part of a
+	// bundle's JSON, so no v2.2 response changes.
+	Judges []JudgeReport `json:"-"`
+	// JudgesErr is why an existing judges.json could not be read. It must not be overwritten then.
+	JudgesErr error  `json:"-"`
+	Dir       string `json:"-"`
 }
 
 type Store struct {
 	Root string
 }
+
+// ErrUnreadable marks a store or run that exists but cannot be read. The error text names local
+// paths, so a server must not publish it.
+var ErrUnreadable = errors.New("run store cannot be read")
 
 func OpenDefault() (*Store, error) {
 	home, err := config.HomeDir()
@@ -1541,6 +1556,11 @@ func (s *Store) SaveJudge(dir string, j JudgeReport) error {
 	return writeJSONAtomic(dir, "judge.json", j)
 }
 
+// SaveJudges replaces the run's panel reports.
+func (s *Store) SaveJudges(dir string, reports []JudgeReport) error {
+	return writeJSONAtomic(dir, "judges.json", reports)
+}
+
 func (s *Store) Load(runID string) (RunBundle, error) {
 	dir, err := s.RunDir(runID)
 	if err != nil {
@@ -1552,8 +1572,10 @@ func (s *Store) Load(runID string) (RunBundle, error) {
 func (s *Store) loadDir(dir string) (RunBundle, error) {
 	var b RunBundle
 	b.Dir = dir
-	if err := readJSON(filepath.Join(dir, "meta.json"), &b.Meta); err != nil {
+	if err := readJSON(filepath.Join(dir, "meta.json"), &b.Meta); errors.Is(err, os.ErrNotExist) {
 		return RunBundle{}, err
+	} else if err != nil {
+		return RunBundle{}, fmt.Errorf("%w: %w", ErrUnreadable, err)
 	}
 	if b.Meta.SuiteVersion == "" {
 		b.Meta.SuiteVersion = "legacy-0.1"
@@ -1565,6 +1587,9 @@ func (s *Store) loadDir(dir string) (RunBundle, error) {
 	var jr JudgeReport
 	if err := readJSON(filepath.Join(dir, "judge.json"), &jr); err == nil {
 		b.Judge = &jr
+	}
+	if err := readJSON(filepath.Join(dir, "judges.json"), &b.Judges); err != nil && !errors.Is(err, os.ErrNotExist) {
+		b.Judges, b.JudgesErr = nil, err
 	}
 	return b, nil
 }
@@ -1578,7 +1603,7 @@ func (s *Store) List(taskFilter string) ([]RunBundle, error) {
 		return nil, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", ErrUnreadable, err)
 	}
 	var out []RunBundle
 	for _, td := range taskDirs {

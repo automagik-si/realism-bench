@@ -1138,6 +1138,8 @@ type SceneScore struct {
 	JudgeScore           float64  `json:"judge_score,omitempty"`
 	judgeScoreSet        bool
 	JudgeModel           string `json:"judge_model,omitempty"`
+	JudgePanel           string `json:"judge_panel,omitempty"`
+	JudgeStatus          string `json:"judge_status,omitempty"`
 	Runs                 int    `json:"runs"`
 	RunID                string `json:"run_id,omitempty"`
 	ScreenshotURL        string `json:"screenshot_url,omitempty"`
@@ -1229,6 +1231,8 @@ type sceneScoreV22 struct {
 	DistinctVoters       int      `json:"distinct_voters"`
 	JudgeScore           *float64 `json:"judge_score"`
 	JudgeModel           string   `json:"judge_model,omitempty"`
+	JudgePanel           string   `json:"judge_panel,omitempty"`
+	JudgeStatus          string   `json:"judge_status,omitempty"`
 	Runs                 int      `json:"runs"`
 	RunID                string   `json:"run_id,omitempty"`
 	ScreenshotURL        string   `json:"screenshot_url,omitempty"`
@@ -1236,7 +1240,7 @@ type sceneScoreV22 struct {
 }
 
 func (s SceneScore) MarshalJSON() ([]byte, error) {
-	if s.ScoringVersion != scoringVersionV22 {
+	if !isSuite2Scoring(s.ScoringVersion) {
 		return json.Marshal(sceneScoreV10{
 			ID:                   s.ID,
 			Label:                s.Label,
@@ -1355,6 +1359,8 @@ func (s SceneScore) MarshalJSON() ([]byte, error) {
 		DistinctVoters:       s.DistinctVoters,
 		JudgeScore:           judgeScorePtr,
 		JudgeModel:           s.JudgeModel,
+		JudgePanel:           s.JudgePanel,
+		JudgeStatus:          s.JudgeStatus,
 		Runs:                 s.Runs,
 		RunID:                s.RunID,
 		ScreenshotURL:        s.ScreenshotURL,
@@ -1574,6 +1580,7 @@ type LeaderboardRow struct {
 	JudgeCount             int      `json:"judge_count"`
 	JudgeModels            []string `json:"judge_models,omitempty"`
 	JudgeStatus            string   `json:"judge_status,omitempty"`
+	JudgePanel             string   `json:"judge_panel,omitempty"`
 	Provisional            bool     `json:"provisional"`
 	Eligible               bool     `json:"eligible"`
 	ExclusionReasons       []string `json:"exclusion_reasons,omitempty"`
@@ -1804,6 +1811,7 @@ type leaderboardRowV22 struct {
 	JudgeCount             int                  `json:"judge_count"`
 	JudgeModels            []string             `json:"judge_models"`
 	JudgeStatus            string               `json:"judge_status"`
+	JudgePanel             string               `json:"judge_panel,omitempty"`
 	Provisional            bool                 `json:"provisional"`
 	Eligible               bool                 `json:"eligible"`
 	ExclusionReasons       []string             `json:"exclusion_reasons"`
@@ -1894,7 +1902,7 @@ type leaderboardRowV22 struct {
 }
 
 func (r LeaderboardRow) MarshalJSON() ([]byte, error) {
-	if r.ScoringVersion != scoringVersionV22 {
+	if !isSuite2Scoring(r.ScoringVersion) {
 		return json.Marshal(leaderboardRowV10{
 			Rank:                   r.Rank,
 			RankBest:               r.RankBest,
@@ -2073,6 +2081,7 @@ func (r LeaderboardRow) MarshalJSON() ([]byte, error) {
 		JudgeCount:             r.JudgeCount,
 		JudgeModels:            jm,
 		JudgeStatus:            r.JudgeStatus,
+		JudgePanel:             r.JudgePanel,
 		Provisional:            r.Provisional,
 		Eligible:               r.Eligible,
 		ExclusionReasons:       ex,
@@ -2208,9 +2217,16 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 		attemptSelectionMode = v22SelectionBestOfHistory
 	}
 
+	scoring, err := s.scoringVersion(r.URL.Query())
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
 	rawAllRuns, err := s.opts.Store.List(taskFilter)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		code, msg := publicLoadError(err)
+		writeErr(w, code, msg)
 		return
 	}
 	visibleAllRuns := s.filterVisibleRuns(rawAllRuns)
@@ -2668,7 +2684,7 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 		if sv == tasks.SuiteVersionV2 {
 			if exploratory {
 				if vis {
-					candRes := scoreSceneV22(&b, v22Ledger.forRun(b.Meta.ID))
+					candRes := scoreScene(scoring, &b, v22Ledger.forRun(b.Meta.ID))
 					reconcileV22SceneResult(agg.key, &b, &candRes)
 					if isBetterSceneRunV22(sa.bestRun, sa.bestV22, b, candRes) {
 						bCopy := b
@@ -2710,7 +2726,7 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 			}
 			for _, sa := range agg.byScene {
 				if sa.bestRun != nil {
-					res := scoreSceneV22(sa.bestRun, v22Ledger.forRun(sa.bestRun.Meta.ID))
+					res := scoreScene(scoring, sa.bestRun, v22Ledger.forRun(sa.bestRun.Meta.ID))
 					if !s.isRunVisible(*sa.bestRun) {
 						// Hidden pinned attempt in public mode: retain the pin and attempted totals,
 						// but never score hidden attempts as passing/eligible or expose their telemetry.
@@ -2724,6 +2740,7 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 						res.JudgeValid = false
 						res.JudgeScore = 0
 						res.JudgeModel = ""
+						res.Judging = judgeVerdict{}
 						res.WallValid = false
 						res.WallS = 0
 						res.Cost = v22CostResolution{Basis: "missing"}
@@ -3250,7 +3267,10 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 			ScenesTotal:    len(activeScenes),
 		}
 		if isV2Row {
-			r.ScoringVersion = scoringVersionV22
+			r.ScoringVersion = scoringVersionV22 // relabelled with the requested version at the end
+			if scoring == scoringVersionV23 {
+				r.JudgePanel = currentSeason.Panel.ID
+			}
 			r.verifiedLocal = v2AllSelectedVerifiedLocal
 			r.HardwareGPU = selectedHardwareGPU
 			r.IsOpenWeights = v2AllSelectedOpenWeights
@@ -3363,6 +3383,7 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 		selectedRunIDs := make([]string, 0, len(activeScenes))
 		craftSourceSet := map[string]bool{}
 		judgeModelSet := map[string]bool{}
+		judgingPartial := false
 		rtSourceSet := map[string]bool{}
 		costBasisCounts := map[string]int{}
 		costSourceRawSet := map[string]bool{}
@@ -3538,6 +3559,8 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 					ss.CostValid = &costOK
 					ss.CostDocumented = &costDoc
 					ss.JudgeValid = &judgeOK
+					ss.JudgePanel, ss.JudgeStatus = res.Judging.panel, res.Judging.status
+					judgingPartial = judgingPartial || res.Judging.status == "partial"
 
 					var missReasons []string
 					if res.MissingStartedAt {
@@ -3644,8 +3667,10 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 						}
 						if res.JudgeValid {
 							v22JudgeValidPassed++
-							if cm := canonicalJudgeCohortKey(res.JudgeModel); cm != "" {
-								judgeModelSet[cm] = true
+							for _, model := range res.Judging.models {
+								if cm := canonicalJudgeCohortKey(model); cm != "" {
+									judgeModelSet[cm] = true
+								}
 							}
 						}
 						v22CraftQSum += res.CraftQ
@@ -4023,14 +4048,16 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 			if r.JudgeModel == "" && len(r.JudgeModels) > 0 {
 				r.JudgeModel = r.JudgeModels[0]
 			}
+			// One panel judges every v2.3 row, so several judges are only a problem in v2.2.
+			mixedJudges := len(r.JudgeModels) > 1 && scoring == scoringVersionV22
 			switch {
 			case passedCount == 0:
 				r.JudgeStatus = "none"
-			case v22JudgeValidPassed == 0:
+			case v22JudgeValidPassed == 0 && !judgingPartial:
 				r.JudgeStatus = "pending"
 			case v22JudgeValidPassed < len(activeScenes):
 				r.JudgeStatus = "partial"
-			case len(r.JudgeModels) > 1:
+			case mixedJudges:
 				r.JudgeStatus = "mixed_judges"
 			default:
 				r.JudgeStatus = "complete"
@@ -4101,7 +4128,7 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 			if v22JudgeValidPassed < len(activeScenes) {
 				reasons = append(reasons, "incomplete_judging")
 			}
-			if len(r.JudgeModels) > 1 {
+			if mixedJudges {
 				reasons = append(reasons, "mixed_row_judges")
 			}
 			if v22WallValidPassed < len(activeScenes) {
@@ -4187,7 +4214,7 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 		boardJudgeModels = append(boardJudgeModels, jm)
 	}
 	sort.Strings(boardJudgeModels)
-	crossJudgeHeterogeneous := len(boardJudgeModels) > 1
+	crossJudgeHeterogeneous := len(boardJudgeModels) > 1 && scoring == scoringVersionV22
 	boardProvisional := crossJudgeHeterogeneous || exploratory
 	boardProvisionalReason := ""
 	if exploratory {
@@ -4440,6 +4467,14 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 	}
 	finalRows = append(finalRows, v2Rows...)
 	finalRows = append(finalRows, v1Rows...)
+	for i := range finalRows {
+		if row := &finalRows[i]; row.ScoringVersion == scoringVersionV22 {
+			row.ScoringVersion = scoring
+			for j := range row.SceneScores {
+				row.SceneScores[j].ScoringVersion = scoring
+			}
+		}
+	}
 
 	respBody := map[string]any{
 		"active_suite":             suiteFilter,
@@ -4461,7 +4496,11 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 	// Expose Suite 2.0 panel metadata whenever Suite 2.0 is requested OR present (even on mixed suite=all!),
 	// while keeping Suite 1.0 responses 100% free of v2.2 keys (HIGH #1 & HIGH #2).
 	if suiteFilter == tasks.SuiteVersionV2 || hasV2Rows {
-		respBody["scoring_version"] = scoringVersionV22
+		respBody["scoring_version"] = scoring
+		if scoring == scoringVersionV23 {
+			respBody["season"] = currentSeason.ID
+			respBody["judge_panel"] = currentSeason.Panel.ID
+		}
 		respBody["provisional"] = boardProvisional
 		if boardProvisionalReason != "" {
 			respBody["provisional_reason"] = boardProvisionalReason
@@ -4520,12 +4559,18 @@ func (s *Server) handleRunDetail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	b, err := s.loadRun(id)
-	if err != nil || !s.isRunVisible(b) {
-		if err != nil {
-			writeErr(w, http.StatusNotFound, err.Error())
-		} else {
-			writeErr(w, http.StatusNotFound, "run not found")
-		}
+	if err != nil {
+		code, msg := publicLoadError(err)
+		writeErr(w, code, msg)
+		return
+	}
+	if !s.isRunVisible(b) {
+		writeErr(w, http.StatusNotFound, "run not found")
+		return
+	}
+	scoring, err := s.scoringVersion(r.URL.Query())
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	// Votes reference the stored ID; the public ID is only projected into the response.
@@ -4545,7 +4590,7 @@ func (s *Server) handleRunDetail(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		ledger := buildV22RealityLedger([]runstore.RunBundle{b}, rvs, voteCutoff)
-		res := scoreSceneV22(&b, ledger.forRun(b.Meta.ID))
+		res := scoreScene(scoring, &b, ledger.forRun(b.Meta.ID))
 		if b.Meta.Energy != nil && res.Cost.Basis == "electricity" {
 			sid := runSuiteIDV22(b.Meta)
 			if sid == "" {
@@ -4578,15 +4623,20 @@ func (s *Server) handleRunDetail(w http.ResponseWriter, r *http.Request) {
 		var judgeScorePtr *float64
 		if res.Passed {
 			if res.JudgeValid {
-				judgeCount = 1
+				judgeCount = len(res.Judging.models)
 				js := math.Round(res.JudgeScore*10) / 10
 				judgeScorePtr = &js
-				if cm := canonicalJudgeCohortKey(res.JudgeModel); cm != "" {
-					judgeModels = []string{cm}
+				for _, model := range res.Judging.models {
+					if cm := canonicalJudgeCohortKey(model); cm != "" {
+						judgeModels = append(judgeModels, cm)
+					}
 				}
 				judgeStatus = "complete"
 			} else {
 				judgeStatus = "pending"
+				if res.Judging.status != "" {
+					judgeStatus = res.Judging.status
+				}
 			}
 		}
 		wallCov := "0/1"
@@ -4631,7 +4681,7 @@ func (s *Server) handleRunDetail(w http.ResponseWriter, r *http.Request) {
 
 		// Preserve all existing short aliases alongside canonical v2.2 fields.
 		scoreOut := map[string]any{
-			"scoring_version":    scoringVersionV22,
+			"scoring_version":    scoring,
 			"total":              res.Total,
 			"human":              res.Human,
 			"craft":              res.Craft,
@@ -4687,12 +4737,18 @@ func (s *Server) handleRunDetail(w http.ResponseWriter, r *http.Request) {
 		if jValid, _, _ := validateStoredJudgeForV22(&b); jValid {
 			pubJudge = pub.Judge
 		}
-		writeJSON(w, http.StatusOK, map[string]any{
+		out := map[string]any{
 			"meta":  pub.Meta,
 			"eval":  pub.Eval,
 			"judge": pubJudge,
 			"score": scoreOut,
-		})
+		}
+		if scoring == scoringVersionV23 {
+			verdict := currentSeason.Panel.judge(&b)
+			scoreOut["judge_panel"] = verdict.panel
+			out["judges"] = verdict.reports
+		}
+		writeJSON(w, http.StatusOK, out)
 		return
 	}
 
@@ -5933,6 +5989,10 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 			"run_id": runstore.PublicRunID(savedMeta),
 			"recipe": savedMeta.Recipe,
 		})
+		return
+	}
+	if runID, ok := strings.CutSuffix(rest, "/judges"); ok {
+		s.handlePanelReport(w, r, runID)
 		return
 	}
 	if strings.HasSuffix(rest, "/judge") {

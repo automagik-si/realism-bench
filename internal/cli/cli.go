@@ -3,6 +3,7 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -129,10 +130,12 @@ Usage:
   %s view [--addr 127.0.0.1:4173]         open the local Reality Test, Blind Arena & Leaderboard UI
   %s submit <run-id> [--cloud URL]        upload evaluated run + media to Realism Mark server
   %s serve [--addr 0.0.0.0:8080]          host the Realism Mark server (Rankings + Compare + Rate Videos)
+  %s judge <run-id> --report <file> --model <judge> [--blind]   add a panel report made elsewhere -> judges.json
   %s list [--task <id>] [--suite 1.0|2.0] list runs in ~/.realism-bench/runs/
+  %s list --compare [--json]              show local Suite 2.0 scores under scoring v2.2 and v2.3
   %s login [--user H] [--cloud URL]       save your handle and cloud submission endpoint
   %s --version                            print CLI version
-`, binName, binName, binName, binName, binName, binName, binName, binName, binName, binName, binName, binName, binName)
+`, binName, binName, binName, binName, binName, binName, binName, binName, binName, binName, binName, binName, binName, binName, binName)
 }
 
 func cmdShot(ctx context.Context, args []string) error {
@@ -767,9 +770,17 @@ func cmdJudge(ctx context.Context, args []string) error {
 	cloudURL := fs.String("cloud", "", "cloud server URL when using --submit (defaults to config cloud_url)")
 	token := fs.String("token", "", "bearer token when using --submit (defaults to config cloud_token)")
 	cloudRunID := fs.String("cloud-run", "", "explicit cloud run ID when using --submit (defaults to meta.submitted_url or run ID)")
+	reportPath := fs.String("report", "", "add this finished verdict to the run's panel reports (judges.json) instead of launching a judge; needs --model")
+	blind := fs.Bool("blind", false, "with --report: the judge was not told who made the run")
 	posArgs, flagArgs := splitPositionalAndFlags(fs, args)
 	if err := fs.Parse(flagArgs); err != nil {
 		return err
+	}
+	if *blind && *reportPath == "" {
+		return fmt.Errorf("--blind only describes a --report; a judge launched here sees the run's model name")
+	}
+	if *reportPath != "" && (len(posArgs) == 0 || strings.TrimSpace(*model) == "") {
+		return fmt.Errorf("--report needs a run ID and --model, the judge that wrote it")
 	}
 	flags := judgeFlags{
 		Harness:  *harnessID,
@@ -779,6 +790,32 @@ func cmdJudge(ctx context.Context, args []string) error {
 		Yolo:     *yolo,
 		NoHUD:    *noHUD,
 		Headless: *headless,
+	}
+	attach := func(store *runstore.Store, runID string, rep *runstore.JudgeReport, send func(url, token, runID string, jr *runstore.JudgeReport) error) error {
+		if !*autoSubmit {
+			return nil
+		}
+		return attachJudgeToCloud(store, runID, *cloudURL, *token, *cloudRunID, rep, send)
+	}
+	if *reportPath != "" {
+		store, err := runstore.OpenDefault()
+		if err != nil {
+			return err
+		}
+		bundle, err := store.Load(posArgs[0])
+		if err != nil {
+			return err
+		}
+		rep, err := judge.LoadAndValidate(bundle, *reportPath, *harnessID, *model, nil)
+		if err != nil {
+			return err
+		}
+		rep.JudgeEffort, rep.Blind = strings.TrimSpace(*effort), *blind
+		if rep, err = server.AddPanelReport(store, bundle.Meta.ID, rep); err != nil {
+			return err
+		}
+		fmt.Printf("✓ Panel report saved: %s overall=%.1f/100 blind=%v\n", rep.JudgeModel, rep.Overall, rep.Blind)
+		return attach(store, bundle.Meta.ID, &rep, client.AttachPanelReport)
 	}
 	// The harness picker needs a terminal; without one it would block forever on stdin.
 	interactive := stdinIsTTY()
@@ -824,37 +861,38 @@ func cmdJudge(ctx context.Context, args []string) error {
 	}
 	fmt.Printf("\n✓ Judge verdict saved: overall=%.1f/100 (%s / %s)\n  %s\n",
 		rep.Overall, rep.JudgeHarness, rep.JudgeModel, rep.Summary)
-	if *autoSubmit {
-		cfg, err := config.Load()
-		if err != nil {
-			return err
-		}
-		url := strings.TrimSpace(*cloudURL)
-		if url == "" {
-			url = cfg.CloudURL
-		}
-		tok := strings.TrimSpace(*token)
-		if tok == "" {
-			tok = cfg.CloudToken
-		}
-		targetID := strings.TrimSpace(*cloudRunID)
-		if targetID == "" {
-			if bundle, lerr := store.Load(runID); lerr == nil {
-				targetID = extractCloudRunID(bundle.Meta.SubmittedURL)
-				if targetID == "" {
-					targetID = bundle.Meta.ID
-				}
+	return attach(store, runID, &rep, client.AttachJudge)
+}
+
+// attachJudgeToCloud sends one judge report to the published copy of a local run.
+func attachJudgeToCloud(store *runstore.Store, runID, url, tok, targetID string, rep *runstore.JudgeReport, send func(url, token, runID string, jr *runstore.JudgeReport) error) error {
+	cfg, err := config.Load()
+	if err != nil {
+		return err
+	}
+	if url = strings.TrimSpace(url); url == "" {
+		url = cfg.CloudURL
+	}
+	if tok = strings.TrimSpace(tok); tok == "" {
+		tok = cfg.CloudToken
+	}
+	targetID = strings.TrimSpace(targetID)
+	if targetID == "" {
+		if bundle, lerr := store.Load(runID); lerr == nil {
+			targetID = extractCloudRunID(bundle.Meta.SubmittedURL)
+			if targetID == "" {
+				targetID = bundle.Meta.ID
 			}
 		}
-		if targetID == "" {
-			targetID = runID
-		}
-		fmt.Printf("▶ Patching judge verdict onto cloud run %s at %s...\n", targetID, url)
-		if err := client.AttachJudge(url, tok, targetID, &rep); err != nil {
-			return err
-		}
-		fmt.Printf("✓ Judge attached to cloud run: %s\n", targetID)
 	}
+	if targetID == "" {
+		targetID = runID
+	}
+	fmt.Printf("▶ Patching judge verdict onto cloud run %s at %s...\n", targetID, url)
+	if err := send(url, tok, targetID, rep); err != nil {
+		return err
+	}
+	fmt.Printf("✓ Judge attached to cloud run: %s\n", targetID)
 	return nil
 }
 
@@ -1004,6 +1042,10 @@ func cmdSubmit(args []string) error {
 		return err
 	}
 
+	if bundle.JudgesErr != nil {
+		fmt.Fprintf(os.Stderr, "warning: judges.json is unreadable, so its panel reports are not sent: %v\n", bundle.JudgesErr)
+	}
+
 	// Full submit: check eval eligibility before resolving --recipe URLs or modifying local meta.json.
 	if !*patchOnly && (bundle.Eval == nil || !bundle.Eval.Passed) {
 		return fmt.Errorf("cannot publish failed or unevaluated run; only valid passing runs (eval.passed=true) may be published")
@@ -1039,7 +1081,7 @@ func cmdSubmit(args []string) error {
 			targetID = bundle.Meta.ID
 		}
 		explicitOrchOnly := *patchOrch && resolvedRecipe == nil && !*patchJudge
-		wantJudge := *patchJudge || (!explicitOrchOnly && resolvedRecipe == nil && bundle.Meta.Recipe == nil && bundle.Judge != nil)
+		wantJudge := *patchJudge || (!explicitOrchOnly && resolvedRecipe == nil && bundle.Meta.Recipe == nil && (bundle.Judge != nil || len(bundle.Judges) > 0))
 		wantRecipe := resolvedRecipe != nil || (!*patchJudge && !explicitOrchOnly && bundle.Meta.Recipe != nil)
 		wantOrch := (*patchOrch || recomputedOrch) && bundle.Meta.Orchestration != nil
 		if *patchOrch && bundle.Meta.Orchestration == nil {
@@ -1049,12 +1091,19 @@ func cmdSubmit(args []string) error {
 			return fmt.Errorf("--patch requires --recipe, --judge (with local judge.json), --orchestration, or a run with recipe/judge/orchestration attached")
 		}
 		if wantJudge {
-			if bundle.Judge == nil {
-				return fmt.Errorf("--judge specified but %s has no local judge.json", bundle.Meta.ID)
+			if bundle.Judge == nil && len(bundle.Judges) == 0 {
+				return fmt.Errorf("--judge specified but %s has no local judge.json or judges.json", bundle.Meta.ID)
 			}
-			fmt.Printf("▶ Patching judge verdict (%.1f/100) onto cloud run %s at %s...\n", bundle.Judge.Overall, targetID, url)
-			if err := client.AttachJudge(url, tok, targetID, bundle.Judge); err != nil {
-				return err
+			if bundle.Judge != nil {
+				fmt.Printf("▶ Patching judge verdict (%.1f/100) onto cloud run %s at %s...\n", bundle.Judge.Overall, targetID, url)
+				if err := client.AttachJudge(url, tok, targetID, bundle.Judge); err != nil {
+					return err
+				}
+			}
+			for i := range bundle.Judges {
+				if err := client.AttachPanelReport(url, tok, targetID, &bundle.Judges[i]); err != nil {
+					return err
+				}
 			}
 			fmt.Printf("✓ Judge attached to cloud run: %s\n", targetID)
 		}
@@ -1094,6 +1143,12 @@ func cmdSubmit(args []string) error {
 	bundle.Meta.SubmittedURL = res.URL
 	_ = store.SaveMeta(bundle.Dir, bundle.Meta)
 	fmt.Printf("✓ Submitted! Cloud run ID: %s\n  %s\n", res.RunID, res.URL)
+	for i := range bundle.Judges {
+		// The run is published either way, so a server without panel reports is not an error.
+		if err := client.AttachPanelReport(url, tok, res.RunID, &bundle.Judges[i]); err != nil {
+			fmt.Fprintf(os.Stderr, "warning: panel report of %s was not added: %v\n", bundle.Judges[i].JudgeModel, err)
+		}
+	}
 	return nil
 }
 
@@ -1112,12 +1167,17 @@ func cmdList(args []string) error {
 	fs := flag.NewFlagSet("list", flag.ExitOnError)
 	taskFilter := fs.String("task", "", "filter by task ID")
 	suiteFilter := fs.String("suite", "", "filter by suite version (e.g. 1.0)")
+	compare := fs.Bool("compare", false, "show the Suite 2.0 leaderboard of this store under scoring v2.2 and v2.3 (read-only)")
+	asJSON := fs.Bool("json", false, "with --compare: print both full leaderboards as JSON")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	store, err := runstore.OpenDefault()
 	if err != nil {
 		return err
+	}
+	if *compare {
+		return printScoringComparison(store, *taskFilter, *asJSON)
 	}
 	runs, err := store.List(*taskFilter)
 	if err != nil {
@@ -1165,6 +1225,47 @@ func cmdList(args []string) error {
 		}
 		fmt.Fprintf(tw, "%s\tv%s\t%s\t%s\t%.1fs\t%s\t%s\t%s\n",
 			r.Meta.ID, r.Meta.SuiteVersion, r.Meta.Harness, r.Meta.Model, r.Meta.WallSeconds, gateStr, perfStr, vidStr)
+	}
+	return tw.Flush()
+}
+
+// printScoringComparison prints a store's leaderboard under both scoring versions, row by row.
+func printScoringComparison(store *runstore.Store, taskFilter string, asJSON bool) error {
+	v22, v23, err := server.CompareScoring(store, taskFilter)
+	if err != nil {
+		return err
+	}
+	if asJSON {
+		return json.NewEncoder(os.Stdout).Encode(map[string]json.RawMessage{"v2.2": v22, "v2.3": v23})
+	}
+	type row struct {
+		SystemKey  string `json:"system_key"`
+		IsReality  bool   `json:"is_reality"`
+		Rank       int    `json:"rank"`
+		Score      int    `json:"score"`
+		Craft      int    `json:"score_craft"`
+		Efficiency int    `json:"score_efficiency"`
+		Judging    string `json:"judge_status"`
+	}
+	var before, after struct {
+		Rows []row `json:"rows"`
+	}
+	if err := errors.Join(json.Unmarshal(v22, &before), json.Unmarshal(v23, &after)); err != nil {
+		return err
+	}
+	old := map[string]row{}
+	for _, r := range before.Rows {
+		old[r.SystemKey] = r
+	}
+	tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
+	fmt.Fprintln(tw, "RANK v2.2\tRANK v2.3\tSCORE v2.2\tSCORE v2.3\tDIFF\tCRAFT\tCOST EFF.\tPANEL\tSYSTEM")
+	for _, r := range after.Rows {
+		if r.IsReality {
+			continue
+		}
+		o := old[r.SystemKey]
+		fmt.Fprintf(tw, "%d\t%d\t%d\t%d\t%+d\t%+d\t%+d\t%s\t%s\n",
+			o.Rank, r.Rank, o.Score, r.Score, r.Score-o.Score, r.Craft-o.Craft, r.Efficiency-o.Efficiency, r.Judging, r.SystemKey)
 	}
 	return tw.Flush()
 }

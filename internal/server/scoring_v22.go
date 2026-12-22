@@ -541,17 +541,18 @@ func validateStoredJudgeForV22(b *runstore.RunBundle) (valid bool, score float64
 		return false, 0, ""
 	}
 	jr := *b.Judge
-	if jr.OverallMissing {
-		return false, 0, ""
-	}
-	rid := strings.TrimSpace(jr.RunID)
-	if rid == "" || (rid != b.Meta.ID && rid != runstore.PublicRunID(b.Meta)) {
-		return false, 0, ""
-	}
-	if err := validateJudgeReport(jr, b.Meta); err != nil {
+	if !isValidStoredReport(jr, b.Meta) {
 		return false, 0, ""
 	}
 	return true, jr.Overall, strings.TrimSpace(jr.JudgeModel)
+}
+
+// isValidStoredReport reports whether a stored judge report has a score, belongs to the run and
+// comes from another model.
+func isValidStoredReport(jr runstore.JudgeReport, meta runstore.RunMeta) bool {
+	rid := strings.TrimSpace(jr.RunID)
+	return !jr.OverallMissing && rid != "" && (rid == meta.ID || rid == runstore.PublicRunID(meta)) &&
+		validateJudgeReport(jr, meta) == nil
 }
 
 func canonicalJudgeCohortKey(model string) string {
@@ -592,6 +593,7 @@ type v22SceneResult struct {
 	JudgeValid               bool
 	JudgeScore               float64
 	JudgeModel               string
+	Judging                  judgeVerdict
 	WallValid                bool
 	WallS                    float64
 	Cost                     v22CostResolution
@@ -603,7 +605,8 @@ type v22SceneResult struct {
 	DistinctVot              int
 }
 
-func scoreSceneV22(b *runstore.RunBundle, votes *v22RunVotes) v22SceneResult {
+// The scoring version decides only where the judge's verdict comes from.
+func scoreScene(version string, b *runstore.RunBundle, votes *v22RunVotes) v22SceneResult {
 	var res v22SceneResult
 	if b == nil {
 		return res
@@ -682,10 +685,11 @@ func scoreSceneV22(b *runstore.RunBundle, votes *v22RunVotes) v22SceneResult {
 	}
 
 	// 3. Visual Craft C (max 6,200)
-	jValid, jScore, jModel := validateStoredJudgeForV22(b)
+	res.Judging = judgeVerdictFor(version, b)
+	jValid, jScore := res.Judging.valid, res.Judging.score
 	res.JudgeValid = jValid
 	res.JudgeScore = jScore
-	res.JudgeModel = jModel
+	res.JudgeModel = strings.Join(res.Judging.models, ", ")
 
 	jVal := 0.0
 	if jValid {
@@ -1369,7 +1373,7 @@ func computeV22OutlierCategoriesAndBadges(
 	hasComparableVisual := func(r LeaderboardRow) bool {
 		return hasFullCanonicalPasses(r) &&
 			r.JudgeCount == 5 &&
-			len(r.JudgeModels) == 1
+			(len(r.JudgeModels) == 1 || r.JudgePanel != "")
 	}
 
 	categories := make([]OutlierCategory, 0, 13)
