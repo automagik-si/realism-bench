@@ -321,9 +321,7 @@ function SideReveal({
           {markedReal && <span className="badge accent">Looked Real</span>}
         </div>
         <div className="muted">
-          {run.meta.recipe?.badge ? `${run.meta.recipe.badge} · ` : ""}
-          Built in {formatMinutes(run.meta.wall_s)}
-          {run.eval?.avg_fps ? ` · ${Math.round(run.eval.avg_fps)} fps` : ""}
+          {[run.meta.recipe?.badge, run.meta.wall_s > 0 && `Built in ${formatMinutes(run.meta.wall_s)}`, run.eval?.avg_fps && `${Math.round(run.eval.avg_fps)} fps`].filter(Boolean).join(" · ")}
         </div>
       </div>
       <button className="btn" onClick={() => onOpenRun(run.meta.id)}>

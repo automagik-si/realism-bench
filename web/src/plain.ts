@@ -43,9 +43,7 @@ export function plainCost(usd?: number | null): string {
   return `$${usd.toFixed(Math.max(2, digits))}`;
 }
 
-/** tooLow: the power was read from the wrong chip, see power.ts. */
-export function costKind(basis?: string, tooLow = false): string {
-  if (tooLow) return basis === "electricity" ? "electricity, too low" : `${costKind(basis)}, too low`;
+export function costKind(basis?: string): string {
   switch (basis) {
     case "billed":
       return "API price";
@@ -163,13 +161,6 @@ function plainDate(day: string): string {
   return Number.isNaN(date.getTime()) ? day : date.toLocaleDateString("en-GB", { dateStyle: "long", timeZone: "UTC" });
 }
 
-/** The number before a correction, if a correction changed it. */
-export function numberBefore({ meta, score }: RunBundle, name: "total_tokens" | "cost_usd"): number | undefined {
-  const before = meta.usage?.[name];
-  const changed = score?.corrections?.some((c) => c.fields?.includes("usage")) && before !== score?.usage?.[name];
-  return changed ? before : undefined;
-}
-
 const FAILURES: Record<string, string> = {
   model_failure: "The scene broke a rule or did not work.",
   leftover_files: "Only files that the agent left behind failed the check.",
@@ -199,7 +190,7 @@ export function runNotes({ meta, score, eval: ev }: RunBundle): string[] {
 export function servedText({ meta, score }: RunBundle): string {
   return Object.entries((score?.usage ?? meta.usage)?.models_served ?? {})
     .sort((a, b) => b[1] - a[1])
-    .map(([m, n]) => `${m === "unknown" ? "Name not recorded" : friendlyModelName(m)}, ${formatTokens(n)} tokens`)
+    .map(([m, n]) => `${m === "unknown" ? "Name not recorded" : friendlyModelName(m)}${n > 0 ? `, ${formatTokens(n)} tokens` : ""}`)
     .join("; ");
 }
 
@@ -279,19 +270,12 @@ export function withoutReferences(text: string): string {
   return text.replace(REFERENCE, "").replace(/\s+([.,;:])/g, "$1").trim();
 }
 
-export function judgeScore(bundle: RunBundle): number | null {
-  const { score, judge } = bundle;
-  if (isSuite2Scoring(score?.scoring_version)) {
-    return score?.judge_valid && typeof score.judge_score === "number" ? score.judge_score : null;
-  }
-  return typeof judge?.overall === "number" && Number.isFinite(judge.overall) ? judge.overall : null;
-}
-
 export interface Part {
   key: string;
   label: string;
   note: string;
-  value: number;
+  /** null: the server sent no points for it, or nothing has been judged yet. */
+  value: number | null;
   max: number;
 }
 
@@ -304,23 +288,28 @@ interface PartSource {
   score_efficiency?: number;
 }
 
-/** The parts of a score with their maximum, largest first. */
-export function scoreParts(s: PartSource, version?: string): Part[] {
+/** What a part of the score rests on, where it is missing. */
+export type Missing = Partial<Record<"judging" | "cost" | "time" | "frames", boolean>>;
+
+/** The parts of a score with their maximum, largest first. No points because nothing was measured are not the same as a bad result. */
+export function scoreParts(s: PartSource, version?: string, missing: Missing = {}): Part[] {
+  const value = (n?: number | null) => n ?? null;
   if (!isSuite2Scoring(version)) {
     return [
-      { key: "craft", label: "Picture", note: "human ratings", value: s.score_craft ?? 0, max: 3000 },
-      { key: "turing", label: "Taken for real", note: "human votes", value: s.score_turing ?? 0, max: 3000 },
-      { key: "gate", label: "Rules", note: "passed the checks", value: s.score_gate ?? 0, max: 2500 },
-      { key: "perf", label: "Smooth playback", note: "frame rate", value: s.score_perf ?? 0, max: 1500 },
+      { key: "craft", label: "Picture", note: "human ratings", value: value(s.score_craft), max: 3000 },
+      { key: "turing", label: "Taken for real", note: "human votes", value: value(s.score_turing), max: 3000 },
+      { key: "gate", label: "Rules", note: "passed the checks", value: value(s.score_gate), max: 2500 },
+      { key: "perf", label: "Smooth playback", note: "frame rate", value: value(s.score_perf), max: 1500 },
     ];
   }
+  const zero = "not measured, so no points";
   return [
-    { key: "craft", label: "Picture", note: version === "v2.2" ? "how real an AI judge says it looks" : "how real the AI judges say it looks", value: s.score_craft ?? 0, max: 6200 },
-    { key: "gate", label: "Rules", note: "passed every check", value: s.score_gate ?? 0, max: 1600 },
-    { key: "efficiency", label: "Cost", note: "cheaper earns more", value: s.score_efficiency ?? 0, max: 800 },
-    { key: "speed", label: "Speed", note: "faster to build earns more", value: s.score_speed ?? 0, max: 600 },
-    { key: "perf", label: "Smooth playback", note: "frame rate", value: s.score_perf ?? 0, max: 400 },
-    { key: "turing", label: "Taken for real", note: "verified human votes", value: s.score_turing ?? 0, max: 400 },
+    { key: "craft", label: "Picture", note: version === "v2.2" ? "how real an AI judge says it looks" : "how real the AI judges say it looks", value: missing.judging && !s.score_craft ? null : value(s.score_craft), max: 6200 },
+    { key: "gate", label: "Rules", note: "passed every check", value: value(s.score_gate), max: 1600 },
+    { key: "efficiency", label: "Cost", note: missing.cost ? zero : "cheaper earns more", value: value(s.score_efficiency), max: 800 },
+    { key: "speed", label: "Speed", note: missing.time ? zero : "faster to build earns more", value: value(s.score_speed), max: 600 },
+    { key: "perf", label: "Smooth playback", note: missing.frames ? zero : "frame rate", value: value(s.score_perf), max: 400 },
+    { key: "turing", label: "Taken for real", note: "verified human votes", value: value(s.score_turing), max: 400 },
   ];
 }
 

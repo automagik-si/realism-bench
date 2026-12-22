@@ -1,13 +1,18 @@
 import { useId, useState } from "react";
 import { SCENES, sceneName } from "../scenes.ts";
-import { buildAgentCopyText, formatContextSlots, formatTokens, formatWh, localHardwareComparePerSceneUSD } from "../types";
+import { buildAgentCopyText, formatContextSlots, localHardwareComparePerSceneUSD } from "../types";
 import type { LeaderboardRow } from "../types";
 import {
-  badgeText, costKind, effortText, idText, isSuite2Scoring, judgeNames, missingPicture, modelName, plainCost, plainTime, points, programText, rankText, reasonText,
+  badgeText, effortText, idText, isSuite2Scoring, judgeNames, missingPicture, modelName, points, programText, rankText, reasonText,
   rowTags, sceneNotes, scoreParts, severalJudges,
 } from "../plain.ts";
 import { Link, runLink } from "../nav";
-import { costTooLow, energyTooLow, useWrongRuns, WRONG_CHIP } from "../power.ts";
+import { useWrongRuns, WRONG_CHIP, WRONG_CHIP_ENERGY } from "../power.ts";
+import { rowScore } from "../order";
+import {
+  amount, costText, energyText, fpsText, join, NOT_MEASURED, pairsText, ratingsText, rowCost, rowEnergy, rowFilesText, rowFpsText, rowHelpersText, rowJudge, rowSpeedText, rowTime,
+  rowTokensText, sceneCost, sceneEnergy, sceneJudge, takenForRealText, timeText,
+} from "../values.ts";
 import { Frame } from "./Frame";
 import { CopyButton, Facts, Parts } from "./Parts";
 
@@ -60,10 +65,11 @@ interface RowProps {
 function Row({ row, ranked, withoutVotes, hardwareRate, cutoff }: RowProps) {
   const [open, setOpen] = useState(false);
   const id = useId();
-  const tooLow = costTooLow(row, useWrongRuns());
+  const cost = rowCost(row, useWrongRuns());
+  const time = rowTime(row);
   const name = row.is_reality ? "Real camera footage" : modelName(row);
   const scenes = SCENES.map((s) => row.scene_scores?.find((x) => x.id === s.id)).filter((s) => s !== undefined);
-  const score = withoutVotes ? row.score_automation ?? row.score : row.score;
+  const score = rowScore(row, withoutVotes);
 
   return (
     <li className={open ? "row open" : "row"}>
@@ -110,10 +116,10 @@ function Row({ row, ranked, withoutVotes, hardwareRate, cutoff }: RowProps) {
           {points(score)}
         </div>
         <div className="row-num time">
-          {row.is_reality ? "" : <Measure value={plainTime(row.avg_wall_s)} note={coverage(row.wall_coverage)} />}
+          {row.is_reality ? "" : <Measure value={timeText(time?.s)} note={time?.cover} />}
         </div>
         <div className="row-num">
-          {row.is_reality ? "" : <Measure value={row.has_cost ? plainCost(row.avg_cost_usd) : plainCost()} note={costKind(row.cost_basis, tooLow)} />}
+          {row.is_reality ? "" : <Measure value={costText(cost)} note={cost?.note} />}
         </div>
         <button type="button" className="round" aria-expanded={open} aria-controls={id} onClick={() => setOpen((o) => !o)}>
           <span className="sr">
@@ -131,17 +137,11 @@ function Row({ row, ranked, withoutVotes, hardwareRate, cutoff }: RowProps) {
   );
 }
 
-/** "4/5" matters, "5/5" does not. */
-function coverage(text?: string): string {
-  const [have, all] = (text ?? "").split("/");
-  return have && all && have !== all ? `${have} of ${all} scenes measured` : "";
-}
-
-function Measure({ value, note }: { value: string; note: string }) {
+function Measure({ value, note }: { value: string; note?: string }) {
   return (
     <>
-      <span className={value === "Not measured" ? "none" : undefined}>{value}</span>
-      {note && value !== "Not measured" && <small>{note}</small>}
+      <span className={value === NOT_MEASURED ? "none" : undefined}>{value}</span>
+      {note && <small>{note}</small>}
     </>
   );
 }
@@ -158,20 +158,21 @@ function Tags({ row }: { row: LeaderboardRow }) {
   );
 }
 
-export function Details({ row: r, withoutVotes, hardwareRate, cutoff, score }: Omit<RowProps, "ranked"> & { score: number }) {
+export function Details({ row: r, withoutVotes, hardwareRate, cutoff, score }: Omit<RowProps, "ranked"> & { score: number | null }) {
   const v2 = isSuite2Scoring(r.scoring_version);
   const wrong = useWrongRuns();
-  const low = costTooLow(r, wrong);
-  const lowEnergy = energyTooLow(r, wrong);
+  const cost = rowCost(r, wrong);
+  const energy = rowEnergy(r, wrong);
+  const judge = rowJudge(r);
+  const time = rowTime(r);
+  const attempts = amount(r.total_attempted_cost_usd);
   const parts = scoreParts(
-    withoutVotes ? { ...r, score_craft: r.score_craft_cold ?? r.score_craft, score_turing: 0 } : r,
+    withoutVotes ? { ...r, score_craft: r.score_craft_cold, score_turing: 0 } : r,
     r.scoring_version,
+    { judging: !judge, cost: !cost, time: !time, frames: amount(r.avg_fps) === null },
   );
-  const withHardware = localHardwareComparePerSceneUSD(
-    r.is_local, hardwareRate, r.has_cost && r.avg_cost_usd ? r.avg_cost_usd : 0, r.avg_wall_s, r.suite_wall_verified, r.suite_wall_s, r.amortized_s,
-  );
+  const withHardware = cost ? localHardwareComparePerSceneUSD(r.is_local, hardwareRate, cost.usd, r.avg_wall_s, r.suite_wall_verified, r.suite_wall_s, r.amortized_s) : 0;
   const range = r.score_low !== undefined && r.score_high !== undefined && r.score_high > r.score_low;
-  const percent = (n?: number) => `${(n ?? 0).toFixed(0)}%`;
   const recipe = r.recipe;
 
   return (
@@ -183,7 +184,7 @@ export function Details({ row: r, withoutVotes, hardwareRate, cutoff, score }: O
         <Facts
           items={[
             ["Judged by", judgeNames(r.judge_models) || "Not judged yet"],
-            [severalJudges(r) ? "Judges' mean score" : "Judge's mean score", typeof r.avg_judge_score === "number" ? `${r.avg_judge_score.toFixed(1)} of 100, ${r.judge_count ?? 0} of ${r.scenes_total} scenes` : ""],
+            [severalJudges(r) ? "Judges' mean score" : "Judge's mean score", judge ? `${judge.mean.toFixed(1)} of 100, ${judge.have} of ${r.scenes_total} scenes` : ""],
             ["Judge panel", idText(r.judge_panel)],
             ["Picture quality with votes", typeof r.mean_craft_q === "number" && r.score_craft_cold !== undefined && r.score_craft_cold !== r.score_craft ? `${r.mean_craft_q.toFixed(1)} of 100` : ""],
             ["Picture points without votes", r.score_craft_cold !== undefined && r.score_craft_cold !== r.score_craft ? points(r.score_craft_cold) : ""],
@@ -197,19 +198,24 @@ export function Details({ row: r, withoutVotes, hardwareRate, cutoff, score }: O
         <h4>Time, cost and energy</h4>
         <Facts
           items={[
-            ["Slowest scene", r.max_wall_s ? plainTime(r.max_wall_s) : ""],
-            ["Scenes timed", r.wall_coverage],
-            ["Cost per scene", plainCost(r.has_cost ? r.avg_cost_usd : 0)],
-            ["Cost of all scenes", r.total_cost_usd ? plainCost(r.total_cost_usd) : ""],
-            ["Kind of cost", costKind(r.cost_basis, low)],
-            ["Why it is too low", (low || lowEnergy) && WRONG_CHIP],
-            ["Scenes with a cost", r.cost_coverage],
-            [`With hardware at $${hardwareRate.toFixed(2)} an hour`, withHardware > 0 ? `${plainCost(withHardware)} per scene, an estimate` : ""],
-            ["Energy per scene", r.has_energy ? `${formatWh(r.avg_energy_wh)}${lowEnergy ? ", too low" : ""}` : "Not measured"],
-            ["Energy of all scenes", r.has_energy && r.total_energy_wh ? `${formatWh(r.total_energy_wh)}${lowEnergy ? ", too low" : ""}` : ""],
-            ["Mean power", r.has_energy && r.avg_watts ? `${Math.round(r.avg_watts)} W${lowEnergy ? ", of the wrong chip" : ""}` : ""],
-            ["Extra attempts", (r.retry_runs_count ?? 0) > 0 ? `${r.retry_runs_count}, ${plainCost(r.total_attempted_cost_usd)} for all attempts` : ""],
-            ["Five scenes at once", r.suite_wall_verified && r.suite_wall_s ? `${plainTime(r.suite_wall_s)} in total, ${r.throughput_per_hour?.toFixed(1)} scenes an hour, ${r.overlap?.toFixed(2)}× overlap, ${plainTime(r.amortized_s)} each` : ""],
+            ["Slowest scene", timeText(r.max_wall_s, "")],
+            ["Scenes timed", time && `${time.have} of ${r.scenes_total}`],
+            ["Cost per scene", costText(cost)],
+            ["Cost of all scenes", cost && costText(cost.total, "")],
+            ["Kind of cost", cost?.note],
+            ["Why it is too low", cost?.low ? WRONG_CHIP : energy?.low && WRONG_CHIP_ENERGY],
+            ["Scenes with a cost", r.cost_coverage?.replace("/", " of ")],
+            [`With hardware at $${hardwareRate.toFixed(2)} an hour`, withHardware > 0 ? `${costText(withHardware)} per scene, an estimate` : ""],
+            ["Energy per scene", join(energyText(energy), energy?.cover, energy?.low && "too low")],
+            ["Energy of all scenes", energy?.total && join(energyText(energy.total), energy.low && "too low")],
+            ["Mean power", energy?.watts && join(`${Math.round(energy.watts)} W`, energy.cover, energy.low && "of the wrong chip")],
+            ["Extra attempts", amount(r.retry_runs_count) && join(String(r.retry_runs_count), attempts && `${costText(attempts)} for every attempt with a known cost`, attempts && cost?.low && "too low")],
+            ["Five scenes at once", r.suite_wall_verified && amount(r.suite_wall_s) && join(
+              `${timeText(r.suite_wall_s)} in total`,
+              amount(r.throughput_per_hour) && `${r.throughput_per_hour!.toFixed(1)} scenes an hour`,
+              amount(r.overlap) && `${r.overlap!.toFixed(2)}× overlap`,
+              amount(r.amortized_s) && `${timeText(r.amortized_s)} each`,
+            )],
           ]}
         />
       </section>
@@ -225,13 +231,14 @@ export function Details({ row: r, withoutVotes, hardwareRate, cutoff, score }: O
             ["Setup", recipe?.badge || recipe?.id],
             ["Context", recipe ? formatContextSlots(recipe.context_window, recipe.parallel_slots).replace("—", "") : ""],
             ["Weights licence", recipe?.weights_license],
-            ["Helpers at once", r.max_parallel_subagents ? `up to ${r.max_parallel_subagents}, who wrote ${Math.round(r.avg_modular_files ?? 0)} files per scene` : "None"],
-            ["Tokens written per scene", formatTokens(r.avg_output_tokens).replace("—", "")],
-            ["Tokens per second", r.effective_tok_per_s ? r.effective_tok_per_s.toFixed(1) : ""],
-            ["Frame rate", r.avg_fps ? `${Math.round(r.avg_fps)} fps${r.is_realtime ? ", real time in every scene" : ""}` : ""],
-            ["Human ratings", (r.tier_votes ?? 0) > 0 ? `${r.avg_realism_tier?.toFixed(1)} of 5, ${r.tier_votes} ratings` : "None verified"],
-            ["Taken for real", (r.fooling_total ?? 0) > 0 ? `${r.fooled_count} of ${r.fooling_total}, ${percent(r.fooling_rate)} (95% interval ${percent(r.fooling_ci_low)} to ${percent(r.fooling_ci_high)}), ${r.distinct_voters ?? 0} voters` : ""],
-            ["Side-by-side votes", r.votes > 0 ? `rating ${Math.round(r.rating)} ± ${Math.round(r.ci_half_width)}, ${r.wins} won, ${r.losses} lost, ${r.arena_opponents ?? 0} opponents` : "None"],
+            ["Helpers at once", rowHelpersText(r)],
+            ["Added source files per scene", rowFilesText(r)],
+            ["Tokens written per scene", rowTokensText(r)],
+            ["Tokens per second", rowSpeedText(r)],
+            ["Frame rate", rowFpsText(r)],
+            ["Human ratings", ratingsText(r)],
+            ["Taken for real", join(takenForRealText(r), takenForRealText(r) && amount(r.distinct_voters) && `${r.distinct_voters} voters`)],
+            ["Side-by-side votes", pairsText(r)],
             ["Best at one thing", r.badges?.length ? r.badges.map(badgeText).join("; ") : ""],
           ]}
         />
@@ -258,29 +265,26 @@ export function Details({ row: r, withoutVotes, hardwareRate, cutoff, score }: O
               </tr>
             </thead>
             <tbody>
-              {(r.scene_scores ?? []).map((s) => (
+              {(r.scene_scores ?? []).map((s) => {
+                const [spend, used, judged] = [sceneCost(r, s, wrong), sceneEnergy(s, wrong), sceneJudge(s)];
+                return (
                 <tr key={s.id}>
                   <th scope="row">
                     {s.run_id && s.completed ? <Link {...runLink(s.run_id, cutoff)}>{sceneName(s.id)}</Link> : sceneName(s.id)}
                     {sceneNotes(s).map((n) => <small key={n}>{n}</small>)}
                   </th>
                   <td>{points(s.score)}</td>
-                  <td>{typeof s.judge_score === "number" ? s.judge_score.toFixed(1) : "–"}</td>
-                  <td>{points(s.score_craft)}</td>
+                  <td>{judged === null ? "–" : judged.toFixed(1)}</td>
+                  <td>{judged === null && !s.score_craft ? "–" : points(s.score_craft)}</td>
                   <td>{points(s.score_speed)}</td>
                   <td>{points(s.score_efficiency)}</td>
-                  <td>{plainTime(s.wall_s).replace("Not measured", "–")}</td>
-                  <td>
-                    {plainCost(s.cost_effective_usd ?? s.cost_usd).replace("Not measured", "–")}
-                    {costTooLow({ scene_scores: [s] }, wrong) && <small>too low</small>}
-                  </td>
-                  <td>
-                    {formatWh(s.energy_wh).replace("—", "–")}
-                    {energyTooLow({ scene_scores: [s] }, wrong) && <small>too low</small>}
-                  </td>
-                  <td>{s.avg_fps ? `${Math.round(s.avg_fps)} fps` : "–"}</td>
+                  <td>{timeText(s.wall_s, "–")}</td>
+                  <td>{costText(spend, "–")}{spend?.low && <small>too low</small>}</td>
+                  <td>{energyText(used, "–")}{used?.low && <small>too low</small>}</td>
+                  <td>{fpsText(s.avg_fps, "–")}</td>
                 </tr>
-              ))}
+                );
+              })}
             </tbody>
           </table>
         </div>

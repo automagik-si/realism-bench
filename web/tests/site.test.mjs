@@ -2,8 +2,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { DOT_RADIUS, overlaps, placeLabels } from "../src/chart.ts";
+import { boardRequest, NO_FILTERS, pin } from "../src/board.ts";
 import { orderRows } from "../src/order.ts";
-import { costKind, criterionName, criterionText, judgeScore, missingPicture, plainCost, plainTime, programText, rankText, scoreParts, standingText, withoutReferences } from "../src/plain.ts";
+import { criterionName, criterionText, missingPicture, plainCost, plainTime, programText, rankText, scoreParts, standingText, withoutReferences } from "../src/plain.ts";
 import { costTooLow, energyTooLow, needsRuns, runCostTooLow, winnerTooLow } from "../src/power.ts";
 import { frameAt, SCENES } from "../src/scenes.ts";
 
@@ -95,12 +96,6 @@ test("the parts of a Suite 2.0 score add up to 10,000, in v2.2 and v2.3", () => 
   }
 });
 
-test("a judge's score is shown only when the server accepts it", () => {
-  const judge = { overall: 80 };
-  assert.equal(judgeScore({ judge, score: { scoring_version: "v2.2", judge_valid: false, judge_score: 80 } }), null);
-  assert.equal(judgeScore({ judge, score: { scoring_version: "v2.3", judge_valid: true, judge_score: 71 } }), 71);
-});
-
 test("a missing picture is called a failure only when the server says that the scene failed", () => {
   assert.equal(missingPicture(undefined), "Not finished");
   assert.equal(missingPicture({ completed: true, evaluated: true, passed: true }), "No picture");
@@ -147,9 +142,6 @@ test("a cost is marked too low only where the run's own data shows the wrong chi
   assert.equal(energyTooLow(scenes(["a", "missing"]), wrong), false, "a withdrawn reading is not shown");
   assert.equal(winnerTooLow({ cost_basis: "hybrid", selected_run_ids: ["a"] }, wrong), true);
   assert.equal(winnerTooLow({ cost_basis: "electricity", selected_run_ids: ["b"] }, wrong), false);
-  assert.equal(costKind("partial", true), "some scenes missing, too low");
-  assert.equal(costKind("electricity", true), "electricity, too low");
-  assert.equal(costKind("electricity"), "electricity only");
 });
 
 test("the large list of runs is asked for only when a v2.2 list has costs that rest on power", () => {
@@ -158,5 +150,17 @@ test("the large list of runs is asked for only when a v2.2 list has costs that r
   assert.equal(needsRuns(list("v2.3", "electricity")), false, "the server has withdrawn the wrong readings");
   assert.equal(needsRuns(list("v2.2", "billed")), false);
   assert.equal(needsRuns(list("v2.2", "missing", [{ winners: [{ cost_basis: "electricity" }] }])), true, "a winner that the list leaves out");
+  assert.equal(needsRuns({ scoring_version: "v2.2", rows: [{ scene_scores: [{ run_id: "a", cost_basis: "billed", energy_wh: 9 }] }] }), true, "a reading beside an API bill can be wrong too");
   assert.equal(needsRuns(null), false);
+});
+
+test("an address with vote_cutoff keeps its votes only for as long as it is open", () => {
+  const cutoffOf = (request) => new URL(request.url, "http://x").searchParams.get("vote_cutoff");
+  const old = "2026-12-10T00:00:00Z";
+  assert.equal(cutoffOf(boardRequest(NO_FILTERS, old)), old);
+  pin(old, { vote_cutoff_at: old });
+  assert.equal(cutoffOf(boardRequest(NO_FILTERS, "")), null, "back at the start page, the results are the current ones");
+  pin("", { vote_cutoff_at: "2026-12-22T10:00:00Z" });
+  assert.equal(cutoffOf(boardRequest({ ...NO_FILTERS, batch: true }, "")), "2026-12-22T10:00:00Z", "a filter does not change the votes");
+  assert.notEqual(boardRequest(NO_FILTERS, "").key, boardRequest(NO_FILTERS, old).key);
 });

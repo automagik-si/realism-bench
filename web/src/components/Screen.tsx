@@ -3,6 +3,7 @@ import { frameAt, sceneOf, timecode } from "../scenes.ts";
 import type { LeaderboardRow } from "../types";
 import { effortText, judgeWord, missingPicture, modelName, points } from "../plain.ts";
 import { Link, runLink } from "../nav";
+import { mark, sceneJudge } from "../values.ts";
 import { Frame } from "./Frame";
 import { MomentPicker, type Moment } from "./MomentPicker";
 
@@ -31,6 +32,7 @@ export function Screen({ rows, index, moment, shown, cutoff, onMoment, onIndex, 
   const row = rows[index];
   const against = other >= 0 && other !== index ? rows[other] : null;
   const scene = sceneOf(row, shown.scene.id);
+  const judged = sceneJudge(scene);
   const at = timecode(shown.scene.stops[shown.stop]);
   const step = (by: number) => onIndex((index + by + rows.length) % rows.length);
 
@@ -98,8 +100,8 @@ export function Screen({ rows, index, moment, shown, cutoff, onMoment, onIndex, 
               <span className="screen-facts">
                 {[
                   effortText(row.effort),
-                  typeof scene?.judge_score === "number" ? `${judgeWord({ judge_panel: scene.judge_panel })}: ${Math.round(scene.judge_score)} of 100 for this scene` : "",
-                  `overall score ${points(row.score)}`,
+                  judged === null ? "" : `${judgeWord({ judge_panel: scene?.judge_panel })}: ${Math.round(judged)} of 100 for this scene`,
+                  mark(row.score) === null ? "" : `overall score ${points(row.score)}`,
                 ]
                   .filter(Boolean)
                   .join(" · ")}

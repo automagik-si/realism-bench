@@ -1,4 +1,6 @@
 /* The compare, rate and about pages before their redesign. Goes away with them. */
+.earlier span, .earlier strong, .earlier div { min-width: 0; overflow-wrap: anywhere; }
+.earlier .btn, .earlier .badge, .earlier .video-head > strong { flex-shrink: 0; }
 .cinema-wrap {
   max-width: 1020px;
   margin: 0 auto;

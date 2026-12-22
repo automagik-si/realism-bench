@@ -14,6 +14,11 @@ export const ORDERS: { key: OrderKey; label: string }[] = [
   { key: "arena", label: "Side-by-side votes" },
 ];
 
+/** The score of a row, or null where the server did not send the one that was asked for. */
+export function rowScore(r: LeaderboardRow, withoutVotes: boolean): number | null {
+  return (withoutVotes ? r.score_automation : r.score) ?? null;
+}
+
 const orLast = (v: number | null | undefined, has: boolean | undefined = true) =>
   has && v && v > 0 ? v : Number.POSITIVE_INFINITY;
 
@@ -22,7 +27,7 @@ export function orderRows(rows: LeaderboardRow[], key: OrderKey, withoutVotes: b
   const by: OrderKey = withoutVotes && key === "score" ? "automation" : key;
   if (by === "score") return rows;
   const compare: Record<Exclude<OrderKey, "score">, (a: LeaderboardRow, b: LeaderboardRow) => number> = {
-    automation: (a, b) => (b.score_automation ?? b.score) - (a.score_automation ?? a.score),
+    automation: (a, b) => (rowScore(b, true) ?? -1) - (rowScore(a, true) ?? -1),
     rubric: (a, b) => (b.avg_judge_score ?? -1) - (a.avg_judge_score ?? -1),
     craft: (a, b) => craft(b, withoutVotes) - craft(a, withoutVotes),
     speed: (a, b) => less(orLast(a.avg_wall_s), orLast(b.avg_wall_s)),
@@ -41,7 +46,7 @@ export function orderRows(rows: LeaderboardRow[], key: OrderKey, withoutVotes: b
 }
 
 function craft(r: LeaderboardRow, withoutVotes: boolean): number {
-  return (withoutVotes ? r.score_craft_cold ?? r.score_craft : r.score_craft) ?? -1;
+  return (withoutVotes ? r.score_craft_cold : r.score_craft) ?? -1;
 }
 
 // Infinity minus Infinity is not a number, so two missing values are compared by hand.

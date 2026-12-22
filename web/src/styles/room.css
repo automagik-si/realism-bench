@@ -131,9 +131,10 @@
   gap: 12px 6px;
   padding: 0 var(--gutter) 28px;
 }
-.tile { display: grid; }
+.tile { display: grid; grid-template-columns: minmax(0, 1fr); }
 .tile > button, .tile > a {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   align-content: start;
   padding: 0;
   border: 0;
@@ -152,7 +153,7 @@
   font-size: 14.5px;
   line-height: 1.35;
 }
-.tile-name { text-wrap: balance; }
+.tile-name { min-width: 0; overflow-wrap: anywhere; text-wrap: balance; }
 .tile-score { font-weight: 600; font-variant-numeric: tabular-nums; }
 
 @media (min-width: 1700px) { .wall { grid-template-columns: repeat(5, minmax(0, 1fr)); } }
@@ -209,7 +210,7 @@
 .screen-picture:has(.screen-range:focus-visible) { outline: 3px solid var(--st-ring); outline-offset: 3px; }
 .screen-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px 32px; padding: 18px 0 20px; }
 .screen-who { display: flex; align-items: center; gap: 4px; }
-.screen-who > div { margin-left: 10px; }
+.screen-who > div { min-width: 0; margin-left: 10px; overflow-wrap: anywhere; }
 .screen-name { display: block; font-family: var(--head-font); font-weight: 450; font-size: 22px; line-height: 1.2; }
 .screen-facts { color: var(--room-muted); }
 .screen-tools { display: flex; align-items: center; gap: 12px; }

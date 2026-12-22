@@ -4,8 +4,10 @@ import { createContext, useContext, useEffect, useState } from "react";
 import { isSuite2Scoring } from "./plain.ts";
 import type { LeaderboardResponse, LeaderboardRow, OutlierCategoryWinner, RunBundle, RunMeta } from "./types";
 
-export const WRONG_CHIP =
-  "The power was read from the wrong chip, not from the graphics card that did the work. The real cost is higher, so the points for cost are too high.";
+const READING = "The power was read from the wrong chip, not from the graphics card that did the work.";
+export const WRONG_CHIP = `${READING} The real cost is higher, so the points for cost are too high.`;
+/** For the energy alone: an API bill does not rest on it. */
+export const WRONG_CHIP_ENERGY = `${READING} The real use of energy is higher.`;
 
 /**
  * hwmon and rapl read the processor and the graphics built into it, never an NVIDIA card. Where the
@@ -36,7 +38,11 @@ export function energyTooLow(setup: Setup, wrong: ReadonlySet<string>): boolean 
 
 /** The best at one thing come without their scenes. All of theirs have a cost. */
 export function winnerTooLow(w: Pick<OutlierCategoryWinner, "cost_basis" | "selected_run_ids">, wrong: ReadonlySet<string>): boolean {
-  return fromPower(w.cost_basis) && (w.selected_run_ids ?? []).some((id) => wrong.has(id));
+  return fromPower(w.cost_basis) && winnerWrongChip(w, wrong);
+}
+
+export function winnerWrongChip(w: Pick<OutlierCategoryWinner, "selected_run_ids">, wrong: ReadonlySet<string>): boolean {
+  return (w.selected_run_ids ?? []).some((id) => wrong.has(id));
 }
 
 /** The ids of the runs whose power was read from the wrong chip. */
@@ -48,13 +54,13 @@ let asked: Promise<ReadonlySet<string>> | null = null;
 
 /**
  * The list does not say where a reading came from, only the runs do. They are a large answer, so the
- * site asks for them only when the list has costs that rest on power. From v2.3 on the server has
+ * site asks for them only when the list has energy, or costs that rest on it. From v2.3 on the server has
  * already withdrawn the wrong readings, and there is nothing to ask.
  */
 export function needsRuns(data: LeaderboardResponse | null): boolean {
   if (!data || (isSuite2Scoring(data.scoring_version) && data.scoring_version !== "v2.2")) return false;
   const winners = (data.categories ?? []).flatMap((c) => c.winners);
-  return data.rows.some((r) => r.scene_scores?.some((s) => fromPower(s.cost_basis))) || winners.some((w) => fromPower(w.cost_basis));
+  return data.rows.some((r) => r.scene_scores?.some((s) => fromPower(s.cost_basis) || (s.energy_wh ?? 0) > 0)) || winners.some((w) => fromPower(w.cost_basis));
 }
 
 export function useWrongChipRuns(data: LeaderboardResponse | null): ReadonlySet<string> {
