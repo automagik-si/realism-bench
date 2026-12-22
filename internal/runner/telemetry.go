@@ -3,6 +3,7 @@ package runner
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
@@ -2576,10 +2577,13 @@ func parseOmpStyleUsageFiles(allFiles []string) *runstore.UsageInfo {
 			continue
 		}
 		sc := newJSONLScanner(f, fp)
+		sessionModel := "" // alex names the model once per file, omp in every message
 		for sc.Scan() {
 			var rec struct {
 				Type    string `json:"type"`
+				Model   string `json:"model"`
 				Message struct {
+					Model string `json:"model"`
 					Usage struct {
 						Input           int64 `json:"input"`
 						Output          int64 `json:"output"`
@@ -2595,6 +2599,9 @@ func parseOmpStyleUsageFiles(allFiles []string) *runstore.UsageInfo {
 			if json.Unmarshal(sc.Bytes(), &rec) != nil {
 				continue
 			}
+			if rec.Type == "session_meta" {
+				sessionModel = rec.Model
+			}
 			if rec.Type != "message" {
 				continue
 			}
@@ -2608,6 +2615,7 @@ func parseOmpStyleUsageFiles(allFiles []string) *runstore.UsageInfo {
 			out.OutputTokens += u.Output
 			out.ReasoningTokens += u.ReasoningTokens
 			out.CostUSD += u.Cost.Total
+			addServed(&out, cmp.Or(rec.Message.Model, sessionModel), u.Input+u.CacheWrite+u.CacheRead+u.Output)
 		}
 		_ = f.Close()
 	}
@@ -2945,6 +2953,7 @@ func parseQwenSessionUsageWithRuntimeDirs(workDir string, runtimeDirs []string, 
 			var rec struct {
 				Type          string     `json:"type"`
 				UUID          string     `json:"uuid"`
+				Model         string     `json:"model"`
 				UsageMetadata *qwenUsage `json:"usageMetadata"`
 				Message       struct {
 					UsageMetadata *qwenUsage `json:"usageMetadata"`
@@ -2999,6 +3008,7 @@ func parseQwenSessionUsageWithRuntimeDirs(workDir string, runtimeDirs []string, 
 				recTotal = uncached + cached + candidates
 			}
 			out.TotalTokens += recTotal
+			addServed(&out, rec.Model, recTotal)
 		}
 	}
 	if !matched {
