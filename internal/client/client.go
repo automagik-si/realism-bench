@@ -627,6 +627,12 @@ func submitChunked(httpClient *http.Client, cloudURL, token string, bundle runst
 				return SubmitResult{}, fmt.Errorf("upload segment %s: %w", base, uerr)
 			}
 		}
+		if videoSHA != "" {
+			// Optional: without a web copy the run page plays the master.
+			if err := submitWebCopy(httpClient, cloudURL, token, out.RunID, bundleRoot, privateInfos, bundle.Eval.VideoFile); err != nil {
+				fmt.Fprintf(os.Stderr, "WARN: no web copy for %s, its page will play the master: %v\n", out.RunID, err)
+			}
+		}
 	}
 
 	if out.URL != "" && strings.HasPrefix(out.URL, "/") {
