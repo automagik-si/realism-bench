@@ -145,7 +145,7 @@ export function RealityTest({ onOpenRun, onOpenArena, onOpenLeaderboard, onOpenM
                 </span>
                 <h2 style={{ margin: "0 0 8px", color: "var(--text)" }}>You&apos;ve rated every video!</h2>
                 <p style={{ maxWidth: 460, margin: "0 auto" }}>
-                  Check how your ratings changed the rankings, or compare two videos side by side.
+                  Thanks for rating! Ratings are not verified yet, so they do not change scores.
                 </p>
                 <div style={{ marginTop: 20, display: "flex", gap: 10, justifyContent: "center", flexWrap: "wrap" }}>
                   <button className="btn primary" onClick={onOpenLeaderboard}>
@@ -229,6 +229,9 @@ export function RealityTest({ onOpenRun, onOpenArena, onOpenLeaderboard, onOpenM
             <h1 className="reality-question">How realistic does this video look?</h1>
             <p className="subtitle" style={{ marginTop: 4 }}>
               Pick <strong>1–4</strong> if it still looks computer-made. Only pick <strong>5</strong> if it genuinely looks like real camera footage.
+            </p>
+            <p className="muted" style={{ margin: "6px 0 0" }}>
+              Ratings are not verified yet, so they do not change scores.
             </p>
           </div>
 
