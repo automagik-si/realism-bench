@@ -1,7 +1,13 @@
 package server
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
+	"log"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/automagik-si/realism-bench/v2/internal/runstore"
@@ -166,6 +172,28 @@ func TestParseSeasonRejectsBadData(t *testing.T) {
 	for _, seat := range sn.Panel.Seats {
 		if seat.Effort != "medium" {
 			t.Errorf("shipped seat: %+v", seat)
+		}
+	}
+}
+
+func TestStoreLogIsOneShortLine(t *testing.T) {
+	var out bytes.Buffer
+	old := log.Writer()
+	log.SetOutput(&out)
+	defer log.SetOutput(old)
+	for _, text := range []string{"x\n2026/12/22 15:00:00 FORGED", "x\r\x00\x1b[2Jy", strings.Repeat("Z", 1<<16), strings.Repeat("\n\x00\u2028", 1<<16)} {
+		r := httptest.NewRequest(http.MethodGet, "/start", nil)
+		r.URL.Path += text
+		out.Reset()
+		logStoreError(r, errors.New("open "+text+": permission denied"))
+		line, isLine := strings.CutSuffix(out.String(), "\n")
+		if !isLine || len(line) > 700 || strings.ContainsFunc(line, func(c rune) bool { return c < ' ' || c > '~' }) {
+			t.Errorf("%.40q logged %.200q", text, out.String())
+		}
+		for _, want := range []string{"GET /start", "open ", ": permission denied"} {
+			if !strings.Contains(line, want) {
+				t.Errorf("%.40q: no %q in %q", text, want, line)
+			}
 		}
 	}
 }

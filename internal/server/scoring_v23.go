@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -241,7 +242,17 @@ func judgeVerdictFor(version string, b *runstore.RunBundle) judgeVerdict {
 // logStoreError tells the operator why a request failed on the store. The answer itself must not
 // say it, because the cause can name local paths. The request path holds the endpoint and run ID.
 func logStoreError(r *http.Request, err error) {
-	log.Printf("store error: %s %q: %v", r.Method, r.URL.Path, err)
+	log.Printf("store error: %s: %s", logText(r.Method+" "+r.URL.Path), logText(err.Error()))
+}
+
+// logText quotes text that a visitor can influence, so that it stays on one line, and cuts it to
+// about 300 characters. The end stays, because a file error says there what went wrong.
+func logText(text string) string {
+	quoted := strconv.QuoteToASCII(text)
+	if len(quoted) <= 300 {
+		return quoted
+	}
+	return quoted[:200] + " ... " + quoted[len(quoted)-95:]
 }
 
 // writeStoreErr logs the cause and answers 500 with msg alone.
