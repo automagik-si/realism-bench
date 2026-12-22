@@ -30,6 +30,7 @@ export interface UsageInfo {
   cost_source?: string; // "harness" | "pricing_table" | "electricity" | "manual" | "hybrid"
   cost_coverage?: string; // "" | "complete" | "partial" | "incomplete"
   is_local?: boolean;
+  models_served?: Record<string, number>; // v2.3: tokens per model name, helpers included
 }
 
 export interface EnergyInfo {
@@ -121,6 +122,10 @@ export interface RunMeta {
   orchestration?: OrchestrationInfo | null;
   recipe?: RecipeInfo | null;
   submitted_url?: string;
+
+  // Scoring v2.3
+  sandbox?: string; // "bwrap" | "none"
+  failure?: { category: string; reason?: string; received_at?: string } | null;
 }
 
 export interface FPSWindow {
@@ -233,8 +238,38 @@ export interface JudgeReport {
   criteria: CriterionScore[];
 }
 
+// PanelReport is one judge's verdict under scoring v2.3, with the raw score.
+export interface PanelReport {
+  judge_harness?: string;
+  judge_model: string;
+  judge_effort?: string;
+  judged_at?: string;
+  overall: number;
+  correction?: number;
+  summary?: string;
+  strengths?: string[];
+  issues?: string[];
+  criteria?: CriterionScore[] | null;
+  blind?: boolean;
+  counted: boolean;
+  reason?: string; // why it does not count
+}
+
+export interface CorrectionNote {
+  date: string;
+  source: string;
+  reason: string;
+  fields?: string[]; // "usage", "energy", "failure"
+}
+
 export interface RunScoreSummary {
   scoring_version?: string;
+  judge_panel?: string;
+  failure_category?: string; // from v2.3 on, after corrections, only when the run did not pass
+  energy_status?: string; // "measured" | "estimated" | "not_measured" | "none"
+  usage?: UsageInfo | null;
+  corrections?: CorrectionNote[];
+  mixed_models?: boolean;
   total: number;
   human: number;
   craft?: number;
@@ -291,6 +326,7 @@ export interface RunBundle {
   meta: RunMeta;
   eval?: EvalReport | null;
   judge?: JudgeReport | null;
+  judges?: PanelReport[];
   score?: RunScoreSummary | null;
 }
 
@@ -381,6 +417,10 @@ export interface SceneScore {
   distinct_voters?: number;
   judge_score?: number | null;
   judge_model?: string;
+  judge_panel?: string;
+  judge_status?: string;
+  mixed_models?: boolean;
+  corrections?: CorrectionNote[];
   runs: number;
   run_id?: string;
   screenshot_url?: string;
@@ -470,6 +510,9 @@ export interface LeaderboardRow {
   judge_count?: number;
   judge_models?: string[];
   judge_status?: string;
+  judge_panel?: string;
+  attempts?: number;
+  mixed_models?: boolean;
   provisional?: boolean;
   eligible?: boolean;
   exclusion_reasons?: string[];
@@ -568,6 +611,8 @@ export interface LeaderboardRow {
 
 export interface LeaderboardResponse {
   active_suite: string;
+  season?: string;
+  judge_panel?: string;
   suite_versions: string[];
   scoring_version?: string;
   provisional?: boolean;
@@ -618,46 +663,6 @@ export interface ArenaVoteResponse {
   reveal_b?: RunBundle | null;
   real_take_a?: RealTake | null;
   real_take_b?: RealTake | null;
-}
-
-export const PROVIDER_COLORS: Record<string, string> = {
-  Anthropic: "#c68b67",
-  OpenAI: "#e2e8f0",
-  Google: "#4ade80",
-  DeepSeek: "#6366f1",
-  Alibaba: "#fb923c",
-  "Thinking Machines": "#a78bfa",
-  Meta: "#60a5fa",
-  xAI: "#c084fc",
-  Mistral: "#f97316",
-  Kimi: "#38bdf8",
-  NVIDIA: "#84cc16",
-  Local: "#2dd4bf",
-  Reality: "#f59e0b",
-  Other: "#94a3b8",
-};
-
-export function providerColor(provider?: string): string {
-  if (!provider) return PROVIDER_COLORS.Other;
-  return PROVIDER_COLORS[provider] || PROVIDER_COLORS.Other;
-}
-
-export const SCENE_LABELS: Record<string, { name: string; short: string }> = {
-  "r-rain-window": { name: "Rainy Window", short: "Rain" },
-  "r-glass-counter": { name: "Whiskey Glass", short: "Glass" },
-  "r-wet-lot": { name: "Wet Parking Lot", short: "Lot" },
-  "dusk-regatta": { name: "Sunset Sailboat", short: "Boat" },
-  "last-call": { name: "Midnight Diner", short: "Diner" },
-};
-
-export function sceneFriendlyName(id?: string): string {
-  if (!id) return "Scene";
-  return SCENE_LABELS[id]?.name || id;
-}
-
-export function sceneFriendlyShort(id?: string, fallback?: string): string {
-  if (id && SCENE_LABELS[id]) return SCENE_LABELS[id].short;
-  return fallback || id || "";
 }
 
 export function friendlyModelName(model: string, effort?: string, recipeModel?: string): string {
@@ -722,24 +727,6 @@ export function formatMinutes(sec?: number | null): string {
   if (mins < 1) return "<1 min";
   if (mins < 10) return `${mins.toFixed(1)} min`;
   return `${Math.round(mins)} min`;
-}
-
-export function formatUSD(usd?: number | null): string {
-  if (usd === undefined || usd === null || !Number.isFinite(usd) || usd <= 0) return "—";
-  if (usd < 0.001) {
-    return `$${usd.toFixed(6).replace(/0+$/, "").replace(/\.$/, "")}`;
-  }
-  if (usd < 0.01) {
-    const trimmed = usd.toFixed(6).replace(/0+$/, "");
-    const dec = trimmed.split(".")[1] || "";
-    if (dec.length <= 3) return `$${usd.toFixed(3)}`;
-    return `$${trimmed}`;
-  }
-  if (usd < 1) {
-    const three = usd.toFixed(3);
-    return three.endsWith("0") ? `$${usd.toFixed(2)}` : `$${three}`;
-  }
-  return `$${usd.toFixed(2)}`;
 }
 
 export function craftSourceLabel(src?: string): string {
@@ -839,45 +826,6 @@ export function buildAgentCopyText(r: RecipeInfo): string {
   if (card) parts.push(`Recipe Card: ${card}`);
   if (r.deploy_cmd) parts.push(`Deploy: ${r.deploy_cmd}`);
   return parts.join("\n");
-}
-
-export const ENGINE_COLORS: Record<string, string> = {
-  Strata: "#f97316",
-  SGLang: "#38bdf8",
-  vLLM: "#4ade80",
-  "llama.cpp": "#a78bfa",
-  tqLLM: "#f472b6",
-  MLX: "#2dd4bf",
-  Ollama: "#eab308",
-  Other: "#94a3b8",
-};
-
-const RECIPE_PALETTE = [
-  "#f97316",
-  "#38bdf8",
-  "#4ade80",
-  "#a78bfa",
-  "#f472b6",
-  "#2dd4bf",
-  "#eab308",
-  "#60a5fa",
-];
-
-export function engineGroupKey(row: LeaderboardRow): string {
-  const eng = (row.recipe?.engine || "").trim();
-  if (eng) return eng;
-  return row.provider || "Other";
-}
-
-export function inferenceColor(row: LeaderboardRow, colorByStack: boolean, stackIdx = 0): string {
-  if (!colorByStack) return providerColor(row.provider);
-  const eng = (row.recipe?.engine || "").trim();
-  if (eng) {
-    for (const [k, v] of Object.entries(ENGINE_COLORS)) {
-      if (k.toLowerCase() === eng.toLowerCase()) return v;
-    }
-  }
-  return RECIPE_PALETTE[stackIdx % RECIPE_PALETTE.length];
 }
 
 export function inferenceShortTag(recipe?: RecipeInfo | null): string {

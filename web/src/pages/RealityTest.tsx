@@ -1,11 +1,12 @@
+import "../styles/earlier.css";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { RealityNextResponse, RealityVoteResponse } from "../types";
 import {
   friendlyModelName,
   REALISM_TIERS,
   realismTierLabel,
-  sceneFriendlyName,
 } from "../types";
+import { sceneName } from "../scenes.ts";
 import { getVoterID } from "../voter";
 
 interface Props {
@@ -210,7 +211,7 @@ export function RealityTest({ onOpenRun, onOpenArena, onOpenLeaderboard, onOpenM
         </div>
         <div className="cinema-meta-bar">
           <div>
-            <strong>{sceneFriendlyName(clip.task)}</strong>
+            <strong>{sceneName(clip.task)}</strong>
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
             {typeof clip.total_clips === "number" && clip.total_clips > 0 && (

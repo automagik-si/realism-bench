@@ -1,0 +1,37 @@
+/* Tables and lists of facts, shared by the list and the run page */
+.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.parts { width: 100%; border-collapse: collapse; }
+.parts th { padding: 7px 0; text-align: left; font-weight: 600; line-height: 1.3; }
+.parts th span { display: block; font-weight: 400; font-size: var(--size-small); color: var(--muted); }
+.parts td { padding: 7px 0; vertical-align: middle; }
+.parts .num { width: 1%; padding-left: 14px; font-weight: 600; }
+.parts .num span { font-weight: 400; font-size: var(--size-small); color: var(--muted); }
+.parts-bar { width: 42%; padding-left: 16px !important; }
+.parts-bar > span { display: block; min-width: 4px; height: 8px; border-radius: 4px; background: var(--border-hi); overflow: hidden; }
+.parts-bar i { display: block; height: 100%; background: var(--accent); }
+.parts tfoot th, .parts tfoot td { border-top: 1px solid var(--border-hi); }
+
+.facts { display: grid; align-content: start; }
+.facts > div { display: grid; grid-template-columns: minmax(120px, 38%) minmax(0, 1fr); gap: 16px; padding: 7px 0; border-top: 1px solid var(--border); }
+.facts > div:first-child { border-top: 0; }
+.facts dt { color: var(--muted); }
+.facts dd { overflow-wrap: anywhere; }
+.parts + .facts { margin-top: 12px; border-top: 1px solid var(--border); }
+
+.scroll { overflow-x: auto; }
+.grid { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+.grid th, .grid td { padding: 8px 0 8px 18px; border-top: 1px solid var(--border); text-align: right; vertical-align: top; white-space: nowrap; }
+.grid thead th { border-top: 0; color: var(--muted); font-weight: 400; font-size: var(--size-small); }
+.grid th:first-child { padding-left: 0; text-align: left; font-weight: 600; }
+.grid small { display: block; font-weight: 400; color: var(--muted); white-space: normal; }
+.grid.text td:nth-child(2):nth-last-child(2) { text-align: left; }
+.grid.text th:first-child { min-width: 220px; white-space: normal; }
+
+.more { margin-top: 28px; border-top: 1px solid var(--border-hi); }
+.more > summary { cursor: pointer; padding: 13px 0; font-weight: 600; font-size: var(--size-lead); }
+.more > p { color: var(--muted); max-width: 76ch; margin-bottom: 12px; }
+.more h4 { margin: 28px 0 6px; }
+
+.too-low { color: var(--muted); font: 400 var(--size-small)/1.5 var(--sans); }
+.too-low summary { cursor: pointer; width: fit-content; padding: 4px 0; }
+.too-low p { max-width: 46ch; }

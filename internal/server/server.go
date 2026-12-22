@@ -119,6 +119,9 @@ type Server struct {
 	// arenas holds the manifest arenas under <store>/arenas, their open blind pairs and asset
 	// tokens. Each arena serializes its own votes; nil when there is no store.
 	arenas *arena.Engine
+
+	// frames makes and keeps the small versions of the stored frames.
+	frames *frameCache
 }
 
 func New(opts Options) *Server {
@@ -129,6 +132,7 @@ func New(opts Options) *Server {
 		challenges:     make(map[string]*realityChallenge),
 		allowedOrigins: compileAllowedOrigins(opts.AllowedOrigins),
 		arenas:         newArenaEngine(opts.Store),
+		frames:         newFrameCache(),
 	}
 }
 
@@ -6470,6 +6474,10 @@ func (s *Server) handleMedia(w http.ResponseWriter, r *http.Request) {
 	st, err := f.Stat()
 	if err != nil || !st.Mode().IsRegular() {
 		notFound()
+		return
+	}
+	key := frameKey{run: b.Meta.ID, rel: parts[2], size: st.Size(), modTime: st.ModTime()}
+	if s.frames != nil && s.frames.serveSmallFrame(w, r, key, f) {
 		return
 	}
 	http.ServeContent(w, r, path.Base(parts[2]), st.ModTime(), f)
