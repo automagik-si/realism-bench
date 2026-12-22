@@ -2225,7 +2225,8 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 
 	rawAllRuns, unmatchedCorrections, err := s.scoredRuns(scoring, taskFilter)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		code, msg := publicLoadError(err)
+		writeErr(w, code, msg)
 		return
 	}
 	visibleAllRuns := s.filterVisibleRuns(rawAllRuns)
@@ -4561,12 +4562,13 @@ func (s *Server) handleRunDetail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	b, err := s.loadRun(id)
-	if err != nil || !s.isRunVisible(b) {
-		if err != nil {
-			writeErr(w, http.StatusNotFound, err.Error())
-		} else {
-			writeErr(w, http.StatusNotFound, "run not found")
-		}
+	if err != nil {
+		code, msg := publicLoadError(err)
+		writeErr(w, code, msg)
+		return
+	}
+	if !s.isRunVisible(b) {
+		writeErr(w, http.StatusNotFound, "run not found")
 		return
 	}
 	scoring, err := s.scoringVersion(r.URL.Query())

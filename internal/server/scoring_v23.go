@@ -99,7 +99,7 @@ func parseSeason(raw []byte) (season, error) {
 	}
 	seated := map[string]bool{}
 	for _, seat := range sn.Panel.Seats {
-		if judgeKey(seat.Judge) == "" || !modelFamilies(seat.Judge)[seat.Family] || seated[seat.Family] {
+		if runstore.IsPlaceholderModel(seat.Judge) || !modelFamilies(seat.Judge)[seat.Family] || seated[seat.Family] {
 			return season{}, fmt.Errorf("season record: seat %q needs a concrete model of its own family, one seat per family", seat.Judge)
 		}
 		seated[seat.Family] = true
@@ -235,6 +235,15 @@ func judgeVerdictFor(version string, b *runstore.RunBundle) judgeVerdict {
 	return judgeVerdict{valid: valid, score: score, models: []string{model}}
 }
 
+// publicLoadError is the answer to a run that could not be loaded. It never holds the error's own
+// text, which can name local paths.
+func publicLoadError(err error) (code int, msg string) {
+	if errors.Is(err, runstore.ErrUnreadable) {
+		return http.StatusInternalServerError, "could not read the run store"
+	}
+	return http.StatusNotFound, "run not found"
+}
+
 // errPanelStore marks a failure of the store, not of the report. Its cause can name local paths,
 // so the endpoint answers only this text.
 var errPanelStore = errors.New("could not store the panel report")
@@ -257,6 +266,11 @@ func AddPanelReport(st *runstore.Store, runID string, jr runstore.JudgeReport) (
 	if err != nil {
 		return jr, err
 	}
+	return addPanelReport(st, b, jr)
+}
+
+// addPanelReport adds a checked report to a loaded run.
+func addPanelReport(st *runstore.Store, b runstore.RunBundle, jr runstore.JudgeReport) (runstore.JudgeReport, error) {
 	if b.JudgesErr != nil {
 		return jr, fmt.Errorf("%w: judges.json is unreadable and was left as it is: %w", errPanelStore, b.JudgesErr)
 	}
@@ -295,21 +309,25 @@ func (s *Server) handlePanelReport(w http.ResponseWriter, r *http.Request, runID
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	saved, pubID, code, err := func() (runstore.JudgeReport, string, int, error) {
+	saved, pubID, code, msg := func() (runstore.JudgeReport, string, int, string) {
 		s.patchMu.Lock()
 		defer s.patchMu.Unlock()
 		b, err := s.loadRun(runID)
 		if err != nil {
-			return jr, "", http.StatusNotFound, err
+			code, msg := publicLoadError(err)
+			return jr, "", code, msg
 		}
-		saved, err := AddPanelReport(s.opts.Store, b.Meta.ID, jr)
-		if errors.Is(err, errPanelStore) {
-			return saved, "", http.StatusInternalServerError, errPanelStore
+		saved, err := addPanelReport(s.opts.Store, b, jr)
+		switch {
+		case errors.Is(err, errPanelStore):
+			return saved, "", http.StatusInternalServerError, errPanelStore.Error()
+		case err != nil:
+			return saved, "", http.StatusBadRequest, err.Error()
 		}
-		return saved, runstore.PublicRunID(b.Meta), http.StatusBadRequest, err
+		return saved, runstore.PublicRunID(b.Meta), http.StatusOK, ""
 	}()
-	if err != nil {
-		writeErr(w, code, err.Error())
+	if msg != "" {
+		writeErr(w, code, msg)
 		return
 	}
 	saved.RunID = pubID

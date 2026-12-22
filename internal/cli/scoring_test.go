@@ -53,16 +53,21 @@ func writeVerdict(t *testing.T, content string) string {
 
 func stdoutOf(t *testing.T, fn func() error) string {
 	t.Helper()
+	return captureOf(t, &os.Stdout, fn)
+}
+
+func captureOf(t *testing.T, stream **os.File, fn func() error) string {
+	t.Helper()
 	r, w, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
 	}
-	old := os.Stdout
-	os.Stdout = w
+	old := *stream
+	*stream = w
 	out := make(chan string, 1)
 	go func() { b, _ := io.ReadAll(r); out <- string(b) }()
 	ferr := fn()
-	os.Stdout = old
+	*stream = old
 	_ = w.Close()
 	if ferr != nil {
 		t.Fatal(ferr)
@@ -138,6 +143,32 @@ func TestSubmitPatchSendsPanelReports(t *testing.T) {
 	stdoutOf(t, func() error { return cmdSubmit([]string{id, "--patch", "--cloud", ts.URL, "--token", "tok"}) })
 	if want := "PATCH /api/v1/submissions/" + id + "/judges"; len(paths) != 1 || paths[0] != want {
 		t.Errorf("requests %v, want only %s", paths, want)
+	}
+}
+
+func TestSubmitWarnsAboutUnreadablePanelReports(t *testing.T) {
+	st, id := seedScoredRun(t)
+	b, err := st.Load(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveJudge(b.Dir, runstore.JudgeReport{RunID: id, JudgeModel: "gemini-4-neon", Overall: 50}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(b.Dir, "judges.json"), []byte(`[{`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cloud, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(server.New(server.Options{Store: cloud, AllowSubmit: true, SubmitToken: "tok"}).Handler())
+	defer ts.Close()
+	for _, extra := range [][]string{nil, {"--patch", "--judge"}} {
+		args := append([]string{id, "--cloud", ts.URL, "--token", "tok"}, extra...)
+		if warned := captureOf(t, &os.Stderr, func() error { return cmdSubmit(args) }); !strings.Contains(warned, "judges.json") {
+			t.Errorf("submit %v: no warning in %q", extra, warned)
+		}
 	}
 }
 
