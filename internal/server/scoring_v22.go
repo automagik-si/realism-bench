@@ -205,7 +205,7 @@ type v22RunIdentity struct {
 
 func registerV22RunAliases(clipToRun map[string]v22RunIdentity, b runstore.RunBundle) {
 	sv := effectiveSuiteVersion(b.Meta.SuiteVersion)
-	if sv != tasks.SuiteVersionV2 {
+	if sv != tasks.SuiteVersionV2 || isPublishedFailure(b.Meta) { // v2.2 reads no failure records
 		return
 	}
 	ident := v22RunIdentity{
