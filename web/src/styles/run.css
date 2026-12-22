@@ -31,7 +31,7 @@
 .prose li { padding: 11px 0; border-top: 1px solid var(--border); }
 .points-made { margin-top: 44px; }
 .criteria { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 26px clamp(32px, 5vw, 80px); margin-top: 32px; }
-.criteria li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 5px 16px; align-items: baseline; }
+.criteria li { display: grid; align-content: start; grid-template-columns: minmax(0, 1fr) auto; gap: 5px 16px; align-items: baseline; }
 .criteria h3 { font-size: var(--size-body); }
 .criteria .num { font-weight: 600; }
 .criteria small { font-weight: 400; color: var(--muted); }
