@@ -223,6 +223,7 @@ func savePanel(t *testing.T, st *runstore.Store, model, scene string, reports ..
 // seedPanelReports gives every run a blind report from all three seats, own family included.
 func seedPanelReports(t *testing.T, st *runstore.Store) {
 	t.Helper()
+	server.DropJudgeCorrections(t)
 	for _, model := range []string{v23Neutral, v23OpenAI, v23Google, v23Claude} {
 		for _, scene := range canonicalV2Scenes {
 			if model == v23Google && scene == "last-call" {

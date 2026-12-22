@@ -1,6 +1,7 @@
 package server
 
 import (
+	"slices"
 	"testing"
 	"time"
 )
@@ -21,6 +22,18 @@ func OpenSeasonAt(t *testing.T, at time.Time) {
 
 // MixedModels is the rule for runs that more than one model served.
 var MixedModels = mixedModels
+
+// DropJudgeCorrections sets the judge corrections of the current season to 0 for one test, so that
+// its expectations do not follow the shipped numbers.
+func DropJudgeCorrections(t *testing.T) {
+	t.Helper()
+	old := currentSeason
+	currentSeason.Panel.Seats = slices.Clone(old.Panel.Seats)
+	for i := range currentSeason.Panel.Seats {
+		currentSeason.Panel.Seats[i].Correction = 0
+	}
+	t.Cleanup(func() { currentSeason = old })
+}
 
 // SetSubmitMemory changes how much of a submission is held in memory for one test.
 func SetSubmitMemory(t *testing.T, bytes int64) {

@@ -1,6 +1,6 @@
 # RFC v2.3: Better Evidence for Suite 2.0 Scoring
 
-- **Status:** Design approved. v2.2 stays the default until the owner approves the switch. Still to be set, both as data: the judge corrections (section 3.3) and the opening time of Season 1 (section 3.4).
+- **Status:** Design approved. v2.2 stays the default until the owner approves the switch. Still to be set, as data: the opening time of Season 1 (section 3.4).
 - **Scope:** Suite 2.0 only. Suite 1.0 and v2.2 results do not change.
 - **Base:** [`rfc-v2.2-outcome-first-scoring.md`](rfc-v2.2-outcome-first-scoring.md). Everything not mentioned here works as in v2.2.
 
@@ -72,15 +72,25 @@ The panel is data, not code. It is part of the season record (section 3.4) and h
 
 | Seat | Family | Effort used | Correction |
 | --- | --- | --- | --- |
-| `gemini-4-neon` | Google | medium | 0 until measured |
-| `gpt-6.3-astra` | OpenAI | medium, standard service tier | 0 until measured |
-| `claude-opus-5-6` | Anthropic | medium | 0 until measured |
+| `gemini-4-neon` | Google | medium | -0.9 |
+| `gpt-6.3-astra` | OpenAI | medium, standard service tier | -2.5 |
+| `claude-opus-5-6` | Anthropic | medium | +3.4 |
 
 The **expected judges** of a run are the seats whose family did not produce it. The run's judge score is the mean of `raw score + correction` over the expected judges, clamped to 0-100. Visual Craft uses it divided by 100. A Google, OpenAI or Anthropic model is therefore judged by the other two seats, and any other model by all three. A panel with two seats, or other corrections, needs only a change to the data. Every leaderboard and every score names the panel's `id`. The effort is part of the record; the server does not check it against a report.
 
-**Why corrections.** Judges use the scale differently. On the same 20 runs, Claude Opus 5.6 at medium effort scored 4.4 points below the mean of the other two (95% interval 3.1 to 5.7), with almost the same slope (0.98) and nearly the same order (rank correlation 0.95 and 0.93). Because each model skips its own family's judge, a plain mean would favour the family whose judge is strictest. One constant per seat removes that.
+**Why corrections.** Judges use the scale differently. In a first test on 20 runs, Claude Opus 5.6 at medium effort scored 4.4 points below the mean of the other two (95% interval 3.1 to 5.7), with almost the same slope (0.98) and nearly the same order (rank correlation 0.95 and 0.93). Because each model skips its own family's judge, a plain mean would favour the family whose judge is strictest. One constant per seat removes that.
 
-**Where they come from.** The constants are measured on a fixed set of reference runs, made by models that no judge is related to: open-weight models, without Gemma. Every seat scores all of them. Until the full panel has been run, all corrections are 0 and v2.3 scores are drafts.
+**Where they come from.** The constants are measured on a fixed set of reference runs, made by models that no judge is related to: open-weight models, without Gemma. Every seat scores all of them. The constant of a judge is the mean of all three judges minus that judge's own mean, so the constants add up to 0.
+
+For `panel-2`, every seat outside a run's own family judged all 165 published Suite 2.0 runs blind at medium effort: 467 verdicts. The 137 reference runs among them give:
+
+| Seat | Correction | 95% interval |
+| --- | --- | --- |
+| `gemini-4-neon` | -0.9 | -1.4 to -0.4 |
+| `gpt-6.3-astra` | -2.5 | -2.9 to -2.0 |
+| `claude-opus-5-6` | +3.4 | +3.0 to +3.8 |
+
+**Known limit: strong runs.** One constant fits best where most reference runs lie, between 25 and 40 points. On the few runs above 60, two seats are still stricter than `gemini-4-neon` after the correction: `claude-opus-5-6` by 6.0 points (6 runs) and `gpt-6.3-astra` by 5.2 points (7 runs). This matters because the seats differ by family. A Google model is never judged by `gemini-4-neon`, an OpenAI model is judged by it and `claude-opus-5-6`, and an Anthropic model by it and `gpt-6.3-astra`. Strong OpenAI and Anthropic models are therefore affected about equally, and a strong Google model gets only the two stricter seats. A better correction needs more strong runs from models that no judge is related to.
 
 **If an expected report is missing, the run has no valid judgement.** It is never averaged over the reports that happen to exist. As with a missing judge in v2.2, craft gets `j = 0`, `score_high` shows the ceiling, the row is `provisional` and it has no rank. `judge_status` is `partial` when some expected reports exist and `pending` when none do. It is `error`, on the run and on its leaderboard row, when the stored reports cannot be read, because the run may have been judged.
 
@@ -91,11 +101,11 @@ All rows judged by the same panel are comparable, so different judges on differe
 Frontier models change quickly, and a score should not move because a judge was replaced. So the panel is locked for a season. The season is one data record:
 
 ```json
-{"id": "season-1", "opens_at": null, "panel": {"id": "panel-1", "seats": []}}
+{"id": "season-1", "opens_at": null, "panel": {"id": "panel-2", "seats": []}}
 ```
 
 - `opens_at` is the opening time. It is unset for now; the owner sets it at the switch. It matters only for failed runs (section 6).
-- Changing a seat or a correction means a new panel `id`, and every run is rescored by the new panel. The old season's board stays archived and is not compared with the new one.
+- Changing a seat or a correction means a new panel `id`, and every run is rescored by the new panel. `panel-1` had the same seats with corrections of 0 and was never the default; `panel-2` has the measured ones. The old season's board stays archived and is not compared with the new one.
 - A new judge must first pass an **entry test**: it scores the reference runs, and its order, slope and spread are compared with the seated judges before it gets a seat and a correction.
 
 ## 4. Energy

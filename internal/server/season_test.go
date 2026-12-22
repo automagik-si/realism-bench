@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -86,6 +87,9 @@ func TestPanelCountsOnlyBlindValidReports(t *testing.T) {
 // Reports as judges.json may hold them, whoever wrote the file.
 func TestPanelChecksStoredReports(t *testing.T) {
 	p := mustSeason(t, string(seasonJSON)).Panel
+	for i := range p.Seats {
+		p.Seats[i].Correction = 0
+	}
 	judge := func(first string) judgeVerdict {
 		var reports []runstore.JudgeReport
 		raw := `[` + first + `,{"judge_model":"gpt-6.3-astra","overall":60,"blind":true},{"judge_model":"claude-opus-5-6","overall":30,"blind":true}]`
@@ -169,10 +173,16 @@ func TestParseSeasonRejectsBadData(t *testing.T) {
 	if len(sn.Panel.Seats) != 3 || sn.OpensAt != nil {
 		t.Errorf("shipped season: %+v", sn)
 	}
+	sum := 0.0
 	for _, seat := range sn.Panel.Seats {
+		sum += seat.Correction
 		if seat.Effort != "medium" {
 			t.Errorf("shipped seat: %+v", seat)
 		}
+	}
+	// Each correction is the mean of all judges minus the judge's own, so only rounding is left.
+	if math.Abs(sum) > 0.2 {
+		t.Errorf("the shipped corrections add up to %v", sum)
 	}
 }
 
