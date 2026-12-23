@@ -302,106 +302,23 @@ const runtimeAntiCheatJS = `(() => {
   } catch {}
 })();`
 
-type chromeSession struct {
-	cmd      *exec.Cmd
-	cdp      *cdpClient
-	userData string
-}
-
-func (s *chromeSession) Close() {
-	if s == nil {
-		return
-	}
-	if s.cdp != nil {
-		s.cdp.Close()
-	}
-	if s.cmd != nil && s.cmd.Process != nil {
-		_ = s.cmd.Process.Kill()
-		_ = s.cmd.Wait()
-	}
-	if s.userData != "" {
-		_ = os.RemoveAll(s.userData)
-	}
-}
-
 func launchSceneChrome(ctx context.Context, width, height int, uncapped bool) (*chromeSession, error) {
-	chromeBin, err := findChrome()
-	if err != nil {
-		return nil, err
-	}
-	dbgPort, err := pickPort()
-	if err != nil {
-		return nil, err
-	}
-	userData, err := os.MkdirTemp("", "rb-chrome-*")
-	if err != nil {
-		return nil, err
-	}
-	args := []string{
-		"--headless=new",
-		"--no-sandbox",
-		"--disable-dev-shm-usage",
-		"--disable-extensions",
-		"--no-first-run",
-		"--no-default-browser-check",
-		"--disable-background-networking",
-		"--mute-audio",
-		"--enable-unsafe-webgpu",
-		"--ignore-gpu-blocklist",
-		"--remote-allow-origins=*",
-		fmt.Sprintf("--window-size=%d,%d", width, height),
-		fmt.Sprintf("--remote-debugging-port=%d", dbgPort),
-		fmt.Sprintf("--user-data-dir=%s", userData),
-	}
+	flags := []string{fmt.Sprintf("--window-size=%d,%d", width, height)}
 	if runtime.GOOS == "linux" && os.Getenv("REALISM_BENCH_SW_GL") != "1" {
-		args = append(args, "--use-gl=angle", "--use-angle=vulkan", "--enable-features=Vulkan")
+		flags = append(flags, "--use-gl=angle", "--use-angle=vulkan", "--enable-features=Vulkan")
 	}
 	if uncapped {
-		args = append(args, "--disable-gpu-vsync", "--disable-frame-rate-limit")
+		flags = append(flags, "--disable-gpu-vsync", "--disable-frame-rate-limit")
 	}
-	args = append(args, "about:blank")
-
-	var chromeErr bytes.Buffer
-	cmd := exec.CommandContext(ctx, chromeBin, args...)
-	cmd.Stderr = &chromeErr
-	if err := cmd.Start(); err != nil {
-		_ = os.RemoveAll(userData)
-		return nil, fmt.Errorf("start chrome: %w", err)
-	}
-	wsURL, err := waitDevToolsWS(dbgPort, 15*time.Second)
+	sess, err := startChrome(ctx, chromeStartTimeout, flags,
+		cdpCall{"Page.addScriptToEvaluateOnNewDocument", map[string]any{"source": runtimeAntiCheatJS}},
+		metricsOverride(width, height))
 	if err != nil {
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-		_ = os.RemoveAll(userData)
-		detail := strings.TrimSpace(chromeErr.String())
-		if len(detail) > 400 {
-			detail = detail[len(detail)-400:]
-		}
-		if detail != "" {
-			return nil, fmt.Errorf("%w (stderr: %s)", err, detail)
-		}
 		return nil, err
 	}
-	cdp, err := dialCDP(wsURL)
-	if err != nil {
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-		_ = os.RemoveAll(userData)
-		return nil, err
-	}
-	sess := &chromeSession{cmd: cmd, cdp: cdp, userData: userData}
-
-	_, _ = cdp.call("Page.enable", nil)
-	_, _ = cdp.call("Runtime.enable", nil)
-	_, _ = cdp.call("Network.enable", nil)
-	_, _ = cdp.call("Network.setCacheDisabled", map[string]any{"cacheDisabled": true})
-	_, _ = cdp.call("Page.addScriptToEvaluateOnNewDocument", map[string]any{"source": runtimeAntiCheatJS})
-	_, _ = cdp.call("Emulation.setDeviceMetricsOverride", map[string]any{
-		"width": width, "height": height, "deviceScaleFactor": 1, "mobile": false,
-	})
-	cdp.eventMu.Lock()
-	cdp.enforceNetPolicy = true
-	cdp.eventMu.Unlock()
+	sess.cdp.eventMu.Lock()
+	sess.cdp.enforceNetPolicy = true
+	sess.cdp.eventMu.Unlock()
 	return sess, nil
 }
 
@@ -661,14 +578,18 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 
 	sess, err := launchSceneChrome(ctx, capW, capH, false)
 	if err != nil {
-		rep.FailureReason = fmt.Sprintf("chrome launch: %v", err)
-		_ = store.SaveEval(bundle.Dir, rep)
-		return rep, nil
+		return runstore.EvalReport{}, notEvaluated(bundle, err)
 	}
 	defer sess.Close()
 
 	logStep("[2/4] Running Chrome conformance, tile determinism, counterfactual & 4-angle off-rail probes…")
 	probeRes, probeErr := runSceneProbes(ctx, sess.cdp, baseURL, rep.EvalSeed, task, rail, pol, shotDir, offRailDir, &rep)
+	if err := ctx.Err(); err != nil {
+		return runstore.EvalReport{}, notEvaluated(bundle, err)
+	}
+	if errors.Is(probeErr, errChromeStart) {
+		return runstore.EvalReport{}, notEvaluated(bundle, probeErr)
+	}
 	if probeErr != nil {
 		rep.FailureReason = probeErr.Error()
 	}
@@ -698,19 +619,25 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 	collectSessionTelemetry(sess.cdp, &rep)
 	sess.Close()
 
-	// 9. Separate uninterrupted wall-clock FPS pass (Axis 2 — never blocks Axis 1/3!)
+	// 9. Separate uninterrupted wall-clock FPS pass (Axis 2 — a low or failed measurement never blocks
+	// Axis 1/3)
+	var (
+		fpsErr    error
+		fpsLoaded bool // an attempt got as far as the submission, so the result is the submission's
+	)
 	if !opts.SkipFPS && probeErr == nil {
 		logStep("[4/4] Measuring uncapped real-time hardware FPS…")
 		fpsDur := task.Scene.DurationS
 		if opts.VideoSeconds > 0 && float64(opts.VideoSeconds) < fpsDur {
 			fpsDur = float64(opts.VideoSeconds)
 		}
-		_, _ = runRealtimeFPSPass(ctx, 2, 400*time.Millisecond, func(int) (float64, error) {
+		_, fpsErr = runRealtimeFPSPass(ctx, 2, 400*time.Millisecond, func(int) (float64, error) {
 			fpsSess, ferr := launchSceneChrome(ctx, capW, capH, true)
 			if ferr != nil {
-				return 0, fmt.Errorf("chrome launch: %w", ferr)
+				return 0, ferr
 			}
 			defer fpsSess.Close()
+			defer func() { fpsLoaded = fpsLoaded || fpsSess.cdp.navigated.Load() }()
 			merr := measureSceneRealtimeFPS(ctx, fpsSess.cdp, baseURL, rep.EvalSeed, task, fpsDur, pol, &rep)
 			// Runtime hook hits and disallowed requests count from every attempt, failed or not.
 			collectSessionTelemetry(fpsSess.cdp, &rep)
@@ -729,6 +656,15 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 		rep.FailureReason = firstSceneFailureReason(&rep, task, probeRes)
 	}
 
+	if err := ctx.Err(); err != nil {
+		return runstore.EvalReport{}, notEvaluated(bundle, err)
+	}
+	// Without this, a run that passed would get 0 points for performance because Chrome did not start. A
+	// run that failed the gate keeps its verdict: no frame rate can change it.
+	if rep.Passed && !fpsLoaded && errors.Is(fpsErr, errChromeStart) {
+		return runstore.EvalReport{}, notEvaluated(bundle, fpsErr)
+	}
+
 	if err := store.SaveEval(bundle.Dir, rep); err != nil {
 		return rep, err
 	}
@@ -741,6 +677,8 @@ type probeSummary struct {
 	// OffRailErr is the first Probe D failure; it never holds a path separator so the public
 	// leaderboard shows it as is.
 	OffRailErr string
+	// CounterfactualErr is the first Probe E failure. It may hold the text of a page error.
+	CounterfactualErr string
 }
 
 // offRailFrameChanged reports whether b differs visibly from a: its max tile MAE reaches
@@ -1019,44 +957,8 @@ func runSceneProbes(
 
 	// Probe E: Counterfactual causal intervention (if defined by the task)
 	if cf := task.Scene.Counterfactual; cf != nil {
-		cfOK := true
-		dt := 0.25
-		tPre := math.Max(0, cf.FlipTimeS-dt)
-		tPost := math.Min(rail.DurationS, cf.FlipTimeS+dt)
-		ctrlOn := map[string]float64{cf.Control: cf.OnValue}
-		ctrlOff := map[string]float64{cf.Control: cf.OffValue}
-
-		// Pre-flip invariance: default rail vs explicit pre-flip on-state must match
-		_, err1 := sceneSeek(cdp, tPre, nil, pol.SeekRandomTimeout)
-		pngPreA, err2 := capturePNG(cdp)
-		_, err3 := sceneSeek(cdp, tPre, ctrlOn, pol.SeekRandomTimeout)
-		pngPreB, err4 := capturePNG(cdp)
-		if err1 != nil || err2 != nil || err3 != nil || err4 != nil {
-			cfOK = false
-		} else if imgPreA, e1 := decodePNGImage(pngPreA); e1 == nil {
-			if imgPreB, e2 := decodePNGImage(pngPreB); e2 == nil {
-				if CompareTiles(imgPreA, imgPreB, pol.TileSizePx).MaxTileMAE > pol.DeterminismMaxTileMAE {
-					cfOK = false
-				}
-			}
-		}
-
-		// Post-flip causal divergence: on vs off must visibly change rendered tiles
-		_, err5 := sceneSeek(cdp, tPost, ctrlOn, pol.SeekRandomTimeout)
-		pngPostOn, err6 := capturePNG(cdp)
-		_, err7 := sceneSeek(cdp, tPost, ctrlOff, pol.SeekRandomTimeout)
-		pngPostOff, err8 := capturePNG(cdp)
-		if err5 != nil || err6 != nil || err7 != nil || err8 != nil {
-			cfOK = false
-		} else if imgOn, e1 := decodePNGImage(pngPostOn); e1 == nil {
-			if imgOff, e2 := decodePNGImage(pngPostOff); e2 == nil {
-				diff := CompareTiles(imgOn, imgOff, pol.TileSizePx)
-				if diff.MaxTileMAE < pol.CounterfactualMinTileMAE {
-					cfOK = false
-				}
-			}
-		}
-		rep.CounterfactualOK = boolPtr(cfOK)
+		summary.CounterfactualErr = probeCounterfactual(cdp, *cf, rail.DurationS, pol)
+		rep.CounterfactualOK = boolPtr(summary.CounterfactualErr == "")
 	}
 
 	// Probe F: Reload stability (same evalSeed after fresh page reload)
@@ -1128,6 +1030,61 @@ func runSceneProbes(
 	}
 	rep.ParityOK = boolPtr(parityOK)
 	return summary, nil
+}
+
+// probeCounterfactual checks that the control changes nothing before its flip time and something visible
+// after it. It returns "" or what failed first: the step with its error, or the measured value with its
+// limit.
+func probeCounterfactual(cdp *cdpClient, cf tasks.CounterfactualSpec, durationS float64, pol Policy) string {
+	var failure string
+	fail := func(format string, args ...any) {
+		if failure == "" {
+			failure, _, _ = strings.Cut(fmt.Sprintf(format, args...), "\n") // without a JavaScript stack
+		}
+	}
+	// frames captures t under both sets of controls, and compares them unless a step failed.
+	frames := func(when string, t float64, a, b map[string]float64) (TileDiffStats, bool) {
+		var imgs []image.Image
+		failed := false
+		for _, controls := range []map[string]float64{a, b} {
+			with := ""
+			if v, ok := controls[cf.Control]; ok {
+				with = fmt.Sprintf(" with value %g", v)
+			}
+			if _, err := sceneSeek(cdp, t, controls, pol.SeekRandomTimeout); err != nil {
+				failed = true
+				fail("%s, seek(%.2f)%s: %v", when, t, with, err)
+			}
+			raw, err := capturePNG(cdp)
+			if err != nil {
+				failed = true
+				fail("%s, capture at t=%.2f%s: %v", when, t, with, err)
+			}
+			if img, err := decodePNGImage(raw); err == nil {
+				imgs = append(imgs, img)
+			}
+		}
+		if failed || len(imgs) != 2 {
+			return TileDiffStats{}, false
+		}
+		return CompareTiles(imgs[0], imgs[1], pol.TileSizePx), true
+	}
+
+	const dt = 0.25
+	on := map[string]float64{cf.Control: cf.OnValue}
+	off := map[string]float64{cf.Control: cf.OffValue}
+
+	// Pre-flip invariance: default rail vs explicit pre-flip on-state must match
+	tPre := math.Max(0, cf.FlipTimeS-dt)
+	if diff, ok := frames("before the flip", tPre, nil, on); ok && diff.MaxTileMAE > pol.DeterminismMaxTileMAE {
+		fail("before the flip, t=%.2f: max tile MAE %.3f, want at most %.3f", tPre, diff.MaxTileMAE, pol.DeterminismMaxTileMAE)
+	}
+	// Post-flip causal divergence: on vs off must visibly change rendered tiles
+	tPost := math.Min(durationS, cf.FlipTimeS+dt)
+	if diff, ok := frames("after the flip", tPost, on, off); ok && diff.MaxTileMAE < pol.CounterfactualMinTileMAE {
+		fail("after the flip, t=%.2f: max tile MAE %.3f, want at least %.3f", tPost, diff.MaxTileMAE, pol.CounterfactualMinTileMAE)
+	}
+	return failure
 }
 
 func captureSeekSteppedVideo(
@@ -1642,7 +1599,11 @@ func firstSceneFailureReason(rep *runstore.EvalReport, task tasks.Task, p probeS
 	case rep.ParityOK != nil && !*rep.ParityOK:
 		return "live playback diverged from seek(t)"
 	case task.Scene.Counterfactual != nil && rep.CounterfactualOK != nil && !*rep.CounterfactualOK:
-		return fmt.Sprintf("counterfactual intervention %q failed", task.Scene.Counterfactual.Control)
+		reason := fmt.Sprintf("counterfactual intervention %q failed", task.Scene.Counterfactual.Control)
+		if p.CounterfactualErr != "" {
+			reason += ": " + p.CounterfactualErr
+		}
+		return reason
 	case rep.MotionOK != nil && !*rep.MotionOK:
 		return "scene appears static across timestamps"
 	case rep.OffRailOK != nil && !*rep.OffRailOK:
@@ -1948,12 +1909,17 @@ func Check(ctx context.Context, workDir string, opts CheckOptions) (runstore.Eva
 
 	sess, err := launchSceneChrome(ctx, opts.Width, opts.Height, false)
 	if err != nil {
-		rep.FailureReason = fmt.Sprintf("chrome launch: %v", err)
-		return rep, nil
+		return runstore.EvalReport{}, notChecked(err)
 	}
 	defer sess.Close()
 
 	probeRes, probeErr := runSceneProbes(ctx, sess.cdp, baseURL, rep.EvalSeed, task, rail, pol, "", "", &rep)
+	if err := ctx.Err(); err != nil {
+		return runstore.EvalReport{}, notChecked(err)
+	}
+	if errors.Is(probeErr, errChromeStart) {
+		return runstore.EvalReport{}, notChecked(probeErr)
+	}
 	if probeErr != nil {
 		rep.FailureReason = probeErr.Error()
 	}
@@ -1966,6 +1932,10 @@ func Check(ctx context.Context, workDir string, opts CheckOptions) (runstore.Eva
 		rep.FailureReason = firstSceneFailureReason(&rep, task, probeRes)
 	}
 	return rep, nil
+}
+
+func notChecked(err error) error {
+	return fmt.Errorf("the scene could not be checked, so this says nothing about it: %w", err)
 }
 
 // --- Shared Server & Math Helpers ---

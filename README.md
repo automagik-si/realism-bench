@@ -50,9 +50,9 @@ go build -o bin/realism-bench ./cmd/realism-bench
 ### Suite Versioning & Scoring (0 – 10,000)
 
 - **Suite `v1.0` (Standard):** Human Visual Quality (`3,000`) + "Fooled Me" Bonus (`3,000`) + Conformance Gate (`2,500`) + Real-Time Smoothness (`1,500`).
-- **Suite `v2.0` (Parallel Swarm):** Preserves the exact same locked camera rails and conformance gates. Under scoring v2.2, each scene earns Conformance Gate (`1,600`) + Rendering (`400`) + Visual Craft (`6,200`) + Human Reality Test (`400`) + Delivery Speed (`600`) + Cost Efficiency (`800`); a scene that fails the gate scores zero. Parallel subagent orchestration is recorded as telemetry and earns no points. Full contract: [`docs/rfc-v2.2-outcome-first-scoring.md`](docs/rfc-v2.2-outcome-first-scoring.md).
-  - **Who judges:** an independent AI judge scores Visual Craft, and verified human ratings blend in when they exist. Only verified human ratings count toward the score. Side-by-side picks feed a separate Arena rating with no weight in the score.
-  - **On realism.automagik.si today:** verified voting is not switched on yet, so human ratings do not change scores. Scores are provisional because runs were judged by different AI judges.
+- **Suite `v2.0` (Parallel Swarm):** Preserves the exact same locked camera rails and conformance gates. Under scoring v2.3, each scene earns Conformance Gate (`1,600`) + Rendering (`400`) + Visual Craft (`6,200`) + Human Reality Test (`400`) + Delivery Speed (`600`) + Cost Efficiency (`800`); a scene that fails the gate scores zero. Parallel subagent orchestration is recorded as telemetry and earns no points. Full contract: [`docs/rfc-v2.2-outcome-first-scoring.md`](docs/rfc-v2.2-outcome-first-scoring.md) for the points and formulas, and [`docs/rfc-v2.3-scoring-evidence.md`](docs/rfc-v2.3-scoring-evidence.md) for the evidence that v2.3 puts into them. The v2.2 scores stay available in the API with `?scoring=v2.2`.
+  - **Who judges:** a fixed panel of three AI judges scores Visual Craft without being told which model made the scene. No judge scores a run of its own model family. Verified human ratings blend in when they exist. Only verified human ratings count toward the score. Side-by-side picks feed a separate Arena rating with no weight in the score.
+  - **On realism.automagik.si today:** verified voting is not switched on yet, so human ratings do not change scores. A setup with incomplete evidence, for example an unknown cost, keeps its score but has no rank.
 
 ---
 
@@ -93,6 +93,8 @@ realism-bench submit <run-id>  # also uploads a small web copy for the run page 
 realism-bench serve --addr 0.0.0.0:8080 --token "$REALISM_BENCH_SUBMIT_TOKEN"
 ```
 
+`submit` and the server take a model, route or recipe name only when all of it reads as a public model name: `org/model` with the usual tags and revisions, or a link to a model on Hugging Face or GitHub. File paths, hosts, IP addresses and logins are refused, and so is every form they do not know; replace such a name with `org/model`.
+
 ### Agent sandbox
 
 On Linux, `run` starts the agent inside [bubblewrap](https://github.com/containers/bubblewrap), so it cannot read other runs, the local judge rubrics or your submit token, and does not pick up your personal agents, skills, hooks, MCP servers or model overrides. Install it with your package manager (`apt install bubblewrap`). If it does not work, `run` stops and tells you why; `--sandbox=off` runs without it. macOS runs are not sandboxed and print a warning. If a harness needs another path, add `--sandbox-bind ~/path` (or `~/path:rw`); personal configuration cannot be added back this way. Limits and design: [docs/rfc-agent-run-sandbox.md](docs/rfc-agent-run-sandbox.md).
@@ -105,9 +107,11 @@ Realism Mark exposes stable read endpoints consumed by external boards (includin
 
 - `GET /api/v1/health` — Service health, supported suite versions, and upload capability
 - `GET /api/v1/tasks` — Scene ladder metadata and run counts
-- `GET /api/v1/leaderboard?suite=1.0|2.0[&task=<id>][&complete=1]` — Versioned rankings, per-scene breakdown, cost/energy, orchestration, and optional recipe provenance
+- `GET /api/v1/leaderboard?suite=1.0|2.0[&task=<id>][&complete=1][&scoring=v2.2]` — Versioned rankings, per-scene breakdown, cost/energy, orchestration, and optional recipe provenance
 - `GET /api/v1/runs[?suite=1.0|2.0][&task=<id>]` — Evaluated runs with host-neutral public metadata
-- `GET /api/v1/runs/<run-id>` — Full run detail, conformance gates, telemetry, and computed score summary
+- `GET /api/v1/runs/<run-id>[?scoring=v2.2]` — Full run detail, conformance gates, telemetry, and computed score summary
+
+Without `scoring`, Suite 2.0 answers use scoring v2.3.
 
 ---
 

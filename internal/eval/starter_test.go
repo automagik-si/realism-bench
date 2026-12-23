@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/automagik-si/realism-bench/v2/internal/hangtest"
 	"github.com/automagik-si/realism-bench/v2/internal/runstore"
 	"github.com/automagik-si/realism-bench/v2/internal/tasks"
 )
@@ -1472,8 +1473,8 @@ func TestFix47StarterGateNewlyAddedSceneFiles(t *testing.T) {
 			if res.err != nil || res.unmod {
 				t.Fatalf("newly added FIFO src/added-fifo.js = (%v, %v), want (false, nil)", res.unmod, res.err)
 			}
-		case <-time.After(3 * time.Second):
-			t.Fatal("checkStarterSceneUnmodified blocked on newly added FIFO src/added-fifo.js")
+		case <-hangtest.TimedOut():
+			hangtest.Fatalf(t, "checkStarterSceneUnmodified blocked on newly added FIFO src/added-fifo.js")
 		}
 	})
 
@@ -3777,8 +3778,8 @@ func TestFix58RootGitfileAndWebStorageDDLValidation(t *testing.T) {
 				}()
 				select {
 				case <-done:
-				case <-time.After(3 * time.Second):
-					t.Fatal("starter gate blocked on FIFO root .git")
+				case <-hangtest.TimedOut():
+					hangtest.Fatalf(t, "starter gate blocked on FIFO root .git")
 				}
 			})
 		}

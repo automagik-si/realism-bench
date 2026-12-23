@@ -863,7 +863,7 @@ func TestSuiteV2SpeedOrchestrationScoringAndIsolation(t *testing.T) {
 	}
 
 	// 3. RunDetail exposes audited v2.2 breakdown matching leaderboard identically
-	detResp, err := http.Get(ts.URL + "/api/v1/runs/" + v2PassID)
+	detResp, err := http.Get(ts.URL + "/api/v1/runs/" + v2PassID + "?scoring=v2.2")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1279,7 +1279,7 @@ func TestJudgePatchAttachAndLeaderboardAvg(t *testing.T) {
 	}
 
 	// Verify leaderboard has 1 row (no duplication), avg_judge_score populated, and human craft stays 0
-	lr, err := http.Get(ts.URL + "/api/v1/leaderboard?suite=2.0&task=r-rain-window")
+	lr, err := http.Get(ts.URL + "/api/v1/leaderboard?suite=2.0&scoring=v2.2&task=r-rain-window")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1907,6 +1907,17 @@ func TestSummarizePublicFailureNeverLeaksPathsOrCommands(t *testing.T) {
 			forbidden: []string{"Foo", "Workspace", "/tmp"},
 		},
 		{
+			name: "counterfactual failure keeps its value and limit",
+			ev:   runstore.EvalReport{FailureReason: `counterfactual intervention "openSignE" failed: before the flip, t=4.25: max tile MAE 255.000, want at most 1.000`},
+			want: `counterfactual intervention "openSignE" failed: before the flip, t=4.25: max tile MAE 255.000, want at most 1.000`,
+		},
+		{
+			name:      "counterfactual failure with a path keeps only the check",
+			ev:        runstore.EvalReport{FailureReason: `counterfactual intervention "openSignE" failed: after the flip, seek(4.75) with value 0: js exception: Error at /home/alice/main.js:3`},
+			want:      `counterfactual intervention "openSignE" failed`,
+			forbidden: []string{"alice", "main.js"},
+		},
+		{
 			name: "off-rail camera probe phrase preserved",
 			ev:   runstore.EvalReport{FailureReason: "off-rail setCamera/getCamera probe failed"},
 			want: "off-rail setCamera/getCamera probe failed",
@@ -2270,7 +2281,7 @@ func TestDirectAndClientSubmitStoreIdenticalLocality(t *testing.T) {
 		wantModel   string
 	}{
 		{"default route with ollama recipe", "default", "ollama/Weights", "ollama/Weights"},
-		{"spaced local route", " / local / Weights / ", "", "local/Weights"},
+		{"spaced local route", " local/Weights/ ", "", "local/Weights"},
 		{"host alias hiding local runtime", "default", "test-rack/local/Weights", "local/Weights"},
 	}
 	for _, tc := range cases {
@@ -4121,7 +4132,7 @@ func TestLeaderboardBestPerModelCompleteAndScreenshots(t *testing.T) {
 	defer ts.Close()
 
 	getLB := func(q string) []server.LeaderboardRow {
-		resp, err := http.Get(ts.URL + "/api/v1/leaderboard?" + q)
+		resp, err := http.Get(ts.URL + "/api/v1/leaderboard?scoring=v2.2&" + q)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -4473,7 +4484,7 @@ func TestLeaderboardParetoAndSubagentCompletionRate(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
-	resp, err := http.Get(ts.URL + "/api/v1/leaderboard?suite=2.0")
+	resp, err := http.Get(ts.URL + "/api/v1/leaderboard?suite=2.0&scoring=v2.2")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -4523,7 +4534,7 @@ func TestLeaderboardParetoAndSubagentCompletionRate(t *testing.T) {
 	seedScene("r-rain-window", "model-d", 60, 80, 50, 500_000, 1, 0, 1)
 	seedScene("r-glass-counter", "model-d", 60, 80, 50, 0, 1, 0, 1)
 
-	resp2, err := http.Get(ts.URL + "/api/v1/leaderboard?suite=2.0")
+	resp2, err := http.Get(ts.URL + "/api/v1/leaderboard?suite=2.0&scoring=v2.2")
 	if err != nil {
 		t.Fatal(err)
 	}

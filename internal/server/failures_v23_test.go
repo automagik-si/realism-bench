@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"log"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -16,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/automagik-si/realism-bench/v2/internal/client"
 	"github.com/automagik-si/realism-bench/v2/internal/runstore"
 	"github.com/automagik-si/realism-bench/v2/internal/server"
 )
@@ -306,11 +308,11 @@ func TestUnreadableFailuresFolder(t *testing.T) {
 	}
 	logged := captureLog(t)
 	for path, want := range map[string]int{
-		"/api/v1/runs?failures=1":                           http.StatusInternalServerError,
-		"/api/v1/runs/r-wet-lot/failed_20251231-230000_x_y": http.StatusInternalServerError,
-		"/api/v1/leaderboard?suite=2.0&scoring=v2.3":        http.StatusInternalServerError,
-		"/api/v1/leaderboard?suite=2.0&scoring=v2.2":        http.StatusOK,
-		"/api/v1/runs/" + v23RunID(v23Neutral, "r-wet-lot"): http.StatusOK,
+		"/api/v1/runs?failures=1":                                             http.StatusInternalServerError,
+		"/api/v1/runs/r-wet-lot/failed_20251231-230000_x_y":                   http.StatusInternalServerError,
+		"/api/v1/leaderboard?suite=2.0&scoring=v2.3":                          http.StatusInternalServerError,
+		"/api/v1/leaderboard?suite=2.0&scoring=v2.2":                          http.StatusOK,
+		"/api/v1/runs/" + v23RunID(v23Neutral, "r-wet-lot") + "?scoring=v2.2": http.StatusOK,
 	} {
 		code, body := v23Get(t, st, false, path)
 		if code != want || strings.Contains(string(body), st.Root) {
@@ -604,7 +606,6 @@ func TestFailureRecordsChangeNothingBeforeTheOpening(t *testing.T) {
 // A public server keeps the v2.2 rule for runs it does not show: they pin their scene, and nothing
 // tells of them. The opening changes nothing about that.
 func TestHiddenRunsKeepTheirPinAndStayHidden(t *testing.T) {
-	server.PublishV23(t)
 	st := seedPanelStore(t)
 	failed := failedMeta(t, st, v23OpenAI, "r-wet-lot", "")
 	failed.Failure = nil
@@ -1124,5 +1125,129 @@ func TestVotesForAFailureRecordDoNotCount(t *testing.T) {
 	}
 	if err := json.Unmarshal(body, &page); err != nil || page.Score.Votes == nil || *page.Score.Votes != 0 {
 		t.Errorf("run page (%v): %.300s", err, body)
+	}
+}
+
+// Names that hold a path, a private host or credentials are refused on every way in, and the
+// answer does not repeat them.
+func TestPrivateModelNamesAreRefused(t *testing.T) {
+	st := seedV23Store(t)
+	base := failedMeta(t, st, v23Neutral, "r-wet-lot", "model_failure")
+	runID := v23RunID(v23OpenAI, "r-wet-lot")
+	metaFile := filepath.Join(st.RunsDir(), filepath.FromSlash(runID), "meta.json")
+	stored, err := os.ReadFile(metaFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	count := func() int {
+		n := 0
+		_ = filepath.WalkDir(st.Root, func(_ string, d os.DirEntry, _ error) error {
+			if d.Name() == "meta.json" {
+				n++
+			}
+			return nil
+		})
+		return n
+	}
+	before := count()
+	srv := server.New(server.Options{Store: st, AllowSubmit: true, SubmitToken: "tok"})
+	defer srv.Close()
+	send := func(method, path, contentType string, body []byte) (int, string) {
+		req := httptest.NewRequest(method, path, bytes.NewReader(body))
+		req.Header.Set("Content-Type", contentType)
+		req.Header.Set("Authorization", "Bearer tok")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		return rec.Code, rec.Body.String()
+	}
+	requests := 0
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		srv.Handler().ServeHTTP(w, r)
+	}))
+	defer ts.Close()
+	private := func(text string) bool {
+		return slices.ContainsFunc([]string{"secret", "fd00", "2001:db8", "localhost"}, func(word string) bool { return strings.Contains(text, word) })
+	}
+	check := func(what, field, kind string, code int, answer string) {
+		t.Helper()
+		if code != http.StatusBadRequest || !strings.Contains(answer, field+" holds "+kind) || private(answer) {
+			t.Errorf("%s, %s: %d %s", what, field, code, answer)
+		}
+	}
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	defer log.SetOutput(os.Stderr)
+	for bad, kind := range map[string]string{
+		"/srv/alice-secret/qwen4.gguf": "a file path", `C:\Users\alice-secret\qwen4.gguf`: "a Windows path", "alice-secret.local:8000/qwen4": "a host",
+		"http://user:alice-secret@box/qwen4": "a login", "https://huggingface.co/x/y?token=alice-secret": "a query",
+		"qwen4:fd00::5": "a host", "qwen4:2001:db8::1": "a host", "vllm-fd00::5": "a host", "qwen4:localhost": "a host", "qwen4:alice-secret:8000": "a host", "qwen4:alice-secret:hunter-secret": "a host",
+		"qwen4@refs/../../home/alice-secret/qwen4": "a login", "qwen4@refs/alice-secret.local/qwen4": "a login", "qwen4@alice-secret.local_4bit": "a login", "qwen4@4bit_alice-secret.ts.net": "a login",
+		"/ data/alice-secret/qwen4": "a file path", "/ alice-secret/qwen4": "a file path", "C:alice-secret": "a Windows path", "local/C:alice-secret": "a Windows path",
+	} {
+		for field, edit := range map[string]func(*runstore.RunMeta){
+			"model":               func(m *runstore.RunMeta) { m.Model = bad },
+			"producing_route":     func(m *runstore.RunMeta) { m.ProducingRoute = bad },
+			"recipe.model":        func(m *runstore.RunMeta) { m.Recipe = &runstore.RecipeInfo{ID: "x", Model: bad} },
+			"recipe.weights_repo": func(m *runstore.RunMeta) { m.Recipe = &runstore.RecipeInfo{ID: "x", WeightsRepo: bad} },
+		} {
+			for _, failed := range []bool{false, true} {
+				m := base
+				if !failed {
+					m.Failure = nil
+				}
+				edit(&m)
+				raw, _ := json.Marshal(m)
+				var body bytes.Buffer
+				mw := multipart.NewWriter(&body)
+				_ = mw.WriteField("meta", string(raw))
+				if !failed {
+					_ = mw.WriteField("eval", `{"passed":true}`)
+				}
+				_ = mw.Close()
+				code, answer := send(http.MethodPost, "/api/v1/submissions", mw.FormDataContentType(), body.Bytes())
+				check(fmt.Sprintf("submit, failed = %v", failed), field, kind, code, answer)
+				bundle := runstore.RunBundle{Dir: "/home/alice-secret/runs/" + m.ID, Meta: m}
+				if !failed {
+					bundle.Eval = &runstore.EvalReport{Passed: true}
+				}
+				errs := []error{func() error { _, err := client.Submit(ts.URL, "tok", bundle); return err }()}
+				if m.Recipe != nil && strings.HasPrefix(field, "recipe.") {
+					errs = append(errs, client.AttachRecipe(ts.URL, "tok", runID, m.Recipe))
+				}
+				for _, err := range errs {
+					if err == nil || !strings.Contains(err.Error(), field+" holds "+kind) || private(err.Error()) {
+						t.Errorf("the client on %s %q: %v", field, bad, err)
+					}
+				}
+			}
+			if name, ok := strings.CutPrefix(field, "recipe."); ok {
+				recipe, _ := json.Marshal(map[string]string{"id": "x", name: bad})
+				for _, method := range []string{http.MethodPatch, http.MethodPut, http.MethodPost} {
+					code, answer := send(method, "/api/v1/submissions/"+runID+"/recipe", "application/json", recipe)
+					check(method+" recipe", field, kind, code, answer)
+				}
+			}
+		}
+	}
+	if requests != 0 {
+		t.Errorf("the client sent %d requests with refused names", requests)
+	}
+	for _, path := range []string{"/api/v1/runs", "/api/v1/runs/" + runID + "?scoring=v2.3", "/api/v1/leaderboard?suite=2.0&scoring=v2.3"} {
+		if code, answer := send(http.MethodGet, path, "", nil); code != http.StatusOK || private(answer) {
+			t.Errorf("%s = %d, or it shows a refused name", path, code)
+		}
+	}
+	if private(logged.String()) {
+		t.Errorf("the log repeats a refused name: %s", &logged)
+	}
+	if after, err := os.ReadFile(metaFile); err != nil || !bytes.Equal(after, stored) || count() != before {
+		t.Errorf("a refused name changed the store: %d runs, were %d (%v)", count(), before, err)
+	}
+
+	// A run that is already stored with such a name still answers, and takes a good recipe.
+	editMeta(t, st, runID, func(m *runstore.RunMeta) { m.Model = "/srv/alice-secret/qwen4" })
+	if code, answer := send(http.MethodPatch, "/api/v1/submissions/"+runID+"/recipe", "application/json", []byte(`{"id":"x","model":"Qwen/Qwen4-35B","weights_repo":"https://huggingface.co/Qwen/Qwen4-35B"}`)); code != http.StatusOK {
+		t.Errorf("a good recipe on an old run: %d %s", code, answer)
 	}
 }

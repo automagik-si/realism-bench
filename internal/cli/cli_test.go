@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/automagik-si/realism-bench/v2/internal/hangtest"
 	"github.com/automagik-si/realism-bench/v2/internal/runstore"
 	"github.com/automagik-si/realism-bench/v2/internal/server"
 )
@@ -80,8 +82,8 @@ func TestCmdJudgeNonInteractiveRequiresHarness(t *testing.T) {
 		if err == nil || err.Error() != "judge requires --harness <name> (or --cmd) in non-interactive mode" {
 			t.Fatalf("err = %v", err)
 		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("cmdJudge blocked without a TTY")
+	case <-hangtest.TimedOut():
+		hangtest.Fatalf(t, "cmdJudge blocked without a TTY")
 	}
 }
 
@@ -123,8 +125,8 @@ func TestStdinIsTTYFalseForDevNull(t *testing.T) {
 		if err == nil || err.Error() != "judge requires --harness <name> (or --cmd) in non-interactive mode" {
 			t.Fatalf("err = %v", err)
 		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("cmdJudge blocked with /dev/null on stdin")
+	case <-hangtest.TimedOut():
+		hangtest.Fatalf(t, "cmdJudge blocked with /dev/null on stdin")
 	}
 }
 
@@ -550,8 +552,90 @@ func TestCmdSubmitChecksEligibilityBeforeFetchingRecipeOrMutatingMeta(t *testing
 	if string(passMetaAfter) != string(passMetaBefore) {
 		t.Fatalf("passing run meta.json was mutated despite rejected placeholder recipe:\nbefore:\n%s\nafter:\n%s", passMetaBefore, passMetaAfter)
 	}
+	// A recipe that holds a private name is refused on every path, before the store or the cloud sees it.
+	private := filepath.Join(t.TempDir(), "recipe.json")
+	if err := os.WriteFile(private, []byte(`{"id":"r/private","engine":"vllm","weights_repo":"/srv/alice-secret/qwen4"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// The run is remote, so the host in this name is not cleaned away.
+	host := filepath.Join(t.TempDir(), "recipe.json")
+	if err := os.WriteFile(host, []byte(`{"id":"r/host","engine":"vllm","model":"alice-secret:8000/qwen4"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	refused := func(args ...string) {
+		t.Helper()
+		err := cmdSubmit(append(args, "--cloud", cloudTS.URL, "--token", "tok"))
+		if err == nil || !strings.Contains(err.Error(), " holds a ") || strings.Contains(err.Error(), "secret") {
+			t.Errorf("%v: %v", args, err)
+		}
+	}
+	refused(passID, "--recipe", private)
+	refused(passID, "--patch", "--recipe", private)
+	refused(passID, "--recipe", host)
+	refused(passID, "--patch", "--recipe", host)
+	refused("--patch", "--cloud-run", "r-rain-window/x", "--recipe", private)
+	if after, err := os.ReadFile(filepath.Join(passDir, "meta.json")); err != nil || string(after) != string(passMetaBefore) {
+		t.Errorf("a refused recipe was stamped onto the local run (%v)", err)
+	}
+	// The run already has the recipe.
+	b, err := store.Load(passID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.Meta.Recipe = &runstore.RecipeInfo{ID: "r/private", WeightsRepo: "/srv/alice-secret/qwen4"}
+	if err := store.SaveMeta(passDir, b.Meta); err != nil {
+		t.Fatal(err)
+	}
+	refused(passID, "--patch", "--cloud-run", "r-rain-window/x")
+	refused(passID)
 	if got := cloudHits.Load(); got != 0 {
 		t.Fatalf("expected 0 cloud requests across all rejected submits, got %d", got)
+	}
+}
+
+// The runner makes a run's ID and folder from the model's name. No line about an upload may show them
+// when that name is private.
+func TestSubmitShowsNoPrivateRunID(t *testing.T) {
+	st, id := seedScoredRun(t)
+	b, err := st.Load(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.Meta.ID = b.Meta.Task + "/20260101-000000_custom_local-alice-secret-qwen4"
+	b.Meta.Model, b.Meta.ProducingRoute, b.Meta.IsLocal = "local/alice-secret/qwen4", "/home/alice-secret/qwen4", true
+	b.Meta.Orchestration = &runstore.OrchestrationInfo{ToolCallsTotal: 3}
+	dir := filepath.Join(st.RunsDir(), filepath.FromSlash(b.Meta.ID))
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(st.SaveMeta(dir, b.Meta), st.SaveEval(dir, runstore.EvalReport{RunID: b.Meta.ID, Passed: true})); err != nil {
+		t.Fatal(err)
+	}
+	cloud := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(`{"ok":true}`)) }))
+	defer cloud.Close()
+	for _, tc := range []struct {
+		refused bool
+		args    []string
+	}{{true, []string{b.Meta.ID}}, {false, []string{b.Meta.ID, "--patch", "--orchestration"}}} {
+		var submitErr error
+		shown := ""
+		shown = stdoutOf(t, func() error {
+			shown = captureOf(t, &os.Stderr, func() error {
+				submitErr = cmdSubmit(append(tc.args, "--cloud", cloud.URL, "--token", "tok"))
+				return nil
+			})
+			return nil
+		}) + shown
+		if (submitErr != nil) != tc.refused || strings.Contains(shown+fmt.Sprint(submitErr), "secret") || strings.Contains(shown+fmt.Sprint(submitErr), st.Root) {
+			t.Errorf("%v: %v, shown %q", tc.args[1:], submitErr, shown)
+		}
+		if !tc.refused && !strings.Contains(shown, "this run") {
+			t.Errorf("%v shows %q", tc.args[1:], shown)
+		}
+	}
+	// A run with a public name keeps its ID.
+	if got := runLabel(runstore.RunMeta{ID: "r-wet-lot/20260101-000000_omp_qwen4", Task: "r-wet-lot", Harness: "omp", Model: "qwen4"}); got != "r-wet-lot/20260101-000000_omp_qwen4" {
+		t.Errorf("a public run is shown as %s", got)
 	}
 }
 

@@ -133,7 +133,11 @@ func TestDeclaredNamesShow(t *testing.T) {
 		if err := st.SaveMeta(b.Dir, b.Meta); err != nil {
 			t.Fatal(err)
 		}
-		for _, id := range []string{id, uploadRun(t, st, b.Meta)} {
+		ids := []string{id}
+		if b.Meta.CheckNames() == nil { // or the upload is refused
+			ids = append(ids, uploadRun(t, st, b.Meta))
+		}
+		for _, id := range ids {
 			code, body := v23Get(t, st, false, "/api/v1/runs/"+id+"?scoring=v2.3")
 			var page struct {
 				Score struct {
@@ -653,8 +657,8 @@ func TestSuite1RunPageHasNoNewFields(t *testing.T) {
 	}
 }
 
-// Two setups whose joined names read the same are two blind clips once v2.3 is the default. In
-// v2.2 the earlier run stands for both.
+// Two setups whose joined names read the same are two blind clips, because v2.3 is the
+// default. In v2.2 the earlier run stands for both.
 func TestBlindClipsKeepSetupsApartInV23(t *testing.T) {
 	st, err := runstore.Open(t.TempDir())
 	if err != nil {
@@ -688,7 +692,7 @@ func TestBlindClipsKeepSetupsApartInV23(t *testing.T) {
 			t.Errorf("%s: %d clips, want %d", version, answer.Clips, clips)
 		}
 	}
-	check("v2.2", 1, false)
-	server.PublishV23(t)
 	check("v2.3", 2, true)
+	server.KeepV22Default(t)
+	check("v2.2", 1, false)
 }
