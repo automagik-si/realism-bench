@@ -1,15 +1,18 @@
 #!/usr/bin/env bash
 # Runs one shard of the Go test suite under the race detector and reports every skipped test.
 #
-#   scripts/ci-go-test.sh --shards    print the shard names as a JSON array (the CI matrix)
-#   scripts/ci-go-test.sh <shard>     test that shard; the raw event log goes to go-test.json
+#   scripts/ci-go-test.sh --shards      print the shards of every run as a JSON array
+#   scripts/ci-go-test.sh --voicegate   print the shards of internal/voicegate as a JSON array
+#   scripts/ci-go-test.sh --names       check every case of the rules for model names, without -race
+#   scripts/ci-go-test.sh <shard>       test that shard; the raw event log goes to go-test.json
 #
-# A slow package gets its own shard. "rest" is every other package in the module, so a new
-# package is tested without editing this file.
+# A shard is one or more packages. "rest" is every other package in the module, so a new package is
+# tested without editing this file. The matrix in .github/workflows/ci.yml repeats the first list,
+# so that the tests start without waiting for another job; the "checks" job compares the two.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
-DEDICATED=(internal/voicegate internal/harness internal/runner internal/server internal/eval)
+DEDICATED=(internal/server internal/eval "internal/runner internal/harness")
 
 # One voicegate test holds about 100 subtests of a full protocol run each. Shards named
 # internal/voicegate+r2+r9 take its subtests with those prefixes, and the plain
@@ -17,18 +20,33 @@ DEDICATED=(internal/voicegate internal/harness internal/runner internal/server i
 SPLIT_TEST=TestRunnerAdversarialBypassesAllFailClosed
 SPLIT_GROUPS=(r2+r9 r3+r4 r5+r7 r6+gv1 gv2+gv3+gv4)
 
-if [[ "${1:-}" == "--shards" ]]; then
-  jq -cn '$ARGS.positional' --args "${DEDICATED[@]}" "${SPLIT_GROUPS[@]/#/internal/voicegate+}" rest
+case "${1:-}" in
+--shards)
+  jq -cn '$ARGS.positional' --args "${DEDICATED[@]}" rest
   exit 0
-fi
+  ;;
+--voicegate)
+  jq -cn '$ARGS.positional' --args internal/voicegate "${SPLIT_GROUPS[@]/#/internal/voicegate+}"
+  exit 0
+  ;;
+--names)
+  # Under -race these two tests check only a sample, so make sure that this run has all cases.
+  output="$(go test -count=1 -v -run '^(TestServedNameRules|TestOwnNameStaysOwn)$' ./internal/server)" || failed=1
+  echo "$output"
+  [[ -z "${failed:-}" && "$(grep -cE 'checked ([1-9][0-9]*) of \1 cases' <<<"$output")" -eq 2 ]]
+  exit
+  ;;
+esac
 
-shard="${1:?usage: ci-go-test.sh --shards | <shard>}"
+shard="${1:?usage: ci-go-test.sh --shards | --voicegate | --names | <shard>}"
 if [[ "$shard" == "rest" ]]; then
   all="$(go list ./...)"
   module="$(go list -m)"
-  packages="$(grep -vxFf <(printf "$module/%s\n" "${DEDICATED[@]}") <<<"$all")"
+  # shellcheck disable=SC2086,SC2048 # one word per package
+  packages="$(grep -vxFf <(printf "$module/%s\n" internal/voicegate ${DEDICATED[*]}) <<<"$all")"
 else
-  packages="./${shard%%+*}"
+  # shellcheck disable=SC2086 # one word per package
+  packages="$(printf './%s ' ${shard%%+*})"
 fi
 
 select=()
