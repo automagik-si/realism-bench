@@ -78,6 +78,18 @@ type cdpClient struct {
 
 	navigated atomic.Bool // Page.navigate was sent, so code of the submission may have run
 
+	// The last change that the evaluator made to the scene, for capturePNG: redraw makes it again, or is
+	// nil if it must not be repeated; stepTook is its time with all redraws; lostBefore is the number of
+	// lost frames before it.
+	redraw     func() error
+	stepTook   time.Duration
+	lostBefore int64
+	lostFrames atomic.Int64
+
+	redrawsLeft  int // see allowRedraws
+	redraws      int // made so far
+	outOfRedraws bool
+
 	eventMu          sync.Mutex
 	consoleErrors    []string
 	consoleWarnings  []string
@@ -175,6 +187,17 @@ func (c *cdpClient) handleEvent(m cdpMsg) {
 		c.eventMu.Lock()
 		c.pageErrors = append(c.pageErrors, msg)
 		c.eventMu.Unlock()
+
+	case "Log.entryAdded":
+		var p struct {
+			Entry struct {
+				Source string `json:"source"`
+				Text   string `json:"text"`
+			} `json:"entry"`
+		}
+		if json.Unmarshal(m.Params, &p) == nil && p.Entry.Source == "rendering" && strings.HasSuffix(p.Entry.Text, lostFrameError) {
+			c.lostFrames.Add(1)
+		}
 
 	case "Runtime.consoleAPICalled":
 		var p struct {
@@ -615,7 +638,80 @@ func recordShowcaseVideo(ctx context.Context, cdp *cdpClient, vidURL string, nav
 	return avgFPS, p95Ms, ok
 }
 
+// lostFrameError ends Chrome's message when it could not copy the multisampled picture of a WebGL canvas
+// into the buffer that it shows. The canvas then keeps its previous picture until the page draws again,
+// however long one waits.
+const lostFrameError = "GL_INVALID_OPERATION: glBlitFramebuffer: Blit feedback loop: the read and draw framebuffers are the same."
+
+// checkRedraws and filmRedraws are how many lost frames may be drawn again in all checks of a scene together
+// (or in one shot) and in one film. A page can cause the same message itself, so the numbers are small, but
+// a good scene must not run out of them. On a busy software renderer 110 runs of the checks lost 0.3 frames
+// on average and never more than 2, nearly all with the free camera, which draws all the time. Of drawn
+// frames it lost about one in 800; the longest film has about 1,400. A graphics card lost none.
+const (
+	checkRedraws = 5
+	filmRedraws  = 8
+)
+
+var errLostFrames = errors.New("could not be measured: Chrome lost too many frames")
+
+func (c *cdpClient) allowRedraws(n int) { c.redrawsLeft, c.outOfRedraws = n, false }
+
+// changeScene makes a change to the scene. All repeats of it by capturePNG share its limit, so that a page
+// cannot get more time by losing frames.
+func (c *cdpClient) changeScene(limit time.Duration, change func(limit time.Duration) error) (time.Duration, error) {
+	c.stepTook, c.redraw = 0, nil
+	if c.outOfRedraws {
+		return 0, errLostFrames
+	}
+	again := func() error {
+		if c.stepTook >= limit {
+			return fmt.Errorf("timeout: the step with its lost frames took longer than %v", limit)
+		}
+		c.lostBefore = c.lostFrames.Load()
+		start := time.Now()
+		err := change(limit - c.stepTook)
+		c.stepTook += time.Since(start)
+		return err
+	}
+	if err := again(); err != nil {
+		return c.stepTook, err
+	}
+	c.redraw = again
+	return c.stepTook, nil
+}
+
+// capturePNG takes a picture of the page. If Chrome reports that it lost a frame since the last change to
+// the scene, the picture may show the state before that change. Then the change is made again, for a new
+// frame. What the picture shows plays no part in this. With no redraw left it returns errLostFrames.
+//
+// The report comes from another process of Chrome than the answer to "true", so nothing guarantees that it
+// comes first. A later report is missed, and the old picture then counts as it would without this check.
 func capturePNG(cdp *cdpClient) ([]byte, error) {
+	for {
+		raw, err := captureOnce(cdp)
+		if err != nil || cdp.redraw == nil {
+			return raw, err
+		}
+		if err := cdp.evalJSON("true", nil); err != nil {
+			return nil, fmt.Errorf("check for lost frames: %w", err)
+		}
+		if cdp.lostFrames.Load() == cdp.lostBefore {
+			return raw, nil
+		}
+		if cdp.redrawsLeft == 0 {
+			cdp.outOfRedraws = true
+			return nil, errLostFrames
+		}
+		cdp.redrawsLeft--
+		cdp.redraws++
+		if err := cdp.redraw(); err != nil {
+			return nil, fmt.Errorf("draw a lost frame again: %w", err)
+		}
+	}
+}
+
+func captureOnce(cdp *cdpClient) ([]byte, error) {
 	raw, err := cdp.call("Page.captureScreenshot", map[string]any{"format": "png"})
 	if err != nil {
 		return nil, err

@@ -1105,6 +1105,9 @@ type EvalReport struct {
 	MaxTileError     float64 `json:"max_tile_error,omitempty"`
 	StepModeOK       *bool   `json:"step_mode_ok,omitempty"`
 
+	Warnings   []string `json:"warnings,omitempty"`           // they do not change the verdict
+	LostFrames int      `json:"lost_frame_redraws,omitempty"` // frames that Chrome lost and that were drawn again
+
 	// Real-time performance (Axis 2)
 	GPUAdapter        string      `json:"gpu_adapter,omitempty"`
 	Renderer          string      `json:"renderer,omitempty"`

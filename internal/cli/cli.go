@@ -1393,6 +1393,9 @@ func printSceneCheckReport(ev runstore.EvalReport) {
 	for _, v := range ev.ConsoleErrors {
 		fmt.Printf("  [CONSOLE ERROR]    %s\n", v)
 	}
+	for _, v := range ev.Warnings {
+		fmt.Printf("  [WARNING]          %s\n", v)
+	}
 	if ev.FailureReason != "" {
 		fmt.Printf("  Failure Reason: %s\n", ev.FailureReason)
 	}
