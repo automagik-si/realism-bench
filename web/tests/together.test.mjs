@@ -341,6 +341,58 @@ test("leaving the tab stops the films, coming back starts them together", async 
   assert.ok(a.paused, "a pause survives the tab switch");
 });
 
+test("films wait while something covers them, whenever they or the cover come", async () => {
+  for (const [data, before] of [[10, true], [0, true], [10, false], [0, false]]) {
+    films = [];
+    const list = [new Film({ data }), new Film({ data })];
+    let covered = before;
+    let told = 0;
+    const s = show(list, { covered: () => covered, onTime: () => told++ });
+    await run(500);
+    covered = true;
+    s.look();
+    assert.ok(list.every((f) => f.paused), "at once");
+    const [at, was] = [list[0].currentTime, told];
+    assert.equal(at > 0, data > 0 && !before);
+    list.forEach((f) => (f.data = 10));
+    await run(4000, () => assert.ok(list.every((f) => f.paused)));
+    assert.deepEqual([list[0].currentTime, told], [at, was], "nothing is watched under it");
+    covered = false; // nobody calls look()
+    await run(500);
+    assert.equal(s.state, "playing");
+    assert.ok(told > was && apart() < FRAME);
+    s.stop();
+  }
+});
+
+test("a cover changes nothing for films that nobody wants to play", async () => {
+  const list = [new Film({ data: 10 }), new Film({ data: 10 })];
+  let covered = true;
+  const s = show(list, { autoplay: false, covered: () => covered });
+  await run(300);
+  assert.equal(s.state, "ready");
+  covered = false;
+  s.look();
+  await run(300);
+  assert.deepEqual([s.state, list[0].paused], ["ready", true]);
+  s.play();
+  await run(300);
+  s.pause();
+  for (covered of [true, false]) (s.look(), await run(300));
+  assert.deepEqual([s.state, list[0].paused], ["paused", true]);
+});
+
+test("a film that was nudged stops, too, when something covers it", async () => {
+  const list = [new Film({ data: 10 }), new Film({ data: 0 })];
+  let covered = false;
+  const s = show(list, { covered: () => covered });
+  await run(3000);
+  assert.equal(list[1].paused, false);
+  covered = true;
+  s.look();
+  assert.ok(list[1].paused);
+});
+
 test("when the system pauses one film, all of them pause", async () => {
   const [a, b] = [new Film({ data: 10 }), new Film({ data: 10 })];
   const s = show([a, b]);

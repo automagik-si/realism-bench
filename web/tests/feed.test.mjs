@@ -402,7 +402,7 @@ test("nobody has a favourite before they have seen every model", () => {
 
 const row = (model, scene, run, judge, cost, wall, more = {}) => ({
   model, system_key: model, avg_judge_score: judge, scoring_version: "v2.3", ...more,
-  scene_scores: [{ id: scene, run_id: run, judge_score: judge, judge_valid: true, cost_effective_usd: cost, cost_basis: "billed", scoring_version: "v2.3", wall_s: wall }],
+  scene_scores: [{ id: scene, run_id: run, film: true, judge_score: judge, judge_valid: true, cost_effective_usd: cost, cost_basis: "billed", scoring_version: "v2.3", wall_s: wall }],
 });
 const board = { rows: [row("gpt-6.3-astra", "s", "s/1", 80, 4, 480), row("Qwen/Qwen4-35B-A3B", "s", "s/2", 30, null, 2400), row("local/Swift-Qwen4-35B-A3B-FP8", "s", "s/3", 40, 0.01, 2400)] };
 const vote = (a, b, o, more = {}) => ({ t: 1, kind: "free", scene: "s", a, b, ma: { "s/1": "gpt-6.3-astra", "s/2": "Qwen/Qwen4-35B-A3B", "s/3": "local/Swift-Qwen4-35B-A3B-FP8" }[a], mb: { "s/1": "gpt-6.3-astra", "s/2": "Qwen/Qwen4-35B-A3B", "s/3": "local/Swift-Qwen4-35B-A3B-FP8" }[b], o, ...more });
@@ -624,10 +624,10 @@ test("the needs follow the rules of the start page, and few votes say that they 
   const list = all([]);
   assert.equal(list[0].id, "gpt-6.3-astra");
   assert.ok(Math.abs(list.reduce((s, c) => s + c.first, 0) - 1) < 1e-9);
-  assert.equal(howSure([], list, m.name).word, "Not your votes yet");
+  assert.equal(howSure([], list, m).word, "Not your votes yet");
   const sure = (n) => {
     const games = Array.from({ length: n }, () => ({ a: list[0].id, b: list[1].id, won: 1 }));
-    return howSure(games, all(games), m.name).word;
+    return howSure(games, all(games), m).word;
   };
   assert.deepEqual([1, 9, 10, 40].map(sure), ["Leading for you so far", "Leading for you so far", "Likely", "Quite sure"]);
 });
@@ -638,7 +638,7 @@ test("a rejected model never stands before one that the visitor has not seen, an
   const m = modelsOf({ rows: [row("api-one", "s", "s/1", 80, 4, 480), row("api-two", "s", "s/2", 70, 4, 480), local("bad-local", "s/3", 60), local("good-local", "s/4", 20)] });
   const see = (games) => {
     const list = choices(profile(m.ids, games, m.judges), m, (r) => r.is_local);
-    return [list.map((c) => c.id), howSure(games, list, m.name)];
+    return [list.map((c) => c.id), howSure(games, list, m)];
   };
   const times = (n, g) => Array.from({ length: n }, () => g);
   const lost = times(10, { a: "bad-local", b: "api-one", won: 0 });
@@ -659,13 +659,41 @@ test("a rejected model never stands before one that the visitor has not seen, an
   assert.match(early.text, /you have not seen Good Local/);
 });
 
+test("the page speaks of the AI judges' order only when they have scored a model that fits", async () => {
+  const { howSure } = await vite.ssrLoadModule("/src/pages/YourModel.tsx");
+  const say = (judge) => {
+    const m = modelsOf({ rows: [row("one-x", "s", "s/1", judge, 1, 480), row("two-x", "s", "s/2", null, 1, 480), row("three-x", "s", "s/3", 50, 1, 480), row("four-x", "s", "s/4", 40, 1, 480)] });
+    const texts = (games) => howSure(games, choices(profile(m.ids, games, m.judges), m, (r) => /one|two/.test(r.model)), m).text;
+    return [texts([]), texts([{ a: "three-x", b: "four-x", won: 1 }])];
+  };
+  for (const text of say(60)) assert.match(text, /This is the order of the AI judges\./);
+  for (const text of say(null)) assert.match(text, /There is no score by the AI judges yet\./);
+});
+
+test("a model without a film that the feed can show does not stand in the way of a favourite", () => {
+  const names = ["a-x", "b-x", "c-x"];
+  const votes = Array.from({ length: 30 }, (_, i) => ({ ...vote("s/1", "s/2", "A"), a: "s/a-x", b: `s/${names[1 + (i % 2)]}`, ma: "a-x", mb: names[1 + (i % 2)] }));
+  const with_ = (...more) => modelsOf({ rows: [...names.map((n) => row(n, "s", `s/${n}`, 50, 1, 480)), ...more] }, votes);
+  const film = row("d-x", "s", "s/d-x", 50, 1, 480);
+  assert.equal(tasteOf(votes, with_(film)).favourite, null, "the visitor can still meet it");
+
+  const failed = structuredClone(film);
+  delete failed.scene_scores[0].film;
+  const alone = row("e-x", "other", "other/e-x", 50, 1, 480); // no other model has a film of this scene
+  const m = with_(failed, alone, row("local/E-X-FP8", "other", "other/e2", 50, 1, 480));
+  assert.deepEqual(m.ids, names);
+  assert.equal(tasteOf(votes, m).favourite?.model, "a-x");
+  // Two versions of one model are no meeting. A model that was met stays, also when its film is gone.
+  assert.deepEqual(modelsOf({ rows: [failed, alone] }, [{ ...votes[0], ma: "e-x", mb: "E-X-FP8" }, votes[1]]).ids, ["a-x", "c-x"]);
+});
+
 test("the page is not sure about models that the visitor has not seen, and says which", async () => {
   const { howSure } = await vite.ssrLoadModule("/src/pages/YourModel.tsx");
   const locals = [1, 2, 3, 4, 5].map((n) => row(`l${n}-x`, "s", `s/l${n}`, 60 - n, 0.01, 480, { is_local: true }));
   const m = modelsOf({ rows: [...locals, ...[1, 2, 3, 4, 5, 6, 7, 8].map((n) => row(`api${n}-x`, "s", `s/a${n}`, 70 - n, 4, 480))] });
   const say = (games) => {
     const list = choices(profile(m.ids, games, m.judges), m, (r) => r.is_local);
-    return [list[0], howSure(games, list, m.name)];
+    return [list[0], howSure(games, list, m)];
   };
   const games = [1, 2, 3, 4, 5, 6, 7, 8].flatMap((n) => Array.from({ length: 10 }, () => ({ a: "l1-x", b: `api${n}-x`, won: 1 })));
   const [best, sure] = say(games);

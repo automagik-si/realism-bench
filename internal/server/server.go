@@ -1245,6 +1245,7 @@ type SceneScore struct {
 	RunID                string `json:"run_id,omitempty"`
 	ScreenshotURL        string `json:"screenshot_url,omitempty"`
 	FailureReason        string `json:"failure_reason,omitempty"`
+	Film                 bool   `json:"film,omitempty"` // v2.3 only: see hasFilm
 
 	Corrections []CorrectionNote `json:"corrections,omitempty"` // v2.3 only
 }
@@ -1341,6 +1342,7 @@ type sceneScoreV22 struct {
 	RunID                string   `json:"run_id,omitempty"`
 	ScreenshotURL        string   `json:"screenshot_url,omitempty"`
 	FailureReason        string   `json:"failure_reason,omitempty"`
+	Film                 bool     `json:"film,omitempty"` // v2.3 only
 
 	Corrections []CorrectionNote `json:"corrections,omitempty"` // v2.3 only
 }
@@ -1469,6 +1471,7 @@ func (s SceneScore) MarshalJSON() ([]byte, error) {
 		JudgeStatus:          s.JudgeStatus,
 		MixedModels:          s.MixedModels,
 		Corrections:          s.Corrections,
+		Film:                 s.Film,
 		Runs:                 s.Runs,
 		RunID:                s.RunID,
 		ScreenshotURL:        s.ScreenshotURL,
@@ -3571,6 +3574,7 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 						ss.RunID = runstore.PublicRunID(sa.bestRun.Meta)
 						selectedRunIDs = append(selectedRunIDs, ss.RunID)
 						ss.ScreenshotURL = s.pickRunScreenshotURL(*sa.bestRun, ss.RunID)
+						ss.Film = scoring == scoringVersionV23 && s.hasFilm(sa.bestRun)
 					}
 					ss.Evaluated = sa.bestRun.Eval != nil
 					if !ss.Evaluated {

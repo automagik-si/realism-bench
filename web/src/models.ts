@@ -18,6 +18,7 @@ export interface Film {
 }
 
 export interface Models {
+  /** The models that a visitor can meet in a blind pair, or has met. One without a film would stay unseen for ever. */
   ids: string[];
   name: (id: string) => string;
   baseOf: (model: string) => string;
@@ -37,13 +38,19 @@ export function modelsOf(board: Pick<LeaderboardResponse, "rows"> | null, votes:
   const films = new Map<string, [LeaderboardRow, SceneScore]>();
   for (const r of rows) for (const s of r.scene_scores ?? []) if (s.run_id) films.set(s.run_id, [r, s]);
 
+  // A pair needs films of two models in the same scene.
+  const shown = new Map<string, Set<string>>();
+  for (const [r, s] of films.values()) if (s.film) shown.set(s.id, (shown.get(s.id) ?? new Set()).add(baseOf(r.model)));
+  const meet = [...shown.values()].flatMap((ids) => (ids.size > 1 ? [...ids] : []));
+  const met = votes.map((v) => [baseOf(v.ma), baseOf(v.mb)]).filter(([a, b]) => a !== b);
+
   const judges: Record<string, number> = {};
   for (const [id, rs] of byBase) {
     const scores = rs.map((r) => mark(r.avg_judge_score)).filter((s) => s !== null);
     if (scores.length) judges[id] = scores.reduce((a, b) => a + b, 0) / scores.length;
   }
   return {
-    ids: [...new Set([...byBase.keys(), ...votes.flatMap((v) => [baseOf(v.ma), baseOf(v.mb)])])].sort(),
+    ids: [...new Set([...meet, ...met.flat()])].sort(),
     name(id) {
       // The name as its makers write it, where a run has it.
       const same = names.filter((n) => plainName(n) === id).sort((a, b) => a.length - b.length)[0];

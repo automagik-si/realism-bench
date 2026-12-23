@@ -2,7 +2,7 @@ import "../styles/feed.css";
 import { useMemo, useState } from "react";
 import { NO_FILTERS, useBoard } from "../board.ts";
 import { Eye } from "../components/Eye";
-import { choices, gamesOf, modelsOf, named, tasteOf, type Choice } from "../models.ts";
+import { choices, gamesOf, modelsOf, named, tasteOf, type Choice, type Models } from "../models.ts";
 import { Link, runLink, setQuery } from "../nav";
 import { LOW_PRICE_USD, underLowPrice } from "../picks.ts";
 import { effortText, modelName } from "../plain.ts";
@@ -36,15 +36,16 @@ export function fits(row: LeaderboardRow, w: Wishes, wrong: ReadonlySet<string>)
 }
 
 /** What the votes say about the first of these models. Only votes on models of the list count. */
-export function howSure(games: Game[], list: Choice[], name: (id: string) => string): { word: string; text: string } {
+export function howSure(games: Game[], list: Choice[], { name, judges }: Pick<Models, "name" | "judges">): { word: string; text: string } {
   const [a, b] = list;
   const missing = list.filter((c) => !c.met).map((c) => name(c.id));
-  if (!games.length) return { word: "Not your votes yet", text: "This is the order of the AI judges. Ten pairs, about two minutes, make it yours." };
+  const judged = list.some((c) => judges[c.id] !== undefined) ? "This is the order of the AI judges." : "There is no score by the AI judges yet.";
+  if (!games.length) return { word: "Not your votes yet", text: `${judged} Ten pairs, about two minutes, make it yours.` };
   if (!b) return { word: "The only one", text: "No other model does what you need." };
   const shown = new Set(list.map((c) => c.id));
   const own = games.filter((g) => shown.has(g.a) || shown.has(g.b)).length;
   const votes = `${own} ${own === 1 ? "vote" : "votes"} on these models`;
-  if (!own) return { word: "Not judged by you yet", text: "You have not seen these models in a blind pair. This is the order of the AI judges." };
+  if (!own) return { word: "Not judged by you yet", text: `You have not seen these models in a blind pair. ${judged}` };
   if (!a.met) return { word: "Not judged by you yet", text: `You have not seen ${name(a.id)} in a blind pair. It stands first because the others that fit and that you have seen did not win you over.` };
   if (own < ENOUGH) return { word: "Leading for you so far", text: `Only ${votes} so far, so this can still change.` };
   if (missing.length) return { word: "Too early", text: `It leads after your ${votes}, but you have not seen ${named(missing)} in a blind pair yet.` };
@@ -76,7 +77,7 @@ export function YourModel() {
   }
 
   const [best, ...rest] = list;
-  const sure = best && howSure(games, list, models.name);
+  const sure = best && howSure(games, list, models);
   return (
     <div className="page yours">
       <header>

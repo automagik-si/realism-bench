@@ -1,10 +1,10 @@
-import { useCallback, useEffect, useState, type AnchorHTMLAttributes, type MouseEvent } from "react";
+import { useEffect, useMemo, useState, type AnchorHTMLAttributes, type MouseEvent } from "react";
 
 const CHANGE = "rb:navigate";
 
 /** Goes to a page of this site without reloading it. */
 export function navigate(to: string, state: object = {}) {
-  window.history.pushState(state, "", to);
+  window.history[over() ? "replaceState" : "pushState"](state, "", to);
   window.dispatchEvent(new Event(CHANGE));
 }
 
@@ -27,28 +27,45 @@ export function setQuery(values: Record<string, string>) {
   window.history.replaceState(window.history.state, "", url);
 }
 
-const isOver = (name: string) => (window.history.state as { over?: string } | null)?.over === name;
+/** What lies over the page, by the present entry of the history. */
+const over = () => (window.history.state as { over?: string } | null)?.over;
 
 /**
  * Something that covers the page, such as a menu. It is an entry of the history, so the Back button of
- * a phone closes it and does not leave the page.
+ * a phone closes it and does not leave the page. A link inside it takes the place of that entry.
  */
+export function overPage(name: string, show: (on: boolean) => void) {
+  let leaving = false; // back() has been called, and the history has not moved yet
+  const look = () => {
+    leaving = false;
+    show(over() === name);
+  };
+  return {
+    /** A page starts without it, also after a reload with it open. */
+    start() {
+      if (over() === name) window.history.replaceState({ ...window.history.state, over: undefined }, "");
+      window.addEventListener("popstate", look);
+      return () => window.removeEventListener("popstate", look);
+    },
+    open() {
+      if (leaving) return;
+      if (over() !== name) window.history.pushState({ ...window.history.state, over: name }, "");
+      show(true);
+    },
+    close() {
+      show(false);
+      if (leaving || over() !== name) return;
+      leaving = true;
+      window.history.back();
+    },
+  };
+}
+
 export function useOver(name: string): { on: boolean; open: () => void; close: () => void } {
-  const [on, setOn] = useState(() => isOver(name));
-  useEffect(() => {
-    const look = () => setOn(isOver(name));
-    window.addEventListener("popstate", look);
-    return () => window.removeEventListener("popstate", look);
-  }, [name]);
-  const open = useCallback(() => {
-    if (!isOver(name)) window.history.pushState({ ...window.history.state, over: name }, "");
-    setOn(true);
-  }, [name]);
-  const close = useCallback(() => {
-    setOn(false);
-    if (isOver(name)) window.history.back();
-  }, [name]);
-  return { on, open, close };
+  const [on, setOn] = useState(false);
+  const page = useMemo(() => overPage(name, setOn), [name]);
+  useEffect(page.start, [page]);
+  return { on, open: page.open, close: page.close };
 }
 
 type LinkProps = AnchorHTMLAttributes<HTMLAnchorElement> & { href: string; state?: object };

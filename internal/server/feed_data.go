@@ -96,7 +96,7 @@ func (s *Server) newFeedData(runs []runstore.RunBundle) *feedData {
 			continue
 		}
 		// The same runs as on the leaderboard, so that the page groups the models in the same way.
-		if s.isRunVisible(*b) && !isPublishedFailure(b.Meta) {
+		if s.isListed(b) {
 			listed = append(listed, b)
 		}
 		at := slot{b.Meta.Task, key(b.Meta)}
@@ -106,7 +106,7 @@ func (s *Server) newFeedData(runs []runstore.RunBundle) *feedData {
 	}
 	d.bases = runBases(listed)
 	for at, b := range pinned {
-		if d.bases[b.Meta.ID] == "" || b.Eval == nil || b.Eval.VideoFile == "" || !s.hasValidRunVideo(*b, b.Eval.VideoFile) {
+		if !s.hasFilm(b) {
 			continue
 		}
 		run := *b // without the rest of the list
@@ -126,6 +126,16 @@ func (s *Server) newFeedData(runs []runstore.RunBundle) *feedData {
 		sort.Slice(films, func(i, j int) bool { return films[i].run.Meta.ID < films[j].run.Meta.ID })
 	}
 	return d
+}
+
+func (s *Server) isListed(b *runstore.RunBundle) bool {
+	return s.isRunVisible(*b) && !isPublishedFailure(b.Meta)
+}
+
+// hasFilm reports whether the feed can show the film of a setup's pinned attempt. The leaderboard
+// says it for each scene, so that the page waits for no model that nobody can meet.
+func (s *Server) hasFilm(b *runstore.RunBundle) bool {
+	return s.isListed(b) && b.Eval != nil && b.Eval.VideoFile != "" && s.hasValidRunVideo(*b, b.Eval.VideoFile)
 }
 
 func (s *Server) filmPart(run *runstore.RunBundle, rel string) filmPart {

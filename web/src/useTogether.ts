@@ -23,6 +23,8 @@ export interface UseTogetherOptions {
   autoplay: boolean;
   /** Load each film completely before the start. Only for light clips. */
   whole: boolean;
+  /** Something lies over the films, such as a menu: they wait until it is gone, also those that come in the meantime. */
+  covered?: boolean;
   onTime?: (at: number, length: number) => void;
 }
 
@@ -44,12 +46,14 @@ export interface Show {
 type Now = Pick<Show, "state" | "loaded" | "failed"> & { key: string };
 const LOADING: Omit<Now, "key"> = { state: "loading", loaded: 0, failed: [] };
 
-export function useTogether(urls: string[], { autoplay, whole, onTime }: UseTogetherOptions): Show {
+export function useTogether(urls: string[], { autoplay, whole, covered = false, onTime }: UseTogetherOptions): Show {
   const videos = useRef<(HTMLVideoElement | null)[]>([]);
   const show = useRef<Together | null>(null);
   const keep = useRef(false);
   const time = useRef(onTime);
   time.current = onTime;
+  const cover = useRef(covered);
+  cover.current = covered;
   const key = urls.join("\n");
   const [now, setNow] = useState<Now>({ key, ...LOADING });
   const [tries, setTries] = useState(0);
@@ -66,6 +70,7 @@ export function useTogether(urls: string[], { autoplay, whole, onTime }: UseToge
 
     const together = playTogether(films, {
       autoplay,
+      covered: () => cover.current,
       onChange(next) {
         if (next === "failed") set({ state: next, failed: together.failed });
         else set(next === "loading" ? { state: next } : { state: next, loaded: 1 });
@@ -104,6 +109,7 @@ export function useTogether(urls: string[], { autoplay, whole, onTime }: UseToge
       keep.current = false;
     };
   }, [key, whole, autoplay, tries]);
+  useEffect(() => show.current?.look(), [covered]);
 
   const refs = useMemo(() => urls.map((_, i) => (v: HTMLVideoElement | null) => void (videos.current[i] = v)), [urls.length]);
   return {

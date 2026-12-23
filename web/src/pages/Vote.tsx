@@ -219,6 +219,7 @@ interface StageProps {
   state: FeedState;
   feed: Feed;
   side: boolean;
+  /** The menu lies over the films. */
   paused: boolean;
   models: Models;
   now: Profile;
@@ -266,6 +267,7 @@ function Stage({ state, feed, side, paused, models, now, last, first, onSeen }: 
   const show = useTogether([pair?.side_a.video_url ?? "", pair?.side_b.video_url ?? ""], {
     autoplay,
     whole,
+    covered: paused || held,
     onTime(at) {
       const step = at - before.current;
       before.current = at;
@@ -280,18 +282,6 @@ function Stage({ state, feed, side, paused, models, now, last, first, onSeen }: 
   useEffect(() => {
     if (playing) onSeen();
   }, [playing]);
-
-  // The menu covers the films, so they wait.
-  const wasPlaying = useRef(false);
-  useEffect(() => {
-    if (paused) {
-      wasPlaying.current = playing;
-      show.pause();
-    } else if (wasPlaying.current) {
-      wasPlaying.current = false;
-      show.play();
-    }
-  }, [paused]);
 
   // The next films are fetched while these play. With data saver nothing is loaded that may not be seen.
   const coming = round?.pairs[state.at + 1];
@@ -396,7 +386,7 @@ function Stage({ state, feed, side, paused, models, now, last, first, onSeen }: 
     setDrag(0);
     if (began.pair !== id || began.named !== named) return;
     if (named) {
-      // Holding only stops the clock. Letting go starts it again.
+      // Holding stops the films and the clock. Letting go starts them again.
       const wasHeld = e.timeStamp - downAt.current > HOLD_MS;
       setHeld(false);
       const tap = Math.abs(way) < SWIPE_PX && across < SWIPE_PX && performance.now() - shownAt.current > DOUBLE_TAP_MS;
@@ -483,7 +473,7 @@ function Stage({ state, feed, side, paused, models, now, last, first, onSeen }: 
             <i style={{ transform: `scaleX(${show.loaded})` }} />
           </div>
         )}
-        {(show.state === "blocked" || (show.state === "ready" && !autoplay)) && phase === "watch" && (
+        {(show.state === "blocked" || show.state === "ready") && phase === "watch" && (
           <button type="button" className="feed-play" onClick={() => show.play()}>
             <svg viewBox="0 0 20 20" width="26" height="26" aria-hidden="true"><path d="M6 3.5v13l10.5-6.5z" fill="currentColor" /></svg>
             Play

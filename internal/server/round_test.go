@@ -277,6 +277,56 @@ func TestFreeRoundShowsDifferentModelsAndNoFilmTwice(t *testing.T) {
 	}
 }
 
+// The page asks nobody to have seen a model that no round can show.
+func TestTheListSaysWhichFilmsTheFeedCanShow(t *testing.T) {
+	st, ts := roundServer(t)
+	for _, video := range []string{"", "lost.mp4"} {
+		seedSuiteRun(t, st, "r-wet-lot", "2.0", "nofilm-"+video, nil, nil, runstore.EvalReport{Passed: true, VideoFile: video})
+	}
+	touchRuns(t, ts)
+	films := func(query string) map[string]bool {
+		code, _, body := call(t, "GET", ts.URL+"/api/v1/leaderboard?suite=2.0"+query, nil)
+		if code != 200 {
+			t.Fatal(code, string(body))
+		}
+		out := map[string]bool{}
+		for _, r := range decode[struct {
+			Rows []struct {
+				Scenes []struct {
+					RunID string `json:"run_id"`
+					Film  bool   `json:"film"`
+				} `json:"scene_scores"`
+			} `json:"rows"`
+		}](t, body).Rows {
+			for _, s := range r.Scenes {
+				if s.RunID != "" {
+					out[s.RunID] = s.Film
+				}
+			}
+		}
+		return out
+	}
+	yes, no := 0, 0
+	for id, film := range films("") {
+		if film == strings.Contains(id, "nofilm") {
+			t.Errorf("%s: film %v", id, film)
+		}
+		if film {
+			yes++
+		} else {
+			no++
+		}
+	}
+	if want := len(canonicalV2Scenes) * len(roundModels); yes != want || no != 2 {
+		t.Errorf("%d films and %d runs without one, want %d and 2", yes, no, want)
+	}
+	for id, film := range films("&scoring=v2.2") {
+		if film {
+			t.Errorf("%s: v2.2 stays as it was published", id)
+		}
+	}
+}
+
 func TestVersionsAndCloseRounds(t *testing.T) {
 	_, ts := roundServer(t)
 	bases := server.BaseModelsOf(roundModels)
