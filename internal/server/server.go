@@ -80,6 +80,7 @@ type blindPair struct {
 	SideB        arenaSide
 	CreatedAt    time.Time
 	Voted        bool
+	HandOut      handOut
 
 	// Pairs of a round (round.go) only.
 	Round string
@@ -101,6 +102,7 @@ type realityChallenge struct {
 	Clip         arenaSide
 	CreatedAt    time.Time
 	Voted        bool
+	HandOut      handOut
 }
 
 const defaultAlexandriaCalculatorURL = "https://github.com/automagik-si/alexandria"
@@ -799,10 +801,9 @@ func (s *Server) handleRealityNext(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// ?after= names the clip that is still open, by a page that loads the next one ahead.
-	openKey := ""
+	mark, openKey := voterMark(vid, voter), "" // see handOut
 	s.mu.Lock()
-	if ch := s.challenges[r.URL.Query().Get("after")]; ch != nil {
+	if ch := s.challenges[r.URL.Query().Get("after")]; ch != nil && ch.HandOut.leaveOut(mark, ch.Voted) {
 		openKey = ch.Key
 	}
 	s.mu.Unlock()
@@ -833,6 +834,19 @@ func (s *Server) handleRealityNext(w http.ResponseWriter, r *http.Request) {
 	}
 
 	remaining := totalClips - judgedCount
+	if len(aiPool) == 0 && len(realPool) == 0 && remaining > 0 {
+		// The counts already say this much: only the open one is left.
+		writeJSON(w, http.StatusOK, map[string]any{
+			"available":       false,
+			"all_done":        false,
+			"total_clips":     totalClips,
+			"judged_by_voter": judgedCount,
+			"remaining":       remaining,
+			"has_real_takes":  len(allReal) > 0,
+			"reason":          "The film you have open is the last one.",
+		})
+		return
+	}
 	if len(aiPool) == 0 && len(realPool) == 0 {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"available":       false,
@@ -901,6 +915,7 @@ func (s *Server) handleRealityNext(w http.ResponseWriter, r *http.Request) {
 		DurationS:    chosen.durS,
 		Clip:         chosen.side,
 		CreatedAt:    time.Now(),
+		HandOut:      handOut{voter: mark},
 	}
 	s.mu.Unlock()
 
@@ -5413,10 +5428,9 @@ func (s *Server) handleArenaPair(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// ?after= names the pair that is still open, by a page that loads the next one ahead.
-	openKey := ""
+	mark, openKey := voterMark(vid, voter), "" // see handOut
 	s.mu.Lock()
-	if p := s.pairs[r.URL.Query().Get("after")]; p != nil {
+	if p := s.pairs[r.URL.Query().Get("after")]; p != nil && p.HandOut.leaveOut(mark, p.Voted) {
 		openKey = p.Key
 	}
 	s.mu.Unlock()
@@ -5435,6 +5449,18 @@ func (s *Server) handleArenaPair(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	remaining := totalPairs - judgedCount
+	if len(eligible) == 0 && remaining > 0 {
+		// The counts already say this much: only the open one is left.
+		writeJSON(w, http.StatusOK, map[string]any{
+			"available":       false,
+			"all_done":        false,
+			"total_pairs":     totalPairs,
+			"judged_by_voter": judgedCount,
+			"remaining":       remaining,
+			"reason":          "The pair you have open is the last one.",
+		})
+		return
+	}
 	if len(eligible) == 0 {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"available":       false,
@@ -5487,6 +5513,7 @@ func (s *Server) handleArenaPair(w http.ResponseWriter, r *http.Request) {
 		SideA:        sideA,
 		SideB:        sideB,
 		CreatedAt:    time.Now(),
+		HandOut:      handOut{voter: mark},
 	}
 	s.mu.Unlock()
 
@@ -6391,14 +6418,15 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	name := filepath.Base(strings.TrimSpace(r.URL.Query().Get("name")))
+	rawName := strings.TrimSpace(r.URL.Query().Get("name"))
+	name := filepath.Base(rawName)
 	var target string
 	switch kind {
 	case "web":
 		s.saveSmallCopy(w, r, dir, webCopy())
 		return
 	case "light":
-		clip, ok := lightClip(filepath.Base(filepath.Dir(dir)), name)
+		clip, ok := lightClip(filepath.Base(filepath.Dir(dir)), rawName)
 		if !ok {
 			writeErr(w, http.StatusBadRequest, "name must be a segment of this scene, such as seg_0.mp4")
 			return
@@ -6422,8 +6450,31 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Any write to a film makes its small copy stale. It is removed again after the write, for a copy
-	// that was uploaded in between.
+	var src *os.File
+	if copyFrom := strings.TrimSpace(r.URL.Query().Get("copy_from")); copyFrom != "" {
+		if kind != "segments" || copyFrom != "showcase.mp4" {
+			writeErr(w, http.StatusBadRequest, "copy_from only supports showcase.mp4 -> segments")
+			return
+		}
+		src, err = os.Open(filepath.Join(dir, "showcase.mp4"))
+		if err != nil {
+			writeErr(w, http.StatusNotFound, "showcase.mp4 not uploaded yet")
+			return
+		}
+		defer src.Close()
+	}
+	var offset int64
+	if offStr := strings.TrimSpace(r.URL.Query().Get("offset")); offStr != "" && src == nil {
+		parsed, err := strconv.ParseInt(offStr, 10, 64)
+		if err != nil || parsed < 0 {
+			writeErr(w, http.StatusBadRequest, "invalid offset")
+			return
+		}
+		offset = parsed
+	}
+
+	// Any write to a film makes its small copy stale. The copy goes once the request is known to be
+	// good, and again after the write, for a copy that was uploaded in between.
 	var stale *smallCopy
 	switch kind {
 	case "video":
@@ -6440,17 +6491,7 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 		defer func() { _ = s.removeSmallCopy(dir, *stale) }()
 	}
 
-	if copyFrom := strings.TrimSpace(r.URL.Query().Get("copy_from")); copyFrom != "" {
-		if kind != "segments" || copyFrom != "showcase.mp4" {
-			writeErr(w, http.StatusBadRequest, "copy_from only supports showcase.mp4 -> segments")
-			return
-		}
-		src, err := os.Open(filepath.Join(dir, "showcase.mp4"))
-		if err != nil {
-			writeErr(w, http.StatusNotFound, "showcase.mp4 not uploaded yet")
-			return
-		}
-		defer src.Close()
+	if src != nil {
 		dst, err := os.Create(target)
 		if err != nil {
 			writeStoreErr(w, r, "could not store the file", err)
@@ -6464,16 +6505,6 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "copied": n})
 		return
-	}
-
-	var offset int64
-	if offStr := strings.TrimSpace(r.URL.Query().Get("offset")); offStr != "" {
-		parsed, err := strconv.ParseInt(offStr, 10, 64)
-		if err != nil || parsed < 0 {
-			writeErr(w, http.StatusBadRequest, "invalid offset")
-			return
-		}
-		offset = parsed
 	}
 
 	flags := os.O_CREATE | os.O_WRONLY

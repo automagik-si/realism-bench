@@ -306,3 +306,37 @@ test("a prepared item that cannot be used is asked for again", async (t) => {
   await settle();
   assert.deepEqual(urls().slice(2), ["/next?s"]);
 });
+
+test("what is loaded ahead is let go when the visitor leaves while waiting for it", async (t) => {
+  for (const leave of ["stop", "next"]) {
+    const { asked, held, urls } = filmServer(t);
+    const ballot = startBallot("/next?s", "/vote", () => {}, AHEAD);
+    ballot.next();
+    asked[0].answer({ available: true, id: "p1" });
+    await settle();
+    ballot.prepare();
+    ballot.next(); // waits for the answer to prepare()
+    ballot[leave]();
+    asked[1].answer({ available: true, id: "p2", films: [`/film/${leave}/a`, `/film/${leave}/b`] });
+    await settle();
+    await settle();
+    assert.equal(held.size, 0, `${leave}: ${urls()}`);
+    assert.ok(!urls().some((u) => u.startsWith("/film")), "films that nobody will see are not asked for");
+    ballot.stop();
+  }
+  // The same when the films are there already.
+  const { asked, held } = filmServer(t);
+  const ballot = startBallot("/next?s", "/vote", () => {}, AHEAD);
+  ballot.next();
+  asked[0].answer({ available: true, id: "p1" });
+  await settle();
+  ballot.prepare();
+  asked[1].answer({ available: true, id: "p2", films: ["/film/there/a", "/film/there/b"] });
+  await settle();
+  await settle();
+  assert.equal(held.size, 2);
+  ballot.next();
+  ballot.stop();
+  await settle();
+  assert.equal(held.size, 0);
+});

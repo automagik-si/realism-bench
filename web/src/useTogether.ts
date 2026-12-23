@@ -41,22 +41,25 @@ export interface Show {
   retry: () => void;
 }
 
+type Now = Pick<Show, "state" | "loaded" | "failed"> & { key: string };
+const LOADING: Omit<Now, "key"> = { state: "loading", loaded: 0, failed: [] };
+
 export function useTogether(urls: string[], { autoplay, whole, onTime }: UseTogetherOptions): Show {
   const videos = useRef<(HTMLVideoElement | null)[]>([]);
   const show = useRef<Together | null>(null);
   const keep = useRef(false);
   const time = useRef(onTime);
   time.current = onTime;
-  const [state, setState] = useState<TogetherState>("loading");
-  const [loaded, setLoaded] = useState(0);
-  const [failed, setFailed] = useState<number[]>([]);
-  const [tries, setTries] = useState(0);
   const key = urls.join("\n");
+  const [now, setNow] = useState<Now>({ key, ...LOADING });
+  const [tries, setTries] = useState(0);
+  // With new addresses the films are loading at once, not only after the effect below.
+  const { state, loaded, failed } = now.key === key ? now : LOADING;
 
   useEffect(() => {
-    setState("loading");
-    setLoaded(0);
-    setFailed([]);
+    const set = (change: Partial<Now>) => setNow((was) => ({ ...was, ...change }));
+    const more = (share: number) => setNow((was) => (share > was.loaded ? { ...was, loaded: share } : was));
+    setNow({ key, ...LOADING });
     const films = videos.current.slice(0, urls.length) as HTMLVideoElement[];
     if (!urls.every(Boolean) || !films.every(Boolean)) return;
     let gone = false;
@@ -64,26 +67,21 @@ export function useTogether(urls: string[], { autoplay, whole, onTime }: UseToge
     const together = playTogether(films, {
       autoplay,
       onChange(next) {
-        setState(next);
-        if (next === "failed") setFailed(together.failed);
-        else if (next !== "loading") setLoaded(1);
+        if (next === "failed") set({ state: next, failed: together.failed });
+        else set(next === "loading" ? { state: next } : { state: next, loaded: 1 });
       },
       onTime: (at, length) => time.current?.(at, length),
     });
     show.current = together;
 
     const loads = whole ? urls.map((u) => loadFilm(u)) : [];
-    const progress = () => !gone && setLoaded((was) => Math.max(was, Math.round((whole ? wholeShare(loads) : streamShare(films)) * 100) / 100));
+    const progress = () => !gone && more(Math.round((whole ? wholeShare(loads) : streamShare(films)) * 100) / 100);
     if (whole) {
       loads.forEach((load, i) => {
         load.onProgress = progress;
         load.src.then(
           (src) => !gone && (films[i].src = src),
-          () => {
-            if (gone) return;
-            dropFilm(urls[i]);
-            together.fail(i);
-          },
+          () => !gone && together.fail(i),
         );
       });
       progress();
@@ -118,9 +116,11 @@ export function useTogether(urls: string[], { autoplay, whole, onTime }: UseToge
     toggle: useCallback(() => show.current?.toggle(), []),
     seek: useCallback((to: number) => show.current?.seek(to), []),
     retry: useCallback(() => {
-      keep.current = true; // the films that did load
+      // The films that did load are kept. One that loaded and could not be played is loaded again.
+      keep.current = true;
+      show.current?.failed.forEach((i) => dropFilm(now.key.split("\n")[i]));
       setTries((n) => n + 1);
-    }, []),
+    }, [now.key]),
   };
 }
 

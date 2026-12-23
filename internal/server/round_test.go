@@ -16,6 +16,7 @@ import (
 
 	"github.com/automagik-si/realism-bench/v2/internal/runstore"
 	"github.com/automagik-si/realism-bench/v2/internal/server"
+	"github.com/automagik-si/realism-bench/v2/internal/tasks"
 )
 
 var roundModels = []string{
@@ -57,6 +58,16 @@ func (r revealResp) films() string {
 	return strings.Join(ids, " ")
 }
 
+func putFile(t *testing.T, name string, data []byte) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(name), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(name, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func roundServer(t *testing.T) (*runstore.Store, *httptest.Server) {
 	t.Helper()
 	st, err := runstore.Open(t.TempDir())
@@ -65,9 +76,9 @@ func roundServer(t *testing.T) (*runstore.Store, *httptest.Server) {
 	}
 	for _, scene := range canonicalV2Scenes {
 		for _, model := range roundModels {
-			id := seedSuiteRun(t, st, scene, "2.0", model, nil, nil, runstore.EvalReport{Passed: true, VideoFile: "showcase.mp4"})
-			if err := os.WriteFile(filepath.Join(st.RunsDir(), id, "showcase.mp4"), []byte("film of "+id), 0o644); err != nil {
-				t.Fatal(err)
+			id := seedSuiteRun(t, st, scene, "2.0", model, nil, nil, runstore.EvalReport{Passed: true, VideoFile: "showcase.mp4", SegmentVideos: []string{"segments/seg_0.mp4"}})
+			for _, name := range []string{"showcase.mp4", "segments/seg_0.mp4"} {
+				putFile(t, filepath.Join(st.RunsDir(), id, name), []byte("film of "+id))
 			}
 		}
 	}
@@ -149,20 +160,20 @@ func TestRoundPairsAreLightOnBothSidesOrOnNone(t *testing.T) {
 		if i%2 == 0 {
 			continue
 		}
-		if err := os.MkdirAll(filepath.Join(b.Dir, runstore.LightDir), 0o755); err != nil {
+		task, err := tasks.Load(b.Meta.Task)
+		if err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(b.Dir, runstore.LightDir, "showcase.mp4"), []byte("light film"), 0o644); err != nil {
-			t.Fatal(err)
-		}
+		seconds, _ := task.ArenaSegmentSeconds("seg_0.mp4")
+		putFile(t, filepath.Join(b.Dir, runstore.LightDir, "seg_0.mp4"), make([]byte, runstore.LightClipBytes(seconds)))
 	}
 	seen := map[bool]int{}
 	for i := range 6 {
 		for _, p := range getRound(t, ts, fmt.Sprintf("voter=v%d", i)).Pairs {
 			for _, side := range []string{"a", "b"} {
 				_, _, film := call(t, "GET", ts.URL+"/api/v1/arena/video/"+p.PairID+"/"+side, nil)
-				if (string(film) == "light film") != p.Light {
-					t.Fatalf("pair with light=%t shows %q", p.Light, film)
+				if (len(film) > 1000) != p.Light {
+					t.Fatalf("pair with light=%t shows %d bytes", p.Light, len(film))
 				}
 			}
 			if seen[p.Light]++; seen[p.Light] == 1 {

@@ -3,17 +3,44 @@ package server
 import (
 	"fmt"
 	"os"
+	"path"
 
 	"github.com/automagik-si/realism-bench/v2/internal/runstore"
+	"github.com/automagik-si/realism-bench/v2/internal/tasks"
 )
 
 // The rating pages show light clips (runstore.LightDir) where they can. Which version a pair gets is
 // decided once, when it is handed out, and holds for both sides until the vote.
 
-// openLightClip opens the light clip of one side with the same confinement as its full video.
+// lightClipSize is the only size that the light clip of this side may have. ok is false if its video
+// is not a segment of its scene.
+func lightClipSize(side arenaSide) (size int64, ok bool) {
+	var task, segment string
+	switch {
+	case side.IsReal && side.RealTake != nil:
+		task, segment = side.RealTake.Task, side.RealTake.Segment
+		if segment == "" {
+			segment = "seg_0"
+		}
+		segment += ".mp4"
+	case !side.IsReal && side.Run != nil:
+		task, segment = side.Run.Meta.Task, path.Base(side.VideoRel)
+	}
+	t, err := tasks.Load(task)
+	if err != nil {
+		return 0, false
+	}
+	seconds, ok := t.ArenaSegmentSeconds(segment)
+	return runstore.LightClipBytes(seconds), ok
+}
+
+// openLightClip opens the light clip of one side with the same confinement as its full video. A clip
+// of any other size than lightClipSize counts as missing, because its size would name it. Real takes
+// need this most: nobody uploads their clips, so no upload rule has checked them.
 func (s *Server) openLightClip(side arenaSide) (*os.File, os.FileInfo, error) {
 	rel, ok := runstore.LightClipFile(side.VideoRel)
-	if !ok {
+	size, segment := lightClipSize(side)
+	if !ok || !segment {
 		return nil, nil, fmt.Errorf("%q has no light clip", side.VideoRel)
 	}
 	var (
@@ -38,9 +65,9 @@ func (s *Server) openLightClip(side arenaSide) (*os.File, os.FileInfo, error) {
 		return nil, nil, err
 	}
 	st, err := f.Stat()
-	if err != nil || !st.Mode().IsRegular() || st.Size() == 0 {
+	if err != nil || !st.Mode().IsRegular() || st.Size() != size {
 		_ = f.Close()
-		return nil, nil, fmt.Errorf("light clip %q is not a film", rel)
+		return nil, nil, fmt.Errorf("light clip %q is not a film of %d bytes", rel, size)
 	}
 	return f, st, nil
 }

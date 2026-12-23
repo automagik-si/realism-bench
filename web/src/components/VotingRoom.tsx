@@ -70,15 +70,16 @@ export function VotingRoom({ title, note, tools, round, films, light, onLoaded, 
     if (there && !savesData()) onLoaded();
   }, [there, round, onLoaded]);
 
-  const mounted = useRef(false);
+  const last = useRef(round);
   useEffect(() => {
     setWatched(false);
-    if (mounted.current && !round) {
+    // The round before this one may be followed by "" or, when the next one was there already, by it.
+    if (last.current && last.current !== round) {
       // The button that was pressed is gone.
       if (document.activeElement === document.body) heading.current?.focus({ preventScroll: true });
       if ((stage.current?.getBoundingClientRect().top ?? 0) < 0) stage.current?.scrollIntoView();
     }
-    mounted.current = true;
+    last.current = round;
   }, [round]);
 
   useEffect(() => {
@@ -144,10 +145,16 @@ export function VotingRoom({ title, note, tools, round, films, light, onLoaded, 
         </div>
         <div className="vote-bar">{children(open)}</div>
       </div>
-      <p className="sr" aria-live="polite">{status || (open ? "You can answer now." : "")}</p>
+      <p className="sr" aria-live="polite">{status || (state === "blocked" ? BLOCKED[several ? "two" : "one"] : open ? "You can answer now." : "")}</p>
     </div>
   );
 }
+
+/** For screen readers, in place of the words on the film. */
+const BLOCKED = {
+  one: "Your browser did not start the film. Press Play to start it.",
+  two: "Your browser did not start the films. Press Play to start them.",
+};
 
 /** What is said in the place of a film while there is no picture to see, or no movement. */
 function FilmNote({ state, loaded, several, first }: { state: TogetherState; loaded: number; several: boolean; first: boolean }) {
