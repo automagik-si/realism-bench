@@ -290,8 +290,9 @@ func hasVerdict(t *testing.T, runDir string) bool {
 // run without a verdict, not save a failed one.
 func TestRunSavesNoVerdictWhenChromeDoesNotStart(t *testing.T) {
 	faults := map[string]func(t *testing.T){
-		"exits at once":   func(t *testing.T) { useChrome(t, "exit 3\n") },
-		"connection lost": func(t *testing.T) { useChrome(t, fakeDevTools(0, 2)) },
+		"exits at once":                         func(t *testing.T) { useChrome(t, "exit 3\n") },
+		"connection lost":                       func(t *testing.T) { useChrome(t, fakeDevTools(0, 2)) },
+		"connection lost before the page loads": func(t *testing.T) { useChrome(t, fakeDevTools(0, sceneSetupCalls)) },
 		"not installed": func(t *testing.T) {
 			path := t.TempDir()
 			for _, tool := range []string{"sh", "bash", "python3"} {
@@ -315,6 +316,9 @@ func TestRunSavesNoVerdictWhenChromeDoesNotStart(t *testing.T) {
 	}
 	for name, fault := range faults {
 		for _, task := range []string{"viewer", scene.ID} { // an app task and a scene
+			if task != scene.ID && strings.HasSuffix(name, "the page loads") {
+				continue // it makes another number of calls
+			}
 			t.Run(name+"/"+task, func(t *testing.T) {
 				fault(t)
 				st, err := runstore.Open(t.TempDir())
@@ -488,8 +492,8 @@ exec '`+realChrome+`' "$@"
 				t.Fatal(err)
 			}
 			if saved.Passed != tc.wantVerdict || (saved.AvgFPS > 0) != tc.wantRate {
-				t.Fatalf("saved verdict: passed=%v avg_fps=%v reason=%q, want passed=%v and no frame rate",
-					saved.Passed, saved.AvgFPS, saved.FailureReason, tc.wantVerdict)
+				t.Fatalf("saved verdict: passed=%v avg_fps=%v reason=%q, want passed=%v, with a frame rate: %v",
+					saved.Passed, saved.AvgFPS, saved.FailureReason, tc.wantVerdict, tc.wantRate)
 			}
 		})
 	}

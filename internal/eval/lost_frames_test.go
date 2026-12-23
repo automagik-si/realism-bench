@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"net/http/httptest"
 	"os"
 	"os/exec"
@@ -152,7 +153,11 @@ func TestProbeErrorNeverPasses(t *testing.T) {
 	for _, tc := range []struct {
 		probeErr, telemetryErr error
 		want                   string
-	}{{nil, nil, ""}, {errLostFrames, nil, errLostFrames.Error()}, {nil, lost, lost.Error()}, {errLostFrames, lost, lost.Error()}} {
+	}{
+		{nil, nil, ""}, {errLostFrames, nil, errLostFrames.Error()}, {nil, lost, lost.Error()}, {errLostFrames, lost, errLostFrames.Error()},
+		// A step that failed only because Chrome was lost is not the reason. It does not say what to do.
+		{fmt.Errorf("seek: %w", errChromeLost), lost, lost.Error()},
+	} {
 		rep := runstore.EvalReport{
 			HTTPStatus: 200, NonBlankRatio: 1, RailOK: ok, DeterminismOK: ok, ReloadOK: ok, SeedSensitiveOK: ok,
 			ParityOK: ok, MotionOK: ok, OffRailOK: ok,

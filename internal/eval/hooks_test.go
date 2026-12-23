@@ -214,15 +214,39 @@ if (!(await last)) window.skip = 'no adapter';
 		}
 	}))
 	defer srv.Close()
+	// The cases share a Chrome, and each gets a new page. After a case that leaves something outside its page,
+	// or that fails, the next one gets a new Chrome.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+	var sess *chromeSession
+	defer func() { sess.Close() }()
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-			defer cancel()
-			sess, err := launchSceneChrome(ctx, 320, 240, false)
-			if err != nil {
+			if sess == nil {
+				if sess, err = launchSceneChrome(ctx, 320, 240, false); err != nil {
+					t.Fatal(err)
+				}
+			}
+			defer func() {
+				for _, left := range []string{"window.open(", "a.target", "serviceWorker", "sessionStorage", "speculationrules", "for (;;)"} {
+					if t.Failed() || strings.Contains(tc.script, left) {
+						sess.Close()
+						sess = nil
+						return
+					}
+				}
+			}()
+			// Every report of the page before is in when the empty page is there.
+			if _, err := sess.cdp.call("Page.navigate", map[string]any{"url": "about:blank"}); err != nil {
 				t.Fatal(err)
 			}
-			defer sess.Close()
+			if _, _, err := collectHookHits(sess.cdp); err != nil {
+				t.Fatal(err)
+			}
+			sess.cdp.eventMu.Lock()
+			sess.cdp.hookHits, sess.cdp.contextLosses, sess.cdp.disallowedReqs = nil, nil, nil
+			sess.cdp.eventMu.Unlock()
+
 			script = tc.script
 			limit := 30 * time.Second
 			if tc.name == "blocked page" {

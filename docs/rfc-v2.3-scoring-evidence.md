@@ -216,12 +216,10 @@ A scene cannot reach "not evaluated" by hanging or by loading the processor or t
 
 **The reports cannot be switched off.** The code that reports a call runs before the submission, keeps nothing on the page, and calls only functions that it took before the submission could replace them. Chrome itself reports every frame, new window and media player, however it was made, because the same APIs are also available there. A page that runs without the code fails. The rules are the old ones; new for future runs is that four ways around them count as well: `window.open`, a worklet module, `new WebAssembly.Module` or `new WebAssembly.Instance`, and a video that arrives through HTML. An image as a 3D texture counts like one as a 2D texture.
 
-**When Chrome crashes** or its connection breaks, the evaluator may have missed a report. The machine can be the reason, so a good scene must not lose its pass at the first time. This is new for future runs:
+**When Chrome crashes** or its connection breaks, the evaluator may have missed a report. What counts is whether Chrome had begun to load the submission:
 
-- The part that was interrupted (the checks, the film or the frame rate) is measured again from its start, in a new Chrome. This happens once in an evaluation, and the report has a warning about it. For the frame rate, it uses up one of the two attempts that this measurement has anyway.
-- A second loss fails the run. The reason says that it happened twice, and how to evaluate the run again.
-- There is no second try if the scene has already broken a rule or failed a check, also if it did so just before the crash. There is none for a crash during the live playback either, because a scene could get rid of a playback that goes badly. And there is none if the page itself broke the connection with a message over the size limit.
-- A Chrome that was lost before it began to load the submission has nothing to report. That is a Chrome that did not start.
+- **After that, the run fails,** also if it happens only while the frame rate is measured. The machine can be the reason, so the report says how to evaluate the run again. If something else had failed before, that stays the first reason.
+- **Before that, there is nothing to report.** It counts like a Chrome that did not start, and the run is not evaluated. The frame rate has two attempts, so there the second one can still count.
 
 **No checks after a timeout.** A timeout that decides a check ends the checks, because the run cannot pass any more. The report then has no result for the later ones.
 

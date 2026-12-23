@@ -77,7 +77,6 @@ type cdpClient struct {
 	closed  chan struct{} // closed when the connection has ended
 
 	navigated atomic.Bool // Chrome began to load a page, so code of the submission may have run
-	tooLarge  atomic.Bool // the connection ended because a message was over the limit
 
 	// The last change that the evaluator made to the scene, for capturePNG: redraw makes it again, or is
 	// nil if it must not be repeated; stepTook is its time with all redraws; lostBefore is the number of
@@ -89,7 +88,6 @@ type cdpClient struct {
 
 	redrawsLeft  int // see allowRedraws
 	redraws      int // made so far
-	redrawsTold  int // of them in the report, see collectSessionTelemetry
 	outOfRedraws bool
 
 	eventMu          sync.Mutex
@@ -143,7 +141,6 @@ func (c *cdpClient) readLoop() {
 	for {
 		var raw string
 		if err := websocket.Message.Receive(c.ws, &raw); err != nil {
-			c.tooLarge.Store(errors.Is(err, websocket.ErrFrameTooLarge))
 			return
 		}
 		var m cdpMsg
