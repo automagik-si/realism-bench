@@ -72,6 +72,7 @@ const NUDGE_MS = 2_500;
 /** So long may a film that is needed receive nothing at all. */
 const DEAD_MS = 15_000;
 
+const NETWORK_EMPTY = 0;
 const HAVE_METADATA = 1;
 const HAVE_FUTURE_DATA = 3;
 const HAVE_ENOUGH_DATA = 4;
@@ -238,7 +239,7 @@ export function playTogether(films: HTMLVideoElement[], options: TogetherOptions
       if (hasEnough(v)) return;
       const s = seen[i];
       // Without a source there is nothing to nudge or to give up on: it is still on its way to us.
-      if (!v.currentSrc && !v.getAttribute("src")) return void (s.data = Date.now());
+      if (v.networkState === NETWORK_EMPTY) return void (s.data = Date.now());
       if (wanted && !s.nudged && Date.now() - since > NUDGE_MS) {
         s.nudged = true;
         v.play().catch(refused);
@@ -289,7 +290,7 @@ export function playTogether(films: HTMLVideoElement[], options: TogetherOptions
       const at = from ?? (running().length ? where() : 0);
       // Phones may load a film, and let it play later, only if play() is called during the tap.
       if (state !== "playing") films.forEach((v) => v.play().catch(() => {}));
-      tell(everReady ? "waiting" : "loading");
+      if (!everReady) tell("loading");
       gather(at);
     },
     pause() {

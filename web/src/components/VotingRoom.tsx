@@ -154,11 +154,12 @@ function FilmNote({ state, loaded, several, first }: { state: TogetherState; loa
   const words = {
     loading: several ? "Loading both films" : "Loading the film",
     waiting: "Waiting for the connection",
+    ready: several ? "Play both films" : "Play the film",
     blocked: several ? "Tap to play both films" : "Tap to play",
   }[state as string];
   if (!words) return null;
   return (
-    <div className={`film-note ${state}`} aria-hidden={!first || state === "blocked"}>
+    <div className={`film-note ${state}`} aria-hidden={!first || state === "ready" || state === "blocked"}>
       <span>{words}</span>
       {state === "loading" && <progress aria-label={words} max={1} value={loaded} />}
     </div>

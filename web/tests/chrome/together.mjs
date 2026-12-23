@@ -89,8 +89,14 @@ const run = async (expression) => (await send("Runtime.evaluate", { expression, 
 /** Runs in the page: what the two films show at every screen refresh. */
 function watch() {
   const log = (window.__log = []);
+  const frames = (window.__frames = [[], []]);
   const seen = new WeakMap();
-  const look = (v) => v.requestVideoFrameCallback((_, m) => (seen.set(v, m.mediaTime), look(v)));
+  const look = (v) =>
+    v.requestVideoFrameCallback((_, m) => {
+      seen.set(v, m.mediaTime);
+      frames[[...document.querySelectorAll("video")].indexOf(v)]?.push([m.expectedDisplayTime, m.mediaTime]);
+      look(v);
+    });
   (function every() {
     const v = [...document.querySelectorAll("video")];
     v.forEach((x) => seen.has(x) || (seen.set(x, null), look(x)));
@@ -111,6 +117,7 @@ try {
   await wait(seconds * 1000);
   if (opt.shot) writeFileSync(opt.shot, Buffer.from((await send("Page.captureScreenshot", {})).data, "base64"));
   const log = await run("window.__log");
+  const frames = await run("window.__frames");
   const origin = await run("performance.timeOrigin");
 
   const both = log.filter((r) => r.length === 3 && r[1][0] !== null && r[2][0] !== null);
@@ -118,6 +125,19 @@ try {
   // Films that loop on their own are compared around the seam. A film without a new picture yet does not count.
   const apart = both.filter((r) => (r[1][1] || r[2][1]) && r[1][0] + r[2][0] > 0.1).map((r) => ({ t: r[0], s: Math.min(Math.abs(r[1][0] - r[2][0]), length - Math.abs(r[1][0] - r[2][0])) }));
   const sorted = apart.map((a) => a.s).sort((a, b) => a - b);
+  // Which picture does the other film show at the moment when this one gets a new picture?
+  const shown = [];
+  for (const [mine, other] of [frames, [...frames].reverse()]) {
+    let k = -1;
+    for (const [at, time] of mine) {
+      while (other[k + 1]?.[0] <= at + 1) k++;
+      const from = other[k];
+      if (!from || time < 0.1 || time > length - 0.1 || from[1] < 0.05) continue; // not at the seam of the loop
+      const d = Math.abs(time - from[1]);
+      shown.push([at, Math.min(d, length - d)]);
+    }
+  }
+  const sizes = shown.map((x) => x[1]).sort((a, b) => a - b);
   const clocks = both.filter((r) => r[1][1] && r[2][1]).map((r) => Math.abs(r[1][3] - r[2][3])).map((d) => Math.min(d, length - d)).sort((a, b) => a - b);
   const ms = (x) => Math.round(x * 1000);
   const again = (from) => {
@@ -133,6 +153,8 @@ try {
     // From the end of the stall to the first moment at which both films run and show the same or the next picture.
     together_again_after_ms: stalledAt ? again(stalledAt + stall * 1000 - origin) : undefined,
     share_over_50ms: +(over.length / apart.length).toFixed(3),
+    // The same, by the moment at which each picture is due on the screen. A late callback does not count as a distance here.
+    pictures_apart_ms: sizes.length ? { median: ms(sizes[sizes.length >> 1]), p99: ms(sizes[Math.floor(sizes.length * 0.99)]), max: ms(sizes.at(-1)), over_one_frame: +(sizes.filter((x) => x > 0.043).length / sizes.length).toFixed(4) } : null,
     // The same for the clocks of the films, which do not depend on how busy this machine is.
     clocks_apart_ms: clocks.length ? { median: ms(clocks[clocks.length >> 1]), p99: ms(clocks[Math.floor(clocks.length * 0.99)]), max: ms(clocks.at(-1)) } : null,
     refreshes_per_second: Math.round(log.length / seconds),
