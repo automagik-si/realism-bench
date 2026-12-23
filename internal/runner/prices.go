@@ -23,6 +23,7 @@ const (
 	anthropicPrices = "https://platform.claude.com/docs/en/about-claude/pricing"
 	openAIPrices    = "https://developers.openai.com/api/docs/pricing.md"
 	googlePrices    = "https://ai.google.dev/gemini-api/docs/pricing"
+	alexPrices      = "https://github.com/automagik-si/alexandria#readme" // table "Core Public Tiers", version alex-price-2026-12-06-c92c144a5c
 
 	openAILongContext = 272_000
 )
@@ -31,7 +32,8 @@ const (
 // from its provider's page, never from a similar name.
 //
 // Cache writes are the default lifetime: 5 minutes at Anthropic, 30 minutes at OpenAI. Google
-// charges them as ordinary input until 2027-01-12, then 1.25x input on Gemini 4 models.
+// charges them as ordinary input until 2027-01-12, then 1.25x input on Gemini 4 models. Alex has no
+// price for them, so they count as ordinary input.
 var modelPrices = map[string]modelPrice{
 	"claude-fable-5-2":          {tokenPrice{8, 0.20, 10, 40}, 0, tokenPrice{}, anthropicPrices, "2026-12-22"},
 	"claude-fable-5-1":          {tokenPrice{10, 0.25, 12.50, 50}, 0, tokenPrice{}, anthropicPrices, "2026-12-22"},
@@ -61,6 +63,8 @@ var modelPrices = map[string]modelPrice{
 	"gemini-4-neon":     {tokenPrice{3, 0.15, 3, 15}, 0, tokenPrice{}, googlePrices, "2026-12-22"},
 	"gemini-4-hydrogen": {tokenPrice{1.50, 0.075, 1.50, 7.50}, 0, tokenPrice{}, googlePrices, "2026-12-22"},
 	"gemini-helium":     {tokenPrice{1.50, 0.075, 1.50, 7.50}, 0, tokenPrice{}, googlePrices, "2026-12-22"},
+
+	"alex-swarm": {tokenPrice{0.0188, 0.0019, 0.0188, 0.1952}, 0, tokenPrice{}, alexPrices, "2026-12-23"},
 }
 
 // findModelPrice looks up a model as harnesses name it: with or without a provider path in front
