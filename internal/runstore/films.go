@@ -19,6 +19,10 @@ const (
 	filmListVersion = 1
 )
 
+// FilmMaxBytes is the largest film that the films store may serve. Cloudflare does not cache files
+// over 512 MB, and then sometimes answers a range request with the whole file, which can break seeking.
+const FilmMaxBytes = 500_000_000
+
 // FilmFiles are the only files of a run that may be stored outside this server. The segments of
 // the blind votes must never be: their address could then lead to the run.
 var FilmFiles = []string{MasterFilmFile, WebCopyFile}

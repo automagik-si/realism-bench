@@ -1272,6 +1272,13 @@ type VoteRecord struct {
 	VoterTier    string    `json:"voter_tier,omitempty"` // VoterTierPublicPasskey | VoterTierUnverified ("" = legacy unverified)
 	Light        bool      `json:"light,omitempty"`      // the voter saw light clips, not the full segments
 	CreatedAt    time.Time `json:"created_at"`
+
+	// Votes from the feed only.
+	Round   string `json:"round,omitempty"`    // "<kind>:<random>" or "daily:<date>"
+	Pair    string `json:"pair,omitempty"`     // the random number of the pair: one vote for each
+	Key     string `json:"key,omitempty"`      // sent with the vote; the same vote sent again has the same one
+	Layout  string `json:"layout,omitempty"`   // "stacked" | "side"
+	WatchMs int64  `json:"watch_ms,omitempty"` // how long both films had played
 }
 
 // RealityVote stores a single-clip human realism evaluation (1-5 Realism Ladder).
@@ -1939,7 +1946,7 @@ func (s *Store) ListRealityVotes(taskFilter string) ([]RealityVote, error) {
 }
 
 func appendJSONL(p string, v any) error {
-	f, err := os.OpenFile(p, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	f, err := os.OpenFile(p, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o644)
 	if err != nil {
 		return err
 	}
@@ -1948,7 +1955,28 @@ func appendJSONL(p string, v any) error {
 	if err != nil {
 		return err
 	}
-	_, err = f.Write(append(b, '\n'))
+	b = append(b, '\n')
+	// A last line that was cut off, by a crash or a full disk, must not take the new one with it.
+	last := make([]byte, 1)
+	for {
+		st, err := f.Stat()
+		if err != nil {
+			return err
+		}
+		if st.Size() == 0 {
+			break
+		}
+		if _, err := f.ReadAt(last, st.Size()-1); errors.Is(err, io.EOF) {
+			continue // another program has just made the file shorter
+		} else if err != nil {
+			return err
+		}
+		if last[0] != '\n' {
+			b = append([]byte{'\n'}, b...)
+		}
+		break
+	}
+	_, err = f.Write(b)
 	return err
 }
 

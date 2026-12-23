@@ -4,7 +4,7 @@ import { Maker, SceneOf, VoteProblem, VotingNotice, VotingRoom } from "../compon
 import { Link } from "../nav";
 import type { RealityNextResponse, RealityVoteResponse } from "../types";
 import { progressText } from "../values.ts";
-import { getVoterID } from "../voter";
+import { useVoterID } from "../useMemory.ts";
 
 const TIERS = [
   { tier: 1, name: "Very fake", note: "Broken or like a cartoon" },
@@ -27,7 +27,7 @@ const AHEAD: Ahead<RealityNextResponse> = {
 };
 
 export function Rate() {
-  const [voter] = useState(getVoterID);
+  const voter = useVoterID();
   const query = new URLSearchParams({ suite: "2.0", voter });
   const ballot = useBallot<RealityNextResponse, RealityVoteResponse>(`/api/v1/reality/next?${query}`, "/api/v1/reality/vote", AHEAD);
   return <RateView ballot={ballot} voter={voter} />;

@@ -31,7 +31,7 @@ export async function sendVote<R>(url: string, body: object): Promise<Sent<R>> {
   return { state: "failed" };
 }
 
-async function ask<I>(url: string): Promise<I> {
+export async function ask<I>(url: string): Promise<I> {
   const r = await fetch(url, { signal: AbortSignal.timeout(LIMIT_MS) });
   if (!r.ok) throw new Error(String(r.status));
   return (await r.json()) as I;

@@ -14,6 +14,9 @@ var (
 	SetupKey     = setupKey
 )
 
+// CopyHashed copies a film to the private file that a sync uploads.
+var CopyHashed = copyHashed
+
 // OpenSeasonAt sets the opening of the current season for one test.
 func OpenSeasonAt(t *testing.T, at time.Time) {
 	t.Helper()
@@ -54,4 +57,36 @@ func KeepV22Default(t *testing.T) {
 	old := defaultScoringVersion
 	defaultScoringVersion = scoringVersionV22
 	t.Cleanup(func() { defaultScoringVersion = old })
+}
+
+// RoundsAt sets the clock of the daily round for one test.
+func RoundsAt(t *testing.T, at time.Time) {
+	t.Helper()
+	old := roundNow
+	roundNow = func() time.Time { return at }
+	t.Cleanup(func() { roundNow = old })
+}
+
+// BaseModelsOf maps model names, as runs give them, to their base models.
+func BaseModelsOf(models []string) map[string]string {
+	plain := make([]string, len(models))
+	for i, m := range models {
+		plain[i] = plainModelName(m)
+	}
+	bases, out := baseModels(plain), map[string]string{}
+	for i, m := range models {
+		out[m] = bases[plain[i]]
+	}
+	return out
+}
+
+// TasteWorth is what the pairs a-b and c-d would teach after the given answers ("A", "B" or "tie").
+func TasteWorth(games [][3]string, a, b, c, d string) (float64, float64) {
+	models := map[string]bool{a: true, b: true, c: true, d: true}
+	t := newTaste(models)
+	for _, g := range games {
+		t.add(g[0], g[1], g[2])
+	}
+	t.fit()
+	return t.worth(a, b), t.worth(c, d)
 }

@@ -45,6 +45,14 @@ var generalPicture = sharePicture{
 
 // The titles are those that web/src/App.tsx sets in the browser.
 var fixedPages = map[string]pageTags{
+	"/vote": {
+		Title:       "Which film looks more real? · Realism Mark",
+		Description: "Two films, one touch. Ten quick pairs show which AI model suits your eye.",
+	},
+	"/your-model": {
+		Title:       "Your model · Realism Mark",
+		Description: "Your own votes, your budget and your computer: which AI model fits, and how sure that is.",
+	},
 	"/compare": {
 		Title:       "Compare two films · Realism Mark",
 		Description: "Watch two films of the same scene without knowing who made them, and choose the more realistic one.",

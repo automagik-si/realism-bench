@@ -131,6 +131,11 @@ afterEach(() => {
   delete globalThis.document;
   mock.timers.reset();
 });
+/** The clock goes on and no timer runs. (setTime would make up for every tick, which no browser does.) */
+function sleep(ms) {
+  const now = Date.now;
+  Date.now = () => now() + ms;
+}
 function setHidden(yes) {
   page.hidden = yes;
   page.dispatchEvent(new Event("visibilitychange"));
@@ -336,6 +341,58 @@ test("leaving the tab stops the films, coming back starts them together", async 
   assert.ok(a.paused, "a pause survives the tab switch");
 });
 
+test("films wait while something covers them, whenever they or the cover come", async () => {
+  for (const [data, before] of [[10, true], [0, true], [10, false], [0, false]]) {
+    films = [];
+    const list = [new Film({ data }), new Film({ data })];
+    let covered = before;
+    let told = 0;
+    const s = show(list, { covered: () => covered, onTime: () => told++ });
+    await run(500);
+    covered = true;
+    s.look();
+    assert.ok(list.every((f) => f.paused), "at once");
+    const [at, was] = [list[0].currentTime, told];
+    assert.equal(at > 0, data > 0 && !before);
+    list.forEach((f) => (f.data = 10));
+    await run(4000, () => assert.ok(list.every((f) => f.paused)));
+    assert.deepEqual([list[0].currentTime, told], [at, was], "nothing is watched under it");
+    covered = false; // nobody calls look()
+    await run(500);
+    assert.equal(s.state, "playing");
+    assert.ok(told > was && apart() < FRAME);
+    s.stop();
+  }
+});
+
+test("a cover changes nothing for films that nobody wants to play", async () => {
+  const list = [new Film({ data: 10 }), new Film({ data: 10 })];
+  let covered = true;
+  const s = show(list, { autoplay: false, covered: () => covered });
+  await run(300);
+  assert.equal(s.state, "ready");
+  covered = false;
+  s.look();
+  await run(300);
+  assert.deepEqual([s.state, list[0].paused], ["ready", true]);
+  s.play();
+  await run(300);
+  s.pause();
+  for (covered of [true, false]) (s.look(), await run(300));
+  assert.deepEqual([s.state, list[0].paused], ["paused", true]);
+});
+
+test("a film that was nudged stops, too, when something covers it", async () => {
+  const list = [new Film({ data: 10 }), new Film({ data: 0 })];
+  let covered = false;
+  const s = show(list, { covered: () => covered });
+  await run(3000);
+  assert.equal(list[1].paused, false);
+  covered = true;
+  s.look();
+  assert.ok(list[1].paused);
+});
+
 test("when the system pauses one film, all of them pause", async () => {
   const [a, b] = [new Film({ data: 10 }), new Film({ data: 10 })];
   const s = show([a, b]);
@@ -485,11 +542,36 @@ test("time in a hidden tab does not count as a connection that hangs", async () 
     const s = show([new Film({ data: 10 }), new Film()], { autoplay });
     await run(1000);
     setHidden(true);
-    mock.timers.setTime(Date.now() + 60_000); // the phone was locked: no timer ran
+    sleep(60_000); // the phone was locked
     setHidden(false);
     await run(10_000);
     assert.equal(s.state, "loading");
     await run(6000);
     assert.equal(s.state, "failed");
   }
+});
+
+test("a second film that fails is told, too", async () => {
+  const [a, b] = [new Film({ data: 10 }), new Film({ data: 10 })];
+  const heard = [];
+  const s = playTogether([a, b], { autoplay: true, onChange: (x) => heard.push([x, s.failed]) });
+  shows.push(s);
+  await run(500);
+  s.fail(0);
+  s.fail(0);
+  s.fail(1);
+  assert.deepEqual(heard, [["playing", []], ["failed", [0]], ["failed", [0, 1]]]);
+});
+
+test("a computer that slept has not lost a film", async () => {
+  const [a, b] = [new Film({ data: 10 }), new Film()];
+  const s = show([a, b]);
+  await run(5000);
+  // Nobody says that the page was away.
+  sleep(60_000);
+  await run(1000);
+  assert.equal(s.state, "loading");
+  b.data = 10;
+  await run(1000);
+  assert.equal(s.state, "playing");
 });

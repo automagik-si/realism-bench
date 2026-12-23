@@ -7,11 +7,13 @@ import { Home } from "./pages/Home";
 const Run = lazy(() => import("./pages/Run").then((m) => ({ default: m.Run })));
 const Compare = lazy(() => import("./pages/Compare").then((m) => ({ default: m.Compare })));
 const Rate = lazy(() => import("./pages/Rate").then((m) => ({ default: m.Rate })));
+const Vote = lazy(() => import("./pages/Vote").then((m) => ({ default: m.Vote })));
+const YourModel = lazy(() => import("./pages/YourModel").then((m) => ({ default: m.YourModel })));
 const About = lazy(() => import("./pages/About").then((m) => ({ default: m.About })));
 
 const ALEXANDRIA_REPO_URL = "https://github.com/automagik-si/alexandria";
 
-type Page = "home" | "compare" | "rate" | "about" | "run";
+type Page = "home" | "vote" | "yours" | "compare" | "rate" | "about" | "run";
 
 interface Route {
   page: Page;
@@ -31,6 +33,7 @@ function decoded(text: string): string {
 function readRoute(): Route {
   const p = window.location.pathname.replace(/\/+$/, "") || "/";
   const voteCutoff = new URLSearchParams(window.location.search).get("vote_cutoff")?.trim() || undefined;
+  if (p === "/vote" || p === "/your-model") return { page: p === "/vote" ? "vote" : "yours", id: "" };
   if (p === "/arena" || p === "/compare") return { page: "compare", id: "" };
   if (p === "/eval" || p === "/rate" || p === "/reality") return { page: "rate", id: "" };
   if (p === "/methodology" || p === "/about") return { page: "about", id: "" };
@@ -44,13 +47,15 @@ function readRoute(): Route {
 
 const NAV: { page: Page; href: string; label: string }[] = [
   { page: "home", href: "/", label: "Results" },
-  { page: "compare", href: "/compare", label: "Compare" },
-  { page: "rate", href: "/rate", label: "Rate" },
+  { page: "vote", href: "/vote", label: "Vote" },
+  { page: "yours", href: "/your-model", label: "Your model" },
   { page: "about", href: "/about", label: "How it works" },
 ];
 
 const TITLES: Record<Page, string> = {
   home: "Realism Mark · Which AI model codes the most realistic film?",
+  vote: "Which film looks more real? · Realism Mark",
+  yours: "Your model · Realism Mark",
   compare: "Compare two films · Realism Mark",
   rate: "Rate a film · Realism Mark",
   about: "How it works · Realism Mark",
@@ -150,6 +155,8 @@ export function App() {
           <Suspense fallback={<div className="empty tall">Loading</div>}>
             {route.page === "home" && <Home voteCutoff={route.voteCutoff} />}
             {route.page === "run" && <Run key={route.id} id={route.id} voteCutoff={route.voteCutoff} />}
+            {route.page === "vote" && <Vote />}
+            {route.page === "yours" && <YourModel />}
             {route.page === "compare" && <Compare />}
             {route.page === "rate" && <Rate />}
             {route.page === "about" && <About />}

@@ -154,3 +154,18 @@ test("a download that the browser ends in a hidden tab starts again on the retur
   await flush();
   assert.deepEqual([h.now, asked.length], ["failed", before]);
 });
+
+test("a film that is dropped in a hidden tab leaves nothing behind", async () => {
+  let listeners = 0;
+  const [add, remove] = [page.addEventListener, page.removeEventListener];
+  page.addEventListener = (...a) => (listeners++, add.apply(page, a));
+  page.removeEventListener = (...a) => (listeners--, remove.apply(page, a));
+  const f = fate(loadFilm("/film"));
+  setHidden(true);
+  asked.at(-1).lose();
+  await flush();
+  assert.deepEqual([f.now, listeners], ["loading", 1]);
+  dropFilm("/film");
+  await flush();
+  assert.deepEqual([f.now, listeners], ["failed", 0], "while the tab is still hidden");
+});

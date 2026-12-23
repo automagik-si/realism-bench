@@ -5,7 +5,7 @@ import { Link } from "../nav";
 import { SCENES } from "../scenes.ts";
 import type { ArenaPairResponse, ArenaVoteResponse } from "../types";
 import { progressText } from "../values.ts";
-import { getVoterID } from "../voter";
+import { useVoterID } from "../useMemory.ts";
 
 type Outcome = "A" | "B" | "tie";
 const KEYS: Record<string, Outcome> = { a: "A", arrowleft: "A", b: "B", arrowright: "B", t: "tie" };
@@ -17,7 +17,7 @@ const AHEAD: Ahead<ArenaPairResponse> = {
 };
 
 export function Compare() {
-  const [voter] = useState(getVoterID);
+  const voter = useVoterID();
   const [task, setTask] = useState("");
   const query = new URLSearchParams({ suite: "2.0", ...(task && { task }), voter });
   const ballot = useBallot<ArenaPairResponse, ArenaVoteResponse>(`/api/v1/arena/pair?${query}`, "/api/v1/arena/vote", AHEAD);
