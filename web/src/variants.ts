@@ -14,15 +14,17 @@ function holds(long: string[], short: string[]): boolean {
 export interface Fold<T> {
   /** The rows that wait behind the button, by system_key. */
   hidden: ReadonlySet<string>;
-  /** The listed models that those are variants of. */
+  /** For each group the row with the shortest name, which names the group. It can be hidden itself. */
   bases: T[];
 }
 
 /**
  * Hides a local model without a rank when a better one of the same name stands above it. Models with a
  * rank always show, and so does everything used through an API: there, a longer name is another model.
+ * In a list without ranks nothing is hidden.
  */
 export function foldVariants<T extends Named>(rows: T[]): Fold<T> {
+  if (!rows.some((r) => r.rank > 0)) return { hidden: new Set(), bases: [] };
   const local = rows.filter((r) => r.is_local && !r.is_reality).map((row) => ({ row, name: words(row.model) }));
   const seen = new Set<T>();
   const hidden = new Set<string>();

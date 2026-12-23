@@ -1,6 +1,6 @@
 import "../styles/run.css";
 import { useEffect, useRef, useState } from "react";
-import { NO_FILTERS, useBoard } from "../board";
+import { NO_FILTERS, useBoard, type Filters } from "../board";
 import { Frame } from "../components/Frame";
 import { CopyButton, Facts, Parts, TooLow } from "../components/Parts";
 import { Link, runLink } from "../nav";
@@ -15,6 +15,8 @@ import {
 import { ANGLES, CHECKS, findScene, SCENES, sceneName, sceneOf, timecode, type Scene } from "../scenes.ts";
 import type { EvalReport, LeaderboardRow, PanelReport, RunBundle, RunScoreSummary } from "../types";
 import { buildAgentCopyText, formatContextSlots, formatTokens, friendlyModelName } from "../types";
+
+const EVERY_SETUP: Filters = { ...NO_FILTERS, allSetups: true, unfinished: true };
 
 interface Props {
   id: string;
@@ -122,12 +124,19 @@ export function RunView({ run, voteCutoff, counts }: { run: RunBundle; voteCutof
   // The total of a failure is always 0. Only one that counts has a score.
   const scored = !failed || counts === true || !isSuite2Scoring(score?.scoring_version);
   const total = scored ? given(score?.total) : null;
+  const inSuite = Boolean(scene) && meta.suite_version === "2.0";
   const board = useBoard(NO_FILTERS, askedCutoff(voteCutoff));
-  const mine = board.data?.rows.find((r) => r.scene_scores?.some((s) => s.run_id === meta.id));
+  const has = (r: LeaderboardRow) => r.scene_scores?.some((s) => s.run_id === meta.id);
+  const listed = board.data?.rows.find(has);
+  // The ranking holds the best complete setup of each model. The long list knows the others.
+  const long = useBoard(inSuite && board.data && !listed ? EVERY_SETUP : NO_FILTERS, askedCutoff(voteCutoff));
+  const mine = listed ?? (long.loading ? undefined : long.data?.rows.find(has));
+  const looking = !mine && !board.failed && !long.failed && (!board.data || long.loading);
+  const passed = mine?.scenes_passed ?? 0;
 
   return (
     <>
-      {scene && meta.suite_version === "2.0" && <Scenes run={run} scene={scene} mine={mine} cutoff={board.cutoff} />}
+      {scene && inSuite && <Scenes run={run} scene={scene} mine={mine} cutoff={board.cutoff} />}
       <Film run={run} scene={scene} />
       <div className="page run">
         <header className="run-head">
@@ -152,13 +161,13 @@ export function RunView({ run, voteCutoff, counts }: { run: RunBundle; voteCutof
                 {costNote && <small>{costNote}</small>}
               </dd>
             </div>
-            {!board.data && !board.failed && scene && !failed && meta.suite_version === "2.0" && (
+            {looking && inSuite && !failed && (
               <div className="run-overall" aria-hidden="true"><dt>&nbsp;</dt><dd>&nbsp;</dd></div>
             )}
             {mine && given(mine.score) !== null && (
               <div className="run-overall">
-                <dt>{modelName(mine)}, all five scenes</dt>
-                <dd>{points(mine.score)}<small><Link href="/#ranking">{rankText(mine) ? `rank ${rankText(mine)}` : "no rank"}</Link></small></dd>
+                <dt>{modelName(mine)}, {passed < SCENES.length ? `${passed} of five scenes passed` : listed ? "all five scenes" : "all five scenes, in this setup"}</dt>
+                <dd>{points(mine.score)}<small><Link href="/#ranking">{listed ? (rankText(mine) ? `rank ${rankText(mine)}` : "no rank") : "not in the ranking"}</Link></small></dd>
               </div>
             )}
           </dl>
@@ -168,7 +177,7 @@ export function RunView({ run, voteCutoff, counts }: { run: RunBundle; voteCutof
         <Making run={run} scored={scored} />
         {ev && <Checks run={run} ev={ev} scene={scene} scored={scored} />}
       </div>
-      {scene && meta.suite_version === "2.0" && <Others scene={scene} current={meta.id} voteCutoff={voteCutoff} />}
+      {scene && inSuite && <Others scene={scene} current={meta.id} voteCutoff={voteCutoff} />}
     </>
   );
 }
@@ -455,22 +464,34 @@ function Judging({ run, mark, failed }: { run: RunBundle; mark: number | null; f
   );
 }
 
-/** What each judge gave, on one scale, so that it shows at a glance how far they agree. */
+/** What each judge gave after correction, on one scale, so that it shows at a glance how far they agree. */
 function Agreement({ judges, mark }: { judges: PanelReport[]; mark: number | null }) {
   const rows = judges.flatMap((j) => {
     const raw = given(j.overall);
-    return raw === null ? [] : [{ j, raw, value: raw + (j.correction ?? 0) }];
+    if (raw === null) return [];
+    const full = raw + (j.correction ?? 0);
+    // To one decimal, as it is shown, so that the distance below is that of the numbers on the page.
+    const value = Number(Math.min(100, Math.max(0, full)).toFixed(1));
+    return [{ j, raw, value, limited: full < 0 || full > 100 }];
   });
   if (!rows.length) return null;
   const values = rows.map((r) => r.value);
-  const apart = Math.max(...values) - Math.min(...values);
-  const at = (v: number) => ({ left: `${Math.min(100, Math.max(0, v))}%` });
+  const apart = Number((Math.max(...values) - Math.min(...values)).toFixed(1));
+  const corrected = rows.some(({ j }) => j.correction);
+  const which = rows.length > 2 ? "the highest and the lowest score" : "the two scores";
+  const gap = `${corrected ? "After correction, " : ""}${apart ? `${which} are ${countText(apart, "point")} apart.` : `${rows.length > 2 ? "all scores" : which} are the same.`}`;
+  const at = (v: number) => ({ left: `${v}%` });
   return (
     <div className="agreement">
       {rows.length > 1 && (
-        <p className="agreement-gap">{Number(apart.toFixed(1)) === 0 ? "The judges gave the same score." : `${rows.length > 2 ? "The highest and the lowest score" : "The two scores"} are ${countText(Number(apart.toFixed(1)), "point")} apart.`}</p>
+        <p className="agreement-gap">{gap[0].toUpperCase() + gap.slice(1)}</p>
       )}
-      {rows.some(({ j }) => j.correction) && <p className="agreement-why">Judges use the scale differently, so each has a fixed correction.</p>}
+      {corrected && (
+        <p className="agreement-why">
+          Judges use the scale differently, so each has a fixed correction.
+          {rows.some((r) => r.limited) && " A corrected score is shown as at least 0 and at most 100. The mean counts the correction in full."}
+        </p>
+      )}
       <dl>
         {rows.map(({ j, raw, value }) => (
           <div key={j.judge_model}>

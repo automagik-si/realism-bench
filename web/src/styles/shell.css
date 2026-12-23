@@ -216,7 +216,7 @@ fieldset { margin: 0; padding: 0; border: 0; min-width: 0; }
   font-size: var(--size-small);
 }
 /* At the bottom edge of the window, and after the footer once that is reached. */
-.privacy.low { position: sticky; bottom: 0; z-index: 6; order: 1; border-top: 1px solid var(--border-hi); border-bottom: 0; }
+.privacy.low { position: sticky; bottom: 0; z-index: 6; border-top: 1px solid var(--border-hi); border-bottom: 0; }
 .privacy button { flex: none; min-height: 36px; padding: 0 14px; border: 1px solid var(--field-line); border-radius: 999px; background: none; font-weight: 600; }
 .privacy button:hover { background: var(--bt-hover); }
 .privacy .privacy-more { display: none; }

@@ -8,24 +8,38 @@ import type { LeaderboardResponse } from "../types";
 import { costText, rowCost, rowJudge, rowTime, timeText } from "../values.ts";
 import { Frame } from "./Frame";
 import type { Moment } from "./MomentPicker";
+import { TooLow } from "./Parts";
 
 interface Props {
   data: LeaderboardResponse | null;
   shown: Moment;
   cutoff: string;
+  failed: boolean;
+  onRetry: () => void;
 }
 
 /** Which model should I choose? The first of the ranked models for each of three needs. */
-export function Choose({ data, shown, cutoff }: Props) {
+export function Choose({ data, shown, cutoff, failed, onRetry }: Props) {
   const wrong = useWrongChipRuns(data);
   const found = useMemo(() => (data ? picks(data.rows, wrong) : null), [data, wrong]);
   if (found && !found.length) return null;
+  if (!found && failed) {
+    return (
+      <section id="choose" className="page choose" aria-labelledby="choose-title">
+        <h2 id="choose-title">Which model should I choose?</h2>
+        <div className="empty">
+          <p>The answers could not be loaded.</p>
+          <button type="button" className="button" onClick={onRetry}>Try again</button>
+        </div>
+      </section>
+    );
+  }
   return (
     <section id="choose" className="page choose" aria-labelledby="choose-title" aria-busy={!found}>
       <h2 id="choose-title">Which model should I choose?</h2>
       <p className="lead">
-        Each of these comes first among the ranked models for one need. {data?.provisional && "They are as provisional as the scores. "}This site
-        tests only code that draws film scenes, and no other kind of work.
+        Each of these comes first among the ranked models for one need. {(!data || data.provisional) && <span className={data ? undefined : "waiting"}>They are as provisional as the scores. </span>}This
+        site tests only code that draws film scenes, and no other kind of work.
       </p>
       <ul className="picks">
         {found
@@ -42,6 +56,7 @@ function Answer({ pick, all, shown, cutoff, wrong }: { pick: Pick; all: Leaderbo
   const judged = rowJudge(row)!;
   const cost = rowCost(row, wrong);
   const time = rowTime(row);
+  const hardware = row.hardware_gpu || row.recipe?.hardware_gpus;
   const picture = (
     <Frame
       src={frameAt(scene?.screenshot_url, shown.stop)}
@@ -63,9 +78,9 @@ function Answer({ pick, all, shown, cutoff, wrong }: { pick: Pick; all: Leaderbo
         <p><b>{Math.round(judged.mean)}</b> of 100, {judgeWord(row)}</p>
       </div>
       <dl className="pick-facts">
-        <div><dt>Cost of a scene</dt><dd>{costText(cost)}{cost?.note && <small>{cost.note}</small>}</dd></div>
+        <div><dt>Cost of a scene</dt><dd>{costText(cost)}{cost?.note && (cost.low ? <TooLow>{cost.note}</TooLow> : <small>{cost.note}</small>)}</dd></div>
         <div><dt>Time to build it</dt><dd>{timeText(time?.s)}{isFastest(row, all) && <small>the fastest with a rank</small>}</dd></div>
-        {row.is_local && row.hardware_gpu && <div><dt>It ran on</dt><dd>{row.hardware_gpu}</dd></div>}
+        {row.is_local && hardware && <div><dt>It ran on</dt><dd>{hardware}</dd></div>}
       </dl>
       <p className="pick-why">{pick.why}</p>
       {scene?.run_id && <Link className="button quiet" {...runLink(scene.run_id, cutoff)}>{attemptLinkText(scene)}</Link>}

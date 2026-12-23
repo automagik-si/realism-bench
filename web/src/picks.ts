@@ -4,6 +4,7 @@
 //   picks(board.rows, useWrongChipRuns(board)).map((p) => <Card title={p.title} row={p.row} why={p.why} />)
 //
 // No page state and no markup in here, so any page can use it.
+import { judgeWord } from "./plain.ts";
 import type { LeaderboardRow } from "./types";
 import { rowCost, rowJudge, rowTime } from "./values.ts";
 
@@ -35,22 +36,26 @@ function top(rows: LeaderboardRow[], value: (r: LeaderboardRow) => number): Lead
  * wrong: the runs whose power was measured on the wrong chip, from useWrongChipRuns. Their cost is too low.
  */
 export function picks(rows: LeaderboardRow[], wrong: ReadonlySet<string>): Pick[] {
-  const ranked = rows.filter((r) => !r.is_reality && r.rank > 0 && rowJudge(r));
-  const judged = (r: LeaderboardRow) => rowJudge(r)!.mean;
-  const cheap = ranked.filter((r) => {
+  const ranked = rows.filter((r) => !r.is_reality && r.rank > 0);
+  const judged = ranked.filter((r) => rowJudge(r));
+  const best = (of: LeaderboardRow[]) => top(of, (r) => rowJudge(r)!.mean);
+  const cheap = judged.filter((r) => {
     const cost = rowCost(r, wrong);
-    return !r.is_local && r.cost_basis === "billed" && cost && !cost.low && cost.usd < LOW_PRICE_USD;
+    // As it is shown: $0.996 stands on the page as $1.00.
+    return !r.is_local && r.cost_basis === "billed" && cost && !cost.low && Number(cost.usd.toFixed(2)) < LOW_PRICE_USD;
   });
-  const found: [Pick["key"], string, string, LeaderboardRow | undefined][] = [
-    ["picture", "The most realistic picture", `The AI judges gave it the highest mean score of all ${ranked.length} ranked models.`, top(ranked, judged)],
-    ["price", `Under $${LOW_PRICE_USD} a scene by API`, `The highest score from the AI judges among ranked models with an API price below $${LOW_PRICE_USD} a scene.`, top(cheap, judged)],
-    ["local", "On your own computer", "The highest score from the AI judges among ranked models that run locally.", top(ranked.filter((r) => r.is_local), judged)],
+  const all = `all ${judged.length} ranked models${judged.length < ranked.length ? " with a picture score" : ""}`;
+  const found: [Pick["key"], string, LeaderboardRow | undefined, (judges: string) => string][] = [
+    ["picture", "The most realistic picture", best(judged), (judges) => (judged.length === 1 ? "The only ranked model with a picture score." : `The highest mean score from the ${judges} of ${all}.`)],
+    ["price", `Under $${LOW_PRICE_USD} a scene by API`, best(cheap), (judges) => `The highest score from the ${judges} among ranked models with an API price below $${LOW_PRICE_USD} a scene.`],
+    ["local", "On your own computer", best(judged.filter((r) => r.is_local)), (judges) => `The highest score from the ${judges} among ranked models that run locally.`],
   ];
-  return found.flatMap(([key, title, why, row]) => (row ? [{ key, title, why, row }] : []));
+  return found.flatMap(([key, title, row, why]) => (row ? [{ key, title, row, why: why(judgeWord(row)) }] : []));
 }
 
-/** Whether no other model with a rank was as fast to build. rows is the whole list, as for picks. */
+/** Whether every other model with a rank was slower to build. With no other, or one of unknown time, nobody can say. */
 export function isFastest(row: LeaderboardRow, rows: LeaderboardRow[]): boolean {
   const mine = rowTime(row);
-  return mine !== null && !mine.cover && rows.every((r) => r.is_reality || !(r.rank > 0) || r === row || (rowTime(r)?.s ?? Infinity) > mine.s);
+  const others = rows.filter((r) => !r.is_reality && r.rank > 0 && r !== row).map(rowTime);
+  return mine !== null && !mine.cover && others.length > 0 && others.every((t) => t !== null && !t.cover && t.s > mine.s);
 }

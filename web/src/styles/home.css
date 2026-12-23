@@ -21,7 +21,6 @@
 .pick .button { justify-self: start; }
 @media (max-width: 899px) { .pick-facts div { grid-template-columns: minmax(0, 1fr); gap: 0; } }
 @media (max-width: 639px) {
-  .pick.ghost { min-height: 300px; }
   .pick-facts div { grid-template-columns: minmax(110px, 38%) minmax(0, 1fr); gap: 14px; }
   /* The picture beside the name, so that all three answers fit in little more than one screen. */
   .picks { gap: 30px; }
@@ -89,6 +88,7 @@
 .unfold:hover { background: var(--bt-hover); }
 .row.ghost { height: 87px; }
 .pick.ghost { min-height: 560px; }
+@media (max-width: 639px) { .pick.ghost { min-height: 340px; } }
 .none { color: var(--muted); font-size: var(--size-body); font-weight: 400; }
 .row .round svg { transition: transform 0.18s ease; }
 .row.open .round svg { transform: rotate(180deg); }

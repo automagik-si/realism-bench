@@ -8,6 +8,7 @@ import { Ranking } from "../components/Ranking";
 import { Screen } from "../components/Screen";
 import { Tradeoff } from "../components/Tradeoff";
 import { PHONE, PHONE_TILES, Wall, WALL_SIZES } from "../components/Wall";
+import { hoverPlay, savesData, type Actions } from "../hoverPlay.ts";
 import { Link, setQuery } from "../nav";
 import { useWrongChipRuns, WrongChipRuns } from "../power.ts";
 import { matches, orderRows, ORDERS, type OrderKey } from "../order";
@@ -15,6 +16,7 @@ import { idText, judgeNames, severalJudges, standingText } from "../plain.ts";
 import { findScene, frameAt, middleStop, SCENES, sceneOf } from "../scenes.ts";
 import { resolveEngineFilter } from "../types";
 import { foldVariants } from "../variants.ts";
+import type { LeaderboardRow } from "../types";
 
 function firstMoment(): Moment {
   const q = new URLSearchParams(window.location.search);
@@ -34,22 +36,32 @@ export function Home({ voteCutoff }: { voteCutoff?: string }) {
   const [all, setAll] = useState(false);
   const [playing, setPlaying] = useState(false);
   const latest = useRef(moment);
+  const actions = useRef<Actions>(null!);
+  const hover = useRef<ReturnType<typeof hoverPlay>>(null!);
+  hover.current ??= hoverPlay(() => actions.current);
   const folded = useMemo(() => foldVariants(wallRows ?? []).hidden, [wallRows]);
 
   const go = useCallback(
-    async (next: Moment) => {
+    // large are the models that fill the screen; without them the pictures of the wall change.
+    async (next: Moment, large?: LeaderboardRow[]) => {
       latest.current = next;
       setMoment(next);
-      setQuery({ scene: next.scene.id, at: String(next.scene.stops[next.stop]) });
+      if (!hover.current.on) setQuery({ scene: next.scene.id, at: String(next.scene.stops[next.stop]) });
       const open = all ? wallRows : wallRows?.filter((r) => !folded.has(r.system_key));
       const seen = !all && window.matchMedia(PHONE).matches ? open?.slice(0, PHONE_TILES) : open;
-      const srcs = (seen ?? []).map((r) => frameAt(sceneOf(r, next.scene.id)?.screenshot_url, next.stop));
-      await preloadFrames(srcs, WALL_SIZES);
+      const srcs = (large ?? seen ?? []).map((r) => frameAt(sceneOf(r, next.scene.id)?.screenshot_url, next.stop));
+      await preloadFrames(srcs, large ? "100vw" : WALL_SIZES);
       if (latest.current === next) setShown(next);
     },
     [wallRows, all, folded],
   );
-  const hover = useHoverPlay(moment, playing, setPlaying, go);
+  const step = useCallback((next: Moment) => void go(next), [go]);
+  actions.current = { moment, next: nextMoment(moment), playing, setPlaying, go: step };
+  useEffect(() => () => hover.current.stop(), []);
+  const playByHand = (on: boolean) => {
+    hover.current.stop();
+    setPlaying(on);
+  };
 
   // An address such as /#ranking opens at that part, once everything above it has its height.
   const loaded = wallRows !== null;
@@ -58,6 +70,7 @@ export function Home({ voteCutoff }: { voteCutoff?: string }) {
   }, [loaded]);
 
   const count = wallRows?.length;
+  const answers = !wallRows || wallRows.some((r) => r.rank > 0); // without ranks there is no such part
 
   return (
     <>
@@ -68,13 +81,13 @@ export function Home({ voteCutoff }: { voteCutoff?: string }) {
             {count ?? "All"} models and variants got the same brief: write a program that draws this scene as if a camera had filmed it. No
             photos, no 3D files, only code. {(!plain.data || plain.data.provisional) && <a href="#ranking" className={plain.data ? undefined : "waiting"}>Scores are provisional.</a>}
           </p>
-          <p className="hero-links"><a href="#choose">Help me choose</a> <a href="#ranking">See the ranking</a></p>
+          <p className="hero-links">{answers && <a href="#choose">Help me choose</a>} <a href="#ranking">See the ranking</a></p>
         </div>
       </div>
 
       <div className="room">
         <div className="room-controls">
-          <MomentPicker moment={moment} shown={shown} onChange={go} playing={playing} onPlaying={hover.play} />
+          <MomentPicker moment={moment} shown={shown} onChange={step} playing={playing} onPlaying={playByHand} />
         </div>
         {plain.failed && !wallRows ? (
           <div className="empty">
@@ -89,10 +102,10 @@ export function Home({ voteCutoff }: { voteCutoff?: string }) {
             all={all}
             onAll={() => setAll(true)}
             onOpen={(i) => {
-              hover.play(false);
+              playByHand(false);
               setOpen(i);
             }}
-            onHover={hover.over}
+            onHover={savesData() ? undefined : (on) => (on && window.matchMedia(HOVER_PLAY).matches ? hover.current.enter() : hover.current.leave())}
           />
         )}
       </div>
@@ -110,47 +123,10 @@ export function Home({ voteCutoff }: { voteCutoff?: string }) {
         />
       )}
 
-      <Choose data={plain.data} shown={shown} cutoff={plain.cutoff} />
+      <Choose data={plain.data} shown={shown} cutoff={plain.cutoff} failed={plain.failed} onRetry={plain.reload} />
       <List voteCutoff={voteCutoff} moment={shown} />
     </>
   );
-}
-
-/**
- * Resting the mouse on the wall plays all pictures in step, and leaving it brings back the moment
- * from before. Whatever the visitor chooses with the controls stays.
- */
-function useHoverPlay(moment: Moment, playing: boolean, setPlaying: (on: boolean) => void, go: (m: Moment) => void) {
-  const timer = useRef(0);
-  const back = useRef<Moment | null>(null);
-  useEffect(() => () => window.clearTimeout(timer.current), []);
-  const stay = () => {
-    window.clearTimeout(timer.current);
-    back.current = null;
-  };
-  return {
-    over(on: boolean) {
-      window.clearTimeout(timer.current);
-      if (!on) {
-        if (!back.current) return;
-        setPlaying(false);
-        go(back.current);
-        back.current = null;
-        return;
-      }
-      const saveData = (navigator as { connection?: { saveData?: boolean } }).connection?.saveData;
-      if (playing || saveData || !window.matchMedia(HOVER_PLAY).matches) return;
-      timer.current = window.setTimeout(() => {
-        back.current = moment;
-        go(nextMoment(moment));
-        setPlaying(true);
-      }, 350);
-    },
-    play(on: boolean) {
-      stay();
-      setPlaying(on);
-    },
-  };
 }
 
 // The same condition as for the hint in room.css.

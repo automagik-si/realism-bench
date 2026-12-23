@@ -123,7 +123,7 @@ func TestOneFrameIsMadeOnceForManyClients(t *testing.T) {
 	}
 }
 
-func TestTooManyFramesAtOnceGetTheOriginal(t *testing.T) {
+func TestTooManyFramesAtOnceComeBackLater(t *testing.T) {
 	c := newFrameCache()
 	raw := framePNG(t, image.NewRGBA(image.Rect(0, 0, 640, 360)))
 	hold := make(chan struct{})
@@ -158,11 +158,10 @@ func TestTooManyFramesAtOnceGetTheOriginal(t *testing.T) {
 		}
 		return w
 	}
-	if w := ask("w=320", raw); w.Code != 0 || w.Header().Get("Cache-Control") != "no-store" {
-		t.Errorf("a visitor got %d, %v instead of the original that no cache keeps", w.Code, w.Header())
-	}
-	if w := ask("w=320&share=1", raw); w.Code != http.StatusServiceUnavailable || w.Header().Get("Retry-After") == "" || w.Header().Get("Cache-Control") != "no-store" {
-		t.Errorf("a link preview got %d, %v", w.Code, w.Header())
+	for _, query := range []string{"w=320", "w=320&share=1"} {
+		if w := ask(query, raw); w.Code != http.StatusServiceUnavailable || w.Header().Get("Retry-After") == "" || w.Header().Get("Cache-Control") != "no-store" || w.Body.Len() > 100 {
+			t.Errorf("%s: got %d, %v, %d bytes, want a short answer that no cache keeps", query, w.Code, w.Header(), w.Body.Len())
+		}
 	}
 	close(hold)
 	clients.Wait()

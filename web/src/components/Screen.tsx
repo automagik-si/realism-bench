@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { frameAt, sceneOf, timecode } from "../scenes.ts";
 import type { LeaderboardRow } from "../types";
 import { attemptLinkText, effortText, judgeWord, missingPicture, modelName, points } from "../plain.ts";
@@ -13,7 +13,8 @@ interface Props {
   moment: Moment;
   shown: Moment;
   cutoff: string;
-  onMoment: (m: Moment) => void;
+  /** Also gets the models whose pictures fill the screen, to load them first. */
+  onMoment: (m: Moment, large: LeaderboardRow[]) => void;
   onIndex: (i: number) => void;
   onClose: () => void;
 }
@@ -32,6 +33,7 @@ export function Screen({ rows, index, moment, shown, cutoff, onMoment, onIndex, 
 
   const row = rows[index];
   const against = other >= 0 && other !== index ? rows[other] : null;
+  const change = useCallback((m: Moment) => onMoment(m, against ? [row, against] : [row]), [onMoment, row, against]);
   const scene = sceneOf(row, shown.scene.id);
   const judged = sceneJudge(scene);
   const at = timecode(shown.scene.stops[shown.stop]);
@@ -59,7 +61,7 @@ export function Screen({ rows, index, moment, shown, cutoff, onMoment, onIndex, 
     <dialog ref={dialog} className="room screen" aria-label={`${modelName(row)}, ${shown.scene.name}`} onClose={onClose} onKeyDown={onKey}>
       <div className="screen-in">
         <div className="screen-top">
-          <MomentPicker moment={moment} shown={shown} onChange={onMoment} playing={playing} onPlaying={setPlaying} />
+          <MomentPicker moment={moment} shown={shown} onChange={change} playing={playing} onPlaying={setPlaying} />
           <button type="button" className="button quiet" onClick={() => dialog.current?.close()}>
             Close
           </button>

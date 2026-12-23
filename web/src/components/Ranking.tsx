@@ -1,4 +1,4 @@
-import { Fragment, useId, useMemo, useRef, useState } from "react";
+import { useId, useMemo, useRef, useState } from "react";
 import { SCENES, sceneName } from "../scenes.ts";
 import { buildAgentCopyText, formatContextSlots, localHardwareComparePerSceneUSD } from "../types";
 import type { LeaderboardRow } from "../types";
@@ -31,24 +31,30 @@ interface Props {
 export function Ranking({ rows, official, fold = false, withoutVotes, hardwareRate, cutoff }: Props) {
   const ranked = official && rows.some((r) => r.rank > 0);
   const [all, setAll] = useState(false);
-  const list = useRef<HTMLOListElement>(null);
+  const board = useRef<HTMLDivElement>(null);
   const { hidden, bases } = useMemo(() => foldVariants(rows), [rows]);
   const folded = fold && ranked && !all && hidden.size > 0;
   const shown = folded ? rows.filter((r) => !hidden.has(r.system_key)) : rows;
   // The server puts every model with a rank before the others.
   const others = ranked ? rows.filter((r) => !r.is_reality && !(r.rank > 0)) : [];
-  const firstOther = shown.find((r) => others.includes(r));
-  const where = others.length > 0 && <Unranked rows={others} above={rows.filter((r) => r.rank > 0)} />;
+  const from = others.length > 0 ? shown.findIndex((r) => others.includes(r)) : -1;
+  const list = (part: LeaderboardRow[]) => (
+    <ol>
+      {part.map((row) => (
+        <Row key={`${row.system_key}:${row.task}`} row={row} ranked={ranked} withoutVotes={withoutVotes} hardwareRate={hardwareRate} cutoff={cutoff} />
+      ))}
+    </ol>
+  );
 
   function unfold() {
     setAll(true);
     // The button is gone, so the first new row takes the focus.
     const first = rows.findIndex((r) => hidden.has(r.system_key));
-    requestAnimationFrame(() => list.current?.querySelectorAll<HTMLElement>(".row .round")[first]?.focus({ preventScroll: true }));
+    requestAnimationFrame(() => board.current?.querySelectorAll<HTMLElement>(".row .round")[first]?.focus({ preventScroll: true }));
   }
 
   return (
-    <div className={ranked ? "board ranked" : "board"}>
+    <div className={ranked ? "board ranked" : "board"} ref={board}>
       <div className="board-head" aria-hidden="true">
         {ranked && <span>Rank</span>}
         <span>Model</span>
@@ -58,15 +64,9 @@ export function Ranking({ rows, official, fold = false, withoutVotes, hardwareRa
         <span className="end">Cost per scene</span>
         <span />
       </div>
-      <ol ref={list}>
-        {shown.map((row) => (
-          <Fragment key={`${row.system_key}:${row.task}`}>
-            {row === firstOther && where}
-            <Row row={row} ranked={ranked} withoutVotes={withoutVotes} hardwareRate={hardwareRate} cutoff={cutoff} />
-          </Fragment>
-        ))}
-        {!firstOther && where}
-      </ol>
+      {list(from < 0 ? shown : shown.slice(0, from))}
+      {others.length > 0 && <Unranked rows={others} visible={from < 0 ? [] : shown.slice(from)} above={rows.filter((r) => r.rank > 0)} />}
+      {from >= 0 && list(shown.slice(from))}
       {folded && (
         <button type="button" className="unfold" onClick={unfold}>
           Show {countText(hidden.size, "more variant")} of {listed(bases.map(modelName))}
@@ -76,21 +76,23 @@ export function Ranking({ rows, official, fold = false, withoutVotes, hardwareRa
   );
 }
 
-/** Where the ranks end, and why. */
-function Unranked({ rows, above }: { rows: LeaderboardRow[]; above: LeaderboardRow[] }) {
+/** Where the ranks end, and why. visible are those of the rows that do not wait behind the button. */
+function Unranked({ rows, visible, above }: { rows: LeaderboardRow[]; visible: LeaderboardRow[]; above: LeaderboardRow[] }) {
   const reasons = new Map<string, number>();
   for (const r of rows) for (const code of new Set(exclusions(r))) reasons.set(code, (reasons.get(code) ?? 0) + 1);
   const known = [...reasons].sort((a, b) => b[1] - a[1]);
-  const higher = Math.max(...rows.map((r) => r.score)) > Math.min(...above.map((r) => r.score));
+  const lowest = Math.min(...above.map((r) => r.score));
+  const higher = rows.filter((r) => r.score > lowest);
   return (
-    <li className="unranked">
+    <div className="unranked">
       <h3>{countText(rows.length, "model or variant", "models and variants")} without a rank</h3>
       <p>
         {known.length > 0 && <>Why: {known.map(([code, n]) => `${reasonText(code)}${n < rows.length ? ` (${n})` : ""}`).join("; ")}. </>}
-        {higher && "They stand below even with a higher score. "}
+        {/* Only where the list shows it: a sentence about rows that wait would contradict those in sight. */}
+        {higher.some((r) => visible.includes(r)) && `${rows.length === 1 ? "It stands" : higher.length === 1 ? "One of them stands" : "Some of them stand"} below a ranked model with a lower score. `}
         {known.length > 1 && "Open a model to see its own reason."}
       </p>
-    </li>
+    </div>
   );
 }
 

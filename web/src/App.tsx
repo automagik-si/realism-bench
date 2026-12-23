@@ -107,11 +107,15 @@ export function App() {
     }
   }
 
+  // Pages for voting need the bottom edge themselves.
+  const lowNotice = ["home", "run", "about"].includes(route.page);
+
   return (
     <>
       <FamilyDrawer open={drawer} onClose={() => setDrawer(false)} />
       <div className="shell" data-family-page>
-        <PrivacyNotice low={["home", "run", "about"].includes(route.page)} />
+        {/* It stands in the reading order where it is seen. The key keeps its state when it moves. */}
+        {!lowNotice && <PrivacyNotice key="privacy" />}
         <header className="topbar">
           <button
             type="button"
@@ -162,6 +166,7 @@ export function App() {
           </div>
           <a className="oi-tag" href="https://weunfold.ai/" aria-label="Open Intelligence by we unfold" />
         </footer>
+        {lowNotice && <PrivacyNotice key="privacy" low />}
       </div>
     </>
   );
