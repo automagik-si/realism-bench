@@ -134,6 +134,10 @@ type Server struct {
 }
 
 func New(opts Options) *Server {
+	frames := newFrameCache()
+	if opts.Store != nil {
+		frames.disk = &frameStore{dir: filepath.Join(opts.Store.Root, frameStoreDir), limit: frameStoreBytes}
+	}
 	return &Server{
 		opts:           opts,
 		preview:        preview.NewManager(),
@@ -141,8 +145,8 @@ func New(opts Options) *Server {
 		challenges:     make(map[string]*realityChallenge),
 		allowedOrigins: compileAllowedOrigins(opts.AllowedOrigins),
 		arenas:         newArenaEngine(opts.Store),
-		frames:         newFrameCache(),
 		films:          newFilmStore(opts.FilmsURL, opts.Store),
+		frames:         frames,
 	}
 }
 
@@ -6541,33 +6545,45 @@ func (s *Server) handleMedia(w http.ResponseWriter, r *http.Request) {
 		notFound()
 		return
 	}
-	relRunDir, err := s.relRunDir(b.Dir)
-	if err != nil {
-		notFound()
-		return
-	}
-	// openMediaNoFollow refuses a symlink in any component (run directory, media subdirectory
-	// and the file itself) and anything but a regular file, so no link can redirect an
-	// allowlisted name to a private record, a sibling run or a file outside the store.
-	f, err := openMediaNoFollow(s.opts.Store.RunsDir(), relRunDir, parts[2])
+	f, relRunDir, st, err := s.openRunMedia(b, parts[2])
 	if err != nil {
 		notFound()
 		return
 	}
 	defer f.Close()
-	st, err := f.Stat()
-	if err != nil || !st.Mode().IsRegular() {
-		notFound()
-		return
-	}
 	if s.films.redirect(w, r, relRunDir, parts[2], st) {
 		return
 	}
-	key := frameKey{run: b.Meta.ID, rel: parts[2], size: st.Size(), modTime: st.ModTime()}
+	key := newFrameKey(b, parts[2], st)
 	if s.frames != nil && s.frames.serveSmallFrame(w, r, key, f) {
 		return
 	}
 	http.ServeContent(w, r, path.Base(parts[2]), st.ModTime(), f)
+}
+
+// openRunMedia opens a file of a run, and also returns the run's directory below RunsDir. The caller
+// has checked that the run is visible and that rel names a public asset.
+func (s *Server) openRunMedia(b runstore.RunBundle, rel string) (*os.File, string, os.FileInfo, error) {
+	relRunDir, err := s.relRunDir(b.Dir)
+	if err != nil {
+		return nil, "", nil, err
+	}
+	// openMediaNoFollow refuses a symlink in any component (run directory, media subdirectory
+	// and the file itself) and anything but a regular file, so no link can redirect an
+	// allowlisted name to a private record, a sibling run or a file outside the store.
+	f, err := openMediaNoFollow(s.opts.Store.RunsDir(), relRunDir, rel)
+	if err != nil {
+		return nil, "", nil, err
+	}
+	st, err := f.Stat()
+	if err == nil && !st.Mode().IsRegular() {
+		err = os.ErrInvalid
+	}
+	if err != nil {
+		_ = f.Close()
+		return nil, "", nil, err
+	}
+	return f, relRunDir, st, nil
 }
 
 // hasEncodedMediaSeparator reports whether an escaped URL path encodes a dot, a slash or a

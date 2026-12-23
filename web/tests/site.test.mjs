@@ -175,6 +175,10 @@ test("time, cost and program names in plain words", () => {
 
 test("file references are left out of a judge's text, other brackets stay", () => {
   assert.equal(withoutReferences("Good rain (src/rain.js, lines 4-9). It glows (a bit)."), "Good rain. It glows (a bit).");
+  assert.equal(withoutReferences("Rings in src/a/rain.js:27-51 look chalky."), "Rings look chalky.");
+  assert.equal(withoutReferences("Broken in rain.js:3-5,9 and src/b.glsl, too."), "Broken, too.");
+  // What follows a colon is the start of a sentence, and a name that does something is its subject.
+  for (const kept of ["No light: in src/rain.js:2, r is 1.", "Bug: rain.js:4 divides by zero.", "Blooms in Three.js. Nice.", "It fades. In src/rain.js:2 it stops."]) assert.equal(withoutReferences(kept), kept);
 });
 
 test("the numbers on How it works are those of the scoring and the checks", () => {
