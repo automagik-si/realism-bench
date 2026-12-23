@@ -1,16 +1,15 @@
 /**
  * The films on the wall of the home page. Each tile film is tiny (web/tile.mp4), and only pictures on
- * the screen get one. together.ts plays them in step. Here is what the wall adds: which tiles get a
+ * the screen get one. wallPlayer.ts plays them in step. Here is what the wall adds: which tiles get a
  * film, and one group of films for each scene. docs/rfc-wall-films.md explains the numbers.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { playTogether, type Together, type TogetherState } from "./together.ts";
+import type { TogetherState } from "./together.ts";
+import { playWall, type WallPlayer } from "./wallPlayer.ts";
 
 /** So many films play at once. Phones have few decoders, and 6 is what a good Android phone must have. */
 export const MOST_FILMS = 20;
 export const MOST_FILMS_PHONE = 6;
-/** So long the first films wait for slower ones, in ms. */
-const PATIENCE_MS = 1500;
 
 /** The visitor's browser asks for less data. */
 export function savesData(): boolean {
@@ -73,18 +72,17 @@ interface Options {
 export function useReel(options: Options): Reel {
   const now = useRef(options);
   now.current = options;
-  const group = useRef<{ scene: string; show: Together } | null>(null);
+  const group = useRef<{ scene: string; show: WallPlayer } | null>(null);
   const away = useRef(false);
-  const [state, setState] = useState<TogetherState>("loading");
+  const [state, setState] = useState<TogetherState>("ready");
 
   const join = useCallback<Reel["join"]>((v, inStep, gone) => {
     const { scene, from, wanted } = now.current;
-    if (group.current?.scene !== scene || group.current.show.state === "failed") {
+    if (group.current?.scene !== scene) {
       group.current?.show.stop();
-      setState("loading");
-      const show = playTogether([], {
+      setState("ready");
+      const show = playWall({
         autoplay: wanted,
-        patience: PATIENCE_MS,
         covered: () => now.current.covered || away.current,
         onChange: (next) => {
           setState(next);
@@ -107,8 +105,13 @@ export function useReel(options: Options): Reel {
   const end = useCallback(() => {
     group.current?.show.stop();
     group.current = null;
+    setState("ready");
   }, []);
   useEffect(() => end, [end]);
+  // The films of the new scene have joined by now, if it has any.
+  useEffect(() => {
+    if (group.current && group.current.scene !== options.scene) end();
+  }, [options.scene, end]);
   const play = useCallback(() => group.current?.show.play(), []);
   const pause = useCallback(() => group.current?.show.pause(), []);
   const seek = useCallback((to: number) => group.current?.show.seek(to), []);

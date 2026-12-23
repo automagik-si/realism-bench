@@ -544,6 +544,30 @@ func TestSubmitUploadsWebCopyWithoutTouchingTheLocalRun(t *testing.T) {
 }
 
 // The home page asks only for the tile films that exist, and a new master takes the old one away.
+func TestOnlyTheNewestScoringVersionListsTileFilms(t *testing.T) {
+	st, ts := webCopyServer(t)
+	for _, suite := range []string{"1.0", "2.0"} {
+		id := seedV22Run(t, st, v22FixtureOpts{Task: "r-glass-counter", SuiteVersion: suite, Model: "model-" + suite, Eval: &runstore.EvalReport{Passed: true, VideoFile: "showcase.mp4"}})
+		dir, err := st.RunDir(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, filepath.Join(dir, "showcase.mp4"), webTestMaster)
+		if code := postRunFile(t, ts, id, "kind=tile", "tok", strings.NewReader(fakeMP4("tile"))); code != http.StatusOK {
+			t.Fatalf("suite %s: got %d", suite, code)
+		}
+	}
+	for query, want := range map[string]bool{"suite=2.0": true, "suite=2.0&scoring=v2.3": true, "suite=2.0&scoring=v2.2": false, "suite=1.0": false} {
+		code, _, body := call(t, "GET", ts.URL+"/api/v1/leaderboard?"+query, nil)
+		if code != http.StatusOK || !strings.Contains(string(body), "model-"+strings.TrimPrefix(query, "suite=")[:3]) {
+			t.Fatalf("%s: got %d, and the run is not in it: %s", query, code, body)
+		}
+		if got := strings.Contains(string(body), "tile"); got != want {
+			t.Errorf("%s: a tile film is named: %v, want %v", query, got, want)
+		}
+	}
+}
+
 func TestTileFilmIsListedServedAndLeavesWithItsMaster(t *testing.T) {
 	st, ts := webCopyServer(t)
 	id := seedV22Run(t, st, v22FixtureOpts{Task: "r-glass-counter", Model: "model-a", Eval: &runstore.EvalReport{Passed: true, VideoFile: "showcase.mp4"}})

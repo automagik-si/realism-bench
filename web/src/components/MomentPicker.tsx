@@ -14,6 +14,10 @@ interface Props {
   /** The pictures step through the moments by themselves. */
   playing: boolean;
   onPlaying: (on: boolean) => void;
+  /** The stop that the pictures are near, if it is not the chosen one. It only looks different: a choice moves by nobody but the visitor. */
+  near?: number;
+  /** Nobody knows yet what the button will do. */
+  unknown?: boolean;
   /** The button plays films: busy while they load, waiting if only a tap can start them. Without it, it steps through stills, and must not look like a film's. */
   films?: { busy: boolean; waiting: boolean; playhead: React.Ref<HTMLSpanElement> };
 }
@@ -23,7 +27,7 @@ export function nextMoment({ scene, stop }: Moment): Moment {
 }
 
 /** The two controls of the wall: which scene, and which second of it. */
-export function MomentPicker({ moment, shown, onChange, playing, onPlaying: setPlaying, films }: Props) {
+export function MomentPicker({ moment, shown, onChange, playing, onPlaying: setPlaying, films, near = moment.stop, unknown = false }: Props) {
   const name = useId();
   const { scene, stop } = moment;
   const hasFilms = Boolean(films);
@@ -60,11 +64,12 @@ export function MomentPicker({ moment, shown, onChange, playing, onPlaying: setP
         <button
           type="button"
           className={`play${films?.busy ? " busy" : ""}${films?.waiting ? " call" : ""}`}
-          aria-label={films ? (playing ? "Pause the films" : "Play the films") : playing ? "Stop" : "Step through the stills"}
+          disabled={unknown}
+          aria-label={unknown ? "Play" : films ? (playing ? "Pause the films" : "Play the films") : playing ? "Stop" : "Step through the stills"}
           onClick={() => setPlaying(!playing)}
         >
           <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">
-            {playing ? <path d="M4 3h3v10H4zM9 3h3v10H9z" /> : films ? <path d="M4.5 2.5v11l9-5.5z" /> : <path d="M1 4h8v8H1zM10.5 4H12v8h-1.5zM13.5 4H15v8h-1.5z" />}
+            {unknown ? null : playing ? <path d="M4 3h3v10H4zM9 3h3v10H9z" /> : films ? <path d="M4.5 2.5v11l9-5.5z" /> : <path d="M1 4h8v8H1zM10.5 4H12v8h-1.5zM13.5 4H15v8h-1.5z" />}
           </svg>
         </button>
         <fieldset className={films ? "timeline films" : "timeline"}>
@@ -72,7 +77,7 @@ export function MomentPicker({ moment, shown, onChange, playing, onPlaying: setP
           <span className="track" aria-hidden="true" />
           {films && <span className="playhead" ref={films.playhead} aria-hidden="true" />}
           {scene.stops.map((t, i) => (
-            <label key={t} className="stop" style={{ left: `${(t / scene.length) * 100}%` }}>
+            <label key={t} className={i === near ? "stop near" : "stop"} style={{ left: `${(t / scene.length) * 100}%` }}>
               <input
                 type="radio"
                 name={`${name}-stop`}

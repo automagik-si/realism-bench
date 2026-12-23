@@ -20,8 +20,9 @@ The home page has no film. Its play button changes a still every 1.2 seconds, wh
 | Another scene | If the films play, those of the new scene start from the still that is shown. If they are paused, the new scene is a still until play is pressed. |
 | A moment | The films jump there, and go on if they were playing. |
 | The large view | It still shows stills. The wall waits behind it, and goes on at the moment that was chosen there. |
+| Tiles without a tile film | They take no place among the 6 or 20. |
 | Pictures without a film | They show the still nearest to the clock of the films, so that the wall never compares different moments for long. |
-| The clock | A bar on the timeline follows the films. The marked moment is the nearest one. The address changes only when the visitor chooses something. |
+| The clock | A bar on the timeline follows the films. The nearest moment is marked. The chosen one, for the keyboard and screen readers, and the address change only when the visitor chooses something. |
 
 **The still stays until the first picture of the film is painted over it.** Nothing moves and nothing flashes black.
 
@@ -31,7 +32,7 @@ The home page has no film. Its play button changes a still every 1.2 seconds, wh
 
 ## 3. The tile film
 
-`web/tile.mp4`: H.264, 640x360, every frame of the film, CRF 30, at most 700 kbit/s, a keyframe at least every 2 seconds, no sound, no metadata, the index first.
+`web/tile.mp4`: H.264, 640x360, every frame of the film, CRF 30, at most 700 kbit/s, a keyframe at least every 60 frames, no sound, no metadata, the index first.
 
 The small copy of the run page is too heavy for a wall: 5.7 MB at the median and up to 34 MB.
 
@@ -58,7 +59,7 @@ At 480x270 nine sailboat films were about 40% smaller, but they look soft on pho
 
 The server has the time for it. The reason against it is that a program as large as `ffmpeg` should not read uploaded files beside the votes. Nothing in this repository says whether it is installed there.
 
-**Upload:** `kind=tile`, with the rules of [`rfc-web-video-copies.md`](rfc-web-video-copies.md), section 2. At most 4 MiB. A new master deletes the old tile film. The leaderboard names the tile film of a scene in `tile_film_url`, only if it exists. So no page asks for a missing one, and no browser remembers a 404.
+**Upload:** `kind=tile`, with the rules of [`rfc-web-video-copies.md`](rfc-web-video-copies.md), section 2. At most 4 MiB. A new master deletes the old tile film. The leaderboard names the tile film of a scene in `tile_film_url`, only if it exists. Answers for Suite 1.0 and for scoring v2.2 stay as they were published, without it. So no page asks for a missing one, and no browser remembers a 404.
 
 **Blind votes:** the tile film is public under the name of its run, like the master. It has its own name, size, frame size and encoding, and shares no bytes or address with a light clip. The voting pages do not use it, and neither its address, its size nor its timing says anything about a clip there. It shows nothing that the public master does not show.
 
@@ -78,12 +79,16 @@ The machine was busy with other work.
 
 ## 5. Playing
 
-`together.ts` plays them, as it does in the votes. For the wall it has a new setting, `patience`. The votes do not set it, and there both films still always wait for each other.
+`web/src/wallPlayer.ts` plays them. The votes keep `together.ts`, unchanged: there two films always wait for each other, and here a slow film must never hold up the others.
 
-- The first films wait at most 1.5 s for slower ones. Then they start, if at least one is ready.
-- A film that is late, or runs dry, waits a little ahead of the others and joins when they come by. The others do not stop.
-- Only when every film is dry do all wait.
-- A film that breaks, or gets no data for 15 seconds, gives its place back to the still. If all break, the scene works as one without films.
+There is one clock: the film that is furthest leads it. Every other film follows it for itself.
+
+- A small distance to the clock is closed by speed. A film more than a second behind is sent a little ahead, waits there, and starts when the clock comes by.
+- The first films wait at most 1.5 s for slower ones, and at a jump or the loop at most 0.4 s.
+- The clock stands only when no film has data. When one film has, it goes on.
+- **Nothing is counted against a slow film.** A film gives its place back to the still only if it breaks, or gets no data at all for 15 seconds. It is tried again when play is pressed, when its picture comes back on the screen, and when its scene does.
+- If no film can be played, the play button waits for a tap, which tries again.
+- If a browser refuses single films after a tap, they stay stills until the next tap anywhere on the page.
 
 Films are streamed, not loaded whole first as in the votes, so that they start sooner.
 
@@ -93,26 +98,29 @@ Chrome without a graphics card, with a private copy of the page and the real fil
 
 | Slow line | Before | Phone, 390x844 | Computer, 1440x900 |
 | --- | --- | --- | --- |
-| First stills painted | 0.8 s | 0.8 s | 0.9 s |
-| Films run, from opening the page: parking lot | never | **2.3 to 2.7 s** | **2.6 to 3.0 s** |
-| The same: sailboat, diner | never | 2.3 s, 2.3 to 2.7 s | 3.0 s, 2.8 s |
-| Speed against the clock | | 1.00 | 0.99 to 1.00 |
-| Films apart, median | | 0 to 3 ms | 0 to 4 ms |
-| Frames dropped after opening the page | | 1 to 8% | 1 to 6% |
-| Frames dropped while scrolling through all of it | | 16 to 27% | 2 to 9% |
+| Films run, from opening the page | never | **2.2 to 3.0 s** | **2.9 to 3.8 s** |
+| **After 3 minutes on the parking lot, 17 loops** | | **4 of 4 films run** | **8 of 8 films run** |
+| Longest time that one of them stood still in the 3 minutes | | 0.13 s | 0.38 s |
+| Speed against the clock | | 0.99 to 1.00 | 0.99 to 1.00 |
+| Films apart, median | | 0 to 3 ms | 0 to 3 ms |
+| Frames dropped in the 3 minutes | | 3% | 7% |
+| Frames dropped in the first 16 seconds | | 1 to 10% | 7 to 17% |
+| Frames dropped while scrolling through the whole page | | 30% | 7% |
 | Films at once: opening, whole page | 0 | 4, at most 6 | 8, at most 15 |
-| Memory of all of Chrome | 284 MB | 294 to 368 MB | 300 to 415 MB |
+| Memory of all of Chrome | 284 MB | 291 to 383 MB | 306 to 420 MB |
 | Films loaded by opening the page: parking lot, sailboat, diner | 0 | 0.8, 2.9, 5.1 MB | 1.3, 5.1, 8.9 MB |
-| Films loaded by showing all models and scrolling to the end: parking lot, diner | 0 | 3.6, 9.9 MB | 3.2, 12.7 MB |
+| Films loaded by showing all models and scrolling to the end: parking lot, diner | 0 | 3.6, 9.9 MB | 3.4, 12.7 MB |
 | Requests that failed | 0 | 0 | 0 |
 
-All films of a page started together. The dropped frames are an upper limit: the machine was busy with other work, at 3 to 4 times its number of processors, and Chrome also counts the pictures that it skips at the start. The memory before is for a phone.
+The two runs of 3 minutes were made at the same time. The dropped frames are an upper limit: the machine was busy with other work, with a load of about 2.5 times its number of processors, and Chrome also counts the pictures that it skips at the start. On a quieter machine the films ran after 2.3 to 2.7 s on the phone and 2.6 to 3.0 s on the computer. The memory before is for a phone.
 
 | What goes wrong, or what the visitor does (phone, slow line) | Result |
 | --- | --- |
 | One film never arrives | The other three start 1.5 s after they were asked for. |
 | One film breaks | The other three start as usual. |
-| The browser refuses to start films | Filled play button. One tap, and they play 0.2 to 0.6 s later. |
+| The browser refuses to start films | Filled play button. One tap, and they play 0.6 s later. With reduced motion as well: also one tap, 1.3 s. |
+| No film can be loaded at first | Filled play button. A tap tries again, and they play 0.9 s later. |
+| Pause, scroll to other pictures, play | The new films go on where the clock was. |
 | Scroll by two rows | The new films are in step within 0.6 s. |
 | No tile film exists yet | Stills, no request for a film, no error. |
 
@@ -124,7 +132,7 @@ All films of a page started together. The dropped frames are an upper limit: the
 2. **Upload** the films, which are made already: `go run ./scripts/lightclips upload -server <address> -out <folder>` prints the plan, and `-send -public` sends them. New runs need nothing: `submit` makes and sends theirs.
 3. **Later, if wanted: run the films sync** of [`rfc-films-r2.md`](rfc-films-r2.md) again. Until then our server sends the tile films itself. After it, a server older than this change refuses the whole film list and sends every film itself.
 
-**To go back,** delete the `web/tile.mp4` files. The page then shows stills.
+**To go back,** delete the `web/tile.mp4` files. The page then shows stills. If the server goes back to an older version after step 3, its film list must be made again without the tile films.
 
 ## 8. Later
 

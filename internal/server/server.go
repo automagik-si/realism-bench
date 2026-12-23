@@ -3581,8 +3581,10 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 						ss.RunID = runstore.PublicRunID(sa.bestRun.Meta)
 						selectedRunIDs = append(selectedRunIDs, ss.RunID)
 						ss.ScreenshotURL = s.pickRunScreenshotURL(*sa.bestRun, ss.RunID)
-						ss.TileFilmURL = s.tileFilmURL(*sa.bestRun, ss.RunID)
-						ss.Film = scoring == scoringVersionV23 && s.hasFilm(sa.bestRun)
+						if scoring == scoringVersionV23 { // the answers of older versions stay as they were published
+							ss.TileFilmURL = s.tileFilmURL(*sa.bestRun, ss.RunID)
+							ss.Film = s.hasFilm(sa.bestRun)
+						}
 					}
 					ss.Evaluated = sa.bestRun.Eval != nil
 					if !ss.Evaluated {

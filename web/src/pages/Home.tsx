@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { NO_FILTERS, useBoard, type Filters } from "../board";
 import { BestAt } from "../components/BestAt";
 import { Choose } from "../components/Choose";
@@ -38,19 +39,23 @@ export function Home({ voteCutoff }: { voteCutoff?: string }) {
   const latest = useRef(moment);
   const folded = useMemo(() => foldVariants(wallRows ?? []).hidden, [wallRows]);
 
+  // The models of which the wall shows a picture now.
+  const onWall = useMemo(() => {
+    const open = all ? wallRows : wallRows?.filter((r) => !folded.has(r.system_key));
+    return (!all && window.matchMedia?.(PHONE).matches ? open?.slice(0, PHONE_TILES) : open) ?? [];
+  }, [wallRows, all, folded]);
+
   const go = useCallback(
     // large are the models that fill the screen; without them the pictures of the wall change.
     async (next: Moment, large?: LeaderboardRow[]) => {
       latest.current = next;
       setMoment(next);
       setQuery({ scene: next.scene.id, at: String(next.scene.stops[next.stop]) });
-      const open = all ? wallRows : wallRows?.filter((r) => !folded.has(r.system_key));
-      const seen = !all && window.matchMedia(PHONE).matches ? open?.slice(0, PHONE_TILES) : open;
-      const srcs = (large ?? seen ?? []).map((r) => frameAt(sceneOf(r, next.scene.id)?.screenshot_url, next.stop));
+      const srcs = (large ?? onWall).map((r) => frameAt(sceneOf(r, next.scene.id)?.screenshot_url, next.stop));
       await preloadFrames(srcs, large ? "100vw" : WALL_SIZES);
       if (latest.current === next) setShown(next);
     },
-    [wallRows, all, folded],
+    [onWall],
   );
   const step = useCallback((next: Moment) => void go(next), [go]);
 
@@ -58,12 +63,12 @@ export function Home({ voteCutoff }: { voteCutoff?: string }) {
   const [auto] = useState(startsByItself);
   const [wanted, setWanted] = useState(auto); // the visitor wants them to play
   const [mounted, setMounted] = useState(auto); // they are on the wall, playing or paused
-  const [broken, setBroken] = useState(""); // the scene of which no film can be played
+  const [tries, setTries] = useState(0); // each press of play is a new chance for films that could not be played
   const [near, setNear] = useState<Moment | null>(null); // the stop that the films are near
   const passed = near && near.scene === shown.scene ? near.stop : null; // scenes have different stops
   const [stillsThere, setStillsThere] = useState(false);
   const playhead = useRef<HTMLSpanElement>(null);
-  const filmed = wallRows ? broken !== shown.scene.id && wallRows.some((r) => sceneOf(r, shown.scene.id)?.tile_film_url) : !plain.failed;
+  const filmed = onWall.some((r) => sceneOf(r, shown.scene.id)?.tile_film_url);
   const secondOf = (m: Moment) => m.scene.stops[m.stop];
   const reel = useReel({
     scene: shown.scene.id,
@@ -73,36 +78,52 @@ export function Home({ voteCutoff }: { voteCutoff?: string }) {
     onState: (state) => {
       // The browser refused to start them, or a headset paused them.
       if (state === "blocked" || state === "paused") setWanted(false);
-      if (state === "failed") setBroken(shown.scene.id);
     },
     onTime: (at, length) => {
+      if (latest.current.scene !== shown.scene) return; // the controls are at the next scene already
       if (playhead.current && length) playhead.current.style.left = `${Math.min(100, (at / length) * 100)}%`;
       const stop = nearestStop(shown.scene.stops, at);
       setNear((was) => (was?.stop === stop && was.scene === shown.scene ? was : { scene: shown.scene, stop }));
     },
   });
-  const playing = filmed ? wanted : stepping;
+  const playing = filmed ? wanted && reel.state !== "failed" : stepping;
   const play = (on: boolean) => {
     if (!filmed) return setStepping(on);
-    setWanted(on);
-    if (on) setMounted(true);
-    // In a browser that refused them, the films must be started right in the tap.
-    if (on) reel.play();
-    else reel.pause();
+    if (!on) return setWanted(false), reel.pause();
+    // Phones may start films only right in the tap, so they have to be on the page by then.
+    flushSync(() => {
+      setWanted(true);
+      setMounted(true);
+      setTries(tries + 1);
+    });
+    reel.play();
   };
+  const leave = useCallback(
+    (next: Moment) => {
+      // Films that are paused stay so in another scene, too, and are not even loaded there.
+      if (next.scene.id === moment.scene.id || wanted) return;
+      setMounted(false);
+      reel.end();
+    },
+    [moment, wanted, reel],
+  );
   const choose = useCallback(
     (next: Moment) => {
+      leave(next);
       if (next.scene.id === moment.scene.id) {
         setNear(null);
         reel.seek(next.scene.stops[next.stop]);
-      } else if (!wanted) {
-        // Another scene stays still, too, until somebody plays it.
-        setMounted(false);
-        reel.end();
       }
       step(next);
     },
-    [moment, wanted, reel, step],
+    [moment, leave, reel, step],
+  );
+  const goLarge = useCallback(
+    (next: Moment, large: LeaderboardRow[]) => {
+      leave(next);
+      void go(next, large);
+    },
+    [leave, go],
   );
   useEffect(() => setNear(null), [shown.scene]);
   useEffect(() => {
@@ -115,7 +136,7 @@ export function Home({ voteCutoff }: { voteCutoff?: string }) {
   // What the wall shows now. The controls follow the films, but the address and the parts below do not.
   const present = passed !== null && mounted && moment.scene === shown.scene ? { scene: moment.scene, stop: passed } : moment;
   useEffect(() => {
-    if (passed === null && playhead.current) playhead.current.style.left = `${(secondOf(moment) / moment.scene.length) * 100}%`;
+    if ((passed === null || moment.scene !== shown.scene) && playhead.current) playhead.current.style.left = `${(secondOf(moment) / moment.scene.length) * 100}%`;
   });
   const before = useRef<Moment | null>(null); // the moment in the large view when it opened
 
@@ -144,12 +165,14 @@ export function Home({ voteCutoff }: { voteCutoff?: string }) {
       <div className="room">
         <div className="room-controls">
           <MomentPicker
-            moment={present}
+            moment={moment}
+            near={present.stop}
             shown={shown}
+            unknown={!wallRows && !plain.failed}
             onChange={filmed ? choose : step}
             playing={playing}
             onPlaying={play}
-            films={filmed ? { busy: wanted && (reel.state === "loading" || reel.state === "waiting"), waiting: !wanted && (!mounted || reel.state === "blocked"), playhead } : undefined}
+            films={filmed ? { busy: playing && (reel.state === "loading" || reel.state === "waiting"), waiting: !playing && (!mounted || reel.state === "blocked" || reel.state === "failed"), playhead } : undefined}
           />
         </div>
         {plain.failed && !wallRows ? (
@@ -164,7 +187,9 @@ export function Home({ voteCutoff }: { voteCutoff?: string }) {
             folded={folded}
             all={all}
             onAll={() => setAll(true)}
-            reel={filmed && mounted && stillsThere ? reel : null}
+            reel={filmed ? reel : null}
+            mounted={mounted && stillsThere}
+            tries={tries}
             passed={mounted ? passed : null}
             onOpen={(i) => {
               setStepping(false);
@@ -184,7 +209,7 @@ export function Home({ voteCutoff }: { voteCutoff?: string }) {
           moment={moment}
           shown={shown}
           cutoff={plain.cutoff}
-          onMoment={go}
+          onMoment={goLarge}
           onIndex={setOpen}
           onClose={() => {
             setOpen(-1);

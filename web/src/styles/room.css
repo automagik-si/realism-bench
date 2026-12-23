@@ -138,8 +138,8 @@
   border: 2px solid var(--room-muted);
 }
 .stop-time { position: absolute; inset: auto 0 5px; font-size: var(--size-small); line-height: 1.4; font-variant-numeric: tabular-nums; }
-.stop:has(:checked) { color: var(--room-text); font-weight: 600; }
-.stop:has(:checked) .stop-mark {
+.stop.near { color: var(--room-text); font-weight: 600; }
+.stop.near .stop-mark {
   top: 9px;
   width: 4px;
   height: 28px;
@@ -150,7 +150,7 @@
 }
 
 /* With films the bar is their clock, and the moment they are near is a full dot. */
-.films .stop:has(:checked) .stop-mark {
+.films .stop.near .stop-mark {
   top: 17px;
   width: 12px;
   height: 12px;

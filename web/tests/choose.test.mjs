@@ -144,6 +144,18 @@ test("the wall shows the variants on request", async () => {
   assert.doesNotMatch(wall(true), /Show all/);
 });
 
+test("while films play, the nearest moment only looks different, and the chosen one stays chosen", async () => {
+  const { MomentPicker } = await vite.ssrLoadModule("/src/components/MomentPicker.tsx");
+  const { SCENES } = await vite.ssrLoadModule("/src/scenes.ts");
+  const moment = { scene: SCENES[0], stop: 0 };
+  const html = (more) => renderToStaticMarkup(createElement(MomentPicker, { moment, shown: moment, onChange() {}, playing: true, onPlaying() {}, films: { busy: false, waiting: false, playhead: null }, ...more }));
+  const stops = (more) => [...html(more).matchAll(/class="(stop(?: near)?)".*?<input(.*?)>/g)].map((m) => [m[1], m[2].includes("checked")]);
+  assert.deepEqual(stops({ near: 2 }), [["stop", true], ["stop", false], ["stop near", false]]);
+  assert.deepEqual(stops({})[0], ["stop near", true]);
+  // Until the list is there, the button says neither films nor stills.
+  assert.match(html({ unknown: true, films: undefined, playing: false }), /<button[^>]*disabled=""[^>]*aria-label="Play"/);
+});
+
 test("the judges stand on one scale with their corrected scores, and the distance is that of those", () => {
   const judge = (judge_model, overall, correction, counted = true) => ({ judge_model, overall, correction, counted, criteria: [], summary: "" });
   const meta = { id: "r-wet-lot/x", task: "r-wet-lot", model: "gpt-6.3-astra", suite_version: "2.0", usage: {}, hardware: {} };
