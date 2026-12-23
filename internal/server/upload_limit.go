@@ -8,23 +8,55 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
+
+	"github.com/automagik-si/realism-bench/v2/internal/runstore"
 )
 
 // maxRunBytes is the limit for all files of one run together, however they arrive. The largest run so far has 1.5 GB.
 var maxRunBytes int64 = 4 << 30 // smaller in a test
 
-// minFileBytes is what a file counts at least, so that a run cannot have any number of empty ones.
-const minFileBytes = 4 << 10
+const (
+	// minFileBytes is what a file counts at least, so that a run cannot have any number of empty ones.
+	minFileBytes = 4 << 10
+	// maxJSONBytes is the limit for one JSON file of a run, which is read as a whole for every list. The largest
+	// so far has 434 KB.
+	maxJSONBytes = 16 << 20
+	// maxReportBytes is the limit for the meta and the eval field of a submission. Formatted, a report can have
+	// 57 times the size.
+	maxReportBytes = 2 << 20
+)
 
-var errRunFull = errors.New("the run has too many files")
+var (
+	errRunFull      = errors.New("the run has too many files")
+	errJSONTooLarge = fmt.Errorf("a JSON file of a run can have at most %d MB", maxJSONBytes>>20)
+)
 
-func writeRunFull(w http.ResponseWriter) {
-	writeErr(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("the files of a run can have at most %d MB together", maxRunBytes>>20))
+func runFullText() string {
+	return fmt.Sprintf("the files of a run can have at most %d MB together", maxRunBytes>>20)
 }
 
-// runUploads knows the unfinished uploads of one run. mu also makes the check of the limit and the change one step.
-// It is always taken before patchMu.
+// saveError gives the answer for a change of a run that was not stored.
+func saveError(r *http.Request, what string, err error) (int, string) {
+	switch {
+	case errors.Is(err, errRunFull):
+		return http.StatusRequestEntityTooLarge, runFullText()
+	case errors.Is(err, errJSONTooLarge):
+		return http.StatusRequestEntityTooLarge, errJSONTooLarge.Error()
+	}
+	logStoreError(r, err)
+	return http.StatusInternalServerError, what
+}
+
+func writeSaveErr(w http.ResponseWriter, r *http.Request, what string, err error) {
+	code, text := saveError(r, what, err)
+	writeErr(w, code, text)
+}
+
+// runUploads knows the unfinished uploads of one run. Whoever writes into the folder of the run for a request holds
+// mu, so that the check of the limit and the change are one step: see room and saveJSON. It is always taken
+// before patchMu.
 type runUploads struct {
 	mu    sync.Mutex
 	users int              // guarded by Server.uploadsMu
@@ -43,7 +75,6 @@ type upload struct {
 func (s *Server) beginUpload(dir string) *upload {
 	u := &upload{s: s, dir: filepath.Clean(dir), tmp: ".upload-" + randomHex(8)}
 	s.uploadsMu.Lock()
-	defer s.uploadsMu.Unlock()
 	if s.uploads == nil {
 		s.uploads = map[string]*runUploads{}
 	}
@@ -52,6 +83,7 @@ func (s *Server) beginUpload(dir string) *upload {
 	}
 	u.run = s.uploads[u.dir]
 	u.run.users++
+	s.uploadsMu.Unlock() // the run can be locked for long
 	u.run.mu.Lock()
 	defer u.run.mu.Unlock()
 	u.run.open[u.tmp] = 0
@@ -91,14 +123,13 @@ func (u *upload) receive(tmp io.Writer, body io.Reader) (int64, error) {
 	return io.Copy(io.MultiWriter(u, tmp), body)
 }
 
-// store checks that the run stays within the limit if n bytes go into target at the offset, and then calls put
-// with the size of target, or -1 if there is none. Offset 0 replaces the file. Without put it only checks.
-func (u *upload) store(target string, offset, n int64, put func(old int64) error) error {
-	u.run.mu.Lock()
-	defer u.run.mu.Unlock()
+// room checks that the run stays within the limit if n bytes go into target at the offset. Offset 0 replaces the
+// file. The files in gone do not count, because they go with this change. It gives the size of target now, or -1
+// if there is none. The caller holds run.mu.
+func (u *upload) room(target string, offset, n int64, gone ...string) (int64, error) {
 	var used, old int64 = 0, -1
 	err := filepath.WalkDir(u.dir, func(p string, d fs.DirEntry, err error) error {
-		if err != nil || !d.Type().IsRegular() {
+		if err != nil || !d.Type().IsRegular() || slices.Contains(gone, p) {
 			return skipGone(err)
 		}
 		if _, unfinished := u.run.open[d.Name()]; unfinished {
@@ -116,10 +147,10 @@ func (u *upload) store(target string, offset, n int64, put func(old int64) error
 		return nil
 	})
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if n > maxRunBytes || offset > maxRunBytes {
-		return errRunFull
+		return 0, errRunFull
 	}
 	size := n
 	if offset > 0 {
@@ -129,12 +160,42 @@ func (u *upload) store(target string, offset, n int64, put func(old int64) error
 		}
 	}
 	if used+max(size, minFileBytes) > maxRunBytes {
-		return errRunFull
+		return 0, errRunFull
 	}
-	if put == nil {
-		return nil
+	return old, nil
+}
+
+// saveJSON replaces a JSON file of the run. The caller holds run.mu.
+func (u *upload) saveJSON(name string, v any) error {
+	return u.s.opts.Store.SaveJSON(u.dir, name, v, func(size int64) error {
+		if size > maxJSONBytes {
+			return errJSONTooLarge
+		}
+		_, err := u.room(filepath.Join(u.dir, name), 0, size)
+		return err
+	})
+}
+
+// lockRun loads a run, and nobody else can change it until unlock.
+func (s *Server) lockRun(runID string) (b runstore.RunBundle, u *upload, unlock func(), err error) {
+	if b, err = s.loadRun(runID); err != nil {
+		return b, nil, nil, err
 	}
-	return put(old)
+	u = s.beginUpload(b.Dir)
+	u.run.mu.Lock()
+	s.patchMu.Lock()
+	unlock = func() {
+		s.patchMu.Unlock()
+		u.run.mu.Unlock()
+		u.end()
+	}
+	if b, err = s.loadRun(runID); err == nil && filepath.Clean(b.Dir) != u.dir {
+		err = fmt.Errorf("run %q not found", runID)
+	}
+	if err != nil {
+		unlock()
+	}
+	return b, u, unlock, err
 }
 
 // skipGone ignores a file that another request removed during the walk.
@@ -145,18 +206,36 @@ func skipGone(err error) error {
 	return err
 }
 
-// saveFile stores the body of a request as target, or as the part of it that begins at the offset. replaced is
-// called right before the change and right after it.
-func (s *Server) saveFile(dir, target string, offset, length int64, body io.Reader, replaced func() error) (int64, error) {
+// saveFile stores the body of a request as target, or as the part of it that begins at the offset. length is -1 if
+// nobody knows it. The small copies in stale go with the old content.
+func (s *Server) saveFile(dir, target string, offset, length int64, body io.Reader, stale ...smallCopy) (_ int64, err error) {
 	u := s.beginUpload(dir)
 	defer u.end()
-	if err := u.store(target, offset, max(length, 0), nil); err != nil { // before anything is written
+	var gone []string
+	for _, c := range stale {
+		gone = append(gone, filepath.Join(u.dir, c.dir, c.name))
+	}
+	if length < 0 {
+		length = 1 // at least
+	}
+	u.run.mu.Lock()
+	_, err = u.room(target, offset, length, gone...) // before anything is written
+	u.run.mu.Unlock()
+	if err != nil {
 		return 0, err
 	}
-	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-		return 0, err
+	folder := filepath.Dir(target)
+	switch mkErr := os.Mkdir(folder, 0o755); {
+	case mkErr == nil:
+		defer func() {
+			if err != nil {
+				_ = os.Remove(folder)
+			}
+		}()
+	case !errors.Is(mkErr, fs.ErrExist):
+		return 0, mkErr
 	}
-	name := filepath.Join(filepath.Dir(target), u.tmp)
+	name := filepath.Join(folder, u.tmp)
 	tmp, err := os.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o644)
 	if err != nil {
 		return 0, err
@@ -167,19 +246,27 @@ func (s *Server) saveFile(dir, target string, offset, length int64, body io.Read
 	if err != nil {
 		return 0, err
 	}
-	return n, u.store(target, offset, n, func(old int64) error {
-		if err := replaced(); err != nil {
-			return err
+
+	u.run.mu.Lock()
+	defer u.run.mu.Unlock()
+	old, err := u.room(target, offset, n, gone...)
+	if err != nil {
+		return 0, err
+	}
+	// The copies go right before the write, and again after it, for one that was uploaded in between.
+	for _, c := range stale {
+		if err := s.removeSmallCopy(dir, c); err != nil {
+			return 0, fmt.Errorf("remove the old small copy: %w", err)
 		}
-		defer func() { _ = replaced() }()
-		if offset == 0 {
-			if err := tmp.Close(); err != nil {
-				return err
-			}
-			return os.Rename(name, target)
-		}
-		return writePart(tmp, target, offset, old)
-	})
+		defer func() { _ = s.removeSmallCopy(dir, c) }()
+	}
+	if offset > 0 {
+		return n, writePart(tmp, target, offset, old)
+	}
+	if err := tmp.Close(); err != nil {
+		return 0, err
+	}
+	return n, os.Rename(name, target)
 }
 
 // writePart copies a part into a file, or leaves the file as long as it was.

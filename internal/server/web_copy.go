@@ -186,12 +186,19 @@ func (s *Server) saveSmallCopy(w http.ResponseWriter, r *http.Request, dir strin
 	target := filepath.Join(u.dir, c.dir, c.name)
 	refused := func(err error) {
 		if errors.Is(err, errRunFull) {
-			writeRunFull(w)
+			writeErr(w, http.StatusRequestEntityTooLarge, runFullText())
 			return
 		}
 		failed()
 	}
-	if err := u.store(target, 0, max(r.ContentLength, 0), nil); err != nil {
+	length := r.ContentLength
+	if length < 0 {
+		length = max(c.exact, 1)
+	}
+	u.run.mu.Lock()
+	_, err = u.room(target, 0, length)
+	u.run.mu.Unlock()
+	if err != nil {
 		refused(err)
 		return
 	}
@@ -237,7 +244,12 @@ func (s *Server) saveSmallCopy(w http.ResponseWriter, r *http.Request, dir strin
 		return
 	}
 
-	err = u.store(target, 0, n, func(int64) error {
+	err = func() error {
+		u.run.mu.Lock()
+		defer u.run.mu.Unlock()
+		if _, err := u.room(target, 0, n); err != nil {
+			return err
+		}
 		s.patchMu.Lock()
 		defer s.patchMu.Unlock()
 		now, err := statSource(root, c.source)
@@ -245,7 +257,7 @@ func (s *Server) saveSmallCopy(w http.ResponseWriter, r *http.Request, dir strin
 			return errSourceChanged
 		}
 		return sub.Rename(u.tmp, c.name)
-	})
+	}()
 	switch {
 	case errors.Is(err, errSourceChanged):
 		writeErr(w, http.StatusConflict, c.source+" changed during the upload")

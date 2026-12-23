@@ -8,6 +8,7 @@ import (
 	"io"
 	"io/fs"
 	"maps"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
@@ -67,16 +68,17 @@ func TestUploadsOfARunHaveOneLimit(t *testing.T) {
 		t.Fatalf("the run has room for %d bytes", room)
 	}
 	film := len(before["showcase.mp4"])
+	filmRoom := room + 4<<10 // the tile film goes with the old film
 	for _, tc := range []struct {
 		name, query string
 		body        io.Reader
 	}{
 		{"a new file", "kind=segments&name=x.mp4", strings.NewReader(filler(room + 1))},
 		{"without a length", "kind=segments&name=x.mp4", withoutLength{strings.NewReader(filler(room + 1))}},
-		{"a longer film", "kind=video", strings.NewReader(filler(film + room + 1))},
-		{"one more part", fmt.Sprintf("kind=video&offset=%d", film), strings.NewReader(filler(room + 1))},
-		{"one more part without a length", fmt.Sprintf("kind=video&offset=%d", film), withoutLength{strings.NewReader(filler(room + 1))}},
-		{"a part far behind the end", fmt.Sprintf("kind=video&offset=%d", film+room), strings.NewReader("x")},
+		{"a longer film", "kind=video", strings.NewReader(filler(film + filmRoom + 1))},
+		{"one more part", fmt.Sprintf("kind=video&offset=%d", film), strings.NewReader(filler(filmRoom + 1))},
+		{"one more part without a length", fmt.Sprintf("kind=video&offset=%d", film), withoutLength{strings.NewReader(filler(filmRoom + 1))}},
+		{"a part far behind the end", fmt.Sprintf("kind=video&offset=%d", film+filmRoom), strings.NewReader("x")},
 		{"a new file with a gap", fmt.Sprintf("kind=screenshots&name=x.png&offset=%d", room), strings.NewReader("x")},
 		{"an offset above the limit", "kind=screenshots&name=x.png&offset=67108864", strings.NewReader("x")},
 		{"the largest offset", "kind=screenshots&name=x.png&offset=9223372036854775807", strings.NewReader("x")},
@@ -94,7 +96,7 @@ func TestUploadsOfARunHaveOneLimit(t *testing.T) {
 	}
 
 	// Up to the limit everything works, also a part that is sent again when the run is full.
-	last := filler(room)
+	last := filler(filmRoom)
 	for range 2 {
 		if code, reply := postRunFileReply(t, ts, b.Meta.ID, fmt.Sprintf("kind=video&offset=%d", film), "tok", strings.NewReader(last)); code != http.StatusOK {
 			t.Fatalf("the last part: %d %s", code, reply)
@@ -179,19 +181,241 @@ func TestParallelUploadsShareTheLimit(t *testing.T) {
 	}
 }
 
+// openUpload sends a request whose body is what the test writes. The answer is 0 if there is none.
+func openUpload(t *testing.T, ts *httptest.Server, runID, query string, length int64) (*io.PipeWriter, chan int) {
+	t.Helper()
+	r, w := io.Pipe()
+	t.Cleanup(func() { _ = w.CloseWithError(io.ErrUnexpectedEOF) })
+	req, err := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/submissions/"+runID+"/file?"+query, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.ContentLength = length
+	req.Header.Set("Authorization", "Bearer tok")
+	code := make(chan int, 1)
+	go func() {
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			code <- 0
+			return
+		}
+		_ = resp.Body.Close()
+		code <- resp.StatusCode
+	}()
+	return w, code
+}
+
+func wantAnswer(t *testing.T, code chan int, want int) {
+	t.Helper()
+	select {
+	case got := <-code:
+		if got != want {
+			t.Errorf("got %d, want %d", got, want)
+		}
+	case <-hangtest.TimedOut():
+		hangtest.Fatalf(t, "no answer")
+	}
+}
+
+// arrivedUpload waits until the server has stored so much of an unfinished upload, and gives its file.
+func arrivedUpload(t *testing.T, dir string, bytes int64) string {
+	t.Helper()
+	for timedOut := hangtest.TimedOut(); ; time.Sleep(10 * time.Millisecond) {
+		here, _ := filepath.Glob(filepath.Join(dir, ".upload-*"))
+		below, _ := filepath.Glob(filepath.Join(dir, "*", ".upload-*"))
+		for _, name := range append(here, below...) {
+			if info, err := os.Stat(name); err == nil && info.Size() >= bytes {
+				return name
+			}
+		}
+		select {
+		case <-timedOut:
+			hangtest.Fatalf(t, "the upload does not arrive")
+		default:
+		}
+	}
+}
+
 // Unfinished uploads count for each other, and a refusal does not wait for the body.
 func TestOpenUploadsHaveOneLimit(t *testing.T) {
 	server.SetMaxRunBytes(t, runLimit)
 	st, ts := webCopyServer(t)
 	b := seedRun(t, st, "r-glass-counter", "demo", "codex", "model-a", 60, 90)
-	start := func(name string, length int64) (*io.PipeWriter, chan int) {
-		r, w := io.Pipe()
-		t.Cleanup(func() { _ = w.CloseWithError(io.ErrUnexpectedEOF) })
-		req, err := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/submissions/"+b.Meta.ID+"/file?kind=segments&name="+name, r)
+	_, code := openUpload(t, ts, b.Meta.ID, "kind=segments&name=announced.mp4", runLimit)
+	wantAnswer(t, code, http.StatusRequestEntityTooLarge) // nothing of the body was sent
+
+	first, code := openUpload(t, ts, b.Meta.ID, "kind=segments&name=first.mp4", -1)
+	if _, err := first.Write([]byte(filler(700 << 10))); err != nil {
+		t.Fatal(err)
+	}
+	arrivedUpload(t, b.Dir, 600<<10)
+	if code := postRunFile(t, ts, b.Meta.ID, "kind=segments&name=second.mp4", "tok", withoutLength{strings.NewReader(filler(500 << 10))}); code != http.StatusRequestEntityTooLarge {
+		t.Errorf("the second upload: %d", code)
+	}
+	_ = first.Close()
+	wantAnswer(t, code, http.StatusOK)
+}
+
+// The body has no end here, so an answer means that the server did not want all of it.
+func TestUploadWithoutLengthIsRefusedEarly(t *testing.T) {
+	const limit = 4 << 20
+	server.SetMaxRunBytes(t, limit)
+	st, ts := webCopyServer(t)
+	b := seedBlindRun(t, st, "model-a")
+	putFile(t, filepath.Join(b.Dir, "segments", "big.mp4"), []byte(filler(limit-1<<20)))
+	before, sum := filesOf(t, b.Dir)
+	for _, query := range []string{
+		fmt.Sprintf("kind=screenshots&name=x.png&offset=%d", limit-sum),
+		"kind=light&name=seg_0.mp4", // always has more than 1 MB
+	} {
+		w, code := openUpload(t, ts, b.Meta.ID, query, -1)
+		go func() { _, _ = w.Write([]byte(filler(300 << 10))) }() // so much is read before an answer in any case
+		wantAnswer(t, code, http.StatusRequestEntityTooLarge)
+	}
+	if after, _ := filesOf(t, b.Dir); !maps.Equal(before, after) {
+		t.Error("the refused uploads changed the run")
+	}
+}
+
+// The total is what lies on the disk, so a new server knows it.
+func TestLimitSurvivesARestart(t *testing.T) {
+	server.SetMaxRunBytes(t, runLimit)
+	st, ts := webCopyServer(t)
+	b := seedRun(t, st, "r-glass-counter", "demo", "codex", "model-a", 60, 90)
+	if code := postRunFile(t, ts, b.Meta.ID, "kind=segments&name=a.mp4", "tok", strings.NewReader(filler(700<<10))); code != http.StatusOK {
+		t.Fatal(code)
+	}
+	ts.Close()
+	srv := server.New(server.Options{Store: st, AllowSubmit: true, SubmitToken: "tok"})
+	t.Cleanup(srv.Close)
+	again := httptest.NewServer(srv.Handler())
+	t.Cleanup(again.Close)
+	for size, want := range map[int]int{400 << 10: http.StatusRequestEntityTooLarge, 200 << 10: http.StatusOK} {
+		if code := postRunFile(t, again, b.Meta.ID, "kind=segments&name=b.mp4", "tok", strings.NewReader(filler(size))); code != want {
+			t.Errorf("%d bytes: %d, want %d", size, code, want)
+		}
+	}
+}
+
+// While one run is busy, the others go on.
+func TestBusyRunHoldsUpNoOther(t *testing.T) {
+	st, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := server.New(server.Options{Store: st, AllowSubmit: true, SubmitToken: "tok"})
+	t.Cleanup(srv.Close)
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+	busy, other := seedRun(t, st, "r-glass-counter", "demo", "codex", "model-a", 60, 90), seedRun(t, st, "r-glass-counter", "demo", "codex", "model-b", 60, 90)
+	unlock := server.LockRunFolder(srv, busy.Dir)
+	blocked, waits := openUpload(t, ts, busy.Meta.ID, "kind=segments&name=a.mp4", 1)
+	time.Sleep(200 * time.Millisecond) // it waits for the run now; if not, the test only proves less
+	w, code := openUpload(t, ts, other.Meta.ID, "kind=segments&name=a.mp4", 1)
+	go func() { _, _ = w.Write([]byte("x")) }()
+	select {
+	case got := <-code:
+		if got != http.StatusOK {
+			t.Errorf("the other run: %d", got)
+		}
+	case <-hangtest.TimedOut():
+		unlock()
+		hangtest.Fatalf(t, "the other run has to wait")
+	}
+	unlock()
+	go func() { _, _ = blocked.Write([]byte("x")) }()
+	wantAnswer(t, waits, http.StatusOK)
+}
+
+type formFile struct{ field, name, body string }
+
+// postForm sends a submission in one request.
+func postForm(t *testing.T, ts *httptest.Server, fields map[string]string, files ...formFile) (int, string) {
+	t.Helper()
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	for name, text := range fields {
+		_ = mw.WriteField(name, text)
+	}
+	for _, f := range files {
+		w, err := mw.CreateFormFile(f.field, f.name)
 		if err != nil {
 			t.Fatal(err)
 		}
-		req.ContentLength = length
+		_, _ = io.WriteString(w, f.body)
+	}
+	_ = mw.Close()
+	req, err := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/submissions", &body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	req.Header.Set("Authorization", "Bearer tok")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	reply, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(reply)
+}
+
+func TestSubmissionInOneRequestHasTheLimit(t *testing.T) {
+	const meta, eval = `{"task":"r-rain-window","suite_version":"2.0","user":"demo","harness":"omp","model":"Qwen/Qwen4-35B-A3B"}`, `{"passed":true}`
+	const full = "the files of a run can have at most"
+	growing := `{"passed":true,"fps_windows":[{}` + strings.Repeat(",{}", 20000) + `]}` // 60 KB, and 3 MB on the disk
+	var empty []formFile
+	for i := range 300 {
+		empty = append(empty, formFile{"screenshots", fmt.Sprintf("%d.png", i), ""})
+	}
+	for _, tc := range []struct {
+		name   string
+		memory int64 // for the parsed form
+		fields map[string]string
+		files  []formFile
+		want   string // "" for a run that is stored
+	}{
+		{name: "small", fields: map[string]string{"meta": meta, "eval": eval}, files: []formFile{{"video", "v.mp4", "film"}, {"screenshots", "a.png", "a"}, {"segments", "s.mp4", "s"}}},
+		{name: "a report that grows", fields: map[string]string{"meta": meta, "eval": growing}, want: full},
+		{name: "many empty files", fields: map[string]string{"meta": meta, "eval": eval}, files: empty, want: full},
+		{name: "no room for the reports", fields: map[string]string{"meta": meta, "eval": eval}, files: []formFile{{"video", "v.mp4", filler(runLimit - 5<<10)}}, want: full},
+		{name: "two films", fields: map[string]string{"meta": meta, "eval": eval}, files: []formFile{{"video", "v.mp4", filler(600 << 10)}, {"segments", "s.mp4", filler(420 << 10)}}, want: full},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server.SetMaxRunBytes(t, runLimit)
+			st, ts := webCopyServer(t)
+			code, reply := postForm(t, ts, tc.fields, tc.files...)
+			checkSubmission(t, st, code, reply, tc.want)
+		})
+	}
+
+	// These have room, but the texts are too large.
+	for _, tc := range []struct{ name, field, want string }{
+		{"meta", strings.TrimSuffix(meta, "}") + `,"x":"` + filler(2<<20) + `"}`, "the meta field is larger than 2 MB"},
+		{"eval", `{"passed":true,"x":"` + filler(2<<20) + `"}`, "the eval field is larger than 2 MB"},
+		{"judge", `{"x":"` + filler(12<<20) + `"}`, "the text fields of the submission are too large"},
+	} {
+		t.Run("the text "+tc.name, func(t *testing.T) {
+			server.SetSubmitMemory(t, 1<<20) // the form may have 10 MB more
+			st, ts := webCopyServer(t)
+			fields := map[string]string{"meta": meta, "eval": eval}
+			fields[tc.name] = tc.field
+			code, reply := postForm(t, ts, fields)
+			checkSubmission(t, st, code, reply, tc.want)
+		})
+	}
+
+	t.Run("the announced size", func(t *testing.T) {
+		server.SetMaxRunBytes(t, runLimit)
+		_, ts := webCopyServer(t)
+		r, w := io.Pipe()
+		t.Cleanup(func() { _ = w.Close() })
+		req, err := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/submissions", r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.ContentLength = runLimit + 1
+		req.Header.Set("Content-Type", "multipart/form-data; boundary=x")
 		req.Header.Set("Authorization", "Bearer tok")
 		code := make(chan int, 1)
 		go func() {
@@ -203,48 +427,115 @@ func TestOpenUploadsHaveOneLimit(t *testing.T) {
 			_ = resp.Body.Close()
 			code <- resp.StatusCode
 		}()
-		return w, code
-	}
-	answer := func(code chan int, want int) {
-		t.Helper()
-		select {
-		case got := <-code:
-			if got != want {
-				t.Errorf("got %d, want %d", got, want)
-			}
-		case <-hangtest.TimedOut():
-			hangtest.Fatalf(t, "no answer")
-		}
-	}
-	_, code := start("announced.mp4", runLimit)
-	answer(code, http.StatusRequestEntityTooLarge) // nothing of the body was sent
+		wantAnswer(t, code, http.StatusRequestEntityTooLarge)
+	})
+}
 
-	first, code := start("first.mp4", -1)
-	if _, err := first.Write([]byte(filler(700 << 10))); err != nil {
+func checkSubmission(t *testing.T, st *runstore.Store, code int, reply, refusal string) {
+	t.Helper()
+	want, runs := http.StatusCreated, 1
+	if refusal != "" {
+		want, runs = http.StatusRequestEntityTooLarge, 0
+	}
+	if code != want || !strings.Contains(reply, refusal) {
+		t.Errorf("got %d %s, want %d with %q", code, reply, want, refusal)
+	}
+	if n := countRunDirs(t, st); n != runs {
+		t.Errorf("%d runs, want %d", n, runs)
+	}
+}
+
+func patchRun(t *testing.T, ts *httptest.Server, runID, route, body string) (int, string) {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPatch, ts.URL+"/api/v1/submissions/"+runID+"/"+route, strings.NewReader(body))
+	if err != nil {
 		t.Fatal(err)
 	}
-	for arrived, end := false, time.Now().Add(20*time.Second); !arrived; time.Sleep(10 * time.Millisecond) {
-		tmp, _ := filepath.Glob(filepath.Join(b.Dir, "segments", ".upload-*"))
-		if len(tmp) == 1 {
-			info, err := os.Stat(tmp[0])
-			arrived = err == nil && info.Size() >= 600<<10
-		}
-		if time.Now().After(end) {
-			t.Fatal("the first upload does not arrive")
+	req.Header.Set("Authorization", "Bearer tok")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	reply, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(reply)
+}
+
+// Reports, recipes and the orchestration are files of the run too.
+func TestLaterReportsHaveTheLimit(t *testing.T) {
+	st, ts := webCopyServer(t)
+	b := seedRun(t, st, "r-glass-counter", "demo", "codex", "model-a", 60, 90)
+	report := func(judge string) string {
+		return `{"judge_model":"` + judge + `","overall":72,"summary":"` + filler(100<<10) + `"}`
+	}
+	changes := []struct{ route, body string }{
+		{"judges", report("claude-opus-5-6")},
+		{"judge", report("claude-opus-5-6")},
+		{"recipe", `{"id":"rack/x","badge":"` + filler(100<<10) + `"}`},
+		{"orchestration", `{"tool_calls_total":3}`},
+	}
+	_, sum := filesOf(t, b.Dir)
+	server.SetMaxRunBytes(t, int64(sum))
+	putFile(t, filepath.Join(b.Dir, "segments", "one-more.mp4"), nil) // now it is full
+	before, _ := filesOf(t, b.Dir)
+	for _, c := range changes {
+		if code, reply := patchRun(t, ts, b.Meta.ID, c.route, c.body); code != http.StatusRequestEntityTooLarge || !strings.Contains(reply, "the files of a run can have at most") {
+			t.Errorf("%s on a full run: %d %s", c.route, code, reply)
 		}
 	}
-	if code := postRunFile(t, ts, b.Meta.ID, "kind=segments&name=second.mp4", "tok", withoutLength{strings.NewReader(filler(500 << 10))}); code != http.StatusRequestEntityTooLarge {
-		t.Errorf("the second upload: %d", code)
+	if after, _ := filesOf(t, b.Dir); !maps.Equal(before, after) {
+		t.Error("a refused change was stored")
 	}
-	_ = first.Close()
-	answer(code, http.StatusOK)
+
+	server.SetMaxRunBytes(t, runLimit)
+	for _, c := range changes {
+		if code, reply := patchRun(t, ts, b.Meta.ID, c.route, c.body); code != http.StatusOK {
+			t.Errorf("%s with room: %d %s", c.route, code, reply)
+		}
+	}
+
+	// All reports of a panel are one file, which is read for every list.
+	server.SetMaxRunBytes(t, 4<<30)
+	grows := `","overall":72,"criteria":[{}` + strings.Repeat(",{}", 150000) + `]}` // 450 KB, and 7 MB on the disk
+	for i := range 10 {
+		before := readFile(t, filepath.Join(b.Dir, "judges.json"))
+		code, reply := patchRun(t, ts, b.Meta.ID, "judges", fmt.Sprintf(`{"judge_model":"judge-%d%s`, i, grows))
+		if code == http.StatusOK {
+			continue
+		}
+		if code != http.StatusRequestEntityTooLarge || !strings.Contains(reply, "a JSON file of a run can have at most 16 MB") {
+			t.Fatalf("%d %.200s", code, reply)
+		}
+		if i == 0 || readFile(t, filepath.Join(b.Dir, "judges.json")) != before {
+			t.Error("the refused report changed the file")
+		}
+		return
+	}
+	t.Error("a run can have any number of panel reports")
+}
+
+// A refusal leaves no new folder either.
+func TestRefusedUploadLeavesNoFolder(t *testing.T) {
+	server.SetMaxRunBytes(t, runLimit)
+	st, ts := webCopyServer(t)
+	b := seedRun(t, st, "r-glass-counter", "demo", "codex", "model-a", 60, 90)
+	folder := filepath.Join(b.Dir, "offrail")
+	if err := os.RemoveAll(folder); err != nil {
+		t.Fatal(err)
+	}
+	if code := postRunFile(t, ts, b.Meta.ID, "kind=offrail&name=x.png", "tok", withoutLength{strings.NewReader(filler(runLimit + 1))}); code != http.StatusRequestEntityTooLarge {
+		t.Error(code)
+	}
+	if _, err := os.Stat(folder); err == nil {
+		t.Error("the folder is there")
+	}
 }
 
 // An upload that breaks off changes nothing, and the same part can be sent again.
 func TestBrokenUploadCanGoOn(t *testing.T) {
 	st, ts := webCopyServer(t)
 	b := seedWebRun(t, st, "model-a")
-	film := fakeMP4(filler(300 << 10))
+	film := fakeMP4(filler(250 << 10))
 	const part = 100 << 10
 	send := func(from int) {
 		t.Helper()
@@ -254,28 +545,24 @@ func TestBrokenUploadCanGoOn(t *testing.T) {
 	}
 	for from := 0; from < len(film); from += part {
 		before, _ := filesOf(t, b.Dir)
-		r, w := io.Pipe()
-		go func() {
-			_, _ = w.Write([]byte(film[from:min(from+part/2, len(film))]))
-			_ = w.CloseWithError(io.ErrUnexpectedEOF)
-		}()
-		req, err := http.NewRequest(http.MethodPost, fmt.Sprintf("%s/api/v1/submissions/%s/file?kind=video&offset=%d", ts.URL, b.Meta.ID, from), r)
-		if err != nil {
+		w, code := openUpload(t, ts, b.Meta.ID, fmt.Sprintf("kind=video&offset=%d", from), -1)
+		if _, err := w.Write([]byte(film[from : from+(min(part, len(film)-from))/2])); err != nil {
 			t.Fatal(err)
 		}
-		req.Header.Set("Authorization", "Bearer tok")
-		if resp, err := http.DefaultClient.Do(req); err == nil {
-			_ = resp.Body.Close()
-			t.Fatalf("the broken upload got the answer %d", resp.StatusCode)
-		}
-		// The server notices it a little later.
-		var after map[string]string
-		for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
-			if after, _ = filesOf(t, b.Dir); maps.Equal(before, after) {
+		tmp := arrivedUpload(t, b.Dir, 16<<10) // so the server has begun to write
+		_ = w.CloseWithError(io.ErrUnexpectedEOF)
+		wantAnswer(t, code, 0)
+		for timedOut := hangtest.TimedOut(); ; time.Sleep(10 * time.Millisecond) {
+			if _, err := os.Stat(tmp); errors.Is(err, fs.ErrNotExist) {
 				break
 			}
+			select {
+			case <-timedOut:
+				hangtest.Fatalf(t, "the server keeps the broken part")
+			default:
+			}
 		}
-		if !maps.Equal(before, after) {
+		if after, _ := filesOf(t, b.Dir); !maps.Equal(before, after) {
 			t.Fatalf("the broken part at %d changed the run", from)
 		}
 		send(from)

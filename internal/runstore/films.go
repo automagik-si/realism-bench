@@ -81,7 +81,7 @@ func (s *Store) LoadFilmList() (map[string]StoredFilm, error) {
 
 // SaveFilmList replaces the list in one step.
 func (s *Store) SaveFilmList(films map[string]StoredFilm) error {
-	return writeJSONAtomic(s.Root, filmListName, filmList{Version: filmListVersion, Films: films})
+	return writeJSONAtomic(s.Root, filmListName, filmList{Version: filmListVersion, Films: films}, nil)
 }
 
 func checkFilm(name string, f StoredFilm) error {

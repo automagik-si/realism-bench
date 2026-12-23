@@ -312,11 +312,11 @@ func AddPanelReport(st *runstore.Store, runID string, jr runstore.JudgeReport) (
 	if err != nil {
 		return jr, err
 	}
-	return addPanelReport(st, b, jr)
+	return addPanelReport(b, jr, func(reports []runstore.JudgeReport) error { return st.SaveJudges(b.Dir, reports) })
 }
 
 // addPanelReport adds a checked report to a loaded run.
-func addPanelReport(st *runstore.Store, b runstore.RunBundle, jr runstore.JudgeReport) (runstore.JudgeReport, error) {
+func addPanelReport(b runstore.RunBundle, jr runstore.JudgeReport, save func([]runstore.JudgeReport) error) (runstore.JudgeReport, error) {
 	if b.JudgesErr != nil {
 		return jr, fmt.Errorf("%w: judges.json is unreadable and was left as it is: %w", errPanelStore, b.JudgesErr)
 	}
@@ -335,7 +335,7 @@ func addPanelReport(st *runstore.Store, b runstore.RunBundle, jr runstore.JudgeR
 			return jr, errors.New("a report that is not blind cannot replace a blind one")
 		}
 	}
-	if err := st.SaveJudges(b.Dir, append(kept, jr)); err != nil {
+	if err := save(append(kept, jr)); err != nil {
 		return jr, fmt.Errorf("%w: %w", errPanelStore, err)
 	}
 	return jr, nil
@@ -356,18 +356,17 @@ func (s *Server) handlePanelReport(w http.ResponseWriter, r *http.Request, runID
 		return
 	}
 	saved, pubID, code, msg := func() (runstore.JudgeReport, string, int, string) {
-		s.patchMu.Lock()
-		defer s.patchMu.Unlock()
-		b, err := s.loadRun(runID)
+		b, run, unlock, err := s.lockRun(runID)
 		if err != nil {
 			code, msg := publicLoadError(r, err)
 			return jr, "", code, msg
 		}
-		saved, err := addPanelReport(s.opts.Store, b, jr)
+		defer unlock()
+		saved, err := addPanelReport(b, jr, func(reports []runstore.JudgeReport) error { return run.saveJSON("judges.json", reports) })
 		switch {
 		case errors.Is(err, errPanelStore):
-			logStoreError(r, err)
-			return saved, "", http.StatusInternalServerError, errPanelStore.Error()
+			code, msg := saveError(r, errPanelStore.Error(), err)
+			return saved, "", code, msg
 		case err != nil:
 			return saved, "", http.StatusBadRequest, err.Error()
 		}
