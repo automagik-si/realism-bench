@@ -98,9 +98,10 @@ Chrome without a graphics card, with a private copy of the page and the real fil
 | The same: sailboat, diner | never | 2.3 s, 2.3 to 2.7 s | 3.0 s, 2.8 s |
 | Speed against the clock | | 1.00 | 0.99 to 1.00 |
 | Films apart, median | | 0 to 3 ms | 0 to 4 ms |
-| Frames dropped | | 1 to 8% | 1 to 6% |
+| Frames dropped after opening the page | | 1 to 8% | 1 to 6% |
+| Frames dropped while scrolling through all of it | | 16 to 27% | 2 to 9% |
 | Films at once: opening, whole page | 0 | 4, at most 6 | 8, at most 15 |
-| Memory of all of Chrome | 284 MB | 294 to 335 MB | 300 to 415 MB |
+| Memory of all of Chrome | 284 MB | 294 to 368 MB | 300 to 415 MB |
 | Films loaded by opening the page: parking lot, sailboat, diner | 0 | 0.8, 2.9, 5.1 MB | 1.3, 5.1, 8.9 MB |
 | Films loaded by showing all models and scrolling to the end: parking lot, diner | 0 | 3.6, 9.9 MB | 3.2, 12.7 MB |
 | Requests that failed | 0 | 0 | 0 |
