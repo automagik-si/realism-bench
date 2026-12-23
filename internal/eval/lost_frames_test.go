@@ -40,7 +40,7 @@ func TestCapturePNGDrawsALostFrameAgain(t *testing.T) {
 		{name: "whole budget", lost: budget, seeks: 1 + budget},
 		{name: "every frame lost", lost: 100, seeks: 1 + budget, err: errLostFrames.Error()},
 		{name: "same text from another source", lost: 100, source: "javascript", seeks: 1},
-		{name: "no time left", lost: 2, slow: 200 * time.Millisecond, limit: 450 * time.Millisecond, seeks: 3, err: "timeout"},
+		{name: "no time left", lost: 2, slow: 300 * time.Millisecond, limit: 750 * time.Millisecond, seeks: 3, err: "timeout"},
 		{name: "failed change", lost: 100, fails: true, seeks: 1},
 		{name: "live playback", lost: 100, live: true, seeks: 1},
 	}
@@ -138,6 +138,21 @@ func TestFailureReasonNamesTheStepThatFailed(t *testing.T) {
 		tc.rep.HTTPStatus = 200
 		if got := firstSceneFailureReason(&tc.rep, tasks.Task{Scene: &tasks.SceneSpec{}}, tc.p); got != tc.want {
 			t.Errorf("reason %q, want %q", got, tc.want)
+		}
+	}
+}
+
+// Probes that ended with an error never pass, also when every check that ran was fine.
+func TestProbeErrorNeverPasses(t *testing.T) {
+	ok := boolPtr(true)
+	for _, probeErr := range []error{nil, errLostFrames} {
+		rep := runstore.EvalReport{
+			HTTPStatus: 200, NonBlankRatio: 1, RailOK: ok, DeterminismOK: ok, ReloadOK: ok, SeedSensitiveOK: ok,
+			ParityOK: ok, MotionOK: ok, OffRailOK: ok,
+		}
+		setGateVerdict(&rep, tasks.Task{Scene: &tasks.SceneSpec{}}, probeSummary{NonBlankOK: true}, probeErr)
+		if rep.Passed != (probeErr == nil) || (rep.FailureReason == "") != (probeErr == nil) {
+			t.Errorf("error %v: passed=%v reason=%q", probeErr, rep.Passed, rep.FailureReason)
 		}
 	}
 }
@@ -246,12 +261,14 @@ api.seek = async (...args) => {
   return seek(...args);
 };
 `, reason: "live playback against seek(t) could not be measured: Chrome lost a frame"},
-		{name: "one step in three slices", limit: 450 * time.Millisecond, code: `
+		{name: "budget runs out in the motion check", code: losesFrames(`['1:seek:0', '1:seek:1', '1:seek:3', '1:seek:4', '1:seek:6', '1:seek:8']`),
+			reason: "the scene could not be measured: Chrome lost too many frames", redraws: checkRedraws},
+		{name: "one step in three slices", limit: 1500 * time.Millisecond, code: `
 let slices = load === 1 ? 3 : 0;
 api.seek = async (...args) => {
   if (slices > 0) {
     slices--;
-    for (const end = performance.now() + 200; performance.now() < end;);
+    for (const end = performance.now() + 600; performance.now() < end;);
     if (slices > 0) { lostFrame(); return; }
   }
   return seek(...args);
@@ -283,6 +300,74 @@ api.play = () => { throw new Error('no playback'); };
 			}
 			if got := strings.Join(rep.Warnings, "\n"); !strings.Contains(got, tc.warning) || (tc.warning == "") != (got == "") {
 				t.Errorf("warnings %q, want %q", got, tc.warning)
+			}
+		})
+	}
+}
+
+// Whichever check uses up the redraws, the run does not pass, that check has no result, and no later one runs.
+func TestLiveChromeNoCheckPassesWithoutRedraws(t *testing.T) {
+	task, workDir := lossyScene(t, `
+const [loseLoad, loseFrom] = (new URLSearchParams(location.search).get('lose') ?? '9_0').split('_').map(Number);
+let changes = 0;
+for (const name of ['seek', 'setCamera']) {
+  const original = api[name];
+  api[name] = (...args) => {
+    const done = original(...args);
+    if (load === loseLoad && changes++ >= loseFrom) lostFrame();
+    return done;
+  };
+}
+`)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	pol := DefaultPolicy()
+	if _, err := Shot(ctx, workDir, ShotOptions{TimeS: 1, Seed: 42, Width: 640, Height: 360}); err != nil { // builds the scene
+		t.Fatal(err)
+	}
+	cfg, _, _, err := loadSceneConfigBounded(workDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, url, status, err := startSubmissionServer(ctx, workDir, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stopProcessGroup(srv)
+	raw, err := os.ReadFile(filepath.Join(workDir, "rail.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rail, err := ParseRail(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The load of the page and the first change after it that loses frames. The first load has 3
+	// checkpoints, 1 step for motion, 3 checkpoints again, 3 times a checkpoint with 4 cameras, and 4 for
+	// the counterfactual. The last load has the start of the playback first, which takes no picture.
+	for i, lose := range []string{"1_0", "1_3", "1_4", "1_7", "1_22", "2_0", "3_0", "4_1", "9_0"} {
+		t.Run(lose, func(t *testing.T) {
+			sess, err := launchSceneChrome(ctx, 640, 360, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer sess.Close()
+			rep := runstore.EvalReport{HTTPStatus: status, ZeroAssetOK: boolPtr(true)}
+			p, err := runSceneProbes(ctx, sess.cdp, joinQuery(url, "lose="+lose), 42, task, rail, pol, "", "", &rep)
+			setGateVerdict(&rep, task, p, err)
+			results := []*bool{rep.RailOK, rep.MotionOK, rep.DeterminismOK, rep.OffRailOK, rep.CounterfactualOK, rep.ReloadOK, rep.SeedSensitiveOK, rep.ParityOK}
+			for j, ok := range results {
+				if (ok != nil) != (j < i) || ok != nil && !*ok {
+					t.Errorf("wrong result of check %d", j)
+				}
+			}
+			if i == len(results) { // no frame lost
+				if !rep.Passed {
+					t.Errorf("the good scene failed: %s", rep.FailureReason)
+				}
+			} else if rep.Passed || !strings.Contains(rep.FailureReason, errLostFrames.Error()) {
+				t.Errorf("passed=%v reason=%q", rep.Passed, rep.FailureReason)
 			}
 		})
 	}

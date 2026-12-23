@@ -661,9 +661,12 @@ func (c *cdpClient) allowRedraws(n int) { c.redrawsLeft, c.outOfRedraws = n, fal
 // cannot get more time by losing frames.
 func (c *cdpClient) changeScene(limit time.Duration, change func(limit time.Duration) error) (time.Duration, error) {
 	c.stepTook, c.redraw = 0, nil
+	if c.outOfRedraws {
+		return 0, errLostFrames
+	}
 	again := func() error {
 		if c.stepTook >= limit {
-			return fmt.Errorf("the step with its lost frames took longer than %v", limit)
+			return fmt.Errorf("timeout: the step with its lost frames took longer than %v", limit)
 		}
 		c.lostBefore = c.lostFrames.Load()
 		start := time.Now()

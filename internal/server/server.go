@@ -286,6 +286,10 @@ func publicBundle(b *runstore.RunBundle) *runstore.RunBundle {
 		if !b.Eval.Passed || b.Eval.FailureReason != "" {
 			ev.FailureReason = summarizePublicFailure(b.Eval)
 		}
+		ev.Warnings = nil
+		for _, w := range b.Eval.Warnings {
+			ev.Warnings = append(ev.Warnings, sanitizeFailureText(w))
+		}
 		cp.Eval = &ev
 	}
 	if cp.Judge != nil {
@@ -1481,7 +1485,7 @@ var (
 	failureMissingPattern = regexp.MustCompile(`(?i)no such file|cannot find the (?:file|path)|does not exist`)
 	failurePagePrefix     = regexp.MustCompile(`^(?:uncaught )?page error\b`)
 	failureConsolePrefix  = regexp.MustCompile(`^console error\b`)
-	failureCheckPrefix    = regexp.MustCompile(`^(?:counterfactual intervention "\w+" failed|(?:reload stability|effect of the seed|live playback against seek\(t\)) could not be measured)`)
+	failureCheckPrefix    = regexp.MustCompile(`^(?:counterfactual intervention "\w+" failed|(?:reload stability|effect of the seed|live playback against seek\(t\)) could not be measured|live playback: play\(\) failed)`)
 
 	failureURLPattern = regexp.MustCompile(`\bhttps?://[^\s"'<>\x00]+`)
 	failureRatio      = regexp.MustCompile(`\b\d+\s*/\s*\d+\b`)
