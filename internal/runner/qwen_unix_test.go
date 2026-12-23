@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/automagik-si/realism-bench/v2/internal/hangtest"
 	"github.com/automagik-si/realism-bench/v2/internal/harness"
 	"github.com/automagik-si/realism-bench/v2/internal/hud"
 	"github.com/automagik-si/realism-bench/v2/internal/runstore"
@@ -60,8 +61,8 @@ func TestQwenTelemetryRejectsFIFOWithoutBlocking(t *testing.T) {
 		}()
 		select {
 		case <-done:
-		case <-time.After(2 * time.Second):
-			t.Fatal("ResolveEndpointLocality blocked on FIFO at settings.json")
+		case <-hangtest.TimedOut():
+			hangtest.Fatalf(t, "ResolveEndpointLocality blocked on FIFO at settings.json")
 		}
 	})
 
@@ -95,8 +96,8 @@ func TestQwenTelemetryRejectsFIFOWithoutBlocking(t *testing.T) {
 			if err == nil {
 				t.Fatal("expected non-nil error from qwenFileMatchesWorkDir on FIFO")
 			}
-		case <-time.After(2 * time.Second):
-			t.Fatal("qwenFileMatchesWorkDir blocked on FIFO")
+		case <-hangtest.TimedOut():
+			hangtest.Fatalf(t, "qwenFileMatchesWorkDir blocked on FIFO")
 		}
 
 		// 2. CollectUsage and CollectOrchestration must skip FIFO promptly.
@@ -110,8 +111,8 @@ func TestQwenTelemetryRejectsFIFOWithoutBlocking(t *testing.T) {
 		}()
 		select {
 		case <-done:
-		case <-time.After(2 * time.Second):
-			t.Fatal("CollectUsage/CollectOrchestration blocked on FIFO at Qwen chat .jsonl")
+		case <-hangtest.TimedOut():
+			hangtest.Fatalf(t, "CollectUsage/CollectOrchestration blocked on FIFO at Qwen chat .jsonl")
 		}
 	})
 
@@ -169,8 +170,8 @@ func TestQwenTelemetryRejectsFIFOWithoutBlocking(t *testing.T) {
 				t.Fatalf("rejected FIFO subagent was counted: SubagentsSpawned=%d MaxParallelSubagents=%d, want 0, 0",
 					res.subagents, res.maxPar)
 			}
-		case <-time.After(2 * time.Second):
-			t.Fatal("CollectOrchestration blocked on FIFO at Qwen subagent .jsonl")
+		case <-hangtest.TimedOut():
+			hangtest.Fatalf(t, "CollectOrchestration blocked on FIFO at Qwen subagent .jsonl")
 		}
 	})
 }
@@ -4252,8 +4253,8 @@ func TestFix25OperatorErrGitAttrStreamingBlankAndAtomicReset(t *testing.T) {
 			if err == nil {
 				t.Fatal("collectWorkspaceGitAttributeNames(FIFO .gitattributes) = nil, want error")
 			}
-		case <-time.After(500 * time.Millisecond):
-			t.Fatal("collectWorkspaceGitAttributeNames blocked on FIFO .gitattributes")
+		case <-hangtest.TimedOut():
+			hangtest.Fatalf(t, "collectWorkspaceGitAttributeNames blocked on FIFO .gitattributes")
 		}
 
 		// Unreadable .git/info/attributes fails closed (non-root)!
@@ -5407,8 +5408,8 @@ func TestFix29RunnerOwnedFilesExternalRelativePathsAndFIFORefusal(t *testing.T) 
 						if !strings.Contains(err.Error(), "FIFO") {
 							t.Fatalf("Execute err = %q, want diagnostic mentioning FIFO", err.Error())
 						}
-					case <-time.After(2 * time.Second):
-						t.Fatal("Execute blocked on unopened FIFO")
+					case <-hangtest.TimedOut():
+						hangtest.Fatalf(t, "Execute blocked on unopened FIFO")
 					}
 					if agentCalled {
 						t.Fatal("runAgent was invoked despite blocking FIFO config path")
@@ -5589,8 +5590,8 @@ func TestFix30RunnerFIFOPreflightParity(t *testing.T) {
 			if err == nil || !errors.Is(err, tasks.ErrFIFO) {
 				t.Fatalf("Execute = %v, want errors.Is(_, tasks.ErrFIFO)", err)
 			}
-		case <-time.After(2 * time.Second):
-			t.Fatal("Execute blocked on FIFO")
+		case <-hangtest.TimedOut():
+			hangtest.Fatalf(t, "Execute blocked on FIFO")
 		}
 		if agentCalled {
 			t.Fatal("runAgent was invoked despite blocking FIFO")
@@ -5632,8 +5633,8 @@ func TestFix30RunnerFIFOPreflightParity(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Execute = %v, want nil", err)
 			}
-		case <-time.After(2 * time.Second):
-			t.Fatal("Execute blocked on unused FIFO")
+		case <-hangtest.TimedOut():
+			hangtest.Fatalf(t, "Execute blocked on unused FIFO")
 		}
 		if !agentCalled {
 			t.Fatal("expected runAgent to be invoked")
@@ -6032,8 +6033,8 @@ func TestFix31RunnerQwenMigrationDanglingDotEnvAndTrustSymlinks(t *testing.T) {
 		select {
 		case r := <-ch:
 			return r.b, r.err
-		case <-time.After(2 * time.Second):
-			t.Fatal("Execute blocked on FIFO")
+		case <-hangtest.TimedOut():
+			hangtest.Fatalf(t, "Execute blocked on FIFO")
 			return runstore.RunBundle{}, nil
 		}
 	}
@@ -6313,8 +6314,8 @@ func TestFix32RunnerQwenConvergenceSchedulerAndOverflowVersion(t *testing.T) {
 		select {
 		case r := <-ch:
 			return r.b, r.err
-		case <-time.After(2 * time.Second):
-			t.Fatal("Execute blocked")
+		case <-hangtest.TimedOut():
+			hangtest.Fatalf(t, "Execute blocked")
 			return runstore.RunBundle{}, nil
 		}
 	}
@@ -6568,8 +6569,8 @@ func TestFix33RunnerQwenDotEnvWhitespaceAndMixedExcludedEnvVars(t *testing.T) {
 		select {
 		case r := <-ch:
 			return r.b, r.err
-		case <-time.After(2 * time.Second):
-			t.Fatal("Execute blocked")
+		case <-hangtest.TimedOut():
+			hangtest.Fatalf(t, "Execute blocked")
 			return runstore.RunBundle{}, nil
 		}
 	}
@@ -6822,8 +6823,8 @@ func TestFix34RunnerQwenDotEnvAndStringExcludedEnvVars(t *testing.T) {
 		select {
 		case r := <-ch:
 			return r.b, r.err
-		case <-time.After(2 * time.Second):
-			t.Fatal("Execute blocked")
+		case <-hangtest.TimedOut():
+			hangtest.Fatalf(t, "Execute blocked")
 			return runstore.RunBundle{}, nil
 		}
 	}
@@ -7085,8 +7086,8 @@ func TestFix35RunnerQwenInvalidTruthyExcludedEnvVars(t *testing.T) {
 		select {
 		case r := <-ch:
 			return r.b, r.err
-		case <-time.After(2 * time.Second):
-			t.Fatal("Execute blocked")
+		case <-hangtest.TimedOut():
+			hangtest.Fatalf(t, "Execute blocked")
 			return runstore.RunBundle{}, nil
 		}
 	}
@@ -7333,8 +7334,8 @@ func TestFix36RunnerQwenExclusionTablesAndProtoDotEnv(t *testing.T) {
 		select {
 		case r := <-ch:
 			return r.b, r.err
-		case <-time.After(2 * time.Second):
-			t.Fatal("Execute blocked")
+		case <-hangtest.TimedOut():
+			hangtest.Fatalf(t, "Execute blocked")
 			return runstore.RunBundle{}, nil
 		}
 	}
@@ -7583,8 +7584,8 @@ func TestFix37RunnerQwenProcessEnvNULTruncation(t *testing.T) {
 		select {
 		case r := <-ch:
 			return r.b, r.err
-		case <-time.After(2 * time.Second):
-			t.Fatal("Execute blocked")
+		case <-hangtest.TimedOut():
+			hangtest.Fatalf(t, "Execute blocked")
 			return runstore.RunBundle{}, nil
 		}
 	}
@@ -7746,8 +7747,8 @@ func TestFix38RunnerQwenInterpolationNULProcessEnvKey(t *testing.T) {
 		select {
 		case r := <-ch:
 			return r.b, r.err
-		case <-time.After(2 * time.Second):
-			t.Fatal("Execute blocked")
+		case <-hangtest.TimedOut():
+			hangtest.Fatalf(t, "Execute blocked")
 			return runstore.RunBundle{}, nil
 		}
 	}
@@ -7897,8 +7898,8 @@ func TestFix39RunnerQwenInterpolationEqualsProcessEnv(t *testing.T) {
 		select {
 		case r := <-ch:
 			return r.b, r.err
-		case <-time.After(2 * time.Second):
-			t.Fatal("Execute blocked")
+		case <-hangtest.TimedOut():
+			hangtest.Fatalf(t, "Execute blocked")
 			return runstore.RunBundle{}, nil
 		}
 	}
@@ -12021,8 +12022,8 @@ func TestFix56RunnerWebStorageWALVerification(t *testing.T) {
 			if ok {
 				t.Fatal("verifyDiagnosticLeafHashInRoot(FIFO -wal) = true, want false")
 			}
-		case <-time.After(2 * time.Second):
-			t.Fatal("verifyDiagnosticLeafHashInRoot blocked on FIFO -wal")
+		case <-hangtest.TimedOut():
+			hangtest.Fatalf(t, "verifyDiagnosticLeafHashInRoot blocked on FIFO -wal")
 		}
 	})
 }

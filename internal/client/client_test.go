@@ -663,3 +663,40 @@ func TestSubmitConflictingSuiteMeterRejectedAndNilEnergyCarriesMeter(t *testing.
 		}
 	})
 }
+
+// The client refuses private names before it sends anything. The server could not see them all:
+// cleaning shortens "/srv/alice-secret/qwen4" on a local run to "local/alice-secret/qwen4".
+func TestPrivateNamesAreRefusedBeforeUpload(t *testing.T) {
+	var hits atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		http.Error(w, "should not be called", http.StatusInternalServerError)
+	}))
+	defer ts.Close()
+	const bad = "/srv/alice-secret/qwen4"
+	for field, m := range map[string]runstore.RunMeta{
+		"model":               {Model: bad},
+		"producing_route":     {Model: "qwen4", ModelAliases: []string{bad}},
+		"recipe.model":        {Model: "qwen4", Recipe: &runstore.RecipeInfo{ID: "x", Model: bad}},
+		"recipe.weights_repo": {Model: "qwen4", Recipe: &runstore.RecipeInfo{ID: "x", WeightsRepo: bad}},
+	} {
+		m.Task, m.User, m.Harness, m.IsLocal = "r-rain-window", "demo", "omp", true
+		_, err := Submit(ts.URL, "tok", runstore.RunBundle{Meta: m, Eval: &runstore.EvalReport{Passed: true}})
+		errs := []error{err}
+		if m.Recipe != nil {
+			errs = append(errs, AttachRecipe(ts.URL, "tok", "r-rain-window/x", m.Recipe))
+		}
+		for _, err := range errs {
+			if err == nil || !strings.Contains(err.Error(), field+" holds") || strings.Contains(err.Error(), "secret") {
+				t.Errorf("%s: %v", field, err)
+			}
+		}
+	}
+	// Cleaning leaves "tree/sha256:…" of this public link, which the server refuses.
+	if _, err := Submit(ts.URL, "tok", runstore.RunBundle{Meta: runstore.RunMeta{Model: "https://huggingface.co/x/y/tree/sha256:4e5f06d72b5a"}, Eval: &runstore.EvalReport{Passed: true}}); err == nil || !strings.Contains(err.Error(), "model holds") {
+		t.Errorf("a link that cleaning breaks: %v", err)
+	}
+	if n := hits.Load(); n != 0 {
+		t.Errorf("%d requests were sent", n)
+	}
+}

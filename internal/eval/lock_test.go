@@ -2,9 +2,10 @@ package eval
 
 import (
 	"context"
-	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/automagik-si/realism-bench/v2/internal/hangtest"
 )
 
 func TestAcquireEvalLockSerializesParallelEval(t *testing.T) {
@@ -14,17 +15,27 @@ func TestAcquireEvalLockSerializesParallelEval(t *testing.T) {
 		t.Fatalf("first lock failed: %v", err)
 	}
 
-	var waited atomic.Bool
+	waiting := make(chan struct{}) // closed when the second caller has found the lock taken
 	acquired2 := make(chan func(), 1)
 	go func() {
 		rel, err := acquireEvalLock(context.Background(), dir, func(string) {
-			waited.Store(true)
+			close(waiting)
 		})
 		if err == nil {
 			acquired2 <- rel
 		}
 	}()
 
+	select {
+	case rel := <-acquired2:
+		rel()
+		release1()
+		t.Fatalf("second caller acquired lock while first still held it")
+	case <-waiting:
+	case <-hangtest.TimedOut():
+		release1()
+		hangtest.Fatalf(t, "expected second caller to invoke onProgress while waiting")
+	}
 	// Wait briefly to confirm second caller blocks while first holds the lock
 	select {
 	case rel := <-acquired2:
@@ -33,16 +44,12 @@ func TestAcquireEvalLockSerializesParallelEval(t *testing.T) {
 		t.Fatalf("second caller acquired lock while first still held it")
 	case <-time.After(150 * time.Millisecond):
 	}
-	if !waited.Load() {
-		release1()
-		t.Fatalf("expected second caller to invoke onProgress while waiting")
-	}
 
 	release1()
 	select {
 	case rel2 := <-acquired2:
 		rel2()
-	case <-time.After(2 * time.Second):
-		t.Fatalf("second caller did not acquire lock after release")
+	case <-hangtest.TimedOut():
+		hangtest.Fatalf(t, "second caller did not acquire lock after release")
 	}
 }

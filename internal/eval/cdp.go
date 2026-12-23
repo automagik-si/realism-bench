@@ -5,10 +5,9 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image/png"
-	"io"
-	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
@@ -17,6 +16,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/automagik-si/realism-bench/v2/internal/tasks"
@@ -74,6 +74,9 @@ type cdpClient struct {
 	mu      sync.Mutex
 	seq     int
 	pending map[int]chan cdpMsg
+	closed  chan struct{} // closed when the connection has ended
+
+	navigated atomic.Bool // Page.navigate was sent, so code of the submission may have run
 
 	eventMu          sync.Mutex
 	consoleErrors    []string
@@ -96,14 +99,19 @@ type cdpMsg struct {
 	} `json:"error,omitempty"`
 }
 
-func dialCDP(wsURL string) (*cdpClient, error) {
-	ws, err := websocket.Dial(wsURL, "", "http://127.0.0.1/")
+func dialCDP(ctx context.Context, wsURL string) (*cdpClient, error) {
+	cfg, err := websocket.NewConfig(wsURL, "http://127.0.0.1/")
+	if err != nil {
+		return nil, err
+	}
+	ws, err := cfg.DialContext(ctx)
 	if err != nil {
 		return nil, err
 	}
 	c := &cdpClient{
 		ws:      ws,
 		pending: make(map[int]chan cdpMsg),
+		closed:  make(chan struct{}),
 	}
 	go c.readLoop()
 	return c, nil
@@ -112,6 +120,7 @@ func dialCDP(wsURL string) (*cdpClient, error) {
 func (c *cdpClient) Close() { _ = c.ws.Close() }
 
 func (c *cdpClient) readLoop() {
+	defer close(c.closed)
 	for {
 		var raw string
 		if err := websocket.Message.Receive(c.ws, &raw); err != nil {
@@ -284,12 +293,27 @@ func (c *cdpClient) call(method string, params any) (json.RawMessage, error) {
 }
 
 func (c *cdpClient) callTimeout(method string, params any, timeout time.Duration) (json.RawMessage, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	raw, err := c.callContext(ctx, method, params)
+	if errors.Is(err, context.DeadlineExceeded) {
+		return nil, fmt.Errorf("cdp %s timeout (%v)", method, timeout)
+	}
+	return raw, err
+}
+
+func (c *cdpClient) callContext(ctx context.Context, method string, params any) (json.RawMessage, error) {
 	c.mu.Lock()
 	c.seq++
 	id := c.seq
 	ch := make(chan cdpMsg, 1)
 	c.pending[id] = ch
 	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		delete(c.pending, id)
+		c.mu.Unlock()
+	}()
 
 	payload := map[string]any{"id": id, "method": method}
 	if params != nil {
@@ -299,21 +323,42 @@ func (c *cdpClient) callTimeout(method string, params any, timeout time.Duration
 	if err != nil {
 		return nil, err
 	}
-	if err := websocket.Message.Send(c.ws, string(raw)); err != nil {
-		return nil, err
-	}
 	select {
-	case resp := <-ch:
-		if resp.Error != nil {
-			return nil, fmt.Errorf("cdp %s: %s", method, resp.Error.Message)
-		}
-		return resp.Result, nil
-	case <-time.After(timeout):
-		c.mu.Lock()
-		delete(c.pending, id)
-		c.mu.Unlock()
-		return nil, fmt.Errorf("cdp %s timeout (%v)", method, timeout)
+	case <-c.closed:
+		return nil, c.lost(method)
+	default:
 	}
+	if err := websocket.Message.Send(c.ws, string(raw)); err != nil {
+		return nil, fmt.Errorf("%w: %w", c.lost(method), err)
+	}
+	if method == "Page.navigate" {
+		c.navigated.Store(true)
+	}
+	var resp cdpMsg
+	select {
+	case resp = <-ch:
+	case <-ctx.Done():
+		return nil, fmt.Errorf("cdp %s: %w", method, ctx.Err())
+	case <-c.closed:
+		select {
+		case resp = <-ch: // the answer came just before the connection ended
+		default:
+			return nil, c.lost(method)
+		}
+	}
+	if resp.Error != nil {
+		return nil, fmt.Errorf("cdp %s: %s", method, resp.Error.Message)
+	}
+	return resp.Result, nil
+}
+
+// lost is the error of a call that has no connection to Chrome. Before the first navigation Chrome holds
+// nothing of the submission, so the loss is a failed start.
+func (c *cdpClient) lost(method string) error {
+	if !c.navigated.Load() {
+		return fmt.Errorf("%w: cdp %s: connection lost", errChromeStart, method)
+	}
+	return fmt.Errorf("cdp %s: connection lost", method)
 }
 
 func (c *cdpClient) evalJSONTimeout(expr string, out any, timeout time.Duration) error {
@@ -357,77 +402,16 @@ func (c *cdpClient) evalJSON(expr string, out any) error {
 }
 
 func inspectWithChrome(ctx context.Context, baseURL string, task tasks.Task, shotDir, videoPath string) (cdpResult, error) {
-	chromeBin, err := findChrome()
+	sess, err := startChrome(ctx, chromeStartTimeout, nil, metricsOverride(1440, 900))
 	if err != nil {
 		return cdpResult{}, err
 	}
-	dbgPort, err := pickPort()
-	if err != nil {
-		return cdpResult{}, err
-	}
-	userData, err := os.MkdirTemp("", "lmark-chrome-*")
-	if err != nil {
-		return cdpResult{}, err
-	}
-	defer os.RemoveAll(userData)
-
-	args := []string{
-		"--headless=new",
-		"--no-sandbox",
-		"--disable-dev-shm-usage",
-		"--disable-extensions",
-		"--no-first-run",
-		"--no-default-browser-check",
-		"--disable-background-networking",
-		"--mute-audio",
-		"--enable-unsafe-webgpu",
-		"--ignore-gpu-blocklist",
-		"--remote-allow-origins=*",
-		fmt.Sprintf("--remote-debugging-port=%d", dbgPort),
-		fmt.Sprintf("--user-data-dir=%s", userData),
-		"about:blank",
-	}
-	var chromeErr bytes.Buffer
-	cmd := exec.CommandContext(ctx, chromeBin, args...)
-	cmd.Stderr = &chromeErr
-	if err := cmd.Start(); err != nil {
-		return cdpResult{}, fmt.Errorf("start chrome: %w", err)
-	}
-	defer func() {
-		if cmd.Process != nil {
-			_ = cmd.Process.Kill()
-		}
-		_ = cmd.Wait()
-	}()
-
-	wsURL, err := waitDevToolsWS(dbgPort, 15*time.Second)
-	if err != nil {
-		detail := strings.TrimSpace(chromeErr.String())
-		if len(detail) > 400 {
-			detail = detail[len(detail)-400:]
-		}
-		if detail != "" {
-			return cdpResult{}, fmt.Errorf("%w (stderr: %s)", err, detail)
-		}
-		return cdpResult{}, err
-	}
-	cdp, err := dialCDP(wsURL)
-	if err != nil {
-		return cdpResult{}, err
-	}
-	defer cdp.Close()
-
-	_, _ = cdp.call("Page.enable", nil)
-	_, _ = cdp.call("Runtime.enable", nil)
-	_, _ = cdp.call("Network.enable", nil)
-	_, _ = cdp.call("Network.setCacheDisabled", map[string]any{"cacheDisabled": true})
+	defer sess.Close()
+	cdp := sess.cdp
 
 	res := cdpResult{ConsoleErrors: []string{}, PageErrors: []string{}}
 
-	// 1. Desktop 1440x900
-	_, _ = cdp.call("Emulation.setDeviceMetricsOverride", map[string]any{
-		"width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": false,
-	})
+	// 1. Desktop 1440x900, set when Chrome started
 	cdp.eventMu.Lock()
 	cdp.transferBytes = 0
 	cdp.countingXfer = true
@@ -687,34 +671,6 @@ func nonBlankPixelRatio(pngBytes []byte) float64 {
 		}
 	}
 	return 1.0 - float64(maxBucket)/float64(total)
-}
-
-func waitDevToolsWS(port int, timeout time.Duration) (string, error) {
-	deadline := time.Now().Add(timeout)
-	client := &http.Client{
-		Timeout:   1 * time.Second,
-		Transport: &http.Transport{Proxy: nil},
-	}
-	for time.Now().Before(deadline) {
-		resp, err := client.Get(fmt.Sprintf("http://127.0.0.1:%d/json/list", port))
-		if err == nil {
-			body, _ := io.ReadAll(resp.Body)
-			_ = resp.Body.Close()
-			var targets []struct {
-				Type string `json:"type"`
-				WS   string `json:"webSocketDebuggerUrl"`
-			}
-			if json.Unmarshal(body, &targets) == nil {
-				for _, t := range targets {
-					if t.Type == "page" && t.WS != "" {
-						return t.WS, nil
-					}
-				}
-			}
-		}
-		time.Sleep(120 * time.Millisecond)
-	}
-	return "", fmt.Errorf("chrome DevTools endpoint did not become ready on port %d", port)
 }
 
 func joinQuery(baseURL, q string) string {

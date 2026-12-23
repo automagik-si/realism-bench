@@ -9,7 +9,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
-	"time"
+
+	"github.com/automagik-si/realism-bench/v2/internal/hangtest"
 )
 
 func TestBuiltinTasksFallback(t *testing.T) {
@@ -588,8 +589,8 @@ func TestFix59RootGitFileValidationAndStarterExclusion(t *testing.T) {
 				if got {
 					t.Fatal("FIFO .git must return false")
 				}
-			case <-time.After(3 * time.Second):
-				t.Fatal("IsRootGitMetadataFileInRoot blocked on FIFO .git")
+			case <-hangtest.TimedOut():
+				hangtest.Fatalf(t, "IsRootGitMetadataFileInRoot blocked on FIFO .git")
 			}
 		}
 	})

@@ -16,7 +16,7 @@ var (
 		`\.(.+?)(?:-v1)?(?::0)?(?::\d+k)?)$`)
 	weightsFormat = regexp.MustCompile(`(-\d{5}-of-\d{5})?[.-](gguf|safetensors)$`)
 	// weightsPrecision is the precision of the same weights, as an Ollama tag or in a file name.
-	weightsPrecision = regexp.MustCompile(`[:.-](ud-)?(i?q\d(_[a-z0-9]{1,2})*|b?f(16|32)|(fp|int|nvfp|mxfp)\d+)$`)
+	weightsPrecision = regexp.MustCompile(`[:.-](ud-)?(i?q\d(_(xxs|[a-z0-9]{1,2}))*|b?f(16|32)|(fp|int|nvfp|mxfp)\d+)$`)
 	// nameEndings are endings that do not make another model. "-tiered" is agy's marker for a price
 	// that depends on the prompt size; ":free" to ":online" choose a route of OpenRouter.
 	nameEndings = append([]string{"[1m]", "-latest", "-tiered", "-fast", ":latest", ":free", ":nitro", ":floor", ":online"}, ModelEffortSuffixes...)
@@ -38,7 +38,7 @@ func withoutEndings(name string) string {
 // date, effort or file format. For weights with a precision it also returns the name without it.
 func comparableModel(name string) (key, weights string) {
 	name = strings.ReplaceAll(strings.ToLower(strings.TrimSpace(name)), `\`, "/")
-	name = modelRevision.ReplaceAllString(name, "")
+	name = strings.TrimRight(modelRevision.ReplaceAllString(name, ""), "/")
 	name = name[strings.LastIndex(name, "/")+1:]
 	key = withoutEndings(name)
 	file := weightsFormat.MatchString(name)
@@ -55,7 +55,7 @@ func comparableModel(name string) (key, weights string) {
 // runs, its only alias or its own model. An upload carries this name and no other alias.
 func (m RunMeta) Route() string {
 	switch {
-	case strings.TrimSpace(m.ProducingRoute) != "":
+	case CanonicalModel(m.ProducingRoute, nil, false) != "default": // an empty one is "default", too
 		return m.ProducingRoute
 	case len(m.ModelAliases) == 1:
 		return m.ModelAliases[0]

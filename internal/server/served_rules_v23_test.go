@@ -1,7 +1,10 @@
 package server_test
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
+	"log"
 	"maps"
 	"math/rand"
 	"net/http"
@@ -12,8 +15,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/automagik-si/realism-bench/v2/internal/client"
+	"github.com/automagik-si/realism-bench/v2/internal/runner"
 	"github.com/automagik-si/realism-bench/v2/internal/runstore"
 	"github.com/automagik-si/realism-bench/v2/internal/server"
+	"github.com/automagik-si/realism-bench/v2/internal/tasks"
 )
 
 // namePart is a piece of a served name. The generator knows what each piece means, so the test does
@@ -243,6 +249,14 @@ func ownForms(vendor, model string) []string {
 	return forms
 }
 
+// unusualModels are models whose own name has a form of Bedrock, Ollama or OpenRouter, with the vendor.
+var unusualModels = map[string]string{
+	"openai.gpt-oss-120b-1:0": "openai", "us.deepseek.r1-v1:0": "", "qwen.qwen3-coder-480b-a35b-v1:0": "", "us.meta.llama4-maverick-17b-instruct-v1:0": "",
+	"mistral.mistral-large-2407-v1:0": "", "us.amazon.nova-pro-v1:0": "", "us.anthropic.claude-opus-5-5-v1:0": "anthropic",
+	"ollama/qwen4:fp16": "", "ollama/qwen4:iq4_xs": "", "ollama/qwen4:bf16": "", "ollama/qwen4:fp8": "", "ollama/qwen4:nvfp4": "", "ollama/qwen4:mxfp4": "",
+	"ollama/llama3:instruct": "", "ollama/qwen3:thinking": "", "ollama/qwen4:235b": "", "deepseek/deepseek-v4:nitro": "", "deepseek/deepseek-v4:floor": "", "deepseek/deepseek-v4:online": "",
+}
+
 // (f) However the log writes the run's own model, the run is not mixed, no judge of another vendor
 // is out, and only the public name shows. That holds for a stored run and after an upload.
 func TestOwnNameStaysOwn(t *testing.T) {
@@ -271,12 +285,7 @@ func TestOwnNameStaysOwn(t *testing.T) {
 		}
 	}
 	// A run whose model has the unusual name itself.
-	for model, vendor := range map[string]string{
-		"openai.gpt-oss-120b-1:0": "openai", "us.deepseek.r1-v1:0": "", "qwen.qwen3-coder-480b-a35b-v1:0": "", "us.meta.llama4-maverick-17b-instruct-v1:0": "",
-		"mistral.mistral-large-2407-v1:0": "", "us.amazon.nova-pro-v1:0": "", "us.anthropic.claude-opus-5-5-v1:0": "anthropic",
-		"ollama/qwen4:fp16": "", "ollama/qwen4:iq4_xs": "", "ollama/qwen4:bf16": "", "ollama/qwen4:fp8": "", "ollama/qwen4:nvfp4": "", "ollama/qwen4:mxfp4": "",
-		"ollama/llama3:instruct": "", "ollama/qwen3:thinking": "", "ollama/qwen4:235b": "", "deepseek/deepseek-v4:nitro": "", "deepseek/deepseek-v4:floor": "", "deepseek/deepseek-v4:online": "",
-	} {
+	for model, vendor := range unusualModels {
 		for _, name := range []string{model, model[strings.LastIndex(model, "/")+1:], model + "[1m]"} {
 			for _, local := range []bool{false, true} {
 				m := runstore.RunMeta{Model: model, IsLocal: local, Usage: &runstore.UsageInfo{ModelsServed: map[string]int64{name: 9}}}
@@ -357,5 +366,111 @@ func TestUploadKeepsTheScore(t *testing.T) {
 	}
 	if len(scores) < 4 {
 		t.Errorf("the names must lead to different judges and scores: %v", scores)
+	}
+}
+
+// Every generated name that something marks as private is refused in all four fields. The client
+// sends nothing that the server refuses, and what gets through shows no secret.
+func TestPrivateNamesNeverGetThrough(t *testing.T) {
+	dst, ts := judgeTestServer(t)
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	defer log.SetOutput(os.Stderr)
+	refused, sent := 0, 0
+	for p, place := range namePlaces {
+		for i, provider := range nameProviders {
+			for j, model := range []string{"qwen4-35b-a3b", "claude-opus-5-6", "swarm", "gpt-oss:20b"} {
+				for k, ending := range nameEndings {
+					name := place + provider.text + model + ending
+					marked := showsSecret([]byte(place + ending))
+					for field := range 4 {
+						m := runstore.RunMeta{Task: "r-wet-lot", User: "demo", Harness: "omp", SuiteVersion: "2.0", Model: "qwen4", IsLocal: (i+j+k)%2 == 0, Recipe: &runstore.RecipeInfo{ID: "x"}}
+						*[]*string{&m.Model, &m.ProducingRoute, &m.Recipe.Model, &m.Recipe.WeightsRepo}[field] = name
+						err := m.CheckNames()
+						if marked && err == nil || place+ending == "" && err != nil || err != nil && showsSecret([]byte(err.Error())) {
+							t.Fatalf("%q, field %d: %v", name, field, err)
+						}
+						if err != nil {
+							refused++
+						}
+						if (p+i+j+k+field)%23 != 0 { // some of them through the real client
+							continue
+						}
+						_, subErr := client.Submit(ts.URL, "", runstore.RunBundle{Meta: m, Eval: &runstore.EvalReport{Passed: true}})
+						if (subErr != nil) != (err != nil) || subErr != nil && (strings.Contains(subErr.Error(), "HTTP") || showsSecret([]byte(subErr.Error()))) {
+							t.Fatalf("%q, field %d: the client says %v, the rule %v", name, field, subErr, err)
+						}
+						if err == nil {
+							sent++
+						}
+					}
+				}
+			}
+		}
+	}
+	if refused < 1000 || sent < 100 {
+		t.Errorf("%d names refused and %d sent, so this proves little", refused, sent)
+	}
+	if showsSecret(logged.Bytes()) {
+		t.Error("the log shows a secret")
+	}
+	_ = filepath.WalkDir(dst.Root, func(path string, d os.DirEntry, _ error) error {
+		if raw, _ := os.ReadFile(path); showsSecret(raw) || strings.Contains(path, "alice-secret") {
+			t.Errorf("the store shows a secret in %s", d.Name())
+		}
+		return nil
+	})
+}
+
+// No common form of a model name is refused, or an honest run could not be published.
+func TestHonestNamesAreAccepted(t *testing.T) {
+	names := append(slices.Collect(maps.Keys(unusualModels)), "https://huggingface.co/org/model.gguf/resolve/main/file.gguf", "bedrock/arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-opus-5-6-v1:0",
+		"Qwen/Qwen4-35B@fp8", "Qwen/Qwen4-35B@Q4_K_M", "Qwen/Qwen4-35B@main", "@cf/meta/llama-4-8b", "accounts/fireworks/models/qwen4", "https://github.com/ggml-org/llama.cpp")
+	for vendor, models := range publishedModels {
+		for _, model := range models {
+			names = append(names, ownForms(vendor, model)...)
+		}
+	}
+	_, ts := judgeTestServer(t)
+	for i, name := range names {
+		if showsSecret([]byte(name)) {
+			continue
+		}
+		for _, local := range []bool{false, true} {
+			m := runstore.RunMeta{Task: "r-wet-lot", User: "demo", Harness: "omp", SuiteVersion: "2.0", IsLocal: local,
+				Model: name, ProducingRoute: name, Recipe: &runstore.RecipeInfo{ID: "x", Model: name, WeightsRepo: name}}
+			if err := client.CheckNames(m); err != nil {
+				t.Errorf("%s, local %v: %v", name, local, err)
+			}
+			if i%10 == 0 || i < len(unusualModels)+8 { // some of them all the way
+				if _, err := client.Submit(ts.URL, "", runstore.RunBundle{Meta: m, Eval: &runstore.EvalReport{Passed: true}}); err != nil {
+					t.Errorf("%s, local %v: %v", name, local, err)
+				}
+			}
+		}
+	}
+}
+
+// The runner shortens "/home/alice-secret/qwen4" to "alice-secret/qwen4", which reads as a public
+// name. The client must still refuse the run, with and without a recipe.
+func TestRunOfAModelPathIsNotUploaded(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	_, ts := judgeTestServer(t)
+	src, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, recipe := range []*runstore.RecipeInfo{nil, {ID: "x", Model: "Qwen/Qwen4-35B-A3B"}} {
+		b, err := runner.Execute(context.Background(), src, runner.RunRequest{
+			Task: tasks.Task{ID: "r-wet-lot", Prompt: "build a scene", SuiteVersion: "2.0"}, User: "demo", Harness: "custom", Model: "/home/alice-secret/qwen4", Recipe: recipe,
+			CustomCmd: `echo '<canvas></canvas>' > index.html`, DisableHUD: true, SkipPower: true, SkipMetrics: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.Eval = &runstore.EvalReport{Passed: true}
+		if _, err := client.Submit(ts.URL, "", b); err == nil || !strings.Contains(err.Error(), "producing_route holds a file path") || showsSecret([]byte(err.Error())) || strings.Contains(err.Error(), b.Dir) {
+			t.Errorf("recipe %v: %v", recipe != nil, err)
+		}
 	}
 }
