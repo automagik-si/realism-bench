@@ -50,6 +50,7 @@ func TestRequestCostPerModelAndTier(t *testing.T) {
 		{"gemini-4-neon", 21.15, 0, 0},
 		{"gemini-4-hydrogen", 10.575, 0, 0},
 		{"gemini-helium", 10.575, 0, 0},
+		{"alex-swarm", 0.2347, 0, 0},
 	}
 	tested := map[string]bool{}
 	for _, r := range rows {
@@ -95,6 +96,8 @@ func TestModelNamesMatchExactly(t *testing.T) {
 		"gpt-6.3-astra-ultra":      "gpt-6.3-astra",
 		"gpt-6.3-astra-off":        "gpt-6.3-astra",
 		"gpt-6.3-astra-auto":       "gpt-6.3-astra",
+		"alex-swarm":               "alex-swarm",
+		"alex-swarm-high":          "alex-swarm",
 	} {
 		if got, ok := findModelPrice(name); !ok || got != modelPrices[want] {
 			t.Errorf("%q = %+v, %v, want the price of %s", name, got, ok, want)
@@ -108,6 +111,7 @@ func TestModelNamesMatchExactly(t *testing.T) {
 		"gpt-6.3-astra-fast", // Fast mode has its own prices
 		"local/claude-opus-5-6", "Ollama/gpt-6.3-astra", "vllm/google/gemini-4-neon", "mlx/gpt-6-luna-high",
 		"lmstudio/claude-haiku-5-5", "somehost/local/claude-opus-5-6",
+		"local/alex-swarm", "somehost/local/alex-swarm", "alex", "alex-eco", "alex-fast", "alex-free",
 	} {
 		if p, ok := findModelPrice(name); ok {
 			t.Errorf("%q has the price %+v, want none", name, p)
@@ -283,6 +287,27 @@ func TestTotalOnlyHarness(t *testing.T) {
 				t.Errorf("warning = %q, want %q", warning, tc.warns)
 			}
 		})
+	}
+}
+
+func TestAlexSwarmCost(t *testing.T) {
+	home, wd := usageHome(t)
+	t.Setenv("ALEX_HOME", "")
+	t.Setenv("ALEX_SESSIONS_DIR", "")
+	dir := filepath.Join(home, ".alex", "sessions", "--"+strings.ReplaceAll(strings.TrimPrefix(wd, "/"), "/", "-"))
+	msg := `{"type":"message","message":{"usage":{"input":1000000,"cacheRead":10000000,"output":1000000,"reasoningTokens":900000}}}`
+	writeLog(t, filepath.Join(dir, "s.jsonl"), msg)
+	writeLog(t, filepath.Join(dir, "s", "worker.jsonl"), msg)
+
+	// Twice 0.0188 fresh + 0.019 cached + 0.1952 output; the reasoning is part of the output.
+	u := collectForTest("alex", wd, "alex-swarm", false, 0)
+	wantUsage(t, u, 2e6, 20e6, 2e6)
+	wantCost(t, u, 0.466)
+	if u.CostSource != "pricing_table" || u.CostCoverage != "" {
+		t.Errorf("cost source and coverage = %q %q, want pricing_table and none", u.CostSource, u.CostCoverage)
+	}
+	if u := collectForTest("alex", wd, "local/alex-swarm", true, 0); u == nil || u.CostUSD != 0.002 || u.CostSource != "electricity" {
+		t.Errorf("local route = %+v, want the electricity only", u)
 	}
 }
 
