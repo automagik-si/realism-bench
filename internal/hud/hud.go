@@ -8,12 +8,12 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
-	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
 
+	"github.com/automagik-si/realism-bench/v2/internal/scenefile"
 	"github.com/creack/pty"
 	"github.com/muesli/cancelreader"
 	"golang.org/x/term"
@@ -276,31 +276,7 @@ var sourceExts = map[string]bool{
 }
 
 func quickWorkspaceStats(root string) (files int, loc int) {
-	_ = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
-		if err != nil {
-			return nil
-		}
-		if d.IsDir() {
-			name := d.Name()
-			if name == ".git" || name == "node_modules" || name == "dist" || name == "build" || name == "fixtures" {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if !sourceExts[strings.ToLower(filepath.Ext(d.Name()))] {
-			return nil
-		}
-		files++
-		if raw, err := os.ReadFile(path); err == nil {
-			for _, b := range raw {
-				if b == '\n' {
-					loc++
-				}
-			}
-		}
-		return nil
-	})
-	return files, loc
+	return scenefile.CountLines(root, sourceExts, ".git", "node_modules", "dist", "build", "fixtures")
 }
 
 func quickGPUStat() string {

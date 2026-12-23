@@ -247,6 +247,10 @@ The move takes whole entries of the folder and follows no symlink. First the old
 
 **What this cannot do.** A machine that was busy only for a moment is fast again when it is measured, so that run fails as before. The build and the server of a submission run as ordinary programs of the operator, so one that hides a process on purpose could still slow the machine down. `realism-bench check` does not make this measurement.
 
+**What the evaluator reads from a scene has limits:** 64 MB for a file, and 256 MB and 20,000 files for the whole scene, without `node_modules`. No scene so far had more than 5 MB of scripts or 170 files. A device, a pipe or a socket is never read. All of these are violations with their own text, and they do not hold up the evaluator. Links to normal files work as before. Of the output of the build, the tests and the server, only the end is kept.
+
+**Open point:** the build and the server of a scene can still use any amount of memory themselves. Only a limit on these processes would stop that, for example a systemd scope on Linux. That is not decided yet.
+
 ## 7. What really ran
 
 The runner fills two optional fields in `meta.json`:

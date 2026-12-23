@@ -1,7 +1,6 @@
 package eval
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -35,22 +34,30 @@ type chromeSession struct {
 	kill func() error // nil once Chrome's process ID may belong to somebody else
 }
 
-// lockedBuffer can be read while Chrome still writes to it.
+// maxOutput is how much of the output of a program is kept at least.
+const maxOutput = 8 << 20
+
+// lockedBuffer can be read while a program still writes to it. It keeps the end, because the program of a scene
+// can write without one.
 type lockedBuffer struct {
 	mu  sync.Mutex
-	buf bytes.Buffer
+	buf []byte
 }
 
 func (b *lockedBuffer) Write(p []byte) (int, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.buf.Write(p)
+	b.buf = append(b.buf, p...)
+	if over := len(b.buf) - maxOutput; over > maxOutput {
+		b.buf = b.buf[:copy(b.buf, b.buf[over:])]
+	}
+	return len(p), nil
 }
 
 func (b *lockedBuffer) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.buf.String()
+	return string(b.buf)
 }
 
 // cdpCall is a DevTools call that prepares Chrome before it loads the submission.
