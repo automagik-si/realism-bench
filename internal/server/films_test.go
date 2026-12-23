@@ -64,6 +64,14 @@ func filmRun(t *testing.T, st *runstore.Store, model string) runstore.RunBundle 
 	return b
 }
 
+// tiledRun is a filmRun that has all of runstore.FilmFiles.
+func tiledRun(t *testing.T, st *runstore.Store, model string) runstore.RunBundle {
+	t.Helper()
+	b := filmRun(t, st, model)
+	writeFile(t, filepath.Join(b.Dir, filepath.FromSlash(runstore.TileFilmFile)), "tile of "+model)
+	return b
+}
+
 func sha(s string) string {
 	sum := sha256.Sum256([]byte(s))
 	return hex.EncodeToString(sum[:])
@@ -135,8 +143,8 @@ func wantLocal(t *testing.T, what string, got reply, body string) {
 
 func TestFilmsRedirectOnlyListedFilms(t *testing.T) {
 	st := openStore(t)
-	listed, unlisted := filmRun(t, st, "model-a"), filmRun(t, st, "model-b")
-	listFilms(t, st, listed, "showcase.mp4", "web/showcase.mp4")
+	listed, unlisted := tiledRun(t, st, "model-a"), tiledRun(t, st, "model-b")
+	listFilms(t, st, listed, runstore.FilmFiles...)
 	on, off := filmsServer(t, st, filmsHost), filmsServer(t, st, "")
 
 	for _, asset := range runstore.FilmFiles {
@@ -288,7 +296,7 @@ func TestFilmsBadListServesLocalFiles(t *testing.T) {
 
 func TestFilmsOfHiddenRunsAreNeverRedirected(t *testing.T) {
 	st := openStore(t)
-	b := filmRun(t, st, "model-a")
+	b := tiledRun(t, st, "model-a")
 	listFilms(t, st, b, runstore.FilmFiles...)
 	ts := filmsServer(t, st, filmsHost)
 	media := ts.URL + "/media/" + b.Meta.ID + "/"
@@ -328,7 +336,7 @@ func TestBlindClipsNeverLeadToTheFilmsStore(t *testing.T) {
 	st := openStore(t)
 	var films []string
 	for _, model := range []string{"model-a", "model-b"} {
-		b := filmRun(t, st, model)
+		b := tiledRun(t, st, model)
 		listFilms(t, st, b, runstore.FilmFiles...)
 		films = append(films, readFile(t, filepath.Join(b.Dir, "showcase.mp4")))
 	}
@@ -455,8 +463,8 @@ func syncFilms(st *runstore.Store, remote string, apply bool) (string, error) {
 
 func TestFilmSync(t *testing.T) {
 	st := openStore(t)
-	a := filmRun(t, st, "model-a")
-	hidden := filmRun(t, st, "model-hidden")
+	a := tiledRun(t, st, "model-a")
+	hidden := tiledRun(t, st, "model-hidden")
 	ev := *hidden.Eval
 	ev.Passed = false
 	if err := st.SaveEval(hidden.Dir, ev); err != nil {
@@ -466,7 +474,7 @@ func TestFilmSync(t *testing.T) {
 	ts := filmsServer(t, st, filmsHost)
 
 	out, err := syncFilms(st, "", false)
-	if err != nil || !strings.Contains(out, "2 to copy") || !strings.Contains(out, "dry run") {
+	if err != nil || !strings.Contains(out, "3 to copy") || !strings.Contains(out, "dry run") {
 		t.Fatalf("dry run: %v\n%s", err, out)
 	}
 	if _, err := os.Stat(st.FilmListPath()); !os.IsNotExist(err) {
@@ -480,8 +488,8 @@ func TestFilmSync(t *testing.T) {
 		t.Fatalf("sync: %v\n%s", err, out)
 	}
 	objects, _ := filepath.Glob(filepath.Join(remote, "*", "*"))
-	if len(objects) != 2 {
-		t.Fatalf("stored %v, want the two films of the public run and no segment", objects)
+	if len(objects) != 3 {
+		t.Fatalf("stored %v, want the three films of the public run and no segment", objects)
 	}
 	for _, asset := range runstore.FilmFiles {
 		film := readFile(t, filepath.Join(a.Dir, asset))
@@ -497,7 +505,7 @@ func TestFilmSync(t *testing.T) {
 	if err := os.Remove(calls); err != nil {
 		t.Fatal(err)
 	}
-	if out, err := syncFilms(st, remote, true); err != nil || !strings.Contains(out, "2 films are stored, 0 to copy") || strings.Contains(readFile(t, calls), "copyto") {
+	if out, err := syncFilms(st, remote, true); err != nil || !strings.Contains(out, "3 films are stored, 0 to copy") || strings.Contains(readFile(t, calls), "copyto") {
 		t.Errorf("second sync: %v\n%s", err, out)
 	}
 	ev = *a.Eval
@@ -506,7 +514,7 @@ func TestFilmSync(t *testing.T) {
 		t.Fatal(err)
 	}
 	out, err = syncFilms(st, remote, true)
-	if films, _ := st.LoadFilmList(); err != nil || len(films) != 0 || strings.Count(out, "not used by any public film") != 2 {
+	if films, _ := st.LoadFilmList(); err != nil || len(films) != 0 || strings.Count(out, "not used by any public film") != 3 {
 		t.Errorf("withdrawn run: %v, %d films listed\n%s", err, len(films), out)
 	}
 }

@@ -57,6 +57,31 @@ func webCopy() smallCopy {
 	}
 }
 
+func tileFilm() smallCopy {
+	return smallCopy{
+		what: "tile film", dir: webCopyDir, name: path.Base(runstore.TileFilmFile), source: "showcase.mp4",
+		limit:     func(int64) int64 { return runstore.TileFilmMaxBytes },
+		limitText: fmt.Sprintf("a tile film must have at most %d bytes", runstore.TileFilmMaxBytes),
+	}
+}
+
+// tileFilmURL is the address of the run's tile film, or "" if it has none. The home page needs to
+// know before it asks: browsers would remember a 404 for hours.
+func (s *Server) tileFilmURL(b runstore.RunBundle, pubRunID string) string {
+	if pubRunID == "" {
+		return ""
+	}
+	f, _, st, err := s.openRunMedia(b, runstore.TileFilmFile)
+	if err != nil {
+		return ""
+	}
+	_ = f.Close()
+	if st.Size() == 0 {
+		return ""
+	}
+	return "/media/" + escapePath(pubRunID+"/"+runstore.TileFilmFile)
+}
+
 // lightClip describes the light clip of segments/<name> of a run of this scene. Its size is fixed,
 // also when that is more than the segment has: the size of a blind clip must not name its run.
 func lightClip(task, name string) (smallCopy, bool) {

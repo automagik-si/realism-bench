@@ -56,3 +56,27 @@ func TestUploadIsCareful(t *testing.T) {
 		t.Fatalf("sent %q, want once %q", posts, want)
 	}
 }
+
+// A tile film goes to its own place, and its source is the web copy.
+func TestUploadOfATileFilm(t *testing.T) {
+	var asked []string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked = append(asked, r.Method+" "+r.URL.String())
+		if r.Method == http.MethodHead {
+			w.Header().Set("Content-Length", "9")
+		}
+	}))
+	defer ts.Close()
+	out := t.TempDir()
+	c := clip{Run: "r-wet-lot/1", Segment: tileName, SegmentBytes: 9, ClipBytes: 4}
+	if err := os.WriteFile(c.file(out), []byte("film"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := uploadOne(ts.URL, "tok", out, c); err != nil {
+		t.Fatal(err)
+	}
+	want := "HEAD /media/r-wet-lot/1/web/showcase.mp4, POST /api/v1/submissions/r-wet-lot/1/file?kind=tile"
+	if got := strings.Join(asked, ", "); got != want {
+		t.Fatalf("asked %q, want %q", got, want)
+	}
+}

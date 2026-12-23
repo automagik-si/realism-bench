@@ -1250,6 +1250,7 @@ type SceneScore struct {
 	ScreenshotURL        string `json:"screenshot_url,omitempty"`
 	FailureReason        string `json:"failure_reason,omitempty"`
 	Film                 bool   `json:"film,omitempty"` // v2.3 only: see hasFilm
+	TileFilmURL          string `json:"tile_film_url,omitempty"`
 
 	Corrections []CorrectionNote `json:"corrections,omitempty"` // v2.3 only
 }
@@ -1347,6 +1348,7 @@ type sceneScoreV22 struct {
 	ScreenshotURL        string   `json:"screenshot_url,omitempty"`
 	FailureReason        string   `json:"failure_reason,omitempty"`
 	Film                 bool     `json:"film,omitempty"` // v2.3 only
+	TileFilmURL          string   `json:"tile_film_url,omitempty"`
 
 	Corrections []CorrectionNote `json:"corrections,omitempty"` // v2.3 only
 }
@@ -1476,6 +1478,7 @@ func (s SceneScore) MarshalJSON() ([]byte, error) {
 		MixedModels:          s.MixedModels,
 		Corrections:          s.Corrections,
 		Film:                 s.Film,
+		TileFilmURL:          s.TileFilmURL,
 		Runs:                 s.Runs,
 		RunID:                s.RunID,
 		ScreenshotURL:        s.ScreenshotURL,
@@ -3578,7 +3581,10 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 						ss.RunID = runstore.PublicRunID(sa.bestRun.Meta)
 						selectedRunIDs = append(selectedRunIDs, ss.RunID)
 						ss.ScreenshotURL = s.pickRunScreenshotURL(*sa.bestRun, ss.RunID)
-						ss.Film = scoring == scoringVersionV23 && s.hasFilm(sa.bestRun)
+						if scoring == scoringVersionV23 { // the answers of older versions stay as they were published
+							ss.TileFilmURL = s.tileFilmURL(*sa.bestRun, ss.RunID)
+							ss.Film = s.hasFilm(sa.bestRun)
+						}
 					}
 					ss.Evaluated = sa.bestRun.Eval != nil
 					if !ss.Evaluated {
@@ -6441,7 +6447,7 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 	runID := strings.TrimSuffix(rest, "/file")
 	kind := strings.TrimSpace(r.URL.Query().Get("kind"))
 	dir, err := s.opts.Store.RunDir(runID)
-	if err != nil && (kind == "web" || kind == "light") {
+	if err != nil && (kind == "web" || kind == "tile" || kind == "light") {
 		// A backfill only knows the public run IDs that the API lists.
 		if b, lerr := s.loadRun(runID); lerr == nil {
 			dir, err = b.Dir, nil
@@ -6459,6 +6465,9 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 	switch kind {
 	case "web":
 		s.saveSmallCopy(w, r, dir, webCopy())
+		return
+	case "tile":
+		s.saveSmallCopy(w, r, dir, tileFilm())
 		return
 	case "light":
 		clip, ok := lightClip(filepath.Base(filepath.Dir(dir)), rawName)
@@ -6481,7 +6490,7 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 		}
 		target = filepath.Join(dir, kind, name)
 	default:
-		writeErr(w, http.StatusBadRequest, "kind must be video, web, light, screenshots, offrail, or segments")
+		writeErr(w, http.StatusBadRequest, "kind must be video, web, tile, light, screenshots, offrail, or segments")
 		return
 	}
 
@@ -6510,20 +6519,19 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 
 	// Any write to a film makes its small copy stale. The copy goes once the request is known to be
 	// good, and again after the write, for a copy that was uploaded in between.
-	var stale *smallCopy
+	var stale []smallCopy
 	switch kind {
 	case "video":
-		c := webCopy()
-		stale = &c
+		stale = []smallCopy{webCopy(), tileFilm()}
 	case "segments":
-		stale = &smallCopy{dir: runstore.LightDir, name: name}
+		stale = []smallCopy{{dir: runstore.LightDir, name: name}}
 	}
-	if stale != nil {
-		if err := s.removeSmallCopy(dir, *stale); err != nil {
+	for _, c := range stale {
+		if err := s.removeSmallCopy(dir, c); err != nil {
 			writeErr(w, http.StatusInternalServerError, "failed to remove the old small copy")
 			return
 		}
-		defer func() { _ = s.removeSmallCopy(dir, *stale) }()
+		defer func() { _ = s.removeSmallCopy(dir, c) }()
 	}
 
 	if src != nil {
@@ -6695,7 +6703,7 @@ func hasEncodedMediaSeparator(escaped string) bool {
 
 // isAllowedPublicMediaAsset reports whether assetRel, relative to a run directory, names a
 // public media asset: a top-level video (showcase.mp4), a screenshots/ or offrail/ image, a
-// segments/ video or the web copy. Everything else, including the stored run records and the light
+// segments/ video, the web copy or the tile film. Everything else, including the stored run records and the light
 // clips of the rating pages, is refused.
 func isAllowedPublicMediaAsset(assetRel string) bool {
 	if assetRel == "" || strings.Contains(assetRel, "\\") || strings.Contains(assetRel, "..") {
@@ -6716,7 +6724,7 @@ func isAllowedPublicMediaAsset(assetRel string) bool {
 		}
 		return false
 	}
-	if assetRel == runstore.WebCopyFile {
+	if assetRel == runstore.WebCopyFile || assetRel == runstore.TileFilmFile {
 		return true
 	}
 	switch len(segs) {
@@ -6736,7 +6744,7 @@ func isAllowedPublicMediaAsset(assetRel string) bool {
 // isAllowedVideoAsset reports whether assetRel, relative to a run or real-take directory,
 // names an allowlisted video file: a top-level .mp4/.webm (e.g. showcase.mp4 or take.mp4) or a
 // segments/<name>.mp4/.webm. Paths with "..", backslashes, leading/trailing slashes, empty
-// segments, or dot-prefixed segments are refused. So are the web copy and the light clips: a report
+// segments, or dot-prefixed segments are refused. So are the web copy, the tile film and the light clips: a report
 // must not name those as its films.
 func isAllowedVideoAsset(assetRel string) bool {
 	if !isAllowedPublicMediaAsset(assetRel) {

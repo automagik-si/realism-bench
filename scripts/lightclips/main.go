@@ -1,7 +1,8 @@
-// Command lightclips makes the light clips of runs that are already published, and uploads them.
-// New runs get theirs from `realism-bench submit`. It uses the same encoder.
+// Command lightclips makes the light clips of runs that are already published, and uploads them. With
+// -tiles it does the same for the tile films of the home page, which it makes from the web copies.
+// New runs get theirs from `realism-bench submit`. It uses the same encoders.
 //
-//	nice -n 19 go run ./scripts/lightclips make   -server https://… -out DIR [-runs DIR] [-jobs 2]
+//	nice -n 19 go run ./scripts/lightclips make   -server https://… -out DIR [-tiles] [-runs DIR] [-jobs 2]
 //	           go run ./scripts/lightclips upload -server https://… -out DIR [-only N] [-send] [-public]
 //
 // make only reads the public site. A segment that is also below -runs (a local runs folder) is not
@@ -36,7 +37,11 @@ const edge = 256 << 10
 
 var web = &http.Client{Timeout: 15 * time.Minute}
 
-// clip is what make knows about one segment. It is stored next to the clip once the clip is good.
+// tileName stands for the segment of a tile film.
+const tileName = "tile.mp4"
+
+// clip is what make knows about one segment, or about one tile film: its Segment is then tileName, and
+// its SegmentBytes are those of the web copy. It is stored next to the clip once the clip is good.
 type clip struct {
 	Run          string `json:"run"`
 	Segment      string `json:"segment"` // seg_0.mp4
@@ -57,6 +62,7 @@ func main() {
 	fs := flag.NewFlagSet(os.Args[1], flag.ExitOnError)
 	server := fs.String("server", "", "address of the site")
 	out := fs.String("out", "", "folder of the light clips")
+	tiles := fs.Bool("tiles", false, "make: tile films, not light clips")
 	runs := fs.String("runs", "", "make: a local runs folder, to download less")
 	jobs := fs.Int("jobs", 1, "make: clips at a time, at most 2")
 	only := fs.Int("only", 0, "stop after this many clips")
@@ -70,7 +76,7 @@ func main() {
 	var err error
 	switch os.Args[1] {
 	case "make":
-		err = makeAll(base, *out, *runs, min(max(*jobs, 1), 2), *only)
+		err = makeAll(base, *out, *runs, *tiles, min(max(*jobs, 1), 2), *only)
 	case "upload":
 		err = uploadAll(base, *out, *only, *send, *public)
 	default:
@@ -107,6 +113,9 @@ func get(u, bytesRange string) (*http.Response, error) {
 }
 
 func segmentURL(base string, c clip) string {
+	if c.Segment == tileName {
+		return base + "/media/" + c.Run + "/" + runstore.WebCopyFile
+	}
 	return base + "/media/" + c.Run + "/segments/" + url.PathEscape(c.Segment)
 }
 
@@ -122,7 +131,7 @@ func segmentSize(base string, c clip) (int64, error) {
 	return resp.ContentLength, nil
 }
 
-func published(base string) ([]clip, error) {
+func published(base string, tiles bool) ([]clip, error) {
 	resp, err := get(base+"/api/v1/runs", "")
 	if err != nil {
 		return nil, err
@@ -139,6 +148,12 @@ func published(base string) ([]clip, error) {
 		if b.Eval == nil {
 			continue
 		}
+		if tiles {
+			if b.Eval.VideoFile != "" {
+				all = append(all, clip{Run: b.Meta.ID, Segment: tileName})
+			}
+			continue
+		}
 		for _, rel := range b.Eval.SegmentVideos {
 			all = append(all, clip{Run: b.Meta.ID, Segment: path.Base(rel)})
 		}
@@ -147,11 +162,11 @@ func published(base string) ([]clip, error) {
 	return all, nil
 }
 
-func makeAll(base, out, runs string, jobs, only int) error {
+func makeAll(base, out, runs string, tiles bool, jobs, only int) error {
 	if err := os.MkdirAll(out, 0o755); err != nil {
 		return err
 	}
-	all, err := published(base)
+	all, err := published(base, tiles)
 	if err != nil {
 		return err
 	}
@@ -202,7 +217,7 @@ func makeAll(base, out, runs string, jobs, only int) error {
 	for _, c := range clips {
 		from, to = from+c.SegmentBytes, to+c.ClipBytes
 	}
-	fmt.Printf("%d clips: %.2f GB of segments, %.3f GB of light clips; %d failed\n", len(clips), float64(from)/1e9, float64(to)/1e9, failed)
+	fmt.Printf("%d clips: %.2f GB of films, %.3f GB of clips; %d failed\n", len(clips), float64(from)/1e9, float64(to)/1e9, failed)
 	if failed > 0 {
 		return errors.New("some clips are missing; run this again")
 	}
@@ -214,15 +229,21 @@ func makeOne(base, out string, local map[string][]string, c clip) (string, error
 	if err != nil {
 		return "", err
 	}
-	seconds, ok := task.ArenaSegmentSeconds(c.Segment)
-	if !ok {
-		return "", errors.New("this scene has no such segment")
+	encode := client.MakeTileFilm
+	want := int64(0) // tile films have no fixed size
+	if c.Segment != tileName {
+		seconds, ok := task.ArenaSegmentSeconds(c.Segment)
+		if !ok {
+			return "", errors.New("this scene has no such segment")
+		}
+		want = runstore.LightClipBytes(seconds)
+		encode = func(segment *os.File, dst string) error { return client.MakeLightClip(segment, dst, seconds) }
 	}
 	if c.SegmentBytes, err = segmentSize(base, c); err != nil {
 		return "", err
 	}
 	dst := c.file(out)
-	if old, err := readInfo(dst + ".json"); err == nil && old.SegmentBytes == c.SegmentBytes && old.ClipBytes == runstore.LightClipBytes(seconds) {
+	if old, err := readInfo(dst + ".json"); err == nil && old.SegmentBytes == c.SegmentBytes && (want == 0 || old.ClipBytes == want) {
 		if st, err := os.Stat(dst); err == nil && st.Size() == old.ClipBytes {
 			return "was done", nil
 		}
@@ -248,7 +269,7 @@ func makeOne(base, out string, local map[string][]string, c clip) (string, error
 	start := time.Now()
 	tmp := dst + ".new.mp4"
 	defer os.Remove(tmp)
-	if err := client.MakeLightClip(segment, tmp, seconds); err != nil {
+	if err := encode(segment, tmp); err != nil {
 		return "", err
 	}
 	st, err := os.Stat(tmp)
@@ -428,7 +449,10 @@ func uploadOne(base, token, out string, c clip) error {
 		return err
 	}
 	if n != c.SegmentBytes {
-		return fmt.Errorf("the segment has changed (%d bytes, was %d); run make again", n, c.SegmentBytes)
+		return fmt.Errorf("the film has changed (%d bytes, was %d); run make again", n, c.SegmentBytes)
+	}
+	if c.Segment == tileName {
+		return client.UploadTileFilm(web, base, token, c.Run, c.file(out))
 	}
 	return client.UploadLightClip(web, base, token, c.Run, c.Segment, c.file(out))
 }
