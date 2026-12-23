@@ -2015,7 +2015,7 @@ func TestFix2High1Suite10NestedWireFreeze(t *testing.T) {
 
 	// 2. Suite 1.0 run detail must NOT emit recipe.weights_license, usage.cost_coverage,
 	//    energy.shared_batch, or energy.suite_energy_wh
-	resp, err := http.Get(ts.URL + "/api/v1/runs/" + id + "?scoring=v2.2")
+	resp, err := http.Get(ts.URL + "/api/v1/runs/" + id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3359,7 +3359,7 @@ func TestV22Round3LegacyV1DetailAndVoteParity(t *testing.T) {
 	defer ts.Close()
 
 	// Suite 1.0 detail: exact task match ignores padded vote, AND null overall projects as legacy numeric 0!
-	resp1, err := http.Get(ts.URL + "/api/v1/runs/" + id1 + "?scoring=v2.2")
+	resp1, err := http.Get(ts.URL + "/api/v1/runs/" + id1)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -873,13 +873,55 @@ func TestV23IsTheDefault(t *testing.T) {
 		t.Fatalf("the store has a corrections file: %v", err)
 	}
 	const cutoff = "vote_cutoff=2026-02-01T00:00:00Z"
-	for _, public := range []bool{false, true} {
-		for _, path := range []string{"/api/v1/leaderboard?suite=2.0&" + cutoff, "/api/v1/runs/" + v23RunID(v23Neutral, "r-wet-lot") + "?" + cutoff} {
-			code, got := v23Get(t, st, public, path)
-			_, want := v23Get(t, st, public, path+"&scoring=v2.3")
-			if code != http.StatusOK || !bytes.Equal(got, want) || !bytes.Contains(got, []byte(`"scoring_version":"v2.3"`)) || bytes.Contains(got, []byte(`"scoring_version":"v2.2"`)) {
-				t.Errorf("public=%v %s = %d: %.300s", public, path, code, got)
+	check := func(want string, paths ...string) {
+		t.Helper()
+		for _, public := range []bool{false, true} {
+			for _, path := range paths {
+				code, got := v23Get(t, st, public, path)
+				_, explicit := v23Get(t, st, public, path+"&scoring=v2.3")
+				if code != http.StatusOK || !bytes.Equal(got, explicit) || !bytes.Contains(got, []byte(want)) || bytes.Contains(got, []byte(`"scoring_version":"v2.2"`)) {
+					t.Errorf("public=%v %s = %d, want %s: %.300s", public, path, code, want, got)
+				}
 			}
 		}
+	}
+	all, one := "/api/v1/leaderboard?suite=all&"+cutoff, "/api/v1/leaderboard?suite=2.0&"+cutoff
+	check(`"scoring_version":"v2.3"`, all, one, "/api/v1/leaderboard?"+cutoff, "/api/v1/runs/"+v23RunID(v23Neutral, "r-wet-lot")+"?"+cutoff)
+
+	// The reference row of the real camera has the version of the board.
+	if err := st.AppendRealityVote(runstore.RealityVote{ID: "real", SuiteVersion: "2.0", Task: "r-wet-lot", ClipID: "real-take", IsReal: true, Guess: "real", VoterTier: runstore.VoterTierPublicPasskey, Voter: "voter-r", CreatedAt: v23Stamp.Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{all, one} {
+		_, body := v23Get(t, st, true, path)
+		var board struct {
+			Rows []struct {
+				IsReality bool   `json:"is_reality"`
+				Version   string `json:"scoring_version"`
+			} `json:"rows"`
+		}
+		if err := json.Unmarshal(body, &board); err != nil {
+			t.Fatal(err)
+		}
+		found := false
+		for _, row := range board.Rows {
+			found = found || row.IsReality && row.Version == "v2.3"
+		}
+		if !found {
+			t.Errorf("%s has no reference row of v2.3: %.300s", path, body)
+		}
+	}
+
+	// Suite 1.0 has no scoring version, also in a store with both suites.
+	id := seedSuite1Run(t, st)
+	check(`"scoring_version":"v2.3"`, all)
+	for _, path := range []string{"/api/v1/leaderboard?suite=1.0&" + cutoff, "/api/v1/runs/" + id + "?" + cutoff} {
+		check(id[:9], path)
+		if _, body := v23Get(t, st, true, path); bytes.Contains(body, []byte("v2.3")) {
+			t.Errorf("%s names v2.3: %.300s", path, body)
+		}
+	}
+	if _, body := v23Get(t, st, true, "/llms.txt"); !bytes.Contains(body, []byte("scoring v2.3 (")) || bytes.Contains(body, []byte("scoring v2.2 (")) {
+		t.Errorf("/llms.txt does not describe v2.3: %.600s", body)
 	}
 }

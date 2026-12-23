@@ -143,10 +143,12 @@ Known limit: an `nvidia-smi` reading made before the sensor rules, on a client w
 - `run_id`, `date`, `source` and `reason` are required, and at least one correction: `usage` (replaces the whole stored block, cost included, but keeps the stored `models_served` when it has none itself), `energy: "not_measured"`, or `failure` (section 6).
 - `run_id` is the stored or the public ID.
 - **One record per field of a run.** Two records that correct the same field of the same run are an error that names both lines, also when they use different IDs. To change a correction, edit its line; git or a copy of the file keeps the history.
-- **An invalid file is an error on every v2.3 answer,** with status 500 and the line number: a silently missing correction would look like a correct score. Unknown and repeated keys are invalid at every level, and so are blank texts. A positive `cost_usd` and its `cost_source` need each other, and `cost_source` and `cost_coverage` must be values that v2.2 knows.
+- **An invalid file is an error on every v2.3 answer with Suite 2.0 scores,** with status 500 and the line number: a silently missing correction would look like a correct score. An answer for both suites fails as a whole. Suite 1.0 alone never reads the file or the failure records.
+- **A missing file is no error,** because a new store has none. The public server logs at its start how many correction and failure records it found, or that the file is missing.
+- Unknown and repeated keys are invalid at every level, and so are blank texts. A positive `cost_usd` and its `cost_source` need each other, and `cost_source` and `cost_coverage` must be values that v2.2 knows.
 - `meta` in API responses keeps the original values. The v2.3 `score` block uses the corrected ones and lists the records applied in file order, with date, source, reason and the `fields` they changed. A corrected scene on the leaderboard has the same list.
 - A corrected `usage` block keeps the run local if it was local before, so a token correction cannot remove a measured electricity cost.
-- A record that fits no Suite 2.0 run of the store, or gives a `failure` for a run that passed, is listed as `corrections_unmatched` on every v2.3 leaderboard and run page, whatever the filter, so a mistyped ID is visible. It is not an error, because a run can be removed later. The texts and IDs in the file are public.
+- A record that fits no Suite 2.0 run of the store, or gives a `failure` for a run that passed, is listed as `corrections_unmatched` on every v2.3 leaderboard and run page of Suite 2.0, whatever the filter, so a mistyped ID is visible. It is not an error, because a run can be removed later. The texts and IDs in the file are public.
 - `effective_tok_per_s` is not recomputed. It carries no points.
 
 ## 6. Failed runs

@@ -2253,6 +2253,9 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if suiteFilter != "" && suiteFilter != "all" && suiteFilter != tasks.SuiteVersionV2 {
+		scoring = scoringVersionV22 // v2.3 is for Suite 2.0 only, and so are its files
+	}
 	scored, err := s.scoredRuns(r, scoring, taskFilter)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error()) // names no path, see scoredRuns
@@ -4570,9 +4573,9 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 			respBody["real_control_votes"] = v22Ledger.realControlTotal
 			respBody["real_control_rate"] = roundPct(p)
 		}
-	}
-	if len(scored.corrections.unmatched) > 0 {
-		respBody["corrections_unmatched"] = scored.corrections.unmatched
+		if len(scored.corrections.unmatched) > 0 {
+			respBody["corrections_unmatched"] = scored.corrections.unmatched
+		}
 	}
 	writeJSON(w, http.StatusOK, respBody)
 }
@@ -4644,7 +4647,7 @@ func (s *Server) handleRunDetail(w http.ResponseWriter, r *http.Request) {
 	out := map[string]any{"meta": pub.Meta, "eval": pub.Eval}
 	var scored scoredStore
 	stored := b.Meta
-	if scoring == scoringVersionV23 {
+	if isV2Run && scoring == scoringVersionV23 {
 		if scored, err = s.scoredRuns(r, scoring, ""); err != nil {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return

@@ -111,6 +111,16 @@ func TestServePartialOIDCConfigFailsBeforeListening(t *testing.T) {
 	}
 }
 
+// The public server says at its start whether the records of v2.3 are there. The local view does not.
+func TestServeLogsItsScoringRecords(t *testing.T) {
+	for cmd, want := range map[string]bool{"serve": true, "view": false} {
+		_, stderr, _ := runCLI(t, map[string]string{"REALISM_BENCH_HOME": t.TempDir()}, cmd, "--addr", "127.0.0.1:99999") // no such port, so it stops
+		if strings.Contains(stderr, "corrections.jsonl is missing") != want || !strings.Contains(stderr, "99999") {
+			t.Errorf("%s logged %q", cmd, stderr)
+		}
+	}
+}
+
 // An explicitly blank Automagik ID flag fails before the server listens, never in anonymous mode.
 func TestServeBlankAuthFlagFailsBeforeListening(t *testing.T) {
 	for _, name := range []string{

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -151,26 +152,52 @@ func parseCorrection(line []byte) (correction, error) {
 type corrections struct {
 	byRun     map[string][]correction // by stored run ID, in file order
 	unmatched []string                // targets that are no Suite 2.0 run, or no failed one
+	records   int
+	missing   bool // the store has no corrections file
 }
 
 // loadCorrections reads the store's correction records and finds their runs among all of its runs.
 // An invalid line is an error, because a correction that is silently skipped looks like a correct
-// score. The cause is logged, and the error is fit to publish.
-func loadCorrections(r *http.Request, st *runstore.Store, runs []runstore.RunBundle) (corrections, error) {
+// score. The error is fit to publish; logCause gets the cause, which can name local paths.
+func loadCorrections(logCause func(error), st *runstore.Store, runs []runstore.RunBundle) (corrections, error) {
 	raw, err := os.ReadFile(filepath.Join(st.Root, "corrections.jsonl"))
 	if errors.Is(err, os.ErrNotExist) {
-		return corrections{}, nil
+		return corrections{missing: true}, nil
 	}
 	if err != nil {
-		logStoreError(r, err)
+		logCause(err)
 		return corrections{}, errors.New("could not read corrections.jsonl")
 	}
 	out, err := resolveCorrections(raw, runs)
 	if err != nil {
 		err = fmt.Errorf("corrections.jsonl %w", err)
-		logStoreError(r, err)
+		logCause(err)
 	}
 	return out, err
+}
+
+// LogStoreRecords logs in one line, without paths, how many correction and failure records the store
+// has, or why v2.3 cannot use them. Without the corrections file v2.3 shows uncorrected scores.
+func (s *Server) LogStoreRecords() {
+	runs, err := s.opts.Store.List("")
+	if err != nil {
+		log.Print("scoring records: could not read the run store")
+		return
+	}
+	failures, err := s.failureRecords("")
+	failed := fmt.Sprintf("failure records: %d", len(failures))
+	if err != nil {
+		failed = "could not read the failure records"
+	}
+	cs, err := loadCorrections(func(error) {}, s.opts.Store, append(runs, failures...))
+	corrected := fmt.Sprintf("correction records: %d (targets not found: %d)", cs.records, len(cs.unmatched))
+	switch {
+	case err != nil:
+		corrected = logText(err.Error())
+	case cs.missing:
+		corrected = "corrections.jsonl is missing, so v2.3 corrects nothing"
+	}
+	log.Printf("scoring records: %s; %s", corrected, failed)
 }
 
 func resolveCorrections(raw []byte, runs []runstore.RunBundle) (corrections, error) {
@@ -194,6 +221,7 @@ func resolveCorrections(raw []byte, runs []runstore.RunBundle) (corrections, err
 			return corrections{}, fmt.Errorf("line %d: %w", n, err)
 		}
 		c.line = n
+		out.records++
 		id, run := c.RunID, byID[c.RunID]
 		if run != nil {
 			id = run.Meta.ID
@@ -307,7 +335,7 @@ func (s *Server) scoredRuns(r *http.Request, version, taskFilter string) (scored
 		return out, err
 	}
 	every := slices.Concat(out.all, failures)
-	if out.corrections, err = loadCorrections(r, s.opts.Store, every); err != nil {
+	if out.corrections, err = loadCorrections(func(err error) { logStoreError(r, err) }, s.opts.Store, every); err != nil {
 		return out, err
 	}
 	// A failure record says nothing about the energy of a suite, so only runs count there.

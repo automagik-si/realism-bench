@@ -945,6 +945,9 @@ func cmdServe(ctx context.Context, binName string, args []string, localView bool
 	if oauthClient != nil {
 		fmt.Printf("  Browser sign-in: /api/v1/auth/login (client %s, redirect %s)\n", auth.ClientID, auth.RedirectURI)
 	}
+	if !localView {
+		srv.LogStoreRecords()
+	}
 	if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		return err
 	}

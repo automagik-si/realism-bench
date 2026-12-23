@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/automagik-si/realism-bench/v2/internal/runstore"
+	"github.com/automagik-si/realism-bench/v2/internal/server"
 )
 
 func writeCorrections(t *testing.T, st *runstore.Store, lines ...string) {
@@ -373,7 +374,7 @@ func seedSuite1Run(t *testing.T, st *runstore.Store) string {
 	return id
 }
 
-// A record that corrects nothing is reported on every v2.3 answer, and on no other.
+// A record that corrects nothing is reported on every v2.3 answer of Suite 2.0, and on no other.
 func TestV23UnmatchedCorrectionsAreAlwaysReported(t *testing.T) {
 	st := seedV23Store(t)
 	suite1 := seedSuite1Run(t, st)
@@ -382,8 +383,8 @@ func TestV23UnmatchedCorrectionsAreAlwaysReported(t *testing.T) {
 		`{"run_id":"r-wet-lot/gone","date":"2026-01-03","source":"x","reason":"y","usage":{"total_tokens":9}}`,
 		`{"run_id":"`+suite1+`","date":"2026-01-03","source":"x","reason":"y","usage":{"total_tokens":9}}`)
 	for _, path := range []string{
-		"/api/v1/leaderboard?suite=2.0", "/api/v1/leaderboard?suite=2.0&task=last-call", "/api/v1/leaderboard?suite=1.0",
-		"/api/v1/runs/" + v23RunID(v23Neutral, "last-call") + "?", "/api/v1/runs/" + suite1 + "?",
+		"/api/v1/leaderboard?suite=2.0", "/api/v1/leaderboard?suite=2.0&task=last-call", "/api/v1/leaderboard?suite=all",
+		"/api/v1/runs/" + v23RunID(v23Neutral, "last-call") + "?",
 	} {
 		for version, want := range map[string]string{"v2.3": "[r-wet-lot/gone blackjack/public-name]", "v2.2": "[]"} {
 			code, body := v23Get(t, st, false, path+"&scoring="+version)
@@ -397,9 +398,102 @@ func TestV23UnmatchedCorrectionsAreAlwaysReported(t *testing.T) {
 	}
 }
 
+// Suite 1.0 answers as before v2.3, whatever state the files are in that only v2.3 reads. A
+// combined answer has Suite 2.0 scores, so a file that cannot be used fails all of it.
+func TestSuite1NeverReadsTheV23Files(t *testing.T) {
+	logged := captureLog(t)
+	for name, tc := range map[string]struct {
+		change func(st *runstore.Store) error
+		code   int // of an answer with Suite 2.0 scores
+	}{
+		"unmatched correction": {func(st *runstore.Store) error {
+			writeCorrections(t, st, `{"run_id":"r-wet-lot/gone","date":"2026-01-03","source":"x","reason":"y","energy":"not_measured"}`)
+			return nil
+		}, http.StatusOK},
+		"broken corrections": {func(st *runstore.Store) error {
+			writeCorrections(t, st, "{")
+			return nil
+		}, http.StatusInternalServerError},
+		"unreadable corrections": {func(st *runstore.Store) error {
+			return os.Mkdir(filepath.Join(st.Root, "corrections.jsonl"), 0o755)
+		}, http.StatusInternalServerError},
+		"unreadable failures": {func(st *runstore.Store) error {
+			runs := st.Failures().RunsDir()
+			if err := os.MkdirAll(filepath.Dir(runs), 0o755); err != nil {
+				return err
+			}
+			return os.WriteFile(runs, nil, 0o644)
+		}, http.StatusInternalServerError},
+	} {
+		st := seedV23Store(t)
+		const cutoff = "?vote_cutoff=2026-02-01T00:00:00Z"
+		suite1 := []string{"/api/v1/leaderboard" + cutoff + "&suite=1.0", "/api/v1/runs/" + seedSuite1Run(t, st) + cutoff}
+		before := map[string]string{}
+		for _, path := range suite1 {
+			_, body := v23Get(t, st, true, path+"&scoring=v2.2")
+			before[path] = string(body)
+		}
+		if err := tc.change(st); err != nil {
+			t.Fatal(err)
+		}
+		for _, path := range suite1 {
+			for _, version := range []string{"", "&scoring=v2.2", "&scoring=v2.3"} {
+				if code, body := v23Get(t, st, true, path+version); code != http.StatusOK || string(body) != before[path] {
+					t.Errorf("%s: %s = %d %.300s, want %.300s", name, path+version, code, body, before[path])
+				}
+			}
+			if code, _ := v23Get(t, st, true, path+"&scoring=v9"); code != http.StatusBadRequest {
+				t.Errorf("%s: %s of an unknown version = %d", name, path, code)
+			}
+		}
+		if lines := logged.take(); lines != nil {
+			t.Errorf("%s: Suite 1.0 logged %q", name, lines)
+		}
+		for _, path := range []string{"/api/v1/leaderboard" + cutoff, "/api/v1/leaderboard" + cutoff + "&suite=all", "/api/v1/leaderboard" + cutoff + "&suite=2.0", "/api/v1/runs/" + v23RunID(v23Neutral, "r-wet-lot") + cutoff} {
+			code, body := v23Get(t, st, true, path)
+			if code != tc.code || strings.Contains(string(body), "corrections_unmatched") != (code == http.StatusOK) || strings.Contains(string(body), `"rows"`) && code != http.StatusOK {
+				t.Errorf("%s: %s = %d %.300s, want %d", name, path, code, body, tc.code)
+			}
+		}
+		logged.take()
+	}
+}
+
+// The line at the start of the public server says whether v2.3 has its records, without a path.
+func TestServeLogsItsScoringRecords(t *testing.T) {
+	logged := captureLog(t)
+	st := seedPanelStore(t)
+	srv := server.New(server.Options{Store: st, ValidRunsOnly: true})
+	defer srv.Close()
+	expect := func(want string) {
+		t.Helper()
+		srv.LogStoreRecords()
+		if lines := logged.take(); len(lines) != 1 || !strings.HasSuffix(lines[0], want) || strings.Contains(lines[0], st.Root) {
+			t.Errorf("logged %q, want one line that ends with %q", lines, want)
+		}
+	}
+	expect("scoring records: corrections.jsonl is missing, so v2.3 corrects nothing; failure records: 0")
+	id := mustPostFailure(t, st, failedMeta(t, st, v23OpenAI, "r-wet-lot", "unclassified"))
+	logged.take()
+	writeCorrections(t, st, usageCorrection, "",
+		`{"run_id":"`+id+`","date":"2026-01-02","source":"x","reason":"y","failure":"model_failure"}`,
+		`{"run_id":"r-wet-lot/gone","date":"2026-01-03","source":"x","reason":"y","energy":"not_measured"}`)
+	expect("scoring records: correction records: 3 (targets not found: 1); failure records: 1")
+	writeCorrections(t, st, "{")
+	expect(`scoring records: "corrections.jsonl line 1: unexpected EOF"; failure records: 1`)
+	file := filepath.Join(st.Root, "corrections.jsonl")
+	if err := errors.Join(os.Remove(file), os.Mkdir(file, 0o755), os.RemoveAll(st.Failures().RunsDir()), os.WriteFile(st.Failures().RunsDir(), nil, 0o644)); err != nil {
+		t.Fatal(err)
+	}
+	expect(`scoring records: "could not read corrections.jsonl"; could not read the failure records`)
+	if err := errors.Join(os.RemoveAll(st.RunsDir()), os.WriteFile(st.RunsDir(), nil, 0o644)); err != nil {
+		t.Fatal(err)
+	}
+	expect("scoring records: could not read the run store")
+}
+
 func TestV23InvalidCorrectionIsAnError(t *testing.T) {
 	st := seedV23Store(t)
-	suite1 := seedSuite1Run(t, st)
 	record := func(rest string) string {
 		return `{"run_id":"a/b","date":"2026-01-02","source":"s","reason":"r",` + rest + `}`
 	}
@@ -437,8 +531,8 @@ func TestV23InvalidCorrectionIsAnError(t *testing.T) {
 	} {
 		writeCorrections(t, st, usageCorrection, "", tc.line) // the empty line counts
 		for _, path := range []string{
-			"/api/v1/leaderboard?scoring=v2.3", "/api/v1/leaderboard?suite=1.0&scoring=v2.3", "/api/v1/leaderboard?task=last-call&scoring=v2.3",
-			"/api/v1/runs/" + v23RunID(v23Neutral, "r-wet-lot") + "?scoring=v2.3", "/api/v1/runs/" + suite1 + "?scoring=v2.3",
+			"/api/v1/leaderboard?scoring=v2.3", "/api/v1/leaderboard?task=last-call&scoring=v2.3",
+			"/api/v1/runs/" + v23RunID(v23Neutral, "r-wet-lot") + "?scoring=v2.3",
 		} {
 			code, raw := v23Get(t, st, false, path)
 			var body struct{ Error string }
@@ -453,7 +547,7 @@ func TestV23InvalidCorrectionIsAnError(t *testing.T) {
 	}
 }
 
-// A corrections file that cannot be used is a server error on every v2.3 answer, without a path.
+// A corrections file that cannot be used is a server error on every v2.3 answer of Suite 2.0, without a path.
 func TestUnusableCorrectionsAreAServerError(t *testing.T) {
 	logged := captureLog(t)
 	for name, tc := range map[string]struct {
