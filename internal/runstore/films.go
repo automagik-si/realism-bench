@@ -25,7 +25,7 @@ const FilmMaxBytes = 500_000_000
 
 // FilmFiles are the only files of a run that may be stored outside this server. The segments of
 // the blind votes must never be: their address could then lead to the run.
-var FilmFiles = []string{MasterFilmFile, WebCopyFile}
+var FilmFiles = []string{MasterFilmFile, WebCopyFile, TileFilmFile}
 
 // StoredFilm is a film with a checked copy in the films store. Size and ModTime are those of the
 // file on this server when it was checked, so a replaced file no longer matches.

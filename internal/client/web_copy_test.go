@@ -44,7 +44,7 @@ func TestSubmitPublishesWithoutAWebCopy(t *testing.T) {
 		{"ffmpeg fails", garbage, http.StatusOK, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var masters, webs int
+			var masters, webs, tiles int
 			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				_, _ = io.Copy(io.Discard, r.Body)
 				switch {
@@ -54,6 +54,9 @@ func TestSubmitPublishesWithoutAWebCopy(t *testing.T) {
 					_, _ = io.WriteString(w, `{"ok":true,"run_id":"r-glass-counter/1","url":"/runs/1"}`)
 				case r.URL.Query().Get("kind") == "web":
 					webs++
+					w.WriteHeader(tc.webStatus)
+				case r.URL.Query().Get("kind") == "tile":
+					tiles++
 					w.WriteHeader(tc.webStatus)
 				default:
 					masters++
@@ -78,6 +81,9 @@ func TestSubmitPublishesWithoutAWebCopy(t *testing.T) {
 			}
 			if masters != 1 || webs != tc.wantWeb {
 				t.Fatalf("server saw %d master and %d web copy uploads, want 1 and %d", masters, webs, tc.wantWeb)
+			}
+			if want := map[bool]int{true: 0, false: 1}[tc.master == garbage]; tiles != want {
+				t.Fatalf("server saw %d tile films, want %d", tiles, want)
 			}
 		})
 	}

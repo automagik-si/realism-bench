@@ -20,7 +20,7 @@ Our server sends every film through Cloudflare's CDN. [Cloudflare's terms](https
 - **The redirect is a 307 with `no-store`.** By default [the CDN keeps a 302 for 20 minutes](https://developers.cloudflare.com/cache/concepts/default-cache-behavior/), which would outlive a withdrawn run.
 - **The server compares size and time, not the hash.** Hashing 83 MB for each view is too slow. The time catches a new film of the same size.
 - **A bad address stops the server at the start.** If it were ignored, the move would look finished while every film still came from us. **A bad list does not stop it:** the server logs one line and serves local films.
-- **Only these two files can be listed.** A list that names a rating segment is refused.
+- **Only these two files can be listed,** and the tile film of [`rfc-wall-films.md`](rfc-wall-films.md). A list that names a rating segment is refused.
 - **No page change, CORS rule or Content-Security-Policy is needed.** No page reads film pixels or loads a film with `crossorigin`, and the server sends no such policy for its pages.
 
 ## 3. Blind votes

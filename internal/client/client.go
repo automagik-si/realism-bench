@@ -654,6 +654,10 @@ func submitChunked(httpClient *http.Client, cloudURL, token string, bundle runst
 			if err := submitWebCopy(httpClient, cloudURL, token, out.RunID, bundleRoot, privateInfos, bundle.Eval.VideoFile); err != nil {
 				fmt.Fprintf(os.Stderr, "WARN: no web copy for %s, its page will play the master: %v\n", out.RunID, err)
 			}
+			// Optional: without a tile film the home page shows stills of this run.
+			if err := submitTileFilm(httpClient, cloudURL, token, out.RunID, bundleRoot, privateInfos, bundle.Eval.VideoFile); err != nil {
+				fmt.Fprintf(os.Stderr, "WARN: no tile film for %s, the home page will show stills of it: %v\n", out.RunID, err)
+			}
 		}
 		// Optional too: without a light clip the rating pages show the full segment.
 		for _, rel := range bundle.Eval.SegmentVideos {
