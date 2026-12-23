@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -71,6 +72,9 @@ func init() {
 				return
 			}
 			_ = websocket.JSON.Send(ws, map[string]any{"id": call.ID, "result": map[string]any{}})
+		}
+		if os.Getenv("FAKE_CHROME_THEN_HANGS") != "" {
+			_, _ = io.Copy(io.Discard, ws)
 		}
 	}))
 	fmt.Fprintf(os.Stderr, "\nDevTools listening on ws://%s/devtools/browser/fake\n", ln.Addr())

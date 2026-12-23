@@ -4905,7 +4905,7 @@ func (s *Server) handleRunDetail(w http.ResponseWriter, r *http.Request) {
 			scoreOut["energy_status"] = scored.corrections.energyStatus(stored, b.Meta)
 			scoreOut["usage"] = publicBundle(&b).Meta.Usage
 			scoreOut["mixed_models"] = res.Mixed
-			if category := failureCategory(b); category != "" {
+			if category := failureCategory(b); category != "" && category != unevaluated {
 				scoreOut["failure_category"] = category
 			}
 			scoreOut["corrections"] = scored.corrections.notes(b.Meta)

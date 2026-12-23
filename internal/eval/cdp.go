@@ -78,8 +78,6 @@ type cdpClient struct {
 
 	navigated atomic.Bool // Page.navigate was sent, so code of the submission may have run
 
-	timedOut atomic.Bool // a call got no answer in time, or the page never became ready
-
 	// The last change that the evaluator made to the scene, for capturePNG: redraw makes it again, or is
 	// nil if it must not be repeated; stepTook is its time with all redraws; lostBefore is the number of
 	// lost frames before it.
@@ -97,6 +95,8 @@ type cdpClient struct {
 	consoleWarnings  []string
 	pageErrors       []string
 	disallowedReqs   []string
+	hookHits         []string // see runtimeAntiCheatJS
+	contextLosses    []string
 	enforceNetPolicy bool
 	transferBytes    int64
 	countingXfer     bool
@@ -160,6 +160,24 @@ func (c *cdpClient) readLoop() {
 
 func (c *cdpClient) handleEvent(m cdpMsg) {
 	switch m.Method {
+	case "Runtime.bindingCalled":
+		var p struct {
+			Name    string `json:"name"`
+			Payload string `json:"payload"`
+		}
+		if json.Unmarshal(m.Params, &p) != nil || p.Name != hookBinding {
+			return
+		}
+		kind, text, _ := strings.Cut(p.Payload, " ")
+		c.eventMu.Lock()
+		switch { // the page can call the binding itself, so the lists need a limit
+		case kind == "hit" && len(c.hookHits) < 64:
+			c.hookHits = mergeUnique(c.hookHits, text)
+		case kind == "lost" && len(c.contextLosses) < 16:
+			c.contextLosses = mergeUnique(c.contextLosses, text)
+		}
+		c.eventMu.Unlock()
+
 	case "Runtime.exceptionThrown":
 		var p struct {
 			ExceptionDetails struct {
@@ -317,13 +335,22 @@ func (c *cdpClient) call(method string, params any) (json.RawMessage, error) {
 	return c.callTimeout(method, params, 25*time.Second)
 }
 
+// timeoutError is a step of the evaluation that did not finish in time.
+type timeoutError string
+
+func (e timeoutError) Error() string { return string(e) }
+
+func isTimeout(err error) bool {
+	var timeout timeoutError
+	return errors.As(err, &timeout)
+}
+
 func (c *cdpClient) callTimeout(method string, params any, timeout time.Duration) (json.RawMessage, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	raw, err := c.callContext(ctx, method, params)
 	if errors.Is(err, context.DeadlineExceeded) {
-		c.timedOut.Store(true)
-		return nil, fmt.Errorf("cdp %s timeout (%v)", method, timeout)
+		return nil, timeoutError(fmt.Sprintf("cdp %s timeout (%v)", method, timeout))
 	}
 	return raw, err
 }
@@ -669,8 +696,7 @@ func (c *cdpClient) changeScene(limit time.Duration, change func(limit time.Dura
 	}
 	again := func() error {
 		if c.stepTook >= limit {
-			c.timedOut.Store(true)
-			return fmt.Errorf("timeout: the step with its lost frames took longer than %v", limit)
+			return timeoutError(fmt.Sprintf("timeout: the step with its lost frames took longer than %v", limit))
 		}
 		c.lostBefore = c.lostFrames.Load()
 		start := time.Now()
@@ -715,8 +741,10 @@ func capturePNG(cdp *cdpClient) ([]byte, error) {
 	}
 }
 
-func captureOnce(cdp *cdpClient) ([]byte, error) {
-	raw, err := cdp.call("Page.captureScreenshot", map[string]any{"format": "png"})
+func captureOnce(cdp *cdpClient) ([]byte, error) { return captureTimeout(cdp, 25*time.Second) }
+
+func captureTimeout(cdp *cdpClient, timeout time.Duration) ([]byte, error) {
+	raw, err := cdp.callTimeout("Page.captureScreenshot", map[string]any{"format": "png"}, timeout)
 	if err != nil {
 		return nil, err
 	}

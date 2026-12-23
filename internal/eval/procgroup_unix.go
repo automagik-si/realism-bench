@@ -24,6 +24,7 @@ func stopProcessGroupWithGrace(cmd *exec.Cmd, grace time.Duration) {
 		_ = signalProcessGroup(cmd, syscall.SIGKILL)
 	}
 	_ = cmd.Wait()
+	waitProcessGroupGone(cmd)
 }
 
 // signalProcessGroup signals the group that setProcessGroup made for cmd. Call it only while cmd has not

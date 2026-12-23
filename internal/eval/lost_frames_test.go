@@ -309,12 +309,14 @@ api.play = () => { throw new Error('no playback'); };
 func TestLiveChromeNoCheckPassesWithoutRedraws(t *testing.T) {
 	task, workDir := lossyScene(t, `
 const [loseLoad, loseFrom] = (new URLSearchParams(location.search).get('lose') ?? '9_0').split('_').map(Number);
-let changes = 0;
+let changes = 0, last = '';
 for (const name of ['seek', 'setCamera']) {
   const original = api[name];
   api[name] = (...args) => {
-    const done = original(...args);
-    if (load === loseLoad && changes++ >= loseFrom) lostFrame();
+    const done = original(...args), change = name + JSON.stringify(args);
+    if (change !== last) changes++; // not when a frame that Chrome lost on its own is drawn again
+    last = change;
+    if (load === loseLoad && changes > loseFrom) lostFrame();
     return done;
   };
 }
@@ -344,9 +346,9 @@ for (const name of ['seek', 'setCamera']) {
 	}
 
 	// The load of the page and the first change after it that loses frames. The first load has 3
-	// checkpoints, 1 step for motion, 3 checkpoints again, 3 times a checkpoint with 4 cameras, and 4 for
-	// the counterfactual. The last load has the start of the playback first, which takes no picture.
-	for i, lose := range []string{"1_0", "1_3", "1_4", "1_7", "1_22", "2_0", "3_0", "4_1", "9_0"} {
+	// checkpoints, 1 step for motion, 3 checkpoints again, 3 times a checkpoint with 4 cameras (the first
+	// one repeats the last change and does not count), and 4 for the counterfactual. The last load has the start of the playback first, which takes no picture.
+	for i, lose := range []string{"1_0", "1_3", "1_4", "1_7", "1_21", "2_0", "3_0", "4_1", "9_0"} {
 		t.Run(lose, func(t *testing.T) {
 			sess, err := launchSceneChrome(ctx, 640, 360, false)
 			if err != nil {

@@ -10,7 +10,7 @@ import { Link, runLink } from "../nav";
 import { useWrongRuns, WRONG_CHIP, WRONG_CHIP_ENERGY } from "../power.ts";
 import { rowScore } from "../order";
 import {
-  amount, attemptsText, costText, energyText, failuresText, fpsText, join, NOT_MEASURED, pairsText, ratingsText, rowCost, rowEnergy, rowFilesText,
+  amount, attemptsText, costText, energyText, failuresText, fpsText, hasFailures, join, NOT_MEASURED, pairsText, ratingsText, rowCost, rowEnergy, rowFilesText,
   rowFpsText, rowHelpersText, rowJudge, rowSpeedText, rowTime, rowTokensText, sceneCost, sceneEnergy, sceneJudge, takenForRealText, timeText,
 } from "../values.ts";
 import { foldVariants } from "../variants.ts";
@@ -267,7 +267,7 @@ export function Details({ row: r, withoutVotes, hardwareRate, cutoff, score }: O
         <Facts
           items={[
             ["Attempts", attemptsText(r)],
-            ["Failures and scores", failuresText(r) && FAILURES_AND_SCORES],
+            ["Failures and scores", hasFailures(r) && FAILURES_AND_SCORES],
             ["Agent program", programText(r.harness, r.harness_version)],
             ["Model id", r.model],
             ["Open weights", r.is_open_weights ? "Yes" : ""],

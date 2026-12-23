@@ -145,6 +145,9 @@ type AttemptTally struct {
 	Attempts       int `json:"attempts"` // without infrastructure failures
 	Infrastructure int `json:"infrastructure_failures"`
 	Unclassified   int `json:"unclassified_failures"`
+	// Unevaluated are attempts without a verdict. They are in Attempts, so that nobody can hide a bad one by
+	// not evaluating it. A server that shows only valid runs has none.
+	Unevaluated int `json:"unevaluated_attempts,omitempty"`
 
 	undecided bool // an unclassified failure may be the first attempt of a scene
 }
@@ -161,6 +164,7 @@ func (sc scoredStore) tallyOf(setup string, shows func(task string) bool) *Attem
 			sum.Attempts += t.Attempts
 			sum.Infrastructure += t.Infrastructure
 			sum.Unclassified += t.Unclassified
+			sum.Unevaluated += t.Unevaluated
 			sum.undecided = sum.undecided || t.undecided
 		}
 	}
@@ -171,11 +175,16 @@ func hasPassed(b runstore.RunBundle) bool {
 	return b.Eval != nil && b.Eval.Passed && !b.Eval.StarterUnmodified
 }
 
+// unevaluated stands in the place of a failure category for a run without a verdict.
+const unevaluated = "unevaluated"
+
 // failureCategory is empty for a run that passed.
 func failureCategory(b runstore.RunBundle) string {
 	switch {
 	case hasPassed(b):
 		return ""
+	case b.Eval == nil && b.Meta.Failure == nil:
+		return unevaluated
 	case b.Meta.Failure == nil || !runstore.ValidFailureCategory(b.Meta.Failure.Category):
 		return runstore.FailureUnclassified
 	}
@@ -229,6 +238,8 @@ func (s *Server) settleAttempts(runs []runstore.RunBundle) ([]runstore.RunBundle
 				continue
 			case runstore.FailureUnclassified:
 				t.Unclassified++
+			case unevaluated:
+				t.Unevaluated++
 			}
 			t.Attempts++
 			if category != "" && (category == runstore.FailureUnclassified || !mayPin(b.Meta)) {

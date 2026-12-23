@@ -5,16 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"time"
-
-	"github.com/automagik-si/realism-bench/v2/internal/runstore"
 )
 
 // errMachineSlow means that a step of the evaluation took too long, and that a page with almost nothing in
 // it is slow on this machine too. That says nothing about the submission.
 var errMachineSlow = errors.New("this machine was too slow to judge the scene")
 
-// errTooFewFrames is a frame-rate attempt that drew almost nothing.
-var errTooFewFrames = errors.New("insufficient frames: < 4")
+// errTooFewFrames is a frame-rate attempt whose time was over before the scene had drawn four frames.
+const errTooFewFrames = timeoutError("insufficient frames: < 4")
 
 const (
 	// trivialFrameLimit is how long one frame of the trivial page may take, with its picture. It is half
@@ -22,6 +20,9 @@ const (
 	// on a graphics card and 0.2 to 0.4 s on a software renderer.
 	trivialFrameLimit  = time.Second
 	trivialFrameRounds = 3
+	// trivialStepLimit ends the measurement: a trivial page that needs longer for a step is slow, however
+	// long it would take.
+	trivialStepLimit = 5 * time.Second
 )
 
 const drawTrivialFrame = `(async () => {
@@ -48,34 +49,33 @@ var timeTrivialPage = func(ctx context.Context, width, height int) (time.Duratio
 		return 0, err
 	}
 	defer sess.Close()
+	defer context.AfterFunc(ctx, sess.Close)() // ends a step that still waits
 	// The first frame also starts the graphics driver, so it is not measured.
-	if err := sess.cdp.evalJSON(drawTrivialFrame, nil); err != nil {
+	if err := sess.cdp.evalJSONTimeout(drawTrivialFrame, nil, trivialStepLimit); err != nil {
 		return 0, err
 	}
 	var fastest time.Duration
 	for i := range trivialFrameRounds {
 		start := time.Now()
-		if err := sess.cdp.evalJSON(drawTrivialFrame, nil); err != nil {
+		if err := sess.cdp.evalJSONTimeout(drawTrivialFrame, nil, trivialStepLimit); err != nil {
 			return 0, err
 		}
-		if _, err := captureOnce(sess.cdp); err != nil {
+		if _, err := captureTimeout(sess.cdp, trivialStepLimit); err != nil {
 			return 0, err
 		}
 		if took := time.Since(start); i == 0 || took < fastest {
 			fastest = took
 		}
-		if fastest <= trivialFrameLimit {
+		if fastest <= trivialFrameLimit || i == trivialFrameRounds-1 {
 			break
 		}
-		time.Sleep(time.Second)
+		select {
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		case <-time.After(time.Second):
+		}
 	}
 	return fastest, nil
-}
-
-// hasFaultOfItsOwn reports whether rep holds a failure that no slow machine can cause.
-func hasFaultOfItsOwn(rep *runstore.EvalReport) bool {
-	return rep.TestExit != 0 || rep.ZeroAssetOK == nil || !*rep.ZeroAssetOK ||
-		len(rep.DepViolations)+len(rep.ImportViolations)+len(rep.PageErrors)+len(rep.ConsoleErrors) > 0
 }
 
 // checkMachine returns an error if this machine is too slow to judge any scene. Only a slow trivial page

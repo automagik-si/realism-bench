@@ -507,6 +507,8 @@ export interface LeaderboardRow {
   attempts?: number;
   infrastructure_failures?: number;
   unclassified_failures?: number;
+  /** Attempts without a verdict. They are part of attempts. Only a local list has them. */
+  unevaluated_attempts?: number;
   mixed_models?: boolean;
   provisional?: boolean;
   eligible?: boolean;

@@ -186,6 +186,25 @@ func TestListCompareReadsBothVersions(t *testing.T) {
 	if !strings.Contains(table, "qwen/qwen4-35b") || !strings.Contains(table, "v2.3") || !strings.Contains(table, "pending") {
 		t.Fatalf("table:\n%s", table)
 	}
+	if !strings.Contains(table, "1 of 1 ") || strings.Contains(table, "not evaluated") {
+		t.Fatalf("attempts:\n%s", table)
+	}
+	twin := b.Meta
+	twin.ID += "-twin"
+	twin.StartedAt = twin.StartedAt.Add(time.Hour)
+	twinDir := filepath.Join(st.RunsDir(), filepath.FromSlash(twin.ID))
+	if err := os.MkdirAll(twinDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveMeta(twinDir, twin); err != nil {
+		t.Fatal(err)
+	}
+	if table := stdoutOf(t, func() error { return cmdList([]string{"--compare"}) }); !strings.Contains(table, "1 of 2, 1 not evaluated yet") {
+		t.Fatalf("attempts with one that is not evaluated:\n%s", table)
+	}
+	if err := os.RemoveAll(twinDir); err != nil {
+		t.Fatal(err)
+	}
 	var both map[string]struct {
 		ScoringVersion string `json:"scoring_version"`
 		Rows           []struct {

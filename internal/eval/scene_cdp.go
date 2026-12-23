@@ -2,6 +2,7 @@ package eval
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -25,7 +27,10 @@ import (
 
 // runtimeAntiCheatJS is injected via Page.addScriptToEvaluateOnNewDocument before any page script executes.
 // It logs forbidden media/asset decoders, network APIs, fonts, text rasterization, workers, WASM, iframes,
-// and WebGL/WebGPU context loss into window.__rbHookHits and window.__rbContextLost.
+// and WebGL/WebGPU context loss. Each one goes to the evaluator at once, through a binding, because a page
+// that blocks its thread afterwards answers no question any more.
+const hookBinding = "__rbReport"
+
 const runtimeAntiCheatJS = `(() => {
   if (window.__rbHooksInstalled) return;
   window.__rbHooksInstalled = true;
@@ -33,12 +38,20 @@ const runtimeAntiCheatJS = `(() => {
   const ctxLost = [];
   window.__rbHookHits = hits;
   window.__rbContextLost = ctxLost;
+  const report = window.` + hookBinding + `;
+  const seen = Object.create(null);
 
   function record(tag) {
-    if (hits.length < 64 && !hits.includes(tag)) hits.push(tag);
+    if (seen[tag] || hits.length >= 64) return;
+    seen[tag] = true;
+    report('hit ' + tag);
+    hits[hits.length] = tag;
   }
   function recordLoss(msg) {
-    if (ctxLost.length < 16) ctxLost.push(String(msg || 'contextlost'));
+    if (ctxLost.length >= 16) return;
+    const text = String(msg || 'contextlost');
+    report('lost ' + text);
+    ctxLost[ctxLost.length] = text;
   }
 
   // 1. HTMLImageElement.src / srcset / setAttribute
@@ -312,6 +325,7 @@ func launchSceneChrome(ctx context.Context, width, height int, uncapped bool) (*
 		flags = append(flags, "--disable-gpu-vsync", "--disable-frame-rate-limit")
 	}
 	sess, err := startChrome(ctx, chromeStartTimeout, flags,
+		cdpCall{"Runtime.addBinding", map[string]any{"name": hookBinding}},
 		cdpCall{"Page.addScriptToEvaluateOnNewDocument", map[string]any{"source": runtimeAntiCheatJS}},
 		metricsOverride(width, height),
 		cdpCall{"Log.enable", nil}) // reports lost frames, see capturePNG
@@ -361,8 +375,7 @@ func navigateAndWaitContract(cdp *cdpClient, targetURL string, timeout time.Dura
 		}
 		time.Sleep(120 * time.Millisecond)
 	}
-	cdp.timedOut.Store(true)
-	return contractInfo{}, "", fmt.Errorf("window.realismBench contract did not initialize within %v", timeout)
+	return contractInfo{}, "", timeoutError(fmt.Sprintf("window.realismBench contract did not initialize within %v", timeout))
 }
 
 func isSoftwareRenderer(gpu string) bool {
@@ -401,11 +414,14 @@ func sceneGetCamera(cdp *cdpClient) (cameraPoseJS, error) {
 	return pose, err
 }
 
-func collectHookHits(cdp *cdpClient) ([]string, []string) {
-	var hooks, losses []string
-	_ = cdp.evalJSONTimeout(`window.__rbHookHits || []`, &hooks, 3*time.Second)
-	_ = cdp.evalJSONTimeout(`window.__rbContextLost || []`, &losses, 3*time.Second)
-	return hooks, losses
+// collectHookHits returns what every page of the session reported. Its error means that the connection to
+// Chrome is gone, so later reports may be missing.
+func collectHookHits(cdp *cdpClient) (hooks, losses []string, err error) {
+	// Chrome itself answers this one, also when the page is blocked, and after the reports.
+	_, err = cdp.callTimeout("Browser.getVersion", nil, 3*time.Second)
+	cdp.eventMu.Lock()
+	defer cdp.eventMu.Unlock()
+	return slices.Clone(cdp.hookHits), slices.Clone(cdp.contextLosses), err
 }
 
 func mergeUnique(dst []string, add ...string) []string {
@@ -571,12 +587,13 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 		capFPS = rail.FPS
 	}
 
-	shotDir := filepath.Join(bundle.Dir, "screenshots")
-	offRailDir := filepath.Join(bundle.Dir, "offrail")
-	segDir := filepath.Join(bundle.Dir, "segments")
-	_ = os.MkdirAll(shotDir, 0o755)
-	_ = os.MkdirAll(offRailDir, 0o755)
-	_ = os.MkdirAll(segDir, 0o755)
+	// Pictures and films wait next to the run until there is a verdict, see results.
+	res, err := newResults(bundle.Dir)
+	if err != nil {
+		return runstore.EvalReport{}, notEvaluated(bundle, err)
+	}
+	defer res.discard()
+	shotDir, offRailDir, segDir := filepath.Join(res.dir, "screenshots"), filepath.Join(res.dir, "offrail"), filepath.Join(res.dir, "segments")
 
 	sess, err := launchSceneChrome(ctx, capW, capH, false)
 	if err != nil {
@@ -594,6 +611,7 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 	}
 
 	// 8. Seek-stepped master showcase.mp4 + Arena segment videos (frame-by-frame, independent of live FPS!)
+	var filmErr error
 	if !opts.SkipVideo && probeErr == nil {
 		logStep("[3/4] Recording deterministic frame-by-frame BT.709 showcase.mp4 & Arena segments…")
 		if _, ferr := exec.LookPath("ffmpeg"); ferr == nil {
@@ -601,28 +619,28 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 			if opts.VideoSeconds > 0 && float64(opts.VideoSeconds) < durS {
 				durS = float64(opts.VideoSeconds)
 			}
-			videoPath := filepath.Join(bundle.Dir, "showcase.mp4")
+			videoPath := filepath.Join(res.dir, "showcase.mp4")
 			spikes, p95SeekMs, ok, vErr := captureSeekSteppedVideo(ctx, sess.cdp, baseURL, rep.EvalSeed, capFPS, durS, pol, videoPath, logStep)
 			rep.SeekStepMsP95 = round2(p95SeekMs)
 			rep.TemporalSpikes = spikes
 			if ok {
 				rep.VideoFile = "showcase.mp4"
 				rep.SegmentVideos = cutArenaSegments(ctx, videoPath, segDir, task.Scene.ArenaSegmentsS, durS, pol)
-			} else if vErr != nil && rep.FailureReason == "" {
-				rep.FailureReason = fmt.Sprintf("video capture failed: %v", vErr)
+			} else {
+				filmErr = vErr
 			}
 		}
 	}
 
 	// Collect all CDP & runtime hook telemetry from session 1
-	collectSessionTelemetry(sess.cdp, &rep)
+	telemetryErr := collectSessionTelemetry(sess.cdp, &rep)
 	sess.Close()
 
 	// 9. Separate uninterrupted wall-clock FPS pass (Axis 2 — a low or failed measurement never blocks
 	// Axis 1/3)
 	var (
 		fpsErr    error
-		fpsSlow   bool // an attempt drew almost nothing or timed out
+		fpsFault  bool // an attempt failed for another reason than a timeout
 		fpsLoaded bool // an attempt got as far as the submission, so the result is the submission's
 	)
 	if !opts.SkipFPS && probeErr == nil {
@@ -639,9 +657,9 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 			defer fpsSess.Close()
 			defer func() { fpsLoaded = fpsLoaded || fpsSess.cdp.navigated.Load() }()
 			merr := measureSceneRealtimeFPS(ctx, fpsSess.cdp, baseURL, rep.EvalSeed, task, fpsDur, pol, &rep)
-			fpsSlow = fpsSlow || errors.Is(merr, errTooFewFrames) || fpsSess.cdp.timedOut.Load()
 			// Runtime hook hits and disallowed requests count from every attempt, failed or not.
-			collectSessionTelemetry(fpsSess.cdp, &rep)
+			terr := collectSessionTelemetry(fpsSess.cdp, &rep)
+			fpsFault = fpsFault || terr != nil || (merr != nil && !isTimeout(merr))
 			return rep.AvgFPS, merr
 		}, logStep)
 	}
@@ -653,6 +671,9 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 
 	// Compute overall Axis-1 Gate pass verdict
 	setGateVerdict(&rep, task, probeRes, probeErr)
+	if rep.Passed && filmErr != nil {
+		rep.FailureReason = fmt.Sprintf("video capture failed: %v", filmErr)
+	}
 
 	if err := ctx.Err(); err != nil {
 		return runstore.EvalReport{}, notEvaluated(bundle, err)
@@ -663,20 +684,27 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 		return runstore.EvalReport{}, notEvaluated(bundle, fpsErr)
 	}
 
-	// A timeout may be the reason for this result. The page and the server of the submission end first, so
-	// that nothing of it can make the machine look slow.
-	tooSlow := sess.cdp.timedOut.Load() && rep.FailureReason != "" // the gate or the film
-	if rep.Passed && fpsErr != nil && fpsSlow {
-		tooSlow = true
+	// The machine can only be the reason if a timeout alone decides the result. A broken rule, a check that
+	// failed and a JavaScript exception come from the scene.
+	var decides error
+	switch {
+	case probeErr != nil && rep.FailureReason == probeErr.Error(): // nothing had failed before it
+		decides = probeErr
+	case rep.Passed && filmErr != nil:
+		decides = filmErr
+	case rep.Passed && !fpsFault:
+		decides = fpsErr
 	}
-	if tooSlow && !hasFaultOfItsOwn(&rep) {
+	if isTimeout(decides) && telemetryErr == nil {
+		// The page and the server of the submission end first, so that nothing of it can make the machine
+		// look slow.
 		stopServer()
 		if err := checkMachine(ctx, capW, capH, logStep); err != nil {
 			return runstore.EvalReport{}, notEvaluated(bundle, err)
 		}
 	}
 
-	if err := store.SaveEval(bundle.Dir, rep); err != nil {
+	if err := res.save(store, rep); err != nil {
 		return rep, err
 	}
 	return rep, nil
@@ -763,6 +791,15 @@ func formatOffRailPosMismatch(poseName string, dist, t float64) string {
 	return fmt.Sprintf("getCamera position off by %sm after off-rail pose %q at t=%.2f", d, poseName, t)
 }
 
+// passUnlessFailed ends a check that sets its result to false as soon as something fails.
+func passUnlessFailed(result **bool) {
+	if *result == nil {
+		*result = boolPtr(true)
+	}
+}
+
+// runSceneProbes runs the checks. A step that decides a check and gets no answer in time ends them all with
+// that timeout as the error: the check cannot pass any more, and a slow machine may be the reason.
 func runSceneProbes(
 	ctx context.Context,
 	cdp *cdpClient,
@@ -775,6 +812,7 @@ func runSceneProbes(
 	rep *runstore.EvalReport,
 ) (_ probeSummary, err error) {
 	summary := probeSummary{NonBlankOK: true}
+	ends := func(err error) bool { return isTimeout(err) || cdp.outOfRedraws }
 	cdp.allowRedraws(checkRedraws)
 	defer func() {
 		if cdp.outOfRedraws { // the checks after it did not run
@@ -810,7 +848,6 @@ func runSceneProbes(
 	}
 
 	// Probe A: Forward checkpoints + rail conformance + anti-blank
-	railOK := true
 	imgsA := make([]image.Image, len(checkpoints))
 	var minNonBlank float64 = 1.0
 	for i, t := range checkpoints {
@@ -821,13 +858,15 @@ func runSceneProbes(
 			return summary, fmt.Errorf("seek(%.2f) failed: %w", t, err)
 		}
 		pose, perr := sceneGetCamera(cdp)
-		if perr != nil {
-			railOK = false
+		if isTimeout(perr) {
+			return summary, fmt.Errorf("getCamera() at t=%.2f: %w", t, perr)
+		} else if perr != nil {
+			rep.RailOK = boolPtr(false)
 			summary.RailErr = fmt.Sprintf("getCamera() failed at t=%.2f: %v", t, perr)
 		} else {
 			exp := SampleRail(rail, t)
 			if ok, reason := CompareCameraPose(pose.Pos, pose.Target, pose.VFovDeg, exp, pol); !ok {
-				railOK = false
+				rep.RailOK = boolPtr(false)
 				if summary.RailErr == "" {
 					summary.RailErr = fmt.Sprintf("t=%.2f: %s", t, reason)
 				}
@@ -844,6 +883,7 @@ func runSceneProbes(
 		imgsA[i] = img
 		if LumaStdDev(img) < pol.MinLumaStdDev {
 			summary.NonBlankOK = false
+			rep.FailureReason = fmt.Sprintf("blank or low-contrast frame (luma stddev < %.1f)", pol.MinLumaStdDev)
 		}
 		if nb := nonBlankPixelRatio(pngBytes); nb < minNonBlank {
 			minNonBlank = nb
@@ -856,20 +896,16 @@ func runSceneProbes(
 			rep.Screenshots = append(rep.Screenshots, rel)
 		}
 	}
-	rep.RailOK = boolPtr(railOK)
+	passUnlessFailed(&rep.RailOK)
 	rep.NonBlankRatio = round3(minNonBlank)
-	if !summary.NonBlankOK {
-		rep.FailureReason = fmt.Sprintf("blank or low-contrast frame (luma stddev < %.1f)", pol.MinLumaStdDev)
-	}
 
 	// Probe B: Motion check (adjacent checkpoints + 1-frame step at mid checkpoint)
-	motionOK := true
 	midIdx := len(checkpoints) / 2
 	tMid := checkpoints[midIdx]
 	for i := 0; i+1 < len(imgsA); i++ {
 		st := CompareTiles(imgsA[i], imgsA[i+1], pol.TileSizePx)
 		if st.MaxTileMAE < pol.MinMotionMaxTileMAE {
-			motionOK = false
+			rep.MotionOK = boolPtr(false)
 		}
 	}
 	fps := float64(task.Scene.Capture.FPS)
@@ -882,7 +918,7 @@ func runSceneProbes(
 			if pngNext, err := capturePNG(cdp); err == nil {
 				if imgNext, err := decodePNGImage(pngNext); err == nil {
 					if CompareTiles(imgsA[midIdx], imgNext, pol.TileSizePx).MaxTileMAE < pol.MinMotionMaxTileMAE {
-						motionOK = false
+						rep.MotionOK = boolPtr(false)
 					}
 				}
 			}
@@ -891,24 +927,16 @@ func runSceneProbes(
 	if cdp.outOfRedraws {
 		return summary, nil
 	}
-	rep.MotionOK = boolPtr(motionOK)
+	passUnlessFailed(&rep.MotionOK)
 
 	// Probe C: Order-independence determinism (reverse seek order)
-	detOK := true
 	var worstTileErr float64
 	for i := len(checkpoints) - 1; i >= 0; i-- {
-		if _, err := sceneSeek(cdp, checkpoints[i], nil, pol.SeekRandomTimeout); err != nil {
-			detOK = false
-			break
-		}
-		pngB, err := capturePNG(cdp)
-		if err != nil {
-			detOK = false
-			break
-		}
-		imgB, err := decodePNGImage(pngB)
-		if err != nil {
-			detOK = false
+		imgB, err := pictureAt(cdp, checkpoints[i], pol)
+		if ends(err) {
+			return summary, fmt.Errorf("determinism could not be measured: %w", err)
+		} else if err != nil {
+			rep.DeterminismOK = boolPtr(false)
 			break
 		}
 		diff := CompareTiles(imgsA[i], imgB, pol.TileSizePx)
@@ -916,46 +944,50 @@ func runSceneProbes(
 			worstTileErr = diff.MaxTileMAE
 		}
 		if diff.MaxTileMAE > pol.DeterminismMaxTileMAE {
-			detOK = false
+			rep.DeterminismOK = boolPtr(false)
 		}
 	}
-	if cdp.outOfRedraws {
-		return summary, nil
-	}
-	rep.DeterminismOK = boolPtr(detOK)
+	passUnlessFailed(&rep.DeterminismOK)
 
 	// Probe D: Off-rail 4-angle captures (left, right, high, reverse) + 2D billboard check.
 	// getCamera() alone is not trusted: every free-cam frame must also visibly differ from the
 	// on-rail checkpoint, and left from right, so a scene that snaps the camera back to the rail
 	// inside renderAt (while the contract still reports the requested pose) fails.
-	offRailOK := true
 	failOffRail := func(reason string) {
-		offRailOK = false
+		rep.OffRailOK = boolPtr(false)
 		if summary.OffRailErr == "" {
 			summary.OffRailErr = reason
 		}
 	}
 	for i, t := range checkpoints {
 		exp := SampleRail(rail, t)
-		if _, err := sceneSeek(cdp, t, nil, pol.SeekRandomTimeout); err != nil {
+		if _, err := sceneSeek(cdp, t, nil, pol.SeekRandomTimeout); ends(err) {
+			return summary, fmt.Errorf("off-rail probe could not seek to t=%.2f: %w", t, err)
+		} else if err != nil {
 			failOffRail(fmt.Sprintf("off-rail probe could not seek to t=%.2f", t))
 			continue
 		}
 		poses := ComputeOffRailPoses(exp.Pos, exp.Target, exp.VFovDeg)
 		poseImgs := make(map[string]image.Image, len(poses))
 		for _, p := range poses {
-			if err := sceneSetCamera(cdp, p, pol.SeekRandomTimeout); err != nil {
+			if err := sceneSetCamera(cdp, p, pol.SeekRandomTimeout); ends(err) {
+				return summary, fmt.Errorf("setCamera failed for off-rail pose %q at t=%.2f: %w", p.Name, t, err)
+			} else if err != nil {
 				failOffRail(fmt.Sprintf("setCamera failed for off-rail pose %q at t=%.2f", p.Name, t))
 				continue
 			}
 			got, gerr := sceneGetCamera(cdp)
-			if gerr != nil {
+			if ends(gerr) {
+				return summary, fmt.Errorf("getCamera failed after off-rail pose %q at t=%.2f: %w", p.Name, t, gerr)
+			} else if gerr != nil {
 				failOffRail(fmt.Sprintf("getCamera failed after off-rail pose %q at t=%.2f", p.Name, t))
 			} else if d := vecDist(got.Pos, p.Pos); d > 0.05 {
 				failOffRail(formatOffRailPosMismatch(p.Name, d, t))
 			}
 			pngOff, cerr := capturePNG(cdp)
-			if cerr != nil {
+			if ends(cerr) {
+				return summary, fmt.Errorf("capture failed for off-rail pose %q at t=%.2f: %w", p.Name, t, cerr)
+			} else if cerr != nil {
 				failOffRail(fmt.Sprintf("capture failed for off-rail pose %q at t=%.2f", p.Name, t))
 				continue
 			}
@@ -978,31 +1010,29 @@ func runSceneProbes(
 			rep.ParallaxFlag = true
 		}
 	}
-	if cdp.outOfRedraws {
-		return summary, nil
-	}
-	rep.OffRailOK = boolPtr(offRailOK)
+	passUnlessFailed(&rep.OffRailOK)
 
 	// Probe E: Counterfactual causal intervention (if defined by the task)
 	if cf := task.Scene.Counterfactual; cf != nil {
-		summary.CounterfactualErr = probeCounterfactual(cdp, *cf, rail.DurationS, pol)
-		if cdp.outOfRedraws {
-			return summary, nil
+		err := probeCounterfactual(cdp, *cf, rail.DurationS, pol)
+		if ends(err) {
+			return summary, fmt.Errorf("counterfactual intervention %q failed: %w", cf.Control, err)
+		} else if err != nil {
+			summary.CounterfactualErr = firstLine(err)
 		}
-		rep.CounterfactualOK = boolPtr(summary.CounterfactualErr == "")
+		rep.CounterfactualOK = boolPtr(err == nil)
 	}
 
 	// Probe F: Reload stability (same evalSeed after fresh page reload)
 	reloadOK := false
-	if img, err := pictureAfterLoad(cdp, seedURL, tMid, pol); err != nil {
+	if img, err := pictureAfterLoad(cdp, seedURL, tMid, pol); ends(err) {
+		return summary, fmt.Errorf("reload stability could not be measured: %w", err)
+	} else if err != nil {
 		summary.ReloadErr = firstLine(err)
 	} else {
 		diff := CompareTiles(imgsA[midIdx], img, pol.TileSizePx)
 		worstTileErr = math.Max(worstTileErr, diff.MaxTileMAE)
 		reloadOK = diff.MaxTileMAE <= pol.DeterminismMaxTileMAE
-	}
-	if cdp.outOfRedraws {
-		return summary, nil
 	}
 	rep.ReloadOK = boolPtr(reloadOK)
 	rep.MaxTileError = round3(worstTileErr)
@@ -1014,25 +1044,28 @@ func runSceneProbes(
 		altSeed = evalSeed + 1337
 	}
 	altURL := joinQuery(baseURL, fmt.Sprintf("?bench=1&seed=%d", altSeed))
-	if img, err := pictureAfterLoad(cdp, altURL, tMid, pol); err != nil {
+	if img, err := pictureAfterLoad(cdp, altURL, tMid, pol); ends(err) {
+		return summary, fmt.Errorf("effect of the seed could not be measured: %w", err)
+	} else if err != nil {
 		summary.SeedErr = firstLine(err)
 	} else {
 		seedOK = CompareTiles(imgsA[midIdx], img, pol.TileSizePx).DiffFrac2 >= pol.SeedDiffMinTileFraction
-	}
-	if cdp.outOfRedraws {
-		return summary, nil
 	}
 	rep.SeedSensitiveOK = boolPtr(seedOK)
 
 	// Probe H: Live-vs-Seek Parity
 	parityOK := false
-	if live, err := playAndPause(cdp, seedURL, tMid, pol); err != nil {
+	if live, err := playAndPause(cdp, seedURL, tMid, pol); ends(err) {
+		return summary, fmt.Errorf("live playback against seek(t) could not be measured: %w", err)
+	} else if err != nil {
 		summary.ParityErr = firstLine(err)
 	} else {
 		if live.playErr != nil {
 			rep.Warnings = append(rep.Warnings, "live playback: play() failed, so the check may have compared a scene that never played: "+firstLine(live.playErr))
 		}
-		if seek, err := pictureAt(cdp, live.timeS, pol); err != nil {
+		if seek, err := pictureAt(cdp, live.timeS, pol); ends(err) {
+			return summary, fmt.Errorf("live playback against seek(t) could not be measured: %w", err)
+		} else if err != nil {
 			summary.ParityErr = firstLine(err)
 		} else {
 			parityOK = CompareTiles(live.picture, seek, pol.TileSizePx).P99TileMAE <= pol.ParityP99TileMAE
@@ -1040,9 +1073,6 @@ func runSceneProbes(
 				summary.ParityErr = "Chrome lost a frame of the playback, so its last picture may be an old one"
 			}
 		}
-	}
-	if cdp.outOfRedraws {
-		return summary, nil
 	}
 	rep.ParityOK = boolPtr(parityOK)
 	return summary, nil
@@ -1119,13 +1149,12 @@ func playAndPause(cdp *cdpClient, pageURL string, tMid float64, pol Policy) (liv
 }
 
 // probeCounterfactual checks that the control changes nothing before its flip time and something visible
-// after it. It returns "" or what failed first: the step with its error, or the measured value with its
-// limit.
-func probeCounterfactual(cdp *cdpClient, cf tasks.CounterfactualSpec, durationS float64, pol Policy) string {
-	var failure string
+// after it. It returns what failed first: the step with its error, or the measured value with its limit.
+func probeCounterfactual(cdp *cdpClient, cf tasks.CounterfactualSpec, durationS float64, pol Policy) error {
+	var failure error
 	fail := func(format string, args ...any) {
-		if failure == "" {
-			failure, _, _ = strings.Cut(fmt.Sprintf(format, args...), "\n") // without a JavaScript stack
+		if failure == nil {
+			failure = fmt.Errorf(format, args...)
 		}
 	}
 	// frames captures t under both sets of controls, and compares them unless a step failed.
@@ -1139,12 +1168,12 @@ func probeCounterfactual(cdp *cdpClient, cf tasks.CounterfactualSpec, durationS 
 			}
 			if _, err := sceneSeek(cdp, t, controls, pol.SeekRandomTimeout); err != nil {
 				failed = true
-				fail("%s, seek(%.2f)%s: %v", when, t, with, err)
+				fail("%s, seek(%.2f)%s: %w", when, t, with, err)
 			}
 			raw, err := capturePNG(cdp)
 			if err != nil {
 				failed = true
-				fail("%s, capture at t=%.2f%s: %v", when, t, with, err)
+				fail("%s, capture at t=%.2f%s: %w", when, t, with, err)
 			}
 			if img, err := decodePNGImage(raw); err == nil {
 				imgs = append(imgs, img)
@@ -1164,6 +1193,9 @@ func probeCounterfactual(cdp *cdpClient, cf tasks.CounterfactualSpec, durationS 
 	tPre := math.Max(0, cf.FlipTimeS-dt)
 	if diff, ok := frames("before the flip", tPre, nil, on); ok && diff.MaxTileMAE > pol.DeterminismMaxTileMAE {
 		fail("before the flip, t=%.2f: max tile MAE %.3f, want at most %.3f", tPre, diff.MaxTileMAE, pol.DeterminismMaxTileMAE)
+	}
+	if isTimeout(failure) {
+		return failure // it decides the check, so nothing else needs an answer
 	}
 	// Post-flip causal divergence: on vs off must visibly change rendered tiles
 	tPost := math.Min(durationS, cf.FlipTimeS+dt)
@@ -1611,9 +1643,9 @@ func runRealtimeFPSPass(ctx context.Context, attempts int, cooldown time.Duratio
 	return 0, lastErr
 }
 
-func collectSessionTelemetry(cdp *cdpClient, rep *runstore.EvalReport) {
+func collectSessionTelemetry(cdp *cdpClient, rep *runstore.EvalReport) error {
 	rep.LostFrames += cdp.redraws
-	hooks, losses := collectHookHits(cdp)
+	hooks, losses, err := collectHookHits(cdp)
 	rep.RuntimeHookHits = mergeUnique(rep.RuntimeHookHits, hooks...)
 	cdp.eventMu.Lock()
 	rep.ConsoleErrors = mergeUnique(rep.ConsoleErrors, cdp.consoleErrors...)
@@ -1623,14 +1655,15 @@ func collectSessionTelemetry(cdp *cdpClient, rep *runstore.EvalReport) {
 	for _, l := range losses {
 		rep.PageErrors = mergeUnique(rep.PageErrors, l)
 	}
+	return err
 }
 
 // setGateVerdict sets Passed and the reason. Probes that ended with an error never pass, whatever the checks
-// before it found.
+// before it found. The error is the reason only if none of them failed.
 func setGateVerdict(rep *runstore.EvalReport, task tasks.Task, p probeSummary, probeErr error) {
 	if probeErr != nil {
 		rep.Passed = false
-		rep.FailureReason = probeErr.Error()
+		rep.FailureReason = cmp.Or(rep.FailureReason, sceneFault(rep, task, p), probeErr.Error())
 		return
 	}
 	rep.Passed = computeScenePass(rep, task, p)
@@ -1667,6 +1700,11 @@ func computeScenePass(rep *runstore.EvalReport, task tasks.Task, p probeSummary)
 }
 
 func firstSceneFailureReason(rep *runstore.EvalReport, task tasks.Task, p probeSummary) string {
+	return cmp.Or(sceneFault(rep, task, p), "scene failed conformance gate")
+}
+
+// sceneFault names the first rule that is broken or check that failed so far, or is empty.
+func sceneFault(rep *runstore.EvalReport, task tasks.Task, p probeSummary) string {
 	switch {
 	case rep.StarterUnmodified:
 		return starterUnmodifiedFailureReason
@@ -1722,8 +1760,10 @@ func firstSceneFailureReason(rep *runstore.EvalReport, task tasks.Task, p probeS
 			return p.OffRailErr
 		}
 		return "off-rail setCamera/getCamera probe failed"
+	case rep.RailOK != nil && rep.NonBlankRatio < 0.01:
+		return fmt.Sprintf("blank frame (%.1f%% of the pixels differ from the most frequent color)", rep.NonBlankRatio*100)
 	default:
-		return "scene failed conformance gate"
+		return ""
 	}
 }
 
@@ -1840,7 +1880,7 @@ func Shot(ctx context.Context, workDir string, opts ShotOptions) (ShotResult, er
 		dt = sess.cdp.stepTook // with redraws of lost frames
 	}
 	cam, _ := sceneGetCamera(sess.cdp)
-	hooks, losses := collectHookHits(sess.cdp)
+	hooks, losses, _ := collectHookHits(sess.cdp)
 	var std float64
 	if img, derr := decodePNGImage(pngBytes); derr == nil {
 		std = round2(LumaStdDev(img))

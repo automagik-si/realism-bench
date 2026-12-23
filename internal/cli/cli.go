@@ -1295,6 +1295,10 @@ func printScoringComparison(store *runstore.Store, taskFilter string, asJSON boo
 		Craft      int    `json:"score_craft"`
 		Efficiency int    `json:"score_efficiency"`
 		Judging    string `json:"judge_status"`
+
+		Passed      int `json:"attempts_passed"`
+		Attempts    int `json:"attempts"`
+		Unevaluated int `json:"unevaluated_attempts"`
 	}
 	var before, after struct {
 		Rows      []row    `json:"rows"`
@@ -1314,14 +1318,18 @@ func printScoringComparison(store *runstore.Store, taskFilter string, asJSON boo
 		old[r.SystemKey] = r
 	}
 	tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
-	fmt.Fprintln(tw, "RANK v2.2\tRANK v2.3\tSCORE v2.2\tSCORE v2.3\tDIFF\tCRAFT\tCOST EFF.\tPANEL\tSYSTEM")
+	fmt.Fprintln(tw, "RANK v2.2\tRANK v2.3\tSCORE v2.2\tSCORE v2.3\tDIFF\tCRAFT\tCOST EFF.\tPANEL\tPASSED\tSYSTEM")
 	for _, r := range after.Rows {
 		if r.IsReality {
 			continue
 		}
 		o := old[r.SystemKey]
-		fmt.Fprintf(tw, "%d\t%d\t%d\t%d\t%+d\t%+d\t%+d\t%s\t%s\n",
-			o.Rank, r.Rank, o.Score, r.Score, r.Score-o.Score, r.Craft-o.Craft, r.Efficiency-o.Efficiency, r.Judging, r.SystemKey)
+		attempts := fmt.Sprintf("%d of %d", r.Passed, r.Attempts)
+		if r.Unevaluated > 0 {
+			attempts += fmt.Sprintf(", %d not evaluated yet", r.Unevaluated)
+		}
+		fmt.Fprintf(tw, "%d\t%d\t%d\t%d\t%+d\t%+d\t%+d\t%s\t%s\t%s\n",
+			o.Rank, r.Rank, o.Score, r.Score, r.Score-o.Score, r.Craft-o.Craft, r.Efficiency-o.Efficiency, r.Judging, attempts, r.SystemKey)
 	}
 	return tw.Flush()
 }
