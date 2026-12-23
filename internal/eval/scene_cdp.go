@@ -2040,6 +2040,7 @@ func startSubmissionServer(ctx context.Context, workDir string, cfg app.Config) 
 	var srvLog lockedBuffer
 	srvCmd.Stdout = &srvLog
 	srvCmd.Stderr = &srvLog
+	srvCmd.WaitDelay = time.Second // a program that left the group can keep the output open
 	if err := srvCmd.Start(); err != nil {
 		return nil, "", 0, fmt.Errorf("start serve: %w", err)
 	}

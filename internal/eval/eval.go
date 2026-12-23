@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -134,6 +135,7 @@ func Run(ctx context.Context, store *runstore.Store, runID string, opts Options)
 	var srvLog lockedBuffer
 	srvCmd.Stdout = &srvLog
 	srvCmd.Stderr = &srvLog
+	srvCmd.WaitDelay = time.Second // a program that left the group can keep the output open
 	if err := srvCmd.Start(); err != nil {
 		rep.FailureReason = fmt.Sprintf("start serve: %v", err)
 		_ = store.SaveEval(bundle.Dir, rep)
@@ -242,15 +244,61 @@ func parseLenientConfig(raw []byte) (app.Config, error) {
 	}, nil
 }
 
+// runShell runs a command of a scene and gives its exit code and output. Programs that the command leaves behind
+// may write until the timeout. Then they are ended, and the exit code of the command still counts.
 func runShell(ctx context.Context, dir, script string, timeout time.Duration, extraEnv []string) (int, string) {
-	cctx, cancel := context.WithTimeout(ctx, timeout)
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	cmd := exec.CommandContext(cctx, "sh", "-c", script)
+	r, w, err := os.Pipe()
+	if err != nil {
+		return 1, err.Error()
+	}
+	defer r.Close()
+	cmd := exec.Command("sh", "-c", script)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), extraEnv...)
+	cmd.Stdout, cmd.Stderr = w, w
+	setProcessGroup(cmd)
+	err = cmd.Start()
+	_ = w.Close()
+	if err != nil {
+		return 1, err.Error()
+	}
+
 	var out lockedBuffer
-	cmd.Stdout, cmd.Stderr = &out, &out
-	err := cmd.Run()
+	written := make(chan struct{})
+	go func() {
+		_, _ = io.Copy(&out, r) // ends when no program has the output open
+		close(written)
+	}()
+	exited, collected := make(chan struct{}), false
+	go func() {
+		if waitExit(cmd) != nil { // not on this system
+			err, collected = cmd.Wait(), true
+		}
+		close(exited)
+	}()
+	for _, done := range []chan struct{}{exited, written} {
+		select {
+		case <-done:
+		case <-ctx.Done():
+		}
+	}
+	select {
+	case <-exited:
+	default:
+		_ = killProcessGroup(cmd)
+		<-exited
+	}
+	if !collected {
+		_ = killProcessGroup(cmd) // what it left behind; its ID is still reserved
+		err = cmd.Wait()
+		waitProcessGroupGone(cmd)
+	}
+	select {
+	case <-written:
+	case <-time.After(time.Second): // a program that left the group can keep the output open
+	}
 	if err == nil {
 		return 0, out.String()
 	}
