@@ -3,12 +3,11 @@ import { NO_FILTERS, useBoard, type Filters } from "../board";
 import { BestAt } from "../components/BestAt";
 import { Choose } from "../components/Choose";
 import { preloadFrames } from "../components/Frame";
-import { MomentPicker, nextMoment, type Moment } from "../components/MomentPicker";
+import { MomentPicker, type Moment } from "../components/MomentPicker";
 import { Ranking } from "../components/Ranking";
 import { Screen } from "../components/Screen";
 import { Tradeoff } from "../components/Tradeoff";
 import { PHONE, PHONE_TILES, Wall, WALL_SIZES } from "../components/Wall";
-import { hoverPlay, savesData, type Actions } from "../hoverPlay.ts";
 import { Link, setQuery } from "../nav";
 import { useWrongChipRuns, WrongChipRuns } from "../power.ts";
 import { matches, orderRows, ORDERS, type OrderKey } from "../order";
@@ -16,6 +15,7 @@ import { idText, judgeNames, severalJudges, standingText } from "../plain.ts";
 import { findScene, frameAt, middleStop, SCENES, sceneOf } from "../scenes.ts";
 import { resolveEngineFilter } from "../types";
 import { foldVariants } from "../variants.ts";
+import { nearestStop, startsByItself, useReel } from "../wallFilms.ts";
 import type { LeaderboardRow } from "../types";
 
 function firstMoment(): Moment {
@@ -34,11 +34,8 @@ export function Home({ voteCutoff }: { voteCutoff?: string }) {
   const [shown, setShown] = useState<Moment>(moment); // what the pictures show
   const [open, setOpen] = useState(-1);
   const [all, setAll] = useState(false);
-  const [playing, setPlaying] = useState(false);
+  const [stepping, setStepping] = useState(false); // the stills, where there are no films
   const latest = useRef(moment);
-  const actions = useRef<Actions>(null!);
-  const hover = useRef<ReturnType<typeof hoverPlay>>(null!);
-  hover.current ??= hoverPlay(() => actions.current);
   const folded = useMemo(() => foldVariants(wallRows ?? []).hidden, [wallRows]);
 
   const go = useCallback(
@@ -46,7 +43,7 @@ export function Home({ voteCutoff }: { voteCutoff?: string }) {
     async (next: Moment, large?: LeaderboardRow[]) => {
       latest.current = next;
       setMoment(next);
-      if (!hover.current.on) setQuery({ scene: next.scene.id, at: String(next.scene.stops[next.stop]) });
+      setQuery({ scene: next.scene.id, at: String(next.scene.stops[next.stop]) });
       const open = all ? wallRows : wallRows?.filter((r) => !folded.has(r.system_key));
       const seen = !all && window.matchMedia(PHONE).matches ? open?.slice(0, PHONE_TILES) : open;
       const srcs = (large ?? seen ?? []).map((r) => frameAt(sceneOf(r, next.scene.id)?.screenshot_url, next.stop));
@@ -56,12 +53,71 @@ export function Home({ voteCutoff }: { voteCutoff?: string }) {
     [wallRows, all, folded],
   );
   const step = useCallback((next: Moment) => void go(next), [go]);
-  actions.current = { moment, next: nextMoment(moment), playing, setPlaying, go: step };
-  useEffect(() => () => hover.current.stop(), []);
-  const playByHand = (on: boolean) => {
-    hover.current.stop();
-    setPlaying(on);
+
+  // The films start by themselves, once the first stills are there.
+  const [auto] = useState(startsByItself);
+  const [wanted, setWanted] = useState(auto); // the visitor wants them to play
+  const [mounted, setMounted] = useState(auto); // they are on the wall, playing or paused
+  const [broken, setBroken] = useState(""); // the scene of which no film can be played
+  const [near, setNear] = useState<Moment | null>(null); // the stop that the films are near
+  const passed = near && near.scene === shown.scene ? near.stop : null; // scenes have different stops
+  const [stillsThere, setStillsThere] = useState(false);
+  const playhead = useRef<HTMLSpanElement>(null);
+  const filmed = wallRows ? broken !== shown.scene.id && wallRows.some((r) => sceneOf(r, shown.scene.id)?.tile_film_url) : !plain.failed;
+  const secondOf = (m: Moment) => m.scene.stops[m.stop];
+  const reel = useReel({
+    scene: shown.scene.id,
+    from: secondOf(shown),
+    wanted,
+    covered: open >= 0,
+    onState: (state) => {
+      // The browser refused to start them, or a headset paused them.
+      if (state === "blocked" || state === "paused") setWanted(false);
+      if (state === "failed") setBroken(shown.scene.id);
+    },
+    onTime: (at, length) => {
+      if (playhead.current && length) playhead.current.style.left = `${Math.min(100, (at / length) * 100)}%`;
+      const stop = nearestStop(shown.scene.stops, at);
+      setNear((was) => (was?.stop === stop && was.scene === shown.scene ? was : { scene: shown.scene, stop }));
+    },
+  });
+  const playing = filmed ? wanted : stepping;
+  const play = (on: boolean) => {
+    if (!filmed) return setStepping(on);
+    setWanted(on);
+    if (on) setMounted(true);
+    // In a browser that refused them, the films must be started right in the tap.
+    if (on) reel.play();
+    else reel.pause();
   };
+  const choose = useCallback(
+    (next: Moment) => {
+      if (next.scene.id === moment.scene.id) {
+        setNear(null);
+        reel.seek(next.scene.stops[next.stop]);
+      } else if (!wanted) {
+        // Another scene stays still, too, until somebody plays it.
+        setMounted(false);
+        reel.end();
+      }
+      step(next);
+    },
+    [moment, wanted, reel, step],
+  );
+  useEffect(() => setNear(null), [shown.scene]);
+  useEffect(() => {
+    if (!wallRows || stillsThere) return;
+    const first = wallRows.filter((r) => !folded.has(r.system_key)).slice(0, PHONE_TILES);
+    void preloadFrames(first.map((r) => frameAt(sceneOf(r, shown.scene.id)?.screenshot_url, shown.stop)), WALL_SIZES).then(() => setStillsThere(true));
+    // Only the first pictures of the visit are waited for.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [wallRows]);
+  // What the wall shows now. The controls follow the films, but the address and the parts below do not.
+  const present = passed !== null && mounted && moment.scene === shown.scene ? { scene: moment.scene, stop: passed } : moment;
+  useEffect(() => {
+    if (passed === null && playhead.current) playhead.current.style.left = `${(secondOf(moment) / moment.scene.length) * 100}%`;
+  });
+  const before = useRef<Moment | null>(null); // the moment in the large view when it opened
 
   // An address such as /#ranking opens at that part, once everything above it has its height.
   const loaded = wallRows !== null;
@@ -87,7 +143,14 @@ export function Home({ voteCutoff }: { voteCutoff?: string }) {
 
       <div className="room">
         <div className="room-controls">
-          <MomentPicker moment={moment} shown={shown} onChange={step} playing={playing} onPlaying={playByHand} />
+          <MomentPicker
+            moment={present}
+            shown={shown}
+            onChange={filmed ? choose : step}
+            playing={playing}
+            onPlaying={play}
+            films={filmed ? { busy: wanted && (reel.state === "loading" || reel.state === "waiting"), waiting: !wanted && (!mounted || reel.state === "blocked"), playhead } : undefined}
+          />
         </div>
         {plain.failed && !wallRows ? (
           <div className="empty">
@@ -101,11 +164,15 @@ export function Home({ voteCutoff }: { voteCutoff?: string }) {
             folded={folded}
             all={all}
             onAll={() => setAll(true)}
+            reel={filmed && mounted && stillsThere ? reel : null}
+            passed={mounted ? passed : null}
             onOpen={(i) => {
-              playByHand(false);
+              setStepping(false);
+              latest.current = before.current = present;
+              setMoment(present);
+              setShown(present);
               setOpen(i);
             }}
-            onHover={savesData() ? undefined : (on) => (on && window.matchMedia(HOVER_PLAY).matches ? hover.current.enter() : hover.current.leave())}
           />
         )}
       </div>
@@ -119,7 +186,10 @@ export function Home({ voteCutoff }: { voteCutoff?: string }) {
           cutoff={plain.cutoff}
           onMoment={go}
           onIndex={setOpen}
-          onClose={() => setOpen(-1)}
+          onClose={() => {
+            setOpen(-1);
+            if (moment !== before.current) reel.seek(secondOf(moment));
+          }}
         />
       )}
 
@@ -128,9 +198,6 @@ export function Home({ voteCutoff }: { voteCutoff?: string }) {
     </>
   );
 }
-
-// The same condition as for the hint in room.css.
-const HOVER_PLAY = "(hover: hover) and (prefers-reduced-motion: no-preference)";
 
 function List({ voteCutoff, moment }: { voteCutoff?: string; moment: Moment }) {
   const [filters, setFilters] = useState<Filters>(NO_FILTERS);

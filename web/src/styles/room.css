@@ -88,7 +88,33 @@
 }
 .play:hover { background: var(--bt-hover); }
 .play svg { fill: currentColor; }
+/* The films wait for a tap, so the button has to be found. */
+.play.call { transform: scale(1.15); border-color: transparent; background: var(--room-accent); color: var(--room); }
+/* The films are on their way. A short wait shows nothing. */
+.play.busy { position: relative; }
+.play.busy::after {
+  content: "";
+  position: absolute;
+  inset: -4px;
+  border: 2px solid transparent;
+  border-top-color: var(--room-accent);
+  border-radius: 50%;
+  animation: appear 0.2s 0.6s backwards, turn 1s linear infinite;
+}
+@keyframes turn { to { transform: rotate(1turn); } }
+@keyframes appear { from { opacity: 0; } }
+@media (prefers-reduced-motion: reduce) { .play.busy::after { animation: appear 0.2s 0.6s backwards; } }
 .timeline { position: relative; flex: 1; height: 62px; margin-right: 8px; }
+.playhead {
+  position: absolute;
+  top: 9px;
+  width: 4px;
+  height: 28px;
+  margin-left: -2px;
+  border-radius: 2px;
+  background: var(--room-accent);
+  pointer-events: none;
+}
 .track { position: absolute; left: 0; right: 0; top: 24px; height: 2px; background: var(--room-line); }
 .stop {
   position: absolute;
@@ -123,10 +149,20 @@
   background: var(--room-accent);
 }
 
+/* With films the bar is their clock, and the moment they are near is a full dot. */
+.films .stop:has(:checked) .stop-mark {
+  top: 17px;
+  width: 12px;
+  height: 12px;
+  margin-left: -6px;
+  border-radius: 50%;
+}
+
 /* The wall */
+.tile-picture { position: relative; display: block; }
+.tile-film { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; opacity: 0; pointer-events: none; }
+.tile-film.on { opacity: 1; transition: opacity 0.15s; }
 .wall-note { padding: 2px var(--gutter) 12px; color: var(--room-muted); }
-.hover-hint { display: none; }
-@media (hover: hover) and (prefers-reduced-motion: no-preference) { .hover-hint { display: inline; } }
 .wall-more { display: none; padding: 0 var(--gutter) 28px; }
 .wall-more.folded { display: block; }
 .tile-score .none { font-weight: 400; color: var(--room-muted); }

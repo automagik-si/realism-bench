@@ -523,6 +523,12 @@ func TestSubmitUploadsWebCopyWithoutTouchingTheLocalRun(t *testing.T) {
 	if err != nil || len(web) == 0 || len(web) >= len(masterBytes) {
 		t.Fatalf("web copy: err=%v size=%d master=%d", err, len(web), len(masterBytes))
 	}
+	tile, err := exec.Command("ffprobe", "-v", "error", "-select_streams", "v",
+		"-show_entries", "stream=codec_name,width,height,nb_frames,color_space", "-of", "csv=p=0",
+		filepath.Join(dir, filepath.FromSlash(runstore.TileFilmFile))).Output()
+	if err != nil || strings.TrimSpace(string(tile)) != "h264,640,360,bt709,30" {
+		t.Fatalf("tile film stream: err=%v got %q", err, tile)
+	}
 	if got, err := os.ReadFile(filepath.Join(dir, "showcase.mp4")); err != nil || !bytes.Equal(got, masterBytes) {
 		t.Fatalf("uploaded master differs from the local one (err=%v)", err)
 	}
@@ -534,5 +540,68 @@ func TestSubmitUploadsWebCopyWithoutTouchingTheLocalRun(t *testing.T) {
 		filepath.Join(dir, filepath.FromSlash(runstore.WebCopyFile))).Output()
 	if err != nil || strings.TrimSpace(string(probe)) != "h264,320,180,bt709,30" {
 		t.Fatalf("web copy stream: err=%v got %q", err, probe)
+	}
+}
+
+// The home page asks only for the tile films that exist, and a new master takes the old one away.
+func TestTileFilmIsListedServedAndLeavesWithItsMaster(t *testing.T) {
+	st, ts := webCopyServer(t)
+	id := seedV22Run(t, st, v22FixtureOpts{Task: "r-glass-counter", Model: "model-a", Eval: &runstore.EvalReport{Passed: true, VideoFile: "showcase.mp4"}})
+	dir, err := st.RunDir(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(dir, "showcase.mp4"), webTestMaster)
+	b, err := st.Load(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listed := func() string {
+		t.Helper()
+		var board struct {
+			Rows []struct {
+				Scenes []struct {
+					Film string `json:"tile_film_url"`
+				} `json:"scene_scores"`
+			} `json:"rows"`
+		}
+		getJSON(t, ts.URL+"/api/v1/leaderboard?suite=2.0", &board)
+		var all string
+		for _, r := range board.Rows {
+			for _, s := range r.Scenes {
+				all += s.Film
+			}
+		}
+		return all
+	}
+	if got := listed(); got != "" {
+		t.Fatalf("listed %q before there is one", got)
+	}
+	if code := postRunFile(t, ts, b.Meta.ID, "kind=tile", "wrong", strings.NewReader(fakeMP4("tile"))); code != http.StatusUnauthorized {
+		t.Fatalf("without the token: got %d, want 401", code)
+	}
+	if code := postRunFile(t, ts, b.Meta.ID, "kind=tile", "tok", strings.NewReader("no film")); code != http.StatusBadRequest {
+		t.Fatalf("not an MP4: got %d, want 400", code)
+	}
+	for _, kind := range []string{"web", "tile"} {
+		if code := postRunFile(t, ts, b.Meta.ID, "kind="+kind, "tok", strings.NewReader(fakeMP4(kind))); code != http.StatusOK {
+			t.Fatalf("%s: got %d", kind, code)
+		}
+	}
+	want := "/media/" + runstore.PublicRunID(b.Meta) + "/" + runstore.TileFilmFile
+	if got := listed(); got != want {
+		t.Fatalf("listed %q, want %q", got, want)
+	}
+	if code, body := getMedia(t, ts, b.Meta.ID, runstore.TileFilmFile); code != http.StatusOK || body != fakeMP4("tile") {
+		t.Fatalf("tile film: got %d %q", code, body)
+	}
+	if code := postRunFile(t, ts, b.Meta.ID, "kind=video&offset=0", "tok", strings.NewReader(webTestMaster)); code != http.StatusOK {
+		t.Fatalf("new master: got %d", code)
+	}
+	if names := webDirEntries(t, b.Dir); len(names) != 0 {
+		t.Fatalf("a new master left %v", names)
+	}
+	if got := listed(); got != "" {
+		t.Fatalf("still listed: %q", got)
 	}
 }

@@ -1,9 +1,10 @@
-import { useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { Moment } from "./MomentPicker";
 import { frameAt, sceneOf, timecode } from "../scenes.ts";
 import type { LeaderboardRow } from "../types";
 import { effortText, judgeWord, missingPicture, modelName, orderText, severalJudges } from "../plain.ts";
 import { sceneJudge } from "../values.ts";
+import { MOST_FILMS, MOST_FILMS_PHONE, pickTiles, type Reel } from "../wallFilms.ts";
 import { Frame } from "./Frame";
 
 export const WALL_SIZES = "(max-width: 639px) 50vw, (max-width: 999px) 33vw, (max-width: 1699px) 25vw, 20vw";
@@ -23,13 +24,15 @@ function needsEffort(rows: LeaderboardRow[]): Set<string> {
 interface Props {
   rows: LeaderboardRow[] | null;
   shown: Moment;
+  /** The films play here. Without it, all pictures are stills. */
+  reel?: Reel | null;
+  /** The stop that the films are near now. Pictures without a film follow them there. */
+  passed?: number | null;
   /** The variants that wait until all is true, by system_key. Phones also wait with whatever comes after PHONE_TILES. */
   folded?: ReadonlySet<string>;
   all: boolean;
   onAll: () => void;
   onOpen: (index: number) => void;
-  /** The mouse rests on the pictures, or has left them. */
-  onHover?: (on: boolean) => void;
 }
 
 const NONE: ReadonlySet<string> = new Set();
@@ -39,8 +42,9 @@ export const PHONE_TILES = 8;
 export const PHONE = "(max-width: 639px)";
 
 /** The same second of the same scene, from every model, in the order of the list. */
-export function Wall({ rows, shown, folded = NONE, all, onAll, onOpen, onHover }: Props) {
+export function Wall({ rows, shown, folded = NONE, all, onAll, onOpen, reel, passed = null }: Props) {
   const list = useRef<HTMLUListElement>(null);
+  const films = usePicked(list, reel ?? null, `${rows?.length}|${all}`);
   useEffect(() => {
     // The button that was pressed is gone, so the first new picture takes the focus.
     if (!all) return;
@@ -74,26 +78,23 @@ export function Wall({ rows, shown, folded = NONE, all, onAll, onOpen, onHover }
     <>
     <p className="wall-note">
       {orderText(rows)} The number is {severalJudges(panel) ? "the AI judges' mean score" : "an AI judge's score"} for this scene, out of 100.
-      {onHover && <span className="hover-hint"> Rest the mouse on a picture to play them all.</span>}
     </p>
-    <ul
-      className={all ? "wall all" : "wall"}
-      ref={list}
-      onPointerEnter={(e) => e.pointerType === "mouse" && onHover?.(true)}
-      onPointerLeave={(e) => e.pointerType === "mouse" && onHover?.(false)}
-    >
+    <ul className={all ? "wall all" : "wall"} ref={list}>
       {rows.map((row, i) => {
         if (!all && folded.has(row.system_key)) return null;
         const scene = sceneOf(row, shown.scene.id);
         const name = modelName(row);
         const judged = sceneJudge(scene);
         return (
-          <li key={row.system_key} className="tile">
+          <li key={row.system_key} className="tile" data-tile={row.system_key}>
             <button type="button" onClick={() => onOpen(i)}>
-              <Frame
-                src={frameAt(scene?.screenshot_url, shown.stop)}
-                alt={`${shown.scene.name} at ${timecode(shown.scene.stops[shown.stop])}, made by ${name}`}
-                sizes={WALL_SIZES}
+              <Picture
+                film={films.includes(row.system_key) ? scene?.tile_film_url : undefined}
+                reel={reel}
+                shot={scene?.screenshot_url}
+                shown={shown}
+                stop={passed ?? shown.stop}
+                name={name}
                 eager={i < 8}
                 missing={missingPicture(scene)}
               />
@@ -119,4 +120,101 @@ export function Wall({ rows, shown, folded = NONE, all, onAll, onOpen, onHover }
     )}
     </>
   );
+}
+
+/** The tiles that get a film, by system_key. Scrolling, more tiles and a turned phone change them. */
+function usePicked(list: React.RefObject<HTMLUListElement | null>, reel: Reel | null, tiles: string): string[] {
+  const [picked, setPicked] = useState<string[]>([]);
+  const inView = reel?.inView;
+  useEffect(() => {
+    if (!inView || !list.current) return setPicked([]);
+    let timer = 0;
+    const look = () => {
+      timer = 0;
+      const top = document.querySelector(".room-controls")?.getBoundingClientRect().bottom ?? 0;
+      const places = [...(list.current?.children ?? [])].map((li) => {
+        const box = li.getBoundingClientRect();
+        return { key: (li as HTMLElement).dataset.tile ?? "", top: box.top, bottom: box.bottom };
+      });
+      const most = window.matchMedia(PHONE).matches ? MOST_FILMS_PHONE : MOST_FILMS;
+      setPicked((was) => {
+        const next = pickTiles(places, Math.max(0, top), window.innerHeight, most, was);
+        // With nothing in view the films wait where they are, for when the visitor comes back.
+        return !next.length || next.join() === was.join() ? was : next;
+      });
+      inView(places.some((p) => p.bottom > p.top && p.bottom > 0 && p.top < window.innerHeight));
+    };
+    const later = () => (timer ||= window.setTimeout(look, 150));
+    look();
+    window.addEventListener("scroll", later, { passive: true });
+    window.addEventListener("resize", later);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener("scroll", later);
+      window.removeEventListener("resize", later);
+    };
+  }, [list, inView, tiles]);
+  return picked;
+}
+
+interface PictureProps {
+  film?: string;
+  reel?: Reel | null;
+  shot?: string;
+  shown: Moment;
+  /** The stop to show while there is no film. */
+  stop: number;
+  name: string;
+  eager: boolean;
+  missing: string;
+}
+
+/** A still, and over it the film as soon as it really runs. */
+function Picture({ film, reel, shot, shown, stop, name, eager, missing }: PictureProps) {
+  const [runs, setRuns] = useState("");
+  const [gone, setGone] = useState("");
+  const on = Boolean(film) && runs === film;
+  // Under a film the still stays as it is: nobody sees it, and a new one would have to be loaded.
+  const under = useRef(stop);
+  if (!on) under.current = stop;
+  return (
+    <span className="tile-picture">
+      <Frame
+        src={frameAt(shot, under.current)}
+        alt={`${shown.scene.name}${on ? "" : ` at ${timecode(shown.scene.stops[under.current])}`}, made by ${name}`}
+        sizes={WALL_SIZES}
+        eager={eager}
+        missing={missing}
+      />
+      {film && reel && film !== gone && <Film key={film} src={film} join={reel.join} on={on} onRuns={setRuns} onGone={setGone} />}
+    </span>
+  );
+}
+
+function Film({ src, join, on, onRuns, onGone }: { src: string; join: Reel["join"]; on: boolean; onRuns: (src: string) => void; onGone: (src: string) => void }) {
+  const video = useRef<HTMLVideoElement>(null);
+  const start = useCallback(
+    (v: HTMLVideoElement) => {
+      let here = true;
+      const show = () => here && onRuns(src);
+      v.src = src;
+      const leave = join(
+        v,
+        // Its first picture has to be painted before it may cover the still.
+        () => (v.requestVideoFrameCallback ? v.requestVideoFrameCallback(show) : show()),
+        () => onGone(src),
+      );
+      return () => {
+        here = false;
+        leave();
+        onRuns("");
+        // Without this the browser goes on loading it.
+        v.removeAttribute("src");
+        v.load();
+      };
+    },
+    [src, join, onRuns, onGone],
+  );
+  useEffect(() => start(video.current!), [start]);
+  return <video ref={video} className={on ? "tile-film on" : "tile-film"} muted playsInline preload="auto" disablePictureInPicture disableRemotePlayback tabIndex={-1} aria-hidden="true" />;
 }

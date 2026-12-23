@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createServer } from "vite";
-import { hoverPlay, REST_MS } from "../src/hoverPlay.ts";
+import { nearestStop, pickTiles } from "../src/wallFilms.ts";
 import { isFastest, picks } from "../src/picks.ts";
 import { foldVariants } from "../src/variants.ts";
 
@@ -264,49 +264,43 @@ const board = async (filters, rows, more) => {
   }
 };
 
-test("the wall offers to play under the mouse only where it does", async () => {
-  await board({}, LIST(), { provisional: true });
-  const home = (connection) => {
+test("the home page shows a film's play button only where it has films", async () => {
+  const film = (r) => ({ ...r, scene_scores: [{ id: "r-wet-lot", tile_film_url: "/media/r-wet-lot/x/web/tile.mp4" }] });
+  const html = async (rows, { reduce = false, saveData = false } = {}) => {
+    await board({}, rows, { provisional: true });
     const old = Object.getOwnPropertyDescriptor(globalThis, "navigator");
-    Object.defineProperty(globalThis, "navigator", { value: { connection }, configurable: true });
+    Object.defineProperty(globalThis, "navigator", { value: { connection: { saveData } }, configurable: true });
+    window.matchMedia = (q) => ({ matches: reduce && q.includes("reduce") });
     try {
-      return text(Home.Home, {});
+      return renderToStaticMarkup(createElement(Home.Home, {}));
     } finally {
+      delete window.matchMedia;
       Object.defineProperty(globalThis, "navigator", old);
     }
   };
-  assert.match(home(undefined), /Rest the mouse on a picture to play them all/);
-  assert.match(home({ saveData: false }), /Rest the mouse/);
-  assert.doesNotMatch(home({ saveData: true }), /Rest the mouse/);
+  const stills = await html(LIST());
+  assert.match(stills, /aria-label="Step through the stills"/);
+  assert.doesNotMatch(stills, /playhead|M4\.5 2\.5v11l9-5\.5z/, "no clock, and no triangle of a player");
+  const films = await html(LIST().map(film));
+  assert.match(films, /aria-label="Pause the films"/, "they start by themselves");
+  for (const wish of [{ reduce: true }, { saveData: true }]) assert.match(await html(LIST().map(film), wish), /play call" aria-label="Play the films"/);
+  assert.match(films, /playhead/);
+  // Films come only in a browser, once the stills are there. Without one, or before, the stills stay.
+  assert.doesNotMatch(films, /<video/);
 });
 
-test("playing under the mouse leaves the visitor's choice and the address alone", (t) => {
-  t.mock.timers.enable({ apis: ["setTimeout"] });
-  const log = [];
-  const now = { moment: "a", next: "b", playing: false, setPlaying: (on) => log.push(on ? "play" : "stop"), go: (m) => log.push(`${m}${hover.on ? "" : " chosen"}`) };
-  const hover = hoverPlay(() => now);
-  hover.enter();
-  t.mock.timers.tick(REST_MS - 1);
-  assert.deepEqual(log, [], "passing over it plays nothing");
-  Object.assign(now, { moment: "c", next: "d" }); // changed with the keyboard meanwhile
-  t.mock.timers.tick(1);
-  assert.deepEqual(log.splice(0), ["d", "play"]);
-  hover.leave();
-  assert.deepEqual(log.splice(0), ["stop", "c"], "back to the moment that was chosen, not written to the address");
-  // Whatever the visitor chooses meanwhile stays.
-  hover.enter();
-  t.mock.timers.tick(REST_MS);
-  hover.stop();
-  log.length = 0;
-  hover.leave();
-  assert.deepEqual(log, []);
-  // Leaving in time, and a wall that already plays.
-  hover.enter();
-  hover.leave();
-  now.playing = true;
-  hover.enter();
-  t.mock.timers.tick(9999);
-  assert.deepEqual(log, []);
+test("films go to the pictures in view, the middle ones first, and stay for a small scroll", () => {
+  // Two columns of rows 150 high, as on a phone.
+  const tiles = (scroll) => Array.from({ length: 12 }, (_, i) => ({ key: `t${i}`, top: (i >> 1) * 150 - scroll, bottom: (i >> 1) * 150 + 140 - scroll }));
+  assert.deepEqual(pickTiles(tiles(0), 0, 320, 6), ["t0", "t1", "t2", "t3"], "a row that only looks in gets none");
+  assert.deepEqual(pickTiles(tiles(0), 0, 900, 6), ["t4", "t5", "t6", "t7", "t8", "t9"], "no more than the limit");
+  const has = pickTiles(tiles(0), 0, 750, 6);
+  assert.deepEqual(has, ["t2", "t3", "t4", "t5", "t6", "t7"]);
+  assert.deepEqual(pickTiles(tiles(60), 0, 750, 6, has), has);
+  assert.deepEqual(pickTiles(tiles(300), 0, 750, 6, has).at(-1), "t11");
+  assert.deepEqual(pickTiles(tiles(5000), 0, 750, 6), []);
+  assert.deepEqual(pickTiles([{ key: "folded", top: 0, bottom: 0 }], 0, 750, 6), [], "a hidden tile has no height");
+  assert.deepEqual([0, 3.4, 3.6, 6.4, 6.6, 9.9].map((t) => nearestStop([2, 5, 8], t)), [0, 0, 1, 1, 2, 2]);
 });
 
 test("the tabs of a run know the scenes of a setup that is not in the ranking", async () => {
