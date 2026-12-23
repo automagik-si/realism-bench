@@ -347,12 +347,12 @@ func (s *Server) handlePanelReport(w http.ResponseWriter, r *http.Request, runID
 		writeErr(w, http.StatusMethodNotAllowed, "PATCH required")
 		return
 	}
-	jr, err := decodeJudgeReport(http.MaxBytesReader(w, r.Body, 512<<10))
+	jr, err := decodeJudgeReport(r.Body)
 	if err == nil {
 		err = checkPanelReport(jr)
 	}
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
+		writeJudgeErr(w, err)
 		return
 	}
 	saved, pubID, code, msg := func() (runstore.JudgeReport, string, int, string) {

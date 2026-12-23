@@ -120,6 +120,9 @@ type Server struct {
 	// both validate against the state before the other and together store a self-judging pair.
 	patchMu sync.Mutex
 
+	uploadsMu sync.Mutex
+	uploads   map[string]*runUploads // by the folder of the run
+
 	// voteMu serializes the duplicate check, append and Voted mark of every vote on a film, so one
 	// challenge is recorded once and one verified human votes once per film. arenaVoteMu does the
 	// same for pairs and matchups.
@@ -5835,7 +5838,12 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	defer s.runsChanged()
+	r.Body = http.MaxBytesReader(w, r.Body, maxRunBytes)
 	if err := r.ParseMultipartForm(submitMemory); err != nil {
+		if tooLarge := (*http.MaxBytesError)(nil); errors.As(err, &tooLarge) {
+			writeRunFull(w)
+			return
+		}
 		if pathErr := (*os.PathError)(nil); errors.As(err, &pathErr) {
 			writeStoreErr(w, r, "failed to store submission", err)
 			return
@@ -5950,7 +5958,7 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 			}
 			jr, err := decodeJudgeReport(strings.NewReader(vals[0]))
 			if err != nil {
-				writeErr(w, http.StatusBadRequest, err.Error())
+				writeJudgeErr(w, err)
 				return
 			}
 			// Validate source run_id binding BEFORE assigning a new cloud run ID so a wrong-ID
@@ -6107,12 +6115,28 @@ func judgeModelKeys(model string) []string {
 	return []string{strip(canon), strip(leaf)}
 }
 
+// maxJudgeBytes is the limit for one judge report, on every way to send one. The largest so far has 10 KB.
+const maxJudgeBytes = 512 << 10
+
+var errJudgeTooLarge = fmt.Errorf("the judge report is larger than %d KB", maxJudgeBytes>>10)
+
+func writeJudgeErr(w http.ResponseWriter, err error) {
+	code := http.StatusBadRequest
+	if errors.Is(err, errJudgeTooLarge) {
+		code = http.StatusRequestEntityTooLarge
+	}
+	writeErr(w, code, err.Error())
+}
+
 // decodeJudgeReport decodes a judge report from JSON and requires "overall" to be present as a
 // number: a missing or null score would otherwise decode as a legitimate 0.
 func decodeJudgeReport(r io.Reader) (runstore.JudgeReport, error) {
-	raw, err := io.ReadAll(r)
+	raw, err := io.ReadAll(io.LimitReader(r, maxJudgeBytes+1))
 	if err != nil {
 		return runstore.JudgeReport{}, fmt.Errorf("invalid judge JSON: %v", err)
+	}
+	if len(raw) > maxJudgeBytes {
+		return runstore.JudgeReport{}, errJudgeTooLarge
 	}
 	if strings.TrimSpace(string(raw)) == "" {
 		return runstore.JudgeReport{}, fmt.Errorf("invalid judge JSON: empty report")
@@ -6317,16 +6341,11 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 		}
 		runID := strings.TrimSuffix(rest, "/judge")
 		// The body is read before the PATCH lock is taken, so a slow client never holds it.
-		body, err := io.ReadAll(io.LimitReader(r.Body, 512<<10))
-		if err != nil {
-			writeErr(w, http.StatusBadRequest, "invalid judge JSON: "+err.Error())
-			return
-		}
 		// Decoding and the run-independent checks also run before the lock, which only
 		// guards the load-validate-save sequence against the stored run.
-		jr, err := decodeJudgeReport(bytes.NewReader(body))
+		jr, err := decodeJudgeReport(r.Body)
 		if err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
+			writeJudgeErr(w, err)
 			return
 		}
 		if err := validateJudgeReportShape(jr); err != nil {
@@ -6514,31 +6533,32 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, "missing or invalid file name")
 			return
 		}
-		if err := os.MkdirAll(filepath.Join(dir, kind), 0o755); err != nil {
-			writeStoreErr(w, r, "could not store the file", err)
-			return
-		}
 		target = filepath.Join(dir, kind, name)
 	default:
 		writeErr(w, http.StatusBadRequest, "kind must be video, web, tile, light, screenshots, offrail, or segments")
 		return
 	}
 
-	var src *os.File
+	body, length, answer := io.Reader(r.Body), r.ContentLength, "written"
+	var offset int64
 	if copyFrom := strings.TrimSpace(r.URL.Query().Get("copy_from")); copyFrom != "" {
 		if kind != "segments" || copyFrom != "showcase.mp4" {
 			writeErr(w, http.StatusBadRequest, "copy_from only supports showcase.mp4 -> segments")
 			return
 		}
-		src, err = os.Open(filepath.Join(dir, "showcase.mp4"))
+		src, err := os.Open(filepath.Join(dir, "showcase.mp4"))
 		if err != nil {
 			writeErr(w, http.StatusNotFound, "showcase.mp4 not uploaded yet")
 			return
 		}
 		defer src.Close()
-	}
-	var offset int64
-	if offStr := strings.TrimSpace(r.URL.Query().Get("offset")); offStr != "" && src == nil {
+		st, err := src.Stat()
+		if err != nil {
+			writeStoreErr(w, r, "could not store the file", err)
+			return
+		}
+		body, length, answer = src, st.Size(), "copied"
+	} else if offStr := strings.TrimSpace(r.URL.Query().Get("offset")); offStr != "" {
 		parsed, err := strconv.ParseInt(offStr, 10, 64)
 		if err != nil || parsed < 0 {
 			writeErr(w, http.StatusBadRequest, "invalid offset")
@@ -6547,8 +6567,8 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 		offset = parsed
 	}
 
-	// Any write to a film makes its small copy stale. The copy goes once the request is known to be
-	// good, and again after the write, for a copy that was uploaded in between.
+	// Any write to a film makes its small copy stale. The copy goes right before the write, and again
+	// after it, for a copy that was uploaded in between.
 	var stale []smallCopy
 	switch kind {
 	case "video":
@@ -6556,55 +6576,22 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 	case "segments":
 		stale = []smallCopy{{dir: runstore.LightDir, name: name}}
 	}
-	for _, c := range stale {
-		if err := s.removeSmallCopy(dir, c); err != nil {
-			writeErr(w, http.StatusInternalServerError, "failed to remove the old small copy")
-			return
+	n, err := s.saveFile(dir, target, offset, length, body, func() error {
+		for _, c := range stale {
+			if err := s.removeSmallCopy(dir, c); err != nil {
+				return fmt.Errorf("remove the old small copy: %w", err)
+			}
 		}
-		defer func() { _ = s.removeSmallCopy(dir, c) }()
-	}
-
-	if src != nil {
-		dst, err := os.Create(target)
-		if err != nil {
-			writeStoreErr(w, r, "could not store the file", err)
-			return
-		}
-		n, cerr := io.Copy(dst, src)
-		_ = dst.Close()
-		if cerr != nil {
-			writeStoreErr(w, r, "could not store the file", cerr)
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "copied": n})
-		return
-	}
-
-	flags := os.O_CREATE | os.O_WRONLY
-	if offset == 0 {
-		flags |= os.O_TRUNC
-	}
-	dst, err := os.OpenFile(target, flags, 0o644)
-	if err != nil {
+		return nil
+	})
+	switch {
+	case errors.Is(err, errRunFull):
+		writeRunFull(w)
+	case err != nil:
 		writeStoreErr(w, r, "could not store the file", err)
-		return
+	default:
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, answer: n})
 	}
-	if offset > 0 {
-		if _, err := dst.Seek(offset, io.SeekStart); err != nil {
-			_ = dst.Close()
-			writeStoreErr(w, r, "could not store the file", err)
-			return
-		}
-	}
-	n, cerr := io.Copy(dst, r.Body)
-	if err := dst.Close(); err != nil && cerr == nil {
-		cerr = err
-	}
-	if cerr != nil {
-		writeStoreErr(w, r, "could not store the file", cerr)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "written": n})
 }
 
 func (s *Server) handlePreview(w http.ResponseWriter, r *http.Request) {

@@ -60,6 +60,14 @@ func SetSubmitMemory(t *testing.T, bytes int64) {
 	t.Cleanup(func() { submitMemory = old })
 }
 
+// SetMaxRunBytes changes the limit for all files of a run for one test.
+func SetMaxRunBytes(t *testing.T, bytes int64) {
+	t.Helper()
+	old := maxRunBytes
+	maxRunBytes = bytes
+	t.Cleanup(func() { maxRunBytes = old })
+}
+
 // KeepV22Default makes v2.2 the default again for one test, as it was before v2.3.
 func KeepV22Default(t *testing.T) {
 	t.Helper()
