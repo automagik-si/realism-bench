@@ -110,6 +110,24 @@ type Task struct {
 	RailBytes []byte `json:"-"`
 }
 
+// ArenaSegmentSeconds is the length of the segment seg_<n>.mp4 that the evaluator cuts from the film.
+func (t Task) ArenaSegmentSeconds(name string) (seconds float64, ok bool) {
+	if t.Scene == nil {
+		return 0, false
+	}
+	segments := t.Scene.ArenaSegmentsS
+	if len(segments) == 0 {
+		segments = [][2]float64{{0, t.Scene.DurationS}}
+	}
+	for i, seg := range segments {
+		if name == fmt.Sprintf("seg_%d.mp4", i) {
+			seconds = min(seg[1], t.Scene.DurationS) - seg[0]
+			return seconds, seconds > 0
+		}
+	}
+	return 0, false
+}
+
 func (t Task) IsScene() bool {
 	return t.Kind == "scene" && t.Scene != nil
 }

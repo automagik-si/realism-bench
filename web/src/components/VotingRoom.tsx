@@ -1,7 +1,9 @@
 import "../styles/vote.css";
-import { useCallback, useEffect, useRef, useState, type ReactNode, type VideoHTMLAttributes } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import type { Ballot } from "../ballot.ts";
-import { pressPlay, watchedEnough } from "../ballot.ts";
+import { watchedEnough } from "../ballot.ts";
+import type { TogetherState } from "../together.ts";
+import { useTogether } from "../useTogether.ts";
 import { modelName, effortText } from "../plain.ts";
 import { timeText } from "../values.ts";
 import { SCENES, sceneName } from "../scenes.ts";
@@ -24,6 +26,10 @@ interface Props {
   round: string;
   /** One film, or two that play together. Voting opens when every one has been watched. */
   films: VotingFilm[];
+  /** All of them are light clips. */
+  light: boolean;
+  /** Called once every film of a round is there: time to load the next ones. Not with data saver. */
+  onLoaded: () => void;
   /** Offered when a film does not load. */
   onSkip: () => void;
   onKey: (key: string, open: boolean) => void;
@@ -33,77 +39,48 @@ interface Props {
   children: (open: boolean) => ReactNode;
 }
 
+function savesData(): boolean {
+  return Boolean((navigator as { connection?: { saveData?: boolean } }).connection?.saveData);
+}
 function wantsCalm(): boolean {
-  const saveData = (navigator as { connection?: { saveData?: boolean } }).connection?.saveData;
-  return Boolean(saveData) || window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  return savesData() || window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 }
 
 /**
  * The page for everything a visitor judges with their own eyes: a question, one or two films as
  * large as the window allows, and the answers below them. It knows nothing about the vote itself.
  */
-export function VotingRoom({ title, note, tools, round, films, onSkip, onKey, status, children }: Props) {
-  const videos = useRef<(HTMLVideoElement | null)[]>([]);
+export function VotingRoom({ title, note, tools, round, films, light, onLoaded, onSkip, onKey, status, children }: Props) {
   const heading = useRef<HTMLHeadingElement>(null);
   const stage = useRef<HTMLDivElement>(null);
-  const started = useRef(new Set<number>());
   const [calm] = useState(wantsCalm);
-  const [playing, setPlaying] = useState(false);
-  const [watched, setWatched] = useState<number[]>([]);
-  const [broken, setBroken] = useState<number[]>([]);
-  const [tries, setTries] = useState<Record<number, number>>({});
-  const open = films.every((f, i) => f.src && watched.includes(i)) && broken.length === 0;
+  const [watched, setWatched] = useState(false);
+  const show = useTogether(films.map((f) => f.src), {
+    whole: light,
+    autoplay: !calm,
+    onTime: (at, length) => watchedEnough(at, length) && setWatched(true),
+  });
+  const { state, failed, play, toggle } = show;
+  const playing = state === "playing" || state === "waiting";
+  const several = films.length > 1;
+  const open = watched && failed.length === 0 && films.every((f) => f.src);
 
-  const mounted = useRef(false);
+  const there = state !== "loading" && state !== "failed";
   useEffect(() => {
-    started.current.clear();
-    setWatched([]);
-    setPlaying(false);
-    setBroken([]);
-    setTries({});
-    if (mounted.current && !round) {
+    if (there && !savesData()) onLoaded();
+  }, [there, round, onLoaded]);
+
+  const last = useRef(round);
+  useEffect(() => {
+    setWatched(false);
+    // The round before this one may be followed by "" or, when the next one was there already, by it.
+    if (last.current && last.current !== round) {
       // The button that was pressed is gone.
       if (document.activeElement === document.body) heading.current?.focus({ preventScroll: true });
       if ((stage.current?.getBoundingClientRect().top ?? 0) < 0) stage.current?.scrollIntoView();
     }
-    mounted.current = true;
+    last.current = round;
   }, [round]);
-
-  // A film that did not load is not there.
-  const live = useCallback(() => videos.current.filter((v) => v !== null), []);
-  const each = useCallback((what: (v: HTMLVideoElement) => void) => live().forEach(what), [live]);
-  const look = useCallback(() => setPlaying(live().some((v) => !v.paused)), [live]);
-  useEffect(look, [look, broken]);
-
-  const play = useCallback(
-    (at: number) => {
-      each((v) => {
-        if (Math.abs(v.currentTime - at) > 0.05) v.currentTime = at;
-        v.play().catch(() => {});
-      });
-    },
-    [each],
-  );
-
-  const toggle = useCallback(() => {
-    if (!live().length) return;
-    const act = pressPlay(live());
-    if (act === "pause") each((v) => v.pause());
-    else play(act.from);
-  }, [live, each, play]);
-
-  const fail = (i: number) => setBroken((b) => (b.includes(i) ? b : [...b, i]));
-
-  /** The film that loaded first goes back to where the other one starts, so that they run together. */
-  function together(i: number) {
-    if (started.current.has(i)) return;
-    started.current.add(i);
-    if (films.length < 2 || started.current.size < films.length) return;
-    const at = Math.min(...videos.current.map((v) => v?.currentTime ?? 0));
-    each((v) => {
-      if (v.currentTime - at > 0.05) v.currentTime = at;
-    });
-  }
 
   useEffect(() => {
     function press(e: KeyboardEvent) {
@@ -135,47 +112,23 @@ export function VotingRoom({ title, note, tools, round, films, onSkip, onKey, st
         {tools && <div className="vote-tools">{tools}</div>}
       </header>
 
-      <div ref={stage} className={films.length > 1 ? "vote-films two" : "vote-films"}>
+      <div ref={stage} className={several ? "vote-films two" : "vote-films"}>
         {films.map((film, i) => (
           <figure key={i}>
-            {!film.src ? (
-              <div className="frame frame-missing">Loading</div>
-            ) : broken.includes(i) ? (
-              <div className="frame vote-broken" role="alert">
-                <p>{films.length > 1 ? `${film.label} did not load.` : "The film did not load."}</p>
-                <div className="buttons">
-                  <button
-                    type="button"
-                    className="button"
-                    onClick={() => {
-                      started.current.delete(i);
-                      setBroken((b) => b.filter((n) => n !== i));
-                      setTries((t) => ({ ...t, [i]: (t[i] ?? 0) + 1 }));
-                    }}
-                  >
-                    Try again
-                  </button>
-                  <button type="button" className="button quiet" onClick={onSkip}>{films.length > 1 ? "Show other films" : "Show another film"}</button>
+            <div className="film">
+              <video ref={show.hold(i)} aria-label={`${film.label}. It has no sound.`} muted playsInline onClick={toggle} />
+              {failed.includes(i) ? (
+                <div className="film-note vote-broken" role="alert">
+                  <p>{several ? `${film.label} did not load.` : "The film did not load."}</p>
+                  <div className="buttons">
+                    <button type="button" className="button" onClick={show.retry}>Try again</button>
+                    <button type="button" className="button quiet" onClick={onSkip}>{several ? "Show other films" : "Show another film"}</button>
+                  </div>
                 </div>
-              </div>
-            ) : (
-              <Film
-                key={`${round} ${tries[i] ?? 0}`}
-                src={film.src}
-                label={`${film.label}. It has no sound.`}
-                autoPlay={!calm}
-                hold={(v) => (videos.current[i] = v)}
-                onClick={toggle}
-                onPlay={look}
-                onPause={look}
-                onPlaying={() => together(i)}
-                onTimeUpdate={(e) => {
-                  if (!watched.includes(i) && watchedEnough(e.currentTarget.currentTime, e.currentTarget.duration)) setWatched((w) => (w.includes(i) ? w : [...w, i]));
-                }}
-                onError={() => fail(i)}
-                onStuck={() => fail(i)}
-              />
-            )}
+              ) : (
+                <FilmNote state={state} loaded={show.loaded} several={several} first={i === 0} />
+              )}
+            </div>
             {film.under && <figcaption>{film.under}</figcaption>}
           </figure>
         ))}
@@ -192,52 +145,32 @@ export function VotingRoom({ title, note, tools, round, films, onSkip, onKey, st
         </div>
         <div className="vote-bar">{children(open)}</div>
       </div>
-      <p className="sr" aria-live="polite">{status || (open ? "You can answer now." : "")}</p>
+      <p className="sr" aria-live="polite">{status || (state === "blocked" ? BLOCKED[several ? "two" : "one"] : open ? "You can answer now." : "")}</p>
     </div>
   );
 }
 
-type FilmProps = VideoHTMLAttributes<HTMLVideoElement> & { src: string; label: string; hold: (v: HTMLVideoElement | null) => void; onStuck: () => void };
+/** For screen readers, in place of the words on the film. */
+const BLOCKED = {
+  one: "Your browser did not start the film. Press Play to start it.",
+  two: "Your browser did not start the films. Press Play to start them.",
+};
 
-/** So long may a film that should play receive nothing at all. */
-const STUCK_MS = 15_000;
-
-function Film({ src, label, hold, onStuck, ...events }: FilmProps) {
-  const video = useRef<HTMLVideoElement>(null);
-  const stuck = useRef(onStuck);
-  stuck.current = onStuck;
-  // A connection that hangs raises no error in the browser, so the film would wait for ever.
-  useEffect(() => {
-    const v = video.current;
-    if (!v) return;
-    let last = Date.now();
-    const alive = () => (last = Date.now());
-    const signs = ["progress", "loadedmetadata", "timeupdate", "play"];
-    signs.forEach((s) => v.addEventListener(s, alive));
-    const timer = window.setInterval(() => {
-      // A film that waits to start by itself still counts as paused.
-      const wanted = !v.paused || v.autoplay;
-      if (!wanted || document.hidden || v.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA) alive();
-      else if (Date.now() - last > STUCK_MS) stuck.current();
-    }, 1000);
-    return () => {
-      window.clearInterval(timer);
-      signs.forEach((s) => v.removeEventListener(s, alive));
-    };
-  }, []);
-  useEffect(() => {
-    const v = video.current;
-    if (!v) return;
-    if (!v.getAttribute("src")) v.src = src;
-    hold(v);
-    return () => {
-      hold(null);
-      // Without this the browser goes on loading a film that is no longer on the page.
-      v.removeAttribute("src");
-      v.load();
-    };
-  }, []);
-  return <video ref={video} src={src} aria-label={label} preload="auto" loop muted playsInline {...events} />;
+/** What is said in the place of a film while there is no picture to see, or no movement. */
+function FilmNote({ state, loaded, several, first }: { state: TogetherState; loaded: number; several: boolean; first: boolean }) {
+  const words = {
+    loading: several ? "Loading both films" : "Loading the film",
+    waiting: "Waiting for the connection",
+    ready: several ? "Play both films" : "Play the film",
+    blocked: several ? "Tap to play both films" : "Tap to play",
+  }[state as string];
+  if (!words) return null;
+  return (
+    <div className={`film-note ${state}`} aria-hidden={!first || state === "ready" || state === "blocked"}>
+      <span>{words}</span>
+      {state === "loading" && <progress aria-label={words} max={1} value={loaded} />}
+    </div>
+  );
 }
 
 /** The name of the scene. It keeps its place while the next film is loading. */

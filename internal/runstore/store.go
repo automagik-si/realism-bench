@@ -1267,6 +1267,7 @@ type VoteRecord struct {
 	Voter        string    `json:"voter"`
 	ArenaID      string    `json:"arena_id,omitempty"`
 	VoterTier    string    `json:"voter_tier,omitempty"` // VoterTierPublicPasskey | VoterTierUnverified ("" = legacy unverified)
+	Light        bool      `json:"light,omitempty"`      // the voter saw light clips, not the full segments
 	CreatedAt    time.Time `json:"created_at"`
 }
 
@@ -1289,6 +1290,7 @@ type RealityVote struct {
 	Voter        string    `json:"voter"`
 	ArenaID      string    `json:"arena_id,omitempty"`
 	VoterTier    string    `json:"voter_tier,omitempty"` // VoterTierPublicPasskey | VoterTierUnverified ("" = legacy unverified)
+	Light        bool      `json:"light,omitempty"`      // the voter saw light clips, not the full segments
 	CreatedAt    time.Time `json:"created_at"`
 }
 

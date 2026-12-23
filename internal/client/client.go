@@ -655,6 +655,12 @@ func submitChunked(httpClient *http.Client, cloudURL, token string, bundle runst
 				fmt.Fprintf(os.Stderr, "WARN: no web copy for %s, its page will play the master: %v\n", out.RunID, err)
 			}
 		}
+		// Optional too: without a light clip the rating pages show the full segment.
+		for _, rel := range bundle.Eval.SegmentVideos {
+			if err := submitLightClip(httpClient, cloudURL, token, out.RunID, bundle.Meta.Task, bundleRoot, privateInfos, rel); err != nil {
+				fmt.Fprintf(os.Stderr, "WARN: no light clip of %s for %s, voters will load the full segment: %v\n", path.Base(rel), out.RunID, err)
+			}
+		}
 	}
 
 	if out.URL != "" && strings.HasPrefix(out.URL, "/") {
