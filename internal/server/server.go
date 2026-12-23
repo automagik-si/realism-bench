@@ -71,6 +71,8 @@ type arenaSide struct {
 
 type blindPair struct {
 	ID           string
+	Key          string // the matchup, as canonicalPairKey names it
+	Light        bool   // both sides are shown as light clips
 	SuiteVersion string
 	Task         string
 	Segment      string
@@ -78,10 +80,13 @@ type blindPair struct {
 	SideB        arenaSide
 	CreatedAt    time.Time
 	Voted        bool
+	HandOut      handOut
 }
 
 type realityChallenge struct {
 	ID           string
+	Key          string // the clip and its segment
+	Light        bool   // shown as a light clip
 	SuiteVersion string
 	Task         string
 	TaskTitle    string
@@ -90,6 +95,7 @@ type realityChallenge struct {
 	Clip         arenaSide
 	CreatedAt    time.Time
 	Voted        bool
+	HandOut      handOut
 }
 
 const defaultAlexandriaCalculatorURL = "https://github.com/automagik-si/alexandria"
@@ -744,13 +750,17 @@ func (s *Server) handleRealityNext(w http.ResponseWriter, r *http.Request) {
 		}
 		if s.hasValidRealTakeVideo(rt) {
 			rtCopy := rt
-			dur := 10.0
-			if tm, ok := taskMeta[rt.Task]; ok && tm.Scene != nil {
-				dur = tm.Scene.DurationS
-			}
 			seg := rt.Segment
 			if seg == "" {
 				seg = "seg_0"
+			}
+			dur := 10.0
+			if tm, ok := taskMeta[rt.Task]; ok && tm.Scene != nil {
+				dur = tm.Scene.DurationS
+				// As long as the AI films of the same segment, or the number would tell them apart.
+				if seconds, ok := tm.ArenaSegmentSeconds(seg + ".mp4"); ok {
+					dur = seconds
+				}
 			}
 			clipID := "real:" + rt.ID
 			allReal = append(allReal, cand{
@@ -783,6 +793,13 @@ func (s *Server) handleRealityNext(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	mark, openKey := voterMark(vid, voter), "" // see handOut
+	s.mu.Lock()
+	if ch := s.challenges[r.URL.Query().Get("after")]; ch != nil && ch.HandOut.leaveOut(mark, ch.Voted) {
+		openKey = ch.Key
+	}
+	s.mu.Unlock()
+
 	var aiPool, realPool []cand
 	judgedCount := 0
 	for _, c := range allAI {
@@ -792,7 +809,9 @@ func (s *Server) handleRealityNext(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 		}
-		aiPool = append(aiPool, c)
+		if c.key != openKey {
+			aiPool = append(aiPool, c)
+		}
 	}
 	for _, c := range allReal {
 		if voterSeenClips[c.key] {
@@ -801,10 +820,25 @@ func (s *Server) handleRealityNext(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 		}
-		realPool = append(realPool, c)
+		if c.key != openKey {
+			realPool = append(realPool, c)
+		}
 	}
 
 	remaining := totalClips - judgedCount
+	if len(aiPool) == 0 && len(realPool) == 0 && remaining > 0 {
+		// The counts already say this much: only the open one is left.
+		writeJSON(w, http.StatusOK, map[string]any{
+			"available":       false,
+			"all_done":        false,
+			"total_clips":     totalClips,
+			"judged_by_voter": judgedCount,
+			"remaining":       remaining,
+			"has_real_takes":  len(allReal) > 0,
+			"reason":          "The film you have open is the last one.",
+		})
+		return
+	}
 	if len(aiPool) == 0 && len(realPool) == 0 {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"available":       false,
@@ -853,6 +887,7 @@ func (s *Server) handleRealityNext(w http.ResponseWriter, r *http.Request) {
 		title = tm.Title
 	}
 	cid := randomHex(12)
+	light := s.lightTogether(chosen.side) && s.takesHaveLight(realTakes)
 
 	s.mu.Lock()
 	cutoff := time.Now().Add(-2 * time.Hour)
@@ -863,6 +898,8 @@ func (s *Server) handleRealityNext(w http.ResponseWriter, r *http.Request) {
 	}
 	s.challenges[cid] = &realityChallenge{
 		ID:           cid,
+		Key:          chosen.key,
+		Light:        light,
 		SuiteVersion: chosen.suite,
 		Task:         chosen.task,
 		TaskTitle:    title,
@@ -870,6 +907,7 @@ func (s *Server) handleRealityNext(w http.ResponseWriter, r *http.Request) {
 		DurationS:    chosen.durS,
 		Clip:         chosen.side,
 		CreatedAt:    time.Now(),
+		HandOut:      handOut{voter: mark},
 	}
 	s.mu.Unlock()
 
@@ -884,6 +922,7 @@ func (s *Server) handleRealityNext(w http.ResponseWriter, r *http.Request) {
 		"segment":         chosen.segment,
 		"duration_s":      chosen.durS,
 		"video_url":       "/api/v1/reality/video/" + cid,
+		"light":           light,
 		"has_real_takes":  len(allReal) > 0,
 		"total_clips":     totalClips,
 		"judged_by_voter": judgedCount,
@@ -900,7 +939,7 @@ func (s *Server) handleRealityVideo(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "clip not found or expired")
 		return
 	}
-	s.serveBlindVideo(w, r, ch.Clip)
+	s.serveBlindVideo(w, r, ch.Clip, ch.Light)
 }
 
 func (s *Server) handleRealityVote(w http.ResponseWriter, r *http.Request) {
@@ -1002,6 +1041,7 @@ func (s *Server) handleRealityVote(w http.ResponseWriter, r *http.Request) {
 		Voter:        voter,
 		ArenaID:      votingArenaID,
 		VoterTier:    vid.tier,
+		Light:        ch.Light,
 		CreatedAt:    time.Now().UTC(),
 	}
 	if err := s.opts.Store.AppendRealityVote(rv); err != nil {
@@ -5380,6 +5420,13 @@ func (s *Server) handleArenaPair(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	mark, openKey := voterMark(vid, voter), "" // see handOut
+	s.mu.Lock()
+	if p := s.pairs[r.URL.Query().Get("after")]; p != nil && p.HandOut.leaveOut(mark, p.Voted) {
+		openKey = p.Key
+	}
+	s.mu.Unlock()
+
 	var eligible []pairCand
 	judgedCount := 0
 	for _, c := range allCands {
@@ -5389,9 +5436,23 @@ func (s *Server) handleArenaPair(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 		}
-		eligible = append(eligible, c)
+		if c.key != openKey {
+			eligible = append(eligible, c)
+		}
 	}
 	remaining := totalPairs - judgedCount
+	if len(eligible) == 0 && remaining > 0 {
+		// The counts already say this much: only the open one is left.
+		writeJSON(w, http.StatusOK, map[string]any{
+			"available":       false,
+			"all_done":        false,
+			"total_pairs":     totalPairs,
+			"judged_by_voter": judgedCount,
+			"remaining":       remaining,
+			"reason":          "The pair you have open is the last one.",
+		})
+		return
+	}
 	if len(eligible) == 0 {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"available":       false,
@@ -5426,6 +5487,7 @@ func (s *Server) handleArenaPair(w http.ResponseWriter, r *http.Request) {
 	}
 
 	pairID := randomHex(12)
+	light := s.lightTogether(sideA, sideB) && s.takesHaveLight(realTakes)
 	s.mu.Lock()
 	cutoff := time.Now().Add(-2 * time.Hour)
 	for k, p := range s.pairs {
@@ -5435,12 +5497,15 @@ func (s *Server) handleArenaPair(w http.ResponseWriter, r *http.Request) {
 	}
 	s.pairs[pairID] = &blindPair{
 		ID:           pairID,
+		Key:          chosen.key,
+		Light:        light,
 		SuiteVersion: chosen.suiteVer,
 		Task:         chosen.task,
 		Segment:      chosen.seg,
 		SideA:        sideA,
 		SideB:        sideB,
 		CreatedAt:    time.Now(),
+		HandOut:      handOut{voter: mark},
 	}
 	s.mu.Unlock()
 
@@ -5453,6 +5518,7 @@ func (s *Server) handleArenaPair(w http.ResponseWriter, r *http.Request) {
 		"segment":         chosen.seg,
 		"side_a":          map[string]string{"video_url": "/api/v1/arena/video/" + pairID + "/a"},
 		"side_b":          map[string]string{"video_url": "/api/v1/arena/video/" + pairID + "/b"},
+		"light":           light,
 		"total_pairs":     totalPairs,
 		"judged_by_voter": judgedCount,
 		"remaining":       remaining,
@@ -5539,7 +5605,7 @@ func (s *Server) handleArenaMedia(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "video unavailable")
 		return
 	}
-	s.serveBlindVideo(w, r, side)
+	s.serveBlindVideo(w, r, side, p.Light)
 }
 
 func (s *Server) handleArenaVote(w http.ResponseWriter, r *http.Request) {
@@ -5623,6 +5689,7 @@ func (s *Server) handleArenaVote(w http.ResponseWriter, r *http.Request) {
 		Voter:        voter,
 		ArenaID:      votingArenaID,
 		VoterTier:    vid.tier,
+		Light:        p.Light,
 		CreatedAt:    time.Now().UTC(),
 	}
 	if err := s.opts.Store.AppendVote(vote); err != nil {
@@ -6305,7 +6372,7 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 	runID := strings.TrimSuffix(rest, "/file")
 	kind := strings.TrimSpace(r.URL.Query().Get("kind"))
 	dir, err := s.opts.Store.RunDir(runID)
-	if err != nil && kind == "web" {
+	if err != nil && (kind == "web" || kind == "light") {
 		// A backfill only knows the public run IDs that the API lists.
 		if b, lerr := s.loadRun(runID); lerr == nil {
 			dir, err = b.Dir, nil
@@ -6317,11 +6384,20 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	name := filepath.Base(strings.TrimSpace(r.URL.Query().Get("name")))
+	rawName := strings.TrimSpace(r.URL.Query().Get("name"))
+	name := filepath.Base(rawName)
 	var target string
 	switch kind {
 	case "web":
-		s.saveWebCopy(w, r, dir)
+		s.saveSmallCopy(w, r, dir, webCopy())
+		return
+	case "light":
+		clip, ok := lightClip(filepath.Base(filepath.Dir(dir)), rawName)
+		if !ok {
+			writeErr(w, http.StatusBadRequest, "name must be a segment of this scene, such as seg_0.mp4")
+			return
+		}
+		s.saveSmallCopy(w, r, dir, clip)
 		return
 	case "video":
 		target = filepath.Join(dir, "showcase.mp4")
@@ -6336,21 +6412,52 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 		}
 		target = filepath.Join(dir, kind, name)
 	default:
-		writeErr(w, http.StatusBadRequest, "kind must be video, web, screenshots, offrail, or segments")
+		writeErr(w, http.StatusBadRequest, "kind must be video, web, light, screenshots, offrail, or segments")
 		return
 	}
 
+	var src *os.File
 	if copyFrom := strings.TrimSpace(r.URL.Query().Get("copy_from")); copyFrom != "" {
 		if kind != "segments" || copyFrom != "showcase.mp4" {
 			writeErr(w, http.StatusBadRequest, "copy_from only supports showcase.mp4 -> segments")
 			return
 		}
-		src, err := os.Open(filepath.Join(dir, "showcase.mp4"))
+		src, err = os.Open(filepath.Join(dir, "showcase.mp4"))
 		if err != nil {
 			writeErr(w, http.StatusNotFound, "showcase.mp4 not uploaded yet")
 			return
 		}
 		defer src.Close()
+	}
+	var offset int64
+	if offStr := strings.TrimSpace(r.URL.Query().Get("offset")); offStr != "" && src == nil {
+		parsed, err := strconv.ParseInt(offStr, 10, 64)
+		if err != nil || parsed < 0 {
+			writeErr(w, http.StatusBadRequest, "invalid offset")
+			return
+		}
+		offset = parsed
+	}
+
+	// Any write to a film makes its small copy stale. The copy goes once the request is known to be
+	// good, and again after the write, for a copy that was uploaded in between.
+	var stale *smallCopy
+	switch kind {
+	case "video":
+		c := webCopy()
+		stale = &c
+	case "segments":
+		stale = &smallCopy{dir: runstore.LightDir, name: name}
+	}
+	if stale != nil {
+		if err := s.removeSmallCopy(dir, *stale); err != nil {
+			writeErr(w, http.StatusInternalServerError, "failed to remove the old small copy")
+			return
+		}
+		defer func() { _ = s.removeSmallCopy(dir, *stale) }()
+	}
+
+	if src != nil {
 		dst, err := os.Create(target)
 		if err != nil {
 			writeStoreErr(w, r, "could not store the file", err)
@@ -6364,26 +6471,6 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "copied": n})
 		return
-	}
-
-	var offset int64
-	if offStr := strings.TrimSpace(r.URL.Query().Get("offset")); offStr != "" {
-		parsed, err := strconv.ParseInt(offStr, 10, 64)
-		if err != nil || parsed < 0 {
-			writeErr(w, http.StatusBadRequest, "invalid offset")
-			return
-		}
-		offset = parsed
-	}
-
-	if kind == "video" {
-		// Any write to the master makes a stored web copy stale. It is removed again after the
-		// write, for a copy that was uploaded in between.
-		if err := s.removeWebCopy(dir); err != nil {
-			writeErr(w, http.StatusInternalServerError, "failed to remove the old web copy")
-			return
-		}
-		defer func() { _ = s.removeWebCopy(dir) }()
 	}
 
 	flags := os.O_CREATE | os.O_WRONLY
@@ -6539,7 +6626,8 @@ func hasEncodedMediaSeparator(escaped string) bool {
 
 // isAllowedPublicMediaAsset reports whether assetRel, relative to a run directory, names a
 // public media asset: a top-level video (showcase.mp4), a screenshots/ or offrail/ image, a
-// segments/ video or the web copy. Everything else, including the stored run records, is refused.
+// segments/ video or the web copy. Everything else, including the stored run records and the light
+// clips of the rating pages, is refused.
 func isAllowedPublicMediaAsset(assetRel string) bool {
 	if assetRel == "" || strings.Contains(assetRel, "\\") || strings.Contains(assetRel, "..") {
 		return false
@@ -6579,8 +6667,8 @@ func isAllowedPublicMediaAsset(assetRel string) bool {
 // isAllowedVideoAsset reports whether assetRel, relative to a run or real-take directory,
 // names an allowlisted video file: a top-level .mp4/.webm (e.g. showcase.mp4 or take.mp4) or a
 // segments/<name>.mp4/.webm. Paths with "..", backslashes, leading/trailing slashes, empty
-// segments, or dot-prefixed segments are refused. So is the web copy: this list feeds the rating
-// pages, which must show every clip from its master.
+// segments, or dot-prefixed segments are refused. So are the web copy and the light clips: a report
+// must not name those as its films.
 func isAllowedVideoAsset(assetRel string) bool {
 	if !isAllowedPublicMediaAsset(assetRel) {
 		return false
@@ -6787,7 +6875,9 @@ func (s *Server) hasValidRealTakeVideo(rt runstore.RealTake) bool {
 
 // serveBlindVideo streams a blind arena or reality clip through descriptor-pinned
 // openMediaNoFollow confinement with zero Last-Modified, Cache-Control: no-store, and nosniff.
-func (s *Server) serveBlindVideo(w http.ResponseWriter, r *http.Request, side arenaSide) {
+// A light clip that has gone since the pair was handed out is an error, never replaced by the full
+// video: the other side may still be light.
+func (s *Server) serveBlindVideo(w http.ResponseWriter, r *http.Request, side arenaSide, light bool) {
 	notFound := func() {
 		w.Header().Set("Cache-Control", "no-store")
 		writeErr(w, http.StatusNotFound, "video unavailable")
@@ -6800,18 +6890,17 @@ func (s *Server) serveBlindVideo(w http.ResponseWriter, r *http.Request, side ar
 		f   *os.File
 		err error
 	)
-	if side.IsReal {
-		if side.RealTake == nil {
-			notFound()
-			return
-		}
+	run, ok := s.resolveBlindRun(side)
+	if !ok || (side.IsReal && side.RealTake == nil) || (!side.IsReal && run == nil) {
+		notFound()
+		return
+	}
+	switch {
+	case light:
+		f, _, err = s.openLightClip(side)
+	case side.IsReal:
 		f, _, err = s.openRealTakeVideoNoFollow(*side.RealTake, side.VideoRel)
-	} else {
-		run, ok := s.resolveBlindRun(side)
-		if !ok || run == nil {
-			notFound()
-			return
-		}
+	default:
 		f, _, err = s.openRunVideoNoFollow(*run, side.VideoRel)
 	}
 	if err != nil {

@@ -340,6 +340,8 @@ export interface RealityNextResponse {
   segment?: string;
   duration_s?: number;
   video_url?: string;
+  /** The film is a light clip: a few MB, meant to be loaded completely. */
+  light?: boolean;
   has_real_takes?: boolean;
   total_clips?: number;
   judged_by_voter?: number;
@@ -640,6 +642,8 @@ export interface ArenaPairResponse {
   segment?: string;
   side_a?: { video_url: string };
   side_b?: { video_url: string };
+  /** Both films are light clips: a few MB each, meant to be loaded completely. */
+  light?: boolean;
   total_pairs?: number;
   judged_by_voter?: number;
   remaining?: number;
