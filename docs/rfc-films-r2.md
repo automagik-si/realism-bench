@@ -13,6 +13,7 @@ Our server sends every film through Cloudflare's CDN. [Cloudflare's terms](https
 - **Addresses stay the same.** Pages and the API keep `/media/<run>/showcase.mp4` and `/media/<run>/web/showcase.mp4`.
 - **The server redirects a film to R2** when all of this is true: `REALISM_BENCH_FILMS_URL` is set, the run is public, and `films.json` in the store lists this film with the size and modification time of the local file. In every other case it serves the local file as before.
 - **`realism-bench films` fills R2 and writes the list.** It uses [`rclone`](https://developers.cloudflare.com/r2/examples/rclone/) and lists a film only after it has read the whole copy back and compared size and SHA-256. Without `--apply` it only prints the plan. A stopped sync goes on where it was.
+- **A film may change during a sync.** The sync uploads from a private temporary copy, one film at a time, and lists the film only if the file is unchanged and its run is still public. It skips other films, goes on, and ends with an error.
 - **The web server never has the R2 keys.** Only `rclone` reads them, from the environment of the sync.
 - **An object is named `<SHA-256>/showcase.mp4`.** A changed film gets a new name, so caches can keep an object for a year. The name does not contain the run.
 - **Local films stay.** They are the way back.
@@ -40,13 +41,13 @@ Clips in the votes keep their anonymous address on our server. They never redire
 
 ## 4. Steps for the owner
 
-**Cost.** Masters (15.9 GB) and small copies (1.4 GB) are 17.3 GB. R2 [rounds up to 18 GB and gives 10 GB free](https://developers.cloudflare.com/r2/pricing/), so 8 GB cost **about $0.15 a month**, or $0.33 if the account already uses its free 10 GB. This uses $0.0185 per GB, [the price from January 1, 2027](https://developers.cloudflare.com/changelog/post/2026-12-08-r2-pricing-update/) (March 15 for accounts that subscribed before; $0.015 until then). Traffic is free. The first 10 million reads a month are free, then $0.36 per million. 100 new runs add about 9 GB, or $0.16 a month.
+**Cost.** Masters (15.9 GB) and small copies (1.4 GB) are 17.3 GB. R2 [rounds up to 18 GB and gives 10 GB free](https://developers.cloudflare.com/r2/pricing/), so 8 GB cost **about $0.15 a month**, or $0.33 if the account already uses its free 10 GB. This uses $0.0185 per GB, [the price from January 1, 2027](https://developers.cloudflare.com/changelog/post/2026-12-08-r2-pricing-update/) (March 15 for accounts that subscribed before; $0.015 until then). Traffic is free. The first 10 million reads a month are free, then $0.36 per million. 100 new runs add about 9 GB, or $0.17 a month.
 
 1. **Turn on R2** in the Cloudflare account that holds the site's domain. [The bucket and the domain must be in the same account](https://developers.cloudflare.com/r2/buckets/public-buckets/).
 2. **Create one bucket** with Standard storage. Leave its public development URL (`r2.dev`) off: it is rate-limited and meant for tests.
 3. **Connect a custom domain** to the bucket, such as `films.<our domain>`, under Settings, Custom Domains. This makes the bucket public. [Visitors cannot list it](https://developers.cloudflare.com/r2/buckets/public-buckets/).
 4. **Create an API token** with "Object Read & Write" for this bucket only, and an end date.
-5. **Run the sync** on the machine with the store, after the small copies are made. Enter the two keys in that shell only:
+5. **Run the sync** on the machine with the store, after the small copies are made. The temporary folder needs free space for the largest film (757 MB); `TMPDIR` chooses it. Enter the two keys in that shell only:
 
    ```bash
    export RCLONE_CONFIG_FILMS_TYPE=s3 RCLONE_CONFIG_FILMS_PROVIDER=Cloudflare RCLONE_CONFIG_FILMS_ENV_AUTH=true

@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"regexp"
 	"strings"
 
 	"github.com/automagik-si/realism-bench/v2/internal/runstore"
@@ -30,6 +31,10 @@ func filmsURLFromEnv(getenv func(string) string) (*url.URL, error) {
 	return u, nil
 }
 
+// filmsRemote is an rclone remote and an R2 bucket name. rclone takes a name without a remote as a
+// local folder, and the sync would then list films that never left this machine.
+var filmsRemote = regexp.MustCompile(`^[A-Za-z0-9_]{2,}:[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$`)
+
 func cmdFilms(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("films", flag.ExitOnError)
 	remote := fs.String("remote", "", "rclone remote and bucket, such as films:my-bucket; the remote and its keys come from RCLONE_CONFIG_* and AWS_* environment variables")
@@ -37,10 +42,13 @@ func cmdFilms(ctx context.Context, args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected argument %q; the bucket goes after --remote", fs.Arg(0))
+	}
+	if (*apply || *remote != "") && !filmsRemote.MatchString(*remote) {
+		return errors.New("--remote must be <remote>:<bucket>, such as films:my-bucket")
+	}
 	if *apply {
-		if strings.TrimSpace(*remote) == "" {
-			return errors.New("--apply needs --remote <remote:bucket>")
-		}
 		if _, err := exec.LookPath("rclone"); err != nil {
 			return errors.New("rclone is not installed")
 		}

@@ -10,9 +10,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/automagik-si/realism-bench/v2/internal/runstore"
 	"github.com/automagik-si/realism-bench/v2/internal/server"
@@ -148,6 +150,13 @@ func TestFilmsRedirectOnlyListedFilms(t *testing.T) {
 				}
 			}
 		}
+		since := time.Now().Add(time.Hour).UTC().Format(http.TimeFormat)
+		if got := ask(t, "GET", on.URL+media, "If-Modified-Since", since); got.code != http.StatusTemporaryRedirect {
+			t.Errorf("%s with If-Modified-Since: got %d, want a redirect", asset, got.code)
+		}
+		if got := ask(t, "POST", on.URL+media); got.header.Get("Location") != "" {
+			t.Errorf("POST %s was redirected", asset)
+		}
 		if strings.Contains(want, listed.Meta.ID) {
 			t.Errorf("the address of %s names the run", asset)
 		}
@@ -240,6 +249,8 @@ func TestFilmsBadListServesLocalFiles(t *testing.T) {
 		"bad hash":      strings.Replace(good, sha(film), "../"+sha(film)[3:], 1),
 		"upper case":    strings.Replace(good, sha(film), strings.ToUpper(sha(film)), 1),
 		"a segment":     strings.Replace(good, key+"/showcase.mp4", key+"/segments/seg_0.mp4", 1),
+		"no size":       strings.Replace(good, `"size": `, `"size": -`, 1),
+		"no time":       strings.Replace(good, `"mod_time": "2`, `"mod_time": "0001-01-01T00:00:00Z", "old": "2`, 1),
 		"another path":  strings.Replace(good, key+"/showcase.mp4", key+"/../showcase.mp4", 1),
 	} {
 		logs.take()
@@ -389,6 +400,7 @@ func TestParseFilmsURL(t *testing.T) {
 	for _, bad := range []string{
 		"", "films.example.org", "http://films.example.org", "//films.example.org", "https://", "https://:443",
 		"https://user:secret-word@films.example.org", "https://films.example.org/secret-word", "https://films.example.org?secret-word",
+		"https://films.example.org:", "https://[::1]:", "https://films.example.org:0", "https://films.example.org:99999",
 		"https://films.example.org#secret-word", "https://films.example.org?", "https://films .example.org/secret-word",
 	} {
 		if u, err := server.ParseFilmsURL(bad); err == nil {
@@ -400,7 +412,8 @@ func TestParseFilmsURL(t *testing.T) {
 }
 
 // fakeRclone puts a small rclone for folders in the PATH, so the sync is tested without a network.
-// The variable BREAK damages what it stores: once, or always.
+// The variable BREAK damages what it stores: once, or always. The shell code in DO runs once, at
+// the first call of the command in ON, before the command does its work.
 func fakeRclone(t *testing.T) (remote, calls string) {
 	t.Helper()
 	bin := t.TempDir()
@@ -413,6 +426,7 @@ set -eu
 echo "$*" >> "` + calls + `"
 [[ "$1" == --config && -z "$2" ]] || { echo "a config file is in use" >&2; exit 2; }
 cmd="$3"
+if [[ "${ON:-}" == "$cmd" && ! -e "$0.did" ]]; then touch "$0.did"; eval "$DO"; fi
 case "$cmd" in
 copyto)
   dst="${@: -1}"; src="${@: -2:1}"
@@ -507,8 +521,9 @@ func TestFilmSyncListsOnlyCheckedCopies(t *testing.T) {
 		t.Fatalf("a damaged copy: %v, %d films listed\n%s", err, len(films), out)
 	}
 
-	// The damaged object is still there. The next sync finds and replaces it.
-	t.Setenv("BREAK", "")
+	// The damaged object is still there. The next sync finds and replaces it. A second copy also
+	// repairs one that was damaged on its way.
+	t.Setenv("BREAK", "once")
 	if out, err := syncFilms(st, remote, true); err != nil {
 		t.Fatalf("repair: %v\n%s", err, out)
 	}
@@ -548,6 +563,105 @@ func TestFilmSyncGoesOnAfterAStop(t *testing.T) {
 	}
 	if out, err := syncFilms(st, remote, true); err != nil || !strings.Contains(out, "1 films are stored, 1 to copy") || strings.Count(readFile(t, calls), "copyto") != 1 {
 		t.Fatalf("the next sync: %v\n%s", err, out)
+	}
+}
+
+// A film may change, or its run may be withdrawn, at any moment of a long sync. The sync goes on
+// with the other films, never lists such a film, never stores other bytes under a hash, and ends
+// with an error.
+func TestFilmSyncDuringChanges(t *testing.T) {
+	const changed = "the film changed or is empty"
+	for name, tc := range map[string]struct {
+		on     string // when: the first call of this rclone command, or "plan" before any
+		do     string // shell code; $run is the folder of the run whose film is at work
+		reason string
+		listed int // of 4 films
+		stored int
+		unused int
+	}{
+		"withdrawn before the upload":     {"plan", `sed -i 's/"passed": true/"passed": false/' "$run/eval.json"`, "the run is no longer public", 2, 2, 0},
+		"withdrawn during the upload":     {"copyto", `sed -i 's/"passed": true/"passed": false/' "$run/eval.json"`, "the run is no longer public", 2, 3, 1},
+		"withdrawn during the read-back":  {"cat", `sed -i 's/"passed": true/"passed": false/' "$run/eval.json"`, "the run is no longer public", 2, 3, 1},
+		"withdrawn after it was listed":   {"lsf", "", "left the list", 2, 4, 2},
+		"replaced during the upload":      {"copyto", `echo new > "$run/n"; mv "$run/n" "$run/showcase.mp4"`, changed, 3, 4, 1},
+		"written to during the upload":    {"copyto", `echo more >> "$run/showcase.mp4"`, changed, 3, 4, 1},
+		"replaced, same size and time":    {"copyto", `tr a-z b-za < "$run/showcase.mp4" > "$run/n"; touch -r "$run/showcase.mp4" "$run/n"; mv "$run/n" "$run/showcase.mp4"`, changed, 3, 4, 1},
+		"emptied before the upload":       {"plan", `: > "$run/showcase.mp4"`, changed, 3, 3, 0},
+		"removed before the upload":       {"plan", `rm "$run/showcase.mp4"`, "the film is gone", 3, 3, 0},
+		"a link instead of the film":      {"copyto", `mv "$run/showcase.mp4" "$run/n"; ln -s n "$run/showcase.mp4"`, "the film is gone", 3, 4, 1},
+		"replaced before the upload (ok)": {"plan", `echo new > "$run/n"; mv "$run/n" "$run/showcase.mp4"`, "", 4, 4, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			st := openStore(t)
+			filmRun(t, st, "model-a")
+			filmRun(t, st, "model-b")
+			remote, _ := fakeRclone(t)
+			runs, _ := filepath.Glob(filepath.Join(st.RunsDir(), "*", "*"))
+			if len(runs) != 2 {
+				t.Fatal(runs)
+			}
+			run := runs[0] // the sync works in the order of the names, so this one comes first
+			t.Setenv("run", run)
+			t.Setenv("ON", tc.on)
+			t.Setenv("DO", tc.do)
+			tmp := t.TempDir()
+			t.Setenv("TMPDIR", tmp)
+
+			withdraw := func() {
+				eval := filepath.Join(run, "eval.json")
+				writeFile(t, eval, strings.Replace(readFile(t, eval), `"passed": true`, `"passed": false`, 1))
+			}
+			var out bytes.Buffer
+			w := writerFunc(func(p []byte) (int, error) {
+				switch {
+				case tc.on == "plan" && strings.Contains(string(p), "4 to copy"):
+					if msg, err := exec.Command("bash", "-c", tc.do).CombinedOutput(); err != nil {
+						t.Fatalf("%v: %s", err, msg)
+					}
+				case tc.on == "lsf" && strings.HasPrefix(string(p), "4/4 checked"):
+					withdraw()
+				}
+				return out.Write(p)
+			})
+			err := server.FilmSync{Store: st, Remote: remote, Apply: true, Out: w}.Run(context.Background())
+			if (err == nil) != (tc.reason == "") || !strings.Contains(out.String(), tc.reason) {
+				t.Errorf("got error %v, want one only with the reason %q\n%s", err, tc.reason, &out)
+			}
+
+			films, lerr := st.LoadFilmList()
+			if lerr != nil || len(films) != tc.listed {
+				t.Errorf("%d films are listed (%v), want %d\n%s", len(films), lerr, tc.listed, &out)
+			}
+			for name, film := range films {
+				if got := readFile(t, filepath.Join(st.RunsDir(), name)); sha(got) != film.SHA256 {
+					t.Errorf("%s is listed with the hash of other bytes", name)
+				}
+			}
+			objects, _ := filepath.Glob(filepath.Join(remote, "*", "*"))
+			for _, o := range objects {
+				if got := readFile(t, o); got == "" || sha(got) != filepath.Base(filepath.Dir(o)) {
+					t.Errorf("%s holds other bytes: %q", o, got)
+				}
+			}
+			if n := strings.Count(out.String(), "not used by any public film"); len(objects) != tc.stored || n != tc.unused {
+				t.Errorf("%d objects are stored and %d named as unused, want %d and %d\n%s", len(objects), n, tc.stored, tc.unused, &out)
+			}
+			if left, _ := os.ReadDir(tmp); len(left) != 0 {
+				t.Errorf("the sync left %v", left)
+			}
+		})
+	}
+}
+
+func TestFilmSyncSkipsEmptyFilmsAndNamesOddObjects(t *testing.T) {
+	st := openStore(t)
+	b := filmRun(t, st, "model-a")
+	writeFile(t, filepath.Join(b.Dir, "showcase.mp4"), "")
+	remote, _ := fakeRclone(t)
+	writeFile(t, filepath.Join(remote, "two words.txt"), "x")
+	out, err := syncFilms(st, remote, true)
+	if err != nil || !strings.Contains(out, "0 films are stored, 1 to copy") || !strings.Contains(out, "public film: two words.txt\n") {
+		t.Errorf("%v\n%s", err, out)
 	}
 }
 

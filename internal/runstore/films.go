@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -83,7 +82,7 @@ func (s *Store) SaveFilmList(films map[string]StoredFilm) error {
 
 func checkFilm(name string, f StoredFilm) error {
 	parts := strings.SplitN(name, "/", 3)
-	if len(parts) != 3 || path.Clean(name) != name || !IsFilmFile(parts[2]) {
+	if len(parts) != 3 || !isStoreEntryName(parts[0]) || !isStoreEntryName(parts[1]) || !IsFilmFile(parts[2]) {
 		return errors.New("not a film of a run")
 	}
 	if sum, err := hex.DecodeString(f.SHA256); err != nil || len(sum) != 32 || strings.ToLower(f.SHA256) != f.SHA256 {
