@@ -104,7 +104,7 @@ func TestOneFrameIsMadeOnceForManyClients(t *testing.T) {
 	var clients sync.WaitGroup
 	var got atomic.Int64
 	ask := func(file countedFile) {
-		if len(c.load(context.Background(), k, file)) > 0 {
+		if small, _ := c.load(context.Background(), k, file); len(small) > 0 {
 			got.Add(1)
 		}
 	}
@@ -146,8 +146,8 @@ func TestTooManyFramesAtOnceGetTheOriginal(t *testing.T) {
 	refused := make(chan struct{})
 	go func() {
 		defer close(refused)
-		if c.load(context.Background(), k, late) != nil || late.read.Load() != 0 {
-			t.Error("a full queue still took work")
+		if small, known := c.load(context.Background(), k, late); small != nil || known || late.read.Load() != 0 {
+			t.Error("a full queue still took work, or said that this frame can never be made")
 		}
 	}()
 	within(t, "a request beyond the queue", refused)
@@ -166,7 +166,7 @@ func TestTooManyFramesAtOnceGetTheOriginal(t *testing.T) {
 	}
 	close(hold)
 	clients.Wait()
-	if len(c.load(context.Background(), k, late)) == 0 {
+	if small, _ := c.load(context.Background(), k, late); len(small) == 0 {
 		t.Error("the frame that was turned away was remembered as one that cannot be made")
 	}
 	if n := jobs(); n != 0 {
@@ -215,8 +215,8 @@ func TestUnusableFramesCostLittle(t *testing.T) {
 			if _, err := f.Seek(0, io.SeekStart); err != nil {
 				t.Fatal(err)
 			}
-			if c.load(context.Background(), k, f) != nil {
-				t.Errorf("%s: a small frame was made", name)
+			if small, known := c.load(context.Background(), k, f); small != nil || !known {
+				t.Errorf("%s: a small frame was made, or could still be made later", name)
 			}
 		}
 		if f.read.Load() > tc.maxRead {

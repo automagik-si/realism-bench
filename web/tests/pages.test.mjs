@@ -36,7 +36,7 @@ const details = (r) => text(Ranking.Details, { row: r, withoutVotes: false, hard
 
 test("a v2.3 run page names every model that answered and says what that means", () => {
   const page = text(Run.RunView, { run: v23.mixed_run });
-  assert.match(page, /According to the log, the work was done under several model names: GPT-6\.3 Astra and GPT-6 Luna\. Not all of them belong to the model that this run is named after\. The score stays, but the model gets no rank and no award\./);
+  assert.match(page, /According to the log, the work was done under several model names: GPT-6\.3 Astra and GPT-6 Luna\. The log does not show that the model this run is named after did all of the work\. The score stays, but the model gets no rank and no award\./);
   assert.match(page, /AI models that answered GPT-6\.3 Astra, 188k tokens; GPT-6 Luna, 12k tokens/);
   assert.match(page, /Corrected on 20 December 2026: tokens and cost\. Reason: subagents were counted twice\. Source: session logs\./);
   assert.match(page, /200k in total, 4k written\. Corrected from 256k in total/);
@@ -47,44 +47,75 @@ test("a v2.3 run page names every model that answered and says what that means",
   assert.match(page, /Sandbox Yes/);
 });
 
-test("a run that another model did names that model, and says no more than the log does", () => {
+const RANK = "The score stays, but the model gets no rank and no award.";
+const DOUBT = "The log does not show that the model this run is named after did";
+
+/** The page of the mixed run with other names in its log. null: the answer has no such field, as in v2.2. */
+function servedPage(models_served, mixed_models = true) {
   const { meta, score, ...rest } = v23.mixed_run;
-  const page = (models_served, mixed_models = true) => text(Run.RunView, { run: { ...rest, meta: { ...meta, usage: { ...meta.usage, models_served: undefined } }, score: { ...score, corrections: [], mixed_models: mixed_models ?? undefined, usage: { ...score.usage, models_served } } } });
-  const RANK = "The score stays, but the model gets no rank and no award\\.";
-  const says = (page, words) => assert.match(page, new RegExp(words));
+  return text(Run.RunView, { run: { ...rest, meta: { ...meta, usage: { ...meta.usage, models_served: undefined } }, score: { ...score, corrections: [], mixed_models: mixed_models ?? undefined, usage: { ...score.usage, models_served } } } });
+}
 
-  says(page({ "gpt-6-luna": 200000 }), `According to the log, GPT-6 Luna did all of the work, not the model that this run is named after\\. ${RANK}`);
+test("a mixed run names what its log names, and says no more than the log does", () => {
+  const says = (page, words) => assert.ok(page.includes(words), `${words}\nis not in: ${page.match(/According to the log.*?award\.|AI models that answered.{0,200}/g)?.join("\n")}`);
+
+  says(servedPage({ "gpt-6-luna": 200000 }), `According to the log, GPT-6 Luna did all of the work. ${DOUBT} any of the work. ${RANK}`);
   // Another model can have a name that reads like the run's own, or like a third one. The log tells them apart.
-  says(page({ "local/gpt-6.3-astra": 200000 }), "local/gpt-6\\.3-astra did all of the work, not the model that");
-  says(page({ "gpt-6.3-astra": 100, "local/gpt-6.3-astra": 50 }), "names: gpt-6\\.3-astra and local/gpt-6\\.3-astra\\. Not all");
+  says(servedPage({ "local/gpt-6.3-astra": 200000 }), "According to the log, local/gpt-6.3-astra did all of the work.");
+  says(servedPage({ "gpt-6.3-astra": 100, "local/gpt-6.3-astra": 50 }), "names: gpt-6.3-astra and local/gpt-6.3-astra.");
   // Which names belong together is for the server to say.
-  says(page({ "deepseek-v4": 200000 }, false), "AI models that answered DeepSeek V4 \\(the name this run gives for its own model\\), 200k tokens");
-  says(page({ "gpt-6.3-astra": 150000, "deepseek-v4": 50000 }, false), "AI models that answered GPT-6\\.3 Astra, 150k tokens; DeepSeek V4 \\(the name this run gives");
+  says(servedPage({ "deepseek-v4": 200000 }, false), "AI models that answered DeepSeek V4 (the name this run gives for its own model), 200k tokens");
+  says(servedPage({ "gpt-6.3-astra": 150000, "deepseek-v4": 50000 }, false), "AI models that answered GPT-6.3 Astra, 150k tokens; DeepSeek V4 (the name this run gives");
   // v2.2 does not say whether a run is mixed, and in a mixed run nobody says whose name it is.
-  says(page({ "deepseek-v4": 200000 }, null), "AI models that answered DeepSeek V4, 200k tokens");
-  says(page({ "deepseek-v4": 200000 }, true), "AI models that answered DeepSeek V4, 200k tokens");
-  assert.doesNotMatch(page({ "deepseek-v4": 200000 }, false), /According to the log|no rank/);
-  // Tokens without a name are no model, and leave a doubt about "all".
-  const part = page({ "gpt-6-luna": 188000, unknown: 12000 });
-  says(part, `GPT-6 Luna did the work, not the model that this run is named after\\. For 12k tokens the log gives no name\\. ${RANK}`);
-  says(part, "AI models that answered GPT-6 Luna, 188k tokens; name not recorded for 12k tokens");
-  assert.doesNotMatch(part, /Unknown|several model names|all of the work/);
-  says(page({ unknown: 200000 }, false), "AI models that answered Name not recorded for 200k tokens");
-
-  says(page({ "gpt-6.3-astra": 100, "gpt-6-luna": 50, "claude-opus-5-6": 10 }), "the work was done under several model names: GPT-6\\.3 Astra, GPT-6 Luna and Claude Opus 5\\.6\\. Not all of them belong");
-
-  // A hidden name could be the model itself.
-  for (const [name, words] of Object.entries({ "hidden-anthropic": "a Claude model", "hidden-google": "a Google model", "hidden-openai": "an OpenAI model", "hidden-name": "a model of an unknown company" })) {
-    const hidden = page({ [name]: 200000 });
-    says(hidden, `According to the log, ${words} \\(name hidden because it could contain private details\\) did all of the work\\. Nobody can check whether it is the model that this run is named after\\. ${RANK}`);
-    says(hidden, `AI models that answered ${words[0].toUpperCase()}${words.slice(1)} \\(name hidden`);
-    assert.doesNotMatch(hidden, /hidden-|Hidden|, not the model/);
-    says(page({ "gpt-6.3-astra": 100, [name]: 50 }), `GPT-6\\.3 Astra and ${words} \\(name hidden .*\\)\\. Nobody can check whether all of them belong`);
-  }
+  says(servedPage({ "deepseek-v4": 200000 }, null), "AI models that answered DeepSeek V4, 200k tokens");
+  says(servedPage({ "deepseek-v4": 200000 }, true), "AI models that answered DeepSeek V4, 200k tokens");
+  // Nearly all of the tokens can be without a name.
+  const part = servedPage({ "gpt-6-luna": 10, unknown: 100000 });
+  says(part, `According to the log, GPT-6 Luna did the part of the work that has a model name. For 100k tokens the log gives no name. ${DOUBT} any of the work. ${RANK}`);
+  says(part, "AI models that answered GPT-6 Luna, 10 tokens; name not recorded for 100k tokens");
+  says(servedPage({ unknown: 200000 }, false), "AI models that answered Name not recorded for 200k tokens");
+  // Only the first word of the list gets a capital letter, and no name from the log does.
+  says(servedPage({ "local/gpt-6.3-astra": 1000, "hidden-anthropic": 500 }), "AI models that answered local/gpt-6.3-astra, 1k tokens; one or more Claude models (");
+  says(servedPage({ "local/gpt-6.3-astra": 500, "hidden-anthropic": 1000 }), "AI models that answered One or more Claude models (names hidden because they could contain private details), 1k tokens; local/gpt");
 
   // The label can come without names. Without the label there is no note, whatever the names.
-  says(page(undefined), `Some or all of the work was logged under another model name\\. ${RANK}`);
-  assert.doesNotMatch(page({ "gpt-6-luna": 200000 }, false), /According to the log|no rank/);
+  says(servedPage(undefined), `${DOUBT} all of the work. ${RANK}`);
+  for (const mixed of [false, null]) assert.doesNotMatch(servedPage({ "gpt-6-luna": 200000 }, mixed), /According to the log|The log does|no rank/);
+});
+
+test("the note about a mixed run is true for every combination of names", () => {
+  const WORDS = {
+    "gpt-6.3-astra": "GPT-6.3 Astra", // the run's own
+    "gpt-6-luna": "GPT-6 Luna",
+    "claude-opus-5-6": "Claude Opus 5.6",
+    "hidden-openai": "one or more OpenAI models",
+    "hidden-anthropic": "one or more Claude models",
+    "hidden-google": "one or more Google models",
+    "hidden-name": "one or more models of unknown companies",
+  };
+  const all = Object.keys(WORDS);
+  let checked = 0;
+  for (let set = 1; set < 1 << all.length; set++) {
+    const names = all.filter((_, i) => set & (1 << i));
+    if (names.length === 1 && names[0] === "gpt-6.3-astra") continue; // not mixed
+    for (const unnamed of [0, 5, 900000]) {
+      const served = Object.fromEntries(names.map((name, i) => [name, 7000 - i]));
+      const page = servedPage(unnamed ? { ...served, unknown: unnamed } : served);
+      const note = page.match(/According to the log.*?no award\./)?.[0].replaceAll(" (names hidden because they could contain private details)", "");
+      const words = names.map((name) => WORDS[name]);
+      const list = words.length > 1 ? `${words.slice(0, -1).join(", ")} and ${words.at(-1)}` : words[0];
+      const part = "the part of the work that has a model name";
+      const want = [
+        words.length > 1 ? `According to the log, ${unnamed ? part : "the work"} was done under several model names: ${list}.` : `According to the log, ${list} did ${unnamed ? part : "all of the work"}.`,
+        ...(unnamed ? [`For ${unnamed === 5 ? "5" : "900k"} tokens the log gives no name.`] : []),
+        `${DOUBT} ${words.length > 1 ? "all" : "any"} of the work. ${RANK}`,
+      ].join(" ");
+      assert.equal(note, want, JSON.stringify({ names, unnamed }));
+      assert.doesNotMatch(page, /hidden-|Hidden|Unknown|Nobody can check/);
+      checked++;
+    }
+  }
+  assert.equal(checked, 126 * 3);
 });
 
 test("the mean of the judges mentions corrections only where there are some", () => {
@@ -272,15 +303,15 @@ test("the large picture view links to a failed attempt as an attempt", async () 
 
 test("a v2.3 row shows mixed models, corrections and unreadable reports", () => {
   const list = text(Ranking.Ranking, { rows: v23.leaderboard.rows, official: true, withoutVotes: false, hardwareRate: 0, cutoff: "" });
-  assert.match(list, /No rank: work logged under another model name/);
+  assert.match(list, /No rank: the log does not show that this model did all of the work/);
   assert.doesNotMatch(list, /[Mm]ore than one AI model/);
   assert.match(list, /The judges' reports cannot be read/);
 
   const mixed = details(row("gpt-6.3-astra"));
   assert.match(mixed, /Whiskey glass .{0,60}Corrected: tokens and cost \(subagents were counted twice\)/);
-  assert.match(mixed, /Whiskey glass Some or all of the work was logged under another model name/);
-  assert.match(mixed, /Why it has no rank .*some or all of the work was logged under another model name/);
-  assert.equal(mixed.match(/logged under another/g).length, 2, "one scene, and the reason for no rank");
+  assert.match(mixed, /Whiskey glass The log does not show that this model did all of the work/);
+  assert.match(mixed, /Why it has no rank .*the log does not show that this model did all of the work/);
+  assert.equal(mixed.match(/this model did all of the work/g).length, 2, "one scene, and the reason for no rank");
   assert.match(details(row("gemini-4-neon-high")), /Wet parking lot The judges' reports cannot be read/);
 });
 
@@ -361,9 +392,9 @@ test("How it works says only what is true for the version that is served", () =>
   assert.match(few, /In this list, the judges are Claude Opus 5\.6 and Gemini 4 Neon\./);
   assert.doesNotMatch(few + later, /made up of/);
   // The reasons are those of the list on the home page.
-  assert.match(few, /These scores are provisional\. Some work was logged under another model name/);
+  assert.match(few, /These scores are provisional\. For some models, the log does not show that they did all of the work\./);
   assert.doesNotMatch(few, /judging is not finished|valid result/);
-  assert.match(later, /These scores are provisional\. Some work was .* Some scenes have no valid result from the judges yet\. Ranks can still change\./);
+  assert.match(later, /These scores are provisional\. For some models, the log .* Some scenes have no valid result from the judges yet\. Ranks can still change\./);
   // Pictures get the name of a model only where nothing says that another one helped.
   assert.match(later, /These pictures were coded by Qwen4/);
   assert.doesNotMatch(few, /pictures were coded by/);

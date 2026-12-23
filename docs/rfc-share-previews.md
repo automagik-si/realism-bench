@@ -13,7 +13,7 @@ X, WhatsApp, Discord and LinkedIn read only the HTML that the server sends. Befo
 
 Neither picture contains text: that would need a font renderer, and a wrong number in a picture cannot be corrected.
 
-The tags also give the picture's type, width, height and an alternative text: what the scene shows, and that code drew it. `twitter:card` is `summary_large_image`, without which X shows only a small picture.
+The tags also give the picture's type, width, height and an alternative text: what the scene shows, and that code by an AI model drew it (for a mixed run, code by AI). `twitter:card` is `summary_large_image`, without which X shows only a small picture.
 
 | Service | Limits for the picture | Source |
 | --- | --- | --- |
@@ -28,18 +28,20 @@ The 95 frames in the local test store have a median of 125 KB at 1280 px. The la
 | Page | Title | Description |
 | --- | --- | --- |
 | Run | `gpt-6.3-astra · Wet parking lot · Realism Mark` | "A film drawn only by code that an AI model wrote. Picture score by an AI judge: 83 of 100. Provisional, scoring v2.2." |
-| Run that another model did or helped with | `Wet parking lot · Realism Mark` | "A film drawn only by code that AI wrote. Some or all of the work was logged under another model name than the one of the run, so it gets no rank." |
+| Mixed run | `Wet parking lot · Realism Mark` | "A film drawn only by code that AI wrote. The log does not show that the model this run is named after did all of the work, so the run gets no rank." |
 | Others | the browser title | one fixed sentence without results |
 
 - **The judge's score is the only number,** from the function that the API uses. If it is missing, partial or invalid, its sentence is left out. In v2.3 the text says "AI judges", by the same rule as the page. Total, rank, cost and time stay out, because they depend on votes, other runs or corrections.
 - **"Provisional" stays** until the owner declares the scores final.
-- **A mixed run** (RFC v2.3, section 7) is not presented as a result of the model it is named after: its preview has no model name and no score. In v2.2 the text leaves out the rank. In v2.3 corrections are applied first, as on the run page.
+- **A mixed run** (RFC v2.3, section 7) is not presented as a result of the model it is named after: its preview has no model name and no score. The text says only what the log does not show, because a hidden name can be the model itself. In v2.2 it leaves out the rank. In v2.3 corrections are applied first, as on the run page.
 - **The model name is the public model ID** without its provider path, at most 80 characters. The nicer spelling exists only in TypeScript.
 - **Only visible Suite 2.0 runs that passed get their own tags,** by exact ID, as for `/media/`. Every other `/runs/` address gets the same general page, byte for byte, whether the run is hidden or does not exist.
 
 ## 3. When scores change
 
 The services keep previews for days or longer, and we cannot recall them. Old posts can show an old score, so the text names the scoring version. The server builds the tags on every request: a new fetch after the switch to v2.3 shows the new score. The picture of a withdrawn run answers 404, but copies held by the services remain.
+
+For caches in between, the HTML pages say `Cache-Control: no-cache`, and the pictures of runs say `max-age=3600`, also in a 404. There, a withdrawn picture is gone after an hour at most. Films, other pictures and the files of the site are cached as before. The shared picture gets a new name when it changes.
 
 ## 4. Cost and safety
 
@@ -52,6 +54,6 @@ Two comments in `index.html` mark the block to replace. Without them the file is
 
 ## 5. Tests
 
-- **Go:** the tags of each page; identical pages for hidden, failed, unknown and malformed run addresses; missing, partial and invalid scores; the API's score in v2.2 and v2.3; names with HTML and control characters; a false `Host`; both comments in the built `index.html`; a JPEG at the picture address.
+- **Go:** the tags of each page; identical pages for hidden, failed, unknown and malformed run addresses; missing, partial and invalid scores; the API's score in v2.2 and v2.3; names with HTML and control characters; a false `Host`; both comments in the built `index.html`; a JPEG at the picture address; the caching of pages, pictures and other files.
 - **Local check, not in the repository:** a script read every page of the test store without JavaScript. All 165 runs had the score of the API, and all pictures had the promised size and format.
 - **Only after publishing:** how each service crops, shortens and caches, whether it accepts the pictures, and whether the CDN lets it through and does not keep the HTML.

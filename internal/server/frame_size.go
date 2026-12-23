@@ -66,25 +66,26 @@ func newFrameCache() *frameCache {
 	return &frameCache{frames: map[frameKey][]byte{}, jobs: map[frameKey]*frameJob{}, slots: make(chan struct{}, 2)}
 }
 
-// load returns the small frame, making it if needed, or nil when the original should be served.
-func (c *frameCache) load(ctx context.Context, k frameKey, f io.ReadSeeker) []byte {
+// load returns the small frame, making it if needed. Without one, known tells whether none can be made
+// of this file, or whether a later request could still get it.
+func (c *frameCache) load(ctx context.Context, k frameKey, f io.ReadSeeker) (small []byte, known bool) {
 	c.mu.Lock()
 	if small, ok := c.frames[k]; ok {
 		c.mu.Unlock()
-		return small
+		return small, true
 	}
 	if job := c.jobs[k]; job != nil {
 		c.mu.Unlock()
 		select {
 		case <-job.done:
-			return job.small
+			return job.small, true
 		case <-ctx.Done():
-			return nil
+			return nil, false
 		}
 	}
 	if len(c.jobs) >= frameMaxJobs {
 		c.mu.Unlock()
-		return nil
+		return nil, false
 	}
 	job := &frameJob{done: make(chan struct{})}
 	c.jobs[k] = job
@@ -103,15 +104,7 @@ func (c *frameCache) load(ctx context.Context, k frameKey, f io.ReadSeeker) []by
 	if small, err := shrinkFrame(f, k.size, k.width); err == nil {
 		job.small = small
 	}
-	return job.small
-}
-
-// tried reports whether the cache knows the outcome for k, a picture or a failure.
-func (c *frameCache) tried(k frameKey) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	_, ok := c.frames[k]
-	return ok
+	return job.small, true
 }
 
 // put needs c.mu.
@@ -126,6 +119,14 @@ func (c *frameCache) put(k frameKey, small []byte) {
 	}
 }
 
+// isSharePicture reports whether r has the form of the picture addresses in the tags for link
+// previews. Nothing else uses it.
+func isSharePicture(r *http.Request, rel string) bool {
+	q := r.URL.Query()
+	_, ok := frameWidths[q.Get("w")]
+	return ok && q.Get("share") == "1" && isAllowedImageAsset(rel)
+}
+
 // serveSmallFrame answers a frame request that asks for a known width, and reports false when the
 // original should be served instead. The caller has already checked that f may be public.
 func (c *frameCache) serveSmallFrame(w http.ResponseWriter, r *http.Request, k frameKey, f io.ReadSeeker) bool {
@@ -134,11 +135,11 @@ func (c *frameCache) serveSmallFrame(w http.ResponseWriter, r *http.Request, k f
 		return false
 	}
 	k.width = width
-	small := c.load(r.Context(), k, f)
+	small, known := c.load(r.Context(), k, f)
 	if small == nil {
-		if r.URL.Query().Get("share") == "1" && !c.tried(k) {
-			// This address is only in the tags for link previews. The original is too heavy for
-			// one, and the service may keep whatever it gets for days.
+		if !known && isSharePicture(r, k.rel) {
+			// The original is too heavy for a preview, and the service may keep whatever it gets
+			// for days.
 			w.Header().Set("Cache-Control", "no-store")
 			w.Header().Set("Retry-After", "30")
 			http.Error(w, "too many pictures at once", http.StatusServiceUnavailable)

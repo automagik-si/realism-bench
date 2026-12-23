@@ -75,7 +75,7 @@ const REASONS: Record<string, string> = {
   incomplete_wall: "build time is missing for some scenes",
   incomplete_cost: "cost is missing for some scenes",
   mixed_row_judges: "its scenes were scored by different judges",
-  mixed_models: "some or all of the work was logged under another model name",
+  mixed_models: "the log does not show that this model did all of the work",
   pending_eval: "some scenes have not been checked yet",
   unclassified_failure: "nobody has decided yet why one of its attempts failed",
   missing_started_at: "the start time is missing for some scenes",
@@ -126,7 +126,7 @@ export function countText(n: number, one: string, many = `${one}s`): string {
 /** What a reader must know before comparing this row with another one. */
 export function rowTags(row: LeaderboardRow): string[] {
   const tags: string[] = [];
-  if (row.mixed_models || row.exclusion_reasons?.includes("mixed_models")) tags.push("No rank: work logged under another model name");
+  if (row.mixed_models || row.exclusion_reasons?.includes("mixed_models")) tags.push("No rank: the log does not show that this model did all of the work");
   if (!row.is_reality && row.scenes_total > 0 && (row.scenes_passed ?? row.scenes_total) < row.scenes_total) {
     tags.push(`${row.scenes_passed ?? 0} of ${row.scenes_total} scenes passed`);
   }
@@ -152,7 +152,7 @@ export function sceneNotes(s: SceneScore): string[] {
   if (!s.completed) notes.push("Not finished");
   else if (!s.evaluated) notes.push("Not checked yet");
   else if (!s.passed) notes.push(`Failed${s.failure_reason ? `: ${s.failure_reason}` : ""}`);
-  if (s.mixed_models) notes.push("Some or all of the work was logged under another model name");
+  if (s.mixed_models) notes.push("The log does not show that this model did all of the work");
   if (s.passed && judgingProblem(s.judge_status)) notes.push(judgingProblem(s.judge_status));
   for (const c of s.corrections ?? []) notes.push(`Corrected: ${correctedText(c)} (${c.reason.replace(/\.$/, "")})`);
   return notes;
@@ -231,12 +231,13 @@ export function runNotes({ meta, score }: RunBundle, failure: Failure | null, se
   return [...notes, ...correctionNotes(score)];
 }
 
-// The server puts these in the place of a name that could hold a path, a user or a private host.
+// The server puts these in the place of a name that could hold a path, a user or a private host. All
+// such names of one company become one.
 const HIDDEN: Record<string, string> = {
-  "hidden-anthropic": "a Claude model",
-  "hidden-google": "a Google model",
-  "hidden-openai": "an OpenAI model",
-  "hidden-name": "a model of an unknown company",
+  "hidden-anthropic": "one or more Claude models",
+  "hidden-google": "one or more Google models",
+  "hidden-openai": "one or more OpenAI models",
+  "hidden-name": "one or more models of unknown companies",
 };
 
 /**
@@ -244,7 +245,7 @@ const HIDDEN: Record<string, string> = {
  * Two names that would read the same, such as "qwen4" and "openai/qwen4", stay as they are in the log.
  */
 function servedNames({ models }: Served, meta: Named): string[] {
-  const words = models.map(([name]) => (Object.hasOwn(HIDDEN, name) ? `${HIDDEN[name]} (name hidden because it could contain private details)` : friendlyModelName(name)));
+  const words = models.map(([name]) => (Object.hasOwn(HIDDEN, name) ? `${HIDDEN[name]} (names hidden because they could contain private details)` : friendlyModelName(name)));
   const same = (word: string, i: number) => words.some((w, j) => w === word && j !== i) || (models[i][0] !== meta.model && word === modelName(meta));
   return words.map((word, i) => (same(word, i) ? models[i][0] : word));
 }
@@ -253,19 +254,21 @@ function listed(names: string[]): string {
   return names.length < 2 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
 }
 
-/** What the log says about a run that another model did, or helped with. Nobody can check a hidden name. */
+/**
+ * What the log says about a mixed run. It must be true for every answer of the server: a name can be
+ * hidden, one hidden name can stand for several, and most of the tokens can have no name at all.
+ * A single name is never the run's own, or the server would not call the run mixed.
+ */
 function mixedNote(served: Served, meta: Named): string {
-  const { models, unnamed } = served;
+  const { unnamed } = served;
   const names = servedNames(served, meta);
-  const known = models.filter(([name]) => !Object.hasOwn(HIDDEN, name)).length;
-  const rest = unnamed > 0 ? ` For ${formatTokens(unnamed)} tokens the log gives no name.` : "";
-  if (!names.length) return "Some or all of the work was logged under another model name.";
-  if (names.length === 1) {
-    const did = `According to the log, ${names[0]} did ${unnamed > 0 ? "the" : "all of the"} work`;
-    return `${did}${known ? ", not the model that this run is named after." : ". Nobody can check whether it is the model that this run is named after."}${rest}`;
-  }
-  const doubt = known > 1 ? "Not all of them belong to the model that this run is named after." : "Nobody can check whether all of them belong to the model that this run is named after.";
-  return `According to the log, the work was done under several model names: ${listed(names)}. ${doubt}${rest}`;
+  const part = unnamed > 0 ? "the part of the work that has a model name" : "";
+  const done = names.length === 1 ? `${names[0]} did ${part || "all of the work"}` : `${part || "the work"} was done under several model names: ${listed(names)}`;
+  return [
+    names.length > 0 && `According to the log, ${done}.`,
+    unnamed > 0 && `For ${formatTokens(unnamed)} tokens the log gives no name.`,
+    `The log does not show that the model this run is named after did ${names.length === 1 ? "any" : "all"} of the work.`,
+  ].filter(Boolean).join(" ");
 }
 
 /**
@@ -280,7 +283,7 @@ export function servedText(served: Served, { meta, score }: RunBundle): string {
   });
   if (unnamed > 0) text.push(`${text.length ? "name" : "Name"} not recorded for ${formatTokens(unnamed)} tokens`);
   const all = text.join("; ");
-  return models.some(([name]) => Object.hasOwn(HIDDEN, name)) ? all.charAt(0).toUpperCase() + all.slice(1) : all;
+  return models.length > 0 && Object.hasOwn(HIDDEN, models[0][0]) ? all.charAt(0).toUpperCase() + all.slice(1) : all;
 }
 
 /** The pictures keep the server's order, which puts models with a rank before those without. */
@@ -307,7 +310,7 @@ export function exclusions(row: LeaderboardRow): string[] {
 // In the order in which they are told. A reason that is not here is not explained.
 const PROVISIONAL: [string[], string][] = [
   [["unclassified_failure"], "Nobody has decided yet why some attempts failed."],
-  [["mixed_models"], "Some work was logged under another model name than the one in the list."],
+  [["mixed_models"], "For some models, the log does not show that they did all of the work."],
   [["not_all_scenes"], "A rank needs all five scenes, and this list does not have them all."],
   [["pending_eval"], "Some scenes have not been checked yet."],
   [["incomplete_passes"], "Some models did not pass every scene."],

@@ -92,7 +92,7 @@ test("the provisional notice gives the reasons that the list shows, and no other
   // Each reason that the server can give, alone.
   for (const [code, text] of Object.entries({
     unclassified_failure: "Nobody has decided yet why some attempts failed.",
-    mixed_models: "Some work was logged under another model name than the one in the list.",
+    mixed_models: "For some models, the log does not show that they did all of the work.",
     incomplete_judging: "Some scenes have no valid result from the judges yet.",
     incomplete_wall: "The build time of some scenes is missing.",
     incomplete_cost: "The cost of some scenes is missing, or its source is not known.",
@@ -106,7 +106,7 @@ test("the provisional notice gives the reasons that the list shows, and no other
   assert.equal(one("some_new_reason"), "Ranks can still change.");
   assert.equal(body([row(1)], { provisional_reason: "Some configurations have pending evaluation, partial judging, or incomplete telemetry." }), "Ranks can still change.");
   assert.equal(body([row(1)], { provisional_reason: "A configuration with an unclassified failure is not ranked until someone classifies it." }), only("Nobody has decided yet why some attempts failed."));
-  assert.equal(body([{ ...row(0, ["incomplete_wall"]), is_reality: true }, row(0, ["mixed_models"])]), "Some work was logged under another model name than the one in the list. There are no rank numbers yet.");
+  assert.equal(body([{ ...row(0, ["incomplete_wall"]), is_reality: true }, row(0, ["mixed_models"])]), "For some models, the log does not show that they did all of the work. There are no rank numbers yet.");
 
   // The server calls a scene that did not pass also unjudged, without a time and without a cost.
   const failed = ["incomplete_passes", "incomplete_judging", "incomplete_wall", "incomplete_cost"];

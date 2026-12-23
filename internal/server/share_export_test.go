@@ -7,9 +7,9 @@ import (
 )
 
 // RunShareText gives the tests the title and text of a run under a scoring version that the public
-// server does not use yet.
-func (s *Server) RunShareText(b runstore.RunBundle, version string) (title, text string, ok bool) {
+// server does not use yet, with the words for its picture.
+func (s *Server) RunShareText(b runstore.RunBundle, version string) (title, text, alt string, ok bool) {
 	r, _ := http.NewRequest(http.MethodGet, "/", nil)
 	tags, ok := s.runTags(r, b, version)
-	return tags.Title, tags.Description, ok
+	return tags.Title, tags.Description, tags.Picture.Alt, ok
 }

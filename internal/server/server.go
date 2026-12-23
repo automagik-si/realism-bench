@@ -6448,6 +6448,10 @@ func (s *Server) handleMedia(w http.ResponseWriter, r *http.Request) {
 		notFound()
 		return
 	}
+	if isSharePicture(r, parts[2]) {
+		// Also for a 404. Caches between here and a preview must follow when a run is withdrawn.
+		w.Header().Set("Cache-Control", "public, max-age=3600")
+	}
 	reqID := parts[0] + "/" + parts[1]
 	b, ok := s.runAt(reqID)
 	if !ok {
@@ -6877,6 +6881,10 @@ func (s *Server) spaHandler() http.Handler {
 		if p == "" {
 			p = "index.html"
 		}
+		const fresh = "no-cache" // scores change, and a page names the files of its build
+		if p == "index.html" {
+			w.Header().Set("Cache-Control", fresh)
+		}
 		if f, err := s.opts.WebFS.Open(p); err == nil {
 			_ = f.Close()
 			fileSrv.ServeHTTP(w, r)
@@ -6887,6 +6895,7 @@ func (s *Server) spaHandler() http.Handler {
 			http.Error(w, "index.html missing", http.StatusNotFound)
 			return
 		}
+		w.Header().Set("Cache-Control", fresh)
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_, _ = w.Write(s.withPageTags(raw, r))
 	})

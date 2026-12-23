@@ -195,7 +195,7 @@ func TestSharedScoreIsTheScoreOfTheAPI(t *testing.T) {
 	with, without := map[string]int{}, map[string]int{}
 	for _, b := range runs {
 		for version, by := range map[string]string{"v2.2": "an AI judge", "v2.3": "AI judges"} {
-			_, text, ok := srv.RunShareText(b, version)
+			_, text, _, ok := srv.RunShareText(b, version)
 			if ok != b.Eval.Passed {
 				t.Errorf("%s %s: own tags %v, passed %v", version, b.Meta.ID, ok, b.Eval.Passed)
 			}
@@ -288,6 +288,7 @@ func TestSharedNamesCannotBreakThePage(t *testing.T) {
 		"line\nbreak\t\u202etxt\u0000": "line break txt",
 		strings.Repeat("Ü", 200):       strings.Repeat("Ü", 79) + "…",
 		"url=javascript:alert(1)":      "url=javascript:alert(1)",
+		"\u0000\u202e\u200b":           "", // nothing is left of it
 	} {
 		b.Meta.Model = name
 		raw, err := json.Marshal(b.Meta)
@@ -299,7 +300,11 @@ func TestSharedNamesCannotBreakThePage(t *testing.T) {
 		}
 		_, page := sharePage(t, st, true, "/runs/"+runstore.PublicRunID(b.Meta))
 		tags := shareTags(t, page)
-		if got, _, _ := strings.Cut(tags["og:title"], " · Wet parking lot"); got != want || tags["title"] != tags["og:title"] {
+		title := "Wet parking lot · Realism Mark"
+		if want != "" {
+			title = want + " · " + title
+		}
+		if tags["og:title"] != title || tags["title"] != title {
 			t.Errorf("%q: title %q, og:title %q", name, tags["title"], tags["og:title"])
 		}
 		if strings.Contains(page, "<script>alert") || strings.Count(page, "<script") != 2 {
@@ -367,7 +372,7 @@ func TestShareScenesHaveTheNamesOfTheSite(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if title, _, ok := srv.RunShareText(b, "v2.2"); !ok || names[scene] == "" || !strings.HasSuffix(title, " · "+names[scene]+" · Realism Mark") {
+		if title, _, _, ok := srv.RunShareText(b, "v2.2"); !ok || names[scene] == "" || !strings.HasSuffix(title, " · "+names[scene]+" · Realism Mark") {
 			t.Errorf("%s: %q, and the site says %q", scene, title, names[scene])
 		}
 	}
@@ -415,6 +420,7 @@ func TestAPageWithoutTheMarksIsSentUnchanged(t *testing.T) {
 func TestSharedMixedRunIsNoResultOfItsModel(t *testing.T) {
 	st := seedV23Store(t)
 	id := v23RunID(v23OpenAI, "r-wet-lot")
+	saveFrame(t, st, id, 1920, 1080)
 	load := func(served map[string]int64) runstore.RunBundle {
 		b, err := st.Load(id)
 		if err != nil {
@@ -428,19 +434,26 @@ func TestSharedMixedRunIsNoResultOfItsModel(t *testing.T) {
 	}
 	srv := server.New(server.Options{Store: st})
 	defer srv.Close()
-	const mixed = "A film drawn only by code that AI wrote. Some or all of the work was logged under another model name than the one of the run"
+	const mixed = "A film drawn only by code that AI wrote. The log does not show that the model this run is named after did all of the work"
 	check := func(name string, b runstore.RunBundle, version string, isMixed bool) {
 		t.Helper()
-		title, text, ok := srv.RunShareText(b, version)
+		title, text, alt, ok := srv.RunShareText(b, version)
 		want := mixed + "."
 		if version == "v2.3" {
-			want = mixed + ", so it gets no rank."
+			want = mixed + ", so the run gets no rank."
 		}
 		if !ok || (text == want) != isMixed || (title == "Wet parking lot · Realism Mark") != isMixed {
 			t.Errorf("%s, %s: %q, %q, %v; mixed should be %v", name, version, title, text, ok, isMixed)
 		}
 		if isMixed && (strings.Contains(title+text, "gpt") || strings.Contains(text, "of 100")) {
 			t.Errorf("%s, %s names the model or gives a score: %q, %q", name, version, title, text)
+		}
+		author := "an AI model"
+		if isMixed {
+			author = "AI" // it can be more than one
+		}
+		if want := "A car in a parking lot on a rainy night, drawn by code that " + author + " wrote."; alt != want {
+			t.Errorf("%s, %s: the picture is %q, want %q", name, version, alt, want)
 		}
 	}
 	own := v23OpenAI
@@ -449,10 +462,12 @@ func TestSharedMixedRunIsNoResultOfItsModel(t *testing.T) {
 		mixed  bool
 	}{
 		"not recorded": {nil, false}, "own": {map[string]int64{own: 3000}, false},
-		"own and no name": {map[string]int64{own: 2000, "unknown": 1000}, false},
-		"another":         {map[string]int64{"gpt-6-luna": 3000}, true},
-		"several":         {map[string]int64{own: 2999, "gpt-6-luna": 1}, true},
-		"hidden":          {map[string]int64{"hidden-openai": 3000}, true},
+		"own and no name":         {map[string]int64{own: 2000, "unknown": 1000}, false},
+		"another":                 {map[string]int64{"gpt-6-luna": 3000}, true},
+		"several":                 {map[string]int64{own: 2999, "gpt-6-luna": 1}, true},
+		"hidden":                  {map[string]int64{"hidden-openai": 3000}, true},
+		"hidden, another company": {map[string]int64{own: 2000, "hidden-anthropic": 1000}, true},
+		"hidden, no company":      {map[string]int64{"hidden-name": 10, "unknown": 2990}, true},
 	} {
 		b := load(tc.served)
 		check(name, b, "v2.2", tc.mixed)
@@ -477,7 +492,86 @@ func TestSharedMixedRunIsNoResultOfItsModel(t *testing.T) {
 	if err := os.WriteFile(records, []byte("{\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, ok := srv.RunShareText(b, "v2.3"); ok {
+	if _, _, _, ok := srv.RunShareText(b, "v2.3"); ok {
 		t.Error("a run has tags of its own although its corrections cannot be read")
+	}
+}
+
+// A run that did not pass has no tags of its own, whoever asks.
+func TestOnlyAPassedRunHasShareText(t *testing.T) {
+	st := seedV23Store(t)
+	b, err := st.Load(v23RunID(v23OpenAI, "r-wet-lot"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := server.New(server.Options{Store: st})
+	defer srv.Close()
+	passed := *b.Eval
+	for name, change := range map[string]func(){
+		"passed":        func() {},
+		"failed":        func() { b.Eval.Passed = false },
+		"starter files": func() { b.Eval.StarterUnmodified = true },
+		"not checked":   func() { b.Eval = nil },
+	} {
+		eval := passed
+		b.Eval = &eval
+		change()
+		if _, _, _, ok := srv.RunShareText(b, "v2.2"); ok != (name == "passed") {
+			t.Errorf("%s: tags of its own = %v", name, ok)
+		}
+	}
+}
+
+// Caches between the server and a reader must not keep an old score, or the picture of a withdrawn
+// run. Everything else is cached as before.
+func TestCachingOfPagesAndSharedPictures(t *testing.T) {
+	st := seedV23Store(t)
+	shown, hidden, small := v23RunID(v23OpenAI, "r-wet-lot"), v23RunID(v23Google, "r-rain-window"), v23RunID(v23OpenAI, "last-call")
+	saveFrame(t, st, shown, 1920, 1080)
+	saveFrame(t, st, hidden, 1920, 1080)
+	saveFrame(t, st, small, 640, 360)
+	b, err := st.Load(shown)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(b.Dir, "clip.mp4"), []byte("film"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	wfs, err := web.DistFS()
+	if err != nil {
+		t.Fatal(err)
+	}
+	script, err := fs.Glob(wfs, "assets/*.js")
+	if err != nil || len(script) == 0 {
+		t.Fatal(script, err)
+	}
+	srv := server.New(server.Options{Store: st, WebFS: wfs, ValidRunsOnly: true})
+	defer srv.Close()
+	const (
+		page    = "no-cache"
+		picture = "public, max-age=3600"
+		frame   = "/screenshots/cp_1.png"
+		share   = "?w=1280&share=1"
+	)
+	for _, tc := range []struct {
+		path  string
+		code  int
+		cache string
+	}{
+		{"/", 200, page}, {"/about", 200, page}, {"/runs/" + shown, 200, page}, {"/runs/" + hidden, 200, page}, {"/runs/none", 200, page},
+		{"/" + script[0], 200, ""}, {"/assets/share/home-1.jpg", 200, ""},
+		{"/media/" + shown + frame + share, 200, picture},
+		{"/media/" + small + frame + share, 200, picture}, // the stored file: it is small already
+		{"/media/" + hidden + frame + share, 404, picture},
+		{"/media/r-wet-lot/none" + frame + share, 404, picture},
+		{"/media/" + shown + "/screenshots/cp_9.png" + share, 404, picture},
+		{"/media/" + shown + frame, 200, ""}, {"/media/" + shown + frame + "?w=1280", 200, ""}, {"/media/" + hidden + frame + "?w=1280", 404, ""},
+		{"/media/" + shown + "/clip.mp4" + share, 200, ""}, {"/media/" + hidden + "/clip.mp4" + share, 404, ""},
+	} {
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.path, nil))
+		if got := rec.Header().Get("Cache-Control"); rec.Code != tc.code || got != tc.cache {
+			t.Errorf("%s: %d, Cache-Control %q, want %d, %q", tc.path, rec.Code, got, tc.code, tc.cache)
+		}
 	}
 }
