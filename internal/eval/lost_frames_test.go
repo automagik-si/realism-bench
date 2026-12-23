@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -308,15 +309,16 @@ api.play = () => { throw new Error('no playback'); };
 // Whichever check uses up the redraws, the run does not pass, that check has no result, and no later one runs.
 func TestLiveChromeNoCheckPassesWithoutRedraws(t *testing.T) {
 	task, workDir := lossyScene(t, `
-const [loseLoad, loseFrom] = (new URLSearchParams(location.search).get('lose') ?? '9_0').split('_').map(Number);
+const [loseLoad, loseFrom, early] = (new URLSearchParams(location.search).get('lose') ?? '9_0').split('_').map(Number);
 let changes = 0, last = '';
 for (const name of ['seek', 'setCamera']) {
   const original = api[name];
   api[name] = (...args) => {
     const done = original(...args), change = name + JSON.stringify(args);
-    if (change !== last) changes++; // not when a frame that Chrome lost on its own is drawn again
+    const again = change === last; // the evaluator draws a lost frame again
+    if (!again) changes++;
     last = change;
-    if (load === loseLoad && changes > loseFrom) lostFrame();
+    if (load === loseLoad && (changes > loseFrom || changes === early && !again)) lostFrame();
     return done;
   };
 }
@@ -348,23 +350,36 @@ for (const name of ['seek', 'setCamera']) {
 	// The load of the page and the first change after it that loses frames. The first load has 3
 	// checkpoints, 1 step for motion, 3 checkpoints again, 3 times a checkpoint with 4 cameras (the first
 	// one repeats the last change and does not count), and 4 for the counterfactual. The last load has the start of the playback first, which takes no picture.
-	for i, lose := range []string{"1_0", "1_3", "1_4", "1_7", "1_21", "2_0", "3_0", "4_1", "9_0"} {
-		t.Run(lose, func(t *testing.T) {
+	//
+	// A third number is one more change that loses its first frame, as Chrome can do on its own. It must not
+	// move the place where the redraws run out.
+	for _, tc := range []struct {
+		lose string
+		ends int // the check without a result
+	}{
+		{"1_0", 0}, {"1_3", 1}, {"1_4", 2}, {"1_7", 3}, {"1_21", 4}, {"2_0", 5}, {"3_0", 6}, {"4_1", 7}, {"9_0", 8},
+		{"1_3_1", 1}, {"1_4_2", 2}, {"1_7_1", 3}, {"1_21_2", 4}, {"1_21_11", 4},
+	} {
+		t.Run(tc.lose, func(t *testing.T) {
 			sess, err := launchSceneChrome(ctx, 640, 360, false)
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer sess.Close()
 			rep := runstore.EvalReport{HTTPStatus: status, ZeroAssetOK: boolPtr(true)}
-			p, err := runSceneProbes(ctx, sess.cdp, joinQuery(url, "lose="+lose), 42, task, rail, pol, "", "", &rep)
+			p, err := runSceneProbes(ctx, sess.cdp, joinQuery(url, "lose="+tc.lose), 42, task, rail, pol, "", "", &rep)
 			setGateVerdict(&rep, task, p, err)
 			results := []*bool{rep.RailOK, rep.MotionOK, rep.DeterminismOK, rep.OffRailOK, rep.CounterfactualOK, rep.ReloadOK, rep.SeedSensitiveOK, rep.ParityOK}
 			for j, ok := range results {
-				if (ok != nil) != (j < i) || ok != nil && !*ok {
-					t.Errorf("wrong result of check %d", j)
+				if (ok != nil) != (j < tc.ends) || ok != nil && !*ok {
+					got := "none"
+					if ok != nil {
+						got = strconv.FormatBool(*ok)
+					}
+					t.Errorf("wrong result of check %d: %s (redraws: %d, reason: %q)", j, got, sess.cdp.redraws, rep.FailureReason)
 				}
 			}
-			if i == len(results) { // no frame lost
+			if tc.ends == len(results) { // no frame lost
 				if !rep.Passed {
 					t.Errorf("the good scene failed: %s", rep.FailureReason)
 				}
