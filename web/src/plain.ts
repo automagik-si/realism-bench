@@ -77,6 +77,7 @@ const REASONS: Record<string, string> = {
   mixed_row_judges: "its scenes were scored by different judges",
   mixed_models: "the log does not show that this model did all of the work",
   pending_eval: "some scenes have not been checked yet",
+  wrong_gate: "some scenes passed another version of the checks than their start time asks for",
   unclassified_failure: "nobody has decided yet why one of its attempts failed",
   missing_started_at: "the start time is missing for some scenes",
   unverified_cost_provenance: "the source of the cost is not documented",
@@ -123,9 +124,21 @@ export function countText(n: number, one: string, many = `${one}s`): string {
   return `${n} ${n === 1 ? one : many}`;
 }
 
-/** What a reader must know before comparing this row with another one. */
-export function rowTags(row: LeaderboardRow): string[] {
+/** The versions of the checks behind the scenes that a row passed. */
+function gatesOf(row: LeaderboardRow): number[] {
+  return row.gate_versions?.length ? row.gate_versions : !row.is_reality && row.scenes_passed ? [1] : [];
+}
+
+/** The latest version of the checks behind any row of a list. */
+export function newestGate(rows: LeaderboardRow[]): number {
+  return Math.max(1, ...rows.flatMap(gatesOf));
+}
+
+/** What a reader must know before comparing this row with another one. newest is the newestGate of the list. */
+export function rowTags(row: LeaderboardRow, newest = 1): string[] {
   const tags: string[] = [];
+  const older = gatesOf(row).filter((g) => g < newest).length;
+  if (older > 0) tags.push(older < gatesOf(row).length ? "Some scenes passed only the older checks" : "Passed only the older checks");
   if (row.mixed_models || row.exclusion_reasons?.includes("mixed_models")) tags.push("No rank: the log does not show that this model did all of the work");
   if (!row.is_reality && row.scenes_total > 0 && (row.scenes_passed ?? row.scenes_total) < row.scenes_total) {
     tags.push(`${row.scenes_passed ?? 0} of ${row.scenes_total} scenes passed`);
@@ -319,6 +332,7 @@ const PROVISIONAL: [string[], string][] = [
   [["mixed_models"], "For some models, the log does not show that they did all of the work."],
   [["not_all_scenes"], "A rank needs all five scenes, and this list does not have them all."],
   [["pending_eval"], "Some scenes have not been checked yet."],
+  [["wrong_gate"], "Some scenes passed another version of the checks than their start time asks for."],
   [["incomplete_passes"], "Some models did not pass every scene."],
   [["incomplete_judging"], "Some scenes have no valid result from the judges yet."],
   [["incomplete_wall"], "The build time of some scenes is missing."],

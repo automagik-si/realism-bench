@@ -4,7 +4,7 @@ import { buildAgentCopyText, formatContextSlots, localHardwareComparePerSceneUSD
 import type { LeaderboardRow } from "../types";
 import {
   badgeText, countText, effortText, exclusions, FAILURES_AND_SCORES, idText, isSuite2Scoring, judgeNames, listed, missingPicture, modelName, points, programText, rankText, reasonText,
-  rowTags, sceneNotes, scoreParts, severalJudges,
+  newestGate, rowTags, sceneNotes, scoreParts, severalJudges,
 } from "../plain.ts";
 import { Link, runLink } from "../nav";
 import { useWrongRuns, WRONG_CHIP, WRONG_CHIP_ENERGY } from "../power.ts";
@@ -33,6 +33,7 @@ export function Ranking({ rows, official, fold = false, withoutVotes, hardwareRa
   const [all, setAll] = useState(false);
   const board = useRef<HTMLDivElement>(null);
   const { hidden, bases } = useMemo(() => foldVariants(rows), [rows]);
+  const newest = newestGate(rows);
   const folded = fold && ranked && !all && hidden.size > 0;
   const shown = folded ? rows.filter((r) => !hidden.has(r.system_key)) : rows;
   // The server puts every model with a rank before the others.
@@ -41,7 +42,7 @@ export function Ranking({ rows, official, fold = false, withoutVotes, hardwareRa
   const list = (part: LeaderboardRow[]) => (
     <ol>
       {part.map((row) => (
-        <Row key={`${row.system_key}:${row.task}`} row={row} ranked={ranked} withoutVotes={withoutVotes} hardwareRate={hardwareRate} cutoff={cutoff} />
+        <Row key={`${row.system_key}:${row.task}`} row={row} ranked={ranked} newest={newest} withoutVotes={withoutVotes} hardwareRate={hardwareRate} cutoff={cutoff} />
       ))}
     </ol>
   );
@@ -99,12 +100,13 @@ function Unranked({ rows, visible, above }: { rows: LeaderboardRow[]; visible: L
 interface RowProps {
   row: LeaderboardRow;
   ranked: boolean;
+  newest: number;
   withoutVotes: boolean;
   hardwareRate: number;
   cutoff: string;
 }
 
-function Row({ row, ranked, withoutVotes, hardwareRate, cutoff }: RowProps) {
+function Row({ row, ranked, newest, withoutVotes, hardwareRate, cutoff }: RowProps) {
   const [open, setOpen] = useState(false);
   const id = useId();
   const cost = rowCost(row, useWrongRuns());
@@ -135,7 +137,7 @@ function Row({ row, ranked, withoutVotes, hardwareRate, cutoff }: RowProps) {
               ? "Shown for comparison. It does not compete."
               : [effortText(row.effort), row.provider, row.is_local ? "run locally" : ""].filter(Boolean).join(" · ")}
           </p>
-          <Tags row={row} />
+          <Tags row={row} newest={newest} />
         </div>
 
         <ul className={scenes.length === 1 ? "strip one" : "strip"}>
@@ -188,8 +190,8 @@ function Measure({ value, note }: { value: string; note?: string }) {
   );
 }
 
-function Tags({ row }: { row: LeaderboardRow }) {
-  const tags = [...rowTags(row), failuresText(row)].filter(Boolean);
+function Tags({ row, newest }: { row: LeaderboardRow; newest: number }) {
+  const tags = [...rowTags(row, newest), failuresText(row)].filter(Boolean);
   if (!tags.length) return null;
   return (
     <ul className="tags">
@@ -200,7 +202,7 @@ function Tags({ row }: { row: LeaderboardRow }) {
   );
 }
 
-export function Details({ row: r, withoutVotes, hardwareRate, cutoff, score }: Omit<RowProps, "ranked"> & { score: number | null }) {
+export function Details({ row: r, withoutVotes, hardwareRate, cutoff, score }: Omit<RowProps, "ranked" | "newest"> & { score: number | null }) {
   const v2 = isSuite2Scoring(r.scoring_version);
   const wrong = useWrongRuns();
   const cost = rowCost(r, wrong);

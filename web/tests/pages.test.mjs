@@ -223,6 +223,14 @@ test("a row says how many known attempts passed only when the server counts them
   assert.match(both({ attempts: 0, attempts_passed: 0, infrastructure_failures: 1 }), /Attempts 1 attempt never reached the model and does not count/);
 });
 
+test("a list of two versions of the checks marks every row of the older one", () => {
+  const { gate_versions, ...base } = row("gpt-6.3-astra");
+  const list = (...gates) => text(Ranking.Ranking, { rows: gates.map((g, i) => ({ ...base, system_key: `s${i}`, gate_versions: g })), official: true, withoutVotes: false, hardwareRate: 0, cutoff: "" });
+  assert.doesNotMatch(list(undefined, undefined) + list([2], [2]), /older checks/, "one version needs no mark");
+  assert.equal(list(undefined, [2]).match(/Passed only the older checks/g).length, 1);
+  assert.equal(list([1, 2], [2]).match(/Some scenes passed only the older checks/g).length, 1);
+});
+
 /** A published failure as the server answers for it, with a total of 0 whatever the kind. */
 function failedRun(stored, { version = "v2.3", corrected = stored } = {}) {
   return {

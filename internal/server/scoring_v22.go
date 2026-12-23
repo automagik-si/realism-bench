@@ -570,6 +570,8 @@ type v22SceneResult struct {
 	Evaluated                bool
 	Passed                   bool
 	MissingStartedAt         bool
+	GateVersion              int  // the version of the checks it passed, 0 if it did not
+	WrongGate                bool // not the version that its start time asks for
 	Gate                     int
 	Perf                     int
 	Craft                    int
@@ -617,6 +619,10 @@ func scoreScene(version string, b *runstore.RunBundle, votes *v22RunVotes) v22Sc
 		res.Mixed = mixedModels(b.Meta)
 	}
 	res.MissingStartedAt = b.Meta.StartedAt.IsZero()
+	if hasPassed(*b) {
+		res.GateVersion = b.Eval.Gate()
+		res.WrongGate = res.GateVersion != expectedGate(b.Meta)
+	}
 	if isFinitePos(b.Meta.WallSeconds) {
 		res.WallValid = true
 		res.WallS = b.Meta.WallSeconds
@@ -1347,7 +1353,7 @@ func computeV22OutlierCategoriesAndBadges(
 			continue
 		}
 		rows[i].BadgeScope = v22BadgeScopeAllConfigs
-		if !rows[i].MixedModels && !rows[i].needsReview() { // both never in v2.2
+		if !rows[i].MixedModels && !rows[i].needsReview() && !rows[i].wrongGate { // the first two never in v2.2
 			v2Idx = append(v2Idx, i)
 		}
 	}

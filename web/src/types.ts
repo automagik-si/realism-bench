@@ -469,6 +469,7 @@ export interface OutlierCategory {
 }
 
 export interface LeaderboardRow {
+  gate_versions?: number[]; // versions of the checks behind its scenes; absent if all passed the first one
   rank: number;
   rank_best: number;
   rank_worst: number;

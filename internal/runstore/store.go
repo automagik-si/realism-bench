@@ -1051,8 +1051,29 @@ type TemporalSpike struct {
 	TileMAE float64 `json:"tile_mae"`
 }
 
+// The versions of the checks that a scene must pass. A new check, or a stricter one, needs a new version. A
+// verdict belongs to one version and is never read as one of another.
+const (
+	FirstGate = 1
+	// SeasonGate also fails a scene that shows another picture for the same time after one more drawn frame,
+	// whose play() fails, or whose seek one frame further fails, and it sees imports by a path into
+	// node_modules.
+	SeasonGate = 2
+	LatestGate = SeasonGate
+)
+
+// Gate is the version of the checks behind the verdict. Reports from before the versions have the first.
+func (r *EvalReport) Gate() int {
+	if r.GateVersion == 0 {
+		return FirstGate
+	}
+	return r.GateVersion
+}
+
 type EvalReport struct {
-	RunID           string    `json:"run_id"`
+	RunID string `json:"run_id"`
+	// GateVersion is the version of the checks behind Passed. Read it with Gate.
+	GateVersion     int       `json:"gate_version,omitempty"`
 	Task            string    `json:"task"`
 	SuiteVersion    string    `json:"suite_version,omitempty"`
 	ProtocolVersion string    `json:"protocol_version,omitempty"`

@@ -73,7 +73,7 @@ test("chart labels never cover each other or a dot, however crowded the chart is
 });
 
 test("How it works speaks of corrections for the judges, and the season has them", () => {
-  const season = JSON.parse(readFileSync(new URL("../../internal/server/season.json", import.meta.url), "utf8"));
+  const season = JSON.parse(readFileSync(new URL("../../internal/seasons/season.json", import.meta.url), "utf8"));
   assert.ok(season.panel.seats.every((s) => s.correction !== 0));
 });
 

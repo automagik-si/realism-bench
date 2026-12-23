@@ -8,7 +8,10 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
+
+	"github.com/automagik-si/realism-bench/v2/internal/runstore"
 )
 
 type AuditResult struct {
@@ -47,6 +50,9 @@ func AuditScene(workDir string, pol Policy) AuditResult {
 	res := AuditResult{ZeroAssetOK: true}
 	scanDeps(workDir, pol, &res)
 	scanWorkspaceAndSource(workDir, pol, &res)
+	if pol.Gate >= runstore.SeasonGate {
+		scanPackagePaths(workDir, pol, &res)
+	}
 	scanDist(filepath.Join(workDir, "dist"), pol, &res)
 	if len(res.DepViolations) > 0 || len(res.ImportViolations) > 0 || len(res.ZeroAssetViolations) > 0 {
 		res.ZeroAssetOK = false
@@ -109,15 +115,6 @@ func scanDeps(workDir string, pol Policy, res *AuditResult) {
 }
 
 func scanWorkspaceAndSource(workDir string, pol Policy, res *AuditResult) {
-	allowedExact := map[string]bool{}
-	for _, s := range pol.AllowedAddonExact {
-		allowedExact[s] = true
-	}
-	bannedExact := map[string]bool{}
-	for _, s := range pol.BannedAddonExact {
-		bannedExact[s] = true
-	}
-
 	_ = filepath.WalkDir(workDir, func(p string, d os.DirEntry, err error) error {
 		if err != nil {
 			return nil
@@ -148,7 +145,7 @@ func scanWorkspaceAndSource(workDir string, pol Policy, res *AuditResult) {
 				return nil
 			}
 			src := stripJSComments(string(raw))
-			checkSourceImports(relSlash, src, pol, allowedExact, bannedExact, res)
+			checkSourceImports(relSlash, src, pol, res)
 			checkSourceLiterals(relSlash, src, pol, res)
 		}
 		return nil
@@ -163,33 +160,138 @@ func scanWorkspaceAndSource(workDir string, pol Policy, res *AuditResult) {
 	}
 }
 
-func checkSourceImports(rel, src string, pol Policy, allowedExact, bannedExact map[string]bool, res *AuditResult) {
+var (
+	// These also match minified imports without spaces, which reImportStatic and reExportFrom miss.
+	reAnyImport = regexp.MustCompile(`\bimport\s*(?:[\w$*{][^'"` + "`" + `;()]*?\bfrom\s*)?['"]([^'"\n]+)['"]`)
+	reAnyExport = regexp.MustCompile(`\bexport\s*[*{][^'"` + "`" + `;()]*?\bfrom\s*['"]([^'"\n]+)['"]`)
+	reAnyCall   = regexp.MustCompile(`\b(?:import|require)\s*\(\s*['"` + "`" + `]([^'"` + "`" + `\n]+)['"` + "`" + `]`)
+
+	reModulesPath   = regexp.MustCompile(`node_modules[\\/]+((?:@[\w.-]+[\\/]+)?[\w.-]+)`)
+	reHTMLComment   = regexp.MustCompile(`(?s)<!--.*?-->`)
+	reInlineScript  = regexp.MustCompile(`(?is)<script\b[^>]*>(.*?)</script>`)
+	reQueryOrHash   = regexp.MustCompile(`[?#].*$`)
+	importableFiles = []string{".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".jsx", ".tsx", ".html", ".css"}
+)
+
+// scanPackagePaths finds code from npm packages that the import check by name does not see, since the season
+// gate: imports, links and other paths into node_modules, links in the file system that lead there, and
+// three without its entry in package.json.
+func scanPackagePaths(workDir string, pol Policy, res *AuditResult) {
+	seen := map[string]bool{}
+	for _, v := range res.ImportViolations {
+		seen[v] = true
+	}
+	violation := func(rel, format string, args ...any) {
+		if v := rel + ": " + fmt.Sprintf(format, args...); !seen[v] {
+			seen[v] = true
+			res.ImportViolations = append(res.ImportViolations, v)
+		}
+	}
+	var pkg struct {
+		Dependencies map[string]string `json:"dependencies"`
+	}
+	if raw, err := os.ReadFile(filepath.Join(workDir, "package.json")); err == nil {
+		_ = json.Unmarshal(raw, &pkg) // scanDeps reports a broken file
+	}
+	_, hasThree := pkg.Dependencies["three"]
+	root, err := filepath.EvalSymlinks(workDir)
+	if err != nil {
+		root = workDir
+	}
+
+	_ = filepath.WalkDir(workDir, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		rel, _ := filepath.Rel(workDir, p)
+		rel = filepath.ToSlash(rel)
+		if d.IsDir() {
+			if slices.Contains([]string{".git", "node_modules", "dist", ".lmark", ".realism-bench"}, d.Name()) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			target, err := filepath.EvalSymlinks(p)
+			inside, relErr := filepath.Rel(root, target)
+			if err == nil && (relErr != nil || !filepath.IsLocal(inside) || inModules(inside)) {
+				violation(rel, "link to a file outside the source of the scene")
+			}
+			return nil
+		}
+		ext := strings.ToLower(filepath.Ext(rel))
+		if !slices.Contains(importableFiles, ext) || rel == "serve.mjs" {
+			return nil
+		}
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			return nil
+		}
+		config := rel == "vite.config.js" || rel == "vite.config.ts" || rel == "vite.config.mjs"
+		src, code := string(raw), ""
+		if ext == ".html" {
+			src = reHTMLComment.ReplaceAllString(src, "")
+			for _, m := range reInlineScript.FindAllStringSubmatch(src, -1) {
+				code += stripJSComments(m[1]) + "\n"
+			}
+		} else {
+			src = stripJSComments(src)
+			if ext != ".css" {
+				code = src
+			}
+		}
+		for _, m := range reModulesPath.FindAllStringSubmatch(src, -1) {
+			// The build configuration may name the folder of the one allowed package.
+			if !config || m[1] != "three" {
+				violation(rel, "path into node_modules (%s): import packages by their name", m[1])
+			}
+		}
+		if config || ext == ".cjs" || ext == ".cts" {
+			return nil // they run in the build or as tools of the author; a scene cannot import the last two, see below
+		}
+		for _, re := range []*regexp.Regexp{reAnyImport, reAnyExport, reAnyCall} {
+			for _, m := range re.FindAllStringSubmatch(code, -1) {
+				spec := reQueryOrHash.ReplaceAllString(m[1], "")
+				if broken := packageRule(spec, pol); strings.Contains(spec, "\\") {
+					violation(rel, "import with an escaped name (%s)", spec)
+				} else if e := filepath.Ext(spec); e == ".cjs" || e == ".cts" {
+					violation(rel, "import of a CommonJS file (%s)", spec)
+				} else if broken != "" {
+					violation(rel, "%s", broken)
+				} else if name, _, _ := strings.Cut(spec, "/"); name == "three" && !hasThree {
+					violation(rel, "import of three, which package.json does not list in dependencies")
+				}
+			}
+		}
+		return nil
+	})
+}
+
+func inModules(rel string) bool {
+	return slices.Contains(strings.Split(filepath.ToSlash(rel), "/"), "node_modules")
+}
+
+// packageRule names the rule that an import breaks, or is empty. It does not judge paths.
+func packageRule(spec string, pol Policy) string {
+	hasPrefix := func(prefix string) bool { return strings.HasPrefix(spec, prefix) }
+	switch {
+	case hasPrefix("."), hasPrefix("/"), spec == "three", spec == "three/webgpu", spec == "three/tsl":
+		return ""
+	case slices.Contains(pol.BannedAddonExact, spec):
+		return fmt.Sprintf("banned addon %q (embeds assets or pre-made content)", spec)
+	case slices.ContainsFunc(pol.BannedAddonPrefix, hasPrefix):
+		return fmt.Sprintf("banned addon %q", spec)
+	case slices.Contains(pol.AllowedAddonExact, spec), slices.ContainsFunc(pol.AllowedAddonPrefix, hasPrefix):
+		return ""
+	}
+	return fmt.Sprintf("disallowed import %q", spec)
+}
+
+func checkSourceImports(rel, src string, pol Policy, res *AuditResult) {
 	checkSpec := func(spec string) {
-		if strings.HasPrefix(spec, ".") || strings.HasPrefix(spec, "/") {
-			return
+		if broken := packageRule(spec, pol); broken != "" {
+			res.ImportViolations = append(res.ImportViolations, rel+": "+broken)
 		}
-		if spec == "three" || spec == "three/webgpu" || spec == "three/tsl" {
-			return
-		}
-		if bannedExact[spec] {
-			res.ImportViolations = append(res.ImportViolations, fmt.Sprintf("%s: banned addon %q (embeds assets or pre-made content)", rel, spec))
-			return
-		}
-		for _, pref := range pol.BannedAddonPrefix {
-			if strings.HasPrefix(spec, pref) {
-				res.ImportViolations = append(res.ImportViolations, fmt.Sprintf("%s: banned addon %q", rel, spec))
-				return
-			}
-		}
-		if allowedExact[spec] {
-			return
-		}
-		for _, pref := range pol.AllowedAddonPrefix {
-			if strings.HasPrefix(spec, pref) {
-				return
-			}
-		}
-		res.ImportViolations = append(res.ImportViolations, fmt.Sprintf("%s: disallowed import %q", rel, spec))
 	}
 
 	for _, m := range reImportStatic.FindAllStringSubmatch(src, -1) {

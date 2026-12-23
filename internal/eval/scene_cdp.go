@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -21,6 +22,7 @@ import (
 
 	"github.com/automagik-si/realism-bench/v2/internal/app"
 	"github.com/automagik-si/realism-bench/v2/internal/runstore"
+	"github.com/automagik-si/realism-bench/v2/internal/seasons"
 	"github.com/automagik-si/realism-bench/v2/internal/tasks"
 )
 
@@ -160,6 +162,9 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 	if opts.Policy != nil {
 		pol = *opts.Policy
 	}
+	if pol.Gate == 0 {
+		pol.Gate = seasons.Current.GateOf(task.SuiteVersion, bundle.Meta.StartedAt)
+	}
 	if opts.FastEncode {
 		pol.FFmpegPreset = "veryfast"
 	}
@@ -167,6 +172,7 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 	workDir := filepath.Join(bundle.Dir, "workspace")
 	rep := runstore.EvalReport{
 		RunID:           bundle.Meta.ID,
+		GateVersion:     pol.Gate,
 		Task:            bundle.Meta.Task,
 		SuiteVersion:    task.SuiteVersion,
 		ProtocolVersion: task.ProtocolVersion,
@@ -439,6 +445,8 @@ type probeSummary struct {
 	CounterfactualErr string
 	// Why Probe F, G or H could not be measured. They may hold the text of a page error.
 	ReloadErr, SeedErr, ParityErr string
+	// Why the one-frame step of Probe B and the picture after more drawn frames failed, in the season gate.
+	MotionErr, HistoryErr string
 }
 
 // offRailFrameChanged reports whether b differs visibly from a: its max tile MAE reaches
@@ -638,14 +646,17 @@ func runSceneProbes(
 	}
 	tStep := math.Min(rail.DurationS, tMid+1.0/fps)
 	if tStep > tMid {
-		if _, err := sceneSeek(cdp, tStep, nil, pol.SeekRandomTimeout); err == nil {
-			if pngNext, err := capturePNG(cdp); err == nil {
-				if imgNext, err := decodePNGImage(pngNext); err == nil {
-					if CompareTiles(imgsA[midIdx], imgNext, pol.TileSizePx).MaxTileMAE < pol.MinMotionMaxTileMAE {
-						rep.MotionOK = boolPtr(false)
-					}
-				}
+		imgNext, err := pictureAt(cdp, tStep, pol)
+		if err == nil {
+			if CompareTiles(imgsA[midIdx], imgNext, pol.TileSizePx).MaxTileMAE < pol.MinMotionMaxTileMAE {
+				rep.MotionOK = boolPtr(false)
 			}
+		} else if pol.Gate >= runstore.SeasonGate {
+			if ends(err) {
+				return summary, fmt.Errorf("motion could not be measured one frame after t=%.2f: %w", tMid, err)
+			}
+			rep.MotionOK = boolPtr(false)
+			summary.MotionErr = fmt.Sprintf("one frame after t=%.2f: %s", tMid, firstLine(err))
 		}
 	}
 	if cdp.outOfRedraws {
@@ -751,6 +762,20 @@ func runSceneProbes(
 		rep.CounterfactualOK = boolPtr(err == nil)
 	}
 
+	// The same time must show the same picture, however many frames were drawn before. Since the season gate.
+	if pol.Gate >= runstore.SeasonGate {
+		times := slices.Clone(checkpoints)
+		if cf := task.Scene.Counterfactual; cf != nil {
+			times = append(times, math.Max(0, cf.FlipTimeS-0.25))
+		}
+		if err := probeFrameHistory(cdp, times, rail, pol); ends(err) {
+			return summary, fmt.Errorf("the picture after one more drawn frame could not be measured: %w", err)
+		} else if err != nil {
+			rep.DeterminismOK = boolPtr(false)
+			summary.HistoryErr = firstLine(err)
+		}
+	}
+
 	// Probe F: Reload stability (same evalSeed after fresh page reload)
 	reloadOK := false
 	if img, err := pictureAfterLoad(cdp, seedURL, tMid, pol); ends(err) {
@@ -830,6 +855,65 @@ func pictureAt(cdp *cdpClient, t float64, pol Policy) (image.Image, error) {
 	return img, nil
 }
 
+// probeFrameHistory checks that a picture depends on its time and not on the frames that were drawn before
+// it. A scene that mixes in its previous picture, for example, keeps something of them. For each time it
+// draws the same few other moments first and the camera beside the rail, then the time itself; and then it
+// does so once more, with one more of the other moments, and with the time itself drawn twice.
+func probeFrameHistory(cdp *cdpClient, times []float64, rail Rail, pol Policy) error {
+	for _, t := range times {
+		exp := SampleRail(rail, t)
+		beside := ComputeOffRailPoses(exp.Pos, exp.Target, exp.VFovDeg)[0]
+		other := math.Mod(t+rail.DurationS/3, rail.DurationS)
+		shot := func(others int, twice bool) (image.Image, error) {
+			// One JavaScript task up to the last seek, so the loop of the page draws nothing in between.
+			expr := fmt.Sprintf(`(async () => {
+				const a = window.realismBench || window.lmark, done = [];
+				a.setMode('rail');
+				for (let i = 0; i < %d; i++) done.push(a.seek(%f));
+				done.push(a.setCamera([%f,%f,%f], [%f,%f,%f], %f));
+				a.setMode('rail');
+				done.push(a.seek(%f));
+				await Promise.all(done);
+				if (%t) await a.seek(%f);
+				return true;
+			})()`, others, other,
+				beside.Pos[0], beside.Pos[1], beside.Pos[2], beside.Target[0], beside.Target[1], beside.Target[2], beside.VFovDeg,
+				t, twice, t)
+			limit := 5 * pol.SeekRandomTimeout // it draws up to five frames
+			if _, err := cdp.changeScene(limit, func(limit time.Duration) error { return cdp.evalJSONTimeout(expr, nil, limit) }); err != nil {
+				return nil, fmt.Errorf("seek(%.2f) after other frames: %w", t, err)
+			}
+			img, err := captureImage(cdp)
+			if err != nil {
+				return nil, fmt.Errorf("capture after seek(%.2f): %w", t, err)
+			}
+			return img, nil
+		}
+		first, err := shot(2, false)
+		if err != nil {
+			return err
+		}
+		for _, again := range []struct {
+			others int
+			twice  bool
+			what   string
+		}{
+			{2, false, "drawn again in the same way"},
+			{3, false, "after one more drawn frame"},
+			{2, true, "drawn twice in a row"},
+		} {
+			img, err := shot(again.others, again.twice)
+			if err != nil {
+				return err
+			}
+			if d := CompareTiles(first, img, pol.TileSizePx).MaxTileMAE; d > pol.DeterminismMaxTileMAE {
+				return fmt.Errorf("t=%.2f shows another picture %s: max tile MAE %.2f, want at most %.2f", t, again.what, d, pol.DeterminismMaxTileMAE)
+			}
+		}
+	}
+	return nil
+}
+
 func captureImage(cdp *cdpClient) (image.Image, error) {
 	raw, err := capturePNG(cdp)
 	if err != nil {
@@ -859,6 +943,9 @@ func playAndPause(cdp *cdpClient, pageURL string, tMid float64, pol Policy) (liv
 	cdp.redraw = nil
 	lostBefore := cdp.lostFrames.Load()
 	live.playErr = cdp.evalJSONTimeout(fmt.Sprintf(`(() => { const a = window.realismBench || window.lmark; a.setMode('rail'); a.play(%f); return true; })()`, tStart), nil, 3*time.Second)
+	if live.playErr != nil && pol.Gate >= runstore.SeasonGate {
+		return live, fmt.Errorf("play(): %w", live.playErr)
+	}
 	time.Sleep(1100 * time.Millisecond)
 	if err := cdp.evalJSONTimeout(`(async () => {
 		const a = window.realismBench || window.lmark;
@@ -1484,6 +1571,9 @@ func sceneFault(rep *runstore.EvalReport, task tasks.Task, p probeSummary) strin
 	case rep.RailOK != nil && !*rep.RailOK:
 		return "camera pose did not follow rail.json"
 	case rep.DeterminismOK != nil && !*rep.DeterminismOK:
+		if p.HistoryErr != "" {
+			return "determinism failed: " + p.HistoryErr
+		}
 		return fmt.Sprintf("determinism failed (max tile MAE %.2f)", rep.MaxTileError)
 	case rep.ReloadOK != nil && !*rep.ReloadOK:
 		if p.ReloadErr != "" {
@@ -1507,6 +1597,9 @@ func sceneFault(rep *runstore.EvalReport, task tasks.Task, p probeSummary) strin
 		}
 		return reason
 	case rep.MotionOK != nil && !*rep.MotionOK:
+		if p.MotionErr != "" {
+			return "motion could not be measured: " + p.MotionErr
+		}
 		return "scene appears static across timestamps"
 	case rep.OffRailOK != nil && !*rep.OffRailOK:
 		if p.OffRailErr != "" {
@@ -1746,8 +1839,12 @@ func Check(ctx context.Context, workDir string, opts CheckOptions) (runstore.Eva
 		}
 	}
 
+	if pol.Gate == 0 { // the strictest checks for a run that starts now, because the suite is not known here
+		pol.Gate = seasons.Current.GateOf(tasks.SuiteVersionV2, time.Now())
+	}
 	rep := runstore.EvalReport{
 		RunID:           "local-check",
+		GateVersion:     pol.Gate,
 		Task:            task.ID,
 		SuiteVersion:    task.SuiteVersion,
 		ProtocolVersion: task.ProtocolVersion,

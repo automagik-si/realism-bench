@@ -37,7 +37,7 @@ func mustSeason(t *testing.T, raw string) season {
 
 // A two-seat panel, another judge or a correction is a change of data only.
 func TestPanelIsData(t *testing.T) {
-	sn := mustSeason(t, `{"id":"s","panel":{"id":"two","seats":[
+	sn := mustSeason(t, `{"id":"s","gate":2,"panel":{"id":"two","seats":[
 		{"judge":"gemini-4-neon","family":"google","correction":2},
 		{"judge":"gpt-6.3-astra","family":"openai","correction":-4}]}}`)
 	reports := []runstore.JudgeReport{blindReport("gemini-4-neon-medium", 80), blindReport("gpt-6.3-astra", 60)}
@@ -156,14 +156,18 @@ func TestRunFamilies(t *testing.T) {
 
 func TestParseSeasonRejectsBadData(t *testing.T) {
 	for name, raw := range map[string]string{
-		"no season id":     `{"panel":{"id":"p","seats":[{"judge":"gemini-4-neon","family":"google"}]}}`,
-		"no panel id":      `{"id":"s","panel":{"seats":[{"judge":"gemini-4-neon","family":"google"}]}}`,
-		"no seats":         `{"id":"s","panel":{"id":"p","seats":[]}}`,
-		"wrong family":     `{"id":"s","panel":{"id":"p","seats":[{"judge":"gemini-4-neon","family":"openai"}]}}`,
-		"two per provider": `{"id":"s","panel":{"id":"p","seats":[{"judge":"gemini-4-neon","family":"google"},{"judge":"gemini-3-pro","family":"google"}]}}`,
-		"no judge name":    `{"id":"s","panel":{"id":"p","seats":[{"judge":"gemini/default","family":"google"}]}}`,
-		"placeholder name": `{"id":"s","panel":{"id":"p","seats":[{"judge":"gemini/unknown","family":"google"}]}}`,
-		"unknown field":    `{"id":"s","panel":{"id":"p","seats":[{"judge":"gemini-4-neon","family":"google","corection":3}]}}`,
+		"no season id":     `{"gate":2,"panel":{"id":"p","seats":[{"judge":"gemini-4-neon","family":"google"}]}}`,
+		"no panel id":      `{"id":"s","gate":2,"panel":{"seats":[{"judge":"gemini-4-neon","family":"google"}]}}`,
+		"no seats":         `{"id":"s","gate":2,"panel":{"id":"p","seats":[]}}`,
+		"wrong family":     `{"id":"s","gate":2,"panel":{"id":"p","seats":[{"judge":"gemini-4-neon","family":"openai"}]}}`,
+		"two per provider": `{"id":"s","gate":2,"panel":{"id":"p","seats":[{"judge":"gemini-4-neon","family":"google"},{"judge":"gemini-3-pro","family":"google"}]}}`,
+		"no judge name":    `{"id":"s","gate":2,"panel":{"id":"p","seats":[{"judge":"gemini/default","family":"google"}]}}`,
+		"placeholder name": `{"id":"s","gate":2,"panel":{"id":"p","seats":[{"judge":"gemini/unknown","family":"google"}]}}`,
+		"no gate":          `{"id":"s","panel":{"id":"p","seats":[{"judge":"gemini-4-neon","family":"google"}]}}`,
+		"gate of old runs": `{"id":"s","gate":1,"panel":{"id":"p","seats":[{"judge":"gemini-4-neon","family":"google"}]}}`,
+		"unknown gate":     `{"id":"s","gate":3,"panel":{"id":"p","seats":[{"judge":"gemini-4-neon","family":"google"}]}}`,
+		"zero opening":     `{"id":"s","gate":2,"opens_at":"0001-01-01T00:00:00Z","panel":{"id":"p","seats":[{"judge":"gemini-4-neon","family":"google"}]}}`,
+		"unknown field":    `{"id":"s","gate":2,"panel":{"id":"p","seats":[{"judge":"gemini-4-neon","family":"google","corection":3}]}}`,
 	} {
 		if _, err := parseSeason([]byte(raw)); err == nil {
 			t.Errorf("%s: accepted", name)

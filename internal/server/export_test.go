@@ -17,12 +17,21 @@ var (
 // CopyHashed copies a film to the private file that a sync uploads.
 var CopyHashed = copyHashed
 
-// OpenSeasonAt sets the opening of the current season for one test.
+// OpenSeasonAt sets the opening of the current season for one test. The runs of these tests have reports of
+// the first gate, so the season keeps it. See OpenSeasonWithGate.
 func OpenSeasonAt(t *testing.T, at time.Time) {
 	t.Helper()
 	old := currentSeason
-	currentSeason.OpensAt = &at
+	currentSeason.OpensAt, currentSeason.Gate = &at, runstore.FirstGate
 	t.Cleanup(func() { currentSeason = old })
+}
+
+// OpenSeasonWithGate opens the season for one test with the gate that it ships with.
+func OpenSeasonWithGate(t *testing.T, at time.Time) {
+	t.Helper()
+	gate := currentSeason.Gate
+	OpenSeasonAt(t, at)
+	currentSeason.Gate = gate
 }
 
 // MixedModels is the rule for runs that another model served.

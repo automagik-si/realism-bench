@@ -5,6 +5,9 @@ import "time"
 // Policy holds every tunable Realism-Bench v1.0 gate threshold in one place.
 // Changing any DEFAULT from the specification is a 1-line edit here.
 type Policy struct {
+	// Gate is the version of the checks, see runstore.EvalReport. 0 leaves it to the season of the run.
+	Gate int
+
 	// Dependencies & imports
 	PinnedThreeVersion string
 	AllowedDevDeps     []string

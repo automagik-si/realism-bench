@@ -1,6 +1,6 @@
 # RFC v2.3: Better Evidence for Suite 2.0 Scoring
 
-- **Status:** v2.3 is the default. v2.2 stays available with `?scoring=v2.2`. Still to be set, as data: the opening time of Season 1 (section 3.4).
+- **Status:** v2.3 is the default. v2.2 stays available with `?scoring=v2.2`. Still to be set, as data: the opening time of Season 1 (section 3.4). It also switches on the four stricter checks of section 6.3.
 - **Scope:** Suite 2.0 only. Suite 1.0 and v2.2 results do not change.
 - **Base:** [`rfc-v2.2-outcome-first-scoring.md`](rfc-v2.2-outcome-first-scoring.md). Everything not mentioned here works as in v2.2.
 
@@ -101,10 +101,11 @@ All rows judged by the same panel are comparable, so different judges on differe
 Frontier models change quickly, and a score should not move because a judge was replaced. So the panel is locked for a season. The season is one data record:
 
 ```json
-{"id": "season-1", "opens_at": null, "panel": {"id": "panel-2", "seats": []}}
+{"id": "season-1", "opens_at": null, "gate": 2, "panel": {"id": "panel-2", "seats": []}}
 ```
 
-- `opens_at` is the opening time. It is unset for now; the owner sets it. It matters only for failed runs (section 6).
+- `opens_at` is the opening time. It is unset for now; the owner sets it. It matters for failed runs (section 6) and for the version of the checks (section 6.3).
+- `gate` is the version of the checks that runs of the season must pass. The record is `internal/seasons/season.json`, and the evaluator and the server read the same one.
 - Changing a seat or a correction means a new panel `id`, and every run is rescored by the new panel. `panel-1` had the same seats with corrections of 0 and was never the default; `panel-2` has the measured ones. The old season's board stays archived and is not compared with the new one.
 - A new judge must first pass an **entry test**: it scores the reference runs, and its order, slope and spread are compared with the seated judges before it gets a seat and a correction.
 
@@ -246,6 +247,55 @@ The move takes whole entries of the folder and follows no symlink. First the old
 - **If the program is killed earlier,** the run is unchanged. The `.eval-…` folder has nothing in `old`, and the next evaluation of the run removes it once it is a day old.
 
 **What this cannot do.** A machine that was busy only for a moment is fast again when it is measured, so that run fails as before. The build and the server of a submission run as ordinary programs of the operator, so one that hides a process on purpose could still slow the machine down. `realism-bench check` does not make this measurement.
+
+### 6.3 Checks of Season 1
+
+Four checks are stricter for Season 1. They make up **gate 2**. Gate 1 is every check from before. A new or stricter check always needs a new gate.
+
+| | What gate 2 adds | Why |
+| --- | --- | --- |
+| a | **The same moment gives the same picture after one more drawn frame.** For every checkpoint, and for the moment before the flip of the neon sign, the evaluator draws other moments first, then the moment itself. It repeats this in the same way, with one more frame before it, and with the moment drawn twice. Limit: the one of the determinism check, a largest tile difference of 1.0 | Gate 1 does not look for it, so a scene whose picture alternates or lags by one frame can pass by luck |
+| b | **An error or timeout of `play()` fails the live playback check** | Gate 1 only warns, and may compare a scene that never played |
+| c | **An error or timeout of the seek one frame further fails the motion check** | Gate 1 skips this comparison without a word |
+| d | **The import check sees every path into `node_modules`:** relative and absolute imports, `import.meta.glob`, script and style links, code inside `index.html`, imports without spaces, links in the file system, and aliases in the Vite settings to another package than `three`. `three` must be in `dependencies` | Gate 1 reads only the names of packages. A path to a package that nobody declared passes |
+
+**Measured effect.** All 216 local runs that had passed were built and checked again with gate 2, without film and frame rate. Two of them are the unchanged starter scene, which fails gate 1 today as well. Of the other 214:
+
+| Check | Runs that fail it |
+| --- | --- |
+| a | 2, with a difference of 61.3 and 29.8 where 1.0 is the limit. Both are runs of `r-rain-window` |
+| b | 0 |
+| c | 0 |
+| d | 1, a run of `r-wet-lot` that imports a file of `postprocessing` by its path |
+
+One more run failed, but not because of gate 2: a free camera view of `r-glass-counter` is so dark that an old check passes or fails it depending on the seed. The other 210 pass. This measurement is not a new evaluation: the published verdicts and scores stay.
+
+**From when.** The switch is `opens_at` of the season record, and there is no second one:
+
+- A run of Suite 2.0 that starts at or after `opens_at` is judged by `gate` of the season. Every other run is judged by gate 1, also when somebody evaluates it again later.
+- `opens_at` is `null`, so today nothing changes for anybody.
+- The program does not start with a record whose `gate` is missing, is 1, or is newer than the program knows, or whose `opens_at` is the zero time.
+- `eval.json` stores the gate as `gate_version`. Reports without it are from gate 1.
+
+**The server never judges a run again.** It compares the gate of the report with the start time of the run. If they do not fit, it refuses the submission and says what to do. That also catches an old program in Season 1. If such a run is in the store anyway, its row has no rank (`wrong_gate`). A failure record has no gate: whatever fails gate 1 also fails gate 2.
+
+**Two gates in one list.** Once the season is open, a list can hold rows of both gates. Then the answer has `gate_versions`, for the list, each row and each scene with a later gate than 1. The website marks each row with older scenes "Passed only the older checks", and `list --compare` prints the version. An answer with only gate 1 has none of these fields and stays as it was.
+
+**What the authors of scenes can know.** The task prompts of Suite 2.0 are frozen and do not change.
+
+- (b) is in every prompt: keep `play` and `seek` working. (c) follows from it.
+- (a) is there only in general: "Pure deterministic function" of the seed and the time, and an identical path for `play()` and `seek()`. **No prompt says that a picture must not depend on the frames before it.**
+- (d) is there only in part: only `three` in `dependencies`, and a list of allowed addons. **No prompt speaks of paths into `node_modules`.**
+- Every prompt tells the model to run `realism-bench check` until it passes. From the opening on, `check` applies gate 2 and names the broken rule. That is how a model learns of (a) and (d) before it is judged. `check` does not know the suite of a workspace, so it applies gate 2 to scenes of Suite 1.0 too, whose runs do not need it.
+- The page "How it works" lists the four rules.
+
+**What this cannot do.** The start time is the claim of the submitter, as for failures. A false one gets the older checks, and the mark that goes with them. (d) reads the source as text, so a Vite plugin that builds a path from pieces can still hide a package.
+
+**To be decided by the owner**
+
+1. The opening time. Before that, participants should update the program, because the server refuses reports of an old one for runs of the season.
+2. Whether rows of the two gates share one ranking with the mark, as here, or whether Season 1 gets a ranking of its own.
+3. Whether a later suite should name (a) and (d) in its prompts.
 
 ## 7. What really ran
 

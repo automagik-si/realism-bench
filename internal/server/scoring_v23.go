@@ -2,7 +2,6 @@ package server
 
 import (
 	"bytes"
-	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +15,7 @@ import (
 	"time"
 
 	"github.com/automagik-si/realism-bench/v2/internal/runstore"
+	"github.com/automagik-si/realism-bench/v2/internal/seasons"
 	"github.com/automagik-si/realism-bench/v2/internal/tasks"
 )
 
@@ -54,13 +54,11 @@ func (s *Server) scoringVersion(q url.Values) (string, error) {
 
 // --- Season and judge panel ---
 
-// season is the data record that fixes the judges. Changing a seat or a correction needs a new
-// panel ID and a new score for every run.
+// season is the data record that fixes the judges and the version of the checks. Changing a seat or a
+// correction needs a new panel ID and a new score for every run.
 type season struct {
-	ID string `json:"id"`
-	// OpensAt is when failed first attempts start to pin their scene. Nil: never yet.
-	OpensAt *time.Time `json:"opens_at"`
-	Panel   judgePanel `json:"panel"`
+	seasons.Season
+	Panel judgePanel `json:"panel"`
 }
 
 type judgePanel struct {
@@ -75,8 +73,7 @@ type judgeSeat struct {
 	Correction float64 `json:"correction"`
 }
 
-//go:embed season.json
-var seasonJSON []byte
+var seasonJSON = seasons.Record
 
 var currentSeason = func() season {
 	sn, err := parseSeason(seasonJSON)
@@ -93,6 +90,9 @@ func parseSeason(raw []byte) (season, error) {
 	if err := dec.Decode(&sn); err != nil {
 		return season{}, fmt.Errorf("season record: %w", err)
 	}
+	if err := sn.Check(); err != nil {
+		return season{}, err
+	}
 	if sn.ID == "" || sn.Panel.ID == "" || len(sn.Panel.Seats) == 0 {
 		return season{}, errors.New("season record needs an id, a panel id and at least one seat")
 	}
@@ -104,6 +104,46 @@ func parseSeason(raw []byte) (season, error) {
 		seated[seat.Family] = true
 	}
 	return sn, nil
+}
+
+// --- Versions of the checks ---
+
+// expectedGate is the version of the checks that must judge a run. The server never judges a run again: it
+// only refuses a verdict of another version.
+func expectedGate(m runstore.RunMeta) int {
+	return currentSeason.GateOf(effectiveSuiteVersion(m.SuiteVersion), m.StartedAt)
+}
+
+// shownGate is 0 for the first version, so that answers without a later one stay as they were.
+func shownGate(gate int) int {
+	if gate == runstore.FirstGate {
+		return 0
+	}
+	return gate
+}
+
+// shownGates sorts the versions and drops repeats. It returns none if there is only the first.
+func shownGates(gates []int) []int {
+	gates = slices.Clone(gates)
+	slices.Sort(gates)
+	gates = slices.Compact(gates)
+	if len(gates) == 1 && shownGate(gates[0]) == 0 {
+		return nil
+	}
+	return gates
+}
+
+// gatesOfRows returns the versions behind the passed scenes of a ranking.
+func gatesOfRows(rows []LeaderboardRow) []int {
+	var gates []int
+	for _, r := range rows {
+		if len(r.GateVersions) > 0 {
+			gates = append(gates, r.GateVersions...)
+		} else if !r.IsReality && r.ScenesPassed > 0 {
+			gates = append(gates, runstore.FirstGate)
+		}
+	}
+	return shownGates(gates)
 }
 
 // runFamilies returns every family that had a part in the run. The harness does not count:
