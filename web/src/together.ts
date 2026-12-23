@@ -88,7 +88,7 @@ export function playTogether(films: HTMLVideoElement[], options: TogetherOptions
   let since = Date.now(); // start of the current mode
   let calmMs = SETTLE_MS; // grows when gathering does not help, so that slow phones do not stutter
   const broken = new Set<number>();
-  const seen = films.map((v) => ({ at: v.currentTime, moved: Date.now(), data: Date.now(), nudged: false }));
+  const seen = films.map((v) => ({ at: v.currentTime, moved: Date.now(), data: Date.now(), nudged: false, placed: false }));
 
   const over = (v: HTMLVideoElement) => v.ended || (v.duration > 0 && v.currentTime >= v.duration - 0.02);
   const running = () => films.filter((v) => !over(v));
@@ -123,22 +123,28 @@ export function playTogether(films: HTMLVideoElement[], options: TogetherOptions
     }
   }
 
-  function moveTo(at: number) {
-    for (const v of films) {
-      if (v.readyState < HAVE_METADATA) continue; // it is at 0, and check() looks again
-      const to = Math.max(0, v.duration > 0 ? Math.min(at, v.duration) : at);
+  /**
+   * Sends every film to the goal that is not there yet. One seek each: Safari and Firefox go to a
+   * frame near it, or to a first frame that starts late, and asking again would never end. What is
+   * left of the distance is closed by speed.
+   */
+  function place() {
+    films.forEach((v, i) => {
+      if (seen[i].placed || v.readyState < HAVE_METADATA) return; // without metadata it is at 0, and check() looks again
+      seen[i].placed = true;
+      const to = Math.max(0, v.duration > 0 ? Math.min(goal, v.duration) : goal);
       if (Math.abs(v.currentTime - to) > CLOSE_S) v.currentTime = to;
-    }
+    });
   }
 
-  let goal: number | null = null;
+  let goal = 0;
   /** Everybody to the same moment, then on together. */
   function gather(at = where()) {
     hold();
     goal = at;
-    seen.forEach((s) => ((s.data = Date.now()), (s.nudged = false)));
+    seen.forEach((s) => ((s.data = Date.now()), (s.nudged = s.placed = false)));
     enter("gathering");
-    moveTo(at);
+    place();
     check();
   }
 
@@ -150,10 +156,9 @@ export function playTogether(films: HTMLVideoElement[], options: TogetherOptions
       return;
     }
     // A nudged film has moved on, and one without metadata could not be placed before.
-    const at = goal ?? 0;
-    if (films.some((v) => !over(v) && Math.abs(v.currentTime - at) > CLOSE_S)) {
+    if (seen.some((s) => !s.placed)) {
       hold();
-      moveTo(at);
+      place();
       if (films.some((v) => v.seeking)) return;
     }
     everReady = true;
@@ -172,12 +177,12 @@ export function playTogether(films: HTMLVideoElement[], options: TogetherOptions
     const mine = ++turn;
     enter("running");
     seen.forEach((s, i) => ((s.at = films[i].currentTime), (s.moved = Date.now())));
-    for (const v of running()) v.play().then(() => mine === turn && tell("playing"), refused);
+    for (const v of running()) v.play().then(() => mine === turn && tell("playing"), (why) => refused(why, mine));
   }
 
   /** play() was turned down. Our own pause() also ends a play() that has not begun; that is no refusal. */
-  function refused(why: { name?: string }) {
-    if (stopped || !wanted || broken.size || why?.name !== "NotAllowedError") return;
+  function refused(why: { name?: string }, mine: number) {
+    if (mine !== turn || stopped || !wanted || broken.size || why?.name !== "NotAllowedError") return;
     wanted = false;
     hold();
     enter("still");
@@ -242,13 +247,17 @@ export function playTogether(films: HTMLVideoElement[], options: TogetherOptions
       if (v.networkState === NETWORK_EMPTY) return void (s.data = Date.now());
       if (wanted && !s.nudged && Date.now() - since > NUDGE_MS) {
         s.nudged = true;
-        v.play().catch(refused);
+        s.placed = false;
+        const mine = turn;
+        v.play().catch((why) => refused(why, mine));
       }
       if (Date.now() - s.data > DEAD_MS) fail(i);
     });
   }
 
   function returned() {
+    // Nothing had to arrive in a hidden tab, and on a locked phone no timer ran.
+    seen.forEach((s) => (s.data = Date.now()));
     if (stopped || broken.size || !wanted) return;
     if (!hidden()) {
       if (mode !== "running") gather();

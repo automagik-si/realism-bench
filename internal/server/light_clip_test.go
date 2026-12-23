@@ -2,6 +2,7 @@ package server_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -138,6 +139,13 @@ func TestPairNeverMixesLightAndFull(t *testing.T) {
 	writeFile(t, filepath.Join(a.Dir, "light", "seg_0.mp4"), lightFile("LIGHT a", lightSize-1000))
 	writeFile(t, filepath.Join(b.Dir, "light", "seg_0.mp4"), lightFile("LIGHT b", lightSize-2000))
 	check("sizes that differ", false)
+	writeFile(t, filepath.Join(b.Dir, "light", "seg_0.mp4"), lightFile("LIGHT b", lightSize-1000))
+	writeFile(t, filepath.Join(take, "light", "take.mp4"), lightFile("LIGHT take", lightSize-1000))
+	check("all of one wrong size", false)
+	writeFile(t, filepath.Join(a.Dir, "light", "seg_0.mp4"), lightA)
+	writeFile(t, filepath.Join(b.Dir, "light", "seg_0.mp4"), lightB)
+	check("only the take has a wrong size", false)
+	writeFile(t, filepath.Join(take, "light", "take.mp4"), lightFile("LIGHT take", lightSize))
 
 	// The open pair was promised light clips. If one goes away the film is an error, not the full one.
 	for _, b := range []runstore.RunBundle{a, b} {
@@ -176,6 +184,14 @@ func TestSingleFilmVersionSaysNothing(t *testing.T) {
 	for range 12 {
 		if c := next(); c["light"] != false {
 			t.Fatalf("the take has no light clip, so a light film would be the AI one: %v", c)
+		}
+	}
+	for _, off := range []int{-1, 1} {
+		writeFile(t, filepath.Join(dir, "light", "take.mp4"), lightFile("LIGHT take", lightSize+off))
+		for range 12 {
+			if c := next(); c["light"] != false {
+				t.Fatalf("the take's light clip is %d byte off, so its size would name it: %v", off, c)
+			}
 		}
 	}
 	writeFile(t, filepath.Join(dir, "light", "take.mp4"), lightFile("LIGHT take", lightSize))
@@ -280,8 +296,8 @@ func TestNextPairSkipsTheOpenOne(t *testing.T) {
 	var p, q pairReply
 	getJSON(t, ts.URL+"/api/v1/arena/pair?voter=v", &p)
 	getJSON(t, ts.URL+"/api/v1/arena/pair?voter=v&after="+p.PairID, &q)
-	if q.Available || !q.AllDone {
-		t.Fatalf("the only pair is open, got %+v", q)
+	if q.Available || q.AllDone {
+		t.Fatalf("the only pair is open and not judged, got %+v", q)
 	}
 	seedBlindRun(t, st, "model-c")
 	for range 10 {
@@ -308,6 +324,105 @@ func TestNextPairSkipsTheOpenOne(t *testing.T) {
 	}
 }
 
+// ?after= must not become a way to find out what an open pair or film shows. It counts only for the
+// voter who got the item, and only once: whoever could ask again and again, and reveal each answer
+// with a vote under another name, would find the one matchup that never comes.
+func TestAfterSaysNothingAboutAnOpenItem(t *testing.T) {
+	for _, page := range []struct{ next, id, vote string }{
+		{"/api/v1/arena/pair", "pair_id", "/api/v1/arena/vote"},
+		{"/api/v1/reality/next", "challenge_id", "/api/v1/reality/vote"},
+	} {
+		t.Run(page.id, func(t *testing.T) {
+			st, ts := webCopyServer(t)
+			for _, m := range []string{"model-a", "model-b", "model-c"} { // three pairs, three films
+				seedBlindRun(t, st, m)
+			}
+			ask := func(query string) map[string]any {
+				t.Helper()
+				var c map[string]any
+				getJSON(t, ts.URL+page.next+"?"+query, &c)
+				return c
+			}
+			// shows names what an item shows, by its bytes, which the test can read.
+			shows := func(c map[string]any) string {
+				t.Helper()
+				if c["available"] != true {
+					t.Fatalf("got nothing: %v", c)
+				}
+				if u, ok := c["video_url"].(string); ok {
+					_, body := getBody(t, ts.URL+u)
+					return body
+				}
+				_, a := getBody(t, ts.URL+c["side_a"].(map[string]any)["video_url"].(string))
+				_, b := getBody(t, ts.URL+c["side_b"].(map[string]any)["video_url"].(string))
+				return min(a, b) + "+" + max(a, b)
+			}
+			// comes reports whether the open item is still among the answers. With three of a kind
+			// 60 answers without it are no accident (one in 10^10).
+			comes := func(open string, query func(i int) string) bool {
+				t.Helper()
+				for i := range 60 {
+					if shows(ask(query(i))) == open {
+						return true
+					}
+				}
+				return false
+			}
+
+			open := ask("voter=victim")
+			id, film := open[page.id].(string), shows(open)
+			if !comes(film, func(i int) string { return fmt.Sprintf("voter=new-%d&after=%s", i, id) }) {
+				t.Error("many new voters find the open item of another one: it never comes")
+			}
+			if !comes(film, func(int) string { return "voter=other&after=" + id }) {
+				t.Error("another voter finds the open item by asking again: it never comes")
+			}
+			if !comes(film, func(int) string { return "after=" + id }) {
+				t.Error("without a voter ID the open item can be found: it never comes")
+			}
+			if shows(ask("voter=victim&after="+id)) == film {
+				t.Error("the voter's own open item came again")
+			}
+			if !comes(film, func(int) string { return "voter=victim&after=" + id }) {
+				t.Error("the voter finds the open item by asking again: it never comes")
+			}
+
+			// Somebody who has judged everything but the open item. For another voter the answer is
+			// the same as without after=.
+			judge := func(voter string, but string) {
+				t.Helper()
+				for done := map[string]bool{}; len(done) < 2; {
+					c := ask("allow_repeats=1&voter=" + voter)
+					if f := shows(c); f != but && !done[f] {
+						done[f] = true
+						raw, _ := json.Marshal(map[string]any{page.id: c[page.id], "voter": voter, "outcome": "tie", "realism_tier": 2})
+						resp, err := http.Post(ts.URL+page.vote, "application/json", strings.NewReader(string(raw)))
+						if err != nil || resp.StatusCode != http.StatusOK {
+							t.Fatalf("vote: %v %v", resp, err)
+						}
+						_ = resp.Body.Close()
+					}
+				}
+			}
+			judge("oracle", film)
+			ids := regexp.MustCompile(`[0-9a-f]{24}`)
+			text := func(c map[string]any) string {
+				raw, _ := json.Marshal(c)
+				return ids.ReplaceAllString(string(raw), "ID")
+			}
+			if with, without := text(ask("voter=oracle&after="+id)), text(ask("voter=oracle")); with != without {
+				t.Errorf("after= of another voter changes the answer:\n%s\n%s", with, without)
+			}
+			// For the own item: nothing to load ahead, and no claim that all is done.
+			mine := ask("voter=oracle")
+			last := ask("voter=oracle&after=" + mine[page.id].(string))
+			if last["available"] != false || last["all_done"] != false || last["remaining"] != mine["remaining"] {
+				t.Errorf("only the open item is left: got %v", last)
+			}
+		})
+	}
+}
+
 func TestLightClipUploadRules(t *testing.T) {
 	st, ts := webCopyServer(t)
 	good := lightFile("LIGHT", lightSize)
@@ -328,7 +443,8 @@ func TestLightClipUploadRules(t *testing.T) {
 		{"cut off", "kind=light&name=seg_0.mp4", strings.NewReader(good[:lightSize-9]), http.StatusBadRequest, "not a complete MP4"},
 		{"in chunks", "kind=light&name=seg_0.mp4&offset=0", strings.NewReader(good), http.StatusBadRequest, "one request"},
 		{"a segment that this scene does not have", "kind=light&name=seg_1.mp4", strings.NewReader(good), http.StatusBadRequest, "segment of this scene"},
-		{"a name with a folder", "kind=light&name=../seg_x.mp4", strings.NewReader(good), http.StatusBadRequest, "segment of this scene"},
+		{"a name with a folder", "kind=light&name=../seg_0.mp4", strings.NewReader(good), http.StatusBadRequest, "segment of this scene"},
+		{"a name with a Windows folder", "kind=light&name=x%5Cseg_0.mp4", strings.NewReader(good), http.StatusBadRequest, "segment of this scene"},
 		{"no name", "kind=light", strings.NewReader(good), http.StatusBadRequest, "segment of this scene"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -496,6 +612,38 @@ func TestLightClipOfAWithdrawnRunIsGone(t *testing.T) {
 	for _, u := range []string{p.SideA.VideoURL, p.SideB.VideoURL} {
 		if resp, _ := getBody(t, valid.URL+u); resp.StatusCode != http.StatusNotFound {
 			t.Errorf("%s: got %d, want 404", u, resp.StatusCode)
+		}
+	}
+}
+
+// A request that is refused before it writes anything leaves the small copies alone.
+func TestRefusedUploadKeepsTheSmallCopies(t *testing.T) {
+	st, ts := webCopyServer(t)
+	b := seedBlindRun(t, st, "model-a")
+	good := lightFile("LIGHT", lightSize)
+	putLight(t, ts, b, good)
+	if err := os.MkdirAll(filepath.Join(b.Dir, "web"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(b.Dir, "web", "showcase.mp4"), "WEB")
+	if err := os.Remove(filepath.Join(b.Dir, "showcase.mp4")); err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	for query, want := range map[string]int{
+		"kind=segments&name=seg_0.mp4&offset=notanumber":      http.StatusBadRequest,
+		"kind=segments&name=seg_0.mp4&offset=-1":              http.StatusBadRequest,
+		"kind=segments&name=seg_0.mp4&copy_from=other.mp4":    http.StatusBadRequest,
+		"kind=segments&name=seg_0.mp4&copy_from=showcase.mp4": http.StatusNotFound,
+		"kind=video&offset=notanumber":                        http.StatusBadRequest,
+		"kind=video&copy_from=showcase.mp4":                   http.StatusBadRequest,
+	} {
+		if code := postRunFile(t, ts, b.Meta.ID, query, "tok", strings.NewReader("x")); code != want {
+			t.Errorf("%s: got %d, want %d", query, code, want)
+		}
+		for file, body := range map[string]string{"light/seg_0.mp4": good, "web/showcase.mp4": "WEB"} {
+			if got, err := os.ReadFile(filepath.Join(b.Dir, file)); err != nil || string(got) != body {
+				t.Fatalf("%s: %s is gone: %v", query, file, err)
+			}
 		}
 	}
 }

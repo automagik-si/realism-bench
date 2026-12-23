@@ -87,9 +87,10 @@ Compare plays two films at once. Their full segments are 35 MB each at the media
 
 **Every segment gets one light clip**, `light/seg_<n>.mp4`: H.264, 1280x720, about 1.6 Mbit/s, a keyframe at least every 30 frames, the index first, no sound and no metadata. It has the same frames at the same times as the segment. The run page still offers the master.
 
-- **All clips of a scene have exactly the same size:** 2.0 MB for 10 seconds, 3.0 MB for 15, 3.2 MB for 16. The encoder aims just below that and a `free` box, which players skip, fills the rest. The server refuses any other size. Until now the size of a full segment could be compared with the public one and named the run.
+- **All clips of a scene have exactly the same size:** 2.0 MB for 10 seconds, 3.0 MB for 15, 3.2 MB for 16. The encoder aims just below that and a `free` box, which players skip, fills the rest. The server refuses any other size, and a clip of another size on the disk counts as missing. That includes the clips of real camera takes, which nobody uploads. Until now the size of a full segment could be compared with the public one and named the run.
 - **Never mixed.** Both sides of a pair are light, or both are full. The choice is made when the pair is handed out and holds until the vote. While any real camera take of the scene has no light clip, all films there are full, because "full" would mean "probably real".
 - **No public address.** `/media/` refuses light clips. Only an open pair or an open single film leads to one.
+- **The next pair does not give this one away.** A page that loads the next pair ahead names the open one with `?after=`, so that it does not come twice. The server listens to that only for the voter who got the open pair, and only once. Everybody else gets the same answer as without it. Otherwise somebody could ask until only one pair never comes.
 - **Votes say what was seen.** New votes carry `light: true` when the clips were light. Nothing uses this field yet. It lets a later rule separate them from votes on full segments.
 - **Upload:** `kind=light&name=seg_0.mp4`, with the rules of section 2. A new segment deletes its old light clip. `submit` makes the clips; if that fails, the run is still published and voters get the full segments.
 
@@ -108,7 +109,7 @@ Low values come from film grain, which changes in every frame. More bits hardly 
 
 ### Playing together
 
-`web/src/together.ts` starts the films only when all can play through. If one runs out of data, all wait. Small distances are closed by speed, large ones by a seek, and the films loop together.
+`web/src/together.ts` starts the films only when all can play through. If one runs out of data, all wait. Each film is sent to a common moment with one seek and then stays where the browser settles, because some browsers go to the nearest frame. Small distances are closed by speed, large ones by a seek, and the films loop together.
 
 Light clips are loaded completely before they start. The alternative is to let the browser stream them:
 
@@ -123,7 +124,7 @@ Light clips are loaded completely before they start. The alternative is to let t
 
 One frame is 33 ms here. The machine was busy and dropped frames, so 0 to 1% of the pictures were more than one frame apart. In one run without a graphics card, 0.1% were late, by up to 400 ms, while the clocks agreed. The clocks of the two films stayed within 4 ms, apart from one reading of 19 ms on fast 4G. Fast and slow 4G are Chrome's own presets, about 8 and 1.4 Mbit/s. The numbers come from `web/tests/chrome/together.mjs`.
 
-The next pair loads while the visitor watches this one, so this wait happens only once. With data saver nothing is loaded ahead and nothing starts by itself.
+The next pair loads while the visitor watches this one, so this wait happens only once. If that load fails, it is tried again when the pair is shown. Time in a hidden tab never counts as a failure. With data saver nothing is loaded ahead and nothing starts by itself.
 
 ### Published runs
 

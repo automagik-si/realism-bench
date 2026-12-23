@@ -84,6 +84,8 @@ export function startBallot<I extends Item, R>(nextURL: string, voteURL: string,
   // The vote that may be sent. While it is on its way, and once the server has it, there is none.
   let ready: object | null = null;
   let prepared: Prepared<I> | null = null;
+  // The prepared item that next() waits for.
+  let coming: Prepared<I> | null = null;
 
   function prepare() {
     const id = state.item?.available && ahead?.id(state.item);
@@ -101,24 +103,22 @@ export function startBallot<I extends Item, R>(nextURL: string, voteURL: string,
     );
   }
 
-  /** The prepared item, if it can be used. Whatever happens, it is gone afterwards. */
-  async function take(repeats: boolean): Promise<I | null> {
-    const mine = prepared;
-    prepared = null;
-    if (!mine) return null;
-    const voted = state.phase === "done" ? 1 : 0; // the server did not know of this vote yet
-    if (!repeats && Date.now() - mine.at < STALE_MS) {
-      const item = await mine.item;
-      return item && { ...item, judged_by_voter: (item.judged_by_voter ?? 0) + voted };
-    }
-    mine.dropped = true;
-    void mine.item.then((item) => item && ahead?.films(item).forEach(dropFilm));
-    return null;
+  /** A prepared item that nobody will see: its films need not load, or stay. */
+  function letGo(one: Prepared<I> | null) {
+    if (!one) return;
+    one.dropped = true;
+    void one.item.then((item) => item && ahead?.films(item).forEach(dropFilm));
   }
 
   function next(repeats = false) {
     const mine = ++turn;
-    const early = prepared && take(repeats);
+    letGo(coming);
+    const unfit = prepared && (repeats || Date.now() - prepared.at >= STALE_MS);
+    if (unfit) letGo(prepared);
+    coming = unfit ? null : prepared;
+    prepared = null;
+    const voted = state.phase === "done" ? 1 : 0; // the server did not know of this vote yet
+    const early = coming?.item.then((item) => item && { ...item, judged_by_voter: (item.judged_by_voter ?? 0) + voted });
     open = false;
     ready = null;
     set(LOADING);
@@ -126,6 +126,7 @@ export function startBallot<I extends Item, R>(nextURL: string, voteURL: string,
     (early ? early.then((item) => item ?? fresh()) : fresh()).then(
       (item) => {
         if (mine !== turn) return;
+        coming = null; // from here on the page has it
         open = item.available;
         set({ phase: open ? "open" : "none", item });
       },
@@ -158,7 +159,9 @@ export function startBallot<I extends Item, R>(nextURL: string, voteURL: string,
     turn++;
     open = false;
     ready = null;
-    void take(true);
+    letGo(coming);
+    letGo(prepared);
+    coming = prepared = null;
   }
 
   return { next, prepare, vote, retry, stop };

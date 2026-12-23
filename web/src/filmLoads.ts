@@ -3,8 +3,8 @@
  * ones are there before they are needed. Meant for the light clips (a few MB each).
  */
 
-/** So long may a download receive nothing at all. */
-const DEAD_MS = 15_000;
+/** So many seconds may a download receive nothing at all while the page is in front of the visitor. */
+const DEAD_S = 15;
 
 export interface FilmLoad {
   /** The address to give to a video element. */
@@ -20,7 +20,24 @@ interface Entry extends FilmLoad {
 
 const loads = new Map<string, Entry>();
 
-/** Starts a download, or joins the one that is running or done. */
+const hidden = () => typeof document !== "undefined" && document.hidden;
+/** Resolves once the page is in front of the visitor. */
+function inFront(): Promise<void> {
+  return new Promise((done) => {
+    if (!hidden()) return done();
+    document.addEventListener("visibilitychange", function look() {
+      if (hidden()) return;
+      document.removeEventListener("visibilitychange", look);
+      done();
+    });
+  });
+}
+
+/**
+ * Starts a download, or joins the one that is running or done. One that failed is forgotten, so
+ * that the next call asks again. A hidden page is no reason to fail: phones slow its downloads down
+ * or end them, and then they start again when the visitor is back.
+ */
 export function loadFilm(url: string, urgent = true): FilmLoad {
   const old = loads.get(url);
   if (old) return old;
@@ -38,28 +55,43 @@ export function loadFilm(url: string, urgent = true): FilmLoad {
     },
   };
   entry.src = (async () => {
-    let timer = setTimeout(() => stop.abort(), DEAD_MS);
-    try {
-      const r = await fetch(url, { signal: stop.signal, priority: urgent ? "auto" : "low" } as RequestInit);
-      if (!r.ok || !r.body) throw new Error(String(r.status));
-      entry.size = Number(r.headers.get("Content-Length")) || 0;
-      const parts: Uint8Array<ArrayBuffer>[] = [];
-      for (const reader = r.body.getReader(); ; ) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        clearTimeout(timer);
-        timer = setTimeout(() => stop.abort(), DEAD_MS);
-        parts.push(value as Uint8Array<ArrayBuffer>);
-        entry.got += value.length;
-        entry.onProgress?.();
+    for (;;) {
+      let away = hidden();
+      let quiet = 0;
+      const noticed = () => ((away = true), (quiet = 0));
+      if (typeof document !== "undefined") document.addEventListener("visibilitychange", noticed);
+      // It counts seconds instead of looking at the clock, because on a locked phone no timer runs.
+      const timer = setInterval(() => (hidden() ? (quiet = 0) : ++quiet >= DEAD_S && stop.abort()), 1000);
+      let refused = false;
+      try {
+        const r = await fetch(url, { signal: stop.signal, priority: urgent ? "auto" : "low" } as RequestInit);
+        refused = !r.ok || !r.body;
+        if (refused) throw new Error(String(r.status));
+        entry.size = Number(r.headers.get("Content-Length")) || 0;
+        entry.got = 0;
+        const parts: Uint8Array<ArrayBuffer>[] = [];
+        for (const reader = r.body!.getReader(); ; ) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          quiet = 0;
+          parts.push(value as Uint8Array<ArrayBuffer>);
+          entry.got += value.length;
+          entry.onProgress?.();
+        }
+        if (ended) throw new Error("dropped");
+        return (blobURL = URL.createObjectURL(new Blob(parts, { type: r.headers.get("Content-Type") ?? "video/mp4" })));
+      } catch (why) {
+        if (ended || refused || !away || stop.signal.aborted) throw why;
+      } finally {
+        clearInterval(timer);
+        if (typeof document !== "undefined") document.removeEventListener("visibilitychange", noticed);
       }
+      await inFront();
       if (ended) throw new Error("dropped");
-      return (blobURL = URL.createObjectURL(new Blob(parts, { type: r.headers.get("Content-Type") ?? "video/mp4" })));
-    } finally {
-      clearTimeout(timer);
     }
   })();
-  entry.src.catch(() => {}); // whoever waits for it hears of it
+  // Whoever waits for it hears of it.
+  entry.src.catch(() => loads.get(url) === entry && loads.delete(url));
   loads.set(url, entry);
   return entry;
 }

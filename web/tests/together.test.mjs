@@ -24,6 +24,10 @@ class Film extends EventTarget {
   seekMs = 30;
   speed = 1;
   refuse = false;
+  /** Frames per second to which a seek snaps, as in Safari and Firefox (0: it lands exactly), and the time of the first frame. */
+  snap = 0;
+  first = 0;
+  seeks = 0;
   #at = 0;
   #from = 0;
   #seekEnd = 0;
@@ -49,6 +53,8 @@ class Film extends EventTarget {
     return this.#at;
   }
   set currentTime(t) {
+    this.seeks++;
+    if (this.snap) t = Math.max(this.first, this.first + Math.round((t - this.first) * this.snap) / this.snap);
     this.#at = Math.min(t, this.duration);
     this.ended = false;
     this.seeking = true;
@@ -383,4 +389,107 @@ test("one film alone works the same way", async () => {
   await run(10_800);
   assert.equal(s.state, "playing");
   assert.ok(a.currentTime < 1.2);
+});
+
+/* Browsers that go to a frame, not to a moment */
+
+for (const [name, a, b] of [
+  ["30 frames a second", { snap: 30 }, { snap: 30 }],
+  ["a first frame that starts late", { snap: 30, first: 0.033 }, { snap: 30, first: 0.033 }],
+  ["only one film starts late, and has another frame rate", { snap: 24, first: 0.042 }, { snap: 30 }],
+]) {
+  test(`a film that settles on a frame is accepted after one seek: ${name}`, async () => {
+    const films = [new Film({ data: 10, ...a }), new Film({ data: 10, ...b })];
+    const s = show(films);
+    /** Does something, and counts how often each film is sought because of it. */
+    const seeks = async (act, ms = 600) => {
+      const before = films.map((f) => f.seeks);
+      act();
+      await run(ms);
+      return Math.max(...films.map((f, i) => f.seeks - before[i]));
+    };
+    assert.ok((await seeks(() => {})) <= 1);
+    assert.equal(s.state, "playing");
+    for (const to of [2.015, 3.349, 0.001, 0, 7.777]) {
+      assert.ok((await seeks(() => s.seek(to))) <= 1, `to ${to}`);
+      assert.equal(s.state, "playing", `to ${to}`);
+      assert.ok(films[0].currentTime > to + 0.4, `it plays on from ${to}`);
+    }
+    s.pause();
+    assert.ok((await seeks(() => s.seek(5.017))) <= 1);
+    assert.equal(s.state, "paused");
+    assert.ok((await seeks(() => s.play())) <= 1);
+    assert.equal(s.state, "playing");
+    // Back from another tab.
+    assert.ok((await seeks(() => (setHidden(true), setHidden(false)))) <= 1);
+    assert.equal(s.state, "playing");
+    // The loop, and a stall.
+    assert.ok((await seeks(() => {}, 6000)) <= 2);
+    assert.equal(s.state, "playing");
+    films[1].data = films[1].currentTime + 0.3;
+    assert.ok((await seeks(() => {}, 2000)) <= 1);
+    assert.equal(s.state, "waiting");
+    films[1].data = 10;
+    await run(1500);
+    assert.equal(s.state, "playing");
+    assert.ok(apart() < FRAME, String(apart()));
+  });
+}
+
+test("a film that was nudged and has moved on goes back to the others once", async () => {
+  const [a, b] = [new Film({ data: 10, snap: 30 }), new Film({ data: 10, snap: 30 })];
+  const s = show([a, b]);
+  await run(500);
+  a.data = b.data = 5.05;
+  s.seek(5);
+  const play = b.play.bind(b);
+  b.play = () => ((b.data = 10), play());
+  await run(4000);
+  assert.ok(b.currentTime > 6, "the test needs a film that runs on");
+  const before = [a.seeks, b.seeks];
+  a.data = 10;
+  assert.ok((await run(1500)) < FRAME, "they never play apart");
+  assert.equal(s.state, "playing");
+  assert.deepEqual([a.seeks - before[0], b.seeks - before[1]], [0, 1]);
+});
+
+test("a film that knows nothing of itself yet is sent to the others when it does", async () => {
+  const [a, b] = [new Film({ data: 10, snap: 30 }), new Film({ snap: 30 })];
+  const s = show([a, b], { autoplay: false });
+  s.play(4.015);
+  await run(500);
+  b.data = 10;
+  assert.ok((await run(1500)) < FRAME, "they never play apart");
+  assert.ok(s.state === "playing" && b.currentTime > 4.5);
+});
+
+test("a refusal that comes late, after a tap has started the films, changes nothing", async () => {
+  const [a, b] = [new Film({ data: 10 }), new Film({ data: 10 })];
+  let refuse;
+  const play = a.play.bind(a);
+  a.play = () => new Promise((_, no) => (refuse = () => no(Object.assign(new Error("no"), { name: "NotAllowedError" }))));
+  const s = show([a, b]);
+  await run(100);
+  a.play = play;
+  s.play(1);
+  await run(300);
+  assert.equal(s.state, "playing");
+  refuse();
+  await run(300);
+  assert.deepEqual([s.state, a.paused, b.paused], ["playing", false, false]);
+});
+
+test("time in a hidden tab does not count as a connection that hangs", async () => {
+  for (const autoplay of [true, false]) {
+    films = [];
+    const s = show([new Film({ data: 10 }), new Film()], { autoplay });
+    await run(1000);
+    setHidden(true);
+    mock.timers.setTime(Date.now() + 60_000); // the phone was locked: no timer ran
+    setHidden(false);
+    await run(10_000);
+    assert.equal(s.state, "loading");
+    await run(6000);
+    assert.equal(s.state, "failed");
+  }
 });
