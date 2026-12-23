@@ -1,0 +1,33 @@
+name: CI on dev
+
+on:
+  push:
+    branches: [dev]
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  # A pull request that held all of dev was tested with exactly the content that its merge has.
+  tested:
+    name: tested before the merge?
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    outputs:
+      tested: ${{ steps.plan.outputs.tested }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: plan
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: echo "tested=$(scripts/ci-plan.sh tested)" | tee -a "$GITHUB_OUTPUT"
+
+  ci:
+    needs: tested
+    if: ${{ !cancelled() && needs.tested.outputs.tested != 'true' }}
+    uses: ./.github/workflows/ci.yml
