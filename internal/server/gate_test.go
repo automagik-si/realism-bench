@@ -149,7 +149,7 @@ func TestSubmissionNeedsTheGateOfItsStart(t *testing.T) {
 		{"season run", opens, 2, ""},
 		{"early run", v23Stamp, 1, ""},
 		{"early run, old report", v23Stamp, 0, ""},
-		{"season run, old program", opens, 0, "asks for version 2 of the checks, but its report is from version 1. Update realism-bench"},
+		{"season run, old program", opens, 0, "asks for version 2 of the checks, but its report is from version 1. Update realism-bench to the release of this server"},
 		{"early run, season gate", v23Stamp, 2, "asks for version 1 of the checks, but its report is from version 2"},
 		{"later gate", opens, 3, "asks for version 2 of the checks, but its report is from version 3"},
 	} {

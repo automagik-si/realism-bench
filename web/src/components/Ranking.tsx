@@ -175,7 +175,7 @@ function Row({ row, ranked, newest, withoutVotes, hardwareRate, cutoff }: RowPro
         </button>
       </div>
       <div id={id} hidden={!open}>
-        {open && <Details row={row} withoutVotes={withoutVotes} hardwareRate={hardwareRate} cutoff={cutoff} score={score} />}
+        {open && <Details row={row} newest={newest} withoutVotes={withoutVotes} hardwareRate={hardwareRate} cutoff={cutoff} score={score} />}
       </div>
     </li>
   );
@@ -202,7 +202,7 @@ function Tags({ row, newest }: { row: LeaderboardRow; newest: number }) {
   );
 }
 
-export function Details({ row: r, withoutVotes, hardwareRate, cutoff, score }: Omit<RowProps, "ranked" | "newest"> & { score: number | null }) {
+export function Details({ row: r, newest, withoutVotes, hardwareRate, cutoff, score }: Omit<RowProps, "ranked"> & { score: number | null }) {
   const v2 = isSuite2Scoring(r.scoring_version);
   const wrong = useWrongRuns();
   const cost = rowCost(r, wrong);
@@ -317,7 +317,7 @@ export function Details({ row: r, withoutVotes, hardwareRate, cutoff, score }: O
                 <tr key={s.id}>
                   <th scope="row">
                     {s.run_id && s.completed ? <Link {...runLink(s.run_id, cutoff)}>{sceneName(s.id)}</Link> : sceneName(s.id)}
-                    {sceneNotes(s).map((n) => <small key={n}>{n}</small>)}
+                    {sceneNotes(s, newest).map((n) => <small key={n}>{n}</small>)}
                   </th>
                   <td>{points(s.score)}</td>
                   <td>{judged === null ? "–" : judged.toFixed(1)}</td>

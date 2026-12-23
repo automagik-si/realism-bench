@@ -369,6 +369,7 @@ export interface SceneScore {
   evaluated?: boolean;
   score: number;
   score_human: number;
+  gate_version?: number; // absent if it passed only the first version of the checks
   score_craft?: number;
   score_craft_cold?: number;
   score_turing?: number;

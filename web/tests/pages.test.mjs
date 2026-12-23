@@ -229,6 +229,19 @@ test("a list of two versions of the checks marks every row of the older one", ()
   assert.doesNotMatch(list(undefined, undefined) + list([2], [2]), /older checks/, "one version needs no mark");
   assert.equal(list(undefined, [2]).match(/Passed only the older checks/g).length, 1);
   assert.equal(list([1, 2], [2]).match(/Some scenes passed only the older checks/g).length, 1);
+  const scenes = (newest) => text(Ranking.Details, {
+    row: { ...base, scene_scores: base.scene_scores.slice(0, 3).map((s, i) => ({ ...s, completed: true, evaluated: true, passed: i < 2, gate_version: i === 0 ? 2 : undefined })) },
+    newest, withoutVotes: false, hardwareRate: 0, cutoff: "", score: 900,
+  });
+  assert.equal(scenes(2).match(/Passed only the older checks/g).length, 1, "the scene that passed the older checks");
+  assert.doesNotMatch(scenes(1), /older checks/);
+});
+
+test("the page of a run says when it passed other checks than its start time asks for", () => {
+  const { score } = v23.mixed_run;
+  const page = (reasons) => text(Run.RunView, { run: { ...v23.mixed_run, score: { ...score, exclusion_reasons: reasons } } });
+  assert.match(page(["wrong_gate"]), /No rank: the start time of this run asks for other checks/);
+  assert.doesNotMatch(page([]), /asks for other checks/);
 });
 
 /** A published failure as the server answers for it, with a total of 0 whatever the kind. */

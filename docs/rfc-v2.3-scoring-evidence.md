@@ -226,8 +226,8 @@ A scene cannot reach "not evaluated" by hanging or by loading the processor or t
 
 | One of the attempts | Result |
 |---|---|
-| gave a frame rate, or failed through a fault of the submission | the verdict is saved |
 | lost Chrome after the submission began to load | the verdict is saved, and the run fails |
+| gave a frame rate, or failed through a fault of the submission | the verdict is saved |
 | ended in a timeout | the machine is measured, as above |
 | lost Chrome before the submission began to load, and so did the other one | not evaluated |
 
@@ -254,10 +254,10 @@ Four checks are stricter for Season 1. They make up **gate 2**. Gate 1 is every 
 
 | | What gate 2 adds | Why |
 | --- | --- | --- |
-| a | **The same moment gives the same picture after one more drawn frame.** For every checkpoint, and for the moment before the flip of the neon sign, the evaluator draws other moments first, then the moment itself. It repeats this in the same way, with one more frame before it, and with the moment drawn twice. Limit: the one of the determinism check, a largest tile difference of 1.0 | Gate 1 does not look for it, so a scene whose picture alternates or lags by one frame can pass by luck |
+| a | **The same moment gives the same picture after one more drawn frame.** For every checkpoint, and for the moment before the flip of the neon sign, the evaluator draws other moments first, then the moment itself. It repeats this in the same way, with one more frame before it, with the moment drawn twice, and with a free camera view before it. Every call waits for the one before it and for a frame. Limit: the one of the determinism check, a largest tile difference of 1.0 | Gate 1 does not look for it, so a scene whose picture alternates or lags by one frame can pass by luck |
 | b | **An error or timeout of `play()` fails the live playback check** | Gate 1 only warns, and may compare a scene that never played |
 | c | **An error or timeout of the seek one frame further fails the motion check** | Gate 1 skips this comparison without a word |
-| d | **The import check sees every path into `node_modules`:** relative and absolute imports, `import.meta.glob`, script and style links, code inside `index.html`, imports without spaces, links in the file system, and aliases in the Vite settings to another package than `three`. `three` must be in `dependencies` | Gate 1 reads only the names of packages. A path to a package that nobody declared passes |
+| d | **The import check sees every path into `node_modules`:** relative and absolute imports, `import.meta.glob`, `new URL`, script and style links, code inside `index.html`, imports without spaces, and imports through a link in the file system. An alias in the Vite settings for a path or for `three` must not lead to another package or to a forbidden addon. `three` must be in `dependencies` | Gate 1 reads only the names of packages. A path to a package that nobody declared passes |
 
 **Measured effect.** All 216 local runs that had passed were built and checked again with gate 2, without film and frame rate. Two of them are the unchanged starter scene, which fails gate 1 today as well. Of the other 214:
 
@@ -268,7 +268,9 @@ Four checks are stricter for Season 1. They make up **gate 2**. Gate 1 is every 
 | c | 0 |
 | d | 1, a run of `r-wet-lot` that imports a file of `postprocessing` by its path |
 
-One more run failed, but not because of gate 2: a free camera view of `r-glass-counter` is so dark that an old check passes or fails it depending on the seed. The other 210 pass. This measurement is not a new evaluation: the published verdicts and scores stay.
+One more run failed, but not because of gate 2: a free camera view of `r-glass-counter` is so dark that an old check passes or fails it depending on the seed. The other 210 pass.
+
+Afterwards (a) and (d) were corrected, because they could fail honest scenes. (d) was measured again: of all 226 stored runs that had passed by then, it fails the same single run. **(a) was not measured again yet.** This must happen before Season 1 opens. This measurement is not a new evaluation: the published verdicts and scores stay.
 
 **From when.** The switch is `opens_at` of the season record, and there is no second one:
 
@@ -289,7 +291,7 @@ One more run failed, but not because of gate 2: a free camera view of `r-glass-c
 - Every prompt tells the model to run `realism-bench check` until it passes. From the opening on, `check` applies gate 2 and names the broken rule. That is how a model learns of (a) and (d) before it is judged. `check` does not know the suite of a workspace, so it applies gate 2 to scenes of Suite 1.0 too, whose runs do not need it.
 - The page "How it works" lists the four rules.
 
-**What this cannot do.** The start time is the claim of the submitter, as for failures. A false one gets the older checks, and the mark that goes with them. (d) reads the source as text, so a Vite plugin that builds a path from pieces can still hide a package.
+**What this cannot do.** The start time is the claim of the submitter, as for failures. A false one gets the older checks, and the mark that goes with them. (d) reads the source without running it. It knows strings, templates, regular expressions and comments, so a text that only looks like an import does not count. But a Vite plugin or an alias that builds its path from pieces can still hide a package. As in gate 1, every script in the folder of the scene counts, also one that the scene does not load. A `play()` that returns a promise is not awaited, because it may end only with the film; so (b) does not see one that hangs.
 
 **To be decided by the owner**
 

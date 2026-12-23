@@ -159,12 +159,13 @@ export function attemptLinkText(s: SceneScore): string {
   return s.completed && s.evaluated ? "See the failed attempt" : "See the attempt";
 }
 
-/** What stands under the name of a scene in the table of a row. */
-export function sceneNotes(s: SceneScore): string[] {
+/** What stands under the name of a scene in the table of a row. newest is the newestGate of the list. */
+export function sceneNotes(s: SceneScore, newest = 1): string[] {
   const notes: string[] = [];
   if (!s.completed) notes.push("Not finished");
   else if (!s.evaluated) notes.push("Not checked yet");
   else if (!s.passed) notes.push(`Failed${s.failure_reason ? `: ${s.failure_reason}` : ""}`);
+  if (s.passed && (s.gate_version ?? 1) < newest) notes.push("Passed only the older checks");
   if (s.mixed_models) notes.push("The log does not show that this model did all of the work");
   if (s.passed && judgingProblem(s.judge_status)) notes.push(judgingProblem(s.judge_status));
   for (const c of s.corrections ?? []) notes.push(`Corrected: ${correctedText(c)} (${c.reason.replace(/\.$/, "")})`);
@@ -238,6 +239,9 @@ function failureNote({ category, reason }: Failure, counts?: boolean | null): st
 export function runNotes({ meta, score }: RunBundle, failure: Failure | null, served: Served, counts?: boolean | null): string[] {
   const notes = failure ? [failureNote(failure, counts)] : [];
   if (score?.mixed_models) notes.push(`${mixedNote(served, meta)} The score stays, but the model gets no rank and no award.`);
+  if (score?.exclusion_reasons?.includes("wrong_gate")) {
+    notes.push("No rank: the start time of this run asks for other checks than those that it passed.");
+  }
   if (score?.energy_status === "not_measured") {
     notes.push("Energy counts as not measured, because the stored reading cannot be trusted.");
   }

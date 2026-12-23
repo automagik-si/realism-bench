@@ -1331,7 +1331,7 @@ func printScoringComparison(store *runstore.Store, taskFilter string, asJSON boo
 		if r.Unevaluated > 0 {
 			attempts += fmt.Sprintf(", %d not evaluated yet", r.Unevaluated)
 		}
-		if len(after.Gates) > 1 { // rows of different checks in one list
+		if len(after.Gates) > 1 && r.Passed > 0 { // rows of different checks in one list
 			gates := r.Gates
 			if len(gates) == 0 {
 				gates = []int{runstore.FirstGate}

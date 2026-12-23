@@ -5924,7 +5924,7 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 	}
 	if got, want := ev.Gate(), expectedGate(meta); got != want {
 		writeErr(w, http.StatusUnprocessableEntity, fmt.Sprintf(
-			"submission rejected: the start time of this run asks for version %d of the checks, but its report is from version %d. Update realism-bench, evaluate the run again and publish it then", want, got))
+			"submission rejected: the start time of this run asks for version %d of the checks, but its report is from version %d. Update realism-bench to the release of this server, evaluate the run again and publish it then", want, got))
 		return
 	}
 

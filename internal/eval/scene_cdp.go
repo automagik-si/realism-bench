@@ -768,7 +768,10 @@ func runSceneProbes(
 		if cf := task.Scene.Counterfactual; cf != nil {
 			times = append(times, math.Max(0, cf.FlipTimeS-0.25))
 		}
-		if err := probeFrameHistory(cdp, times, rail, pol); ends(err) {
+		worst, err := probeFrameHistory(cdp, times, rail, pol)
+		worstTileErr = math.Max(worstTileErr, worst)
+		rep.MaxTileError = round3(worstTileErr)
+		if ends(err) {
 			return summary, fmt.Errorf("the picture after one more drawn frame could not be measured: %w", err)
 		} else if err != nil {
 			rep.DeterminismOK = boolPtr(false)
@@ -856,30 +859,26 @@ func pictureAt(cdp *cdpClient, t float64, pol Policy) (image.Image, error) {
 }
 
 // probeFrameHistory checks that a picture depends on its time and not on the frames that were drawn before
-// it. A scene that mixes in its previous picture, for example, keeps something of them. For each time it
-// draws the same few other moments first and the camera beside the rail, then the time itself; and then it
-// does so once more, with one more of the other moments, and with the time itself drawn twice.
-func probeFrameHistory(cdp *cdpClient, times []float64, rail Rail, pol Policy) error {
+// it. A scene that mixes in its previous picture, for example, keeps something of them. For each time it draws
+// another moment twice and then the time itself; and then it does so in four other ways. It returns the largest
+// difference of a tile.
+//
+// Every call waits for the one before it, as in the other checks: a scene may refuse a second call while it is
+// busy. Then it waits for the next frame, for a scene that only draws there.
+func probeFrameHistory(cdp *cdpClient, times []float64, rail Rail, pol Policy) (worst float64, err error) {
 	for _, t := range times {
 		exp := SampleRail(rail, t)
 		beside := ComputeOffRailPoses(exp.Pos, exp.Target, exp.VFovDeg)[0]
-		other := math.Mod(t+rail.DurationS/3, rail.DurationS)
-		shot := func(others int, twice bool) (image.Image, error) {
-			// One JavaScript task up to the last seek, so the loop of the page draws nothing in between.
-			expr := fmt.Sprintf(`(async () => {
-				const a = window.realismBench || window.lmark, done = [];
-				a.setMode('rail');
-				for (let i = 0; i < %d; i++) done.push(a.seek(%f));
-				done.push(a.setCamera([%f,%f,%f], [%f,%f,%f], %f));
-				a.setMode('rail');
-				done.push(a.seek(%f));
-				await Promise.all(done);
-				if (%t) await a.seek(%f);
-				return true;
-			})()`, others, other,
-				beside.Pos[0], beside.Pos[1], beside.Pos[2], beside.Target[0], beside.Target[1], beside.Target[2], beside.VFovDeg,
-				t, twice, t)
-			limit := 5 * pol.SeekRandomTimeout // it draws up to five frames
+		seek := func(t float64) string { return fmt.Sprintf("a.setMode('rail'); await a.seek(%f); await frame();\n", t) }
+		other, same := seek(math.Mod(t+rail.DurationS/3, rail.DurationS)), seek(t)
+		camera := fmt.Sprintf("await a.setCamera([%f,%f,%f], [%f,%f,%f], %f); await frame();\n",
+			beside.Pos[0], beside.Pos[1], beside.Pos[2], beside.Target[0], beside.Target[1], beside.Target[2], beside.VFovDeg)
+		shot := func(before string) (image.Image, error) {
+			expr := `(async () => {
+				const a = window.realismBench || window.lmark, frame = () => new Promise((r) => requestAnimationFrame(() => r()));
+				` + before + same + `return true;
+			})()`
+			limit := 5 * pol.SeekRandomTimeout // for up to four calls that draw
 			if _, err := cdp.changeScene(limit, func(limit time.Duration) error { return cdp.evalJSONTimeout(expr, nil, limit) }); err != nil {
 				return nil, fmt.Errorf("seek(%.2f) after other frames: %w", t, err)
 			}
@@ -889,29 +888,27 @@ func probeFrameHistory(cdp *cdpClient, times []float64, rail Rail, pol Policy) e
 			}
 			return img, nil
 		}
-		first, err := shot(2, false)
+		first, err := shot(other + other)
 		if err != nil {
-			return err
+			return worst, err
 		}
-		for _, again := range []struct {
-			others int
-			twice  bool
-			what   string
-		}{
-			{2, false, "drawn again in the same way"},
-			{3, false, "after one more drawn frame"},
-			{2, true, "drawn twice in a row"},
+		for _, again := range []struct{ before, what string }{
+			{other + other, "drawn again in the same way"},
+			{other + other + other, "after one more drawn frame"},
+			{other + other + same, "drawn twice in a row"},
+			{other + other + camera, "after a frame from beside the path"},
 		} {
-			img, err := shot(again.others, again.twice)
+			img, err := shot(again.before)
 			if err != nil {
-				return err
+				return worst, err
 			}
-			if d := CompareTiles(first, img, pol.TileSizePx).MaxTileMAE; d > pol.DeterminismMaxTileMAE {
-				return fmt.Errorf("t=%.2f shows another picture %s: max tile MAE %.2f, want at most %.2f", t, again.what, d, pol.DeterminismMaxTileMAE)
+			d := CompareTiles(first, img, pol.TileSizePx).MaxTileMAE
+			if worst = math.Max(worst, d); d > pol.DeterminismMaxTileMAE {
+				return worst, fmt.Errorf("t=%.2f shows another picture %s: max tile MAE %.2f, want at most %.2f", t, again.what, d, pol.DeterminismMaxTileMAE)
 			}
 		}
 	}
-	return nil
+	return worst, nil
 }
 
 func captureImage(cdp *cdpClient) (image.Image, error) {
