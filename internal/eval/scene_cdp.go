@@ -592,9 +592,6 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 	if errors.Is(probeErr, errChromeStart) {
 		return runstore.EvalReport{}, notEvaluated(bundle, probeErr)
 	}
-	if probeErr != nil {
-		rep.FailureReason = probeErr.Error()
-	}
 
 	// 8. Seek-stepped master showcase.mp4 + Arena segment videos (frame-by-frame, independent of live FPS!)
 	if !opts.SkipVideo && probeErr == nil {
@@ -655,10 +652,7 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 	}
 
 	// Compute overall Axis-1 Gate pass verdict
-	rep.Passed = computeScenePass(&rep, task, probeRes)
-	if !rep.Passed && rep.FailureReason == "" {
-		rep.FailureReason = firstSceneFailureReason(&rep, task, probeRes)
-	}
+	setGateVerdict(&rep, task, probeRes, probeErr)
 
 	if err := ctx.Err(); err != nil {
 		return runstore.EvalReport{}, notEvaluated(bundle, err)
@@ -783,7 +777,7 @@ func runSceneProbes(
 	summary := probeSummary{NonBlankOK: true}
 	cdp.allowRedraws(checkRedraws)
 	defer func() {
-		if cdp.outOfRedraws { // whichever check it hit, also one that ignores a missing picture
+		if cdp.outOfRedraws { // the checks after it did not run
 			err = fmt.Errorf("the scene %w", errLostFrames)
 		}
 	}()
@@ -894,6 +888,9 @@ func runSceneProbes(
 			}
 		}
 	}
+	if cdp.outOfRedraws {
+		return summary, nil
+	}
 	rep.MotionOK = boolPtr(motionOK)
 
 	// Probe C: Order-independence determinism (reverse seek order)
@@ -921,6 +918,9 @@ func runSceneProbes(
 		if diff.MaxTileMAE > pol.DeterminismMaxTileMAE {
 			detOK = false
 		}
+	}
+	if cdp.outOfRedraws {
+		return summary, nil
 	}
 	rep.DeterminismOK = boolPtr(detOK)
 
@@ -978,11 +978,17 @@ func runSceneProbes(
 			rep.ParallaxFlag = true
 		}
 	}
+	if cdp.outOfRedraws {
+		return summary, nil
+	}
 	rep.OffRailOK = boolPtr(offRailOK)
 
 	// Probe E: Counterfactual causal intervention (if defined by the task)
 	if cf := task.Scene.Counterfactual; cf != nil {
 		summary.CounterfactualErr = probeCounterfactual(cdp, *cf, rail.DurationS, pol)
+		if cdp.outOfRedraws {
+			return summary, nil
+		}
 		rep.CounterfactualOK = boolPtr(summary.CounterfactualErr == "")
 	}
 
@@ -994,6 +1000,9 @@ func runSceneProbes(
 		diff := CompareTiles(imgsA[midIdx], img, pol.TileSizePx)
 		worstTileErr = math.Max(worstTileErr, diff.MaxTileMAE)
 		reloadOK = diff.MaxTileMAE <= pol.DeterminismMaxTileMAE
+	}
+	if cdp.outOfRedraws {
+		return summary, nil
 	}
 	rep.ReloadOK = boolPtr(reloadOK)
 	rep.MaxTileError = round3(worstTileErr)
@@ -1009,6 +1018,9 @@ func runSceneProbes(
 		summary.SeedErr = firstLine(err)
 	} else {
 		seedOK = CompareTiles(imgsA[midIdx], img, pol.TileSizePx).DiffFrac2 >= pol.SeedDiffMinTileFraction
+	}
+	if cdp.outOfRedraws {
+		return summary, nil
 	}
 	rep.SeedSensitiveOK = boolPtr(seedOK)
 
@@ -1028,6 +1040,9 @@ func runSceneProbes(
 				summary.ParityErr = "Chrome lost a frame of the playback, so its last picture may be an old one"
 			}
 		}
+	}
+	if cdp.outOfRedraws {
+		return summary, nil
 	}
 	rep.ParityOK = boolPtr(parityOK)
 	return summary, nil
@@ -1610,6 +1625,20 @@ func collectSessionTelemetry(cdp *cdpClient, rep *runstore.EvalReport) {
 	}
 }
 
+// setGateVerdict sets Passed and the reason. Probes that ended with an error never pass, whatever the checks
+// before it found.
+func setGateVerdict(rep *runstore.EvalReport, task tasks.Task, p probeSummary, probeErr error) {
+	if probeErr != nil {
+		rep.Passed = false
+		rep.FailureReason = probeErr.Error()
+		return
+	}
+	rep.Passed = computeScenePass(rep, task, p)
+	if !rep.Passed && rep.FailureReason == "" {
+		rep.FailureReason = firstSceneFailureReason(rep, task, p)
+	}
+}
+
 func computeScenePass(rep *runstore.EvalReport, task tasks.Task, p probeSummary) bool {
 	if rep.StarterUnmodified {
 		return false
@@ -2006,17 +2035,11 @@ func Check(ctx context.Context, workDir string, opts CheckOptions) (runstore.Eva
 	if errors.Is(probeErr, errChromeStart) {
 		return runstore.EvalReport{}, notChecked(probeErr)
 	}
-	if probeErr != nil {
-		rep.FailureReason = probeErr.Error()
-	}
 	collectSessionTelemetry(sess.cdp, &rep)
 	if len(rep.RuntimeHookHits) > 0 || len(rep.DisallowedRequests) > 0 {
 		rep.ZeroAssetOK = boolPtr(false)
 	}
-	rep.Passed = computeScenePass(&rep, task, probeRes)
-	if !rep.Passed && rep.FailureReason == "" {
-		rep.FailureReason = firstSceneFailureReason(&rep, task, probeRes)
-	}
+	setGateVerdict(&rep, task, probeRes, probeErr)
 	return rep, nil
 }
 

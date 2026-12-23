@@ -50,11 +50,16 @@ func submitWebCopy(httpClient *http.Client, cloudURL, token, runID string, root 
 	if ost.Size() > runstore.WebCopyMaxBytes {
 		return fmt.Errorf("web copy is %d bytes, over the %d limit", ost.Size(), runstore.WebCopyMaxBytes)
 	}
-	req, err := http.NewRequest(http.MethodPost, fmt.Sprintf("%s/api/v1/submissions/%s/file?kind=web", cloudURL, runID), out)
+	return postSmallCopy(httpClient, cloudURL, token, runID, "kind=web", out, ost.Size())
+}
+
+// postSmallCopy sends one whole copy in one request.
+func postSmallCopy(httpClient *http.Client, cloudURL, token, runID, query string, f io.Reader, size int64) error {
+	req, err := http.NewRequest(http.MethodPost, fmt.Sprintf("%s/api/v1/submissions/%s/file?%s", cloudURL, runID, query), f)
 	if err != nil {
 		return err
 	}
-	req.ContentLength = ost.Size()
+	req.ContentLength = size
 	req.Header.Set("Content-Type", "application/octet-stream")
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
