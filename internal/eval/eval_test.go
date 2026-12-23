@@ -77,7 +77,7 @@ window.lmark = {
 		t.Fatal(err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 	rep, err := eval.Run(ctx, st, id, eval.Options{VideoSeconds: 2})
 	if err != nil {

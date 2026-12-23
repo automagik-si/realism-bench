@@ -402,6 +402,15 @@ func (s *Server) loadRun(id string) (runstore.RunBundle, error) {
 	return runstore.RunBundle{}, err
 }
 
+// runAt returns the run whose stored or public ID is exactly id, if this server may show it.
+func (s *Server) runAt(id string) (runstore.RunBundle, bool) {
+	b, err := s.loadRun(id)
+	if err != nil || !s.isRunVisible(b) || (b.Meta.ID != id && runstore.PublicRunID(b.Meta) != id) {
+		return runstore.RunBundle{}, false
+	}
+	return b, true
+}
+
 func (s *Server) handleLegacyAlexandriaRedirect(w http.ResponseWriter, r *http.Request) {
 	target := strings.TrimSpace(os.Getenv("REALISM_BENCH_ALEXANDRIA_CALCULATOR_URL"))
 	if target == "" {
@@ -1417,6 +1426,7 @@ var (
 	failureMissingPattern = regexp.MustCompile(`(?i)no such file|cannot find the (?:file|path)|does not exist`)
 	failurePagePrefix     = regexp.MustCompile(`^(?:uncaught )?page error\b`)
 	failureConsolePrefix  = regexp.MustCompile(`^console error\b`)
+	failureCounterfactual = regexp.MustCompile(`^counterfactual intervention "\w+" failed`)
 
 	failureURLPattern = regexp.MustCompile(`\bhttps?://[^\s"'<>\x00]+`)
 	failureRatio      = regexp.MustCompile(`\b\d+\s*/\s*\d+\b`)
@@ -1535,6 +1545,10 @@ func sanitizeFailureText(reason string) string {
 		fallback = "page error"
 	case failureConsolePrefix.MatchString(reason):
 		fallback = "console error"
+	default:
+		if m := failureCounterfactual.FindString(reason); m != "" {
+			fallback = m
+		}
 	}
 
 	var urls, ratios []string
@@ -6447,9 +6461,13 @@ func (s *Server) handleMedia(w http.ResponseWriter, r *http.Request) {
 		notFound()
 		return
 	}
+	if isSharePicture(r, parts[2]) {
+		// Also for a 404. Caches between here and a preview must follow when a run is withdrawn.
+		w.Header().Set("Cache-Control", "public, max-age=3600")
+	}
 	reqID := parts[0] + "/" + parts[1]
-	b, err := s.loadRun(reqID)
-	if err != nil || !s.isRunVisible(b) || (b.Meta.ID != reqID && runstore.PublicRunID(b.Meta) != reqID) {
+	b, ok := s.runAt(reqID)
+	if !ok {
 		notFound()
 		return
 	}
@@ -6658,7 +6676,24 @@ func (s *Server) hasValidRunImage(b runstore.RunBundle, imageRel string) bool {
 }
 
 func (s *Server) pickRunScreenshotURL(b runstore.RunBundle, pubRunID string) string {
-	if b.Eval == nil || pubRunID == "" {
+	rel := s.pickRunScreenshot(b)
+	if rel == "" || pubRunID == "" {
+		return ""
+	}
+	return "/media/" + escapePath(pubRunID+"/"+rel)
+}
+
+func escapePath(p string) string {
+	segs := strings.Split(p, "/")
+	for i, seg := range segs {
+		segs[i] = url.PathEscape(seg)
+	}
+	return strings.Join(segs, "/")
+}
+
+// pickRunScreenshot returns the frame that stands for the run, relative to the run directory.
+func (s *Server) pickRunScreenshot(b runstore.RunBundle) string {
+	if b.Eval == nil {
 		return ""
 	}
 	var ordered []string
@@ -6687,11 +6722,7 @@ func (s *Server) pickRunScreenshotURL(b runstore.RunBundle, pubRunID string) str
 	addList(b.Eval.Screenshots)
 	for _, rel := range ordered {
 		if s.hasValidRunImage(b, rel) {
-			segs := strings.Split(pubRunID+"/"+rel, "/")
-			for i, seg := range segs {
-				segs[i] = url.PathEscape(seg)
-			}
-			return "/media/" + strings.Join(segs, "/")
+			return rel
 		}
 	}
 	return ""
@@ -6863,6 +6894,10 @@ func (s *Server) spaHandler() http.Handler {
 		if p == "" {
 			p = "index.html"
 		}
+		const fresh = "no-cache" // scores change, and a page names the files of its build
+		if p == "index.html" {
+			w.Header().Set("Cache-Control", fresh)
+		}
 		if f, err := s.opts.WebFS.Open(p); err == nil {
 			_ = f.Close()
 			fileSrv.ServeHTTP(w, r)
@@ -6873,8 +6908,9 @@ func (s *Server) spaHandler() http.Handler {
 			http.Error(w, "index.html missing", http.StatusNotFound)
 			return
 		}
+		w.Header().Set("Cache-Control", fresh)
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, _ = w.Write(raw)
+		_, _ = w.Write(s.withPageTags(raw, r))
 	})
 }
 

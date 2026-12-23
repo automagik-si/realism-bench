@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/automagik-si/realism-bench/v2/internal/hangtest"
 	"github.com/automagik-si/realism-bench/v2/internal/runstore"
 	"github.com/automagik-si/realism-bench/v2/internal/server"
 )
@@ -81,8 +82,8 @@ func TestCmdJudgeNonInteractiveRequiresHarness(t *testing.T) {
 		if err == nil || err.Error() != "judge requires --harness <name> (or --cmd) in non-interactive mode" {
 			t.Fatalf("err = %v", err)
 		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("cmdJudge blocked without a TTY")
+	case <-hangtest.TimedOut():
+		hangtest.Fatalf(t, "cmdJudge blocked without a TTY")
 	}
 }
 
@@ -124,8 +125,8 @@ func TestStdinIsTTYFalseForDevNull(t *testing.T) {
 		if err == nil || err.Error() != "judge requires --harness <name> (or --cmd) in non-interactive mode" {
 			t.Fatalf("err = %v", err)
 		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("cmdJudge blocked with /dev/null on stdin")
+	case <-hangtest.TimedOut():
+		hangtest.Fatalf(t, "cmdJudge blocked with /dev/null on stdin")
 	}
 }
 

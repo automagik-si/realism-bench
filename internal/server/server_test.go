@@ -1907,6 +1907,17 @@ func TestSummarizePublicFailureNeverLeaksPathsOrCommands(t *testing.T) {
 			forbidden: []string{"Foo", "Workspace", "/tmp"},
 		},
 		{
+			name: "counterfactual failure keeps its value and limit",
+			ev:   runstore.EvalReport{FailureReason: `counterfactual intervention "openSignE" failed: before the flip, t=4.25: max tile MAE 255.000, want at most 1.000`},
+			want: `counterfactual intervention "openSignE" failed: before the flip, t=4.25: max tile MAE 255.000, want at most 1.000`,
+		},
+		{
+			name:      "counterfactual failure with a path keeps only the check",
+			ev:        runstore.EvalReport{FailureReason: `counterfactual intervention "openSignE" failed: after the flip, seek(4.75) with value 0: js exception: Error at /home/alice/main.js:3`},
+			want:      `counterfactual intervention "openSignE" failed`,
+			forbidden: []string{"alice", "main.js"},
+		},
+		{
 			name: "off-rail camera probe phrase preserved",
 			ev:   runstore.EvalReport{FailureReason: "off-rail setCamera/getCamera probe failed"},
 			want: "off-rail setCamera/getCamera probe failed",

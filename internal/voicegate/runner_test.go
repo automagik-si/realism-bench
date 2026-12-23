@@ -304,7 +304,7 @@ func startTestStudioV2Server(t *testing.T, faults protocolTestFaults) *httptest.
 					})
 					totalSent += len(chunk)
 					if seq < 2 {
-						time.Sleep(25 * time.Millisecond) // 25x hopInterval=1ms underrun gap
+						time.Sleep(250 * time.Millisecond) // the 1ms/hop sink must run dry in between, on a slow machine too
 					}
 				}
 				send(map[string]any{"type": "voice.tap.tts_complete", "epoch": epoch, "turn_id": curCue, "sample_rate_hz": emitSampleRate, "tts_truncated": false, "samples": totalSent})
@@ -1325,6 +1325,9 @@ func getCorpusForTest(t *testing.T) (path, sha string, isPinned bool) {
 	return p, s, false
 }
 
+// fullRunLimit only ends a run that hangs: a full protocol run takes over a minute under -race.
+const fullRunLimit = 10 * time.Minute
+
 func TestRunnerFullProtocolPassPathWith20x6Matrix(t *testing.T) {
 	corpusPath, sha, isPinned := getCorpusForTest(t)
 	srv := startTestStudioV2Server(t, protocolTestFaults{})
@@ -1333,7 +1336,7 @@ func TestRunnerFullProtocolPassPathWith20x6Matrix(t *testing.T) {
 	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/v1/live"
 	cfg := testRunnerConfig(t, wsURL, corpusPath, sha)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), fullRunLimit)
 	defer cancel()
 
 	receipt, signed, err := runGate(t, ctx, cfg)
@@ -1384,7 +1387,7 @@ func TestRunnerGV2PassesWithRealisticBurstyLeadingSilenceTTS(t *testing.T) {
 	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/v1/live"
 	cfg := testRunnerConfig(t, wsURL, corpusPath, sha)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), fullRunLimit)
 	defer cancel()
 
 	receipt, signed, _ := runGate(t, ctx, cfg)
@@ -1670,6 +1673,10 @@ func TestRunnerAdversarialBypassesAllFailClosed(t *testing.T) {
 		name   string
 		faults protocolTestFaults
 		check  func(t *testing.T, r *Receipt, signed []byte, err error)
+		// lateFault marks a fault that the server sends after the turn is complete and that nothing later
+		// reveals. The runner sees it only within the settle grace, so these cases use the product's
+		// default instead of 15ms.
+		lateFault bool
 	}{
 		{
 			name:   "gv1_shorthand_leak_and_pii_redacted",
@@ -1720,7 +1727,7 @@ func TestRunnerAdversarialBypassesAllFailClosed(t *testing.T) {
 		{name: "gv3_missing_turn_metrics_fields_fails", faults: protocolTestFaults{omitTurnMetricsFields: true}, check: expectSuiteFail("G-V3")},
 		{name: "gv3_failed_deep_job_and_mismatched_reply_fails", faults: protocolTestFaults{deepJobFailedAndMismatched: true}, check: expectSuiteFail("G-V3")},
 		{name: "gv3_duplicate_utterance_accepted_fails", faults: protocolTestFaults{acceptDuplicateUtterance: true}, check: expectSuiteFail("G-V3")},
-		{name: "gv3_stale_superseded_summary_fails", faults: protocolTestFaults{emitStaleSupersededSummary: true}, check: expectSuiteFail("G-V3")},
+		{name: "gv3_stale_superseded_summary_fails", faults: protocolTestFaults{emitStaleSupersededSummary: true}, check: expectSuiteFail("G-V3"), lateFault: true},
 		{name: "gv4_single_frame_across_dispatches_fails", faults: protocolTestFaults{singleFrameAcrossDispatches: true}, check: expectSuiteFail("G-V4")},
 		{name: "gv4_truncated_marked_done_fails", faults: protocolTestFaults{truncatedMarkedDone: true}, check: expectSuiteFail("G-V4")},
 		{name: "gv4_seq_gap_in_audio_delta_fails", faults: protocolTestFaults{seqGapInAudioDelta: true}, check: expectSuiteFail("G-V4")},
@@ -1804,7 +1811,7 @@ func TestRunnerAdversarialBypassesAllFailClosed(t *testing.T) {
 		},
 		{name: "r5_gv4_silent_drop_incomplete_clauses_no_hold_fails", faults: protocolTestFaults{gv4SilentDropIncompleteClauses: true}, check: expectSuiteFail("G-V4")},
 		{name: "r5_gv4_duplicate_reply_on_final_fails", faults: protocolTestFaults{gv4DuplicateReplyOnFinal: true}, check: expectSuiteFail("G-V4")},
-		{name: "r5_gv4_direct_plus_delegated_on_final_fails", faults: protocolTestFaults{gv4DirectPlusDelegatedOnFinal: true}, check: expectSuiteFail("G-V4")},
+		{name: "r5_gv4_direct_plus_delegated_on_final_fails", faults: protocolTestFaults{gv4DirectPlusDelegatedOnFinal: true}, check: expectSuiteFail("G-V4"), lateFault: true},
 		{name: "r5_gv4_generic_reply_missing_family_fails", faults: protocolTestFaults{gv4GenericReplyMissingFamily: true}, check: expectSuiteFail("G-V4")},
 		{name: "r5_brain_survive_isolated_hops_100ms_apart_fails", faults: protocolTestFaults{brainSurviveIsolatedHops100msApart: true}, check: expectSuiteFail("G-V2")},
 		{name: "r5_dispatch_ab_pcm_ba_completion_ab_fails", faults: protocolTestFaults{dispatchABPCMbaCompletionAB: true}, check: expectSuiteFail("G-V1")},
@@ -2086,12 +2093,29 @@ func TestRunnerAdversarialBypassesAllFailClosed(t *testing.T) {
 	for _, tc := range faultCases {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
+			var (
+				receipt *Receipt
+				signed  []byte
+				err     error
+			)
 			srv := startTestStudioV2Server(t, tc.faults)
 			defer srv.Close()
-			wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/v1/live"
-			cfg := testRunnerConfig(t, wsURL, synthPath, synthSHA)
-			receipt, signed, err := runGate(t, context.Background(), cfg)
+			cfg := testRunnerConfig(t, "ws"+strings.TrimPrefix(srv.URL, "http")+"/v1/live", synthPath, synthSHA)
+			if tc.lateFault {
+				// The longer grace makes this run mostly wait. Starting it before t.Parallel lets it wait
+				// next to the other cases, also where only one test runs at a time.
+				cfg.TurnSettleGrace = 0 // applyDefaults: 250ms
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					receipt, signed, err = runGate(t, context.Background(), cfg)
+				}()
+				t.Parallel()
+				<-done
+			} else {
+				t.Parallel()
+				receipt, signed, err = runGate(t, context.Background(), cfg)
+			}
 			tc.check(t, receipt, signed, err)
 			if len(signed) > 0 {
 				if vErr := VerifyReceipt(signed); vErr != nil {

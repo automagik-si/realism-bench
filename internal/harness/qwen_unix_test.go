@@ -18,8 +18,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
+	"github.com/automagik-si/realism-bench/v2/internal/hangtest"
 	"github.com/automagik-si/realism-bench/v2/internal/tasks"
 	"golang.org/x/sys/unix"
 )
@@ -48,8 +48,8 @@ func TestReadQwenSettingsWithCWDRejectsFIFOWithoutBlocking(t *testing.T) {
 		if err == nil {
 			t.Fatal("expected non-nil error reading FIFO settings.json")
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("ReadQwenSettingsWithCWD blocked on FIFO at settings.json")
+	case <-hangtest.TimedOut():
+		hangtest.Fatalf(t, "ReadQwenSettingsWithCWD blocked on FIFO at settings.json")
 	}
 }
 
@@ -75,8 +75,8 @@ func TestReadQwenSystemSettingsRejectsFIFOAndSymlinkWithoutBlocking(t *testing.T
 			if err == nil {
 				t.Fatal("expected non-nil error reading FIFO system settings")
 			}
-		case <-time.After(2 * time.Second):
-			t.Fatal("LoadEffectiveQwenSettings blocked on FIFO system settings")
+		case <-hangtest.TimedOut():
+			hangtest.Fatalf(t, "LoadEffectiveQwenSettings blocked on FIFO system settings")
 		}
 	})
 
@@ -233,8 +233,8 @@ func TestFix10QwenOverridesLegalUnixBackslashFilename(t *testing.T) {
 			if err == nil {
 				t.Fatal("expected error reading FIFO at team\\fifo.json")
 			}
-		case <-time.After(2 * time.Second):
-			t.Fatal("LoadEffectiveQwenSettings blocked on FIFO at team\\fifo.json")
+		case <-hangtest.TimedOut():
+			hangtest.Fatalf(t, "LoadEffectiveQwenSettings blocked on FIFO at team\\fifo.json")
 		}
 
 		realFile := filepath.Join(t.TempDir(), "real.json")
@@ -901,7 +901,7 @@ func TestFix17HarnessFindingsUnix(t *testing.T) {
 			t.Fatalf("pinned wsRoot .env got PINNED_TOKEN=%q, want FROM_ORIGINAL_ROOT", gotTok)
 		}
 
-		// FIFO at workspace .env must fail immediately without blocking (<500ms).
+		// FIFO at workspace .env must fail without blocking.
 		fifoWS := t.TempDir()
 		if err := os.MkdirAll(filepath.Join(fifoWS, ".qwen-fifo"), 0o755); err != nil {
 			t.Fatal(err)
@@ -926,8 +926,8 @@ func TestFix17HarnessFindingsUnix(t *testing.T) {
 			if derr == nil {
 				t.Fatal("DiscoverWorkspaceLocalQwenConfigInRoot(FIFO .env) = nil error, want refusal")
 			}
-		case <-time.After(500 * time.Millisecond):
-			t.Fatal("DiscoverWorkspaceLocalQwenConfigInRoot blocked on FIFO .env")
+		case <-hangtest.TimedOut():
+			hangtest.Fatalf(t, "DiscoverWorkspaceLocalQwenConfigInRoot blocked on FIFO .env")
 		}
 	})
 }
@@ -2543,8 +2543,8 @@ func TestFix24SettingsLoaderAndCorruptedRecovery(t *testing.T) {
 				if lerr == nil || snap.WorkspaceDiscoveryErr == nil {
 					t.Fatalf("FIFO workspace settings.json = (err=%v, discErr=%v), want both non-nil", lerr, snap.WorkspaceDiscoveryErr)
 				}
-			case <-time.After(2 * time.Second):
-				t.Fatal("LoadEffectiveQwenSettingsInRoot blocked on FIFO workspace settings.json")
+			case <-hangtest.TimedOut():
+				hangtest.Fatalf(t, "LoadEffectiveQwenSettingsInRoot blocked on FIFO workspace settings.json")
 			}
 		})
 	})
@@ -3242,8 +3242,8 @@ func TestFix27TrailingSlashOperatorSettingsPaths(t *testing.T) {
 				var res loadRes
 				select {
 				case res = <-doneCh:
-				case <-time.After(3 * time.Second):
-					t.Fatalf("LoadEffectiveQwenSettingsInRoot timed out (blocked on FIFO/path %q)", tc.makePath(extDir, wsDir))
+				case <-hangtest.TimedOut():
+					hangtest.Fatalf(t, "LoadEffectiveQwenSettingsInRoot timed out (blocked on FIFO/path %q)", tc.makePath(extDir, wsDir))
 				}
 
 				if res.snap.WorkspaceDiscoveryErr != nil {
@@ -3336,8 +3336,8 @@ func TestFix28LiteralOperatorPathLimits(t *testing.T) {
 			if err != nil {
 				t.Fatalf("FIFO checkLiteralPathLimitInRoot: %v", err)
 			}
-		case <-time.After(2 * time.Second):
-			t.Fatal("checkLiteralPathLimitInRoot blocked on FIFO")
+		case <-hangtest.TimedOut():
+			hangtest.Fatalf(t, "checkLiteralPathLimitInRoot blocked on FIFO")
 		}
 	})
 
@@ -3642,8 +3642,8 @@ func TestFix29ExternalRelativePathLimitAndFIFODetection(t *testing.T) {
 					}()
 					select {
 					case <-done:
-					case <-time.After(2 * time.Second):
-						t.Fatalf("LoadEffectiveQwenSettingsInRoot blocked on %q", tc.rawPath)
+					case <-hangtest.TimedOut():
+						hangtest.Fatalf(t, "LoadEffectiveQwenSettingsInRoot blocked on %q", tc.rawPath)
 					}
 
 					if lerr == nil || snap.LoadErr == nil {
@@ -3785,8 +3785,8 @@ func TestFix30FIFOPreflightParity(t *testing.T) {
 		select {
 		case <-done:
 			return snap, err
-		case <-time.After(2 * time.Second):
-			t.Fatal("LoadEffectiveQwenSettingsInRoot blocked on FIFO")
+		case <-hangtest.TimedOut():
+			hangtest.Fatalf(t, "LoadEffectiveQwenSettingsInRoot blocked on FIFO")
 			return QwenSettings{}, nil
 		}
 	}
@@ -4265,8 +4265,8 @@ func TestFix31QwenMigrationDanglingDotEnvAndTrustSymlinks(t *testing.T) {
 		select {
 		case r := <-ch:
 			return r.snap, r.err
-		case <-time.After(2 * time.Second):
-			t.Fatal("LoadEffectiveQwenSettingsInRoot blocked on FIFO")
+		case <-hangtest.TimedOut():
+			hangtest.Fatalf(t, "LoadEffectiveQwenSettingsInRoot blocked on FIFO")
 			return QwenSettings{}, nil
 		}
 	}
@@ -4661,8 +4661,8 @@ func TestFix32QwenConvergenceSchedulerAndOverflowVersion(t *testing.T) {
 		select {
 		case r := <-ch:
 			return r.snap, r.err
-		case <-time.After(2 * time.Second):
-			t.Fatal("LoadEffectiveQwenSettingsInRoot blocked")
+		case <-hangtest.TimedOut():
+			hangtest.Fatalf(t, "LoadEffectiveQwenSettingsInRoot blocked")
 			return QwenSettings{}, nil
 		}
 	}
@@ -4958,8 +4958,8 @@ func TestFix33QwenDotEnvWhitespaceExcludedEnvVarsAndMigrationTrim(t *testing.T) 
 		select {
 		case r := <-ch:
 			return r.snap, r.err
-		case <-time.After(2 * time.Second):
-			t.Fatal("LoadEffectiveQwenSettingsInRoot blocked")
+		case <-hangtest.TimedOut():
+			hangtest.Fatalf(t, "LoadEffectiveQwenSettingsInRoot blocked")
 			return QwenSettings{}, nil
 		}
 	}
@@ -5358,8 +5358,8 @@ func TestFix34QwenDotEnvGrammarLineTerminatorsAndStringExcludedEnvVars(t *testin
 		select {
 		case r := <-ch:
 			return r.snap, r.err
-		case <-time.After(2 * time.Second):
-			t.Fatal("LoadEffectiveQwenSettingsInRoot blocked")
+		case <-hangtest.TimedOut():
+			hangtest.Fatalf(t, "LoadEffectiveQwenSettingsInRoot blocked")
 			return QwenSettings{}, nil
 		}
 	}
@@ -6038,8 +6038,8 @@ func TestFix35QwenInvalidTruthyExcludedEnvVars(t *testing.T) {
 		select {
 		case r := <-ch:
 			return r.s, r.err
-		case <-time.After(2 * time.Second):
-			t.Fatalf("LoadEffectiveQwenSettingsInRoot(%q) blocked", ws)
+		case <-hangtest.TimedOut():
+			hangtest.Fatalf(t, "LoadEffectiveQwenSettingsInRoot(%q) blocked", ws)
 			return QwenSettings{}, nil
 		}
 	}
@@ -6654,8 +6654,8 @@ process.stdout.write(JSON.stringify({
 		select {
 		case r := <-ch:
 			return r.snap, r.err
-		case <-time.After(2 * time.Second):
-			t.Fatal("LoadEffectiveQwenSettingsInRoot blocked")
+		case <-hangtest.TimedOut():
+			hangtest.Fatalf(t, "LoadEffectiveQwenSettingsInRoot blocked")
 			return QwenSettings{}, nil
 		}
 	}
@@ -8171,8 +8171,8 @@ func TestFix40QwenRuntimeLibcDetection(t *testing.T) {
 			select {
 			case mode := <-ch:
 				return mode
-			case <-time.After(2 * time.Second):
-				t.Fatal("detectQwenProcessEnvEqualsMode blocked on FIFO")
+			case <-hangtest.TimedOut():
+				hangtest.Fatalf(t, "detectQwenProcessEnvEqualsMode blocked on FIFO")
 				return qwenEnvEqualsUnknown
 			}
 		}

@@ -104,7 +104,7 @@ func TestOneFrameIsMadeOnceForManyClients(t *testing.T) {
 	var clients sync.WaitGroup
 	var got atomic.Int64
 	ask := func(file countedFile) {
-		if len(c.load(context.Background(), k, file)) > 0 {
+		if small, _ := c.load(context.Background(), k, file); len(small) > 0 {
 			got.Add(1)
 		}
 	}
@@ -146,18 +146,37 @@ func TestTooManyFramesAtOnceGetTheOriginal(t *testing.T) {
 	refused := make(chan struct{})
 	go func() {
 		defer close(refused)
-		if c.load(context.Background(), k, late) != nil || late.read.Load() != 0 {
-			t.Error("a full queue still took work")
+		if small, known := c.load(context.Background(), k, late); small != nil || known || late.read.Load() != 0 {
+			t.Error("a full queue still took work, or said that this frame can never be made")
 		}
 	}()
 	within(t, "a request beyond the queue", refused)
+	ask := func(query string, raw []byte) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		if !c.serveSmallFrame(w, httptest.NewRequest(http.MethodGet, "/media/x?"+query, nil), keyOf("screenshots/late.png", raw), counted(raw)) {
+			w.Code = 0 // the caller sends the original
+		}
+		return w
+	}
+	if w := ask("w=320", raw); w.Code != 0 {
+		t.Errorf("a visitor got %d instead of the original", w.Code)
+	}
+	if w := ask("w=320&share=1", raw); w.Code != http.StatusServiceUnavailable || w.Header().Get("Retry-After") == "" || w.Header().Get("Cache-Control") != "no-store" {
+		t.Errorf("a link preview got %d, %v", w.Code, w.Header())
+	}
 	close(hold)
 	clients.Wait()
-	if len(c.load(context.Background(), k, late)) == 0 {
+	if small, _ := c.load(context.Background(), k, late); len(small) == 0 {
 		t.Error("the frame that was turned away was remembered as one that cannot be made")
 	}
 	if n := jobs(); n != 0 {
 		t.Errorf("%d jobs were left behind", n)
+	}
+	if w := ask("w=320&share=1", raw); w.Code != http.StatusOK || w.Header().Get("Content-Type") != "image/jpeg" {
+		t.Errorf("later, a link preview got %d, %v", w.Code, w.Header())
+	}
+	if w := ask("w=320&share=1", []byte("not a png")); w.Code != 0 {
+		t.Errorf("a file that never works got %d, as if it were worth another try", w.Code)
 	}
 }
 
@@ -196,8 +215,8 @@ func TestUnusableFramesCostLittle(t *testing.T) {
 			if _, err := f.Seek(0, io.SeekStart); err != nil {
 				t.Fatal(err)
 			}
-			if c.load(context.Background(), k, f) != nil {
-				t.Errorf("%s: a small frame was made", name)
+			if small, known := c.load(context.Background(), k, f); small != nil || !known {
+				t.Errorf("%s: a small frame was made, or could still be made later", name)
 			}
 		}
 		if f.read.Load() > tc.maxRead {

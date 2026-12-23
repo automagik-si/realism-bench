@@ -6,10 +6,10 @@ import { CopyButton, Facts, Parts, TooLow } from "../components/Parts";
 import { Link, runLink } from "../nav";
 import { WRONG_CHIP_ENERGY } from "../power.ts";
 import {
-  costText, failureCounts, fpsText, helpersText, join, mark as given, NOT_MEASURED, ratingsText, runCost, runEnergy, runEnergyText, runFailure, runJudge, runTokens, sceneJudge, takenForRealText, timeText, tokensText,
+  costText, failureCounts, fpsText, helpersText, join, mark as given, NOT_MEASURED, ratingsText, runCost, runEnergy, runEnergyText, runFailure, runJudge, runServed, runTokens, sceneJudge, takenForRealText, timeText, tokensText,
 } from "../values.ts";
 import {
-  countText, criterionName, criterionText, effortText, failureFacts, failureNotes, idText, isSuite2Scoring, judgeWord, modelName, notCountedText, points,
+  countText, criterionName, criterionText, effortText, failureFacts, failureNotes, idText, isSuite2Scoring, judgePrograms, judgeWord, modelName, notCountedText, points,
   orderText, programText, runNotes, scoreParts, servedText, severalJudges, withoutReferences,
 } from "../plain.ts";
 import { ANGLES, CHECKS, findScene, sceneName, sceneOf, timecode, type Scene } from "../scenes.ts";
@@ -116,7 +116,7 @@ export function RunView({ run, voteCutoff, counts }: { run: RunBundle; voteCutof
   const mark = runJudge(run);
   const failure = runFailure(run);
   const failed = failure !== null;
-  const notes = runNotes(run, failure, counts);
+  const notes = runNotes(run, failure, runServed(run), counts);
   const cost = runCost(run);
   const costNote = cost && join(!cost.low && cost.note, cost.before && `corrected from ${costText(cost.before)}`);
   // The total of a failure is always 0. Only one that counts has a score.
@@ -347,7 +347,7 @@ function Judging({ run, mark, failed }: { run: RunBundle; mark: number | null; f
       score?.judge_status === "error"
         ? "The stored reports of the judges cannot be read. Until that is repaired there is no picture score."
         : mark !== null
-          ? `The picture score is the mean of ${countText(counted.length, "AI judge")}. They were not told which model made the scene. This is an opinion, not a measurement.`
+          ? `The picture score is the mean of ${countText(counted.length, "AI judge")}${counted.some((j) => j.correction) ? ", after the corrections below" : ""}. They were not told which model made the scene. This is an opinion, not a measurement.`
           : counted.length
             ? `${countText(counted.length, "judge has", "judges have")} finished, the others have not. There is no picture score until all of them have.`
             : failed
@@ -467,7 +467,7 @@ function Making({ run, scored }: { run: RunBundle; scored: boolean }) {
             ["Why it is too low", runEnergy(run)?.low && !runCost(run)?.low && WRONG_CHIP_ENERGY],
             ["Helpers", helpersText(meta.orchestration)],
             ["Speed of writing", speed && `${speed.toFixed(1)} tokens a second`],
-            ["AI models that answered", servedText(run)],
+            ["AI models that answered", servedText(runServed(run), run)],
             ["Sandbox", meta.sandbox ? (meta.sandbox === "none" ? "No" : "Yes, the agent was closed off from the rest of the computer") : ""],
             ["Plays at", ev?.avg_fps ? `${fpsText(ev.avg_fps)}${ev.realtime ? ", real time" : ""}` : ""],
             ["Human ratings", ratingsText(score)],
@@ -572,7 +572,7 @@ function Checks({ run, ev, scene, scored }: { run: RunBundle; ev: EvalReport; sc
             ["Run", <code>{meta.id}</code>],
             ["Model id", <code>{meta.model}</code>],
             ["Suite and scoring", [meta.suite_version, run.score?.scoring_version].filter(Boolean).join(", ")],
-            ["Judge program", run.judge?.judge_harness],
+            ["Judge program", judgePrograms(run)],
             ["Cost, not rounded", cost && `$${cost.usd}`],
             ["Sandbox program", meta.sandbox && meta.sandbox !== "none" ? meta.sandbox : ""],
             ["Score without human votes", scored && run.score?.score_automation !== undefined && isSuite2Scoring(run.score.scoring_version) ? points(run.score.score_automation) : ""],
