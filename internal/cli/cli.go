@@ -68,6 +68,8 @@ func Main(binName, version string, args []string) {
 		handleErr(binName, cmdServe(ctx, binName, args[2:], true))
 	case "serve":
 		handleErr(binName, cmdServe(ctx, binName, args[2:], false))
+	case "films":
+		handleErr(binName, cmdFilms(ctx, args[2:]))
 	case "submit":
 		handleErr(binName, cmdSubmit(args[2:]))
 	case "list", "ls":
@@ -131,12 +133,13 @@ Usage:
   %s submit <run-id> [--cloud URL]        upload evaluated run + media to Realism Mark server
   %s submit <run-id> --failure <category>   publish a failed run as a record, without media
   %s serve [--addr 0.0.0.0:8080]          host the Realism Mark server (Rankings + Compare + Rate Videos)
+  %s films --remote <remote:bucket> [--apply]   copy the films of this server's public runs to a films store (docs/rfc-films-r2.md)
   %s judge <run-id> --report <file> --model <judge> [--blind]   add a panel report made elsewhere -> judges.json
   %s list [--task <id>] [--suite 1.0|2.0] list runs in ~/.realism-bench/runs/
   %s list --compare [--json]              show local Suite 2.0 scores under scoring v2.2 and v2.3
   %s login [--user H] [--cloud URL]       save your handle and cloud submission endpoint
   %s --version                            print CLI version
-`, binName, binName, binName, binName, binName, binName, binName, binName, binName, binName, binName, binName, binName, binName, binName, binName)
+`, binName, binName, binName, binName, binName, binName, binName, binName, binName, binName, binName, binName, binName, binName, binName, binName, binName)
 }
 
 func cmdShot(ctx context.Context, args []string) error {
@@ -926,7 +929,13 @@ func cmdServe(ctx context.Context, binName string, args []string, localView bool
 	if err != nil {
 		return err
 	}
-	srv := server.New(buildServeOptions(store, wfs, submitToken, localView, idVerifier, auth, oauthClient))
+	opts := buildServeOptions(store, wfs, submitToken, localView, idVerifier, auth, oauthClient)
+	if !localView {
+		if opts.FilmsURL, err = filmsURLFromEnv(os.Getenv); err != nil {
+			return err
+		}
+	}
+	srv := server.New(opts)
 	defer srv.Close()
 
 	httpSrv := &http.Server{Addr: *addr, Handler: srv.Handler()}
@@ -941,6 +950,9 @@ func cmdServe(ctx context.Context, binName string, args []string, localView bool
 	fmt.Printf("%s (%s)\n  http://%s\n  Store: %s\n", binName, mode, *addr, store.Root)
 	if idVerifier != nil {
 		fmt.Printf("  Verified voting: Automagik ID passkeys (%s), required: %t\n", idVerifier.Issuer(), auth.RequireVerified)
+	}
+	if opts.FilmsURL != nil {
+		fmt.Printf("  Films: %s for each film with a checked copy\n", opts.FilmsURL)
 	}
 	if oauthClient != nil {
 		fmt.Printf("  Browser sign-in: /api/v1/auth/login (client %s, redirect %s)\n", auth.ClientID, auth.RedirectURI)

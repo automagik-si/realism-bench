@@ -56,6 +56,9 @@ type Options struct {
 	// AllowedOrigins replaces the default credentialed-CORS allowlist (automagik.si, its
 	// subdomains and loopback http) with an explicit list of exact origins.
 	AllowedOrigins []string
+	// FilmsURL, from ParseFilmsURL, is where the checked copies of the films are public. Nil serves
+	// every film from this server.
+	FilmsURL *url.URL
 }
 
 type arenaSide struct {
@@ -132,6 +135,9 @@ type Server struct {
 
 	// frames makes and keeps the small versions of the stored frames.
 	frames *frameCache
+
+	// films knows the copies of films outside this server; nil without Options.FilmsURL.
+	films *filmStore
 }
 
 func New(opts Options) *Server {
@@ -143,6 +149,7 @@ func New(opts Options) *Server {
 		allowedOrigins: compileAllowedOrigins(opts.AllowedOrigins),
 		arenas:         newArenaEngine(opts.Store),
 		frames:         newFrameCache(),
+		films:          newFilmStore(opts.FilmsURL, opts.Store),
 	}
 }
 
@@ -304,6 +311,10 @@ func (s *Server) isRunVisible(b runstore.RunBundle) bool {
 	if !s.opts.ValidRunsOnly || isPublishedFailure(b.Meta) {
 		return true
 	}
+	return isPassedRun(b)
+}
+
+func isPassedRun(b runstore.RunBundle) bool {
 	return b.Eval != nil && b.Eval.Passed && !b.Eval.StarterUnmodified
 }
 
@@ -6581,6 +6592,9 @@ func (s *Server) handleMedia(w http.ResponseWriter, r *http.Request) {
 	st, err := f.Stat()
 	if err != nil || !st.Mode().IsRegular() {
 		notFound()
+		return
+	}
+	if s.films.redirect(w, r, relRunDir, parts[2], st) {
 		return
 	}
 	key := frameKey{run: b.Meta.ID, rel: parts[2], size: st.Size(), modTime: st.ModTime()}
