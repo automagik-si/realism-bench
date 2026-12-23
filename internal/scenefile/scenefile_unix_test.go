@@ -4,8 +4,10 @@ package scenefile
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"syscall"
 	"testing"
 
@@ -20,7 +22,7 @@ func TestRead(t *testing.T) {
 		os.WriteFile(at("large"), []byte("12345"), 0o644),
 		os.Symlink("file", at("link")),
 		os.Symlink("none", at("dangling")),
-		os.Symlink("/dev/zero", at("device")),
+		os.Symlink(os.DevNull, at("device")), // one with an end, in case the check is ever missing
 		syscall.Mkfifo(at("pipe"), 0o644),
 	} {
 		if err != nil {
@@ -54,8 +56,43 @@ func TestRead(t *testing.T) {
 			hangtest.Fatalf(t, "%s blocks", tc.name)
 		}
 	}
-	// It says that it is empty.
-	if raw, err := Read("/proc/self/status", 10); err == nil || len(raw) > 0 {
-		t.Errorf("a file that grows: %q, %v", raw, err)
+	if runtime.GOOS == "linux" { // it says that it is empty, as a file does that grows
+		if raw, err := Read("/proc/self/status", 10); !errors.Is(err, ErrRefused) || err.Error() != "it is larger than 10 bytes" || len(raw) > 0 {
+			t.Errorf("a file that grows: %q, %v", raw, err)
+		}
 	}
+}
+
+func TestCountLinesHasLimits(t *testing.T) {
+	exts := map[string]bool{".js": true}
+	t.Run("bytes", func(t *testing.T) {
+		old := MaxTotalBytes
+		MaxTotalBytes = 6
+		t.Cleanup(func() { MaxTotalBytes = old })
+		dir := t.TempDir()
+		for _, name := range []string{"a.js", "b.js", "c.js", "d.txt", "skipped/e.js"} {
+			path := filepath.Join(dir, name)
+			if err := errors.Join(os.MkdirAll(filepath.Dir(path), 0o755), os.WriteFile(path, []byte("1\n2\n"), 0o644)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if files, lines := CountLines(dir, exts, "skipped"); files != 2 || lines != 4 {
+			t.Errorf("above the limit: %d files with %d lines", files, lines)
+		}
+		MaxTotalBytes = old
+		if files, lines := CountLines(dir, exts, "skipped"); files != 3 || lines != 6 {
+			t.Errorf("below the limit: %d files with %d lines", files, lines)
+		}
+	})
+	t.Run("files", func(t *testing.T) {
+		dir := t.TempDir()
+		for i := range MaxFiles + 5 {
+			if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("%d.js", i)), nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if files, _ := CountLines(dir, exts); files != MaxFiles {
+			t.Errorf("%d files", files)
+		}
+	})
 }

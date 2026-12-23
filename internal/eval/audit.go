@@ -59,26 +59,15 @@ func AuditScene(workDir string, pol Policy) AuditResult {
 	return res
 }
 
-// The limits for all files of a scene together, without node_modules. No scene so far had more than 170 files or
-// 5 MB of scripts.
-const maxSceneFiles = 20000
-
-var maxSceneBytes int64 = 256 << 20 // smaller in a test
-
 // sceneFiles counts what the audit of one scene has read.
-type sceneFiles struct {
-	count int
-	bytes int64
-}
+type sceneFiles struct{ scenefile.Budget }
 
 // add counts a file or what was read of it, and says whether the audit may go on.
 func (s *sceneFiles) add(files, bytes int, res *AuditResult) bool {
-	s.count += files
-	s.bytes += int64(bytes)
-	if s.count <= maxSceneFiles && s.bytes <= maxSceneBytes {
+	if s.Add(files, bytes) {
 		return true
 	}
-	v := fmt.Sprintf("the scene cannot be checked: it has more than %d files or %d MB", maxSceneFiles, maxSceneBytes>>20)
+	v := fmt.Sprintf("the scene cannot be checked: it has more than %d files or %d MB", scenefile.MaxFiles, scenefile.MaxTotalBytes>>20)
 	if !slices.Contains(res.ZeroAssetViolations, v) {
 		res.ZeroAssetViolations = append(res.ZeroAssetViolations, v)
 	}

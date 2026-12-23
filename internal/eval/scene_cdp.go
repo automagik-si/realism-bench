@@ -1050,26 +1050,40 @@ func captureSeekSteppedVideo(
 	return spikes, p95Seek, ok, nil
 }
 
-// copyFilm copies a film without holding it in memory. One can have hundreds of megabytes.
-func copyFilm(from, to string) error {
-	in, info, err := scenefile.Open(from)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
+// maxFilmBytes is the limit for a film. The largest so far has 757 MB.
+const maxFilmBytes = 2 << 30
+
+// copyFilm copies an open film without holding it in memory, and leaves no part of it if that fails.
+func copyFilm(ctx context.Context, film *os.File, size int64, to string) error {
 	out, err := os.Create(to)
 	if err != nil {
 		return err
 	}
-	_, err = io.CopyN(out, in, info.Size())
-	return errors.Join(err, out.Close())
+	for ; size > 0 && err == nil; size -= 64 << 20 {
+		if err = ctx.Err(); err == nil {
+			_, err = io.CopyN(out, film, min(size, 64<<20))
+		}
+	}
+	if err = errors.Join(err, out.Close()); err != nil {
+		_ = os.Remove(to)
+	}
+	return err
 }
 
 func cutArenaSegments(ctx context.Context, masterPath, segDir string, segments [][2]float64, durS float64, pol Policy) []string {
 	if len(segments) == 0 {
 		segments = [][2]float64{{0, durS}}
 	}
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Minute) // the scene could have put a pipe in place of the film
+	// The server of the scene still runs, so it could have put something else in place of the film.
+	film, info, err := scenefile.Open(masterPath)
+	if err != nil {
+		return nil
+	}
+	defer film.Close()
+	if info.Size() > maxFilmBytes {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Minute) // for ffmpeg, which opens it again
 	defer cancel()
 	var out []string
 	for i, seg := range segments {
@@ -1087,7 +1101,7 @@ func cutArenaSegments(ctx context.Context, masterPath, segDir string, segments [
 		name := fmt.Sprintf("seg_%d.mp4", i)
 		dst := filepath.Join(segDir, name)
 		if len(segments) == 1 && start <= 0.01 && math.Abs(end-durS) <= 0.1 {
-			if copyFilm(masterPath, dst) == nil {
+			if copyFilm(ctx, film, info.Size(), dst) == nil {
 				out = append(out, "segments/"+name)
 			}
 			continue

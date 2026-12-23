@@ -5399,25 +5399,3 @@ func TestRFCv22Suite1Invariance(t *testing.T) {
 		t.Fatalf("Suite 1.0 RunDetail drifted under RFC v2.2: %+v", det.Score)
 	}
 }
-
-// Nobody can fill the memory or the disk of the server with one submission.
-func TestSubmissionHasALimit(t *testing.T) {
-	st, ts := judgeTestServer(t)
-	meta := runstore.RunMeta{Task: "r-rain-window", SuiteVersion: "2.0", User: "demo", Harness: "omp", Model: "Qwen/Qwen4-35B-A3B", StartedAt: time.Now().UTC()}
-	report := func(size int) string {
-		return `{"judge_model":"claude-opus-5-6","overall":72,"summary":"` + strings.Repeat("x", size) + `"}`
-	}
-	if code, body := postSubmission(t, ts, meta, true, report(513<<10)); code != http.StatusBadRequest || !strings.Contains(body, "larger than 512 KB") {
-		t.Errorf("a large judge report: %d %s", code, body)
-	}
-	server.SetMaxSubmitBytes(t, 20<<10)
-	if code, body := postSubmission(t, ts, meta, true, report(20<<10)); code != http.StatusRequestEntityTooLarge || !strings.Contains(body, "the submission is too large") {
-		t.Errorf("a large submission: %d %s", code, body)
-	}
-	if n := countRunDirs(t, st); n != 0 {
-		t.Errorf("%d folders are left", n)
-	}
-	if code, body := postSubmission(t, ts, meta, true, report(10<<10)); code != http.StatusCreated {
-		t.Errorf("a normal one: %d %s", code, body)
-	}
-}

@@ -17,6 +17,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/automagik-si/realism-bench/v2/internal/scenefile"
 )
 
 // inChild runs one job of TestBoundedReadsChild in a process that cannot take much memory or time, whatever the
@@ -27,6 +29,8 @@ func inChild(t *testing.T, job, dir string) string {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestBoundedReadsChild$", "-test.v")
 	cmd.Env = append(os.Environ(), "RB_BOUNDED_JOB="+job, "RB_BOUNDED_DIR="+dir)
+	setProcessGroup(cmd) // a program that the job started must not stay behind
+	cmd.Cancel = func() error { return killProcessGroup(cmd) }
 	cmd.WaitDelay = time.Second
 	out, err := cmd.CombinedOutput()
 	if ctx.Err() != nil {
@@ -50,8 +54,13 @@ func TestBoundedReadsChild(t *testing.T) {
 	var pages uint64
 	if raw, err := os.ReadFile("/proc/self/statm"); err == nil {
 		if _, err := fmt.Sscan(string(raw), &pages); err == nil && pages*uint64(os.Getpagesize()) < 8<<30 {
-			limit := pages*uint64(os.Getpagesize()) + 2*most
-			if err := syscall.Setrlimit(syscall.RLIMIT_AS, &syscall.Rlimit{Cur: limit, Max: limit}); err != nil {
+			var limit syscall.Rlimit
+			if err := syscall.Getrlimit(syscall.RLIMIT_AS, &limit); err != nil {
+				t.Fatal(err)
+			}
+			wanted := pages*uint64(os.Getpagesize()) + 2*most
+			limit.Cur, limit.Max = min(limit.Cur, wanted), min(limit.Max, wanted) // never above what we were given
+			if err := syscall.Setrlimit(syscall.RLIMIT_AS, &limit); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -68,16 +77,19 @@ func TestBoundedReadsChild(t *testing.T) {
 	switch job {
 	case "audit", "audit up to 1 MB":
 		if job != "audit" {
-			maxSceneBytes = 1 << 20
+			scenefile.MaxTotalBytes = 1 << 20
 		}
 		raw, _ := json.Marshal(AuditScene(dir, DefaultPolicy()))
 		fmt.Printf("RESULT %s\n", raw)
 	case "output":
 		code, out := runShell(t.Context(), dir, "head -c 3000000000 /dev/zero; echo; echo the end", time.Minute, nil)
 		fmt.Printf("RESULT %d %s\n", code, tailLine(out))
-	case "film":
-		pol := DefaultPolicy()
-		fmt.Printf("RESULT %q\n", cutArenaSegments(t.Context(), filepath.Join(dir, "film"), dir, [][2]float64{{0, 5}}, 5, pol))
+	case "film", "film in two parts":
+		parts := [][2]float64{{0, 5}}
+		if job != "film" {
+			parts = [][2]float64{{0, 2}, {2, 5}}
+		}
+		fmt.Printf("RESULT %q\n", cutArenaSegments(t.Context(), filepath.Join(dir, "film"), dir, parts, 5, DefaultPolicy()))
 	}
 }
 
@@ -138,13 +150,63 @@ func TestSceneFilesWithoutEnd(t *testing.T) {
 		}
 	})
 	t.Run("a film", func(t *testing.T) {
-		for kind, want := range map[string]string{"a device": "[]", "a pipe": "[]", "a huge file": `["segments/seg_0.mp4"]`} {
+		if _, err := exec.LookPath("ffmpeg"); err != nil {
+			t.Skip("needs ffmpeg")
+		}
+		film := func(p string) error {
+			return exec.Command("ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=320x240:rate=30:duration=5", "-pix_fmt", "yuv420p", "-f", "mp4", p).Run()
+		}
+		sized := func(size int64) func(string) error {
+			return func(p string) error { return errors.Join(os.WriteFile(p, nil, 0o644), os.Truncate(p, size)) }
+		}
+		for _, tc := range []struct {
+			name       string
+			make       func(path string) error
+			whole, two string
+		}{
+			{"a film", film, `["segments/seg_0.mp4"]`, `["segments/seg_0.mp4" "segments/seg_1.mp4"]`},
+			{"a large film", sized(100 << 20), `["segments/seg_0.mp4"]`, "[]"}, // it has no pictures to cut
+			{"a film above the limit", sized(maxFilmBytes + 1), "[]", "[]"},
+			{"a device", kinds["a device"].make, "[]", "[]"},
+			{"a pipe", kinds["a pipe"].make, "[]", "[]"},
+		} {
 			dir := t.TempDir()
-			if err := kinds[kind].make(filepath.Join(dir, "film")); err != nil {
+			path := filepath.Join(dir, "film")
+			if err := tc.make(path); err != nil {
+				t.Fatal(tc.name, err)
+			}
+			if got := inChild(t, "film", dir); got != tc.whole {
+				t.Errorf("%s as a whole: got %s, want %s", tc.name, got, tc.whole)
+			} else if got != "[]" {
+				from, _ := os.ReadFile(path)
+				if to, err := os.ReadFile(filepath.Join(dir, "seg_0.mp4")); err != nil || !slices.Equal(from, to) {
+					t.Errorf("%s: the copy differs: %v", tc.name, err)
+				}
+			}
+			if got := inChild(t, "film in two parts", dir); got != tc.two {
+				t.Errorf("%s in two parts: got %s, want %s", tc.name, got, tc.two)
+			}
+		}
+	})
+	t.Run("a copy that fails", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "film")
+		if err := os.WriteFile(path, []byte("film"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		stopped, stop := context.WithCancel(t.Context())
+		stop()
+		for name, tc := range map[string]struct {
+			ctx  context.Context
+			size int64
+		}{"stopped": {stopped, 4}, "a film that got shorter": {t.Context(), 5}} {
+			film, _, err := scenefile.Open(path)
+			if err != nil {
 				t.Fatal(err)
 			}
-			if got := inChild(t, "film", dir); got != want {
-				t.Errorf("%s: got %s, want %s", kind, got, want)
+			err = copyFilm(tc.ctx, film, tc.size, path+".copy")
+			_ = film.Close()
+			if _, serr := os.Stat(path + ".copy"); err == nil || !errors.Is(serr, os.ErrNotExist) {
+				t.Errorf("%s: %v, and the copy: %v", name, err, serr)
 			}
 		}
 	})
@@ -179,7 +241,7 @@ func TestSceneFilesTogether(t *testing.T) {
 	})
 	t.Run("files", func(t *testing.T) {
 		dir := honestScene(t)
-		for i := range maxSceneFiles {
+		for i := range scenefile.MaxFiles {
 			if err := os.WriteFile(filepath.Join(dir, "src", fmt.Sprint(i)), nil, 0o644); err != nil {
 				t.Fatal(err)
 			}

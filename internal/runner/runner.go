@@ -3119,30 +3119,7 @@ func collectWorkspaceStats(root string) (files, loc, commits int) {
 		".js": true, ".mjs": true, ".cjs": true, ".ts": true, ".tsx": true, ".jsx": true,
 		".wgsl": true, ".glsl": true, ".css": true, ".html": true, ".go": true, ".py": true, ".rs": true,
 	}
-	_ = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
-		if err != nil {
-			return nil
-		}
-		if d.IsDir() {
-			n := d.Name()
-			if n == ".git" || n == "node_modules" || n == "dist" || n == "build" || n == "fixtures" || n == "brand" {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if !exts[strings.ToLower(filepath.Ext(d.Name()))] {
-			return nil
-		}
-		files++
-		if raw, err := scenefile.Read(path, scenefile.MaxBytes); err == nil {
-			for _, b := range raw {
-				if b == '\n' {
-					loc++
-				}
-			}
-		}
-		return nil
-	})
+	files, loc = scenefile.CountLines(root, exts, ".git", "node_modules", "dist", "build", "fixtures", "brand")
 	return files, loc, commits
 }
 

@@ -221,6 +221,7 @@ func DeriveEvalSeed(runID string) uint32 {
 // a folder that is too large for a scene, or that has anything else than files, folders and links to files.
 func HashDirSHA256(dir string) (string, error) {
 	var rels []string
+	var budget scenefile.Budget
 	err := filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
 			return err
@@ -229,7 +230,7 @@ func HashDirSHA256(dir string) (string, error) {
 		if err != nil {
 			return err
 		}
-		if rels = append(rels, filepath.ToSlash(rel)); len(rels) > maxSceneFiles {
+		if rels = append(rels, filepath.ToSlash(rel)); !budget.Add(1, 0) {
 			return errors.New("too many files")
 		}
 		return nil
@@ -239,13 +240,12 @@ func HashDirSHA256(dir string) (string, error) {
 	}
 	sort.Strings(rels)
 	h := sha256.New()
-	var size int64
 	for _, rel := range rels {
 		raw, err := scenefile.Read(filepath.Join(dir, filepath.FromSlash(rel)), scenefile.MaxBytes)
 		if err != nil {
 			return "", err
 		}
-		if size += int64(len(raw)); size > maxSceneBytes {
+		if !budget.Add(0, len(raw)) {
 			return "", errors.New("too large")
 		}
 		h.Write([]byte(rel))
