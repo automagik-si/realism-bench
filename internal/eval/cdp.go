@@ -411,11 +411,11 @@ func (c *cdpClient) callContext(ctx context.Context, method string, params any) 
 			return nil, c.lost(method)
 		}
 	}
-	if method == "Page.navigate" {
-		c.navigated.Store(true)
-	}
 	if resp.Error != nil {
 		return nil, fmt.Errorf("cdp %s: %s", method, resp.Error.Message)
+	}
+	if method == "Page.navigate" {
+		c.navigated.Store(true)
 	}
 	return resp.Result, nil
 }
@@ -430,6 +430,15 @@ func (c *cdpClient) lost(method string) error {
 		return fmt.Errorf("%w: cdp %s: connection lost", errChromeStart, method)
 	}
 	return fmt.Errorf("cdp %s: %w", method, errChromeLost)
+}
+
+// navigate opens a page. If Chrome does not even begin to load its first one, that is a failed start too.
+func (c *cdpClient) navigate(url string) error {
+	_, err := c.call("Page.navigate", map[string]any{"url": url})
+	if err != nil && !c.navigated.Load() && !errors.Is(err, errChromeStart) {
+		err = fmt.Errorf("%w: %w", errChromeStart, err)
+	}
+	return err
 }
 
 func (c *cdpClient) evalJSONTimeout(expr string, out any, timeout time.Duration) error {
@@ -497,7 +506,7 @@ func inspectWithChrome(ctx context.Context, baseURL string, task tasks.Task, sho
 	cdp.countingXfer = true
 	cdp.eventMu.Unlock()
 
-	if _, err := cdp.call("Page.navigate", map[string]any{"url": baseURL}); err != nil {
+	if err := cdp.navigate(baseURL); err != nil {
 		return res, err
 	}
 	time.Sleep(1500 * time.Millisecond)

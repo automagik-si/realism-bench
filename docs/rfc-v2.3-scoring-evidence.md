@@ -221,7 +221,16 @@ A scene cannot reach "not evaluated" by hanging or by loading the processor or t
 **When Chrome crashes** or its connection breaks, the evaluator may have missed a report. What counts is whether Chrome had begun to load the submission:
 
 - **After that, the run fails,** also if it happens only while the frame rate is measured. The machine can be the reason, so the report says how to evaluate the run again. If something else had failed before, that stays the first reason.
-- **Before that, there is nothing to report.** It counts like a Chrome that did not start, and the run is not evaluated. The frame rate has two attempts, so there the second one can still count.
+- **Before that, there is nothing to report.** It counts like a Chrome that did not start, and the run is not evaluated. The frame rate has two attempts, so there the other one can still count.
+
+**The two attempts at the frame rate** are weighed together, for a run that passed its checks. The first line that fits decides:
+
+| One of the attempts | Result |
+|---|---|
+| gave a frame rate, or failed through a fault of the submission | the verdict is saved |
+| lost Chrome after the submission began to load | the verdict is saved, and the run fails |
+| ended in a timeout | the machine is measured, as above |
+| lost Chrome before the submission began to load, and so did the other one | not evaluated |
 
 **No checks after a timeout.** A timeout that decides a check ends the checks, because the run cannot pass any more. The report then has no result for the later ones.
 

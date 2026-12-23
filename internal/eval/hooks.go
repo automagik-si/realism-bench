@@ -139,6 +139,9 @@ func (c *cdpClient) hookReport(payload string) {
 func (c *cdpClient) graphicsCard() string {
 	c.eventMu.Lock()
 	defer c.eventMu.Unlock()
+	if isSoftwareRenderer(c.glRenderer) { // software counts, whichever API has it
+		return c.glRenderer
+	}
 	return cmp.Or(c.gpuAdapter, c.glRenderer)
 }
 
