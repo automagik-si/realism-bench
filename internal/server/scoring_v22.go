@@ -608,7 +608,8 @@ type v22SceneResult struct {
 	DistinctVot              int
 }
 
-// The scoring version decides where the judge's verdict comes from, and only v2.3 labels mixed runs.
+// The scoring version decides where the judge's verdict comes from, and only v2.3 labels mixed runs and
+// knows the versions of the checks: the answers of v2.2 stay as they were published.
 func scoreScene(version string, b *runstore.RunBundle, votes *v22RunVotes) v22SceneResult {
 	var res v22SceneResult
 	if b == nil {
@@ -617,12 +618,12 @@ func scoreScene(version string, b *runstore.RunBundle, votes *v22RunVotes) v22Sc
 	res.Completed = true
 	if version == scoringVersionV23 {
 		res.Mixed = mixedModels(b.Meta)
+		if hasPassed(*b) {
+			res.GateVersion = b.Eval.Gate()
+			res.WrongGate = res.GateVersion != expectedGate(b.Meta)
+		}
 	}
 	res.MissingStartedAt = b.Meta.StartedAt.IsZero()
-	if hasPassed(*b) {
-		res.GateVersion = b.Eval.Gate()
-		res.WrongGate = res.GateVersion != expectedGate(b.Meta)
-	}
 	if isFinitePos(b.Meta.WallSeconds) {
 		res.WallValid = true
 		res.WallS = b.Meta.WallSeconds

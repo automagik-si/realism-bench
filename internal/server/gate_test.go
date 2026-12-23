@@ -1,6 +1,7 @@
 package server_test
 
 import (
+	"bytes"
 	"encoding/json"
 	"mime/multipart"
 	"net/http"
@@ -76,6 +77,7 @@ func TestGatesOnTheBoard(t *testing.T) {
 		t.Fatalf("the fixture must have a rank: %+v", old)
 	}
 
+	v22 := v22GoldenResponses(t, st)
 	opens := v23Stamp.Add(time.Hour)
 	server.OpenSeasonWithGate(t, opens)
 	if _, after := gateBoardOf(t, st); after != raw {
@@ -112,6 +114,15 @@ func TestGatesOnTheBoard(t *testing.T) {
 			_, body := v23Get(t, st, true, "/api/v1/runs/"+v23RunID(v23OpenAI, tc.scenes[0])+"?scoring=v2.3")
 			if strings.Contains(string(body), "wrong_gate") == tc.eligible {
 				t.Error("the page of the run says something else")
+			}
+			for request, answer := range v22GoldenResponses(t, st) {
+				if strings.Contains(request, "/runs") { // these have the start time and the report itself
+					if strings.Contains(string(answer), "wrong_gate") {
+						t.Errorf("v2.2 judges the version of the checks: %s", request)
+					}
+				} else if !bytes.Equal(answer, v22[request]) {
+					t.Errorf("another answer of v2.2: %s", request)
+				}
 			}
 		})
 	}

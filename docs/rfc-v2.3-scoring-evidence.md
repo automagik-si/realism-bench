@@ -257,7 +257,20 @@ Four checks are stricter for Season 1. They make up **gate 2**. Gate 1 is every 
 | a | **The same moment gives the same picture after one more drawn frame.** For every checkpoint, and for the moment before the flip of the neon sign, the evaluator draws other moments first, then the moment itself. It repeats this in the same way, with one more frame before it, with the moment drawn twice, and with a free camera view before it. Every call waits for the one before it and for a frame. Limit: the one of the determinism check, a largest tile difference of 1.0 | Gate 1 does not look for it, so a scene whose picture alternates or lags by one frame can pass by luck |
 | b | **An error or timeout of `play()` fails the live playback check** | Gate 1 only warns, and may compare a scene that never played |
 | c | **An error or timeout of the seek one frame further fails the motion check** | Gate 1 skips this comparison without a word |
-| d | **The import check sees every path into `node_modules`:** relative and absolute imports, `import.meta.glob`, `new URL`, script and style links, code inside `index.html`, imports without spaces, and imports through a link in the file system. An alias in the Vite settings for a path or for `three` must not lead to another package or to a forbidden addon. `three` must be in `dependencies` | Gate 1 reads only the names of packages. A path to a package that nobody declared passes |
+| d | **The import check follows every import to its file:** relative and absolute imports, `import.meta.glob`, `new URL`, script and style links, code inside `index.html`, imports without spaces, and imports through a link in the file system. That file must not be in `node_modules`. An alias in the Vite settings for a path or for `three` must not lead to another package or to a forbidden addon. `three` must be in `dependencies` | Gate 1 reads only the names of packages. A path to a package that nobody declared passes |
+
+**How (d) works.** It runs nothing of the scene, not even the Vite settings, and it needs no network.
+
+- **[esbuild](https://github.com/evanw/esbuild) finds the imports,** with its own parser and resolver, in JavaScript, TypeScript, JSX and CSS. What counts is the real file at the end, after every link and every `browser` entry in `package.json`. It must belong to the scene and not to `node_modules`. The `tsconfig.json` of the scene is ignored, except where the Vite settings switch on its paths.
+- **A second parser reads what esbuild does not follow:** `import.meta.glob`, `new URL(..., import.meta.url)`, and the Vite settings that decide where an import leads: aliases, entries, endings, another root, and the source of JSX. It gets the plain JavaScript that esbuild writes. Pages go through an HTML parser.
+- **A file that esbuild cannot parse does not fail the scene,** because Vite may still build it or never need it. The report gets a warning, and gate 1 still checks its imports by name.
+- **An import that leads to no file is no violation,** for example of a file that a plugin makes. The path itself must still not name `node_modules`.
+- As in gate 1, every script in the folder of the scene counts, also one that the scene does not load. Folders of tools count only for the files that an import reaches. Pages other than `index.html` count only if the Vite settings name an HTML file or another root.
+- **It was compared with Vite itself.** Vite 8.4.1 built 54 small scenes, and the output of 39 had code of a package that is not allowed. All 39 are rejected, one of them by the older check of the pinned `three` version.
+
+**What (d) cannot see:** a setting or a pattern that is put together while Vite runs, a plugin that loads a package itself, settings in other files such as `.env` or `postcss.config.js`, and `extends` in `tsconfig.json`.
+
+**New dependencies:** `github.com/evanw/esbuild` 0.28.2 and `github.com/tdewolff/parse/v2` 2.25.0, both under the MIT licence and pure Go, and the HTML parser of `golang.org/x/net`, which was a dependency before. The program grows from 18.6 to 23.6 MB. The check takes 0.13 seconds for a scene on average.
 
 **Measured effect.** All 216 local runs that had passed were built and checked again with gate 2, without film and frame rate. Two of them are the unchanged starter scene, which fails gate 1 today as well. Of the other 214:
 
@@ -270,7 +283,7 @@ Four checks are stricter for Season 1. They make up **gate 2**. Gate 1 is every 
 
 One more run failed, but not because of gate 2: a free camera view of `r-glass-counter` is so dark that an old check passes or fails it depending on the seed. The other 210 pass.
 
-Afterwards (a) and (d) were corrected, because they could fail honest scenes. (d) was measured again: of all 226 stored runs that had passed by then, it fails the same single run. **(a) was not measured again yet.** This must happen before Season 1 opens. This measurement is not a new evaluation: the published verdicts and scores stay.
+Afterwards (a) and (d) were corrected, because they could fail honest scenes. (d) was measured again: of all 231 stored runs that had passed by then, it fails the same single run. In one other run it could not read two pieces of code in a scratch folder, which passes with a warning. **(a) was not measured again yet.** This must happen before Season 1 opens. This measurement is not a new evaluation: the published verdicts and scores stay.
 
 **From when.** The switch is `opens_at` of the season record, and there is no second one:
 
@@ -291,7 +304,7 @@ Afterwards (a) and (d) were corrected, because they could fail honest scenes. (d
 - Every prompt tells the model to run `realism-bench check` until it passes. From the opening on, `check` applies gate 2 and names the broken rule. That is how a model learns of (a) and (d) before it is judged. `check` does not know the suite of a workspace, so it applies gate 2 to scenes of Suite 1.0 too, whose runs do not need it.
 - The page "How it works" lists the four rules.
 
-**What this cannot do.** The start time is the claim of the submitter, as for failures. A false one gets the older checks, and the mark that goes with them. (d) reads the source without running it. It knows strings, templates, regular expressions and comments, so a text that only looks like an import does not count. But a Vite plugin or an alias that builds its path from pieces can still hide a package. As in gate 1, every script in the folder of the scene counts, also one that the scene does not load. A `play()` that returns a promise is not awaited, because it may end only with the film; so (b) does not see one that hangs.
+**What this cannot do.** The start time is the claim of the submitter, as for failures. A false one gets the older checks, and the mark that goes with them. A `play()` that returns a promise is not awaited, because it may end only with the film; so (b) does not see one that hangs.
 
 **To be decided by the owner**
 

@@ -24,6 +24,7 @@ type AuditResult struct {
 	FirstPartySourceBytes int
 	ThreeVersion          string
 	BuildSHA256           string
+	Warnings              []string
 }
 
 var forbiddenWorkspaceExts = map[string]bool{

@@ -256,6 +256,7 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 	rep.FirstPartySourceBytes = audit.FirstPartySourceBytes
 	rep.ThreeVersion = audit.ThreeVersion
 	rep.BuildSHA256 = audit.BuildSHA256
+	rep.Warnings = append(rep.Warnings, audit.Warnings...)
 
 	// 4. Optional unit tests
 	if strings.TrimSpace(cfg.Test) != "" {
@@ -1903,6 +1904,7 @@ func Check(ctx context.Context, workDir string, opts CheckOptions) (runstore.Eva
 	rep.FirstPartySourceBytes = audit.FirstPartySourceBytes
 	rep.ThreeVersion = audit.ThreeVersion
 	rep.BuildSHA256 = audit.BuildSHA256
+	rep.Warnings = append(rep.Warnings, audit.Warnings...)
 
 	srvCmd, baseURL, httpStatus, srvErr := startSubmissionServer(ctx, workDir, cfg)
 	rep.HTTPStatus = httpStatus
