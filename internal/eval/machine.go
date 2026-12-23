@@ -14,6 +14,8 @@ var errMachineSlow = errors.New("this machine was too slow to judge the scene")
 // errTooFewFrames is a frame-rate attempt whose time was over before the scene had drawn four frames.
 const errTooFewFrames = timeoutError("insufficient frames: < 4")
 
+const minFrameSamples = 4 // see errTooFewFrames
+
 const (
 	// trivialFrameLimit is how long one frame of the trivial page may take, with its picture. It is half
 	// of the shortest limit of a scene for a frame, SeekStepTimeout. At 1920x1080 a frame takes about 0.1 s

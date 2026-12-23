@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -32,16 +33,18 @@ func launchSceneChrome(ctx context.Context, width, height int, uncapped bool) (*
 	if uncapped {
 		flags = append(flags, "--disable-gpu-vsync", "--disable-frame-rate-limit")
 	}
+	samplerEvent := rand.Text()
 	sess, err := startChrome(ctx, chromeStartTimeout, flags,
 		cdpCall{"Runtime.addBinding", map[string]any{"name": hookBinding}},
 		cdpCall{"Media.enable", nil},
 		cdpCall{"Inspector.enable", nil}, // reports a page that crashed
-		cdpCall{"Page.addScriptToEvaluateOnNewDocument", map[string]any{"source": runtimeAntiCheatJS}},
+		cdpCall{"Page.addScriptToEvaluateOnNewDocument", map[string]any{"source": hooksFor(samplerEvent)}},
 		metricsOverride(width, height),
 		cdpCall{"Log.enable", nil}) // reports lost frames, see capturePNG
 	if err != nil {
 		return nil, err
 	}
+	sess.cdp.samplerEvent = samplerEvent
 	sess.cdp.eventMu.Lock()
 	sess.cdp.enforceNetPolicy = true
 	sess.cdp.eventMu.Unlock()
@@ -73,6 +76,7 @@ func navigateAndWaitContract(cdp *cdpClient, targetURL string, timeout time.Dura
 	cdp.eventMu.Lock()
 	cdp.hooksReady, cdp.glRenderer, cdp.gpuAdapter = false, "", ""
 	cdp.eventMu.Unlock()
+	cdp.ownWorld = 0
 	if err := cdp.navigate(targetURL); err != nil {
 		return contractInfo{}, "", err
 	}
@@ -1121,30 +1125,10 @@ func measureSceneRealtimeFPS(
 		}
 	}
 
-	// Install uninterrupted rAF frame sampler & play(0). A scene whose info() omits a boolean
-	// "playing" is treated as playing until its clock reaches the end, and the sampler stops
-	// after the duration plus 8.5s so such a scene never records forever.
-	if err := cdp.evalJSONTimeout(fmt.Sprintf(`(() => {
-		const a = window.realismBench || window.lmark;
-		const durS = %g;
-		const stopAt = performance.now() + (durS * 1000) + 8500;
-		window.__rbFps = [];
-		a.setMode('rail');
-		a.play(0);
-		let prev = performance.now();
-		function tick(now) {
-			const info = a.info() || {};
-			const isPlaying = (typeof info.playing === "boolean") ? info.playing : (Number(info.timeS) < durS - 0.02);
-			window.__rbFps.push([now - prev, Number(info.timeS), now]);
-			prev = now;
-			if (isPlaying && now < stopAt) {
-				requestAnimationFrame(tick);
-			}
-		}
-		requestAnimationFrame(tick);
-		return true;
-	})()`, durS), nil, 5*time.Second); err != nil {
-		return fmt.Errorf("install rAF sampler / play(): %w", err)
+	// Play from the start and sample every frame, see hooks.js. A scene whose info() omits a boolean
+	// "playing" is treated as playing until its clock reaches the end.
+	if err := cdp.startFrameSamples(durS, 5*time.Second); err != nil {
+		return fmt.Errorf("start the frame samples / play(): %w", err)
 	}
 
 	// Sleep uninterrupted for the full target duration (zero CDP interference on the main thread!)
@@ -1179,9 +1163,14 @@ func measureSceneRealtimeFPS(
 		return err
 	}
 
-	var samples [][3]float64 // [dtMs, simT, wallMs]
-	if err := cdp.evalJSONTimeout(`(window.__rbFps || []).map(s => s.map(v => Number.isFinite(v) ? v : 0))`, &samples, 10*time.Second); err != nil {
-		return fmt.Errorf("read rAF samples: %w", err)
+	samples, err := cdp.endFrameSamples(10 * time.Second)
+	if err != nil {
+		return fmt.Errorf("read the frame samples: %w", err)
+	}
+	if n := len(samples); n >= minFrameSamples {
+		if seconds := (samples[n-1][2] - samples[0][2] + samples[0][0]) / 1000; seconds < durS-0.5 {
+			return fmt.Errorf("the frame samples end after %.1f of %.1f seconds", seconds, durS)
+		}
 	}
 	return scoreRealtimeFPS(ctx, samples, cdp.graphicsCard(), task, durS, pol, rep)
 }
@@ -1216,7 +1205,7 @@ func computeRealtimeFPS(ctx context.Context, samples [][3]float64, task tasks.Ta
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if len(samples) < 4 {
+	if len(samples) < minFrameSamples {
 		return fmt.Errorf("%w (got %d)", errTooFewFrames, len(samples))
 	}
 	baseWallMs := samples[0][2]
@@ -1267,8 +1256,6 @@ func computeRealtimeFPS(ctx context.Context, samples [][3]float64, task tasks.Ta
 			continue
 		}
 		end := math.Min(w[1], durS)
-		var dts []float64
-		stalls := 0
 		firstIdx, lastIdx := -1, -1
 		for idx, s := range samples {
 			if s[1] >= w[0] && s[1] <= end {
@@ -1276,11 +1263,16 @@ func computeRealtimeFPS(ctx context.Context, samples [][3]float64, task tasks.Ta
 					firstIdx = idx
 				}
 				lastIdx = idx
-				if s[0] > 0 {
-					dts = append(dts, s[0])
-					if s[0] > pol.StallThresholdMs {
-						stalls++
-					}
+			}
+		}
+		// Every frame in between counts. The time is the word of the scene, which could leave out slow frames.
+		var dts []float64
+		stalls := 0
+		for idx := max(firstIdx, 0); idx <= lastIdx; idx++ {
+			if dt := samples[idx][0]; dt > 0 {
+				dts = append(dts, dt)
+				if dt > pol.StallThresholdMs {
+					stalls++
 				}
 			}
 		}
