@@ -14,7 +14,7 @@
 5. After ten pairs the round stops at a card with your top models. Another round starts only with a tap.
 6. `/your-model` turns the votes plus a need (under $1 a scene, or runs on my own computer) and a time limit into a recommendation with links to the runs.
 
-**Who gets a "Next" button.** After an answer by keyboard, by a screen reader or by a switch, and with reduced motion or data saver, nothing moves on by itself. A "Next" button takes the focus instead. The page recognises a real finger or mouse by contact area and pressure; in doubt it shows the button.
+**Who gets a "Next" button.** After an answer by keyboard, by a screen reader or by a switch, and with reduced motion or data saver, nothing moves on by itself. A "Next" button takes the focus instead. The page recognises a real finger or mouse by contact area and pressure; in doubt it shows the button. The touch or key that made this answer decides, not an earlier one. A touch belongs to the pair on which it began: held over the change to the next pair, it does nothing there.
 
 **How much of the films is visible.** On a phone both films are cut in the same way around the centre, to 3:2 at most. That takes 8% off each side. We compared crops on films of all five scenes. At 5:4 the first letter of the sign in the rainy window is cut, and the person who steers the sailboat and its stern are gone. Another anchor for each scene does not help, because glass and mug do not both fit. At 3:2 people, boats, glasses and mugs stay visible and the sign stays readable, although in some films its first letter touches the edge. On lower windows (most phone browsers with their bars) the films show between 84% and all of the picture. The rest of the screen takes a faint light from the colours of both films. `layout: stacked` in a vote means this view.
 
@@ -50,31 +50,36 @@ On a wide screen the films stand side by side, and the keys are `←` `→`, `�
 
 "Model" below means a base model: every setup whose name contains the name of another one belongs to it, so `Swift-Qwen4-35B-A3B-FP8` counts as Qwen4 35B. Without this, most pairs would compare one open model with itself.
 
-- **`free`**: two different models each time. The server fits the visitor's earlier votes and picks the pairs that teach it the most, a little more often among models the visitor likes. Within a matchup it takes the films with the fewest votes of all. This runs on the server because a browser that asked for "Gemini against Qwen" would tell the visitor who is playing.
-- **`daily`**: the date chooses ten pairs by hash, first the two models and then the films, so every matchup has the same chance each day. No model appears more than four times. The day changes at 00:00 UTC. The order is different for each visitor.
+- **`free`**: two different models each time. The server fits the visitor's earlier votes and picks the pairs that teach it the most, a little more often among models the visitor likes. Within a matchup it takes the films with the fewest votes that count in the rating. This runs on the server because a browser that asked for "Gemini against Qwen" would tell the visitor who is playing.
+- **`daily`**: the date chooses ten pairs by hash, first the two models and then the films, so every matchup has the same chance each day. No model appears more than four times. The day changes at 00:00 UTC. 
 - **`close`**: two different models whose films the AI judges scored within 5 points of each other.
 - **`versions`**: two setups of the same base model, for example 4-bit against 16-bit.
 
-No round shows the same film twice. A film that the visitor has seen in an earlier round comes back only when no other fits, because it may be recognised. Such votes can be told apart later from the vote file.
+No round shows the same film twice, and none shows a matchup (scene, part of the film and the two systems) that the visitor has judged before. This is the rule by which the server refuses a second vote of a signed-in voter, so a round never hands out a pair that it would refuse. If a vote is refused all the same, for example because another tab was faster, the page goes on to the next pair. A film that the visitor has seen in an earlier round comes back only when no other fits, because it may be recognised. The order inside a round is shuffled for each visitor.
 
-**One pair must not dominate the ratings.** The daily round sends everybody to the same films, so one film could decide a model's side-by-side rating. The rating therefore counts at most the first 20 daily votes on a pair. All votes stay stored, and all of them count in "what others chose". Twenty votes already place a share within about 22 points, and more votes on the same two films say nothing about the other films of those models. All other rounds go to the least-voted films.
+**Which votes count in the public side-by-side rating.** Votes from `free`, `close` and `versions` rounds and from `/compare` count. Votes from the daily round never do: everybody gets the same ten pairs, so anyone can learn the names first and vote afterwards. The daily round is for the days in a row and for "what others chose". One function decides this for the ranking, its vote counts, the run page and the list of arenas. The menu of the feed says it in plain words. (If a server is set up with passkey sign-in, its ranking shows only signed-in votes by default, as before.)
+
+**The pair ID is an encrypted ticket.** It holds the pair itself, the kind of round, the time and a mark of the voter, sealed with AES-GCM under a key that the server makes at its start. The server therefore keeps nothing for an open pair, and nobody can push out the pairs of others by asking for many. All tickets have the same length, and two tickets for one pair have nothing in common. A ticket works for two hours, and only for the voter who got it, for the films as well as for the vote. Any other one gets the same "not found". After a restart the old tickets are dead; the page then loads a new round by itself and keeps the visitor's votes.
+
+**Load.** The server keeps the films, models and possible pairs in memory and shares them between requests. It builds them again after a change through its own interface, and at the latest after 30 seconds. Of the vote file it reads only new lines. The daily pairs are drawn once a day. With 100 runs, 5,000 votes and two processors, a free round takes about 1 ms (20 ms before), the daily round 0.1 ms (20 ms) and a vote 0.2 ms (12 ms). `go test ./internal/server -run - -bench Round -cpu 2` measures it.
 
 ## 4. Vote quality
 
-- **Blind.** Before the vote the page receives a random pair ID, the scene and two addresses that contain only the ID and `a` or `b`. The public list of models is loaded for the price and time, but nothing connects it to a pair. Which film is A is random for every visitor.
+- **Blind.** Before the vote the page receives a random-looking pair ID, the scene and two addresses that contain only this ID, `a` or `b`, and the visitor's own random ID. The public list of models is loaded for the price and time, but nothing connects it to a pair. Which film is A is random for every visitor.
 - **Two seconds.** An answer is sent once both films have played for two seconds together. That is long enough to look at each film twice; flicker, frozen rain and wrong reflections show within the first second of looking. It is less than the three seconds on `/compare`, which waits before it accepts a touch. Here nobody waits: an early touch lights up at once, is sent when the two seconds are over, and can be changed until then. The number is a judgement, so each vote stores how long the films had played. If votes under four seconds agree less with later ones, we raise it.
-- **Sent once.** One pair takes one vote. The browser adds a random key to the vote. If the answer gets lost and the same vote is sent again, the server recognises the key, stores nothing and repeats its answer.
+- **Sent once.** One pair takes one vote. The stored votes decide that, so nothing can forget it, and two votes at the same moment count once. The browser adds a random key to the vote. If the answer gets lost and the same vote is sent again, the server recognises the key, stores nothing and repeats its answer.
 - **About the same** is a full answer and counts as half a win for each.
 
 ## 5. The profile
 
 A Bradley-Terry model with a normal prior (mean 0, standard deviation 1) on each base model's strength. A tie counts as half a win for each side. We find the most likely strengths with Newton's method and use the curvature there for the uncertainty (Laplace approximation). It needs no library and takes about a millisecond.
 
-- **Still in the running** are the models that hold the visitor's first place with 90% certainty, and every other model whose own chance is at least a third of an equal share (so that no model is "out" after one vote). After a vote that changes the number, the page says "Your favourite: 8 left"; otherwise it says nothing. In simulations with 12 models it holds about 10 models after 10 votes, 5 to 6 after 30 and 3 to 4 after 80, and the true first is in it in 91% to 100% of cases, depending on how clear the visitor's taste is.
-- **A favourite is named only** when one model is left in the running, after at least 10 votes. A test lets visitors answer by coin toss: at most 1 in 20 may be told that they have a favourite after 10, 20, 40 or 80 votes. (The simulations gave 0% to 3%.) Below that the page says "leading so far".
+- **One order for everything**: the most likely strengths. A model without votes counts as average. The card, the menu and `/your-model` all use this order, so a model that lost its pairs never stands before one that the visitor has not seen, and the page says when it has no votes on a model.
+- **A favourite is named only** when the first of this order is the visitor's first with enough certainty, after at least 10 votes. The page looks after every vote, so chance gets many tries, and with few models one of them leads easily. The server also asks most about the leading models, which gives chance even more tries. The threshold therefore depends on the number of models: 99.75% for two, 99% for three, 97.75% for four, 96.5% from five on. In simulations with 1,500 visitors who answer by coin toss, with pairs chosen as the server chooses them and a look after every vote up to 100, at most 3.5% were ever told of a favourite, for 2 to 12 models. (A fixed 90% gave 69% for two models and 37% for three.) A test counts it with a fixed seed, for these pairs and for random ones, and allows 5%. **The price:** a real taste takes many votes. In simulations with 11 models, 8% to 26% of the visitors with a real taste got a favourite within 100 votes, depending on how strong the taste was; with two models it was 72% to 88%. Of the favourites named, 98% to 100% were right. Until then the page says that it is too early.
+- **Still in the running** are the models that hold the visitor's first place with 90% certainty, and every other model whose own chance is at least a third of an equal share (so that no model is "out" after one vote). Without a favourite there are always at least two. After a vote that changes the number, the page says "Your favourite: 8 left"; otherwise it says nothing.
 - **Focus of "your eye"** = 1 minus the remaining variance of the difference between two models, divided by that variance before any vote, averaged over all pairs of models.
-- **Different from the AI judges** is said only about a pair of models where you prefer one with 90% certainty and the judges scored the other one at least 5 points higher.
-- **`/your-model`** uses the same profile as the card, so both always name the same model. Only before the first vote does it show the order of the AI judges, and it says so. (A first version mixed the judges' scores into the visitor's votes. After one round the card and this page then named different models.) Its needs ("under $1 a scene by API", "runs on my own computer") are the rules of the "Which model should I choose?" block on the start page (`web/src/picks.ts`); only the order differs: there the judges, here your votes. The card uses the same two rules.
+- **Different from the AI judges** is said only about a pair of models where you prefer one with 99.97% certainty, because there are many pairs and one of them always stands out by chance (at most 3.1% of coin-tossers ever see such a sentence, and the same test counts it), and the judges scored the other one at least 5 points higher.
+- **`/your-model`** uses the same profile as the card, so without a need both name the same model. Only before the first vote does it show the order of the AI judges, and it says so. Its sentences count only votes on the models that fit the need. (A first version mixed the judges' scores into the visitor's votes. After one round the card and this page then named different models.) Its needs ("under $1 a scene by API", "runs on my own computer") are the rules of the "Which model should I choose?" block on the start page (`web/src/picks.ts`); only the order differs: there the judges, here your votes. The card uses the same two rules.
 - **Prices.** A film is called cheaper than another only when both have an API bill. Electricity leaves out the computer, so it is never compared with a bill.
 
 Votes from "versions" rounds do not enter the profile, because both films belong to one model.
@@ -83,13 +88,15 @@ The shared picture shows a still of the visitor's first model. Of all its scenes
 
 ## 6. What is stored
 
-**On the device** (`rb_feed` in local storage): the visitor's own votes (scene, films, models, answer and time), the days played and the number of rounds. If storage is blocked or full, everything works for the visit and the page says that it will not be remembered. "Forget everything" deletes it together with the random voter ID, so that later votes cannot be connected to earlier ones.
+**On the device** (`rb_feed` in local storage): the visitor's own votes (scene, films, models, answer and time), the days played and the number of rounds. If storage is blocked or full, everything works for the visit, on all pages, and the page says that it will not be remembered. "Forget everything" deletes it together with the random voter ID, so that later votes cannot be connected to earlier ones. It does so in other open tabs, too, and an answer that is still on its way is thrown away.
 
 **On the server**, in today's `votes.jsonl`. All new fields are optional and older lines are read as before:
 
 | Field | Content |
 | --- | --- |
 | `round` | `free:<random>`, `daily:2026-12-22`, `close:<random>` or `versions:<random>` |
+| `pair` | The random number of the ticket, so that a pair is judged once |
+| `key` | The random key that the browser sent with the vote, so that the same vote sent again gets the same answer |
 | `layout` | `stacked` or `side` |
 | `watch_ms` | How long both films had played when the answer was given |
 
@@ -100,7 +107,7 @@ The shared picture shows a still of the visitor's first model. Of all its scenes
 ## 7. Failures
 
 - A vote that does not get through is sent again by itself, up to three times, then the page offers a button. The next pair stays available.
-- A pair that the server no longer knows (after two hours or a restart) is replaced by a new round.
+- A pair that the server no longer accepts (after two hours or a restart) is replaced by a new round, without a question.
 - With data saver or reduced motion, films wait for a touch on "Play" and the next pair is not loaded ahead (data saver), and nothing moves (reduced motion).
 
 ## 8. Is it any good? Measuring without tracking
@@ -112,6 +119,6 @@ Everything comes from `votes.jsonl`, with no cookie and no extra request: the sh
 1. The menu has "Vote" and "Your model" in place of "Compare" and "Rate". The old pages stay and are linked from the feed.
 2. A vote counts after two seconds of film.
 3. There is no undo once the names are shown.
-4. At most 20 daily votes on one pair count in the side-by-side rating.
+4. Votes from the daily round never count in the side-by-side rating.
 5. What others chose is split into numbers only from ten other people on.
 6. All versions of a model count as one model in the profile. The day changes at midnight UTC.

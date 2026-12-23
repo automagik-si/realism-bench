@@ -15,19 +15,23 @@ export interface CardFacts {
 const W = 1080;
 const H = 1350;
 
-/** A picture made on a test server shows the public address. */
-export function siteAddress(host: string): string {
-  return /^(localhost|127\.|\[::1\])/.test(host) ? "realism.automagik.si" : host;
+const PUBLIC = "realism.automagik.si";
+
+/** The address for others to open. A test server or a private network has the public one, because its own means nothing to them. */
+export function siteAddress(host = window.location.host): string {
+  const name = host.replace(/:\d+$/, "").toLowerCase();
+  const inside = !name.includes(".") || /^[\d.]+$/.test(name) || /\.(local|localhost|internal|intranet|lan|home|corp|test|ts\.net|home\.arpa)$/.test(name);
+  return inside ? PUBLIC : host;
 }
 
 /** The link opens the voting page. What stands behind the # never reaches a server. */
-export function cardLink(ids: string[], origin = window.location.origin): string {
-  return `${origin}/vote#top=${ids.slice(0, 3).map(encodeURIComponent).join(",")}`;
+export function cardLink(ids: string[]): string {
+  return `https://${siteAddress()}/vote#top=${ids.slice(0, 3).map(encodeURIComponent).join(",")}`;
 }
 
 /** The models of a shared link. Only models of this site count, so nobody can write a text of their own into it. */
 export function readCard(hash: string, known: string[]): string[] {
-  const list = /^#top=([^&]*)$/.exec(hash)?.[1] ?? "";
+  const list = /[#&]top=([^&]*)/.exec(hash)?.[1] ?? "";
   const ids = list.split(",").map((x) => {
     try {
       return decodeURIComponent(x);
@@ -88,7 +92,8 @@ export async function drawCard(f: CardFacts): Promise<Blob | null> {
   canvas.height = H;
   const c = canvas.getContext("2d");
   if (!c) return null;
-  const [img] = await Promise.all([f.picture ? picture(f.picture) : null, document.fonts?.load("500 80px Fredoka"), document.fonts?.load("400 40px 'DM Sans'")]);
+  // Without its fonts the picture uses those of the system.
+  const [img] = await Promise.all([f.picture ? picture(f.picture) : null, ...["500 80px Fredoka", "400 40px 'DM Sans'"].map((font) => document.fonts?.load(font).catch(() => null))]);
   c.fillStyle = "#100f12";
   c.fillRect(0, 0, W, H);
   if (img) {
@@ -127,7 +132,7 @@ export async function drawCard(f: CardFacts): Promise<Blob | null> {
   c.font = "400 36px 'DM Sans', sans-serif";
   c.fillStyle = "#b3aba3";
   c.textAlign = "right";
-  c.fillText(`${siteAddress(window.location.host)}/vote`, W - 72, H - 76);
+  c.fillText(`${siteAddress()}/vote`, W - 72, H - 76);
   // A picture from another address can make the canvas unreadable.
   try {
     return await new Promise((done) => canvas.toBlob(done, "image/png"));

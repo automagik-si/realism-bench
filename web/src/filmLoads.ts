@@ -21,15 +21,18 @@ interface Entry extends FilmLoad {
 const loads = new Map<string, Entry>();
 
 const hidden = () => typeof document !== "undefined" && document.hidden;
-/** Resolves once the page is in front of the visitor. */
-function inFront(): Promise<void> {
+/** Resolves once the page is in front of the visitor, or once nobody wants the film any more. */
+function inFront(stop: AbortSignal): Promise<void> {
   return new Promise((done) => {
-    if (!hidden()) return done();
-    document.addEventListener("visibilitychange", function look() {
-      if (hidden()) return;
+    function look() {
+      if (hidden() && !stop.aborted) return;
       document.removeEventListener("visibilitychange", look);
+      stop.removeEventListener("abort", look);
       done();
-    });
+    }
+    if (!hidden() || stop.aborted) return done();
+    document.addEventListener("visibilitychange", look);
+    stop.addEventListener("abort", look);
   });
 }
 
@@ -86,7 +89,7 @@ export function loadFilm(url: string, urgent = true): FilmLoad {
         clearInterval(timer);
         if (typeof document !== "undefined") document.removeEventListener("visibilitychange", noticed);
       }
-      await inFront();
+      await inFront(stop.signal);
       if (ended) throw new Error("dropped");
     }
   })();

@@ -1,12 +1,14 @@
 package server
 
 import (
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"maps"
 	"math"
 	mrand "math/rand/v2"
 	"net/http"
-	"path"
+	"net/url"
 	"regexp"
 	"slices"
 	"sort"
@@ -14,7 +16,6 @@ import (
 	"time"
 
 	"github.com/automagik-si/realism-bench/v2/internal/runstore"
-	"github.com/automagik-si/realism-bench/v2/internal/tasks"
 )
 
 // Rounds of blind pairs for the voting feed (/api/v1/arena/round). docs/rfc-vote-feed.md explains
@@ -26,39 +27,18 @@ const (
 	dailyModelMax = 4
 	// closeJudgePoints is how far apart the AI judges may score two "nearly equal" films.
 	closeJudgePoints = 5
-	// dailyVotesPerPair is how many daily votes on one pair the side-by-side rating counts. The
-	// daily round sends everybody to the same films, and they must not decide a rating alone.
-	dailyVotesPerPair = 20
-	// othersShown is how many other people must have judged a pair before their choice is shown.
-	othersShown = 10
-	// maxOpenPairs bounds the memory that open pairs can take.
-	maxOpenPairs = 20_000
-
-	dailyPrefix = "daily:"
 )
 
-var roundKinds = map[string]bool{"free": true, "daily": true, "close": true, "versions": true}
-
-// roundNow is replaced by tests.
-var roundNow = time.Now
-
-// feedFilm is one film of one setup: the setup's pinned attempt at a scene.
-type feedFilm struct {
-	run    runstore.RunBundle
-	setup  string
-	base   string
-	judged bool
-	judge  float64
-	// parts holds the stored segments of the film by name. The whole film is under "full".
-	parts map[string]string
-}
+// roundKinds are the kinds of rounds. Tickets hold the index.
+var roundKinds = []string{"free", "daily", "close", "versions"}
 
 type feedPair struct {
 	task, seg    string
 	a, b         *feedFilm
-	vidA, vidB   string
-	seen, voted  int     // films of the pair this voter has seen; votes of all people on the pair
-	worth, order float64 // what the pair would teach about this voter; a random tie-break
+	films        [2]string // see twoFilms
+	matchup      string    // see feedData.matchup
+	seen, voted  int       // films of the pair this voter has seen; rated votes of all people on the pair
+	worth, order float64   // what the pair would teach about this voter; a random tie-break
 }
 
 // handleArenaRound hands out up to ten blind pairs at once. Like a single pair, it never names a
@@ -78,7 +58,7 @@ func (s *Server) handleArenaRound(w http.ResponseWriter, r *http.Request) {
 	if kind == "" {
 		kind = "free"
 	}
-	if !roundKinds[kind] {
+	if !slices.Contains(roundKinds, kind) {
 		writeErr(w, http.StatusBadRequest, "kind must be free, daily, close or versions")
 		return
 	}
@@ -89,153 +69,78 @@ func (s *Server) handleArenaRound(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid task")
 		return
 	}
+	// Who is signed in is known by the sign-in, also when the films are fetched.
+	filmQuery := ""
 	if vid.verified {
 		voter = vid.voter
+	} else if voter != "" {
+		filmQuery = "?voter=" + url.QueryEscape(voter)
 	}
 
-	runs, err := s.opts.Store.List("")
+	d, err := s.feedData()
 	if err != nil {
 		code, msg := publicLoadError(r, err)
 		writeErr(w, code, msg)
 		return
 	}
-	votes, err := s.opts.Store.ListVotes("")
-	if err != nil {
+	if err := s.votes.update(); err != nil {
 		writeStoreErr(w, r, "could not read the votes", err)
 		return
 	}
-	mine := func(v runstore.VoteRecord) bool {
-		return voter != "" && v.Voter == voter && runstore.IsVerifiedVoterTier(v.VoterTier) == vid.verified
+	var own []runstore.VoteRecord
+	if voter != "" {
+		own = s.votes.of(ballotOwner(vid.verified, voter))
+	}
+	judged := make(map[string]bool, len(own))
+	for _, v := range own {
+		judged[d.matchup(v, nil)] = true
 	}
 
-	films := s.feedFilms(runs)
+	made := ticket{Voter: ticketVoter(voterMark(vid, voter)), Made: roundNow().UnixMilli(), Kind: uint8(slices.Index(roundKinds, kind))}
+	_, _ = rand.Read(made.Round[:])
 	out := map[string]any{"kind": kind}
-	round := kind + ":" + randomHex(6)
 	var picked []feedPair
 	done := 0
 	if kind == "daily" {
-		day := roundNow().UTC().Format(time.DateOnly)
-		round = dailyPrefix + day
-		out["day"] = day
-		judged := map[[2]string]bool{}
-		for _, v := range votes {
-			if v.Round == round && mine(v) {
-				judged[filmsOf(v)] = true
-			}
-		}
-		for _, p := range dailyPairs(films, day) {
-			if judged[p.films()] {
+		now := roundNow().UTC()
+		out["day"] = now.Format(time.DateOnly)
+		made.Day = int32(now.Unix() / 86400)
+		for _, p := range d.dailyPairs(now.Format(time.DateOnly)) {
+			if judged[p.matchup] {
 				done++
 			} else {
 				picked = append(picked, p)
 			}
 		}
-		// Everybody gets the same pairs, but not in the same order: the last ones are judged by
-		// tired eyes.
-		mrand.Shuffle(len(picked), func(i, j int) { picked[i], picked[j] = picked[j], picked[i] })
 	} else {
-		var own []runstore.VoteRecord
-		for _, v := range votes {
-			if mine(v) {
-				own = append(own, v)
-			}
-		}
-		picked = freePairs(films, kind, task, votes, own, runBases(runs))
+		picked = s.freePairs(d, kind, task, own, judged)
 	}
+	// The order must not say why a pair was chosen, and the last ones are judged by tired eyes.
+	mrand.Shuffle(len(picked), func(i, j int) { picked[i], picked[j] = picked[j], picked[i] })
 
-	open := make([]*blindPair, len(picked))
 	pairs := make([]map[string]any, len(picked))
 	for i, p := range picked {
-		sideA := arenaSide{ClipID: p.a.run.Meta.ID, VideoRel: p.vidA, Run: &p.a.run}
-		sideB := arenaSide{ClipID: p.b.run.Meta.ID, VideoRel: p.vidB, Run: &p.b.run}
+		a, b := p.a, p.b
 		if mrand.IntN(2) == 1 {
-			sideA, sideB = sideB, sideA
+			a, b = b, a
 		}
-		id, light := randomHex(12), s.lightTogether(sideA, sideB)
-		open[i] = &blindPair{
-			ID: id, Light: light, SuiteVersion: tasks.SuiteVersionV2, Task: p.task, Segment: p.seg,
-			SideA: sideA, SideB: sideB, CreatedAt: time.Now(), Round: round,
-		}
+		t := made
+		t.RunA, t.RunB, t.Segment = tagOf(a.run.Meta.ID), tagOf(b.run.Meta.ID), tagOf(p.seg)
+		// Both or none: see lightTogether.
+		t.Light = a.parts[p.seg].light > 0 && a.parts[p.seg].light == b.parts[p.seg].light
+		id := s.tickets.write(t)
 		pairs[i] = map[string]any{
 			"pair_id": id,
 			"task":    p.task,
-			"light":   light,
-			"side_a":  map[string]string{"video_url": "/api/v1/arena/video/" + id + "/a"},
-			"side_b":  map[string]string{"video_url": "/api/v1/arena/video/" + id + "/b"},
+			"light":   t.Light,
+			"side_a":  map[string]string{"video_url": "/api/v1/arena/video/" + id + "/a" + filmQuery},
+			"side_b":  map[string]string{"video_url": "/api/v1/arena/video/" + id + "/b" + filmQuery},
 		}
 	}
-	s.openPairs(open)
 	out["done"] = done
 	out["pairs"] = pairs
 	writeJSON(w, http.StatusOK, out)
 }
-
-// openPairs remembers pairs until they are two hours old. If there are too many, the oldest go.
-func (s *Server) openPairs(pairs []*blindPair) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	cutoff := time.Now().Add(-2 * time.Hour)
-	for id, p := range s.pairs {
-		if p.CreatedAt.Before(cutoff) {
-			delete(s.pairs, id)
-		}
-	}
-	for _, p := range pairs {
-		s.pairs[p.ID] = p
-	}
-	if over := len(s.pairs) - maxOpenPairs; over > 0 {
-		all := make([]*blindPair, 0, len(s.pairs))
-		for _, p := range s.pairs {
-			all = append(all, p)
-		}
-		sort.Slice(all, func(i, j int) bool { return all[i].CreatedAt.Before(all[j].CreatedAt) })
-		for _, p := range all[:over] {
-			delete(s.pairs, p.ID)
-		}
-	}
-}
-
-// feedFilms lists the films of Suite 2.0 that can be shown, by scene. As in the arena, the first
-// attempt of a setup is pinned before anything is left out, so a hidden failure never lets a
-// later attempt take its place.
-func (s *Server) feedFilms(runs []runstore.RunBundle) map[string][]*feedFilm {
-	type slot struct{ task, setup string }
-	key := setupKeyOf(defaultScoringVersion)
-	pinned := map[slot]*runstore.RunBundle{}
-	for i := range runs {
-		b := &runs[i]
-		if effectiveSuiteVersion(b.Meta.SuiteVersion) != tasks.SuiteVersionV2 {
-			continue
-		}
-		at := slot{b.Meta.Task, key(b.Meta)}
-		if isEarlierPinnedAttemptV22(pinned[at], *b) {
-			pinned[at] = b
-		}
-	}
-	bases := runBases(runs)
-	out := map[string][]*feedFilm{}
-	for at, b := range pinned {
-		if !s.isRunVisible(*b) || b.Eval == nil || b.Eval.VideoFile == "" || !s.hasValidRunVideo(*b, b.Eval.VideoFile) {
-			continue
-		}
-		f := &feedFilm{run: *b, setup: at.setup, base: bases[b.Meta.ID], parts: map[string]string{"full": b.Eval.VideoFile}}
-		for _, rel := range b.Eval.SegmentVideos {
-			if s.hasValidRunVideo(*b, rel) {
-				f.parts[strings.TrimSuffix(path.Base(rel), path.Ext(rel))] = rel
-			}
-		}
-		if v := judgeVerdictFor(defaultScoringVersion, b); v.valid {
-			f.judged, f.judge = true, v.score
-		}
-		out[at.task] = append(out[at.task], f)
-	}
-	for _, films := range out {
-		sort.Slice(films, func(i, j int) bool { return films[i].run.Meta.ID < films[j].run.Meta.ID })
-	}
-	return out
-}
-
-func (p feedPair) films() [2]string { return twoFilms(p.a.run.Meta.ID, p.b.run.Meta.ID, p.seg) }
 
 func filmsOf(v runstore.VoteRecord) [2]string { return twoFilms(v.RunA, v.RunB, v.Segment) }
 
@@ -251,7 +156,7 @@ func twoFilms(a, b, seg string) [2]string {
 func sharedParts(a, b *feedFilm) []string {
 	var out []string
 	for seg := range a.parts {
-		if seg != "full" && b.parts[seg] != "" {
+		if seg != "full" && b.parts[seg].rel != "" {
 			out = append(out, seg)
 		}
 	}
@@ -274,68 +179,68 @@ func pairsOf(task, kind string, films []*feedFilm) []feedPair {
 				continue
 			}
 			for _, seg := range sharedParts(a, b) {
-				out = append(out, feedPair{task: task, seg: seg, a: a, b: b, vidA: a.parts[seg], vidB: b.parts[seg]})
+				out = append(out, feedPair{
+					task: task, seg: seg, a: a, b: b, films: twoFilms(a.run.Meta.ID, b.run.Meta.ID, seg),
+					matchup: canonicalPairKey(task, seg, a.run.Meta.SystemKey(), b.run.Meta.SystemKey()),
+				})
 			}
 		}
 	}
 	return out
 }
 
-// dailyPairs returns the ten pairs of a day. Only the day and the published films decide, so
+// drawDaily returns the ten pairs of a day. Only the day and the published films decide, so
 // everybody gets the same. The two models are drawn before their films: drawing films would let
 // the model with the most setups play all day.
-func dailyPairs(films map[string][]*feedFilm, day string) []feedPair {
+func drawDaily(all map[string][]feedPair, day string) []feedPair {
 	draw := func(parts ...string) string {
 		sum := sha256.Sum256([]byte(day + "\x00" + strings.Join(parts, "\x00")))
 		return hex.EncodeToString(sum[:])
 	}
-	scenes := make([][]feedPair, 0, len(films))
-	for task := range films {
-		ps := pairsOf(task, "daily", films[task])
-		rank := make(map[*feedFilm]string, len(films[task]))
-		for _, f := range films[task] {
-			rank[f] = draw(task, f.run.Meta.ID)
-		}
-		models := func(p feedPair) string {
-			a, b := p.a.base, p.b.base
-			if a > b {
-				a, b = b, a
-			}
-			return draw(task, a, b)
-		}
-		sort.Slice(ps, func(i, j int) bool {
-			if mi, mj := models(ps[i]), models(ps[j]); mi != mj {
-				return mi < mj
-			}
-			ri, rj := draw(rank[ps[i].a], rank[ps[i].b], ps[i].seg), draw(rank[ps[j].a], rank[ps[j].b], ps[j].seg)
-			return ri < rj
-		})
-		if len(ps) > 0 {
-			scenes = append(scenes, ps)
-		}
+	type lot struct {
+		pair          feedPair
+		models, films string
 	}
-	sort.Slice(scenes, func(i, j int) bool { return draw(scenes[i][0].task) < draw(scenes[j][0].task) })
+	scenes := make([][]lot, 0, len(all))
+	for task, ps := range all {
+		if len(ps) == 0 {
+			continue
+		}
+		lots := make([]lot, len(ps))
+		for i, p := range ps {
+			lots[i] = lot{p, draw(task, min(p.a.base, p.b.base), max(p.a.base, p.b.base)), draw(task, p.a.run.Meta.ID, p.b.run.Meta.ID, p.seg)}
+		}
+		sort.Slice(lots, func(i, j int) bool {
+			if lots[i].models != lots[j].models {
+				return lots[i].models < lots[j].models
+			}
+			return lots[i].films < lots[j].films
+		})
+		scenes = append(scenes, lots)
+	}
+	sort.Slice(scenes, func(i, j int) bool { return draw(scenes[i][0].pair.task) < draw(scenes[j][0].pair.task) })
 
 	var out []feedPair
-	used, models := map[*feedFilm]bool{}, map[string]int{}
+	used, models, matchups := map[*feedFilm]bool{}, map[string]int{}, map[string]bool{}
 	for len(out) < roundSize {
 		before := len(out)
-		for i, ps := range scenes {
+		for i, lots := range scenes {
 			if len(out) == roundSize {
 				break
 			}
-			at := slices.IndexFunc(ps, func(p feedPair) bool {
-				return !used[p.a] && !used[p.b] && models[p.a.base] < dailyModelMax && models[p.b.base] < dailyModelMax
+			at := slices.IndexFunc(lots, func(l lot) bool {
+				p := l.pair
+				return !used[p.a] && !used[p.b] && !matchups[p.matchup] && models[p.a.base] < dailyModelMax && models[p.b.base] < dailyModelMax
 			})
 			if at < 0 {
 				continue
 			}
-			p := ps[at]
-			used[p.a], used[p.b] = true, true
+			p := lots[at].pair
+			used[p.a], used[p.b], matchups[p.matchup] = true, true, true
 			models[p.a.base]++
 			models[p.b.base]++
 			out = append(out, p)
-			scenes[i] = ps[at+1:]
+			scenes[i] = lots[at+1:]
 		}
 		if len(out) == before {
 			break
@@ -345,50 +250,48 @@ func dailyPairs(films map[string][]*feedFilm, day string) []feedPair {
 }
 
 // freePairs picks the pairs of a round for one voter: what teaches most about their taste, then
-// films they have not seen, then the pair with the fewest votes.
-func freePairs(films map[string][]*feedFilm, kind, task string, votes, own []runstore.VoteRecord, bases map[string]string) []feedPair {
-	voted := map[[2]string]int{}
-	for _, v := range votes {
-		voted[filmsOf(v)]++
-	}
-	seenPair, seenFilm := map[[2]string]bool{}, map[string]bool{}
+// films they have not seen, then the pair with the fewest rated votes.
+func (s *Server) freePairs(d *feedData, kind, task string, own []runstore.VoteRecord, judged map[string]bool) []feedPair {
+	seenFilm := map[string]bool{}
 	for _, v := range own {
-		seenPair[filmsOf(v)] = true
 		seenFilm[v.RunA], seenFilm[v.RunB] = true, true
 	}
 	models := map[string]bool{}
 	pool := map[string][]feedPair{}
 	var scenes []string
-	for t, fs := range films {
+	for t, all := range d.pairs(kind) {
 		if task != "" && t != task {
 			continue
 		}
-		for _, p := range pairsOf(t, kind, fs) {
-			if seenPair[p.films()] {
+		left := make([]feedPair, 0, len(all))
+		for _, p := range all {
+			if judged[p.matchup] {
 				continue
 			}
-			p.voted, p.order = voted[p.films()], mrand.Float64()
+			p.order = mrand.Float64()
 			for _, f := range []*feedFilm{p.a, p.b} {
 				if seenFilm[f.run.Meta.ID] {
 					p.seen++
 				}
 				models[f.base] = true
 			}
-			pool[t] = append(pool[t], p)
+			left = append(left, p)
 		}
-		if len(pool[t]) > 0 {
+		if len(left) > 0 {
+			s.votes.countRated(left)
+			pool[t] = left
 			scenes = append(scenes, t)
 		}
 	}
 	taste := newTaste(models)
 	for _, v := range own {
-		taste.add(bases[v.RunA], bases[v.RunB], v.Outcome)
+		taste.add(d.bases[v.RunA], d.bases[v.RunB], v.Outcome)
 	}
 	taste.fit()
 	mrand.Shuffle(len(scenes), func(i, j int) { scenes[i], scenes[j] = scenes[j], scenes[i] })
 
 	var out []feedPair
-	used := map[*feedFilm]bool{}
+	used, matchups := map[*feedFilm]bool{}, map[string]bool{}
 	for len(out) < roundSize {
 		before := len(out)
 		for _, t := range scenes {
@@ -399,7 +302,7 @@ func freePairs(films map[string][]*feedFilm, kind, task string, votes, own []run
 			best := -1
 			for i := range pool[t] {
 				p := &pool[t][i]
-				if used[p.a] || used[p.b] {
+				if used[p.a] || used[p.b] || matchups[p.matchup] {
 					continue
 				}
 				m := [2]string{p.a.base, p.b.base}
@@ -419,7 +322,7 @@ func freePairs(films map[string][]*feedFilm, kind, task string, votes, own []run
 				continue
 			}
 			p := pool[t][best]
-			used[p.a], used[p.b] = true, true
+			used[p.a], used[p.b], matchups[p.matchup] = true, true, true
 			taste.expect(p.a.base, p.b.base)
 			out = append(out, p)
 		}
@@ -446,15 +349,14 @@ func (p feedPair) before(q feedPair) bool {
 }
 
 // runBases maps each run to its base model.
-func runBases(runs []runstore.RunBundle) map[string]string {
+func runBases(runs []*runstore.RunBundle) map[string]string {
 	names := make(map[string]string, len(runs))
-	var all []string
+	all := map[string]bool{}
 	for _, b := range runs {
-		n := plainModelName(b.Meta.PublicModel(), b.Meta.Effort)
-		names[b.Meta.ID] = n
-		all = append(all, n)
+		n := plainModelName(b.Meta.PublicModel())
+		names[b.Meta.ID], all[n] = n, true
 	}
-	bases := baseModels(all)
+	bases := baseModels(slices.Collect(maps.Keys(all)))
 	for id, n := range names {
 		names[id] = bases[n]
 	}
@@ -466,12 +368,9 @@ func runBases(runs []runstore.RunBundle) map[string]string {
 var formatWord = regexp.MustCompile(`^(fp\d+|bf16|int[48]|nvfp4|nf4|awq|gptq|gguf|mlx|ud|q\d+|iq\d+|k|m|s|xl|xxs|xs|dflash\d*|dspark|mtp\d*)$`)
 
 // plainModelName is a model name without its owner, effort and format.
-func plainModelName(model, effort string) string {
+func plainModelName(model string) string {
 	name := strings.ToLower(strings.TrimSpace(model))
 	name = name[strings.LastIndex(name, "/")+1:]
-	if effort != "" {
-		name = strings.TrimSuffix(name, "-"+strings.ToLower(strings.TrimSpace(effort)))
-	}
 	var kept []string
 	for i, word := range strings.FieldsFunc(name, func(r rune) bool { return r == '-' || r == '_' }) {
 		if i > 0 && formatWord.MatchString(word) {
@@ -500,53 +399,6 @@ func baseModels(names []string) map[string]string {
 			}
 		}
 		out[n] = base
-	}
-	return out
-}
-
-// withoutDailyFlood drops the daily votes on a pair after the first dailyVotesPerPair.
-func withoutDailyFlood(votes []runstore.VoteRecord) []runstore.VoteRecord {
-	count := map[[2]string]int{}
-	return slices.DeleteFunc(slices.Clone(votes), func(v runstore.VoteRecord) bool {
-		if !strings.HasPrefix(v.Round, dailyPrefix) {
-			return false
-		}
-		k := filmsOf(v)
-		count[k]++
-		return count[k] > dailyVotesPerPair
-	})
-}
-
-// otherVoters counts what other people answered on the same two films, seen from side A of p. The
-// answers are left out while there are too few people to say anything.
-func otherVoters(votes []runstore.VoteRecord, p *blindPair, voter string) map[string]int {
-	films := twoFilms(p.SideA.ClipID, p.SideB.ClipID, p.Segment)
-	last := map[string]string{}
-	for _, v := range votes {
-		if filmsOf(v) != films || v.Voter == voter {
-			continue
-		}
-		answer := v.Outcome
-		if v.RunA != p.SideA.ClipID {
-			answer = map[string]string{"A": "B", "B": "A"}[answer]
-			if answer == "" {
-				answer = v.Outcome
-			}
-		}
-		last[v.Voter] = answer
-	}
-	out := map[string]int{"people": len(last)}
-	if len(last) >= othersShown {
-		for _, answer := range last {
-			switch answer {
-			case "A":
-				out["a"]++
-			case "B":
-				out["b"]++
-			default:
-				out["same"]++
-			}
-		}
 	}
 	return out
 }

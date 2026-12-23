@@ -7,18 +7,16 @@ import "math"
 // worth asking next; the visitor's own profile is computed in the browser (web/src/taste.ts).
 type taste struct {
 	at    map[string]int
-	games []game
+	games map[[2]int]result
 	mean  []float64
 	cov   [][]float64
 }
 
-type game struct {
-	a, b int
-	won  float64 // 1 when a won, 0.5 for "about the same"
-}
+// result adds up the answers about two models. An "about the same" is half a win for the first.
+type result struct{ won, n float64 }
 
 func newTaste(models map[string]bool) *taste {
-	t := &taste{at: map[string]int{}}
+	t := &taste{at: map[string]int{}, games: map[[2]int]result{}}
 	for m := range models {
 		t.at[m] = len(t.at)
 	}
@@ -36,31 +34,39 @@ func (t *taste) add(a, b, outcome string) {
 	j, okB := t.at[b]
 	won, okO := map[string]float64{"A": 1, "B": 0, "tie": 0.5}[outcome]
 	if okA && okB && okO && i != j {
-		t.games = append(t.games, game{i, j, won})
+		if i > j {
+			i, j, won = j, i, 1-won
+		}
+		r := t.games[[2]int{i, j}]
+		t.games[[2]int{i, j}] = result{r.won + won, r.n + 1}
 	}
 }
 
 func chance(d float64) float64 { return 1 / (1 + math.Exp(-d)) }
 
-// fit finds the most likely strengths with Newton's method. Each step builds the covariance from
-// the prior by one update per game.
+// fit finds the most likely strengths with Newton's method. The work depends on the number of
+// models and not on the number of answers.
 func (t *taste) fit() {
 	n := len(t.mean)
 	for range 25 {
-		for i := range t.cov {
-			clear(t.cov[i])
-			t.cov[i][i] = 1
-		}
-		grad := make([]float64, n)
+		grad, info := make([]float64, n), make([][]float64, n)
 		for i, m := range t.mean {
-			grad[i] = -m
+			grad[i], info[i] = -m, make([]float64, n)
+			info[i][i] = 1 // the prior
 		}
-		for _, g := range t.games {
-			p := chance(t.mean[g.a] - t.mean[g.b])
-			grad[g.a] += g.won - p
-			grad[g.b] -= g.won - p
-			t.learn(g.a, g.b, p*(1-p))
+		for g, r := range t.games {
+			a, b := g[0], g[1]
+			p := chance(t.mean[a] - t.mean[b])
+			grad[a] += r.won - r.n*p
+			grad[b] -= r.won - r.n*p
+			v := r.n * p * (1 - p)
+			info[a][a] += v
+			info[b][b] += v
+			info[a][b] -= v
+			info[b][a] -= v
 		}
+		invert(info)
+		t.cov = info
 		largest := 0.0
 		for i := range t.mean {
 			step := 0.0
@@ -72,6 +78,27 @@ func (t *taste) fit() {
 		}
 		if largest < 1e-6 {
 			return
+		}
+	}
+}
+
+// invert replaces a symmetric positive definite matrix by its inverse.
+func invert(m [][]float64) {
+	for k := range m {
+		pivot := m[k][k]
+		m[k][k] = 1
+		for j := range m {
+			m[k][j] /= pivot
+		}
+		for i := range m {
+			if i == k {
+				continue
+			}
+			f := m[i][k]
+			m[i][k] = 0
+			for j := range m {
+				m[i][j] -= f * m[k][j]
+			}
 		}
 	}
 }

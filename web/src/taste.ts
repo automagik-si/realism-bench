@@ -10,8 +10,18 @@ export interface Game {
 
 /** Fewer answers than this never name a favourite. */
 export const ENOUGH = 10;
-/** So sure must it be before the site says that somebody prefers something. */
-export const SURE = 0.9;
+/**
+ * So sure must it be that a model is the visitor's first, before the site calls it the favourite. The
+ * page looks after every vote, so chance gets many tries, and the fewer models there are the easier
+ * one of them leads. The server also asks most about the leading models, which gives chance more
+ * tries. With these numbers fewer than 1 in 20 visitors who answer by coin toss are ever told of a
+ * favourite within 100 votes. tests/feed.test.mjs counts them for 2 to 12 models.
+ */
+export const needed = (models: number) => 1 - Math.min(0.035, 0.0025 * (models - 1) ** 2);
+/** The same for one sentence about any two models: there are many pairs, and one of them leads by chance. */
+const SURE_OF_A_PAIR = 0.9997;
+/** The models in the running hold the visitor's first with this certainty. */
+const GROUP = 0.9;
 /** AI judges disagree with a visitor only about films that they scored this far apart. */
 export const JUDGES_APART = 5;
 
@@ -188,9 +198,9 @@ export interface Place {
 export interface Profile {
   /** The models that the visitor has met, the liked ones first. */
   places: Place[];
-  /** The models that can still be the visitor's first: see IN_THE_RUNNING. */
+  /** The models that can still be the visitor's first, the likeliest first: see IN_THE_RUNNING. */
   running: string[];
-  /** The last one in the running, after enough votes. */
+  /** The first place, once it is certain enough. Then it is the only one in the running. */
   favourite: Place | null;
   focus: number;
   games: number;
@@ -208,19 +218,21 @@ export function profile(models: string[], games: Game[], start: Record<string, n
   const taste = fit(models, games, start);
   const firsts = chancesToBeFirst(taste, models.map((_, i) => i));
   const all = models.map((model, i) => ({ model, met: taste.met[i], first: firsts[i], mean: taste.mean[i] }));
-  const running: string[] = [];
-  let sure = 0;
-  for (const m of [...all].sort((x, y) => y.first - x.first || (x.model < y.model ? -1 : 1))) {
-    if (sure >= SURE && m.first < IN_THE_RUNNING / models.length) break;
-    sure += m.first;
-    running.push(m.model);
-  }
+  // One order for everything: the most likely strengths. A model without votes has 0, the average.
   const places = all
     .filter((m) => m.met > 0)
     .sort((x, y) => y.mean - x.mean || y.met - x.met || (x.model < y.model ? -1 : 1))
     .map(({ mean: _, ...place }) => place);
-  const only = taste.games >= ENOUGH && models.length > 1 && running.length === 1 ? running[0] : "";
-  return { places, running, favourite: places.find((p) => p.model === only) ?? null, focus: focus(taste), games: taste.games, taste };
+  const favourite = taste.games >= ENOUGH && models.length > 1 && places[0]?.first >= needed(models.length) ? places[0] : null;
+  const running: string[] = [];
+  let sure = 0;
+  for (const m of [...all].sort((x, y) => y.first - x.first || (x.model < y.model ? -1 : 1))) {
+    // Without a favourite there are at least two.
+    if (running.length > 1 && sure >= GROUP && m.first < IN_THE_RUNNING / models.length) break;
+    sure += m.first;
+    running.push(m.model);
+  }
+  return { places, running: favourite ? [favourite.model] : running, favourite, focus: focus(taste), games: taste.games, taste };
 }
 
 /** The clearest pair where the visitor and the AI judges say the opposite. */
@@ -231,7 +243,7 @@ export function againstJudges(t: Taste, judges: Record<string, number>): { liked
     t.models.forEach((b, j) => {
       if (!t.met[i] || !t.met[j] || !(judges[b] - judges[a] >= JUDGES_APART)) return;
       const sure = prefers(t, i, j);
-      if (sure >= SURE && sure > (found?.sure ?? 0)) found = { liked: a, judged: b, sure };
+      if (sure >= SURE_OF_A_PAIR && sure > (found?.sure ?? 0)) found = { liked: a, judged: b, sure };
     }),
   );
   return found;

@@ -1,5 +1,5 @@
 // What the voting feed remembers. It stays on this device; "Forget everything" deletes it.
-import { newVoterID } from "./voter.ts";
+import { getVoterID, newVoterID, rereadVoterID, VOTER_STORAGE_KEY } from "./voter.ts";
 
 export type Outcome = "A" | "B" | "tie";
 export type Kind = "free" | "daily" | "close" | "versions";
@@ -39,8 +39,26 @@ const isVote = (v: unknown): v is Vote => {
   return Boolean(x) && ["a", "b", "ma", "mb", "scene", "kind"].every((k) => typeof x[k as keyof Vote] === "string") && ["A", "B", "tie"].includes(x.o) && Number.isFinite(x.t);
 };
 
-/** Reads what an earlier visit stored. Anything that cannot be read counts as nothing. */
+// The memory of this visit. Without storage the other pages find the votes here.
+let visit: Memory | null = null;
+let stored = true;
+
+/** What this visit knows, or an earlier one has stored. Anything that cannot be read counts as nothing. */
 export function remember(): Memory {
+  return (visit ??= read());
+}
+
+/** False when the browser has refused to store: storage is blocked or full. */
+export const isKept = () => stored;
+
+function read(): Memory {
+  try {
+    window.localStorage.setItem(`${KEY}_try`, "");
+    window.localStorage.removeItem(`${KEY}_try`);
+    stored = true;
+  } catch {
+    stored = false;
+  }
   try {
     const m = JSON.parse(window.localStorage.getItem(KEY) ?? "{}") as Partial<Memory>;
     return {
@@ -54,25 +72,45 @@ export function remember(): Memory {
   }
 }
 
-/** Stores it. False when the browser refuses: storage is blocked or full. */
-export function keep(m: Memory): boolean {
+export function keep(m: Memory): void {
+  visit = m;
   try {
     window.localStorage.setItem(KEY, JSON.stringify(m));
-    return true;
+    stored = true;
   } catch {
-    return false;
+    stored = false;
   }
+}
+
+/** Another tab has voted or has forgotten everything, so the storage knows better than this tab. */
+export function reread(): Memory {
+  visit = null;
+  rereadVoterID();
+  return remember();
+}
+
+/** Tells when another tab has voted, or has forgotten everything and with it the voter ID. */
+export function onOtherTab(tell: (m: Memory, forgotten: boolean) => void): () => void {
+  const look = (e: StorageEvent) => {
+    if (e.key !== null && e.key !== KEY && e.key !== VOTER_STORAGE_KEY) return;
+    const was = getVoterID();
+    const m = reread();
+    tell(m, getVoterID() !== was);
+  };
+  window.addEventListener("storage", look);
+  return () => window.removeEventListener("storage", look);
 }
 
 /** Deletes everything, also the random voter ID, so that later votes cannot be joined to earlier ones. */
 export function forget(): Memory {
+  visit = EMPTY;
   try {
     window.localStorage.removeItem(KEY);
   } catch {
     // Then nothing was stored.
   }
   newVoterID();
-  return EMPTY;
+  return visit;
 }
 
 export function withVote(m: Memory, v: Vote): Memory {

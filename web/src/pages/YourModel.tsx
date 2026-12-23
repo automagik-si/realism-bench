@@ -9,7 +9,7 @@ import { LOW_PRICE_USD, underLowPrice } from "../picks.ts";
 import { effortText, modelName } from "../plain.ts";
 import { useWrongChipRuns } from "../power.ts";
 import { sceneName } from "../scenes.ts";
-import { chancesToBeFirst, ENOUGH, judgesStart, profile, SURE, type Game, type Profile } from "../taste.ts";
+import { chancesToBeFirst, ENOUGH, judgesStart, needed, profile, type Game, type Profile } from "../taste.ts";
 import type { LeaderboardRow } from "../types";
 import { costText, rowCost, rowTime, timeText } from "../values.ts";
 
@@ -40,6 +40,8 @@ export interface Choice {
   /** The setup of this model that the site scored best among those that fit. */
   row: LeaderboardRow;
   first: number;
+  /** The visitor's votes on this model. */
+  met: number;
 }
 
 /** The profile behind the page: the AI judges until the first vote, then the visitor's own votes, as on the card. */
@@ -47,7 +49,11 @@ export function yours(models: Models, games: Game[]): Profile {
   return profile(models.ids, games, games.length ? {} : judgesStart(models.judges));
 }
 
-/** The models that fit, in the order of the card, and how likely each is the first of them. Models that the visitor has not met come last. */
+/**
+ * The models that fit, and how likely each is the first of them. The order is that of the card: the
+ * most likely strengths. A model without votes counts as average there, so it stands behind the ones
+ * the visitor liked and before the ones they did not. Among equals the AI judges decide.
+ */
 export function choices(p: Profile, models: Models, w: Wishes, wrong: ReadonlySet<string>): Choice[] {
   const fit = models.ids.flatMap((id, i) => {
     const row = models.rows(id).find((r) => fits(r, w, wrong));
@@ -55,19 +61,29 @@ export function choices(p: Profile, models: Models, w: Wishes, wrong: ReadonlySe
   });
   const firsts = chancesToBeFirst(p.taste, fit.map((f) => f.i));
   const place = new Map(p.places.map((m, k) => [m.model, k]));
-  const at = (id: string) => place.get(id) ?? place.size;
-  return fit.map(({ id, row, i }, k) => ({ id, row, first: firsts[k], mean: p.taste.mean[i] })).sort((a, b) => at(a.id) - at(b.id) || b.mean - a.mean).map(({ mean: _, ...c }) => c);
+  const mean = (id: string) => p.taste.mean[p.taste.models.indexOf(id)];
+  return fit
+    .map(({ id, row, i }, k) => ({ id, row, first: firsts[k], met: p.taste.met[i] }))
+    .sort((a, b) =>
+      a.met && b.met ? place.get(a.id)! - place.get(b.id)! : mean(b.id) - mean(a.id) || b.met - a.met || (models.judges[b.id] ?? -1) - (models.judges[a.id] ?? -1),
+    );
 }
 
-export function howSure(own: number, list: Choice[], name: (id: string) => string): { word: string; text: string } {
+/** What the votes say about the first of these models. Only votes on models of the list count. */
+export function howSure(games: Game[], list: Choice[], name: (id: string) => string): { word: string; text: string } {
   const [a, b] = list;
-  if (!own) return { word: "Not your votes yet", text: "This is the order of the AI judges. Ten pairs, about two minutes, make it yours." };
-  const votes = `${own} ${own === 1 ? "vote" : "votes"}`;
-  if (own < ENOUGH) return { word: "Leading for you so far", text: `Only ${votes} so far, so this can still change.` };
+  if (!games.length) return { word: "Not your votes yet", text: "This is the order of the AI judges. Ten pairs, about two minutes, make it yours." };
   if (!b) return { word: "The only one", text: "No other model does what you need." };
-  if (a.first >= SURE) return { word: "Quite sure", text: `By your ${votes}, a ${Math.round(a.first * 100)}% chance that this is your first.` };
-  if (a.first >= 0.6) return { word: "Likely", text: `A ${Math.round(a.first * 100)}% chance, from your ${votes}. ${name(b.id)} is next.` };
-  return { word: "Open", text: `${name(a.id)} and ${name(b.id)} are close for you. One more round would help.` };
+  const shown = new Set(list.map((c) => c.id));
+  const own = games.filter((g) => shown.has(g.a) || shown.has(g.b)).length;
+  const votes = `${own} ${own === 1 ? "vote" : "votes"} on these models`;
+  if (!own) return { word: "Not judged by you yet", text: "You have not seen these models in a blind pair. This is the order of the AI judges." };
+  if (!a.met) return { word: "Not judged by you yet", text: `You have not seen ${name(a.id)} in a blind pair. It stands first because the others that fit and that you have seen did not win you over.` };
+  if (own < ENOUGH) return { word: "Leading for you so far", text: `Only ${votes} so far, so this can still change.` };
+  if (a.first >= needed(list.length)) return { word: "Quite sure", text: `By your ${votes}, a ${Math.min(99, Math.round(a.first * 100))}% chance that this is your first among them.` };
+  if (!b.met) return { word: "Too early", text: `It leads after your ${votes}, but you have not seen ${name(b.id)} in a blind pair yet.` };
+  if (a.first >= 0.6) return { word: "Likely", text: `A ${Math.round(a.first * 100)}% chance that this is your first among them, from your ${votes}. ${name(b.id)} is next.` };
+  return { word: "Too early", text: `${name(a.id)} and ${name(b.id)} are close for you. One more round would help.` };
 }
 
 function facts(row: LeaderboardRow, wrong: ReadonlySet<string>): string {
@@ -93,7 +109,7 @@ export function YourModel() {
   }
 
   const [best, ...rest] = list;
-  const sure = best && howSure(games.length, list, models.name);
+  const sure = best && howSure(games, list, models.name);
   return (
     <div className="page yours">
       <header>

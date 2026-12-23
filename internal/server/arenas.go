@@ -104,6 +104,7 @@ func (s *Server) visualRealismSummary() (arenaSummary, error) {
 	if err != nil {
 		return arenaSummary{}, err
 	}
+	votes = ratedVotes(votes)
 	tasks, systems := map[string]bool{}, map[string]bool{}
 	for _, b := range runs {
 		tasks[b.Meta.Task] = true

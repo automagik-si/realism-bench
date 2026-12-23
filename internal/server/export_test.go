@@ -68,7 +68,7 @@ func RoundsAt(t *testing.T, at time.Time) {
 func BaseModelsOf(models []string) map[string]string {
 	plain := make([]string, len(models))
 	for i, m := range models {
-		plain[i] = plainModelName(m, "")
+		plain[i] = plainModelName(m)
 	}
 	bases, out := baseModels(plain), map[string]string{}
 	for i, m := range models {

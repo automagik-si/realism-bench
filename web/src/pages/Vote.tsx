@@ -6,7 +6,7 @@ import { Eye } from "../components/Eye";
 import { MoreRounds, RoundCard, sureText } from "../components/RoundCard";
 import { startFeed, type Answer, type Feed, type FeedState } from "../feed.ts";
 import { dropFilm, loadFilm, preloadFilms } from "../filmLoads.ts";
-import { dayOf, forget, keep, remember, streak, withRound, withVote, type Kind, type Memory, type Outcome } from "../memory.ts";
+import { dayOf, forget, isKept, keep, onOtherTab, remember, streak, withRound, withVote, type Kind, type Memory, type Outcome } from "../memory.ts";
 import { apiPrice, difference, gamesOf, modelsOf, ratioText, type Film, type Models } from "../models.ts";
 import { Link } from "../nav";
 import { modelName } from "../plain.ts";
@@ -28,7 +28,8 @@ const DOUBLE_TAP_MS = 350;
 const HOLD_MS = 300;
 const ALL = { ...NO_FILTERS, allSetups: true, unfinished: true };
 
-const calm = () => window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+const REDUCED = "(prefers-reduced-motion: reduce)";
+const calm = () => window.matchMedia(REDUCED).matches;
 const saver = () => Boolean((navigator as { connection?: { saveData?: boolean } }).connection?.saveData);
 const buzz = (pattern: number | number[]) => {
   if (!calm()) navigator.vibrate?.(pattern);
@@ -38,7 +39,7 @@ const buzz = (pattern: number | number[]) => {
  * A real finger or mouse. Screen readers and switches send taps without a contact area or pressure;
  * for them, as for the keyboard, nothing moves on by itself. In doubt the answer is no.
  */
-export function byHand(e: { pointerType: string; width: number; height: number; pressure: number }): boolean {
+export function isHand(e: { pointerType: string; width: number; height: number; pressure: number }): boolean {
   return e.pointerType === "mouse" ? e.pressure > 0 : (e.pointerType === "touch" || e.pointerType === "pen") && (e.width > 1 || e.height > 1 || e.pressure > 0);
 }
 
@@ -67,7 +68,7 @@ export function Vote() {
   const layout = useRef(side);
   layout.current = side;
   const [memory, setMemory] = useState<Memory>(remember);
-  const [kept, setKept] = useState(true);
+  const [kept, setKept] = useState(isKept); // after remember, which finds out
   const [board, setBoard] = useState<LeaderboardResponse | null>(null);
   const [wantBoard, setWantBoard] = useState(false);
   const [menu, setMenu] = useState(false);
@@ -79,7 +80,8 @@ export function Vote() {
   const change = useCallback((m: Memory) => {
     latest.current = m;
     setMemory(m);
-    setKept(keep(m));
+    keep(m);
+    setKept(isKept());
   }, []);
 
   const feed = useMemo<Feed>(
@@ -111,6 +113,17 @@ export function Vote() {
     play(latest.current.rounds > 0 && latest.current.daily !== new Date().toISOString().slice(0, 10) ? "daily" : "free");
     return feed.stop;
   }, [feed, play]);
+
+  useEffect(
+    () =>
+      onOtherTab((m, forgotten) => {
+        latest.current = m;
+        setMemory(m);
+        // This round belongs to an ID that is gone.
+        if (forgotten) play("free");
+      }),
+    [play],
+  );
 
   const models = useMemo(() => modelsOf(board, memory.votes), [board, memory.votes]);
   const now = useMemo(() => profile(models.ids, gamesOf(memory.votes, models)), [models, memory.votes]);
@@ -221,10 +234,13 @@ function Stage({ state, feed, side, paused, models, now, last, first, onSeen }: 
   const heading = useRef<HTMLHeadingElement>(null);
   const forward = useRef<HTMLButtonElement>(null);
   const before = useRef(0);
-  const finger = useRef<{ id: number; x: number; y: number } | null>(null);
+  // A touch belongs to the pair, and to the moment before or after the names, in which it began.
+  const finger = useRef<{ id: number; x: number; y: number; pair: string; named: boolean; hand: boolean } | null>(null);
+  const press = useRef({ pair: "", hand: false }); // the same for the small buttons
   const stage = useRef<HTMLDivElement>(null);
-  // The next pair comes by itself only after an answer by hand.
-  const hand = useRef(false);
+  // The next pair comes by itself only if the last touch that made this answer was one by hand.
+  const byHand = useRef(false);
+  const still = useMedia(REDUCED);
   const [held, setHeld] = useState(false);
   const shownAt = useRef(0);
   const downAt = useRef(0);
@@ -288,32 +304,47 @@ function Stage({ state, feed, side, paused, models, now, last, first, onSeen }: 
       forward.current?.focus({ preventScroll: true });
     }
   }, [named]);
-  const flows = named && hand.current && !calm() && !saver();
+  const flows = named && byHand.current && !still && !saver();
 
+  const leaving = useRef(0);
   const next = useCallback(() => {
-    if (turn) return;
+    if (leaving.current) return;
     setHeld(false);
-    if (calm()) return feed.next();
+    if (calm()) return feed.next(id);
     setTurn("leaving");
-    window.setTimeout(() => {
+    leaving.current = window.setTimeout(() => {
+      leaving.current = 0;
       setTurn("");
-      feed.next();
+      feed.next(id);
     }, LEAVE_MS);
-  }, [feed, turn]);
+  }, [feed, id]);
+  // Nothing that began with one pair may reach the next one, or the next round.
+  useEffect(
+    () => () => {
+      window.clearTimeout(leaving.current);
+      leaving.current = 0;
+      finger.current = null;
+      setTurn("");
+      setDrag(0);
+      setHeld(false);
+    },
+    [id],
+  );
   useEffect(() => {
     // The button that was pressed is gone.
     if (document.activeElement === document.body) heading.current?.focus({ preventScroll: true });
   }, [id]);
 
   const choose = useCallback(
-    (o: Outcome) => {
-      if (phase !== "watch" || turn) return;
+    (o: Outcome, hand: boolean) => {
+      if (phase !== "watch" || leaving.current) return;
       if (o !== pick) buzz(12);
-      feed.pick(o);
+      byHand.current = hand;
+      feed.pick(id, o);
       // Without autoplay the films must play before the answer counts.
       if (show.state === "ready" || show.state === "blocked" || show.state === "paused") show.play();
     },
-    [feed, phase, pick, turn, show.state],
+    [feed, id, phase, pick, show.state],
   );
 
   useEffect(() => {
@@ -324,13 +355,12 @@ function Stage({ state, feed, side, paused, models, now, last, first, onSeen }: 
       const control = at?.closest("a, button, select");
       if (control && (e.key === " " || e.key === "Enter")) return;
       const key = e.key.toLowerCase();
-      if (phase === "watch") hand.current = false;
       if (key === " ") show.toggle();
-      else if (key === "arrowleft" || key === "a") choose("A");
-      else if (key === "arrowright" || key === "b") choose("B");
-      else if (key === "arrowup") choose(side ? "tie" : "A");
-      else if (key === "arrowdown") choose(side ? "tie" : "B");
-      else if (key === "t") choose("tie");
+      else if (key === "arrowleft" || key === "a") choose("A", false);
+      else if (key === "arrowright" || key === "b") choose("B", false);
+      else if (key === "arrowup") choose(side ? "tie" : "A", false);
+      else if (key === "arrowdown") choose(side ? "tie" : "B", false);
+      else if (key === "t") choose("tie", false);
       else if ((key === "enter" || key === "n") && named) next();
       else return;
       e.preventDefault();
@@ -341,31 +371,40 @@ function Stage({ state, feed, side, paused, models, now, last, first, onSeen }: 
 
   const along = (e: PointerEvent) => (finger.current ? (side ? e.clientX - finger.current.x : e.clientY - finger.current.y) : 0);
   function down(e: PointerEvent) {
-    if (e.button !== 0 || (e.target as Element).closest("button, a")) return;
-    finger.current = { id: e.pointerId, x: e.clientX, y: e.clientY };
+    if (leaving.current || e.button !== 0 || (e.target as Element).closest("button, a")) return;
+    finger.current = { id: e.pointerId, x: e.clientX, y: e.clientY, pair: id, named, hand: isHand(e) };
     downAt.current = e.timeStamp;
     e.currentTarget.setPointerCapture(e.pointerId);
     if (named) setHeld(true);
-    else hand.current = byHand(e);
   }
   function move(e: PointerEvent) {
     if (finger.current?.id === e.pointerId && phase === "watch") setDrag(along(e));
   }
   function up(e: PointerEvent, film?: "A" | "B") {
-    if (finger.current?.id !== e.pointerId) return;
+    const began = finger.current;
+    if (began?.id !== e.pointerId) return;
     const way = along(e);
-    const across = side ? Math.abs(e.clientY - finger.current.y) : Math.abs(e.clientX - finger.current.x);
+    const across = side ? Math.abs(e.clientY - began.y) : Math.abs(e.clientX - began.x);
     finger.current = null;
     setDrag(0);
+    if (began.pair !== id || began.named !== named) return;
     if (named) {
       // Holding only stops the clock. Letting go starts it again.
       const wasHeld = e.timeStamp - downAt.current > HOLD_MS;
       setHeld(false);
-      if (Math.abs(way) >= SWIPE_PX || (!wasHeld && performance.now() - shownAt.current > DOUBLE_TAP_MS)) next();
+      const tap = Math.abs(way) < SWIPE_PX && across < SWIPE_PX && performance.now() - shownAt.current > DOUBLE_TAP_MS;
+      if (!wasHeld && (tap || way <= -SWIPE_PX)) next(); // a swipe goes on when it pushes the films away: up, or to the left
       return;
     }
-    if (Math.abs(way) >= SWIPE_PX && Math.abs(way) > across) choose(way < 0 ? "A" : "B");
-    else if (film && Math.abs(way) < 10 && across < 10) choose(film);
+    if (Math.abs(way) >= SWIPE_PX && Math.abs(way) > across) choose(way < 0 ? "A" : "B", began.hand);
+    else if (film && Math.abs(way) < 10 && across < 10) choose(film, began.hand);
+  }
+  /** A click on a small button. The keyboard sends one without a touch before it. */
+  function click(o: Outcome, detail: number) {
+    const { pair, hand } = press.current;
+    press.current = { pair: "", hand: false };
+    if (detail && pair && pair !== id) return; // it began on the last pair
+    choose(o, detail > 0 && hand);
   }
   /** The film under the finger. The stage has captured the pointer, so the event does not say it. */
   function under(e: PointerEvent): "A" | "B" | undefined {
@@ -378,6 +417,14 @@ function Stage({ state, feed, side, paused, models, now, last, first, onSeen }: 
   const films = { A: models.film(answer?.reveal_a?.meta.id ?? ""), B: models.film(answer?.reveal_b?.meta.id ?? "") };
   const loading = phase === "loading" || show.state === "loading";
   const stuck = show.failed.length > 0;
+  // After a restart the server knows none of its pairs. Nobody has to do anything about that.
+  const fresh = state.note === "renewed" && !state.at;
+  useEffect(() => {
+    if (!stuck || !pair || named || fresh) return;
+    let gone = false;
+    fetch(pair.side_a.video_url, { method: "HEAD" }).then((r) => !gone && r.status === 404 && feed.renew(), () => {});
+    return () => void (gone = true);
+  }, [stuck, pair, named]);
   const fact = named ? factOf(pick!, films, words) : null;
   const left = named && now.running.length !== last.running.length ? leftText(now) : "";
   const status = named
@@ -394,7 +441,7 @@ function Stage({ state, feed, side, paused, models, now, last, first, onSeen }: 
               <strong className="feed-left">{left}</strong>
             ) : (
               <>
-                {state.renewed ? "The last round was open for too long, so this is a new one. " : ""}
+                {state.note === "renewed" ? "The last round is no longer open, so this is a new one. Your votes are kept. " : state.note === "already" ? "You had judged the last pair before. " : ""}
                 {round?.kind === "daily" ? "Today's round. " : ""}
                 {pair ? sceneName(pair.task) : "\u00a0"}
               </>
@@ -450,10 +497,10 @@ function Stage({ state, feed, side, paused, models, now, last, first, onSeen }: 
         ) : problem ? (
           <div className="feed-trouble" role="alert">
             <p>
-              {problem === "failed" ? "Your answer did not get through. Check your connection." : problem === "already" ? "You have judged this pair before, so it is not counted again." : "This server accepts answers only from people who are signed in."}
+              {problem === "failed" ? "Your answer did not get through. Check your connection." : "This server accepts answers only from people who are signed in."}
             </p>
             <div className="buttons">
-              {problem === "failed" && <button type="button" className="button" onClick={feed.retry}>Send again</button>}
+              {problem === "failed" && <button type="button" className="button" onClick={() => ((byHand.current = false), feed.retry())}>Send again</button>}
               <button type="button" className="button quiet" onClick={next}>Next pair</button>
             </div>
           </div>
@@ -469,13 +516,13 @@ function Stage({ state, feed, side, paused, models, now, last, first, onSeen }: 
             )}
           </div>
         ) : (
-          <div className="feed-choices" role="group" aria-label="Your answer" onPointerDown={(e) => (hand.current = byHand(e))}>
-            <Choice o="A" pick={pick} phase={phase} onPick={choose}>
+          <div className="feed-choices" role="group" aria-label="Your answer" onPointerDown={(e) => (press.current = { pair: id, hand: isHand(e) })}>
+            <Choice o="A" pick={pick} phase={phase} onPick={click}>
               <svg viewBox="0 0 20 20" width="22" height="22" aria-hidden="true"><path d={side ? "M12.5 4 6.5 10l6 6" : "M4 12.5 10 6.5l6 6"} /></svg>
               {words.A}
             </Choice>
-            <Choice o="tie" pick={pick} phase={phase} onPick={choose}>About the same</Choice>
-            <Choice o="B" pick={pick} phase={phase} onPick={choose}>
+            <Choice o="tie" pick={pick} phase={phase} onPick={click}>About the same</Choice>
+            <Choice o="B" pick={pick} phase={phase} onPick={click}>
               <svg viewBox="0 0 20 20" width="22" height="22" aria-hidden="true"><path d={side ? "m7.5 4 6 6-6 6" : "m4 7.5 6 6 6-6"} /></svg>
               {words.B}
             </Choice>
@@ -487,10 +534,10 @@ function Stage({ state, feed, side, paused, models, now, last, first, onSeen }: 
   );
 }
 
-function Choice({ o, pick, phase, onPick, children }: { o: Outcome; pick: Outcome | null; phase: string; onPick: (o: Outcome) => void; children: React.ReactNode }) {
+function Choice({ o, pick, phase, onPick, children }: { o: Outcome; pick: Outcome | null; phase: string; onPick: (o: Outcome, detail: number) => void; children: React.ReactNode }) {
   return (
     <button
-      type="button" className="feed-choice" aria-pressed={pick === o} disabled={phase === "loading" || phase === "sending"} onClick={() => onPick(o)}
+      type="button" className="feed-choice" aria-pressed={pick === o} disabled={phase === "loading" || phase === "sending"} onClick={(e) => onPick(o, e.detail)}
     >
       {children}
     </button>
@@ -625,7 +672,10 @@ function Menu({ now, models, memory, kept, days, dailyOpen, onPlay, onClose, onF
         <MoreRounds rounds={memory.rounds} onPlay={onPlay} />
         <h2>Your votes</h2>
         <p>
-          They are anonymous and never change a model&apos;s score. {kept ? "Your own list stays on this device." : "This browser does not let the page store them, so they are forgotten when you leave."}{" "}
+          Votes in rounds of your own count, without your name, in the public side-by-side rating. Votes in today&apos;s round do not count there: everybody gets the same pairs, so one could find out the names first. No vote here changes a model&apos;s score.
+        </p>
+        <p>
+          {kept ? "Your own list stays on this device." : "This browser does not let the page store them, so they are forgotten when you leave."}{" "}
           Once the names are shown, an answer cannot be changed: it would no longer be blind.
         </p>
         <div className="buttons">

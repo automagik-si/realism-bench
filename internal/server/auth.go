@@ -343,47 +343,6 @@ func arenaSideSystem(side arenaSide) string {
 	return side.ClipID
 }
 
-// verifiedArenaDuplicate reports whether voter already cast a verified vote on p's canonical
-// (suite, task, segment, system A, system B) matchup. The caller holds voteMu.
-func (s *Server) verifiedArenaDuplicate(voter string, p *blindPair) (bool, error) {
-	votes, err := s.opts.Store.ListVotes(p.Task)
-	if err != nil {
-		return false, err
-	}
-	seg := segmentOrFull(p.Segment)
-	var mine []runstore.VoteRecord
-	for _, v := range votes {
-		if runstore.IsVerifiedVoterTier(v.VoterTier) && v.Voter == voter && v.SuiteVersion == p.SuiteVersion &&
-			v.Task == p.Task && segmentOrFull(v.Segment) == seg {
-			mine = append(mine, v)
-		}
-	}
-	if len(mine) == 0 {
-		return false, nil
-	}
-	runs, err := s.opts.Store.List(p.Task)
-	if err != nil {
-		return false, err
-	}
-	runToSys := make(map[string]string, len(runs))
-	for _, b := range runs {
-		runToSys[b.Meta.ID] = b.Meta.SystemKey()
-	}
-	sysOf := func(clip string) string {
-		if sk := runToSys[clip]; sk != "" {
-			return sk
-		}
-		return clip
-	}
-	want := canonicalPairKey(p.Task, seg, arenaSideSystem(p.SideA), arenaSideSystem(p.SideB))
-	for _, v := range mine {
-		if canonicalPairKey(v.Task, seg, sysOf(v.RunA), sysOf(v.RunB)) == want {
-			return true, nil
-		}
-	}
-	return false, nil
-}
-
 // verifiedRealityDuplicate reports whether voter already cast a verified vote on ch's
 // (suite, task, segment, clip). The caller holds voteMu.
 func (s *Server) verifiedRealityDuplicate(voter string, ch *realityChallenge) (bool, error) {

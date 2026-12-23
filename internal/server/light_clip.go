@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"sync"
 
 	"github.com/automagik-si/realism-bench/v2/internal/runstore"
 	"github.com/automagik-si/realism-bench/v2/internal/tasks"
@@ -26,13 +27,25 @@ func lightClipSize(side arenaSide) (size int64, ok bool) {
 	case !side.IsReal && side.Run != nil:
 		task, segment = side.Run.Meta.Task, path.Base(side.VideoRel)
 	}
+	if known, ok := lightClipSizes.Load([2]string{task, segment}); ok {
+		return known.(int64), true
+	}
 	t, err := tasks.Load(task)
 	if err != nil {
 		return 0, false
 	}
 	seconds, ok := t.ArenaSegmentSeconds(segment)
-	return runstore.LightClipBytes(seconds), ok
+	if ok {
+		size = runstore.LightClipBytes(seconds)
+		lightClipSizes.Store([2]string{task, segment}, size)
+	}
+	return size, ok
 }
+
+// lightClipSizes keeps the sizes by scene and segment. The scenes of a suite do not change while the
+// server runs, and reading one takes several files. Only segments that exist are kept, so the
+// number is small.
+var lightClipSizes sync.Map
 
 // openLightClip opens the light clip of one side with the same confinement as its full video. A clip
 // of any other size than lightClipSize counts as missing, because its size would name it. Real takes

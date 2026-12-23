@@ -69,8 +69,8 @@ const SETTLE_MS = 700;
 const QUIET_MS = 250;
 /** Some phones load nothing before play() is called, and some never promise to play through. */
 const NUDGE_MS = 2_500;
-/** So long may a film that is needed receive nothing at all. */
-const DEAD_MS = 15_000;
+/** So many ticks may a film that is needed receive nothing at all: 15 seconds. The clock does not say it: it goes on while a computer sleeps. */
+const DEAD_TICKS = 15_000 / TICK_MS;
 
 const NETWORK_EMPTY = 0;
 const HAVE_METADATA = 1;
@@ -88,7 +88,7 @@ export function playTogether(films: HTMLVideoElement[], options: TogetherOptions
   let since = Date.now(); // start of the current mode
   let calmMs = SETTLE_MS; // grows when gathering does not help, so that slow phones do not stutter
   const broken = new Set<number>();
-  const seen = films.map((v) => ({ at: v.currentTime, moved: Date.now(), data: Date.now(), nudged: false, placed: false }));
+  const seen = films.map((v) => ({ at: v.currentTime, moved: Date.now(), quiet: 0, nudged: false, placed: false }));
 
   const over = (v: HTMLVideoElement) => v.ended || (v.duration > 0 && v.currentTime >= v.duration - 0.02);
   const running = () => films.filter((v) => !over(v));
@@ -142,7 +142,7 @@ export function playTogether(films: HTMLVideoElement[], options: TogetherOptions
   function gather(at = where()) {
     hold();
     goal = at;
-    seen.forEach((s) => ((s.data = Date.now()), (s.nudged = s.placed = false)));
+    seen.forEach((s) => ((s.quiet = 0), (s.nudged = s.placed = false)));
     enter("gathering");
     place();
     check();
@@ -159,7 +159,7 @@ export function playTogether(films: HTMLVideoElement[], options: TogetherOptions
     if (seen.some((s) => !s.placed)) {
       hold();
       place();
-      if (films.some((v) => v.seeking)) return;
+      if (!films.every(hasEnough)) return;
     }
     everReady = true;
     if (!wanted) {
@@ -231,7 +231,9 @@ export function playTogether(films: HTMLVideoElement[], options: TogetherOptions
     broken.add(i);
     hold();
     enter("still");
-    tell("failed");
+    // One more film is news, too.
+    if (state === "failed") onChange?.(state);
+    else tell("failed");
   }
 
   function tick() {
@@ -244,23 +246,23 @@ export function playTogether(films: HTMLVideoElement[], options: TogetherOptions
       if (hasEnough(v)) return;
       const s = seen[i];
       // Without a source there is nothing to nudge or to give up on: it is still on its way to us.
-      if (v.networkState === NETWORK_EMPTY) return void (s.data = Date.now());
+      if (v.networkState === NETWORK_EMPTY) return void (s.quiet = 0);
       if (wanted && !s.nudged && Date.now() - since > NUDGE_MS) {
         s.nudged = true;
         s.placed = false;
         const mine = turn;
         v.play().catch((why) => refused(why, mine));
       }
-      if (Date.now() - s.data > DEAD_MS) fail(i);
+      if (++s.quiet > DEAD_TICKS) fail(i);
     });
   }
 
   function returned() {
     // Nothing had to arrive in a hidden tab, and on a locked phone no timer ran.
-    seen.forEach((s) => (s.data = Date.now()));
+    seen.forEach((s) => (s.quiet = 0));
     if (stopped || broken.size || !wanted) return;
     if (!hidden()) {
-      if (mode !== "running") gather();
+      if (mode !== "running") gather(mode === "gathering" ? goal : where());
     } else if (mode === "running") {
       hold();
       enter("gathering");
@@ -277,7 +279,7 @@ export function playTogether(films: HTMLVideoElement[], options: TogetherOptions
     v.loop = false; // each film would go back on its own
     for (const name of ["loadedmetadata", "loadeddata", "canplay", "canplaythrough", "seeked", "progress"]) {
       on(v, name, () => {
-        seen[i].data = Date.now();
+        seen[i].quiet = 0;
         check();
       });
     }

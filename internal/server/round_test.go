@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -58,7 +59,7 @@ func (r revealResp) films() string {
 	return strings.Join(ids, " ")
 }
 
-func putFile(t *testing.T, name string, data []byte) {
+func putFile(t testing.TB, name string, data []byte) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(name), 0o755); err != nil {
 		t.Fatal(err)
@@ -82,10 +83,35 @@ func roundServer(t *testing.T) (*runstore.Store, *httptest.Server) {
 			}
 		}
 	}
-	srv := server.New(server.Options{Store: st, ValidRunsOnly: true})
-	ts := httptest.NewServer(srv.Handler())
+	return st, serve(t, st)
+}
+
+// serve starts a server on a store that others may use as well.
+func serve(t *testing.T, st *runstore.Store) *httptest.Server {
+	t.Helper()
+	ts := httptest.NewServer(server.New(server.Options{Store: st, ValidRunsOnly: true, AllowSubmit: true}).Handler())
 	t.Cleanup(ts.Close)
-	return st, ts
+	return ts
+}
+
+func appendTo(t *testing.T, name, text string) {
+	t.Helper()
+	f, err := os.OpenFile(name, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := f.WriteString(text); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// touchRuns sends a change that fails, after which the server must look at the runs again.
+func touchRuns(t *testing.T, ts *httptest.Server) {
+	t.Helper()
+	if code, _, _ := call(t, "PATCH", ts.URL+"/api/v1/submissions/r-wet-lot/none/recipe", map[string]string{"id": "x"}); code < 400 {
+		t.Fatal(code)
+	}
 }
 
 func getRound(t *testing.T, ts *httptest.Server, query string) roundResp {
@@ -134,15 +160,26 @@ func TestRoundSaysNothingAboutTheModels(t *testing.T) {
 			id := pair["pair_id"].(string)
 			want := map[string]any{
 				"pair_id": id, "task": pair["task"], "light": false, // about both films, see the next test
-				"side_a": map[string]any{"video_url": "/api/v1/arena/video/" + id + "/a"},
-				"side_b": map[string]any{"video_url": "/api/v1/arena/video/" + id + "/b"},
+				"side_a": map[string]any{"video_url": "/api/v1/arena/video/" + id + "/a?voter=v1"},
+				"side_b": map[string]any{"video_url": "/api/v1/arena/video/" + id + "/b?voter=v1"},
 			}
 			if !reflect.DeepEqual(pair, want) {
 				t.Fatalf("%s: a pair says more than it may: %v", kind, pair)
 			}
-			_, h, _ := call(t, "GET", ts.URL+"/api/v1/arena/video/"+id+"/a", nil)
-			if h.Get("Last-Modified") != "" || h.Get("Etag") != "" || h.Get("Content-Disposition") != "" {
-				t.Fatalf("a film header can tell the films apart: %v", h)
+			// Nothing but the length says anything about the film, and no copy may be kept: an answer
+			// that a cache or a second visitor can compare would be proof of a name.
+			for _, headers := range [][2]string{{"", ""}, {"Range", "bytes=0-3"}, {"If-None-Match", `"x"`}} {
+				_, h, _ := call(t, "GET", ts.URL+"/api/v1/arena/video/"+id+"/a?voter=v1", nil, func(r *http.Request) {
+					if headers[0] != "" {
+						r.Header.Set(headers[0], headers[1])
+					}
+				})
+				for _, own := range []string{"Date", "Content-Length", "Content-Range"} {
+					h.Del(own)
+				}
+				if fmt.Sprint(h) != "map[Accept-Ranges:[bytes] Access-Control-Allow-Headers:[Content-Type] Access-Control-Allow-Methods:[GET, HEAD, OPTIONS] Access-Control-Allow-Origin:[*] Cache-Control:[no-store] Content-Type:[video/mp4] Vary:[Origin] X-Content-Type-Options:[nosniff]]" {
+					t.Fatalf("a film header can tell the films apart: %v", h)
+				}
 			}
 		}
 	}
@@ -171,13 +208,13 @@ func TestRoundPairsAreLightOnBothSidesOrOnNone(t *testing.T) {
 	for i := range 6 {
 		for _, p := range getRound(t, ts, fmt.Sprintf("voter=v%d", i)).Pairs {
 			for _, side := range []string{"a", "b"} {
-				_, _, film := call(t, "GET", ts.URL+"/api/v1/arena/video/"+p.PairID+"/"+side, nil)
+				_, _, film := call(t, "GET", ts.URL+"/api/v1/arena/video/"+p.PairID+"/"+side+fmt.Sprintf("?voter=v%d", i), nil)
 				if (len(film) > 1000) != p.Light {
 					t.Fatalf("pair with light=%t shows %d bytes", p.Light, len(film))
 				}
 			}
 			if seen[p.Light]++; seen[p.Light] == 1 {
-				castVote(t, ts, map[string]any{"pair_id": p.PairID, "outcome": "A", "voter": "v"})
+				castVote(t, ts, map[string]any{"pair_id": p.PairID, "outcome": "A", "voter": fmt.Sprintf("v%d", i)})
 				votes, err := st.ListVotes("")
 				if err != nil {
 					t.Fatal(err)
@@ -307,7 +344,7 @@ func TestFeedVoteIsStoredOnceAndRepeatsItsAnswer(t *testing.T) {
 	if len(lines) != 3 || lines[1]["layout"] != nil || lines[1]["watch_ms"] != nil {
 		t.Fatalf("stored lines: %v", lines)
 	}
-	for _, key := range []string{"round", "layout", "watch_ms"} {
+	for _, key := range []string{"round", "pair", "key", "layout", "watch_ms"} {
 		if _, ok := lines[2][key]; ok {
 			t.Errorf("a vote from /compare has %q", key)
 		}
@@ -361,7 +398,7 @@ func TestDailyRoundIsTheSameForEverybody(t *testing.T) {
 	}
 }
 
-func TestDailyVotesCannotDecideARating(t *testing.T) {
+func TestDailyVotesNeverCountInARating(t *testing.T) {
 	st, ts := roundServer(t)
 	runs, err := st.List("r-wet-lot")
 	if err != nil {
@@ -402,13 +439,56 @@ func TestDailyVotesCannotDecideARating(t *testing.T) {
 		return -1
 	}
 	cast(35, "daily:2027-03-04")
-	if n := counted(); n != 20 {
-		t.Errorf("35 daily votes count as %d, want 20", n)
+	if n := counted(); n > 0 {
+		t.Errorf("35 daily votes count as %d", n)
 	}
 	cast(25, "free:x")
+	cast(2, "close:x")
 	cast(3, "")
-	if n := counted(); n != 48 {
-		t.Errorf("with 28 other votes the rating counts %d, want 48", n)
+	if n := counted(); n != 30 {
+		t.Errorf("with 30 other votes the rating counts %d", n)
+	}
+	_, _, body := call(t, "GET", ts.URL+"/api/v1/arenas", nil)
+	if !strings.Contains(string(body), `"unverified_votes":30`) {
+		t.Errorf("the list of arenas counts other votes than the rating: %s", body)
+	}
+}
+
+// What a voter has judged does not come back in any round, also when it was another attempt of the
+// same system: that vote would be refused.
+func TestAJudgedMatchupDoesNotComeBack(t *testing.T) {
+	st, ts := roundServer(t)
+	runs, err := st.List("r-wet-lot")
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := func(a, b runstore.RunMeta) string {
+		k := []string{a.SystemKey(), b.SystemKey()}
+		slices.Sort(k)
+		return a.Task + " " + strings.Join(k, " ")
+	}
+	// Judged on /compare long ago, with the second attempts of two systems.
+	bases := server.BaseModelsOf(roundModels)
+	x := runs[0].Meta
+	y := runs[slices.IndexFunc(runs, func(b runstore.RunBundle) bool { return bases[b.Meta.Model] != bases[x.Model] })].Meta
+	again := func(m runstore.RunMeta) string {
+		return seedSuiteRun(t, st, m.Task, "2.0", m.Model, nil, nil, runstore.EvalReport{Passed: true})
+	}
+	if err := st.AppendVote(runstore.VoteRecord{ID: "x", SuiteVersion: "2.0", Task: x.Task, Segment: "seg_0", RunA: again(x), RunB: again(y), Outcome: "tie", Voter: "v1"}); err != nil {
+		t.Fatal(err)
+	}
+	judged := map[string]bool{name(x, y): true}
+	for _, kind := range []string{"daily", "free", "free", "free", "free"} {
+		for _, r := range playRound(t, ts, "kind="+kind, "v1") {
+			n := name(r.RevealA.Meta, r.RevealB.Meta)
+			if judged[n] {
+				t.Fatalf("%s came back in a %s round", n, kind)
+			}
+			judged[n] = true
+		}
+	}
+	if len(judged) < 45 {
+		t.Errorf("only %d matchups", len(judged))
 	}
 }
 
@@ -421,7 +501,7 @@ func TestOthersAreShownOnlyWhenThereAreEnough(t *testing.T) {
 		for _, p := range getRound(t, ts, "kind=daily&voter="+voter).Pairs {
 			// The film's own text says which one it is; only this test can read it.
 			_, _, a := call(t, "GET", ts.URL+p.SideA.VideoURL, nil)
-			_, _, b := call(t, "GET", ts.URL+strings.TrimSuffix(p.SideA.VideoURL, "a")+"b", nil)
+			_, _, b := call(t, "GET", ts.URL+strings.Replace(p.SideA.VideoURL, "/a?", "/b?", 1), nil)
 			outcome := "A"
 			if string(b) < string(a) {
 				outcome = "B"
@@ -446,6 +526,35 @@ func TestOthersAreShownOnlyWhenThereAreEnough(t *testing.T) {
 		if want := map[string]int{"people": 10, "mine": 10, "theirs": 0, "fields": 2}; !maps.Equal(got, want) {
 			t.Fatalf("after ten people: %v", got)
 		}
+	}
+}
+
+// "Both are bad" is no "about the same", votes without a voter ID are from nobody knows how many
+// people, and a visitor who sends the ID of a signed-in voter is somebody else.
+func TestOthersCountsPeopleAndTheirAnswers(t *testing.T) {
+	st, ts := roundServer(t)
+	pair := getRound(t, ts, "voter=me").Pairs[0].PairID
+	castVote(t, ts, map[string]any{"pair_id": pair, "outcome": "tie", "voter": "me", "vote_key": "k"})
+	votes, err := st.ListVotes("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cast := func(voter, tier, outcome string) {
+		v := votes[0]
+		v.ID, v.Pair, v.Key, v.Voter, v.VoterTier, v.Outcome = voter, "", "", voter, tier, outcome
+		if err := st.AppendVote(v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range 9 {
+		cast(fmt.Sprintf("p%d", i), "unverified", []string{"both_bad", "tie", "A"}[i%3])
+	}
+	cast("me", runstore.VoterTierPublicPasskey, "B")
+	cast("", "unverified", "A")
+	cast("local-voter", "unverified", "A")
+	got := castVote(t, ts, map[string]any{"pair_id": pair, "outcome": "tie", "voter": "me", "vote_key": "k"}).Others
+	if want := map[string]int{"people": 10, "same": 3, "a": 3, "b": 1}; !maps.Equal(got, want) {
+		t.Errorf("others: %v, want %v", got, want)
 	}
 }
 

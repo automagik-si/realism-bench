@@ -1272,6 +1272,8 @@ type VoteRecord struct {
 
 	// Votes from the feed only.
 	Round   string `json:"round,omitempty"`    // "<kind>:<random>" or "daily:<date>"
+	Pair    string `json:"pair,omitempty"`     // the random number of the pair: one vote for each
+	Key     string `json:"key,omitempty"`      // sent with the vote; the same vote sent again has the same one
 	Layout  string `json:"layout,omitempty"`   // "stacked" | "side"
 	WatchMs int64  `json:"watch_ms,omitempty"` // how long both films had played
 }
@@ -1941,7 +1943,7 @@ func (s *Store) ListRealityVotes(taskFilter string) ([]RealityVote, error) {
 }
 
 func appendJSONL(p string, v any) error {
-	f, err := os.OpenFile(p, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	f, err := os.OpenFile(p, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o644)
 	if err != nil {
 		return err
 	}
@@ -1950,7 +1952,22 @@ func appendJSONL(p string, v any) error {
 	if err != nil {
 		return err
 	}
-	_, err = f.Write(append(b, '\n'))
+	b = append(b, '\n')
+	// A last line that was cut off, by a crash or a full disk, must not take the new one with it.
+	st, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if st.Size() > 0 {
+		last := make([]byte, 1)
+		if _, err := f.ReadAt(last, st.Size()-1); err != nil {
+			return err
+		}
+		if last[0] != '\n' {
+			b = append([]byte{'\n'}, b...)
+		}
+	}
+	_, err = f.Write(b)
 	return err
 }
 

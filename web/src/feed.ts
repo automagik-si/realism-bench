@@ -41,11 +41,11 @@ export interface FeedState {
   /** The answer so far. While phase is "watch" it can be changed. */
   pick: Outcome | null;
   answer: Answer | null;
-  problem: Exclude<Sent<Answer>["state"], "saved" | "gone"> | null;
+  problem: Exclude<Sent<Answer>["state"], "saved" | "gone" | "already"> | null;
   /** What became of each pair, in order. */
   marks: ("" | "voted" | "skipped")[];
-  /** The server had forgotten the round, so this one is new. */
-  renewed: boolean;
+  /** Why this pair came without the visitor asking for it: the server had forgotten the round, or the last pair was judged before. */
+  note: "" | "renewed" | "already";
 }
 
 export interface FeedOptions {
@@ -59,7 +59,7 @@ export interface FeedOptions {
   wait?: (ms: number) => Promise<void>;
 }
 
-const START: FeedState = { phase: "loading", round: null, at: 0, pair: null, pick: null, answer: null, problem: null, marks: [], renewed: false };
+const START: FeedState = { phase: "loading", round: null, at: 0, pair: null, pick: null, answer: null, problem: null, marks: [], note: "" };
 
 export function startFeed({ voter, layout, show, saved, finished, wait = (ms) => new Promise((r) => setTimeout(r, ms)) }: FeedOptions) {
   let state = START;
@@ -70,25 +70,26 @@ export function startFeed({ voter, layout, show, saved, finished, wait = (ms) =>
   const set = (change: Partial<FeedState>) => show((state = { ...state, ...change }));
 
   function begin(kind: Kind, task = "", renewed = false) {
+    const note = renewed ? "renewed" : "";
     const mine = ++turn;
     wish = { kind, task };
-    set({ ...START, renewed });
+    set({ ...START, note });
     const query = new URLSearchParams({ kind, voter: voter(), ...(task && { task }) });
     ask<Round>(`/api/v1/arena/round?${query}`).then(
       (round) => {
         if (mine !== turn) return;
         if (!round.pairs.length) return set({ phase: "empty", round });
-        open(round, 0, round.pairs.map(() => ""), renewed);
+        open(round, 0, round.pairs.map(() => ""), note);
       },
       () => mine === turn && set({ phase: "offline" }),
     );
   }
 
-  function open(round: Round, at: number, marks: FeedState["marks"], renewed = false) {
+  function open(round: Round, at: number, marks: FeedState["marks"], note: FeedState["note"] = "") {
     turn++;
     looked = 0;
     key = "";
-    set({ phase: "watch", round, at, pair: round.pairs[at], pick: null, answer: null, problem: null, marks, renewed });
+    set({ phase: "watch", round, at, pair: round.pairs[at], pick: null, answer: null, problem: null, marks, note });
   }
 
   /** Both films have played for this many more milliseconds. */
@@ -98,8 +99,9 @@ export function startFeed({ voter, layout, show, saved, finished, wait = (ms) =>
     if (state.pick && looked >= LOOK_MS) void send();
   }
 
-  function pick(o: Outcome) {
-    if (state.phase !== "watch") return;
+  /** An answer about the pair with this ID. */
+  function pick(id: string, o: Outcome) {
+    if (state.phase !== "watch" || state.pair?.pair_id !== id) return;
     if (o !== state.pick) set({ pick: o });
     if (looked >= LOOK_MS) void send();
   }
@@ -111,11 +113,14 @@ export function startFeed({ voter, layout, show, saved, finished, wait = (ms) =>
     // The key stays the same when the vote is sent again. The server then stores it once and
     // repeats its answer.
     key ||= Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => b.toString(16).padStart(2, "0")).join("");
-    const body = { pair_id: pair.pair_id, outcome: pick, voter: voter(), vote_key: key, layout: layout(), watch_ms: Math.round(looked) };
+    const who = voter();
+    const body = { pair_id: pair.pair_id, outcome: pick, voter: who, vote_key: key, layout: layout(), watch_ms: Math.round(looked) };
     set({ phase: "sending", problem: null });
     for (let tries = 0; ; tries++) {
       const sent = await sendVote<Answer>("/api/v1/arena/vote", body);
       if (sent.state === "saved") {
+        // Whoever has forgotten everything in the meantime is somebody else.
+        if (who !== voter()) return;
         // The vote is stored, also when the visitor has moved on in the meantime.
         saved(pair, pick, sent.answer, round);
         if (mine === turn) set({ phase: "names", answer: sent.answer, marks: marked(state.marks, at, "voted") });
@@ -123,19 +128,28 @@ export function startFeed({ voter, layout, show, saved, finished, wait = (ms) =>
       }
       if (mine !== turn) return;
       if (sent.state === "gone") return begin(wish.kind, wish.task, true);
+      // Judged before, in another tab or on another page. There is nothing to decide, so go on.
+      if (sent.state === "already") return go("skipped", "already");
       if (sent.state !== "failed" || tries >= AGAIN_MS.length) return set({ phase: "problem", problem: sent.state });
       await wait(AGAIN_MS[tries]);
       if (mine !== turn) return;
     }
   }
 
-  function next() {
-    const { round, phase, at, marks } = state;
-    if (!round || (phase !== "names" && phase !== "problem" && phase !== "watch")) return;
-    const now = phase === "names" ? marks : marked(marks, at, "skipped");
-    if (at + 1 < round.pairs.length) return open(round, at + 1, now);
+  /** On from the pair with this ID to the next one. Before the vote this leaves the pair out. If the pair is no longer open, nothing happens. */
+  function next(id: string) {
+    const { pair, phase } = state;
+    if (pair?.pair_id !== id || (phase !== "names" && phase !== "problem" && phase !== "watch")) return;
+    go(phase === "names" ? "voted" : "skipped");
+  }
+
+  function go(as: "voted" | "skipped", note: FeedState["note"] = "") {
+    const { round, at, marks } = state;
+    if (!round) return;
+    const now = marked(marks, at, as);
+    if (at + 1 < round.pairs.length) return open(round, at + 1, now, note);
     turn++;
-    set({ phase: "end", pair: null, marks: now });
+    set({ phase: "end", pair: null, marks: now, note });
     if (now.includes("voted")) finished(round);
   }
 
@@ -143,7 +157,6 @@ export function startFeed({ voter, layout, show, saved, finished, wait = (ms) =>
     begin,
     pick,
     look,
-    /** On to the next pair. Before the vote this leaves the pair out. */
     next,
     retry: () => (state.phase === "problem" ? void send() : state.phase === "offline" ? begin(wish.kind, wish.task) : undefined),
     /** The server no longer has this round. */

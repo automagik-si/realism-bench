@@ -6,7 +6,7 @@ import { sameAsJudges } from "../models.ts";
 import { Link } from "../nav";
 import { LOW_PRICE_USD, underLowPrice } from "../picks.ts";
 import { SCENES } from "../scenes.ts";
-import { againstJudges, ENOUGH, prefers, SURE, type Profile } from "../taste.ts";
+import { againstJudges, ENOUGH, type Profile } from "../taste.ts";
 import type { LeaderboardRow } from "../types";
 import { Eye } from "./Eye";
 
@@ -14,10 +14,8 @@ import { Eye } from "./Eye";
 export function sureText(p: Profile, name: (id: string) => string): string {
   if (p.favourite) return "Your votes are clear enough to call this your favourite.";
   if (p.games < ENOUGH) return `After ${p.games} ${p.games === 1 ? "vote" : "votes"} this can still turn around.`;
-  const [a, b] = p.places;
-  if (!b) return "";
-  const at = (m: string) => p.taste.models.indexOf(m);
-  return prefers(p.taste, at(a.model), at(b.model)) >= SURE ? `Clearly ahead of ${name(b.model)}, but not of every model yet.` : `Close: ${name(b.model)} could still pass it.`;
+  const rival = p.running.find((m) => m !== p.places[0].model);
+  return `It is too early to call it your favourite.${rival ? ` ${name(rival)} could still be it.` : ""}`;
 }
 
 /** The visitor's highest model that has a setup of a kind, with that setup. */
@@ -62,13 +60,25 @@ export function RoundCard({ profile, before, models, memory, kind, votes, streak
 
   const seen = (place: number) => `Number ${place} of the ${places.length} ${places.length === 1 ? "model" : "models"} you have judged.`;
 
-  // Chosen while the visitor reads: a phone lets a page share only right after the touch.
-  const still = useRef<Promise<string | undefined>>(undefined);
+  const heading = useRef<HTMLHeadingElement>(null);
+  useEffect(() => heading.current?.focus({ preventScroll: true }), []);
+
   const favouriteShots = (models.rows(top[0]?.model ?? "").find((r) => r.scene_scores?.some((s) => s.screenshot_url))?.scene_scores ?? []).flatMap((s) => s.screenshot_url ?? []);
   const shots = favouriteShots.join("\n");
+  // Drawn while the visitor reads: a phone lets a page share only right after the touch.
+  const [picture, setPicture] = useState<File | null>(null);
+  const names = top.map((p) => models.name(p.model));
+  const facts = JSON.stringify({ title, names, line: `${profile.games} blind votes. ${favourite ? "One model is" : `${running.length} of ${models.ids.length} models are`} left.`, spokes, focus: profile.focus });
   useEffect(() => {
-    still.current = shots ? bestStill(shots.split("\n")) : undefined;
-  }, [shots]);
+    let gone = false;
+    setPicture(null);
+    if (!names.length) return;
+    void (async () => {
+      const blob = await drawCard({ ...JSON.parse(facts), picture: shots ? await bestStill(shots.split("\n")) : undefined });
+      if (blob && !gone) setPicture(new File([blob], "my-eye.png", { type: "image/png" }));
+    })();
+    return () => void (gone = true);
+  }, [facts, shots]);
 
   async function share(how: "picture" | "link") {
     setShared("");
@@ -79,25 +89,16 @@ export function RoundCard({ profile, before, models, memory, kind, votes, streak
         else await navigator.clipboard.writeText(url).then(() => setShared("The link is copied."));
         return;
       }
-      const blob = await drawCard({
-        title,
-        names: top.map((p) => models.name(p.model)),
-        line: `${profile.games} blind votes. ${running.length === 1 ? "One model is" : `${running.length} of ${models.ids.length} models are`} left.`,
-        spokes,
-        focus: profile.focus,
-        picture: await still.current,
-      });
-      if (!blob) throw new Error("no picture");
-      const file = new File([blob], "my-eye.png", { type: "image/png" });
+      const file = picture!;
       if (navigator.canShare?.({ files: [file] })) return await navigator.share({ files: [file], text: "Which one is yours?" });
       const link = document.createElement("a");
-      link.href = URL.createObjectURL(blob);
+      link.href = URL.createObjectURL(file);
       link.download = file.name;
       link.click();
       setTimeout(() => URL.revokeObjectURL(link.href), 10_000);
       setShared("The picture is saved.");
     } catch (e) {
-      if ((e as Error).name !== "AbortError") setShared(how === "link" ? "The link could not be copied." : "The picture could not be made.");
+      if ((e as Error).name !== "AbortError") setShared(how === "link" ? "The link could not be copied." : "The picture could not be shared.");
     }
   }
 
@@ -109,16 +110,16 @@ export function RoundCard({ profile, before, models, memory, kind, votes, streak
           {kind === "versions" ? (
             <>
               <p>Same model, other version</p>
-              <h1 id="card-title" tabIndex={-1}>{same} of {votes.length} looked the same to you</h1>
+              <h1 ref={heading} id="card-title" tabIndex={-1}>{same} of {votes.length} looked the same to you</h1>
             </>
           ) : top.length ? (
             <>
               <p>{title}</p>
-              <h1 id="card-title" tabIndex={-1}>{models.name(top[0].model)}</h1>
+              <h1 ref={heading} id="card-title" tabIndex={-1}>{models.name(top[0].model)}</h1>
               <p>{sureText(profile, models.name)}</p>
             </>
           ) : (
-            <h1 id="card-title" tabIndex={-1}>The round is over</h1>
+            <h1 ref={heading} id="card-title" tabIndex={-1}>The round is over</h1>
           )}
         </div>
       </div>
@@ -141,7 +142,7 @@ export function RoundCard({ profile, before, models, memory, kind, votes, streak
           <dl className="card-facts">
             {money && <Fact term={`Best under $${LOW_PRICE_USD} a scene by API`} value={models.name(money.id)} note={seen(money.place)} />}
             {local && <Fact term="Best on your own computer" value={models.name(local.id)} note={seen(local.place)} />}
-            {judges.of > 0 && <Fact term="You and the AI judges" value={`Same choice in ${judges.same} of ${judges.of}`} note={against ? `You like ${models.name(against.liked)} better than ${models.name(against.judged)}. They say the opposite.` : "Neither of you is wrong. It is about taste."} />}
+            {judges.of > 0 && <Fact term="You and the AI judges" value={`Same choice in ${judges.same} of ${judges.of} this round`} note={against ? `Over all your votes you like ${models.name(against.liked)} better than ${models.name(against.judged)}. They say the opposite.` : "Neither of you is wrong. It is about taste."} />}
           </dl>
         </>
       )}
@@ -152,7 +153,7 @@ export function RoundCard({ profile, before, models, memory, kind, votes, streak
         {dailyOpen ? (
           <>
             <button type="button" className="button feed-go" onClick={() => onPlay("daily")}>Play today&apos;s round</button>
-            <p>The same ten pairs for everybody, so you can see what others chose.</p>
+            <p>The same ten pairs for everybody, so you can see what others chose. They do not count in the public rating.</p>
             <button type="button" className="button quiet" onClick={() => onPlay("free")}>One more round for your eye</button>
           </>
         ) : (
@@ -165,7 +166,7 @@ export function RoundCard({ profile, before, models, memory, kind, votes, streak
           <Link className="button quiet" href="/your-model">Find your model</Link>
           {top.length > 0 && kind !== "versions" && (
             <>
-              <button type="button" className="button quiet" onClick={() => share("picture")}>Share as a picture</button>
+              <button type="button" className="button quiet" disabled={!picture} onClick={() => share("picture")}>Share as a picture</button>
               <button type="button" className="button quiet" onClick={() => share("link")}>Share a link</button>
             </>
           )}

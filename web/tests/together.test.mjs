@@ -131,6 +131,11 @@ afterEach(() => {
   delete globalThis.document;
   mock.timers.reset();
 });
+/** The clock goes on and no timer runs. (setTime would make up for every tick, which no browser does.) */
+function sleep(ms) {
+  const now = Date.now;
+  Date.now = () => now() + ms;
+}
 function setHidden(yes) {
   page.hidden = yes;
   page.dispatchEvent(new Event("visibilitychange"));
@@ -485,11 +490,36 @@ test("time in a hidden tab does not count as a connection that hangs", async () 
     const s = show([new Film({ data: 10 }), new Film()], { autoplay });
     await run(1000);
     setHidden(true);
-    mock.timers.setTime(Date.now() + 60_000); // the phone was locked: no timer ran
+    sleep(60_000); // the phone was locked
     setHidden(false);
     await run(10_000);
     assert.equal(s.state, "loading");
     await run(6000);
     assert.equal(s.state, "failed");
   }
+});
+
+test("a second film that fails is told, too", async () => {
+  const [a, b] = [new Film({ data: 10 }), new Film({ data: 10 })];
+  const heard = [];
+  const s = playTogether([a, b], { autoplay: true, onChange: (x) => heard.push([x, s.failed]) });
+  shows.push(s);
+  await run(500);
+  s.fail(0);
+  s.fail(0);
+  s.fail(1);
+  assert.deepEqual(heard, [["playing", []], ["failed", [0]], ["failed", [0, 1]]]);
+});
+
+test("a computer that slept has not lost a film", async () => {
+  const [a, b] = [new Film({ data: 10 }), new Film()];
+  const s = show([a, b]);
+  await run(5000);
+  // Nobody says that the page was away.
+  sleep(60_000);
+  await run(1000);
+  assert.equal(s.state, "loading");
+  b.data = 10;
+  await run(1000);
+  assert.equal(s.state, "playing");
 });
