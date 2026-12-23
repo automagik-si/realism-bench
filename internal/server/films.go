@@ -61,7 +61,7 @@ func (f *filmStore) redirect(w http.ResponseWriter, r *http.Request, relRunDir, 
 		return false
 	}
 	film, ok := f.list()[path.Join(filepath.ToSlash(relRunDir), asset)]
-	if !ok || !film.Matches(st) {
+	if !ok || !film.Matches(st) || st.Size() > runstore.FilmMaxBytes {
 		return false
 	}
 	// A cached redirect would outlive a withdrawn run, a replaced film or a removed setting.

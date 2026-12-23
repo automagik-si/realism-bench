@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -552,8 +553,11 @@ func TestFilmSyncGoesOnAfterAStop(t *testing.T) {
 		}
 		return len(p), nil
 	})
-	if err := (server.FilmSync{Store: st, Remote: remote, Apply: true, Out: stop}).Run(ctx); err == nil {
-		t.Fatal("the sync did not stop")
+	if err := (server.FilmSync{Store: st, Remote: remote, Apply: true, Out: stop}).Run(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("the sync did not stop as cancelled: %v", err)
+	}
+	if n := strings.Count(readFile(t, calls), "copyto"); n != 1 {
+		t.Fatalf("%d uploads began, want 1", n)
 	}
 	if films, err := st.LoadFilmList(); err != nil || len(films) != 1 {
 		t.Fatalf("after the stop: %d films listed, %v", len(films), err)
@@ -570,7 +574,7 @@ func TestFilmSyncGoesOnAfterAStop(t *testing.T) {
 // with the other films, never lists such a film, never stores other bytes under a hash, and ends
 // with an error.
 func TestFilmSyncDuringChanges(t *testing.T) {
-	const changed = "the film changed or is empty"
+	const changed, unfit = "the film changed", "the film is now empty or too large"
 	for name, tc := range map[string]struct {
 		on     string // when: the first call of this rclone command, or "plan" before any
 		do     string // shell code; $run is the folder of the run whose film is at work
@@ -586,7 +590,8 @@ func TestFilmSyncDuringChanges(t *testing.T) {
 		"replaced during the upload":      {"copyto", `echo new > "$run/n"; mv "$run/n" "$run/showcase.mp4"`, changed, 3, 4, 1},
 		"written to during the upload":    {"copyto", `echo more >> "$run/showcase.mp4"`, changed, 3, 4, 1},
 		"replaced, same size and time":    {"copyto", `tr a-z b-za < "$run/showcase.mp4" > "$run/n"; touch -r "$run/showcase.mp4" "$run/n"; mv "$run/n" "$run/showcase.mp4"`, changed, 3, 4, 1},
-		"emptied before the upload":       {"plan", `: > "$run/showcase.mp4"`, changed, 3, 3, 0},
+		"emptied before the upload":       {"plan", `: > "$run/showcase.mp4"`, unfit, 3, 3, 0},
+		"grown over the limit":            {"plan", `truncate -s 500000001 "$run/showcase.mp4"`, unfit, 3, 3, 0},
 		"removed before the upload":       {"plan", `rm "$run/showcase.mp4"`, "the film is gone", 3, 3, 0},
 		"a link instead of the film":      {"copyto", `mv "$run/showcase.mp4" "$run/n"; ln -s n "$run/showcase.mp4"`, "the film is gone", 3, 4, 1},
 		"replaced before the upload (ok)": {"plan", `echo new > "$run/n"; mv "$run/n" "$run/showcase.mp4"`, "", 4, 4, 0},
@@ -662,6 +667,123 @@ func TestFilmSyncSkipsEmptyFilmsAndNamesOddObjects(t *testing.T) {
 	out, err := syncFilms(st, remote, true)
 	if err != nil || !strings.Contains(out, "0 films are stored, 1 to copy") || !strings.Contains(out, "public film: two words.txt\n") {
 		t.Errorf("%v\n%s", err, out)
+	}
+}
+
+// A stop during an upload asks rclone to end, and leaves no temporary copy and no entry.
+func TestFilmSyncStopsDuringAnUpload(t *testing.T) {
+	st := openStore(t)
+	filmRun(t, st, "model-a")
+	remote, _ := fakeRclone(t)
+	dir, tmp := t.TempDir(), t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	t.Setenv("dir", dir)
+	t.Setenv("ON", "copyto")
+	t.Setenv("DO", `trap 'touch "$dir/asked"; exit 1' INT; sleep 30 >/dev/null 2>&1 & touch "$dir/started"; wait`)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- server.FilmSync{Store: st, Remote: remote, Apply: true, Out: io.Discard}.Run(ctx)
+	}()
+	exists := func(name string) bool { _, err := os.Stat(filepath.Join(dir, name)); return err == nil }
+	for end := time.Now().Add(20 * time.Second); !exists("started"); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("the upload did not begin")
+		}
+	}
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Errorf("got %v, want cancelled", err)
+	}
+	if !exists("asked") {
+		t.Error("rclone was not asked to stop")
+	}
+	if left, _ := os.ReadDir(tmp); len(left) != 0 {
+		t.Errorf("the sync left %v", left)
+	}
+	if films, _ := st.LoadFilmList(); len(films) != 0 {
+		t.Errorf("%d films are listed", len(films))
+	}
+}
+
+func TestCopyHashed(t *testing.T) {
+	var out bytes.Buffer
+	if sum, err := server.CopyHashed(context.Background(), &out, strings.NewReader("film"), 4); err != nil || sum != sha("film") || out.String() != "film" {
+		t.Errorf("copy: %q %q %v", out.String(), sum, err)
+	}
+	for _, size := range []int64{3, 5} {
+		if _, err := server.CopyHashed(context.Background(), io.Discard, strings.NewReader("film"), size); err == nil {
+			t.Errorf("4 bytes were accepted as %d", size)
+		}
+	}
+	out.Reset()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := server.CopyHashed(ctx, &out, strings.NewReader("film"), 4); !errors.Is(err, context.Canceled) || out.Len() != 0 {
+		t.Errorf("after a stop: %v, %d bytes copied", err, out.Len())
+	}
+}
+
+// Films over the limit stay on this server, also when an older list still has them.
+func TestLargeFilmsStayHere(t *testing.T) {
+	st := openStore(t)
+	b := filmRun(t, st, "model-a")
+	master := filepath.Join(b.Dir, "showcase.mp4")
+	remote, _ := fakeRclone(t)
+	ts := filmsServer(t, st, filmsHost)
+	media := ts.URL + "/media/" + b.Meta.ID + "/showcase.mp4"
+	resize := func(size int64) { // a sparse file: no real bytes on the disk
+		t.Helper()
+		if err := os.Truncate(master, size); err != nil {
+			t.Fatal(err)
+		}
+		info, err := os.Stat(master)
+		if err != nil {
+			t.Fatal(err)
+		}
+		name := b.Meta.Task + "/" + filepath.Base(b.Dir) + "/showcase.mp4"
+		if err := st.SaveFilmList(map[string]runstore.StoredFilm{name: {Size: size, ModTime: info.ModTime(), SHA256: sha("old")}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	resize(500_000_000)
+	if got := ask(t, "HEAD", media); got.code != http.StatusTemporaryRedirect {
+		t.Errorf("a film at the limit: got %d, want a redirect", got.code)
+	}
+	if out, err := syncFilms(st, "", false); err != nil || !strings.Contains(out, "1 films are stored, 1 to copy") || strings.Contains(out, "stay") {
+		t.Errorf("a film at the limit: %v\n%s", err, out)
+	}
+
+	resize(500_000_001)
+	if got := ask(t, "GET", media, "Range", "bytes=0-5"); got.code != http.StatusPartialContent || got.body != "master" || got.header.Get("Location") != "" {
+		t.Errorf("a listed film over the limit: got %d %q, want the range from this server", got.code, got.body)
+	}
+	out, err := syncFilms(st, "", false)
+	for _, want := range []string{"stays here: " + b.Meta.ID + "/showcase.mp4 (500.0 MB)", "1 films stay on this server: they are over 500 MB", "0 films are stored, 1 to copy", "1 old entries to drop"} {
+		if err != nil || !strings.Contains(out, want) {
+			t.Errorf("dry run: %v, %q is missing in\n%s", err, want, out)
+		}
+	}
+	if films, _ := st.LoadFilmList(); len(films) != 1 {
+		t.Error("the dry run changed the list")
+	}
+
+	if out, err := syncFilms(st, remote, true); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	films, err := st.LoadFilmList()
+	if err != nil || len(films) != 1 {
+		t.Fatalf("%d films are listed (%v), want only the small copy", len(films), err)
+	}
+	for name := range films {
+		if !strings.HasSuffix(name, runstore.WebCopyFile) {
+			t.Errorf("%s is listed", name)
+		}
+	}
+	if objects, _ := filepath.Glob(filepath.Join(remote, "*", "*")); len(objects) != 1 {
+		t.Errorf("stored %v, want only the small copy", objects)
 	}
 }
 

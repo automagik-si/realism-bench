@@ -69,7 +69,7 @@ Clips in the votes keep their anonymous address on our server. They never redire
 
 - **Vote clips and segments** (section 3), pictures (7.8 GB) and archived films. The terms also name "a disproportionate percentage of pictures".
 - **If R2 fails, the films fail.** The page tries the copy and then the master, but both are in R2. Going back is one setting.
-- **Films over 512 MB** are [not cached by the CDN](https://developers.cloudflare.com/cache/interaction-cloudflare-products/r2/) below Enterprise. Each view reads them from R2, which costs no traffic.
+- **Films over 500 MB stay on our server.** The CDN does [not cache files over 512 MB](https://developers.cloudflare.com/cache/interaction-cloudflare-products/r2/) below Enterprise, and in production about 1 in 3 range requests for them got the whole file instead, which can break seeking.
 - **Scripts that download films** must follow redirects (`curl -L`).
 
 ## 6. Tested and not confirmed
