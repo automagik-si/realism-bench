@@ -5,7 +5,7 @@ import { readCard } from "../card.ts";
 import { Eye } from "../components/Eye";
 import { MoreRounds, RoundCard, sureText } from "../components/RoundCard";
 import { startFeed, type Answer, type Feed, type FeedState } from "../feed.ts";
-import { dropFilm, preloadFilms } from "../filmLoads.ts";
+import { dropFilm, loadFilm, preloadFilms } from "../filmLoads.ts";
 import { dayOf, forget, keep, remember, streak, withRound, withVote, type Kind, type Memory, type Outcome } from "../memory.ts";
 import { apiPrice, difference, gamesOf, modelsOf, ratioText, type Film, type Models } from "../models.ts";
 import { Link } from "../nav";
@@ -210,6 +210,8 @@ interface StageProps {
 }
 
 const LEAVE_MS = 150;
+/** This much of both films must be there to wait for the rest. */
+const NEARLY = 0.6;
 
 function Stage({ state, feed, side, paused, models, now, last, first, onSeen }: StageProps) {
   const { phase, pair, pick, answer, problem, round } = state;
@@ -227,11 +229,20 @@ function Stage({ state, feed, side, paused, models, now, last, first, onSeen }: 
   const shownAt = useRef(0);
   const downAt = useRef(0);
 
+  // The first pair plays while it loads: on a phone connection it starts after 2 seconds instead of 6.
+  // The following ones have been loaded ahead. One that is not nearly there yet plays while it loads, too.
+  const whole = useMemo(() => {
+    if (!pair?.light || !state.at || saver()) return false;
+    const urls = [pair.side_a.video_url, pair.side_b.video_url];
+    const loads = urls.map((u) => loadFilm(u, false));
+    if (loads.every((l) => l.size > 0 && l.got >= l.size * NEARLY)) return true;
+    urls.forEach(dropFilm);
+    return false;
+  }, [pair]);
+
   const show = useTogether([pair?.side_a.video_url ?? "", pair?.side_b.video_url ?? ""], {
     autoplay,
-    // The first pair plays while it loads: on a phone connection it starts after 2 seconds instead of 6.
-    // The following ones have been loaded ahead.
-    whole: Boolean(pair?.light) && state.at > 0 && !saver(),
+    whole,
     onTime(at) {
       const step = at - before.current;
       before.current = at;
