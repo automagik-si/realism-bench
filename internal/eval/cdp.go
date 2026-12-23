@@ -78,6 +78,8 @@ type cdpClient struct {
 
 	navigated atomic.Bool // Page.navigate was sent, so code of the submission may have run
 
+	timedOut atomic.Bool // a call got no answer in time, or the page never became ready
+
 	// The last change that the evaluator made to the scene, for capturePNG: redraw makes it again, or is
 	// nil if it must not be repeated; stepTook is its time with all redraws; lostBefore is the number of
 	// lost frames before it.
@@ -320,6 +322,7 @@ func (c *cdpClient) callTimeout(method string, params any, timeout time.Duration
 	defer cancel()
 	raw, err := c.callContext(ctx, method, params)
 	if errors.Is(err, context.DeadlineExceeded) {
+		c.timedOut.Store(true)
 		return nil, fmt.Errorf("cdp %s timeout (%v)", method, timeout)
 	}
 	return raw, err
@@ -663,6 +666,7 @@ func (c *cdpClient) changeScene(limit time.Duration, change func(limit time.Dura
 	c.stepTook, c.redraw = 0, nil
 	again := func() error {
 		if c.stepTook >= limit {
+			c.timedOut.Store(true)
 			return fmt.Errorf("the step with its lost frames took longer than %v", limit)
 		}
 		c.lostBefore = c.lostFrames.Load()

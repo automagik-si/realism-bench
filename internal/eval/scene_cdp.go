@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/automagik-si/realism-bench/v2/internal/app"
@@ -360,6 +361,7 @@ func navigateAndWaitContract(cdp *cdpClient, targetURL string, timeout time.Dura
 		}
 		time.Sleep(120 * time.Millisecond)
 	}
+	cdp.timedOut.Store(true)
 	return contractInfo{}, "", fmt.Errorf("window.realismBench contract did not initialize within %v", timeout)
 }
 
@@ -553,7 +555,8 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 		_ = store.SaveEval(bundle.Dir, rep)
 		return rep, nil
 	}
-	defer stopProcessGroup(srvCmd)
+	stopServer := sync.OnceFunc(func() { stopProcessGroup(srvCmd) })
+	defer stopServer()
 
 	// 7. Launch Chrome for conformance probes + deterministic frame-by-frame capture
 	capW, capH := task.Scene.Capture.Width, task.Scene.Capture.Height
@@ -622,6 +625,7 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 	// Axis 1/3)
 	var (
 		fpsErr    error
+		fpsSlow   bool // an attempt drew almost nothing or timed out
 		fpsLoaded bool // an attempt got as far as the submission, so the result is the submission's
 	)
 	if !opts.SkipFPS && probeErr == nil {
@@ -638,6 +642,7 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 			defer fpsSess.Close()
 			defer func() { fpsLoaded = fpsLoaded || fpsSess.cdp.navigated.Load() }()
 			merr := measureSceneRealtimeFPS(ctx, fpsSess.cdp, baseURL, rep.EvalSeed, task, fpsDur, pol, &rep)
+			fpsSlow = fpsSlow || errors.Is(merr, errTooFewFrames) || fpsSess.cdp.timedOut.Load()
 			// Runtime hook hits and disallowed requests count from every attempt, failed or not.
 			collectSessionTelemetry(fpsSess.cdp, &rep)
 			return rep.AvgFPS, merr
@@ -662,6 +667,19 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 	// run that failed the gate keeps its verdict: no frame rate can change it.
 	if rep.Passed && !fpsLoaded && errors.Is(fpsErr, errChromeStart) {
 		return runstore.EvalReport{}, notEvaluated(bundle, fpsErr)
+	}
+
+	// A timeout may be the reason for this result. The page and the server of the submission end first, so
+	// that nothing of it can make the machine look slow.
+	tooSlow := sess.cdp.timedOut.Load() && rep.FailureReason != "" // the gate or the film
+	if rep.Passed && fpsErr != nil && fpsSlow {
+		tooSlow = true
+	}
+	if tooSlow && !hasFaultOfItsOwn(&rep) {
+		stopServer()
+		if err := checkMachine(ctx, capW, capH, logStep); err != nil {
+			return runstore.EvalReport{}, notEvaluated(bundle, err)
+		}
 	}
 
 	if err := store.SaveEval(bundle.Dir, rep); err != nil {
@@ -1421,7 +1439,7 @@ func computeRealtimeFPS(ctx context.Context, samples [][3]float64, task tasks.Ta
 		return err
 	}
 	if len(samples) < 4 {
-		return fmt.Errorf("insufficient frames: < 4 (got %d)", len(samples))
+		return fmt.Errorf("%w (got %d)", errTooFewFrames, len(samples))
 	}
 	baseWallMs := samples[0][2]
 	samples = samples[2:] // skip initial startup frames

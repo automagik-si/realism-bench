@@ -203,6 +203,19 @@ On the board of 2026-12-22, pinning would have lowered five rows by one scene ea
 
 A local store can be classified without publishing or editing anything, through `failure` in a correction record.
 
+### 6.2 When the evaluating machine is too slow
+
+A step of the evaluation that gets no answer in time can mean two things: the scene hangs, or the machine is busy. The evaluator tells them apart with one measurement.
+
+- **When:** a step timed out and the run failed or has no film, or a run that passed has no frame rate because the attempts drew fewer than four frames or timed out. A run that broke a rule no slow machine can break, such as a forbidden asset or a page error, keeps its verdict without a measurement.
+- **How:** the evaluator ends the Chrome and the server of the submission, starts a new Chrome, and times a page that only clears its canvas. The fastest of up to three frames counts.
+- **Slow too** (more than 1 second for a frame with its picture): the run is **not evaluated**. No new verdict is saved, so this attempt shows the run neither as passed nor as failed. It counts once it is evaluated again.
+- **Fast:** the result stands. A scene that hangs fails, and a scene too heavy to measure keeps its 0 performance points.
+
+A scene cannot reach "not evaluated" by hanging or by loading the processor or the graphics card, because none of its processes run during the measurement.
+
+**What this cannot do.** A machine that was busy only for a moment is fast again when it is measured, so that run fails as before. The build and the server of a submission run as ordinary programs of the operator, so one that hides a process on purpose could still slow the machine down. `realism-bench check` does not make this measurement.
+
 ## 7. What really ran
 
 The runner fills two optional fields in `meta.json`:
