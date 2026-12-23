@@ -10,10 +10,10 @@ import {
 } from "../values.ts";
 import {
   countText, criterionName, criterionText, effortText, failureFacts, failureNotes, idText, isSuite2Scoring, judgePrograms, judgeWord, modelName, notCountedText, points,
-  orderText, programText, runNotes, scoreParts, servedText, severalJudges, withoutReferences,
+  orderText, programText, rankText, runNotes, scoreParts, servedText, severalJudges, withoutReferences,
 } from "../plain.ts";
-import { ANGLES, CHECKS, findScene, sceneName, sceneOf, timecode, type Scene } from "../scenes.ts";
-import type { EvalReport, PanelReport, RunBundle, RunScoreSummary } from "../types";
+import { ANGLES, CHECKS, findScene, SCENES, sceneName, sceneOf, timecode, type Scene } from "../scenes.ts";
+import type { EvalReport, LeaderboardRow, PanelReport, RunBundle, RunScoreSummary } from "../types";
 import { buildAgentCopyText, formatContextSlots, formatTokens, friendlyModelName } from "../types";
 
 interface Props {
@@ -122,15 +122,18 @@ export function RunView({ run, voteCutoff, counts }: { run: RunBundle; voteCutof
   // The total of a failure is always 0. Only one that counts has a score.
   const scored = !failed || counts === true || !isSuite2Scoring(score?.scoring_version);
   const total = scored ? given(score?.total) : null;
+  const board = useBoard(NO_FILTERS, askedCutoff(voteCutoff));
+  const mine = board.data?.rows.find((r) => r.scene_scores?.some((s) => s.run_id === meta.id));
 
   return (
     <>
+      {scene && meta.suite_version === "2.0" && <Scenes run={run} scene={scene} mine={mine} cutoff={board.cutoff} />}
       <Film run={run} scene={scene} />
       <div className="page run">
         <header className="run-head">
           <dl className="run-marks">
             <div>
-              <dt>Score</dt>
+              <dt>Score for this scene</dt>
               <dd>{total === null ? <span className="none">{failed && counts === null ? "Not known" : "No score"}</span> : points(total)}{total !== null && <small>of 10,000{ev?.passed && isSuite2Scoring(score?.scoring_version) && mark === null ? ", still without the picture score" : ""}</small>}</dd>
             </div>
             <div>
@@ -149,6 +152,15 @@ export function RunView({ run, voteCutoff, counts }: { run: RunBundle; voteCutof
                 {costNote && <small>{costNote}</small>}
               </dd>
             </div>
+            {!board.data && !board.failed && scene && !failed && meta.suite_version === "2.0" && (
+              <div className="run-overall" aria-hidden="true"><dt>&nbsp;</dt><dd>&nbsp;</dd></div>
+            )}
+            {mine && given(mine.score) !== null && (
+              <div className="run-overall">
+                <dt>{modelName(mine)}, all five scenes</dt>
+                <dd>{points(mine.score)}<small><Link href="/#ranking">{rankText(mine) ? `rank ${rankText(mine)}` : "no rank"}</Link></small></dd>
+              </div>
+            )}
           </dl>
         </header>
         {notes.length > 0 && <ul className="notes">{notes.map((n) => <li key={n}>{n}</li>)}</ul>}
@@ -158,6 +170,25 @@ export function RunView({ run, voteCutoff, counts }: { run: RunBundle; voteCutof
       </div>
       {scene && meta.suite_version === "2.0" && <Others scene={scene} current={meta.id} voteCutoff={voteCutoff} />}
     </>
+  );
+}
+
+/** The five scenes of this model, with the same look as the choice of a scene on the home page. */
+function Scenes({ run, scene, mine, cutoff }: { run: RunBundle; scene: Scene; mine?: LeaderboardRow; cutoff: string }) {
+  return (
+    <nav className="room run-scenes" aria-label={`Scenes by ${modelName(run.meta)}`}>
+      <ul className="scenes">
+        {SCENES.map((s) => {
+          const id = s.id === scene.id ? run.meta.id : mine && sceneOf(mine, s.id)?.run_id;
+          const name = <><span className="scene-long">{s.name}</span><span className="scene-short" aria-hidden="true">{s.short}</span></>;
+          return (
+            <li key={s.id}>
+              {id ? <Link className="scene-choice" {...runLink(id, cutoff)} aria-current={s.id === scene.id ? "page" : undefined}>{name}</Link> : <span className="scene-choice off">{name}</span>}
+            </li>
+          );
+        })}
+      </ul>
+    </nav>
   );
 }
 
@@ -357,9 +388,17 @@ function Judging({ run, mark, failed }: { run: RunBundle; mark: number | null; f
       <section aria-labelledby="judges">
         <h2 id="judges">What the judges said</h2>
         <p className="lead">{lead} {score?.judge_panel && `Judge panel: ${idText(score.judge_panel)}.`}</p>
-        <div className="panel">
-          {counted.map((j) => <Seat key={j.judge_model} report={j} />)}
-        </div>
+        <Agreement judges={counted} mark={mark} />
+        {counted.some((j) => j.summary && !hasPoints(j)) && (
+          <div className="panel">
+            {counted.filter((j) => j.summary && !hasPoints(j)).map((j) => (
+              <article key={j.judge_model}>
+                <h3>{friendlyModelName(j.judge_model)}</h3>
+                <p className="cut">{withoutReferences(j.summary!)}</p>
+              </article>
+            ))}
+          </div>
+        )}
         <Criteria judges={counted} />
         {counted.some(hasPoints) && (
           <div className="panel points">
@@ -416,18 +455,62 @@ function Judging({ run, mark, failed }: { run: RunBundle; mark: number | null; f
   );
 }
 
+/** What each judge gave, on one scale, so that it shows at a glance how far they agree. */
+function Agreement({ judges, mark }: { judges: PanelReport[]; mark: number | null }) {
+  const rows = judges.flatMap((j) => {
+    const raw = given(j.overall);
+    return raw === null ? [] : [{ j, raw, value: raw + (j.correction ?? 0) }];
+  });
+  if (!rows.length) return null;
+  const values = rows.map((r) => r.value);
+  const apart = Math.max(...values) - Math.min(...values);
+  const at = (v: number) => ({ left: `${Math.min(100, Math.max(0, v))}%` });
+  return (
+    <div className="agreement">
+      {rows.length > 1 && (
+        <p className="agreement-gap">{Number(apart.toFixed(1)) === 0 ? "The judges gave the same score." : `${rows.length > 2 ? "The highest and the lowest score" : "The two scores"} are ${countText(Number(apart.toFixed(1)), "point")} apart.`}</p>
+      )}
+      {rows.some(({ j }) => j.correction) && <p className="agreement-why">Judges use the scale differently, so each has a fixed correction.</p>}
+      <dl>
+        {rows.map(({ j, raw, value }) => (
+          <div key={j.judge_model}>
+            <dt>
+              {friendlyModelName(j.judge_model)}
+              {j.correction ? <small>gave {raw.toFixed(1)}, corrected by {j.correction > 0 ? "+" : ""}{j.correction}</small> : null}
+            </dt>
+            <dd>
+              <span className="scale" aria-hidden="true">
+                {mark !== null && <i className="scale-mean" style={at(mark)} />}
+                <i className="scale-dot" style={at(value)} />
+              </span>
+              <span className="num">{value.toFixed(1)}<small> of 100</small></span>
+            </dd>
+          </div>
+        ))}
+        {mark !== null && rows.length > 1 && (
+          <div className="agreement-mean">
+            <dt>Mean, the picture score</dt>
+            <dd>
+              <span className="scale" aria-hidden="true"><i className="scale-mean" style={at(mark)} /></span>
+              <span className="num">{mark.toFixed(1)}<small> of 100</small></span>
+            </dd>
+          </div>
+        )}
+      </dl>
+    </div>
+  );
+}
+
+/** A report that does not count, and why. */
 function Seat({ report: j }: { report: PanelReport }) {
   return (
     <article className="seat">
       <h3>{friendlyModelName(j.judge_model)}</h3>
       <p className="seat-mark">
         {given(j.overall) === null ? "No score" : j.overall.toFixed(1)}
-        <small>
-          {given(j.overall) !== null && "of 100"}
-          {j.counted && j.correction ? `, corrected by ${j.correction > 0 ? "+" : ""}${j.correction} because judges use the scale differently` : ""}
-        </small>
+        <small>{given(j.overall) !== null && "of 100"}</small>
       </p>
-      {j.counted ? j.summary && !hasPoints(j) && <p className="cut">{withoutReferences(j.summary)}</p> : <p className="none">{notCountedText(j.reason)}</p>}
+      <p className="none">{notCountedText(j.reason)}</p>
     </article>
   );
 }
@@ -522,6 +605,7 @@ function Checks({ run, ev, scene, scored }: { run: RunBundle; ev: EvalReport; sc
   return (
     <section aria-labelledby="checks">
       <h2 id="checks">{done.length ? "How it was checked" : "Details"}</h2>
+      {ev.passed && done.length > 0 && done.every(([k]) => ev[k]) && <p className="lead">This scene passed all {done.length} checks. They run by themselves, without a judge.</p>}
       <ul className="checks">
         {done.map(([k, label]) => (
           <li key={k} className={ev[k] ? "pass" : "fail"}>

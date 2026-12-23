@@ -93,7 +93,7 @@ export function App() {
     if (route.page !== "run") document.title = TITLES[route.page];
     if (firstPlace.current === place) return;
     firstPlace.current = "";
-    window.scrollTo(0, 0);
+    if (!window.location.hash) window.scrollTo(0, 0); // else the page goes to that part itself
     main.current?.focus({ preventScroll: true });
   }, [place, route.page]);
 
@@ -111,7 +111,7 @@ export function App() {
     <>
       <FamilyDrawer open={drawer} onClose={() => setDrawer(false)} />
       <div className="shell" data-family-page>
-        <PrivacyNotice />
+        <PrivacyNotice low={["home", "run", "about"].includes(route.page)} />
         <header className="topbar">
           <button
             type="button"

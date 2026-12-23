@@ -11,6 +11,9 @@
 .parts-bar i { display: block; height: 100%; background: var(--accent); }
 .parts tfoot th, .parts tfoot td { border-top: 1px solid var(--border-hi); }
 
+.meter { display: block; height: 8px; border-radius: 4px; background: var(--border-hi); overflow: hidden; }
+.meter i { display: block; height: 100%; background: var(--accent); }
+
 .facts { display: grid; align-content: start; }
 .facts > div { display: grid; grid-template-columns: minmax(120px, 38%) minmax(0, 1fr); gap: 16px; padding: 7px 0; border-top: 1px solid var(--border); }
 .facts > div:first-child { border-top: 0; }

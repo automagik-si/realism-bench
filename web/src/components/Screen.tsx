@@ -23,6 +23,7 @@ export function Screen({ rows, index, moment, shown, cutoff, onMoment, onIndex, 
   const dialog = useRef<HTMLDialogElement>(null);
   const [other, setOther] = useState(-1);
   const [edge, setEdge] = useState(50);
+  const [playing, setPlaying] = useState(false);
 
   useEffect(() => {
     const el = dialog.current;
@@ -58,7 +59,7 @@ export function Screen({ rows, index, moment, shown, cutoff, onMoment, onIndex, 
     <dialog ref={dialog} className="room screen" aria-label={`${modelName(row)}, ${shown.scene.name}`} onClose={onClose} onKeyDown={onKey}>
       <div className="screen-in">
         <div className="screen-top">
-          <MomentPicker moment={moment} onChange={onMoment} />
+          <MomentPicker moment={moment} shown={shown} onChange={onMoment} playing={playing} onPlaying={setPlaying} />
           <button type="button" className="button quiet" onClick={() => dialog.current?.close()}>
             Close
           </button>

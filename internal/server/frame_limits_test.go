@@ -158,8 +158,8 @@ func TestTooManyFramesAtOnceGetTheOriginal(t *testing.T) {
 		}
 		return w
 	}
-	if w := ask("w=320", raw); w.Code != 0 {
-		t.Errorf("a visitor got %d instead of the original", w.Code)
+	if w := ask("w=320", raw); w.Code != 0 || w.Header().Get("Cache-Control") != "no-store" {
+		t.Errorf("a visitor got %d, %v instead of the original that no cache keeps", w.Code, w.Header())
 	}
 	if w := ask("w=320&share=1", raw); w.Code != http.StatusServiceUnavailable || w.Header().Get("Retry-After") == "" || w.Header().Get("Cache-Control") != "no-store" {
 		t.Errorf("a link preview got %d, %v", w.Code, w.Header())
@@ -175,8 +175,10 @@ func TestTooManyFramesAtOnceGetTheOriginal(t *testing.T) {
 	if w := ask("w=320&share=1", raw); w.Code != http.StatusOK || w.Header().Get("Content-Type") != "image/jpeg" {
 		t.Errorf("later, a link preview got %d, %v", w.Code, w.Header())
 	}
-	if w := ask("w=320&share=1", []byte("not a png")); w.Code != 0 {
-		t.Errorf("a file that never works got %d, as if it were worth another try", w.Code)
+	for _, query := range []string{"w=320", "w=320&share=1"} {
+		if w := ask(query, []byte("not a png")); w.Code != 0 || w.Header().Get("Cache-Control") != "" {
+			t.Errorf("a file that never works got %d, %v, as if it were worth another try", w.Code, w.Header())
+		}
 	}
 }
 

@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId } from "react";
 import { SCENES, timecode, type Scene } from "../scenes.ts";
 
 export interface Moment {
@@ -9,19 +9,28 @@ export interface Moment {
 interface Props {
   moment: Moment;
   onChange: (next: Moment) => void;
+  /** What the pictures show. They follow the moment once they have loaded. */
+  shown: Moment;
+  /** The pictures step through the moments by themselves. */
+  playing: boolean;
+  onPlaying: (on: boolean) => void;
+}
+
+export function nextMoment({ scene, stop }: Moment): Moment {
+  return { scene, stop: (stop + 1) % scene.stops.length };
 }
 
 /** The two controls of the wall: which scene, and which second of it. */
-export function MomentPicker({ moment, onChange }: Props) {
+export function MomentPicker({ moment, shown, onChange, playing, onPlaying: setPlaying }: Props) {
   const name = useId();
   const { scene, stop } = moment;
-  const [playing, setPlaying] = useState(false);
 
   useEffect(() => {
-    if (!playing) return;
-    const timer = window.setTimeout(() => onChange({ scene, stop: (stop + 1) % scene.stops.length }), 1600);
+    // The next step waits for the pictures of this one, or on a slow line none would ever show.
+    if (!playing || shown !== moment) return;
+    const timer = window.setTimeout(() => onChange(nextMoment(moment)), 1200);
     return () => window.clearTimeout(timer);
-  }, [playing, scene, stop, onChange]);
+  }, [playing, moment, shown, onChange]);
 
   return (
     <div className="moment">
@@ -50,7 +59,7 @@ export function MomentPicker({ moment, onChange }: Props) {
           className="play"
           aria-pressed={playing}
           aria-label={playing ? "Stop" : "Step through the moments"}
-          onClick={() => setPlaying((p) => !p)}
+          onClick={() => setPlaying(!playing)}
         >
           <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">
             {playing ? <path d="M4 3h3v10H4zM9 3h3v10H9z" /> : <path d="M4.5 2.5v11l9-5.5z" />}

@@ -11,8 +11,11 @@ function readDismissed(): boolean {
   }
 }
 
-/** Explains cookies, anonymous votes and AI labels once. It takes its own space and covers nothing. */
-export function PrivacyNotice() {
+/**
+ * Explains cookies, anonymous votes and AI labels once. It comes first for the keyboard and for screen
+ * readers. low puts it at the bottom edge of the window, which pages for voting need for themselves.
+ */
+export function PrivacyNotice({ low = false }: { low?: boolean }) {
   const [dismissed, setDismissed] = useState(readDismissed);
   const [open, setOpen] = useState(false); // phones show one line of the text until then
   if (dismissed) return null;
@@ -27,10 +30,10 @@ export function PrivacyNotice() {
   }
 
   return (
-    <aside className={open ? "privacy open" : "privacy"} aria-label="Privacy and AI notice">
+    <aside className={`privacy${open ? " open" : ""}${low ? " low" : ""}`} aria-label="Privacy and AI notice">
       <p id="privacy-text">
-        No tracking cookies — only an essential sign-in cookie when you vote with Automagik ID. Public votes use anonymous hashes, and AI
-        outputs are labeled.{" "}
+        <strong>No tracking cookies.</strong> Only an essential sign-in cookie when you vote with Automagik ID. Public votes use anonymous
+        hashes, and AI outputs are labeled.{" "}
         <a href={PRIVACY_POLICY_URL} target="_blank" rel="noopener noreferrer">
           Privacy policy
         </a>

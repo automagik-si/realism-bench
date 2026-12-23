@@ -26,8 +26,9 @@ const (
 	frameCacheBytes  = 48 << 20
 	// What an entry costs besides its picture, so that remembered failures are limited too.
 	frameEntryBytes = 512
-	// Frames being made or waiting for their turn. Past that, requests get the original.
-	frameMaxJobs = 64
+	// Frames being made or waiting for their turn. Past that, requests get the original. The home page
+	// alone asks for about 120 when somebody scrolls through it.
+	frameMaxJobs = 256
 	// Stored frames are 1920x1080 with 8 bits per channel, 2 to 4 MB. Anything beyond these limits
 	// is served as it is, before its pixels are read.
 	frameMaxPixels    = 2560 * 1440
@@ -144,6 +145,11 @@ func (c *frameCache) serveSmallFrame(w http.ResponseWriter, r *http.Request, k f
 			w.Header().Set("Retry-After", "30")
 			http.Error(w, "too many pictures at once", http.StatusServiceUnavailable)
 			return true
+		}
+		if !known {
+			// The original goes out once. A cache in front of the server would otherwise keep these
+			// megabytes under the address of the small picture, for everybody.
+			w.Header().Set("Cache-Control", "no-store")
 		}
 		// ServeContent finds the size by seeking and starts from the beginning.
 		return false

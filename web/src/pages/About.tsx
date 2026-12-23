@@ -67,7 +67,7 @@ export function AboutView({ data, wrong }: { data: LeaderboardResponse | null; w
         </ul>
         <p>
           Photos, 3D files, fonts and downloads are not allowed. The camera path is fixed, so every model films the same shot.
-          {example && ` These pictures were coded by ${modelName(example)}.`}
+          {example ? ` These pictures were coded by ${modelName(example)}.` : !data && <span className="waiting" aria-hidden="true"> These pictures were coded by one model.</span>}
         </p>
       </section>
 
@@ -116,12 +116,14 @@ export function AboutView({ data, wrong }: { data: LeaderboardResponse | null; w
           </table>
         </section>
 
-        <section aria-labelledby="judging">
-          <h2 id="judging">AI models are the judges</h2>
-          <p className="lead">
-            A judge gets the film, still pictures, the program and the results of the checks. It scores the points on a fixed list for each scene,
-            then gives the picture 0 to 100. That is an opinion, not a measurement.
-          </p>
+        <section className="about-split" aria-labelledby="judging">
+          <div>
+            <h2 id="judging">AI models are the judges</h2>
+            <p className="lead">
+              A judge gets the film, still pictures, the program and the results of the checks. It scores the points on a fixed list for each scene,
+              then gives the picture 0 to 100. That is an opinion, not a measurement.
+            </p>
+          </div>
           <ul className="points-list">
             <li>
               <strong>No model judges itself.</strong> {panel && "A score from a judge of the model's own company does not count either."}
@@ -151,7 +153,7 @@ export function AboutView({ data, wrong }: { data: LeaderboardResponse | null; w
           </ul>
         </section>
 
-        <section aria-labelledby="provisional">
+        <section className="about-split" aria-labelledby="provisional">
           <h2 id="provisional">What the scores cannot tell you yet</h2>
           <ul className="points-list">
             {standing && <li><strong>{standing.title}</strong> {standing.body}</li>}
@@ -197,6 +199,10 @@ export function AboutView({ data, wrong }: { data: LeaderboardResponse | null; w
             ]}
           />
         </details>
+        <div className="buttons">
+          <Link className="button" href="/">See the results</Link>
+          <Link className="button quiet" href="/rate">Rate a film</Link>
+        </div>
       </div>
     </div>
   );
