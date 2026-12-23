@@ -272,18 +272,25 @@ Four checks are stricter for Season 1. They make up **gate 2**. Gate 1 is every 
 
 **New dependencies:** `github.com/evanw/esbuild` 0.28.2 and `github.com/tdewolff/parse/v2` 2.25.0, both under the MIT licence and pure Go, and the HTML parser of `golang.org/x/net`, which was a dependency before. The program grows from 18.6 to 23.6 MB. The check takes 0.13 seconds for a scene on average.
 
-**Measured effect.** All 216 local runs that had passed were built and checked again with gate 2, without film and frame rate. Two of them are the unchanged starter scene, which fails gate 1 today as well. Of the other 214:
+**Measured effect.** Stored runs that had passed were built and checked again with gate 2, without film and frame rate. This is not a new evaluation: the published verdicts and scores stay.
 
-| Check | Runs that fail it |
-| --- | --- |
-| a | 2, with a difference of 61.3 and 29.8 where 1.0 is the limit. Both are runs of `r-rain-window` |
-| b | 0 |
-| c | 0 |
-| d | 1, a run of `r-wet-lot` that imports a file of `postprocessing` by its path |
+| Check | Measured on | Runs that fail it |
+| --- | --- | --- |
+| a | 162 runs, every combination of scene, model and program at least once | 2, both of `r-rain-window` |
+| b | the same | 0 |
+| c | the same | 0 |
+| d | all 231 runs | 1, a run of `r-wet-lot` that imports a file of `postprocessing` by its path |
 
-One more run failed, but not because of gate 2: a free camera view of `r-glass-counter` is so dark that an old check passes or fails it depending on the seed. The other 210 pass.
+**Both failures of (a) are real.** Drawing the same moment again and again shows it:
 
-Afterwards (a) and (d) were corrected, because they could fail honest scenes. (d) was measured again: of all 231 stored runs that had passed by then, it fails the same single run. In one other run it could not read two pieces of code in a scratch folder, which passes with a warning. **(a) was not measured again yet.** This must happen before Season 1 opens. This measurement is not a new evaluation: the published verdicts and scores stay.
+- One scene alternates between two pictures that differ by 74, where 1.0 is the limit. It draws the background of its glass before it moves the rain, and reads the depth of the frame before in every second frame.
+- The other one shows a wrong picture right after a free camera view, 134 away from every later picture of the same moment. Its lens blur uses the depth of the frame before. Here the extra frames of (a) make an older check fail, the one before the flip of the sign.
+
+**Three other runs fail, but not because of gate 2.** One is the unchanged starter scene. In the other two, an older check depends on the random seed of the evaluation: a free camera view of one `r-wet-lot` is sometimes too dark (it passed four of five times), and one `r-rain-window` sometimes changes too little under another seed (it passed two of five times). The other 156 pass.
+
+In one run, (d) could not read two pieces of code in a scratch folder. It passes with a warning.
+
+**A frame that Chrome loses can fail an honest scene, in both gates.** The check of the live playback compares one picture of it with a `seek()` to the same moment. Sometimes Chrome reports that it could not copy a new picture, and the screenshot shows an older one. In 480 playbacks of one test scene on a busy machine this happened 27 times, and 3 of them failed. The picture was then the one from 0.03 to 0.08 seconds before. The 453 playbacks without a lost frame all passed. The report names a lost frame, but the check has no second try, because a scene must not be able to cause one. This was so before gate 2, and nothing is loosened here.
 
 **From when.** The switch is `opens_at` of the season record, and there is no second one:
 
