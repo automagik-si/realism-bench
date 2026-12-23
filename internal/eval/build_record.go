@@ -71,14 +71,15 @@ func buildScene(ctx context.Context, workDir string, cfg app.Config, pol Policy)
 		return sceneBuild{}, err
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, buildTimeout) // for both builds together
-	defer cancel()
+	limit := buildTimeout // for both builds together
 	dist := filepath.Join(workDir, "dist")
 	own, alone := "", onlyVite(workDir, cfg.Build)
 	if !alone {
-		if code, out := runShell(ctx, workDir, cfg.Build, buildTimeout, nil); code != 0 {
+		code, out, took := runShellTimed(ctx, workDir, cfg.Build, limit, nil)
+		if code != 0 {
 			return sceneBuild{code: code, out: out}, nil
 		}
+		limit -= took
 		own, _ = HashDirSHA256(dist) // empty if that is not possible
 	}
 	if err := os.RemoveAll(dist); err != nil { // a file that Vite did not write has no record
@@ -87,7 +88,7 @@ func buildScene(ctx context.Context, workDir string, cfg app.Config, pol Policy)
 		}
 		return sceneBuild{code: 1, out: err.Error()}, nil // the scene made it so, and Vite could not clear it either
 	}
-	code, out := runShell(ctx, workDir, `node "$RB_BUILD_SCRIPT" "$RB_BUILD_RECORD"`, buildTimeout,
+	code, out := runShell(ctx, workDir, `node "$RB_BUILD_SCRIPT" "$RB_BUILD_RECORD"`, limit,
 		[]string{"RB_BUILD_SCRIPT=" + script, "RB_BUILD_RECORD=" + filepath.Join(dir, file)})
 	built := sceneBuild{code: code, out: out}
 	if code != 0 {

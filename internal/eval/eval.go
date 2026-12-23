@@ -247,11 +247,18 @@ func parseLenientConfig(raw []byte) (app.Config, error) {
 // runShell runs a command of a scene and gives its exit code and output. Programs that the command leaves behind
 // may write until the timeout. Then they are ended, and the exit code of the command still counts.
 func runShell(ctx context.Context, dir, script string, timeout time.Duration, extraEnv []string) (int, string) {
+	code, out, _ := runShellTimed(ctx, dir, script, timeout, extraEnv)
+	return code, out
+}
+
+// runShellTimed also gives the time of the command itself, without the wait for what it left behind.
+func runShellTimed(ctx context.Context, dir, script string, timeout time.Duration, extraEnv []string) (int, string, time.Duration) {
+	start := time.Now()
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	r, w, err := os.Pipe()
 	if err != nil {
-		return 1, err.Error()
+		return 1, err.Error(), 0
 	}
 	defer r.Close()
 	cmd := exec.Command("sh", "-c", script)
@@ -262,7 +269,7 @@ func runShell(ctx context.Context, dir, script string, timeout time.Duration, ex
 	err = cmd.Start()
 	_ = w.Close()
 	if err != nil {
-		return 1, err.Error()
+		return 1, err.Error(), 0
 	}
 
 	var out lockedBuffer
@@ -278,11 +285,14 @@ func runShell(ctx context.Context, dir, script string, timeout time.Duration, ex
 		}
 		close(exited)
 	}()
-	for _, done := range []chan struct{}{exited, written} {
-		select {
-		case <-done:
-		case <-ctx.Done():
-		}
+	select {
+	case <-exited:
+	case <-ctx.Done():
+	}
+	took := time.Since(start)
+	select {
+	case <-written:
+	case <-ctx.Done():
 	}
 	select {
 	case <-exited:
@@ -300,12 +310,12 @@ func runShell(ctx context.Context, dir, script string, timeout time.Duration, ex
 	case <-time.After(time.Second): // a program that left the group can keep the output open
 	}
 	if err == nil {
-		return 0, out.String()
+		return 0, out.String(), took
 	}
 	if ee, ok := err.(*exec.ExitError); ok {
-		return ee.ExitCode(), out.String()
+		return ee.ExitCode(), out.String(), took
 	}
-	return 1, out.String() + "\n" + err.Error()
+	return 1, out.String() + "\n" + err.Error(), took
 }
 
 func pickPort() (int, error) {
