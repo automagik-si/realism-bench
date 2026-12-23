@@ -151,14 +151,15 @@ func (s *Server) handleArenaRound(w http.ResponseWriter, r *http.Request) {
 		if mrand.IntN(2) == 1 {
 			sideA, sideB = sideB, sideA
 		}
-		id := randomHex(12)
+		id, light := randomHex(12), s.lightTogether(sideA, sideB)
 		open[i] = &blindPair{
-			ID: id, SuiteVersion: tasks.SuiteVersionV2, Task: p.task, Segment: p.seg,
+			ID: id, Light: light, SuiteVersion: tasks.SuiteVersionV2, Task: p.task, Segment: p.seg,
 			SideA: sideA, SideB: sideB, CreatedAt: time.Now(), Round: round,
 		}
 		pairs[i] = map[string]any{
 			"pair_id": id,
 			"task":    p.task,
+			"light":   light,
 			"side_a":  map[string]string{"video_url": "/api/v1/arena/video/" + id + "/a"},
 			"side_b":  map[string]string{"video_url": "/api/v1/arena/video/" + id + "/b"},
 		}

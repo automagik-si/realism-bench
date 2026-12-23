@@ -26,6 +26,7 @@ var roundModels = []string{
 type roundPair struct {
 	PairID string `json:"pair_id"`
 	Task   string `json:"task"`
+	Light  bool   `json:"light"`
 	SideA  struct {
 		VideoURL string `json:"video_url"`
 	} `json:"side_a"`
@@ -121,7 +122,7 @@ func TestRoundSaysNothingAboutTheModels(t *testing.T) {
 			pair := p.(map[string]any)
 			id := pair["pair_id"].(string)
 			want := map[string]any{
-				"pair_id": id, "task": pair["task"],
+				"pair_id": id, "task": pair["task"], "light": false, // about both films, see the next test
 				"side_a": map[string]any{"video_url": "/api/v1/arena/video/" + id + "/a"},
 				"side_b": map[string]any{"video_url": "/api/v1/arena/video/" + id + "/b"},
 			}
@@ -133,6 +134,51 @@ func TestRoundSaysNothingAboutTheModels(t *testing.T) {
 				t.Fatalf("a film header can tell the films apart: %v", h)
 			}
 		}
+	}
+}
+
+// Half of the films have a light clip. A pair shows two of them or none, says which, and its vote
+// keeps that.
+func TestRoundPairsAreLightOnBothSidesOrOnNone(t *testing.T) {
+	st, ts := roundServer(t)
+	runs, err := st.List("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, b := range runs {
+		if i%2 == 0 {
+			continue
+		}
+		if err := os.MkdirAll(filepath.Join(b.Dir, runstore.LightDir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(b.Dir, runstore.LightDir, "showcase.mp4"), []byte("light film"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seen := map[bool]int{}
+	for i := range 6 {
+		for _, p := range getRound(t, ts, fmt.Sprintf("voter=v%d", i)).Pairs {
+			for _, side := range []string{"a", "b"} {
+				_, _, film := call(t, "GET", ts.URL+"/api/v1/arena/video/"+p.PairID+"/"+side, nil)
+				if (string(film) == "light film") != p.Light {
+					t.Fatalf("pair with light=%t shows %q", p.Light, film)
+				}
+			}
+			if seen[p.Light]++; seen[p.Light] == 1 {
+				castVote(t, ts, map[string]any{"pair_id": p.PairID, "outcome": "A", "voter": "v"})
+				votes, err := st.ListVotes("")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := votes[len(votes)-1].Light; got != p.Light {
+					t.Errorf("vote on a pair with light=%t says %t", p.Light, got)
+				}
+			}
+		}
+	}
+	if seen[true] == 0 || seen[false] == 0 {
+		t.Fatalf("both kinds of pairs are needed: %v", seen)
 	}
 }
 

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useBallot, type Ballot } from "../ballot.ts";
+import { useBallot, type Ahead, type Ballot } from "../ballot.ts";
 import { Maker, SceneOf, VoteProblem, VotingNotice, VotingRoom } from "../components/VotingRoom";
 import { Link } from "../nav";
 import { SCENES } from "../scenes.ts";
@@ -11,11 +11,16 @@ type Outcome = "A" | "B" | "tie";
 const KEYS: Record<string, Outcome> = { a: "A", arrowleft: "A", b: "B", arrowright: "B", t: "tie" };
 const PICKED: Record<Outcome, string> = { A: "You chose film A.", B: "You chose film B.", tie: "You found them about the same." };
 
+const AHEAD: Ahead<ArenaPairResponse> = {
+  id: (pair) => pair.pair_id,
+  films: (pair) => (pair.light && pair.side_a && pair.side_b ? [pair.side_a.video_url, pair.side_b.video_url] : []),
+};
+
 export function Compare() {
   const [voter] = useState(getVoterID);
   const [task, setTask] = useState("");
   const query = new URLSearchParams({ suite: "2.0", ...(task && { task }), voter });
-  const ballot = useBallot<ArenaPairResponse, ArenaVoteResponse>(`/api/v1/arena/pair?${query}`, "/api/v1/arena/vote");
+  const ballot = useBallot<ArenaPairResponse, ArenaVoteResponse>(`/api/v1/arena/pair?${query}`, "/api/v1/arena/vote", AHEAD);
   return <CompareView ballot={ballot} voter={voter} task={task} setTask={setTask} />;
 }
 
@@ -105,6 +110,8 @@ export function CompareView({ ballot, voter, task, setTask }: Props) {
         </>
       }
       round={id}
+      light={Boolean(pair?.light)}
+      onLoaded={ballot.prepare}
       onSkip={() => next()}
       onKey={onKey}
       status={done ? `Your answer is saved. ${picked}` : phase === "saving" ? "Saving your answer" : ""}

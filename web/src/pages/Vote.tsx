@@ -207,7 +207,9 @@ function Stage({ state, feed, side, paused, models, now, last, onSeen }: StagePr
 
   const show = useTogether([pair?.side_a.video_url ?? "", pair?.side_b.video_url ?? ""], {
     autoplay,
-    whole: Boolean(round?.light),
+    // The first pair plays while it loads: on a phone connection it starts after 2 seconds instead of 6.
+    // The following ones have been loaded ahead.
+    whole: Boolean(pair?.light) && state.at > 0 && !saver(),
     onTime(at) {
       const step = at - before.current;
       before.current = at;
@@ -238,9 +240,9 @@ function Stage({ state, feed, side, paused, models, now, last, onSeen }: StagePr
   // The next films are fetched while these play. With data saver nothing is loaded that may not be seen.
   const coming = round?.pairs[state.at + 1];
   useEffect(() => {
-    if (!round?.light || !coming || !playing || saver()) return;
+    if (!coming?.light || !playing || saver()) return;
     preloadFilms([coming.side_a.video_url, coming.side_b.video_url]);
-  }, [round, coming, playing]);
+  }, [coming, playing]);
   const waiting = useRef<string[]>([]);
   waiting.current = coming ? [coming.side_a.video_url, coming.side_b.video_url] : [];
   useEffect(() => () => waiting.current.forEach(dropFilm), []);

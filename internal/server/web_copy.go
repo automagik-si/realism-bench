@@ -10,6 +10,7 @@ import (
 	"path"
 
 	"github.com/automagik-si/realism-bench/v2/internal/runstore"
+	"github.com/automagik-si/realism-bench/v2/internal/tasks"
 )
 
 const webCopyDir = "web" // the directory of runstore.WebCopyFile
@@ -37,9 +38,48 @@ func openRealDir(root *os.Root, name string) (*os.Root, error) {
 	return sub, nil
 }
 
-// removeWebCopy deletes the run's web copy, if it has one. The media handler never serves a
-// copy behind a symlink or a path that is not a regular file, so those need no removal.
-func (s *Server) removeWebCopy(dir string) error {
+// smallCopy is a small MP4 made from another film of the same run. Copies are optional, and every
+// path of one is opened inside the run directory without following symlinks.
+type smallCopy struct {
+	what      string // for messages
+	dir, name string
+	source    string            // the film it was made from, relative to the run directory
+	limit     func(int64) int64 // the largest size, given the size of the source
+	limitText string            // that rule in words
+	exact     int64             // the only size allowed, 0 for any
+}
+
+func webCopy() smallCopy {
+	return smallCopy{
+		what: "web copy", dir: webCopyDir, name: path.Base(runstore.WebCopyFile), source: "showcase.mp4",
+		limit:     func(master int64) int64 { return min(master-1, runstore.WebCopyMaxBytes) },
+		limitText: fmt.Sprintf("a web copy must be smaller than its master and at most %d bytes", runstore.WebCopyMaxBytes),
+	}
+}
+
+// lightClip describes the light clip of segments/<name> of a run of this scene. Its size is fixed,
+// also when that is more than the segment has: the size of a blind clip must not name its run.
+func lightClip(task, name string) (smallCopy, bool) {
+	t, err := tasks.Load(task)
+	if err != nil {
+		return smallCopy{}, false
+	}
+	seconds, ok := t.ArenaSegmentSeconds(name)
+	if !ok {
+		return smallCopy{}, false
+	}
+	size := runstore.LightClipBytes(seconds)
+	return smallCopy{
+		what: "light clip", dir: runstore.LightDir, name: name, source: "segments/" + name,
+		limit:     func(int64) int64 { return size },
+		limitText: fmt.Sprintf("the light clip of this segment must have exactly %d bytes", size),
+		exact:     size,
+	}, true
+}
+
+// removeSmallCopy deletes the copy, if the run has it. No handler serves a copy behind a symlink or
+// a path that is not a regular file, so those need no removal.
+func (s *Server) removeSmallCopy(dir string, c smallCopy) error {
 	s.patchMu.Lock()
 	defer s.patchMu.Unlock()
 	root, err := os.OpenRoot(dir)
@@ -47,81 +87,93 @@ func (s *Server) removeWebCopy(dir string) error {
 		return err
 	}
 	defer root.Close()
-	web, err := openRealDir(root, webCopyDir)
+	sub, err := openRealDir(root, c.dir)
 	if errors.Is(err, os.ErrNotExist) || errors.Is(err, errNotRealDir) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	defer web.Close()
-	name := path.Base(runstore.WebCopyFile)
-	st, err := web.Lstat(name)
+	defer sub.Close()
+	st, err := sub.Lstat(c.name)
 	if errors.Is(err, os.ErrNotExist) || (err == nil && st.IsDir()) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	return web.Remove(name)
+	return sub.Remove(c.name)
 }
 
-// saveWebCopy stores the small copy of showcase.mp4 that the run page plays. The whole file
-// comes in one request and replaces the old copy only once complete, so a broken upload never
-// hides the master behind half a video. Every path is opened inside the run directory without
-// following symlinks.
-func (s *Server) saveWebCopy(w http.ResponseWriter, r *http.Request, dir string) {
+// statSource looks at the film that a copy was made from. Only a real file in a real directory counts.
+func statSource(root *os.Root, rel string) (os.FileInfo, error) {
+	if sub := path.Dir(rel); sub != "." {
+		dir, err := openRealDir(root, sub)
+		if err != nil {
+			return nil, err
+		}
+		defer dir.Close()
+		root = dir
+	}
+	st, err := root.Lstat(path.Base(rel))
+	if err == nil && !st.Mode().IsRegular() {
+		err = os.ErrNotExist
+	}
+	return st, err
+}
+
+// saveSmallCopy stores a copy. The whole file comes in one request and replaces the old copy only
+// once complete, so a broken upload never hides the source behind half a video.
+func (s *Server) saveSmallCopy(w http.ResponseWriter, r *http.Request, dir string, c smallCopy) {
 	if r.URL.Query().Has("offset") {
-		writeErr(w, http.StatusBadRequest, "a web copy must be sent in one request")
+		writeErr(w, http.StatusBadRequest, "a "+c.what+" must be sent in one request")
 		return
 	}
-	failed := func() { writeErr(w, http.StatusInternalServerError, "failed to store the web copy") }
+	failed := func() { writeErr(w, http.StatusInternalServerError, "failed to store the "+c.what) }
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		failed()
 		return
 	}
 	defer root.Close()
-	master, err := root.Lstat("showcase.mp4")
-	if err != nil || !master.Mode().IsRegular() {
-		writeErr(w, http.StatusNotFound, "showcase.mp4 not uploaded yet")
+	source, err := statSource(root, c.source)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, c.source+" not uploaded yet")
 		return
 	}
-	limit := max(min(master.Size()-1, runstore.WebCopyMaxBytes), 0)
-	tooLarge := func() {
-		writeErr(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("a web copy must be smaller than its master and at most %d bytes", runstore.WebCopyMaxBytes))
-	}
+	limit := max(c.limit(source.Size()), 0)
+	tooLarge := func() { writeErr(w, http.StatusRequestEntityTooLarge, c.limitText) }
 	// Refuse what the headers already rule out before anything touches the disk.
 	if r.ContentLength > limit {
 		tooLarge()
 		return
 	}
 	if r.ContentLength == 0 {
-		writeErr(w, http.StatusBadRequest, "empty web copy")
+		writeErr(w, http.StatusBadRequest, "empty "+c.what)
 		return
 	}
 
-	if err := root.Mkdir(webCopyDir, 0o755); err != nil && !errors.Is(err, os.ErrExist) {
+	if err := root.Mkdir(c.dir, 0o755); err != nil && !errors.Is(err, os.ErrExist) {
 		failed()
 		return
 	}
-	web, err := openRealDir(root, webCopyDir)
+	sub, err := openRealDir(root, c.dir)
 	if err != nil {
-		writeErr(w, http.StatusConflict, "the run's web directory is not a real directory")
+		writeErr(w, http.StatusConflict, "the run's "+c.dir+" directory is not a real directory")
 		return
 	}
-	defer root.Remove(webCopyDir) // only succeeds while empty, after a refused first upload
-	defer web.Close()
+	defer root.Remove(c.dir) // only succeeds while empty, after a refused first upload
+	defer sub.Close()
 
 	// The media handler refuses dot-prefixed names, so the partial file is never served. The
 	// name is unique per request and O_EXCL never opens a planted file or link.
 	tmpName := ".upload-" + randomHex(8)
-	tmp, err := web.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o644)
+	tmp, err := sub.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o644)
 	if err != nil {
 		failed()
 		return
 	}
-	defer web.Remove(tmpName) // no-op after the rename
+	defer sub.Remove(tmpName) // no-op after the rename
 	n, err := io.Copy(tmp, http.MaxBytesReader(w, r.Body, limit))
 	complete := err == nil && isCompleteMP4(tmp, n)
 	if cerr := tmp.Close(); err == nil {
@@ -136,18 +188,21 @@ func (s *Server) saveWebCopy(w http.ResponseWriter, r *http.Request, dir string)
 		failed()
 		return
 	case !complete:
-		writeErr(w, http.StatusBadRequest, "the web copy is not a complete MP4 file")
+		writeErr(w, http.StatusBadRequest, "the "+c.what+" is not a complete MP4 file")
+		return
+	case c.exact != 0 && n != c.exact:
+		writeErr(w, http.StatusBadRequest, c.limitText)
 		return
 	}
 
 	s.patchMu.Lock()
 	defer s.patchMu.Unlock()
-	now, err := root.Lstat("showcase.mp4")
-	if err != nil || !os.SameFile(master, now) || now.Size() != master.Size() || !now.ModTime().Equal(master.ModTime()) {
-		writeErr(w, http.StatusConflict, "showcase.mp4 changed during the upload")
+	now, err := statSource(root, c.source)
+	if err != nil || !os.SameFile(source, now) || now.Size() != source.Size() || !now.ModTime().Equal(source.ModTime()) {
+		writeErr(w, http.StatusConflict, c.source+" changed during the upload")
 		return
 	}
-	if err := web.Rename(tmpName, path.Base(runstore.WebCopyFile)); err != nil {
+	if err := sub.Rename(tmpName, c.name); err != nil {
 		failed()
 		return
 	}

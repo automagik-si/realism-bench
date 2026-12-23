@@ -28,6 +28,7 @@ export interface Together {
   /** Plays all films, from the given second or from where they are. In a "blocked" state call it straight from the tap. */
   play(from?: number): void;
   pause(): void;
+  /** What a tap on a film does: pause while they play or wait, else play. */
   toggle(): void;
   seek(to: number): void;
   readonly state: TogetherState;
@@ -299,7 +300,7 @@ export function playTogether(films: HTMLVideoElement[], options: TogetherOptions
       tell(everReady ? "paused" : "loading");
     },
     toggle() {
-      if (wanted) show.pause();
+      if (state === "playing" || state === "waiting") show.pause();
       else show.play();
     },
     seek(to) {

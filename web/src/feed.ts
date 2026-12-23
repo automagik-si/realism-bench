@@ -16,6 +16,8 @@ export interface FeedPair {
   task: string;
   side_a: { video_url: string };
   side_b: { video_url: string };
+  /** Both films are small enough to be loaded whole, and ahead of time. */
+  light?: boolean;
 }
 
 export interface Round {
@@ -24,8 +26,6 @@ export interface Round {
   /** Pairs of today's round that were judged before. */
   done: number;
   pairs: FeedPair[];
-  /** The films are small enough to be loaded whole. */
-  light?: boolean;
 }
 
 export interface Answer extends ArenaVoteResponse {
