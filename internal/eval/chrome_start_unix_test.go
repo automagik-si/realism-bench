@@ -44,6 +44,9 @@ func fakeDevTools(delay time.Duration, answers int) string {
 	return fmt.Sprintf("FAKE_CHROME_DELAY=%s FAKE_CHROME_ANSWERS=%d exec '%s' \"$@\"\n", delay, answers, os.Args[0])
 }
 
+// sceneSetupCalls is the number of calls of launchSceneChrome.
+const sceneSetupCalls = 10
+
 func init() {
 	delay, err := time.ParseDuration(os.Getenv("FAKE_CHROME_DELAY"))
 	if err != nil {
@@ -376,6 +379,7 @@ func TestLiveChromeFrameRatePassWithoutChrome(t *testing.T) {
 		neverStarts    = "exit 3"
 		startsOnlyOnce = `[ "$(wc -l <"$0.starts")" -eq 1 ] || exit 3`
 	)
+	lostBeforeLoad := strings.TrimSpace(fakeDevTools(0, sceneSetupCalls))
 	cases := []struct {
 		name        string
 		fpsChrome   string                   // what Chrome does when it starts for the frame-rate pass
@@ -383,8 +387,14 @@ func TestLiveChromeFrameRatePassWithoutChrome(t *testing.T) {
 		cancel      bool
 		wantErr     error // no verdict
 		wantVerdict bool  // Passed in the saved verdict
+		wantRate    bool  // the pass measured a frame rate
 	}{
 		{name: "good submission", fpsChrome: neverStarts, wantErr: errChromeStart},
+		{name: "connection lost before the page loads", fpsChrome: lostBeforeLoad, wantErr: errChromeStart},
+		{
+			name: "connection lost before the page loads, once", wantVerdict: true, wantRate: true,
+			fpsChrome: `if [ "$(wc -l <"$0.starts")" -eq 1 ]; then ` + lostBeforeLoad + "; fi",
+		},
 		{name: "cancelled", fpsChrome: "exec sleep 90", cancel: true, wantErr: context.Canceled},
 		{
 			name: "submission failed the gate", fpsChrome: neverStarts, wantVerdict: false,
@@ -477,7 +487,7 @@ exec '`+realChrome+`' "$@"
 			if err := json.Unmarshal(raw, &saved); err != nil {
 				t.Fatal(err)
 			}
-			if saved.Passed != tc.wantVerdict || saved.AvgFPS != 0 {
+			if saved.Passed != tc.wantVerdict || (saved.AvgFPS > 0) != tc.wantRate {
 				t.Fatalf("saved verdict: passed=%v avg_fps=%v reason=%q, want passed=%v and no frame rate",
 					saved.Passed, saved.AvgFPS, saved.FailureReason, tc.wantVerdict)
 			}

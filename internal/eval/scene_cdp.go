@@ -35,6 +35,7 @@ func launchSceneChrome(ctx context.Context, width, height int, uncapped bool) (*
 	sess, err := startChrome(ctx, chromeStartTimeout, flags,
 		cdpCall{"Runtime.addBinding", map[string]any{"name": hookBinding}},
 		cdpCall{"Media.enable", nil},
+		cdpCall{"Inspector.enable", nil}, // reports a page that crashed
 		cdpCall{"Page.addScriptToEvaluateOnNewDocument", map[string]any{"source": runtimeAntiCheatJS}},
 		metricsOverride(width, height),
 		cdpCall{"Log.enable", nil}) // reports lost frames, see capturePNG
@@ -78,16 +79,20 @@ func navigateAndWaitContract(cdp *cdpClient, targetURL string, timeout time.Dura
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		var ready bool
-		if err := cdp.evalJSONTimeout(`Boolean((window.realismBench || window.lmark) && typeof (window.realismBench || window.lmark).seek === 'function' && typeof (window.realismBench || window.lmark).info === 'function')`, &ready, 3*time.Second); err == nil && ready {
+		err := cdp.evalJSONTimeout(`Boolean((window.realismBench || window.lmark) && typeof (window.realismBench || window.lmark).seek === 'function' && typeof (window.realismBench || window.lmark).info === 'function')`, &ready, 3*time.Second)
+		if errors.Is(err, errChromeLost) {
+			return contractInfo{}, "", err
+		}
+		if err == nil && ready {
 			var info contractInfo
 			_ = cdp.evalJSONTimeout(`(window.realismBench || window.lmark).info()`, &info, 3*time.Second)
 			cdp.eventMu.Lock()
-			hooked, gpu := cdp.hooksReady, cmp.Or(cdp.gpuAdapter, cdp.glRenderer)
+			hooked := cdp.hooksReady
 			cdp.eventMu.Unlock()
 			if !hooked {
 				return contractInfo{}, "", errors.New("the page runs without the hooks for forbidden APIs")
 			}
-			return info, gpu, nil
+			return info, cdp.graphicsCard(), nil
 		}
 		time.Sleep(120 * time.Millisecond)
 	}
@@ -292,24 +297,39 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 		capFPS = rail.FPS
 	}
 
-	sess, err := launchSceneChrome(ctx, capW, capH, false)
-	if err != nil {
-		return runstore.EvalReport{}, notEvaluated(bundle, err)
+	var (
+		probeRes               probeSummary
+		probeErr, telemetryErr error
+		fpsAttempt             int
+	)
+	const fpsAttempts = 2
+	parts := chromeParts{
+		ctx: ctx, rep: &rep, logStep: logStep,
+		final: func() string {
+			fault := secondTryFault(&rep, task, probeRes)
+			if fault == "" && fpsAttempt == fpsAttempts {
+				return "it was the last attempt"
+			}
+			return fault
+		},
+		repeat: "evaluate the run again with `realism-bench eval`",
 	}
-	defer sess.Close()
+	launch := func() (*chromeSession, error) { return launchSceneChrome(ctx, capW, capH, false) }
 
 	logStep("[2/4] Running Chrome conformance, tile determinism, counterfactual & 4-angle off-rail probes…")
-	probeRes, probeErr := runSceneProbes(ctx, sess.cdp, baseURL, rep.EvalSeed, task, rail, pol, shotDir, offRailDir, &rep)
-	if err := ctx.Err(); err != nil {
+	sess, partErr := parts.run("the checks", nil, launch, func(cdp *cdpClient) {
+		res.clearPictures()
+		probeRes, probeErr = runSceneProbes(ctx, cdp, baseURL, rep.EvalSeed, task, rail, pol, shotDir, offRailDir, &rep)
+	})
+	defer func() { sess.Close() }()
+	if err := cmp.Or(ctx.Err(), startError(partErr), startError(probeErr)); err != nil {
 		return runstore.EvalReport{}, notEvaluated(bundle, err)
 	}
-	if errors.Is(probeErr, errChromeStart) {
-		return runstore.EvalReport{}, notEvaluated(bundle, probeErr)
-	}
+	telemetryErr = partErr
 
 	// 8. Seek-stepped master showcase.mp4 + Arena segment videos (frame-by-frame, independent of live FPS!)
 	var filmErr error
-	if !opts.SkipVideo && probeErr == nil {
+	if !opts.SkipVideo && probeErr == nil && telemetryErr == nil {
 		logStep("[3/4] Recording deterministic frame-by-frame BT.709 showcase.mp4 & Arena segments…")
 		if _, ferr := exec.LookPath("ffmpeg"); ferr == nil {
 			durS := task.Scene.DurationS
@@ -317,20 +337,27 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 				durS = float64(opts.VideoSeconds)
 			}
 			videoPath := filepath.Join(res.dir, "showcase.mp4")
-			spikes, p95SeekMs, ok, vErr := captureSeekSteppedVideo(ctx, sess.cdp, baseURL, rep.EvalSeed, capFPS, durS, pol, videoPath, logStep)
-			rep.SeekStepMsP95 = round2(p95SeekMs)
-			rep.TemporalSpikes = spikes
-			if ok {
-				rep.VideoFile = "showcase.mp4"
+			sess, partErr = parts.run("the film", sess, launch, func(cdp *cdpClient) {
+				spikes, p95SeekMs, ok, vErr := captureSeekSteppedVideo(ctx, cdp, baseURL, rep.EvalSeed, capFPS, durS, pol, videoPath, logStep)
+				rep.SeekStepMsP95 = round2(p95SeekMs)
+				rep.TemporalSpikes = spikes
+				filmErr = nil
+				if ok {
+					rep.VideoFile = "showcase.mp4"
+				} else {
+					filmErr = vErr
+					_ = os.Remove(videoPath)
+				}
+			})
+			if err := cmp.Or(ctx.Err(), startError(partErr)); err != nil {
+				return runstore.EvalReport{}, notEvaluated(bundle, err)
+			}
+			telemetryErr = partErr
+			if rep.VideoFile != "" {
 				rep.SegmentVideos = cutArenaSegments(ctx, videoPath, segDir, task.Scene.ArenaSegmentsS, durS, pol)
-			} else {
-				filmErr = vErr
 			}
 		}
 	}
-
-	// Collect all CDP & runtime hook telemetry from session 1
-	telemetryErr := collectSessionTelemetry(sess.cdp, &rep)
 	sess.Close()
 
 	// 9. Separate uninterrupted wall-clock FPS pass (Axis 2 — a low or failed measurement never blocks
@@ -340,24 +367,32 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 		fpsFault  bool // an attempt failed for another reason than a timeout
 		fpsLoaded bool // an attempt got as far as the submission, so the result is the submission's
 	)
-	if !opts.SkipFPS && probeErr == nil {
+	if !opts.SkipFPS && probeErr == nil && telemetryErr == nil {
 		logStep("[4/4] Measuring uncapped real-time hardware FPS…")
 		fpsDur := task.Scene.DurationS
 		if opts.VideoSeconds > 0 && float64(opts.VideoSeconds) < fpsDur {
 			fpsDur = float64(opts.VideoSeconds)
 		}
-		_, fpsErr = runRealtimeFPSPass(ctx, 2, 400*time.Millisecond, func(int) (float64, error) {
-			fpsSess, ferr := launchSceneChrome(ctx, capW, capH, true)
-			if ferr != nil {
-				return 0, ferr
+		_, fpsErr = runRealtimeFPSPass(ctx, fpsAttempts, 400*time.Millisecond, func(attempt int) (float64, error) {
+			fpsAttempt = attempt
+			if telemetryErr != nil {
+				return 0, telemetryErr
 			}
-			defer fpsSess.Close()
-			defer func() { fpsLoaded = fpsLoaded || fpsSess.cdp.navigated.Load() }()
-			merr := measureSceneRealtimeFPS(ctx, fpsSess.cdp, baseURL, rep.EvalSeed, task, fpsDur, pol, &rep)
-			// Runtime hook hits and disallowed requests count from every attempt, failed or not.
-			telemetryErr = errors.Join(telemetryErr, collectSessionTelemetry(fpsSess.cdp, &rep))
+			var merr error
+			// The next attempt is the second try, so a crash gives no third one.
+			fpsSess, err := parts.try("the frame rate", nil, func() (*chromeSession, error) { return launchSceneChrome(ctx, capW, capH, true) }, func(cdp *cdpClient) {
+				merr = measureSceneRealtimeFPS(ctx, cdp, baseURL, rep.EvalSeed, task, fpsDur, pol, &rep)
+			})
+			fpsSess.Close()
+			// A Chrome that never loaded the submission has nothing to report about it.
+			if errors.Is(err, errChromeStart) || errors.Is(err, errMeasureAgain) {
+				fpsLoaded = fpsLoaded || errors.Is(err, errMeasureAgain)
+				return 0, err
+			}
+			fpsLoaded = true
+			telemetryErr = err
 			fpsFault = fpsFault || (merr != nil && !isTimeout(merr))
-			return rep.AvgFPS, merr
+			return rep.AvgFPS, cmp.Or(err, merr)
 		}, logStep)
 	}
 
@@ -410,6 +445,7 @@ const minNonBlankRatio = 0.01
 type probeSummary struct {
 	NonBlankOK bool
 	Blank      bool // a checkpoint is below minNonBlankRatio
+	Playback   bool // the live playback has begun, and its picture is not judged yet
 	RailErr    string
 	// OffRailErr is the first Probe D failure; it never holds a path separator so the public
 	// leaderboard shows it as is.
@@ -497,7 +533,8 @@ func passUnlessFailed(result **bool) {
 }
 
 // runSceneProbes runs the checks. A step that decides a check and gets no answer in time ends them all with
-// that timeout as the error: the check cannot pass any more, and a slow machine may be the reason.
+// that timeout as the error: the check cannot pass any more, and a slow machine may be the reason. The same
+// holds for a step whose Chrome is lost.
 func runSceneProbes(
 	ctx context.Context,
 	cdp *cdpClient,
@@ -510,7 +547,7 @@ func runSceneProbes(
 	rep *runstore.EvalReport,
 ) (_ probeSummary, err error) {
 	summary := probeSummary{NonBlankOK: true}
-	ends := func(err error) bool { return isTimeout(err) || cdp.outOfRedraws }
+	ends := func(err error) bool { return isTimeout(err) || errors.Is(err, errChromeLost) || cdp.outOfRedraws }
 	cdp.allowRedraws(checkRedraws)
 	defer func() {
 		if cdp.outOfRedraws { // the checks after it did not run
@@ -535,6 +572,11 @@ func runSceneProbes(
 	rep.Renderer = info.Renderer
 	rep.GPUAdapter = gpu
 	rep.SoftwareGL = isSoftwareRenderer(gpu)
+	defer func() { // a scene can ask for the graphics card later
+		if gpu := cdp.graphicsCard(); gpu != "" && !rep.SoftwareGL {
+			rep.GPUAdapter, rep.SoftwareGL = gpu, isSoftwareRenderer(gpu)
+		}
+	}()
 
 	checkpoints := task.Scene.CheckpointsS
 	if len(checkpoints) == 0 {
@@ -556,7 +598,7 @@ func runSceneProbes(
 			return summary, fmt.Errorf("seek(%.2f) failed: %w", t, err)
 		}
 		pose, perr := sceneGetCamera(cdp)
-		if isTimeout(perr) {
+		if ends(perr) {
 			return summary, fmt.Errorf("getCamera() at t=%.2f: %w", t, perr)
 		} else if perr != nil {
 			rep.RailOK = boolPtr(false)
@@ -756,6 +798,7 @@ func runSceneProbes(
 
 	// Probe H: Live-vs-Seek Parity
 	parityOK := false
+	summary.Playback = true
 	if live, err := playAndPause(cdp, seedURL, tMid, pol); ends(err) {
 		return summary, fmt.Errorf("live playback against seek(t) could not be measured: %w", err)
 	} else if err != nil {
@@ -776,6 +819,7 @@ func runSceneProbes(
 		}
 	}
 	rep.ParityOK = boolPtr(parityOK)
+	summary.Playback = false
 	return summary, nil
 }
 
@@ -1082,7 +1126,7 @@ func measureSceneRealtimeFPS(
 	seedURL := joinQuery(baseURL, fmt.Sprintf("?bench=1&seed=%d", evalSeed))
 	// The renderer this attempt saw is only adopted by scoreRealtimeFPS once its samples pass
 	// validation, so a failed attempt never changes the report or the scoring of a retry.
-	_, measuredGPU, err := navigateAndWaitContract(cdp, seedURL, 15*time.Second)
+	_, _, err := navigateAndWaitContract(cdp, seedURL, 15*time.Second)
 	if err != nil {
 		return fmt.Errorf("navigateAndWaitContract: %w", err)
 	}
@@ -1153,7 +1197,7 @@ func measureSceneRealtimeFPS(
 	if err := cdp.evalJSONTimeout(`(window.__rbFps || []).map(s => s.map(v => Number.isFinite(v) ? v : 0))`, &samples, 10*time.Second); err != nil {
 		return fmt.Errorf("read rAF samples: %w", err)
 	}
-	return scoreRealtimeFPS(ctx, samples, measuredGPU, task, durS, pol, rep)
+	return scoreRealtimeFPS(ctx, samples, cdp.graphicsCard(), task, durS, pol, rep)
 }
 
 // scoreRealtimeFPS scores one FPS attempt's samples into rep. When rep has no GPU adapter yet,
@@ -1345,7 +1389,8 @@ func runRealtimeFPSPass(ctx context.Context, attempts int, cooldown time.Duratio
 }
 
 func collectSessionTelemetry(cdp *cdpClient, rep *runstore.EvalReport) error {
-	rep.LostFrames += cdp.redraws
+	rep.LostFrames += cdp.redraws - cdp.redrawsTold
+	cdp.redrawsTold = cdp.redraws // a session can have several parts
 	hooks, losses, err := collectHookHits(cdp)
 	rep.RuntimeHookHits = mergeUnique(rep.RuntimeHookHits, hooks...)
 	cdp.eventMu.Lock()
@@ -1363,7 +1408,7 @@ func collectSessionTelemetry(cdp *cdpClient, rep *runstore.EvalReport) error {
 // before it found. The error is the reason only if none of them failed. The same holds for telemetryErr: a
 // call of a forbidden API may be missing from the report.
 func setGateVerdict(rep *runstore.EvalReport, task tasks.Task, p probeSummary, probeErr, telemetryErr error) {
-	if err := cmp.Or(probeErr, telemetryErr); err != nil {
+	if err := cmp.Or(telemetryErr, probeErr); err != nil {
 		rep.Passed = false
 		rep.FailureReason = cmp.Or(rep.FailureReason, sceneFault(rep, task, p), err.Error())
 		return
@@ -1372,6 +1417,26 @@ func setGateVerdict(rep *runstore.EvalReport, task tasks.Task, p probeSummary, p
 	if !rep.Passed && rep.FailureReason == "" {
 		rep.FailureReason = firstSceneFailureReason(rep, task, p)
 	}
+}
+
+// secondTryFault says why a part must not be measured again after Chrome was lost, or is empty. The scene has
+// lost already, or it could get rid of a playback that went badly: whether that one is good is partly luck.
+func secondTryFault(rep *runstore.EvalReport, task tasks.Task, p probeSummary) string {
+	if fault := cmp.Or(rep.FailureReason, sceneFault(rep, task, p)); fault != "" {
+		return "the scene had failed: " + fault
+	}
+	if p.Playback {
+		return "the live playback is done only once"
+	}
+	return ""
+}
+
+// startError is err if it says that Chrome did not start, so nothing of the submission is the reason.
+func startError(err error) error {
+	if errors.Is(err, errChromeStart) {
+		return err
+	}
+	return nil
 }
 
 func computeScenePass(rep *runstore.EvalReport, task tasks.Task, p probeSummary) bool {
@@ -1767,20 +1832,22 @@ func Check(ctx context.Context, workDir string, opts CheckOptions) (runstore.Eva
 	}
 	defer stopProcessGroup(srvCmd)
 
-	sess, err := launchSceneChrome(ctx, opts.Width, opts.Height, false)
-	if err != nil {
-		return runstore.EvalReport{}, notChecked(err)
+	var (
+		probeRes probeSummary
+		probeErr error
+	)
+	parts := chromeParts{
+		ctx: ctx, rep: &rep, logStep: func(string) {},
+		final:  func() string { return secondTryFault(&rep, task, probeRes) },
+		repeat: "run the check again",
 	}
+	sess, telemetryErr := parts.run("the checks", nil, func() (*chromeSession, error) { return launchSceneChrome(ctx, opts.Width, opts.Height, false) }, func(cdp *cdpClient) {
+		probeRes, probeErr = runSceneProbes(ctx, cdp, baseURL, rep.EvalSeed, task, rail, pol, "", "", &rep)
+	})
 	defer sess.Close()
-
-	probeRes, probeErr := runSceneProbes(ctx, sess.cdp, baseURL, rep.EvalSeed, task, rail, pol, "", "", &rep)
-	if err := ctx.Err(); err != nil {
+	if err := cmp.Or(ctx.Err(), startError(telemetryErr), startError(probeErr)); err != nil {
 		return runstore.EvalReport{}, notChecked(err)
 	}
-	if errors.Is(probeErr, errChromeStart) {
-		return runstore.EvalReport{}, notChecked(probeErr)
-	}
-	telemetryErr := collectSessionTelemetry(sess.cdp, &rep)
 	if len(rep.RuntimeHookHits) > 0 || len(rep.DisallowedRequests) > 0 {
 		rep.ZeroAssetOK = boolPtr(false)
 	}

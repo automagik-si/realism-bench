@@ -6,6 +6,11 @@
 // private, and everything that runs later uses only names that this function took before the submission
 // ran: a script can replace every builtin, and every method of every prototype. An argument that decides is
 // read once, and the same value goes to the original. A report that throws keeps the original from running.
+//
+// Builtins read properties too, which a script can also change. So what runs later has no instanceof, no
+// iterator (no for-of, no spread, no list pattern), no promise that looks up its constructor (see whenDone),
+// no object that a promise could take for another promise (see noThen), and no descriptor or options object
+// with a prototype. It reads an argument by its number only where a number that is missing changes nothing.
 (() => {
   'use strict';
   const send = window.__rbReport;
@@ -13,7 +18,7 @@
   if (typeof send !== 'function') return; // the evaluator fails a page that never reports "ready"
   send('ready');
 
-  const { apply, construct, defineProperty, getOwnPropertyDescriptor } = Reflect;
+  const { apply, construct, defineProperty, deleteProperty, getOwnPropertyDescriptor } = Reflect;
   const { isView } = ArrayBuffer;
   const { toLowerCase, slice } = String.prototype;
   const { then } = Promise.prototype;
@@ -35,6 +40,14 @@
     if (losses >= 16) return;
     send('lost ' + name);
     losses++;
+  };
+  let cards = 0;
+  const recordCard = (kind, name) => {
+    const report = kind + ' ' + cut(name, 256);
+    if (!name || sent[report] || cards >= 16) return;
+    send(report);
+    sent[report] = true;
+    cards++;
   };
 
   // hook calls before(args, self) and then the original. The handlers have no prototype, because a trap on
@@ -128,7 +141,7 @@
 
   // 2. Images as textures
   for (const context of ['WebGLRenderingContext', 'WebGL2RenderingContext']) {
-    for (const name of ['texImage2D', 'texSubImage2D']) {
+    for (const name of ['texImage2D', 'texSubImage2D', 'texImage3D', 'texSubImage3D']) {
       hook(proto(context), name, (args) => {
         for (let i = 0; i < args.length; i++) {
           if (isMedia(args[i])) record('webgl.' + name + '.media');
@@ -171,6 +184,15 @@
   // 5. Lost contexts, and the name of the graphics card
   const onLoss = () => recordLoss('webglcontextlost');
   apply(addEventListener, window, ['webglcontextlost', onLoss, true]);
+  // Listeners of the page can come first if the canvas is not in the document. So who stops the event reports it.
+  const eventType = getter('Event', 'type');
+  const beforeStop = (args, self) => {
+    if (is(eventType, self) && apply(eventType, self, []) === 'webglcontextlost') onLoss();
+  };
+  hook(Event.prototype, 'stopPropagation', beforeStop);
+  hook(Event.prototype, 'stopImmediatePropagation', beforeStop);
+  hookSetter(Event.prototype, 'cancelBubble', beforeStop);
+
   const contexts = {
     __proto__: null,
     webgl: proto('WebGLRenderingContext'),
@@ -178,25 +200,40 @@
     webgl2: proto('WebGL2RenderingContext'),
   };
   for (const kind in contexts) contexts[kind] = contexts[kind] && { __proto__: null, getExtension: contexts[kind].getExtension, getParameter: contexts[kind].getParameter };
-  const canvas = proto('HTMLCanvasElement');
-  const getContext = getOwnPropertyDescriptor(canvas, 'getContext');
-  getContext.value = new Proxy(getContext.value, {
-    __proto__: null,
-    apply(original, self, args) {
-      if (args.length > 0) args[0] = text(args[0]);
-      const context = apply(original, self, args);
-      const calls = contexts[args[0]];
-      if (context && calls) {
-        apply(addEventListener, self, ['webglcontextlost', onLoss]);
-        const debug = apply(calls.getExtension, context, ['WEBGL_debug_renderer_info']);
-        send('gl ' + cut(apply(calls.getParameter, context, [debug ? 0x9246 /* UNMASKED_RENDERER_WEBGL */ : 0x1f01 /* RENDERER */]) || '', 256));
-      }
-      return context;
-    },
-  });
-  defineProperty(canvas, 'getContext', getContext);
+  for (const canvas of [proto('HTMLCanvasElement'), proto('OffscreenCanvas')]) {
+    const getContext = canvas && getOwnPropertyDescriptor(canvas, 'getContext');
+    if (!getContext) continue;
+    getContext.value = new Proxy(getContext.value, {
+      __proto__: null,
+      apply(original, self, args) {
+        if (args.length > 0) args[0] = text(args[0]);
+        const context = apply(original, self, args);
+        const calls = args.length > 0 && contexts[args[0]];
+        if (context && calls) {
+          apply(addEventListener, self, ['webglcontextlost', onLoss]);
+          const debug = apply(calls.getExtension, context, ['WEBGL_debug_renderer_info']);
+          recordCard('gl', apply(calls.getParameter, context, [debug ? 0x9246 /* UNMASKED_RENDERER_WEBGL */ : 0x1f01 /* RENDERER */]) || '');
+        }
+        return context;
+      },
+    });
+    defineProperty(canvas, 'getContext', getContext);
+  }
 
-  // after calls use with the result of a promise, before the submission can get it.
+  // whenDone calls use with the result of a promise that Chrome made, before the page can get it. then() asks
+  // the promise for its constructor, and that one for the class of the promise that then() returns. Both can
+  // belong to the page. With an own constructor that is undefined, then() asks nobody.
+  const noConstructor = { __proto__: null, value: undefined, configurable: true };
+  const whenDone = (promise, use) => {
+    if (!defineProperty(promise, 'constructor', noConstructor)) throw 'no report is possible';
+    apply(then, promise, [use, () => {}]);
+    deleteProperty(promise, 'constructor');
+  };
+  // A promise that gets an object with a then() calls it, and the page could put it on the class of the
+  // object, or on Object.prototype, and hand over something else. So these classes have an own then for good.
+  for (const name of ['GPUAdapter', 'GPUDevice', 'GPUDeviceLostInfo']) {
+    if (proto(name)) defineProperty(proto(name), 'then', { value: undefined, writable: false, configurable: false, enumerable: false });
+  }
   const after = (owner, name, use) => {
     const found = owner && getOwnPropertyDescriptor(owner, name);
     if (!found || typeof found.value !== 'function') return;
@@ -204,7 +241,7 @@
       __proto__: null,
       apply(original, self, args) {
         const promise = apply(original, self, args);
-        try { apply(then, promise, [use, () => {}]); } catch {}
+        whenDone(promise, use); // if this throws, the page does not get the promise either
         return promise;
       },
     });
@@ -221,12 +258,12 @@
       const part = infoParts[i] && apply(infoParts[i], info, []);
       if (part) label += (label && ' ') + part;
     }
-    if (label) send('gpu ' + cut(label, 256));
+    recordCard('gpu', label);
   });
   const deviceLost = getter('GPUDevice', 'lost');
   const lostMessage = getter('GPUDeviceLostInfo', 'message');
   after(proto('GPUAdapter'), 'requestDevice', (device) => {
     if (!device || !deviceLost) return;
-    apply(then, apply(deviceLost, device, []), [(info) => recordLoss('webgpu.device.lost:' + cut(lostMessage ? apply(lostMessage, info, []) : '', 200))]);
+    whenDone(apply(deviceLost, device, []), (info) => recordLoss('webgpu.device.lost:' + cut(lostMessage ? apply(lostMessage, info, []) : '', 200)));
   });
 })();

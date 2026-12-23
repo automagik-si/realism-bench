@@ -264,8 +264,7 @@ func folderState(t *testing.T, dir string) map[string]string {
 
 // A trivial page that hangs shows a slow machine within seconds, and a canceled evaluation ends at once.
 func TestTrivialPageThatHangs(t *testing.T) {
-	const setup = 9 // calls before the first frame
-	useChrome(t, "export FAKE_CHROME_THEN_HANGS=1; "+fakeDevTools(0, setup))
+	useChrome(t, "export FAKE_CHROME_THEN_HANGS=1; "+fakeDevTools(0, sceneSetupCalls))
 	quiet := func(string) {}
 	start := time.Now()
 	if err := checkMachine(context.Background(), 640, 360, quiet); !errors.Is(err, errMachineSlow) || !isTimeout(err) {

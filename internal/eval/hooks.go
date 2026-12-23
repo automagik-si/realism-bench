@@ -1,6 +1,7 @@
 package eval
 
 import (
+	"cmp"
 	_ "embed"
 	"fmt"
 	"slices"
@@ -38,11 +39,18 @@ func (c *cdpClient) hookReport(payload string) {
 		c.hookHits = mergeUnique(c.hookHits, text)
 	case kind == "lost" && len(c.contextLosses) < maxContextLosses:
 		c.contextLosses = mergeUnique(c.contextLosses, text)
-	case kind == "gl":
+	case kind == "gl" && !isSoftwareRenderer(c.glRenderer): // software counts, whatever else the page has
 		c.glRenderer = text
-	case kind == "gpu":
+	case kind == "gpu" && !isSoftwareRenderer(c.gpuAdapter):
 		c.gpuAdapter = text
 	}
+}
+
+// graphicsCard returns the name of the graphics card that the current page has used so far.
+func (c *cdpClient) graphicsCard() string {
+	c.eventMu.Lock()
+	defer c.eventMu.Unlock()
+	return cmp.Or(c.gpuAdapter, c.glRenderer)
 }
 
 // collectHookHits returns what every page of the session reported. Its error means that the connection to

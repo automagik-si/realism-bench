@@ -76,7 +76,8 @@ type cdpClient struct {
 	pending map[int]chan cdpMsg
 	closed  chan struct{} // closed when the connection has ended
 
-	navigated atomic.Bool // Page.navigate was sent, so code of the submission may have run
+	navigated atomic.Bool // Chrome began to load a page, so code of the submission may have run
+	tooLarge  atomic.Bool // the connection ended because a message was over the limit
 
 	// The last change that the evaluator made to the scene, for capturePNG: redraw makes it again, or is
 	// nil if it must not be repeated; stepTook is its time with all redraws; lostBefore is the number of
@@ -88,6 +89,7 @@ type cdpClient struct {
 
 	redrawsLeft  int // see allowRedraws
 	redraws      int // made so far
+	redrawsTold  int // of them in the report, see collectSessionTelemetry
 	outOfRedraws bool
 
 	eventMu          sync.Mutex
@@ -141,6 +143,7 @@ func (c *cdpClient) readLoop() {
 	for {
 		var raw string
 		if err := websocket.Message.Receive(c.ws, &raw); err != nil {
+			c.tooLarge.Store(errors.Is(err, websocket.ErrFrameTooLarge))
 			return
 		}
 		var m cdpMsg
@@ -156,6 +159,11 @@ func (c *cdpClient) readLoop() {
 				ch <- m
 			}
 			continue
+		}
+		if m.Method == "Inspector.targetCrashed" {
+			// Chrome still runs, but the page never answers again. What follows is about Chrome's own error page.
+			c.Close()
+			return
 		}
 		c.handleEvent(m)
 	}
@@ -250,6 +258,7 @@ func (c *cdpClient) handleEvent(m cdpMsg) {
 		}
 
 	case "Network.requestWillBeSent":
+		c.navigated.Store(true) // comes before the server of the submission gets the request
 		var p struct {
 			Type    string `json:"type"`
 			Request struct {
@@ -387,9 +396,6 @@ func (c *cdpClient) callContext(ctx context.Context, method string, params any) 
 	if err := websocket.Message.Send(c.ws, string(raw)); err != nil {
 		return nil, fmt.Errorf("%w: %w", c.lost(method), err)
 	}
-	if method == "Page.navigate" {
-		c.navigated.Store(true)
-	}
 	var resp cdpMsg
 	select {
 	case resp = <-ch:
@@ -402,19 +408,25 @@ func (c *cdpClient) callContext(ctx context.Context, method string, params any) 
 			return nil, c.lost(method)
 		}
 	}
+	if method == "Page.navigate" {
+		c.navigated.Store(true)
+	}
 	if resp.Error != nil {
 		return nil, fmt.Errorf("cdp %s: %s", method, resp.Error.Message)
 	}
 	return resp.Result, nil
 }
 
-// lost is the error of a call that has no connection to Chrome. Before the first navigation Chrome holds
-// nothing of the submission, so the loss is a failed start.
+// errChromeLost means that Chrome or its page crashed, or that the connection to it ended.
+var errChromeLost = errors.New("connection lost")
+
+// lost is the error of a call that has no connection to Chrome. Before Chrome began to load the first page it
+// holds nothing of the submission, so the loss is a failed start.
 func (c *cdpClient) lost(method string) error {
 	if !c.navigated.Load() {
 		return fmt.Errorf("%w: cdp %s: connection lost", errChromeStart, method)
 	}
-	return fmt.Errorf("cdp %s: connection lost", method)
+	return fmt.Errorf("cdp %s: %w", method, errChromeLost)
 }
 
 func (c *cdpClient) evalJSONTimeout(expr string, out any, timeout time.Duration) error {

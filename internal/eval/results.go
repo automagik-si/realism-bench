@@ -43,7 +43,7 @@ func newResults(runDir string) (*results, error) {
 	siblings, _ := os.ReadDir(parent)
 	for _, e := range siblings {
 		number, ok := strings.CutPrefix(e.Name(), prefix)
-		if !ok || strings.Trim(number, "0123456789") != "" { // the rest of the name of another run
+		if !ok || number == "" || strings.Trim(number, "0123456789") != "" { // the rest of the name of another run
 			continue
 		}
 		left := filepath.Join(parent, e.Name())
@@ -57,13 +57,22 @@ func newResults(runDir string) (*results, error) {
 	if r.dir, err = os.MkdirTemp(parent, prefix+"*"); err != nil {
 		return nil, err
 	}
-	for _, sub := range mediaDirs {
-		if err := os.Mkdir(filepath.Join(r.dir, sub), 0o755); err != nil {
-			r.discard()
-			return nil, err
-		}
+	if err := r.clearPictures(); err != nil {
+		r.discard()
+		return nil, err
 	}
 	return r, nil
+}
+
+// clearPictures starts again with empty folders, because the checks of one Chrome belong together.
+func (r *results) clearPictures() error {
+	for _, sub := range mediaDirs {
+		dir := filepath.Join(r.dir, sub)
+		if err := errors.Join(os.RemoveAll(dir), os.Mkdir(dir, 0o755)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // movedPart reports whether save began to move and did not finish. Then dir may hold the only copy of an

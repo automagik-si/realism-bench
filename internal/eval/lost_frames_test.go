@@ -152,7 +152,7 @@ func TestProbeErrorNeverPasses(t *testing.T) {
 	for _, tc := range []struct {
 		probeErr, telemetryErr error
 		want                   string
-	}{{nil, nil, ""}, {errLostFrames, nil, errLostFrames.Error()}, {nil, lost, lost.Error()}, {errLostFrames, lost, errLostFrames.Error()}} {
+	}{{nil, nil, ""}, {errLostFrames, nil, errLostFrames.Error()}, {nil, lost, lost.Error()}, {errLostFrames, lost, lost.Error()}} {
 		rep := runstore.EvalReport{
 			HTTPStatus: 200, NonBlankRatio: 1, RailOK: ok, DeterminismOK: ok, ReloadOK: ok, SeedSensitiveOK: ok,
 			ParityOK: ok, MotionOK: ok, OffRailOK: ok,
