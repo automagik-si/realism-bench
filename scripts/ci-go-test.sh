@@ -12,7 +12,7 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
-SHARDS=(internal/server internal/eval "internal/runner internal/harness" rest)
+DEDICATED=(internal/server internal/eval "internal/runner internal/harness")
 
 # One voicegate test holds about 100 subtests of a full protocol run each. Shards named
 # internal/voicegate+r2+r9 take its subtests with those prefixes, and the plain
@@ -22,7 +22,7 @@ SPLIT_GROUPS=(r2+r9 r3+r4 r5+r7 r6+gv1 gv2+gv3+gv4)
 
 case "${1:-}" in
 --shards)
-  jq -cn '$ARGS.positional' --args "${SHARDS[@]}"
+  jq -cn '$ARGS.positional' --args "${DEDICATED[@]}" rest
   exit 0
   ;;
 --voicegate)
@@ -43,7 +43,7 @@ if [[ "$shard" == "rest" ]]; then
   all="$(go list ./...)"
   module="$(go list -m)"
   # shellcheck disable=SC2086,SC2048 # one word per package
-  packages="$(grep -vxFf <(printf "$module/%s\n" internal/voicegate ${SHARDS[*]}) <<<"$all")"
+  packages="$(grep -vxFf <(printf "$module/%s\n" internal/voicegate ${DEDICATED[*]}) <<<"$all")"
 else
   # shellcheck disable=SC2086 # one word per package
   packages="$(printf './%s ' ${shard%%+*})"

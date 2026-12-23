@@ -242,7 +242,7 @@ func TestServedNameRules(t *testing.T) {
 			bad("cleaned to %v, then to %v", up.Usage.ModelsServed, again.Usage.ModelsServed)
 		}
 	})
-	if ranked.Load() < ran.Load()/100 {
+	if ranked.Load() < ran.Load()*15/1000 {
 		t.Errorf("only %d of %d runs were not mixed, so the rules above prove little", ranked.Load(), ran.Load())
 	}
 
@@ -329,7 +329,8 @@ func TestOwnNameStaysOwn(t *testing.T) {
 		}
 	}
 	// A run whose model has the unusual name itself.
-	for model, vendor := range unusualModels {
+	for _, model := range slices.Sorted(maps.Keys(unusualModels)) {
+		vendor := unusualModels[model]
 		for _, name := range []string{model, model[strings.LastIndex(model, "/")+1:], model + "[1m]"} {
 			for _, local := range []bool{false, true} {
 				m := runstore.RunMeta{Model: model, IsLocal: local, Usage: &runstore.UsageInfo{ModelsServed: map[string]int64{name: 9}}}

@@ -1,9 +1,9 @@
 name: CI
 
-# Pushes to dev come through dev.yml, which skips content that a pull request has already tested.
 on:
   pull_request:
-  workflow_call:
+  push:
+    branches: [dev]
   workflow_dispatch:
   schedule:
     - cron: "17 4 * * 1"
@@ -49,8 +49,9 @@ jobs:
         env:
           BEFORE: ${{ github.event.before }}
         run: |
-          echo "voicegate=$(scripts/ci-plan.sh voicegate)" | tee -a "$GITHUB_OUTPUT"
-          echo "shards=$(scripts/ci-go-test.sh --voicegate)" | tee -a "$GITHUB_OUTPUT"
+          voicegate="$(scripts/ci-plan.sh voicegate)"
+          shards="$(scripts/ci-go-test.sh --voicegate)"
+          printf '%s\n' "voicegate=$voicegate" "shards=$shards" | tee -a "$GITHUB_OUTPUT"
       - name: Test the plan
         run: scripts/ci-plan-test.sh
       - name: go fmt, tidy, vet, build
@@ -96,6 +97,7 @@ jobs:
         shard: ["internal/server","internal/eval","internal/runner internal/harness","rest"]
     env:
       RENDER_PACKAGES: ffmpeg mesa-vulkan-drivers
+      SHARD: ${{ matrix.shard }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -145,13 +147,11 @@ jobs:
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           bwrap --bind / / --dev /dev --proc /proc true
       - name: go test -race
-        run: scripts/ci-go-test.sh "${{ matrix.shard }}"
+        run: scripts/ci-go-test.sh "$SHARD"
       - name: Find a name for the log
         if: always()
         id: log
         run: echo "name=go-test-${SHARD//[^a-z]/-}" >> "$GITHUB_OUTPUT"
-        env:
-          SHARD: ${{ matrix.shard }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
@@ -171,6 +171,8 @@ jobs:
       fail-fast: false
       matrix:
         shard: ${{ fromJSON(needs.checks.outputs.voicegate-shards) }}
+    env:
+      SHARD: ${{ matrix.shard }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -181,11 +183,11 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ env.NODE_VERSION }}
-      - run: scripts/ci-go-test.sh "${{ matrix.shard }}"
+      - run: scripts/ci-go-test.sh "$SHARD"
       - name: Find a name for the log
         if: always()
         id: log
-        run: echo "name=go-test-$(basename "${{ matrix.shard }}")" >> "$GITHUB_OUTPUT"
+        run: echo "name=go-test-${SHARD#internal/}" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
