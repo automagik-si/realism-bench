@@ -2,7 +2,6 @@
 package eval
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -132,7 +131,7 @@ func Run(ctx context.Context, store *runstore.Store, runID string, opts Options)
 	srvCmd.Dir = workDir
 	setProcessGroup(srvCmd)
 	srvCmd.Env = append(os.Environ(), fmt.Sprintf("PORT=%d", port))
-	var srvLog bytes.Buffer
+	var srvLog lockedBuffer
 	srvCmd.Stdout = &srvLog
 	srvCmd.Stderr = &srvLog
 	if err := srvCmd.Start(); err != nil {
@@ -249,14 +248,16 @@ func runShell(ctx context.Context, dir, script string, timeout time.Duration, ex
 	cmd := exec.CommandContext(cctx, "sh", "-c", script)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), extraEnv...)
-	out, err := cmd.CombinedOutput()
+	var out lockedBuffer
+	cmd.Stdout, cmd.Stderr = &out, &out
+	err := cmd.Run()
 	if err == nil {
-		return 0, string(out)
+		return 0, out.String()
 	}
 	if ee, ok := err.(*exec.ExitError); ok {
-		return ee.ExitCode(), string(out)
+		return ee.ExitCode(), out.String()
 	}
-	return 1, string(out) + "\n" + err.Error()
+	return 1, out.String() + "\n" + err.Error()
 }
 
 func pickPort() (int, error) {

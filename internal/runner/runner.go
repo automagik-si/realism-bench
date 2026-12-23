@@ -26,6 +26,7 @@ import (
 	"github.com/automagik-si/realism-bench/v2/internal/hud"
 	"github.com/automagik-si/realism-bench/v2/internal/runstore"
 	"github.com/automagik-si/realism-bench/v2/internal/sandbox"
+	"github.com/automagik-si/realism-bench/v2/internal/scenefile"
 	"github.com/automagik-si/realism-bench/v2/internal/tasks"
 )
 
@@ -3133,7 +3134,7 @@ func collectWorkspaceStats(root string) (files, loc, commits int) {
 			return nil
 		}
 		files++
-		if raw, err := os.ReadFile(path); err == nil {
+		if raw, err := scenefile.Read(path, scenefile.MaxBytes); err == nil {
 			for _, b := range raw {
 				if b == '\n' {
 					loc++

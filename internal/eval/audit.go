@@ -4,11 +4,15 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
+
+	"github.com/automagik-si/realism-bench/v2/internal/scenefile"
 )
 
 type AuditResult struct {
@@ -45,17 +49,57 @@ var (
 // scanDeps, scanImports, scanWorkspace, scanLiterals, and scanDist.
 func AuditScene(workDir string, pol Policy) AuditResult {
 	res := AuditResult{ZeroAssetOK: true}
+	var files sceneFiles
 	scanDeps(workDir, pol, &res)
-	scanWorkspaceAndSource(workDir, pol, &res)
-	scanDist(filepath.Join(workDir, "dist"), pol, &res)
+	scanWorkspaceAndSource(workDir, pol, &files, &res)
+	scanDist(filepath.Join(workDir, "dist"), pol, &files, &res)
 	if len(res.DepViolations) > 0 || len(res.ImportViolations) > 0 || len(res.ZeroAssetViolations) > 0 {
 		res.ZeroAssetOK = false
 	}
 	return res
 }
 
+// The limits for all files of a scene together, without node_modules. No scene so far had more than 170 files or
+// 5 MB of scripts.
+const maxSceneFiles = 20000
+
+var maxSceneBytes int64 = 256 << 20 // smaller in a test
+
+// sceneFiles counts what the audit of one scene has read.
+type sceneFiles struct {
+	count int
+	bytes int64
+}
+
+// add counts a file or what was read of it, and says whether the audit may go on.
+func (s *sceneFiles) add(files, bytes int, res *AuditResult) bool {
+	s.count += files
+	s.bytes += int64(bytes)
+	if s.count <= maxSceneFiles && s.bytes <= maxSceneBytes {
+		return true
+	}
+	v := fmt.Sprintf("the scene cannot be checked: it has more than %d files or %d MB", maxSceneFiles, maxSceneBytes>>20)
+	if !slices.Contains(res.ZeroAssetViolations, v) {
+		res.ZeroAssetViolations = append(res.ZeroAssetViolations, v)
+	}
+	return false
+}
+
+// read reports a file that must not be read as a violation. Other errors are left out, such as a link to nothing.
+func (s *sceneFiles) read(path, name string, res *AuditResult) (string, bool) {
+	raw, err := scenefile.Read(path, scenefile.MaxBytes)
+	if errors.Is(err, scenefile.ErrRefused) {
+		res.ZeroAssetViolations = append(res.ZeroAssetViolations, fmt.Sprintf("%s cannot be checked: %v", name, err))
+	}
+	return string(raw), s.add(0, len(raw), res) && err == nil
+}
+
 func scanDeps(workDir string, pol Policy, res *AuditResult) {
-	raw, err := os.ReadFile(filepath.Join(workDir, "package.json"))
+	raw, err := scenefile.Read(filepath.Join(workDir, "package.json"), scenefile.MaxBytes)
+	if errors.Is(err, scenefile.ErrRefused) {
+		res.DepViolations = append(res.DepViolations, fmt.Sprintf("package.json cannot be checked: %v", err))
+		return
+	}
 	if err != nil {
 		res.DepViolations = append(res.DepViolations, "missing package.json")
 		return
@@ -88,7 +132,11 @@ func scanDeps(workDir string, pol Policy, res *AuditResult) {
 		}
 	}
 	// Check package-lock.json integrity presence for three
-	if lockRaw, err := os.ReadFile(filepath.Join(workDir, "package-lock.json")); err == nil {
+	lockRaw, err := scenefile.Read(filepath.Join(workDir, "package-lock.json"), scenefile.MaxBytes)
+	if errors.Is(err, scenefile.ErrRefused) {
+		res.DepViolations = append(res.DepViolations, fmt.Sprintf("package-lock.json cannot be checked: %v", err))
+	}
+	if err == nil {
 		var lock struct {
 			Packages map[string]struct {
 				Version   string `json:"version"`
@@ -108,7 +156,7 @@ func scanDeps(workDir string, pol Policy, res *AuditResult) {
 	}
 }
 
-func scanWorkspaceAndSource(workDir string, pol Policy, res *AuditResult) {
+func scanWorkspaceAndSource(workDir string, pol Policy, files *sceneFiles, res *AuditResult) {
 	allowedExact := map[string]bool{}
 	for _, s := range pol.AllowedAddonExact {
 		allowedExact[s] = true
@@ -131,6 +179,9 @@ func scanWorkspaceAndSource(workDir string, pol Policy, res *AuditResult) {
 			}
 			return nil
 		}
+		if !files.add(1, 0, res) {
+			return filepath.SkipAll
+		}
 		lower := strings.ToLower(d.Name())
 		ext := filepath.Ext(lower)
 		if forbiddenWorkspaceExts[ext] || strings.HasSuffix(lower, ".typeface.json") {
@@ -139,15 +190,15 @@ func scanWorkspaceAndSource(workDir string, pol Policy, res *AuditResult) {
 		}
 		// Inspect first-party JS/TS/MJS source files
 		if ext == ".js" || ext == ".mjs" || ext == ".ts" || ext == ".jsx" || ext == ".tsx" {
-			raw, err := os.ReadFile(p)
-			if err != nil {
+			raw, ok := files.read(p, relSlash, res)
+			if !ok {
 				return nil
 			}
 			res.FirstPartySourceBytes += len(raw)
 			if relSlash == "serve.mjs" || relSlash == "vite.config.js" || relSlash == "vite.config.ts" {
 				return nil
 			}
-			src := stripJSComments(string(raw))
+			src := stripJSComments(raw)
 			checkSourceImports(relSlash, src, pol, allowedExact, bannedExact, res)
 			checkSourceLiterals(relSlash, src, pol, res)
 		}
@@ -294,7 +345,7 @@ func checkSourceLiterals(rel, src string, pol Policy, res *AuditResult) {
 	}
 }
 
-func scanDist(distDir string, pol Policy, res *AuditResult) {
+func scanDist(distDir string, pol Policy, files *sceneFiles, res *AuditResult) {
 	st, err := os.Stat(distDir)
 	if err != nil || !st.IsDir() {
 		res.ZeroAssetViolations = append(res.ZeroAssetViolations, "dist/ directory missing after build")
@@ -308,6 +359,9 @@ func scanDist(distDir string, pol Policy, res *AuditResult) {
 		if err != nil || d.IsDir() {
 			return nil
 		}
+		if !files.add(1, 0, res) {
+			return filepath.SkipAll
+		}
 		rel, _ := filepath.Rel(distDir, p)
 		relSlash := filepath.ToSlash(rel)
 		ext := strings.ToLower(filepath.Ext(d.Name()))
@@ -315,11 +369,10 @@ func scanDist(distDir string, pol Policy, res *AuditResult) {
 			res.ZeroAssetViolations = append(res.ZeroAssetViolations, "disallowed file type in dist/: "+relSlash)
 			return nil
 		}
-		raw, err := os.ReadFile(p)
-		if err != nil {
+		text, ok := files.read(p, "dist/"+relSlash, res)
+		if !ok {
 			return nil
 		}
-		text := string(raw)
 		if m := reDistDataURI.FindString(text); m != "" {
 			res.ZeroAssetViolations = append(res.ZeroAssetViolations, fmt.Sprintf("dist/%s contains forbidden %s", relSlash, m))
 		}

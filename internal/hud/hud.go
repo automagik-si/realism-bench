@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/automagik-si/realism-bench/v2/internal/scenefile"
 	"github.com/creack/pty"
 	"github.com/muesli/cancelreader"
 	"golang.org/x/term"
@@ -291,7 +292,7 @@ func quickWorkspaceStats(root string) (files int, loc int) {
 			return nil
 		}
 		files++
-		if raw, err := os.ReadFile(path); err == nil {
+		if raw, err := scenefile.Read(path, scenefile.MaxBytes); err == nil {
 			for _, b := range raw {
 				if b == '\n' {
 					loc++

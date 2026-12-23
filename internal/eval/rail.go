@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"sort"
 
 	"github.com/automagik-si/realism-bench/v2/internal/runstore"
+	"github.com/automagik-si/realism-bench/v2/internal/scenefile"
 )
 
 type RailKey struct {
@@ -215,7 +217,8 @@ func DeriveEvalSeed(runID string) uint32 {
 	return v
 }
 
-// HashDirSHA256 produces a deterministic SHA-256 over all files in dir (sorted by relative path).
+// HashDirSHA256 produces a deterministic SHA-256 over all files in dir (sorted by relative path). It gives up on
+// a folder that is too large for a scene, or that has anything else than files, folders and links to files.
 func HashDirSHA256(dir string) (string, error) {
 	var rels []string
 	err := filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
@@ -226,7 +229,9 @@ func HashDirSHA256(dir string) (string, error) {
 		if err != nil {
 			return err
 		}
-		rels = append(rels, filepath.ToSlash(rel))
+		if rels = append(rels, filepath.ToSlash(rel)); len(rels) > maxSceneFiles {
+			return errors.New("too many files")
+		}
 		return nil
 	})
 	if err != nil {
@@ -234,10 +239,14 @@ func HashDirSHA256(dir string) (string, error) {
 	}
 	sort.Strings(rels)
 	h := sha256.New()
+	var size int64
 	for _, rel := range rels {
-		raw, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(rel)))
+		raw, err := scenefile.Read(filepath.Join(dir, filepath.FromSlash(rel)), scenefile.MaxBytes)
 		if err != nil {
 			return "", err
+		}
+		if size += int64(len(raw)); size > maxSceneBytes {
+			return "", errors.New("too large")
 		}
 		h.Write([]byte(rel))
 		h.Write([]byte{0})

@@ -21,6 +21,7 @@ import (
 
 	"github.com/automagik-si/realism-bench/v2/internal/app"
 	"github.com/automagik-si/realism-bench/v2/internal/runstore"
+	"github.com/automagik-si/realism-bench/v2/internal/scenefile"
 	"github.com/automagik-si/realism-bench/v2/internal/tasks"
 )
 
@@ -1049,10 +1050,27 @@ func captureSeekSteppedVideo(
 	return spikes, p95Seek, ok, nil
 }
 
+// copyFilm copies a film without holding it in memory. One can have hundreds of megabytes.
+func copyFilm(from, to string) error {
+	in, info, err := scenefile.Open(from)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.Create(to)
+	if err != nil {
+		return err
+	}
+	_, err = io.CopyN(out, in, info.Size())
+	return errors.Join(err, out.Close())
+}
+
 func cutArenaSegments(ctx context.Context, masterPath, segDir string, segments [][2]float64, durS float64, pol Policy) []string {
 	if len(segments) == 0 {
 		segments = [][2]float64{{0, durS}}
 	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Minute) // the scene could have put a pipe in place of the film
+	defer cancel()
 	var out []string
 	for i, seg := range segments {
 		start, end := seg[0], seg[1]
@@ -1069,10 +1087,8 @@ func cutArenaSegments(ctx context.Context, masterPath, segDir string, segments [
 		name := fmt.Sprintf("seg_%d.mp4", i)
 		dst := filepath.Join(segDir, name)
 		if len(segments) == 1 && start <= 0.01 && math.Abs(end-durS) <= 0.1 {
-			if raw, err := os.ReadFile(masterPath); err == nil {
-				if os.WriteFile(dst, raw, 0o644) == nil {
-					out = append(out, "segments/"+name)
-				}
+			if copyFilm(masterPath, dst) == nil {
+				out = append(out, "segments/"+name)
 			}
 			continue
 		}
@@ -1890,7 +1906,7 @@ func startSubmissionServer(ctx context.Context, workDir string, cfg app.Config) 
 	srvCmd.Dir = workDir
 	setProcessGroup(srvCmd)
 	srvCmd.Env = append(os.Environ(), fmt.Sprintf("PORT=%d", port))
-	var srvLog bytes.Buffer
+	var srvLog lockedBuffer
 	srvCmd.Stdout = &srvLog
 	srvCmd.Stderr = &srvLog
 	if err := srvCmd.Start(); err != nil {

@@ -5793,6 +5793,12 @@ func (s *Server) recordVote(p *blindPair, d *feedData, vote runstore.VoteRecord)
 // temporary folder.
 var submitMemory int64 = 512 << 20
 
+// maxSubmitBytes is the limit for a whole submission with its films. The largest run so far has 1.5 GB.
+var maxSubmitBytes int64 = 4 << 30
+
+// maxJudgeBytes is the limit for one judge report. The largest so far has 10 KB.
+const maxJudgeBytes = 512 << 10
+
 func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeErr(w, http.StatusMethodNotAllowed, "POST required")
@@ -5810,7 +5816,12 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	defer s.runsChanged()
+	r.Body = http.MaxBytesReader(w, r.Body, maxSubmitBytes)
 	if err := r.ParseMultipartForm(submitMemory); err != nil {
+		if tooLarge := (*http.MaxBytesError)(nil); errors.As(err, &tooLarge) {
+			writeErr(w, http.StatusRequestEntityTooLarge, "the submission is too large")
+			return
+		}
 		if pathErr := (*os.PathError)(nil); errors.As(err, &pathErr) {
 			writeStoreErr(w, r, "failed to store submission", err)
 			return
@@ -6080,9 +6091,12 @@ func judgeModelKeys(model string) []string {
 // decodeJudgeReport decodes a judge report from JSON and requires "overall" to be present as a
 // number: a missing or null score would otherwise decode as a legitimate 0.
 func decodeJudgeReport(r io.Reader) (runstore.JudgeReport, error) {
-	raw, err := io.ReadAll(r)
+	raw, err := io.ReadAll(io.LimitReader(r, maxJudgeBytes+1))
 	if err != nil {
 		return runstore.JudgeReport{}, fmt.Errorf("invalid judge JSON: %v", err)
+	}
+	if len(raw) > maxJudgeBytes {
+		return runstore.JudgeReport{}, fmt.Errorf("the judge report is larger than %d KB", maxJudgeBytes>>10)
 	}
 	if strings.TrimSpace(string(raw)) == "" {
 		return runstore.JudgeReport{}, fmt.Errorf("invalid judge JSON: empty report")

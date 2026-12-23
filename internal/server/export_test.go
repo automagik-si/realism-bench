@@ -43,6 +43,14 @@ func DropJudgeCorrections(t *testing.T) {
 	t.Cleanup(func() { currentSeason = old })
 }
 
+// SetMaxSubmitBytes changes the limit for a whole submission for one test.
+func SetMaxSubmitBytes(t *testing.T, bytes int64) {
+	t.Helper()
+	old := maxSubmitBytes
+	maxSubmitBytes = bytes
+	t.Cleanup(func() { maxSubmitBytes = old })
+}
+
 // SetSubmitMemory changes how much of a submission is held in memory for one test.
 func SetSubmitMemory(t *testing.T, bytes int64) {
 	t.Helper()

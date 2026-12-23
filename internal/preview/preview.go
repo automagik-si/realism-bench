@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/automagik-si/realism-bench/v2/internal/app"
+	"github.com/automagik-si/realism-bench/v2/internal/scenefile"
 )
 
 type Instance struct {
@@ -40,7 +41,7 @@ func (m *Manager) Start(runID, workDir string) (*Instance, error) {
 	cfg, _, err := app.ReadConfig(workDir)
 	if err != nil {
 		// Lenient fallback if install is empty
-		raw, rerr := os.ReadFile(filepath.Join(workDir, "lmark.json"))
+		raw, rerr := scenefile.Read(filepath.Join(workDir, "lmark.json"), 1<<20)
 		if rerr != nil {
 			return nil, err
 		}
