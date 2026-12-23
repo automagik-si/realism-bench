@@ -1,18 +1,21 @@
 package eval
 
 import (
+	"cmp"
 	"context"
 	"io/fs"
 	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/automagik-si/realism-bench/v2/internal/app"
 	"github.com/automagik-si/realism-bench/v2/internal/runstore"
+	"github.com/automagik-si/realism-bench/v2/internal/tasks"
 )
 
 // Every scene here is built by the real Vite. The package pp marks its code, so dist/ itself says whether the
@@ -21,35 +24,31 @@ func TestLiveBuildRecord(t *testing.T) {
 	if _, err := exec.LookPath("npm"); err != nil {
 		t.Skip("no npm here")
 	}
-	installed := t.TempDir()
-	for _, name := range []string{"package.json", "package-lock.json"} {
-		raw, err := os.ReadFile(filepath.Join("..", "..", "tasks", "_starter-scene", name))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(installed, name), raw, 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if code, out := runShell(t.Context(), installed, "npm ci --ignore-scripts --no-audit --no-fund", 3*time.Minute, nil); code != 0 {
-		t.Fatal(out)
-	}
-	packages, err := os.ReadDir(filepath.Join(installed, "node_modules"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	installed, packages := installStarter(t)
 	outside := filepath.Join(t.TempDir(), "x.js")
 	if err := os.WriteFile(outside, []byte("console.log('PP_MARK');"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
 	const (
-		page   = `<script type="module" src="./src/main.js"></script>`
-		pp     = `: code of the package "pp" is in the bundle`
-		inMain = "src/main.js" + pp
-		out    = ": a file from outside of the scene is in the bundle"
-		worker = ", { type: 'module' });"
+		page     = `<script type="module" src="./src/main.js"></script>`
+		pp       = `: code of the package "pp" is in the bundle`
+		inMain   = "src/main.js" + pp
+		out      = ": a file from outside of the scene is in the bundle"
+		worker   = ", { type: 'module' });"
+		three    = "node_modules/three/"
+		composer = "import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js'; console.log(EffectComposer);"
 	)
+	asset := func(url string) string {
+		return "console.log(/* @vite-ignore */ new URL('" + url + "', import.meta.url).href);"
+	}
+	linked := func(path string) string {
+		return path + ": links are not allowed in the public folder. Put the file itself there"
+	}
+	sky := func(by string) string { return by + `: banned addon "three/addons/objects/Sky.js"` }
+	mask := func(by string) string {
+		return by + `: disallowed import "three/addons/postprocessing/MaskPass.js"`
+	}
 	config := func(settings string) string {
 		return "import path from 'node:path';\nexport default { build: { minify: false, target: 'es2022' }, " + settings + " };"
 	}
@@ -79,6 +78,10 @@ func TestLiveBuildRecord(t *testing.T) {
 		{"a worker", scene{"src/main.js": "new Worker(new URL('./w.js', import.meta.url)" + worker, "src/w.js": "import { Vector3 } from 'three'; console.log(Vector3);"}, ""},
 		{"links inside of the scene", scene{"src/main.js": "import './b.js';", "src/b.js": "->a.js", "src/a.js": "console.log(1);"}, ""},
 		{"files that nothing loads", scene{"src/main.js": "console.log(1);", "tools/shot.js": "import '../node_modules/pp/i.js';", "src/x.js": "->../node_modules/pp/i.js", "old.html": "<script type=module>import 'pp';</script>", "broken.js": "}{"}, ""},
+		{"packages of the folder around it", scene{"src/main.js": "new Worker(new URL('./w.js', import.meta.url)" + worker, "src/w.js": "import './a.css';", "src/a.css": "", "../package.json": `{"workspaces":["scene"]}`}, ""},
+		{"three as an asset", scene{"src/main.js": asset("../node_modules/three/build/three.core.js?no-inline")}, ""},
+		{"an allowed addon by a link and an alias", scene{"src/main.js": "import './c.js'; import '@/controls/FlyControls.js';", "src/c.js": "->../node_modules/three/examples/jsm/postprocessing/EffectComposer.js", "vite.config.js": alias("{ '@': 'three/addons' }")}, ""},
+		{"no public folder", scene{"src/main.js": "console.log(1);", "vite.config.js": config("publicDir: 'none'")}, ""},
 		{"an alias that nothing uses", scene{"src/main.js": "console.log(1);", "vite.config.js": alias("{ fx: 'pp', './fx.js': 'node_modules/pp' }")}, ""},
 		{"a public folder", scene{"src/main.js": "console.log(1);", "public/a.js": "console.log(2);"}, ""},
 
@@ -108,7 +111,7 @@ func TestLiveBuildRecord(t *testing.T) {
 		{"worker", scene{"src/main.js": "new Worker(new URL('../node_modules/pp/i.js', import.meta.url)" + worker}, "the bundle" + pp},
 		{"inside of a worker", scene{"src/main.js": "import W from './w.js?worker'; new W();", "src/w.js": "import 'pp';"}, "src/w.js" + pp},
 		{"worker by an alias", scene{"src/main.js": "new Worker(new URL('@/i.js', import.meta.url)" + worker, "vite.config.js": alias("{ '@': 'pp' }")}, "the bundle" + pp},
-		{"as text", scene{"src/main.js": "import t from '../node_modules/pp/i.js?raw'; console.log(t);"}, inMain},
+		{"as text", scene{"src/main.js": "import t from '../node_modules/pp/i.js?raw'; console.log(t);"}, inMain + "|the bundle" + pp},
 		{"as a small asset", scene{"src/main.js": "import(/* @vite-ignore */ new URL('../node_modules/pp/i.js', import.meta.url).href);"}, "the bundle" + pp},
 		{"as an asset", scene{"src/main.js": "import(/* @vite-ignore */ new URL('../node_modules/pp/i.js?no-inline', import.meta.url).href);"}, "the bundle" + pp},
 		{"style", scene{"src/main.js": "import './a.css';", "src/a.css": `@import"../node_modules/pp/x.css";`}, "the bundle" + pp},
@@ -150,12 +153,65 @@ func TestLiveBuildRecord(t *testing.T) {
 		{"browser field", scene{"src/main.js": "import './fx.js';", "src/fx.js": "", "package.json": `{"type":"module","scripts":{"build":"vite build"},"dependencies":{"three":"0.187.0"},"browser":{"./src/fx.js":"pp"}}`}, inMain},
 		{"browser field for three", scene{"src/main.js": "import 'three';", ".lmark/a.js": "export * from 'pp';", "package.json": `{"type":"module","scripts":{"build":"vite build"},"dependencies":{"three":"0.187.0"},"browser":{"three":"./.lmark/a.js"}}`}, ".lmark/a.js" + pp},
 		{"address from the environment", scene{"index.html": `<script type="module" src="%VITE_X%"></script>`, ".env": "VITE_X=./node_modules/pp/i.js"}, "index.html" + pp},
-		{"public folder in a package", scene{"src/main.js": "console.log(1);", "vite.config.js": config("publicDir: 'node_modules/pp'")}, "the public folder has files from outside of the scene"},
-		{"link in the public folder", scene{"src/main.js": "console.log(1);", "public/a.js": "->../node_modules/pp/i.js"}, "the public folder has files from outside of the scene"},
+		{"public folder with a linked folder", scene{"index.html": page + `<script type="module" src="/sub/x.js"></script>`, "src/main.js": "console.log(1);", "src/sub/x.js": "->../../node_modules/pp/i.js", "public/sub": "->../src/sub"}, linked("public/sub")},
+		{"public folder that is a link", scene{"src/main.js": "console.log(1);", ".lmark/x.js": "->../node_modules/pp/i.js", "public": "->.lmark"}, "the public folder is a link. Put the folder itself into the scene"},
+		{"public folder below a link", scene{"src/main.js": "console.log(1);", ".lmark/pub/x.js": "->../../node_modules/pp/i.js", "a": "->.lmark", "vite.config.js": config("publicDir: 'a/pub'")}, "the public folder is a link. Put the folder itself into the scene"},
+		{"public folder with a linked file of the scene", scene{"src/main.js": "console.log(1);", "public/a.js": "->../src/main.js"}, linked("public/a.js")},
+		{"public folder that is the scene", scene{"src/main.js": "console.log(1);", "vite.config.js": config("publicDir: '.'")}, "dist/node_modules: the public folder must not have packages in it"},
+		{"public folder around the packages", scene{"index.html": "", "app/index.html": page, "app/src/main.js": "console.log(1);", "vite.config.js": "export default { root: 'app', publicDir: '..', build: { outDir: '../dist', emptyOutDir: true } };"}, "dist/node_modules: the public folder must not have packages in it"},
+		{"public folder outside", scene{"src/main.js": "console.log(1);", "../pub/x.js": "'PP_MARK'", "vite.config.js": config("publicDir: '../pub'")}, "the public folder is outside of the scene or in a package"},
+
+		// Parts of three that scenes may not use.
+		{"banned addon by an alias of a part of three", scene{"src/main.js": "import { Sky } from '../node_modules/three/src/Three.js'; console.log(Sky);", "vite.config.js": alias("{ './Three.Core.js': path.resolve('node_modules/three/examples/jsm/objects/Sky.js') }")}, sky("the bundle")},
+		{"unknown addon by an alias of a part of three", scene{"src/main.js": "import * as T from '../node_modules/three/src/Three.js'; console.log(T);", "vite.config.js": alias("{ './Three.Core.js': path.resolve('node_modules/three/examples/jsm/environments/RoomEnvironment.js') }")}, `the bundle: disallowed import "three/addons/environments/RoomEnvironment.js"`},
+		{"banned addon by an alias of a helper", scene{"src/main.js": composer, "src/m.js": "export * from 'three/addons/postprocessing/MaskPass.js'; import { Sky } from 'three/addons/objects/Sky.js'; console.log(Sky);", "vite.config.js": alias("{ './MaskPass.js': path.resolve('src/m.js') }")}, sky("src/m.js") + "|" + mask("src/m.js")},
+		{"banned addon by a link", scene{"src/main.js": "import './s.js';", "src/s.js": "->../node_modules/three/examples/jsm/objects/Sky.js"}, sky("src/main.js")},
+		{"banned addon as an asset", scene{"src/main.js": asset("../node_modules/three/examples/jsm/objects/Sky.js?no-inline")}, sky("the bundle")},
+		{"banned addon as a linked asset", scene{"src/main.js": asset("./s.js?no-inline"), "src/s.js": "->../node_modules/three/examples/jsm/objects/Sky.js"}, sky("the bundle")},
+		{"another file of three", scene{"src/main.js": "import f from '../node_modules/three/package.json'; console.log(f);"}, `src/main.js: disallowed import "three/package.json"`},
+		{"helper of an addon", scene{"src/main.js": composer + "import { MaskPass } from 'three/addons/postprocessing/MaskPass.js'; console.log(MaskPass);"}, mask("src/main.js")},
+		{"helper of an addon by a link", scene{"src/main.js": "import './m.js';", "src/m.js": "->../node_modules/three/examples/jsm/postprocessing/MaskPass.js"}, mask("src/main.js")},
+		{"helper of an addon by an alias", scene{"src/main.js": "import './m.js';", "vite.config.js": alias("{ './m.js': 'three/addons/postprocessing/MaskPass.js' }")}, mask("src/main.js")},
+		{"helper of an addon as an asset", scene{"src/main.js": asset("../node_modules/three/examples/jsm/postprocessing/MaskPass.js?no-inline")}, mask("the bundle")},
+		{"helper of an addon as an asset beside its addon", scene{"src/main.js": composer + asset("../node_modules/three/examples/jsm/postprocessing/MaskPass.js?no-inline")}, mask("the bundle")},
+		{"helper for a file that looks like its addon", scene{"src/main.js": "import './EffectComposer.js';", "src/EffectComposer.js": "import 'three/addons/postprocessing/MaskPass.js';"}, mask("src/EffectComposer.js")},
+		{"another package called three", scene{"src/main.js": "import 'three';", "node_modules/three/package.json": `{"name":"three","version":"0.187.0","main":"build/three.module.js"}`, "node_modules/three/build/three.module.js": "console.log('PP_MARK');"}, "the installed three is not the one that npm has as version 0.187.0"},
+		{"three that is not declared", scene{"src/main.js": "import 'three';", "package.json": `{"type":"module","scripts":{"build":"vite build"}}`}, "src/main.js: import of three, which package.json does not list in dependencies"},
+
+		// Files that Vite also reads for itself.
+		{"link called package.json as an asset", scene{"src/main.js": asset("../sub/package.json?no-inline"), "sub/package.json": "->../node_modules/pp/i.js", "vite.config.js": config("resolve: { preserveSymlinks: true }")}, "the bundle" + pp},
+		{"link called package.json as text", scene{"src/main.js": "import t from '../sub/package.json?raw'; console.log(t);", "sub/package.json": "->../node_modules/pp/x.json", "node_modules/pp/x.json": `{"x":"PP_MARK"}`}, inMain + "|the bundle" + pp},
+		{"link called package.json in a style", scene{"src/main.js": "import './a.css';", "src/a.css": "@import '../sub/package.json';", "sub/package.json": "->../node_modules/pp/x.css", "vite.config.js": config("css: { transformer: 'lightningcss' }")}, "BUILD FAILS"},
+		{"package.json outside as an asset", scene{"src/main.js": asset("../../package.json?no-inline"), "../package.json": `{"x":"PP_MARK"}`}, "the bundle" + out},
+		{"package.json outside as a small asset", scene{"src/main.js": asset("../../package.json"), "../package.json": `{"x":"PP_MARK"}`}, "the bundle" + out},
+		{"package.json outside by an alias", scene{"src/main.js": asset("@/package.json?no-inline"), "../package.json": `{"x":"PP_MARK"}`, "vite.config.js": alias("{ '@': path.resolve('..') }")}, "the bundle" + out},
+		{"asset by an alias", scene{"src/main.js": asset("@/i.js?no-inline"), "vite.config.js": alias("{ '@': path.resolve('node_modules/pp') }")}, "the bundle" + pp},
+		{"asset by a link", scene{"src/main.js": asset("./x.js?no-inline"), "src/x.js": "->../node_modules/pp/i.js"}, "the bundle" + pp},
+		{"asset by a glob", scene{"src/main.js": "console.log(import.meta.glob('../node_modules/pp/*.js', { query: '?url&no-inline', eager: true }));"}, inMain + "|the bundle" + pp},
+		{"asset in a style", scene{"src/main.js": "import './a.css';", "src/a.css": "p{background:url(../node_modules/pp/i.js?no-inline)}"}, "the bundle" + pp},
+		{"asset of the page", scene{"src/main.js": "console.log(1);", "index.html": page + `<link rel="preload" as="script" href="./node_modules/pp/i.js?no-inline">`}, "the bundle" + pp},
+		{"asset of an own element of the page", scene{"src/main.js": "console.log(1);", "index.html": page + `<x-y from="./node_modules/pp/i.js?no-inline"></x-y>`, "vite.config.js": config("html: { additionalAssetSources: { 'x-y': { srcAttributes: ['from'] } } }")}, "the bundle" + pp},
+		{"part of a style module", scene{"src/main.js": "import a from './a.module.css'; console.log(a);", "src/a.module.css": ".a{composes: PP_MARK from '../node_modules/pp/x.css'}"}, "the bundle" + pp},
+		{"part of a style module by a link", scene{"src/main.js": "import a from './a.module.css'; console.log(a);", "src/a.module.css": ".a{composes: PP_MARK from './x.css'}", "src/x.css": "->../node_modules/pp/x.css"}, "the bundle" + pp},
+		{"part of a style module with Lightning CSS", scene{"src/main.js": "import a from './a.module.css'; console.log(a);", "src/a.module.css": ".a{composes: PP_MARK from '../node_modules/pp/x.css'}", "vite.config.js": config("css: { transformer: 'lightningcss' }")}, "the bundle" + pp},
+
+		// Other ways of Vite into the bundle.
+		{"address of a worker", scene{"src/main.js": "import u from '../node_modules/pp/i.js?worker&url'; console.log(u);"}, "the bundle" + pp + "|" + inMain},
+		{"shared worker", scene{"src/main.js": "new SharedWorker(new URL('../node_modules/pp/i.js', import.meta.url)" + worker}, "the bundle" + pp},
+		{"worker of a worker", scene{"src/main.js": "new Worker(new URL('./w.js', import.meta.url)" + worker, "src/w.js": "new Worker(new URL('../node_modules/pp/i.js', import.meta.url)" + worker}, "the bundle" + pp},
+		{"asset of a worker", scene{"src/main.js": "new Worker(new URL('./w.js', import.meta.url)" + worker, "src/w.js": asset("../node_modules/pp/i.js?no-inline")}, "the bundle" + pp},
+		{"import that the settings add", scene{"src/main.js": "console.log(zz);", "vite.config.js": "export default { build: { minify: false, rollupOptions: { transform: { inject: { zz: ['pp', 'x'] } } } } };"}, inMain},
+		{"entry of an environment", scene{"src/main.js": "console.log(1);", "vite.config.js": "export default { environments: { client: { build: { rollupOptions: { input: ['index.html', 'pp'] } } } } };"}, "the bundle" + pp},
+		{"another environment", scene{"src/main.js": "console.log(1);", "vite.config.js": "export default { builder: {}, build: { emptyOutDir: false }, environments: { more: { consumer: 'client', build: { outDir: 'dist/more', rollupOptions: { input: 'pp' } } } } };"}, "the bundle" + pp},
+		{"paths of tsconfig.json", scene{"src/main.js": "import 'fx';", "tsconfig.json": `{"compilerOptions":{"allowJs":true,"paths":{"fx":["./node_modules/pp/i.js"]}},"include":["src"]}`, "vite.config.js": config("resolve: { tsconfigPaths: true }")}, inMain},
+		{"import with the mark of Vite's own code", scene{"src/main.js": `import '\0../node_modules/pp/i.js';`}, "BUILD FAILS"},
+		{"alias with the mark of Vite's own code", scene{"src/main.js": "import './fx.js';", "vite.config.js": alias(`{ './fx.js': '\0vite/../node_modules/pp/i.js' }`)}, "BUILD FAILS"},
+		{"public folder in a package", scene{"src/main.js": "console.log(1);", "vite.config.js": config("publicDir: 'node_modules/pp'")}, "the public folder is outside of the scene or in a package"},
+		{"link in the public folder", scene{"src/main.js": "console.log(1);", "public/a.js": "->../node_modules/pp/i.js"}, linked("public/a.js")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			dir := t.TempDir()
+			dir := filepath.Join(t.TempDir(), "scene")
 			files := scene{
 				"index.html": page, "package.json": `{"type":"module","scripts":{"build":"vite build"},"dependencies":{"three":"0.187.0"}}`,
 				"vite.config.js":               config(""),
@@ -180,6 +236,9 @@ func TestLiveBuildRecord(t *testing.T) {
 				}
 			}
 			for _, p := range packages {
+				if _, err := os.Lstat(filepath.Join(dir, "node_modules", p.Name())); err == nil {
+					continue // the scene has its own
+				}
 				if err := os.Symlink(filepath.Join(installed, "node_modules", p.Name()), filepath.Join(dir, "node_modules", p.Name())); err != nil {
 					t.Skip("no links here:", err)
 				}
@@ -187,13 +246,22 @@ func TestLiveBuildRecord(t *testing.T) {
 
 			pol := DefaultPolicy()
 			pol.Gate = runstore.SeasonGate
-			rec, code, log := buildScene(context.Background(), dir, app.Config{Build: "npm run build"}, pol)
-			if code != 0 {
-				t.Fatal(log)
+			built, err := buildScene(context.Background(), dir, app.Config{Build: "npm run build"}, pol)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.want == "BUILD FAILS" {
+				if built.code == 0 {
+					t.Errorf("Vite knows this now: %v", built.record)
+				}
+				return
+			}
+			if built.code != 0 || built.unchecked != "" {
+				t.Fatal(built.unchecked, built.out)
 			}
 			res := AuditResult{ZeroAssetOK: true}
 			start := time.Now()
-			auditBuild(dir, pol, rec, &res)
+			auditBuild(dir, pol, built.record, &res)
 			if took := time.Since(start); took > 20*time.Second { // minutes, if every cut of a long query is a path
 				t.Errorf("reading the record took %s", took)
 			}
@@ -203,104 +271,162 @@ func TestLiveBuildRecord(t *testing.T) {
 			marked := false
 			_ = filepath.WalkDir(filepath.Join(dir, "dist"), func(p string, _ fs.DirEntry, _ error) error {
 				raw, _ := os.ReadFile(p)
-				marked = marked || strings.Contains(string(raw), "PP_MARK") || strings.Contains(string(raw), "data:text/javascript;base64,")
+				marked = marked || strings.Contains(string(raw), "PP_MARK") || strings.Contains(string(raw), "data:text/javascript;base64,") || strings.Contains(string(raw), "data:application/json;base64,")
 				return nil
 			})
-			if marked != (tc.want != "") && tc.name != "import that is not used" {
+			if markless := []string{three, "import of three", "import that is not used", "a linked file of the scene"}; slices.ContainsFunc(markless, func(part string) bool { return strings.Contains(tc.name+tc.want, part) }) || strings.Contains(tc.want, `"three/`) {
+				return // no code of pp is in play
+			}
+			if marked != (tc.want != "") {
 				t.Errorf("the code of the package is in dist/: %v", marked)
 			}
 		})
 	}
 }
 
-// Whatever happens to the record, the scene gets a verdict, and it is never a silent pass.
+// Every addon that scenes may use must pass alone, with what it needs itself. With another three, this finds the
+// helpers that addonHelpers misses.
+func TestLiveAllowedAddons(t *testing.T) {
+	if _, err := exec.LookPath("npm"); err != nil {
+		t.Skip("no npm here")
+	}
+	installed, _ := installStarter(t)
+	pol := DefaultPolicy()
+	pol.Gate = runstore.SeasonGate
+	addons := slices.Clone(pol.AllowedAddonExact)
+	for _, prefix := range pol.AllowedAddonPrefix {
+		dir := "examples/jsm/" + strings.TrimPrefix(strings.TrimPrefix(prefix, "three/addons/"), "three/examples/jsm/")
+		files, err := os.ReadDir(filepath.Join(installed, "node_modules", "three", filepath.FromSlash(dir)))
+		if err != nil || len(files) == 0 {
+			t.Fatal(prefix, files, err)
+		}
+		for _, f := range files {
+			addons = append(addons, prefix+f.Name())
+		}
+	}
+	for _, addon := range addons {
+		writeTexts(t, installed, map[string]string{
+			"index.html":  `<script type="module" src="./src/main.js"></script>`,
+			"src/main.js": "import * as addon from '" + addon + "'; console.log(addon);",
+		})
+		built, err := buildScene(t.Context(), installed, app.Config{Build: "npm run build"}, pol)
+		if err != nil || built.code != 0 || built.unchecked != "" {
+			t.Fatal(addon, err, built.unchecked, built.out)
+		}
+		res := AuditResult{ZeroAssetOK: true}
+		if auditBuild(installed, pol, built.record, &res); !res.ZeroAssetOK || len(res.Warnings) > 0 {
+			t.Errorf("%s: %q %q", addon, res.ImportViolations, res.Warnings)
+		}
+	}
+	t.Logf("%d imports", len(addons))
+}
+
+// installStarter installs the packages of the starter scene and names them.
+func installStarter(t *testing.T) (string, []os.DirEntry) {
+	t.Helper()
+	dir := t.TempDir()
+	for _, name := range []string{"package.json", "package-lock.json"} {
+		raw, err := os.ReadFile(filepath.Join("..", "..", "tasks", "_starter-scene", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeTexts(t, dir, map[string]string{name: string(raw)})
+	}
+	if code, out := runShell(t.Context(), dir, "npm ci --ignore-scripts --no-audit --no-fund", 3*time.Minute, nil); code != 0 {
+		t.Fatal(out)
+	}
+	packages, err := os.ReadDir(filepath.Join(dir, "node_modules"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir, packages
+}
+
+// A stand-in for Vite that writes dist/ and hands our plugin one module.
+const standInVite = `import fs from 'node:fs';
+export const createBuilder = async ({ plugins: [ours] }) => ({ async buildApp() {
+  fs.mkdirSync('dist', { recursive: true });
+  fs.writeFileSync('dist/index.html', 'built');
+  BREAK
+  await ours.config(SCENE);
+  ours.configResolved({ publicDir: '' });
+  ours.buildStart();
+  ours.generateBundle.call({ getModuleIds: () => IDS, getModuleInfo: () => null });
+} });`
+
+// Whatever happens to the record, it is never a silent pass, and it is no broken rule of the scene either.
 func TestBuildWithoutRecord(t *testing.T) {
 	if _, err := exec.LookPath("node"); err != nil {
 		t.Skip("no node here")
 	}
 	const (
-		noRecord = "Vite built the scene, but left no record of the files in the bundle. The evaluator cannot check them"
-		other    = "the build command makes another dist/ than `vite build` alone, so the evaluator cannot check it"
-		// A stand-in for Vite that writes dist/ and hands our plugin one module.
-		vite = `import fs from 'node:fs';
-export const createBuilder = async ({ plugins: [ours] }) => ({ async buildApp() {
-  fs.mkdirSync('dist', { recursive: true });
-  fs.writeFileSync('dist/index.html', 'built');
-  BREAK
-  ours.config({ plugins: SCENE });
-  ours.configResolved({ publicDir: '' });
-  ours.buildStart();
-  ours.generateBundle.call({ getModuleIds: () => IDS, getModuleInfo: () => null });
-} });`
+		other   = "the build command makes another dist/ than `vite build` alone, so the evaluator cannot check it"
+		same    = "mkdir -p dist && printf built > dist/index.html"
+		plugins = "the Vite settings bring their own plugins, which could change the record of the bundle: "
 	)
 	for _, tc := range []struct {
-		name, build, script, broken, plugins, ids string
-		code                                      int
-		want, warning                             string
+		name, build, script, broken, settings, ids string
+		noDist                                     bool // the scene comes without one
+		code                                       int
+		log, unchecked, want, warning              string
 	}{
 		{name: "plain"},
-		{name: "ends early", broken: "process.exit(0);", want: noRecord},
-		{name: "no modules", ids: "[]", want: noRecord},
-		{name: "not JSON", broken: "process.on('exit', () => fs.writeFileSync(process.argv[2], '{'));", want: noRecord},
-		{name: "record is a link", broken: "fs.symlinkSync('/etc/hostname', process.argv[2]); process.exit(0);", want: noRecord},
-		{name: "record is too large", broken: "process.on('exit', () => fs.truncateSync(process.argv[2], 2 ** 25));", want: noRecord},
-		{name: "fails", broken: "throw new Error('no such file');", code: 1},
-		{name: "own plugins", plugins: "[[{ name: 'glsl' }], null]", warning: "the Vite settings bring their own plugins, which could change the record of the bundle: glsl"},
+		{name: "ends early", broken: "process.exit(0);", unchecked: "no such file"},
+		{name: "no modules", ids: "[]", unchecked: "it names no files"},
+		{name: "not JSON", broken: "process.on('exit', () => fs.writeFileSync(process.argv[2], '{'));", unchecked: "unexpected end of JSON"},
+		{name: "record is a link", broken: "fs.symlinkSync('/etc/hostname', process.argv[2]); process.exit(0);", unchecked: "record.json"},
+		{name: "record is too large", broken: "process.on('exit', () => fs.truncateSync(process.argv[2], 2 ** 25));", unchecked: "record.json"},
+		{name: "record cannot be written", broken: "fs.mkdirSync(process.argv[2]);", unchecked: "the record could not be written: EISDIR"},
+		{name: "fails", broken: "throw new Error('no such file');", code: 1, log: "no such file"},
+		{name: "own plugins", settings: "{ plugins: [[{ name: 'glsl' }], null, Promise.resolve([{ name: 'late' }])] }", warning: plugins + "glsl, late"},
+		{name: "own plugins in other places", settings: `{ worker: { plugins: () => [{ name: 'a' }] }, build: { rollupOptions: { output: [{ plugins: [{ name: 'b' }] }] } },
+			environments: { x: { build: { rolldownOptions: { plugins: [{ name: 'c' }], output: { plugins: { name: 'd' } } } } }, y: undefined } }`, warning: plugins + "a, c, b, d"},
 		{name: "a module that is no file", ids: "['/no/such.js']", want: `a part of the bundle is no file: "/no/such.js"`},
 		{name: "code of Vite", ids: `[process.cwd() + '/package.json', '\0vite/preload-helper.js']`},
-		{name: "another command, the same result", script: "mkdir -p dist && printf built > dist/index.html"},
+		{name: "another command, the same result", script: same, noDist: true},
 		{name: "no build command", build: " ", want: other},
-		{name: "more after the build", script: "mkdir -p dist && printf built > dist/index.html && cp package.json dist/x.js", want: other},
+		{name: "no build command and no result", build: " ", noDist: true, want: other},
+		{name: "another command without a result", script: "true", noDist: true, want: other},
+		{name: "a command that leaves a link", script: same + " && ln -s index.html dist/x.html", noDist: true, want: other},
+		{name: "a command that leaves a device", script: same + " && ln -s /dev/zero dist/x.js", noDist: true, want: other},
+		{name: "more after the build", script: same + " && cp package.json dist/x.js", noDist: true, want: other},
+		{name: "two builds share the time", script: "sleep 2 && " + same, noDist: true, broken: "await new Promise((done) => setTimeout(done, 2000));", code: -1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
-			script := tc.script
-			if script == "" {
-				script = "vite build"
-			}
-			build := tc.build
-			if build == "" {
-				build = "npm run build"
-			}
-			if tc.plugins == "" {
-				tc.plugins = "[]"
-			}
-			if tc.ids == "" {
-				tc.ids = "[process.cwd() + '/package.json']"
-			}
-			for name, text := range map[string]string{
-				"package.json":                   `{"scripts":{"build":"` + script + `"}}`,
+			files := map[string]string{
+				"package.json":                   `{"scripts":{"build":"` + cmp.Or(tc.script, "vite build") + `"}}`,
 				"node_modules/vite/package.json": `{"type":"module","main":"i.js"}`,
-				"node_modules/vite/i.js":         strings.NewReplacer("BREAK", tc.broken, "SCENE", tc.plugins, "IDS", tc.ids).Replace(vite),
-				"dist/old.js":                    "import 'pp';",
-			} {
-				path := filepath.Join(dir, filepath.FromSlash(name))
-				if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.WriteFile(path, []byte(text), 0o644); err != nil {
-					t.Fatal(err)
-				}
+				"node_modules/vite/i.js": strings.NewReplacer("BREAK", tc.broken, "SCENE", cmp.Or(tc.settings, "{}"),
+					"IDS", cmp.Or(tc.ids, "[process.cwd() + '/package.json']")).Replace(standInVite),
+				"dist/old.js": "import 'pp';",
 			}
-			if tc.script != "" { // it does not clear the folder as Vite does
-				if err := os.RemoveAll(filepath.Join(dir, "dist")); err != nil {
-					t.Fatal(err)
-				}
+			if tc.noDist {
+				delete(files, "dist/old.js")
+			}
+			writeTexts(t, dir, files)
+			if tc.code == -1 {
+				old := buildTimeout
+				t.Cleanup(func() { buildTimeout = old })
+				buildTimeout = 3 * time.Second
 			}
 			pol := DefaultPolicy()
 			pol.Gate = runstore.SeasonGate
-			rec, code, log := buildScene(t.Context(), dir, app.Config{Build: build}, pol)
-			if code != tc.code {
-				t.Fatalf("exit %d: %s", code, log)
+			built, err := buildScene(t.Context(), dir, app.Config{Build: cmp.Or(tc.build, "npm run build")}, pol)
+			if err != nil {
+				t.Fatal(err)
 			}
-			if code != 0 {
-				if !strings.Contains(log, "no such file") {
-					t.Errorf("the log does not say why: %q", log)
-				}
+			if built.code != tc.code || !strings.Contains(built.out, tc.log) {
+				t.Fatalf("exit %d, want %d: %s", built.code, tc.code, built.out)
+			}
+			if (built.unchecked != "") != (tc.unchecked != "") || !strings.Contains(built.unchecked, tc.unchecked) {
+				t.Fatalf("not checked because of %q, want %q", built.unchecked, tc.unchecked)
+			}
+			if built.code != 0 || built.unchecked != "" {
 				return
 			}
 			res := AuditResult{ZeroAssetOK: true}
-			auditBuild(dir, pol, rec, &res)
+			auditBuild(dir, pol, built.record, &res)
 			if got := strings.Join(res.ImportViolations, "|"); got != tc.want || res.ZeroAssetOK != (tc.want == "") {
 				t.Errorf("got %q, want %q", got, tc.want)
 			}
@@ -311,5 +437,95 @@ export const createBuilder = async ({ plugins: [ours] }) => ({ async buildApp() 
 				t.Error("a file that Vite did not write is still in dist/")
 			}
 		})
+	}
+}
+
+// A fault from before the build saves no verdict. A record that is unusable after the build is a verdict of its own.
+func TestVerdictWithoutRecord(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("no node here")
+	}
+	task, err := tasks.Load("r-rain-window")
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := "r-rain-window/20261223-000000_h_m"
+	dir := filepath.Join(st.Root, "runs", filepath.FromSlash(id))
+	workDir := filepath.Join(dir, "workspace")
+	if err := task.CopyStarter(workDir); err != nil {
+		t.Fatal(err)
+	}
+	writeTexts(t, workDir, map[string]string{
+		"src/main.js":                    "console.log('a scene');",
+		"node_modules/vite/package.json": `{"type":"module","main":"i.js"}`,
+		"node_modules/vite/i.js":         strings.NewReplacer("BREAK", "process.exit(0);", "SCENE", "{}", "IDS", "[]").Replace(standInVite),
+	})
+	if err := st.SaveMeta(dir, runstore.RunMeta{ID: id, Task: task.ID, SuiteVersion: task.SuiteVersion, User: "u", Harness: "h", Model: "m"}); err != nil {
+		t.Fatal(err)
+	}
+	pol := DefaultPolicy()
+	pol.Gate = runstore.SeasonGate
+	eval := func() (runstore.EvalReport, error) { return Run(t.Context(), st, id, Options{Policy: &pol}) }
+	check := func() (runstore.EvalReport, error) {
+		return Check(t.Context(), workDir, CheckOptions{TaskID: task.ID, Policy: &pol})
+	}
+	saved := filepath.Join(dir, "eval.json")
+
+	t.Run("no temporary folder", func(t *testing.T) {
+		t.Setenv("TMPDIR", filepath.Join(dir, "none"))
+		if _, err := eval(); err == nil || !strings.Contains(err.Error(), "was not evaluated") {
+			t.Errorf("eval: %v", err)
+		}
+		if _, err := os.Stat(saved); err == nil {
+			t.Error("a verdict was saved")
+		}
+		if _, err := check(); err == nil || !strings.Contains(err.Error(), "could not be checked") {
+			t.Errorf("check: %v", err)
+		}
+	})
+	t.Run("no record", func(t *testing.T) {
+		for name, run := range map[string]func() (runstore.EvalReport, error){"eval": eval, "check": check} {
+			rep, err := run()
+			if err != nil {
+				t.Fatal(name, err)
+			}
+			if rep.Passed || rep.ZeroAssetOK != nil || rep.BuildExit != 0 || len(rep.ImportViolations) > 0 ||
+				!strings.HasPrefix(rep.FailureReason, "the files in the bundle could not be checked: the record of the build cannot be used: ") {
+				t.Errorf("%s: %+v", name, rep)
+			}
+		}
+		if raw, err := os.ReadFile(saved); err != nil || !strings.Contains(string(raw), "could not be checked") {
+			t.Errorf("no verdict was saved: %v", err)
+		}
+	})
+	t.Run("dist cannot be cleared", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root can clear everything")
+		}
+		dist := filepath.Join(workDir, "dist")
+		if err := os.Chmod(dist, 0o555); err != nil { // as the scene can leave it behind
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(dist, 0o755) })
+		if rep, err := eval(); err != nil || rep.Passed || rep.BuildExit != 1 {
+			t.Errorf("exit %d, %v", rep.BuildExit, err)
+		}
+	})
+}
+
+func writeTexts(t *testing.T, dir string, files map[string]string) {
+	t.Helper()
+	for name, text := range files {
+		path := filepath.Join(dir, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

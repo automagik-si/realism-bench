@@ -2,7 +2,7 @@
 // node build_record.mjs <file for the record>
 import fs from 'node:fs';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
-import { basename, join } from 'node:path';
+import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const modules = {}; // the importers of every module, by its id
@@ -15,25 +15,36 @@ let bundling = false;
 for (const [from, name] of [[fs, 'readFile'], [fs.promises, 'readFile'], [fs, 'readFileSync']]) {
   const read = from[name];
   from[name] = function (path, ...rest) {
-    if (bundling && (typeof path === 'string' || path instanceof URL)) {
-      const file = path instanceof URL ? fileURLToPath(path) : path;
-      // Node loads the code of Vite with readFileSync, and Vite looks up the settings of packages with it.
-      const ofVite = name === 'readFileSync' && (basename(file) === 'package.json' || new Error().stack.split('\n')[2]?.includes('node:internal/modules/'));
-      if (!ofVite) files.add(file);
+    if (bundling && (typeof path === 'string' || path instanceof URL) && !looksUp(new Error().stack)) {
+      files.add(path instanceof URL ? fileURLToPath(path) : path);
     }
     return read.call(this, path, ...rest);
   };
 }
 syncBuiltinESMExports();
 
+// The reads that put nothing into the bundle: Node loads the code of Vite, and Vite looks for the settings of
+// packages and of PostCSS. The reader decides, not the name of the file, because an asset can have any name.
+const lookups = new Set(['loadPackageData', 'hasWorkspacePackageJSON', 'hasWorkspaceDenoJSON', 'search']);
+function looksUp(stack) {
+  const [, reader, place] = /^\s*at (?:async )?(\S+) (?:\[as \S+\] )?\((.*)\)$/.exec(stack.split('\n')[2]) ?? [];
+  return !!place && (place.startsWith('node:internal/modules/') || lookups.has(reader.split('.').pop()));
+}
+
+async function flatten(list) {
+  while (list.some((p) => Array.isArray(p) || p?.then)) list = (await Promise.all(list)).flat();
+  return list;
+}
+
 const recorder = () => ({
   name: 'realism-bench',
   enforce: 'pre',
-  config({ plugins: own, worker, build }) {
-    const options = [build?.rolldownOptions, build?.rollupOptions, worker?.rolldownOptions, worker?.rollupOptions];
-    for (const p of [own, worker?.plugins?.(), options.map((o) => o?.plugins)].flat(9)) {
-      if (p && p.name !== 'realism-bench') plugins.add(String(p.name));
-    }
+  async config(settings) {
+    const builds = [settings, ...Object.values(settings.environments ?? {})].map((s) => s?.build);
+    const options = [...builds, settings.worker].flatMap((b) => [b?.rolldownOptions, b?.rollupOptions]);
+    const outputs = options.flatMap((o) => o?.output);
+    const own = [settings.plugins, settings.worker?.plugins?.(), ...[...options, ...outputs].map((o) => o?.plugins)];
+    for (const p of await flatten(own)) if (p && p.name !== 'realism-bench') plugins.add(String(p.name));
   },
   configResolved(config) {
     if (config.publicDir) publicDirs.add(config.publicDir);
@@ -53,9 +64,14 @@ try {
   const { createBuilder } = await import(pathToFileURL(createRequire(join(process.cwd(), 'package.json')).resolve('vite')));
   const builder = await createBuilder({ plugins: [recorder()], worker: { plugins: () => [recorder()] } }, null);
   await builder.buildApp();
-  const record = { modules, files: [...files], public_dirs: [...publicDirs], plugins: [...plugins] };
-  fs.writeFileSync(process.argv[2], JSON.stringify(record));
 } catch (err) {
   console.error('error during build:\n' + (err?.message ?? err));
   process.exit(1);
+}
+bundling = false;
+try {
+  const record = { modules, files: [...files], public_dirs: [...publicDirs], plugins: [...plugins] };
+  fs.writeFileSync(process.argv[2], JSON.stringify(record));
+} catch (err) {
+  console.error('the record could not be written: ' + err.message); // the build itself did not fail
 }

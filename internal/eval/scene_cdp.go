@@ -236,18 +236,26 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 
 	// 2. Build
 	t0 := time.Now()
-	built, code, out := buildScene(ctx, workDir, cfg, pol)
-	rep.BuildExit = code
+	built, err := buildScene(ctx, workDir, cfg, pol)
+	if err != nil {
+		return runstore.EvalReport{}, notEvaluated(bundle, err)
+	}
+	rep.BuildExit = built.code
 	rep.BuildSeconds = round2(time.Since(t0).Seconds())
-	if code != 0 {
-		rep.FailureReason = fmt.Sprintf("build failed (exit %d): %s", code, tailLine(out))
+	if built.code != 0 {
+		rep.FailureReason = fmt.Sprintf("build failed (exit %d): %s", built.code, tailLine(built.out))
+		return rep, res.save(store, rep)
+	}
+	const again = "evaluate the run again with `realism-bench eval`"
+	if built.unchecked != "" {
+		rep.FailureReason = uncheckedBundle(built.unchecked, again)
 		return rep, res.save(store, rep)
 	}
 
 	// 3. Static Zero-Asset & Provenance Audit (runs after build so dist/ is scanned too)
 	audit := AuditScene(workDir, pol)
 	if pol.Gate >= runstore.SeasonGate {
-		auditBuild(workDir, pol, built, &audit)
+		auditBuild(workDir, pol, built.record, &audit)
 	}
 	rep.ZeroAssetOK = boolPtr(audit.ZeroAssetOK)
 	rep.ZeroAssetViolations = audit.ZeroAssetViolations
@@ -342,7 +350,6 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 	}
 
 	// Collect all CDP & runtime hook telemetry from session 1
-	const again = "evaluate the run again with `realism-bench eval`"
 	var failed error // the first step that failed for another reason than a lost Chrome
 	if filmErr != nil && !chromeIsGone(filmErr) {
 		failed = fmt.Errorf("video capture failed: %w", filmErr)
@@ -1902,7 +1909,7 @@ func Check(ctx context.Context, workDir string, opts CheckOptions) (runstore.Eva
 			return rep, nil
 		}
 	}
-	var built *buildRecord
+	var built sceneBuild
 	if !opts.NoBuild {
 		if strings.TrimSpace(cfg.Install) != "" {
 			if _, err := os.Stat(filepath.Join(workDir, "node_modules")); err != nil {
@@ -1915,13 +1922,18 @@ func Check(ctx context.Context, workDir string, opts CheckOptions) (runstore.Eva
 			}
 		}
 		t0 := time.Now()
-		var code int
-		var out string
-		built, code, out = buildScene(ctx, workDir, cfg, pol)
-		rep.BuildExit = code
+		var err error
+		if built, err = buildScene(ctx, workDir, cfg, pol); err != nil {
+			return runstore.EvalReport{}, notChecked(err)
+		}
+		rep.BuildExit = built.code
 		rep.BuildSeconds = round2(time.Since(t0).Seconds())
-		if code != 0 {
-			rep.FailureReason = fmt.Sprintf("build failed (%d): %s", code, tailLine(out))
+		if built.code != 0 {
+			rep.FailureReason = fmt.Sprintf("build failed (%d): %s", built.code, tailLine(built.out))
+			return rep, nil
+		}
+		if built.unchecked != "" {
+			rep.FailureReason = uncheckedBundle(built.unchecked, "run the check again")
 			return rep, nil
 		}
 	}
@@ -1932,7 +1944,7 @@ func Check(ctx context.Context, workDir string, opts CheckOptions) (runstore.Eva
 	case opts.NoBuild:
 		audit.Warnings = append(audit.Warnings, "without a build, nothing says which packages are in dist/. Check once more with a build")
 	default:
-		auditBuild(workDir, pol, built, &audit)
+		auditBuild(workDir, pol, built.record, &audit)
 	}
 	rep.ZeroAssetOK = boolPtr(audit.ZeroAssetOK)
 	rep.ZeroAssetViolations = audit.ZeroAssetViolations

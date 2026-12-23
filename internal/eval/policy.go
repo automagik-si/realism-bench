@@ -10,6 +10,7 @@ type Policy struct {
 
 	// Dependencies & imports
 	PinnedThreeVersion string
+	PinnedThreeSHA256  string // HashDirSHA256 of the installed package, checked since the season gate
 	AllowedDevDeps     []string
 	AllowedAddonPrefix []string
 	AllowedAddonExact  []string
@@ -61,6 +62,7 @@ type Policy struct {
 func DefaultPolicy() Policy {
 	return Policy{
 		PinnedThreeVersion: "0.187.0",
+		PinnedThreeSHA256:  "e8e8626eb9468c08af6050bb7610191fa2d3d68e78c8eebac7daa380427eefba",
 		AllowedDevDeps:     []string{"vite", "esbuild", "typescript"},
 		AllowedAddonPrefix: []string{
 			"three/addons/controls/",

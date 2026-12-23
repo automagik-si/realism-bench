@@ -1507,6 +1507,7 @@ var (
 	failureOpPrefix       = regexp.MustCompile(`^(build|install|tests) failed(?: \((?:exit )?(-?\d+)\))?\s*(?::|$)`)
 	failureChromeLaunch   = regexp.MustCompile(`^chrome launch(?: failed)?\s*(?::|$)`)
 	failureVideoCapture   = regexp.MustCompile(`^video capture failed\s*(?::|$)`)
+	failureBundle         = regexp.MustCompile(`^the files in the bundle could not be checked\b`)
 	failureParseRail      = regexp.MustCompile(`^parse rail\.json\s*(?::|$)`)
 	failureBrowserEval    = regexp.MustCompile(`^browser eval error\s*(?::|$)`)
 	failureCameraProbe    = regexp.MustCompile(`^off-rail setCamera/getCamera probe failed\s*(?::|$)`)
@@ -1578,6 +1579,8 @@ func publicOperationFailure(reason string) (string, bool) {
 		return "chrome launch failed", true
 	case failureVideoCapture.MatchString(reason):
 		return "video capture failed", true
+	case failureBundle.MatchString(reason):
+		return "the files in the bundle could not be checked", true
 	case failureParseRail.MatchString(reason):
 		return "invalid rail.json", true
 	case failureBrowserEval.MatchString(reason):
