@@ -97,6 +97,7 @@ type attemptsRow struct {
 	Attempts       *int          `json:"attempts"`
 	Infrastructure *int          `json:"infrastructure_failures"`
 	Unclassified   *int          `json:"unclassified_failures"`
+	Unevaluated    int           `json:"unevaluated_attempts"`
 	SceneScores    []failedScene `json:"scene_scores"`
 }
 
@@ -404,6 +405,36 @@ func TestLocalFailedRunIsClassifiedByCorrection(t *testing.T) {
 	classify(passing, "model_failure")
 	if _, body := v23Get(t, st, false, "/api/v1/leaderboard?suite=2.0&scoring=v2.3"); !strings.Contains(string(body), `"corrections_unmatched":["`+passing) {
 		t.Error("a failure correction of a passing run was not reported")
+	}
+}
+
+// A run without a verdict is no failure, but it stays visible as an attempt. In the season a first attempt
+// holds its scene until it is evaluated, so not evaluating a bad one gains nothing.
+func TestUnevaluatedRunIsAnAttemptAndNoFailure(t *testing.T) {
+	st := seedPanelStore(t)
+	before, _ := attemptRow(t, st, v23OpenAI)
+	public, _ := attemptRowOf(t, st, v23OpenAI, true, "&scoring=v2.3")
+	m := failedMeta(t, st, v23OpenAI, "r-wet-lot", "")
+	m.Failure = nil
+	putRun(t, st, m, nil)
+
+	got, _ := attemptRow(t, st, v23OpenAI)
+	if got.counts() != [4]int{5, 6, 0, 0} || got.Unevaluated != 1 || got.Score != before.Score || !got.Eligible || got.Rank != before.Rank {
+		t.Errorf("before the season: %+v, counts %v", got, got.counts())
+	}
+	code, page := v23Get(t, st, false, "/api/v1/runs/"+m.ID+"?scoring=v2.3")
+	if code != http.StatusOK || strings.Contains(string(page), "failure_category") {
+		t.Errorf("run page: %s", page)
+	}
+	if hidden, _ := attemptRowOf(t, st, v23OpenAI, true, "&scoring=v2.3"); hidden.Unevaluated != 0 || hidden.counts() != public.counts() {
+		t.Errorf("the public server counts it: %v", hidden.counts())
+	}
+
+	server.OpenSeasonAt(t, v23Stamp.Add(-2*time.Hour))
+	got, _ = attemptRow(t, st, v23OpenAI)
+	if got.counts() != [4]int{5, 6, 0, 0} || got.Unevaluated != 1 || got.Eligible || got.Rank != 0 || got.scene("r-wet-lot").Passed ||
+		!slices.Contains(got.Reasons, "pending_eval") || slices.Contains(got.Reasons, "unclassified_failure") {
+		t.Errorf("in the season: %+v, counts %v", got, got.counts())
 	}
 }
 

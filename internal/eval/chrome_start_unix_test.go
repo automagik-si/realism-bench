@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -38,10 +39,14 @@ func useChrome(t *testing.T, script string) {
 }
 
 // fakeDevTools is a script that runs this test binary as a Chrome that answers DevTools calls. It opens
-// its port after delay, and it drops the connection after that many answers (-1: never).
+// its port after delay, and it drops the connection after that many answers (-1: never). It refuses to load
+// a page.
 func fakeDevTools(delay time.Duration, answers int) string {
 	return fmt.Sprintf("FAKE_CHROME_DELAY=%s FAKE_CHROME_ANSWERS=%d exec '%s' \"$@\"\n", delay, answers, os.Args[0])
 }
+
+// sceneSetupCalls is the number of calls of launchSceneChrome.
+const sceneSetupCalls = 10
 
 func init() {
 	delay, err := time.ParseDuration(os.Getenv("FAKE_CHROME_DELAY"))
@@ -65,12 +70,20 @@ func init() {
 	http.Handle("/page", websocket.Handler(func(ws *websocket.Conn) {
 		for n := 0; n != answers; n++ {
 			var call struct {
-				ID int `json:"id"`
+				ID     int    `json:"id"`
+				Method string `json:"method"`
 			}
 			if websocket.JSON.Receive(ws, &call) != nil {
 				return
 			}
-			_ = websocket.JSON.Send(ws, map[string]any{"id": call.ID, "result": map[string]any{}})
+			answer := map[string]any{"id": call.ID, "result": map[string]any{}}
+			if call.Method == "Page.navigate" {
+				answer = map[string]any{"id": call.ID, "error": map[string]any{"code": -32000, "message": "refused"}}
+			}
+			_ = websocket.JSON.Send(ws, answer)
+		}
+		if os.Getenv("FAKE_CHROME_THEN_HANGS") != "" {
+			_, _ = io.Copy(io.Discard, ws)
 		}
 	}))
 	fmt.Fprintf(os.Stderr, "\nDevTools listening on ws://%s/devtools/browser/fake\n", ln.Addr())
@@ -283,8 +296,10 @@ func hasVerdict(t *testing.T, runDir string) bool {
 // run without a verdict, not save a failed one.
 func TestRunSavesNoVerdictWhenChromeDoesNotStart(t *testing.T) {
 	faults := map[string]func(t *testing.T){
-		"exits at once":   func(t *testing.T) { useChrome(t, "exit 3\n") },
-		"connection lost": func(t *testing.T) { useChrome(t, fakeDevTools(0, 2)) },
+		"exits at once":                         func(t *testing.T) { useChrome(t, "exit 3\n") },
+		"connection lost":                       func(t *testing.T) { useChrome(t, fakeDevTools(0, 2)) },
+		"connection lost before the page loads": func(t *testing.T) { useChrome(t, fakeDevTools(0, sceneSetupCalls)) },
+		"refuses to load the page":              func(t *testing.T) { useChrome(t, fakeDevTools(0, -1)) },
 		"not installed": func(t *testing.T) {
 			path := t.TempDir()
 			for _, tool := range []string{"sh", "bash", "python3"} {
@@ -308,6 +323,9 @@ func TestRunSavesNoVerdictWhenChromeDoesNotStart(t *testing.T) {
 	}
 	for name, fault := range faults {
 		for _, task := range []string{"viewer", scene.ID} { // an app task and a scene
+			if task != scene.ID && strings.HasSuffix(name, "the page loads") {
+				continue // it makes another number of calls
+			}
 			t.Run(name+"/"+task, func(t *testing.T) {
 				fault(t)
 				st, err := runstore.Open(t.TempDir())
@@ -372,6 +390,7 @@ func TestLiveChromeFrameRatePassWithoutChrome(t *testing.T) {
 		neverStarts    = "exit 3"
 		startsOnlyOnce = `[ "$(wc -l <"$0.starts")" -eq 1 ] || exit 3`
 	)
+	lostBeforeLoad := strings.TrimSpace(fakeDevTools(0, sceneSetupCalls))
 	cases := []struct {
 		name        string
 		fpsChrome   string                   // what Chrome does when it starts for the frame-rate pass
@@ -379,8 +398,26 @@ func TestLiveChromeFrameRatePassWithoutChrome(t *testing.T) {
 		cancel      bool
 		wantErr     error // no verdict
 		wantVerdict bool  // Passed in the saved verdict
+		wantRate    bool  // the pass measured a frame rate
+		checks      int   // of the machine, which is slow in every case
 	}{
 		{name: "good submission", fpsChrome: neverStarts, wantErr: errChromeStart},
+		{name: "connection lost before the page loads", fpsChrome: lostBeforeLoad, wantErr: errChromeStart},
+		{
+			name: "connection lost before the page loads, once", wantVerdict: true, wantRate: true,
+			fpsChrome: `if [ "$(wc -l <"$0.starts")" -eq 1 ]; then ` + lostBeforeLoad + "; fi",
+		},
+		{
+			// The first attempt draws too few frames. The second one, which says nothing, must not hide that.
+			name: "too few frames, then connection lost before the page loads", wantErr: errMachineSlow, checks: 1,
+			fpsChrome: `if [ "$(wc -l <"$0.starts")" -eq 2 ]; then ` + lostBeforeLoad + "; fi",
+			edit: func(main string) string {
+				return main + `
+const benchPlay = window.realismBench.play;
+window.realismBench.play = (t) => { benchPlay(t); if (t === 0) window.realismBench.pause(); };
+`
+			},
+		},
 		{name: "cancelled", fpsChrome: "exec sleep 90", cancel: true, wantErr: context.Canceled},
 		{
 			name: "submission failed the gate", fpsChrome: neverStarts, wantVerdict: false,
@@ -452,7 +489,14 @@ exec '`+realChrome+`' "$@"
 					}
 				}()
 			}
+			checks := 0
+			original := timeTrivialPage
+			defer func() { timeTrivialPage = original }()
+			timeTrivialPage = func(context.Context, int, int) (time.Duration, error) { checks++; return time.Minute, nil }
 			rep, err := Run(ctx, st, id, Options{SkipVideo: true, CaptureWidth: 640, CaptureHeight: 360})
+			if checks != tc.checks {
+				t.Errorf("%d checks of the machine, want %d", checks, tc.checks)
+			}
 			if _, serr := os.Stat(starts); serr != nil {
 				t.Fatalf("Chrome was never started for the frame-rate pass: err=%v report=%+v", err, rep)
 			}
@@ -473,9 +517,9 @@ exec '`+realChrome+`' "$@"
 			if err := json.Unmarshal(raw, &saved); err != nil {
 				t.Fatal(err)
 			}
-			if saved.Passed != tc.wantVerdict || saved.AvgFPS != 0 {
-				t.Fatalf("saved verdict: passed=%v avg_fps=%v reason=%q, want passed=%v and no frame rate",
-					saved.Passed, saved.AvgFPS, saved.FailureReason, tc.wantVerdict)
+			if saved.Passed != tc.wantVerdict || (saved.AvgFPS > 0) != tc.wantRate {
+				t.Fatalf("saved verdict: passed=%v avg_fps=%v reason=%q, want passed=%v, with a frame rate: %v",
+					saved.Passed, saved.AvgFPS, saved.FailureReason, tc.wantVerdict, tc.wantRate)
 			}
 		})
 	}

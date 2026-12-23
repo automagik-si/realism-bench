@@ -215,6 +215,10 @@ test("a row says how many known attempts passed only when the server counts them
   assert.match(some, /Attempts 5 of 7 known attempts passed, 1 more never reached the model and does not count, 2 failures are not classified yet Failures and scores Failures from before Season 1 do not change any score\. Later ones can\./);
   assert.equal(some.match(/5 of 7 known attempts passed/g).length, 2, "in the list and in the details");
   assert.match(both({ attempts: 2, attempts_passed: 0 }), /0 of 2 known attempts passed/);
+  const open = both({ attempts: 6, attempts_passed: 5, unevaluated_attempts: 1 });
+  assert.match(open, /Attempts 5 of 6 known attempts passed, 1 not checked yet/);
+  assert.equal(open.match(/5 of 6 known attempts passed, 1 not checked yet/g).length, 2, "in the list and in the details");
+  assert.doesNotMatch(open, /Failures and scores/, "nothing has failed");
   assert.match(both({ attempts: 0, attempts_passed: 0, infrastructure_failures: 2 }), /Attempts 2 attempts never reached the model and do not count/);
   assert.match(both({ attempts: 0, attempts_passed: 0, infrastructure_failures: 1 }), /Attempts 1 attempt never reached the model and does not count/);
 });

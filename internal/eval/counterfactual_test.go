@@ -106,7 +106,10 @@ func TestCounterfactualFailureNamesTheStep(t *testing.T) {
 				pol.SeekRandomTimeout = 300 * time.Millisecond
 			}
 			cf := tasks.CounterfactualSpec{Control: "openSignE", FlipTimeS: 4.5, OnValue: 1, OffValue: 0}
-			got := probeCounterfactual(cdp, cf, 10, pol)
+			got := ""
+			if err := probeCounterfactual(cdp, cf, 10, pol); err != nil {
+				got = firstLine(err)
+			}
 			if got != tc.want {
 				t.Fatalf("got  %q\nwant %q", got, tc.want)
 			}

@@ -76,7 +76,7 @@ type cdpClient struct {
 	pending map[int]chan cdpMsg
 	closed  chan struct{} // closed when the connection has ended
 
-	navigated atomic.Bool // Page.navigate was sent, so code of the submission may have run
+	navigated atomic.Bool // Chrome began to load a page, so code of the submission may have run
 
 	// The last change that the evaluator made to the scene, for capturePNG: redraw makes it again, or is
 	// nil if it must not be repeated; stepTook is its time with all redraws; lostBefore is the number of
@@ -95,6 +95,11 @@ type cdpClient struct {
 	consoleWarnings  []string
 	pageErrors       []string
 	disallowedReqs   []string
+	hookHits         []string // see hooks.js
+	contextLosses    []string
+	hooksReady       bool   // hooks.js runs in the page of the last navigation
+	glRenderer       string // of that page
+	gpuAdapter       string
 	enforceNetPolicy bool
 	transferBytes    int64
 	countingXfer     bool
@@ -152,12 +157,35 @@ func (c *cdpClient) readLoop() {
 			}
 			continue
 		}
+		if m.Method == "Inspector.targetCrashed" {
+			// Chrome still runs, but the page never answers again. What follows is about Chrome's own error page.
+			c.Close()
+			return
+		}
 		c.handleEvent(m)
 	}
 }
 
 func (c *cdpClient) handleEvent(m cdpMsg) {
 	switch m.Method {
+	case "Runtime.bindingCalled":
+		var p struct {
+			Name    string `json:"name"`
+			Payload string `json:"payload"`
+		}
+		if json.Unmarshal(m.Params, &p) != nil || p.Name != hookBinding {
+			return
+		}
+		c.hookReport(p.Payload)
+
+	// hooks.js runs in frames too, but a frame can live in another process, which this session does not see.
+	case "Page.frameAttached":
+		c.hookReport("hit iframe")
+	case "Page.windowOpen":
+		c.hookReport("hit window.open")
+	case "Media.playerCreated": // also for a data: URL in HTML, which is no request and calls no hook
+		c.hookReport("hit HTMLMediaElement")
+
 	case "Runtime.exceptionThrown":
 		var p struct {
 			ExceptionDetails struct {
@@ -227,6 +255,7 @@ func (c *cdpClient) handleEvent(m cdpMsg) {
 		}
 
 	case "Network.requestWillBeSent":
+		c.navigated.Store(true) // comes before the server of the submission gets the request
 		var p struct {
 			Type    string `json:"type"`
 			Request struct {
@@ -315,12 +344,22 @@ func (c *cdpClient) call(method string, params any) (json.RawMessage, error) {
 	return c.callTimeout(method, params, 25*time.Second)
 }
 
+// timeoutError is a step of the evaluation that did not finish in time.
+type timeoutError string
+
+func (e timeoutError) Error() string { return string(e) }
+
+func isTimeout(err error) bool {
+	var timeout timeoutError
+	return errors.As(err, &timeout)
+}
+
 func (c *cdpClient) callTimeout(method string, params any, timeout time.Duration) (json.RawMessage, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	raw, err := c.callContext(ctx, method, params)
 	if errors.Is(err, context.DeadlineExceeded) {
-		return nil, fmt.Errorf("cdp %s timeout (%v)", method, timeout)
+		return nil, timeoutError(fmt.Sprintf("cdp %s timeout (%v)", method, timeout))
 	}
 	return raw, err
 }
@@ -354,9 +393,6 @@ func (c *cdpClient) callContext(ctx context.Context, method string, params any) 
 	if err := websocket.Message.Send(c.ws, string(raw)); err != nil {
 		return nil, fmt.Errorf("%w: %w", c.lost(method), err)
 	}
-	if method == "Page.navigate" {
-		c.navigated.Store(true)
-	}
 	var resp cdpMsg
 	select {
 	case resp = <-ch:
@@ -372,16 +408,31 @@ func (c *cdpClient) callContext(ctx context.Context, method string, params any) 
 	if resp.Error != nil {
 		return nil, fmt.Errorf("cdp %s: %s", method, resp.Error.Message)
 	}
+	if method == "Page.navigate" {
+		c.navigated.Store(true)
+	}
 	return resp.Result, nil
 }
 
-// lost is the error of a call that has no connection to Chrome. Before the first navigation Chrome holds
-// nothing of the submission, so the loss is a failed start.
+// errChromeLost means that Chrome or its page crashed, or that the connection to it ended.
+var errChromeLost = errors.New("connection lost")
+
+// lost is the error of a call that has no connection to Chrome. Before Chrome began to load the first page it
+// holds nothing of the submission, so the loss is a failed start.
 func (c *cdpClient) lost(method string) error {
 	if !c.navigated.Load() {
 		return fmt.Errorf("%w: cdp %s: connection lost", errChromeStart, method)
 	}
-	return fmt.Errorf("cdp %s: connection lost", method)
+	return fmt.Errorf("cdp %s: %w", method, errChromeLost)
+}
+
+// navigate opens a page. If Chrome does not even begin to load its first one, that is a failed start too.
+func (c *cdpClient) navigate(url string) error {
+	_, err := c.call("Page.navigate", map[string]any{"url": url})
+	if err != nil && !c.navigated.Load() && !errors.Is(err, errChromeStart) {
+		err = fmt.Errorf("%w: %w", errChromeStart, err)
+	}
+	return err
 }
 
 func (c *cdpClient) evalJSONTimeout(expr string, out any, timeout time.Duration) error {
@@ -440,7 +491,7 @@ func inspectWithChrome(ctx context.Context, baseURL string, task tasks.Task, sho
 	cdp.countingXfer = true
 	cdp.eventMu.Unlock()
 
-	if _, err := cdp.call("Page.navigate", map[string]any{"url": baseURL}); err != nil {
+	if err := cdp.navigate(baseURL); err != nil {
 		return res, err
 	}
 	time.Sleep(1500 * time.Millisecond)
@@ -666,7 +717,7 @@ func (c *cdpClient) changeScene(limit time.Duration, change func(limit time.Dura
 	}
 	again := func() error {
 		if c.stepTook >= limit {
-			return fmt.Errorf("timeout: the step with its lost frames took longer than %v", limit)
+			return timeoutError(fmt.Sprintf("timeout: the step with its lost frames took longer than %v", limit))
 		}
 		c.lostBefore = c.lostFrames.Load()
 		start := time.Now()
@@ -711,8 +762,10 @@ func capturePNG(cdp *cdpClient) ([]byte, error) {
 	}
 }
 
-func captureOnce(cdp *cdpClient) ([]byte, error) {
-	raw, err := cdp.call("Page.captureScreenshot", map[string]any{"format": "png"})
+func captureOnce(cdp *cdpClient) ([]byte, error) { return captureTimeout(cdp, 25*time.Second) }
+
+func captureTimeout(cdp *cdpClient, timeout time.Duration) ([]byte, error) {
+	raw, err := cdp.callTimeout("Page.captureScreenshot", map[string]any{"format": "png"}, timeout)
 	if err != nil {
 		return nil, err
 	}

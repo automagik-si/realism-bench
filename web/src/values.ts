@@ -346,9 +346,17 @@ function passedText(row: LeaderboardRow): string {
   return passed === null || all === null ? "" : `${passed} of ${all} known attempts passed`;
 }
 
-/** The same, only for a setup that failed at least once. */
+export function hasFailures(row: LeaderboardRow): boolean {
+  return passedText(row) !== "" && (row.attempts ?? 0) - (row.unevaluated_attempts ?? 0) > (row.attempts_passed ?? 0);
+}
+
+function uncheckedText(row: LeaderboardRow): string {
+  return row.unevaluated_attempts ? `${row.unevaluated_attempts} not checked yet` : "";
+}
+
+/** How many attempts passed, only for a setup with one that did not. */
 export function failuresText(row: LeaderboardRow): string {
-  return (row.attempts ?? 0) > (row.attempts_passed ?? 0) ? passedText(row) : "";
+  return (row.attempts ?? 0) > (row.attempts_passed ?? 0) ? join(passedText(row), uncheckedText(row)) : "";
 }
 
 export function attemptsText(row: LeaderboardRow): string {
@@ -356,6 +364,7 @@ export function attemptsText(row: LeaderboardRow): string {
   const passed = passedText(row);
   return join(
     passed,
+    uncheckedText(row),
     lost && `${passed ? `${lost} more` : lost === 1 ? "1 attempt" : `${lost} attempts`} never reached the model and ${lost === 1 ? "does" : "do"} not count`,
     open && `${open} ${open === 1 ? "failure is" : "failures are"} not classified yet`,
   );

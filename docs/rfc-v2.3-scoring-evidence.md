@@ -170,7 +170,7 @@ A failure is published as a record: `failure` in the run metadata, with a `categ
 - The server keeps failure records in their own folder, `<store>/failures`, apart from the runs. Their IDs look like `<task>/failed_<timestamp>_<harness>_<model>`. The ID of a run starts with its timestamp and the server makes every ID, so no run can have the ID of a record.
 - Failure records appear only in the v2.3 leaderboard, in `GET /api/v1/runs?failures=1` and on their own run page. Every other endpoint, including video, voting, arenas and blind clips, reads only the runs folder, so it cannot see them. On the leaderboard they take no part in arena ratings and human votes. The same holds for v2.2 and for an older server on the same store.
 - A row shows `attempts_passed` and `attempts` over all runs of that exact setup, plus `infrastructure_failures` and `unclassified_failures`. `attempts` does not include infrastructure failures. The counts follow the task and tier filters of the board.
-- The rules also hold for a failed run in the operator's own store. It is `unclassified` until a correction record classifies it. A scene that has only failed there stays visible on the local board, with 0 points.
+- The rules also hold for a failed run in the operator's own store. A run without a verdict there is not a failure (section 6.2). A failed run is `unclassified` until a correction record classifies it. A scene that has only failed there stays visible on the local board, with 0 points.
 - A run in the runs folder that a public server does not show, because it failed or was never evaluated, keeps the v2.2 rule: it pins its scene, before and after the opening, and no attempt count or reason of this section includes it.
 - **Two setups never share a row.** v2.2 joins the names of a setup with ` / `, so names that hold that separator can make two setups read the same. The same goes for an effort with a `:` and a GPU name with an `@`. For those, the v2.3 `system_key` also spells out the fields. Every other `system_key` is the v2.2 one. The choice of blind clips has no version parameter and follows the default version.
 - **A failure must be submitted with its recipe,** so that its setup is the same as the row's. Without one, the failure of a local model is shown, but it cannot pin a scene. A recipe without an `id` is no recipe. A model behind an API has no recipe, so its setup is exact without one.
@@ -202,6 +202,50 @@ Infrastructure failures never pin. While `opens_at` is unset, no failure pins, a
 On the board of 2026-12-22, pinning would have lowered five rows by one scene each. Those runs are all from before Season 1, so their scores stay as they are.
 
 A local store can be classified without publishing or editing anything, through `failure` in a correction record.
+
+### 6.2 When the evaluating machine is too slow
+
+A step of the evaluation that gets no answer in time can mean two things: the scene hangs, or the machine is busy. The evaluator tells them apart with one measurement.
+
+- **When:** only if a timeout alone decides the result. That is a check that got no answer in time after everything before it had passed, or a run that passed all checks but has no film or no frame rate because of a timeout. An attempt at the frame rate that drew fewer than four frames before its time was over is such a timeout. A broken rule, a check that failed, or a JavaScript exception keeps its verdict without a measurement. A timeout that was repeated with success, or that decides nothing, does not matter.
+- **How:** the evaluator ends the Chrome and the server of the submission, starts a new Chrome, and times a page that only clears its canvas. The fastest of up to three frames counts. A step of that page gets 5 seconds at most.
+- **Slow too** (more than 1 second for a frame with its picture): the run is **not evaluated**. No new verdict is saved. The folder of the run stays as it was, except for the installed packages and the build in its `workspace`.
+- **Fast:** the result stands. A scene that hangs fails, and a scene too heavy to measure keeps its 0 performance points.
+
+A scene cannot reach "not evaluated" by hanging or by loading the processor or the graphics card, because none of its processes run during the measurement. It cannot hide a forbidden call either: the page reports each one to the evaluator at once, so it counts even if the page blocks its thread right after. Such calls count from every page load of the evaluation, not only from the last one.
+
+**The reports cannot be switched off.** The code that reports a call runs before the submission, keeps nothing on the page, and calls only functions that it took before the submission could replace them. Chrome itself reports every frame, new window and media player, however it was made, because the same APIs are also available there. A page that runs without the code fails. The rules are the old ones; new for future runs is that four ways around them count as well: `window.open`, a worklet module, `new WebAssembly.Module` or `new WebAssembly.Instance`, and a video that arrives through HTML. An image as a 3D texture counts like one as a 2D texture.
+
+**When Chrome crashes** or its connection breaks, the evaluator may have missed a report. What counts is whether Chrome had begun to load the submission:
+
+- **After that, the run fails,** also if it happens only while the frame rate is measured. The machine can be the reason, so the report says how to evaluate the run again. If something else had failed before, that stays the first reason.
+- **Before that, there is nothing to report.** It counts like a Chrome that did not start, and the run is not evaluated. The frame rate has two attempts, so there the other one can still count.
+
+**The two attempts at the frame rate** are weighed together, for a run that passed its checks. The first line that fits decides:
+
+| One of the attempts | Result |
+|---|---|
+| gave a frame rate, or failed through a fault of the submission | the verdict is saved |
+| lost Chrome after the submission began to load | the verdict is saved, and the run fails |
+| ended in a timeout | the machine is measured, as above |
+| lost Chrome before the submission began to load, and so did the other one | not evaluated |
+
+**No checks after a timeout.** A timeout that decides a check ends the checks, because the run cannot pass any more. The report then has no result for the later ones.
+
+**A run without a verdict is an attempt.** It is no failure. `attempts` includes it, and `unevaluated_attempts` says how many there are, so nobody can hide a bad first attempt by not evaluating it. Before Season 1 opens it changes no score. From the opening on, a first attempt without a verdict holds its scene, and the row has no rank (`pending_eval`) until it is evaluated. This is visible in the operator's own store, with `realism-bench view` and `list --compare`. A public server neither accepts nor counts such runs.
+
+**Pictures, films and the verdict belong together.** They are written to a folder `.eval-<run>-…` next to the run. Only together with the verdict do they move into the run, and then they replace everything of the evaluation before: `screenshots`, `offrail`, `segments`, `showcase.mp4` and its small copies in `web` and `light`. So a run never shows an old film under a new verdict:
+
+- An evaluation that ends early, for example because the build fails, leaves a run without pictures and film.
+- An evaluation with `--no-video` leaves a run without a film, also if it had one. To keep the film, evaluate without that option.
+
+The move takes whole entries of the folder and follows no symlink. First the old ones move aside, into the folder `old` in `.eval-<run>-…`, `eval.json` before the others. Then the new ones move in, `eval.json` last. Only then are the old ones deleted.
+
+- **If a move fails,** everything goes back, and the run has its earlier verdict and media.
+- **If the program is killed during the move,** the run has no `eval.json` and counts as not evaluated. The `.eval-…` folder has an `eval.json` and a folder `old` with files in it. Nothing is lost: every file is in the run or in that folder. The evaluator never deletes it. The next evaluation of the run gives it a verdict again and names the folder.
+- **If the program is killed earlier,** the run is unchanged. The `.eval-…` folder has nothing in `old`, and the next evaluation of the run removes it once it is a day old.
+
+**What this cannot do.** A machine that was busy only for a moment is fast again when it is measured, so that run fails as before. The build and the server of a submission run as ordinary programs of the operator, so one that hides a process on purpose could still slow the machine down. `realism-bench check` does not make this measurement.
 
 ## 7. What really ran
 

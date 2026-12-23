@@ -2,6 +2,7 @@ package eval
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -15,292 +16,13 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/automagik-si/realism-bench/v2/internal/app"
 	"github.com/automagik-si/realism-bench/v2/internal/runstore"
 	"github.com/automagik-si/realism-bench/v2/internal/tasks"
 )
-
-// runtimeAntiCheatJS is injected via Page.addScriptToEvaluateOnNewDocument before any page script executes.
-// It logs forbidden media/asset decoders, network APIs, fonts, text rasterization, workers, WASM, iframes,
-// and WebGL/WebGPU context loss into window.__rbHookHits and window.__rbContextLost.
-const runtimeAntiCheatJS = `(() => {
-  if (window.__rbHooksInstalled) return;
-  window.__rbHooksInstalled = true;
-  const hits = [];
-  const ctxLost = [];
-  window.__rbHookHits = hits;
-  window.__rbContextLost = ctxLost;
-
-  function record(tag) {
-    if (hits.length < 64 && !hits.includes(tag)) hits.push(tag);
-  }
-  function recordLoss(msg) {
-    if (ctxLost.length < 16) ctxLost.push(String(msg || 'contextlost'));
-  }
-
-  // 1. HTMLImageElement.src / srcset / setAttribute
-  try {
-    const imgProto = HTMLImageElement.prototype;
-    const srcDesc = Object.getOwnPropertyDescriptor(imgProto, 'src');
-    if (srcDesc && srcDesc.set) {
-      Object.defineProperty(imgProto, 'src', {
-        configurable: true,
-        get: srcDesc.get,
-        set(v) {
-          if (v) record('HTMLImageElement.src');
-          return srcDesc.set.call(this, v);
-        },
-      });
-    }
-    const srcsetDesc = Object.getOwnPropertyDescriptor(imgProto, 'srcset');
-    if (srcsetDesc && srcsetDesc.set) {
-      Object.defineProperty(imgProto, 'srcset', {
-        configurable: true,
-        get: srcsetDesc.get,
-        set(v) {
-          if (v) record('HTMLImageElement.srcset');
-          return srcsetDesc.set.call(this, v);
-        },
-      });
-    }
-    const origImgSetAttr = imgProto.setAttribute;
-    imgProto.setAttribute = function(k, v) {
-      const lk = String(k || '').toLowerCase();
-      if ((lk === 'src' || lk === 'srcset') && v) record('HTMLImageElement.setAttribute.' + lk);
-      return origImgSetAttr.apply(this, arguments);
-    };
-  } catch {}
-
-  // 2. Media elements (video/audio)
-  try {
-    const mediaProto = HTMLMediaElement.prototype;
-    const mSrc = Object.getOwnPropertyDescriptor(mediaProto, 'src');
-    if (mSrc && mSrc.set) {
-      Object.defineProperty(mediaProto, 'src', {
-        configurable: true,
-        get: mSrc.get,
-        set(v) {
-          if (v) record('HTMLMediaElement.src');
-          return mSrc.set.call(this, v);
-        },
-      });
-    }
-    const origLoad = mediaProto.load;
-    mediaProto.load = function() { record('HTMLMediaElement.load'); return origLoad.apply(this, arguments); };
-  } catch {}
-
-  // 3. createImageBitmap / WebCodecs / Audio decode
-  try {
-    if (typeof window.createImageBitmap === 'function') {
-      const orig = window.createImageBitmap;
-      window.createImageBitmap = function() {
-        record('createImageBitmap');
-        return orig.apply(this, arguments);
-      };
-    }
-  } catch {}
-  for (const name of ['ImageDecoder', 'VideoDecoder', 'AudioDecoder']) {
-    try {
-      if (typeof window[name] === 'function') {
-        const Orig = window[name];
-        window[name] = function(...args) {
-          record(name);
-          return new Orig(...args);
-        };
-        window[name].prototype = Orig.prototype;
-      }
-    } catch {}
-  }
-  try {
-    const AC = window.BaseAudioContext || window.AudioContext;
-    if (AC && AC.prototype && AC.prototype.decodeAudioData) {
-      const orig = AC.prototype.decodeAudioData;
-      AC.prototype.decodeAudioData = function() {
-        record('decodeAudioData');
-        return orig.apply(this, arguments);
-      };
-    }
-  } catch {}
-
-  // 4. WebGL texImage2D / texSubImage2D & WebGPU copyExternalImageToTexture on media elements
-  function isForbiddenTexSource(src) {
-    if (!src || typeof src !== 'object') return false;
-    if (typeof HTMLImageElement !== 'undefined' && src instanceof HTMLImageElement) return true;
-    if (typeof HTMLVideoElement !== 'undefined' && src instanceof HTMLVideoElement) return true;
-    if (typeof ImageBitmap !== 'undefined' && src instanceof ImageBitmap) return true;
-    if (typeof SVGImageElement !== 'undefined' && src instanceof SVGImageElement) return true;
-    return false;
-  }
-  for (const ctorName of ['WebGLRenderingContext', 'WebGL2RenderingContext']) {
-    try {
-      const C = window[ctorName];
-      if (!C || !C.prototype) continue;
-      for (const fn of ['texImage2D', 'texSubImage2D']) {
-        const orig = C.prototype[fn];
-        if (typeof orig !== 'function') continue;
-        C.prototype[fn] = function(...args) {
-          for (const a of args) {
-            if (isForbiddenTexSource(a)) {
-              record('webgl.' + fn + '.media');
-              break;
-            }
-          }
-          return orig.apply(this, args);
-        };
-      }
-    } catch {}
-  }
-  try {
-    if (window.GPUQueue && window.GPUQueue.prototype && window.GPUQueue.prototype.copyExternalImageToTexture) {
-      const orig = window.GPUQueue.prototype.copyExternalImageToTexture;
-      window.GPUQueue.prototype.copyExternalImageToTexture = function(src, ...rest) {
-        if (src && isForbiddenTexSource(src.source)) {
-          record('webgpu.copyExternalImageToTexture.media');
-        }
-        return orig.apply(this, [src, ...rest]);
-      };
-    }
-  } catch {}
-
-  // 5. Canvas2D text rasterization & FontFace
-  for (const ctxName of ['CanvasRenderingContext2D', 'OffscreenCanvasRenderingContext2D']) {
-    try {
-      const C = window[ctxName];
-      if (!C || !C.prototype) continue;
-      for (const fn of ['fillText', 'strokeText']) {
-        const orig = C.prototype[fn];
-        if (typeof orig !== 'function') continue;
-        C.prototype[fn] = function() {
-          record('Canvas2D.' + fn);
-          return orig.apply(this, arguments);
-        };
-      }
-    } catch {}
-  }
-  try {
-    if (typeof window.FontFace === 'function') {
-      const Orig = window.FontFace;
-      window.FontFace = function(...args) {
-        record('FontFace');
-        return new Orig(...args);
-      };
-      window.FontFace.prototype = Orig.prototype;
-    }
-  } catch {}
-
-  // 6. Network & escape-hatch APIs
-  try {
-    if (typeof window.fetch === 'function') {
-      const orig = window.fetch;
-      window.fetch = function(input, init) {
-        const u = typeof input === 'string' ? input : (input && input.url ? input.url : '');
-        record('fetch:' + u.slice(0, 64));
-        return orig.apply(this, arguments);
-      };
-    }
-  } catch {}
-  try {
-    if (window.XMLHttpRequest && XMLHttpRequest.prototype.open) {
-      const orig = XMLHttpRequest.prototype.open;
-      XMLHttpRequest.prototype.open = function(m, u) {
-        record('XMLHttpRequest:' + String(u || '').slice(0, 64));
-        return orig.apply(this, arguments);
-      };
-    }
-  } catch {}
-  for (const netName of ['WebSocket', 'EventSource', 'DecompressionStream', 'Worker', 'SharedWorker']) {
-    try {
-      if (typeof window[netName] === 'function') {
-        const Orig = window[netName];
-        window[netName] = function(...args) {
-          record(netName);
-          return new Orig(...args);
-        };
-        window[netName].prototype = Orig.prototype;
-      }
-    } catch {}
-  }
-  try {
-    if (navigator.serviceWorker && typeof navigator.serviceWorker.register === 'function') {
-      const orig = navigator.serviceWorker.register;
-      navigator.serviceWorker.register = function() {
-        record('serviceWorker.register');
-        return orig.apply(this, arguments);
-      };
-    }
-  } catch {}
-  try {
-    if (window.WebAssembly) {
-      for (const fn of ['instantiate', 'instantiateStreaming', 'compile', 'compileStreaming']) {
-        if (typeof WebAssembly[fn] === 'function') {
-          const orig = WebAssembly[fn];
-          WebAssembly[fn] = function() {
-            record('WebAssembly.' + fn);
-            return orig.apply(this, arguments);
-          };
-        }
-      }
-    }
-  } catch {}
-  try {
-    const origCreate = Document.prototype.createElement;
-    Document.prototype.createElement = function(tag) {
-      if (String(tag || '').toLowerCase() === 'iframe') record('iframe');
-      return origCreate.apply(this, arguments);
-    };
-  } catch {}
-
-  // 7. Capture WebGL context loss & WebGPU device loss + remember active GPU renderer
-  window.__rbGLRenderer = '';
-  try {
-    const origGetCtx = HTMLCanvasElement.prototype.getContext;
-    HTMLCanvasElement.prototype.getContext = function(type, attrs) {
-      const ctx = origGetCtx.apply(this, arguments);
-      if (ctx && (type === 'webgl' || type === 'webgl2' || type === 'experimental-webgl')) {
-        this.addEventListener('webglcontextlost', () => recordLoss('webglcontextlost'));
-        try {
-          const dbg = ctx.getExtension('WEBGL_debug_renderer_info');
-          if (dbg) {
-            window.__rbGLRenderer = String(ctx.getParameter(dbg.UNMASKED_RENDERER_WEBGL) || '');
-          } else {
-            window.__rbGLRenderer = String(ctx.getParameter(ctx.RENDERER) || '');
-          }
-        } catch {}
-      }
-      return ctx;
-    };
-  } catch {}
-  try {
-    if (navigator.gpu && typeof navigator.gpu.requestAdapter === 'function') {
-      const origReq = navigator.gpu.requestAdapter.bind(navigator.gpu);
-      navigator.gpu.requestAdapter = async function(...args) {
-        const adapter = await origReq(...args);
-        if (adapter) {
-          try {
-            const info = adapter.info || (adapter.requestAdapterInfo ? await adapter.requestAdapterInfo() : null);
-            if (info) {
-              const label = [info.vendor, info.architecture, info.description, info.device].filter(Boolean).join(' ');
-              if (label) window.__rbGPUAdapter = label;
-            }
-          } catch {}
-          if (typeof adapter.requestDevice === 'function') {
-            const origDev = adapter.requestDevice.bind(adapter);
-            adapter.requestDevice = async function(...dArgs) {
-              const dev = await origDev(...dArgs);
-              if (dev && dev.lost && typeof dev.lost.then === 'function') {
-                dev.lost.then((e) => recordLoss('webgpu.device.lost:' + (e && e.message ? e.message : '')));
-              }
-              return dev;
-            };
-          }
-        }
-        return adapter;
-      };
-    }
-  } catch {}
-})();`
 
 func launchSceneChrome(ctx context.Context, width, height int, uncapped bool) (*chromeSession, error) {
 	flags := []string{fmt.Sprintf("--window-size=%d,%d", width, height)}
@@ -311,6 +33,9 @@ func launchSceneChrome(ctx context.Context, width, height int, uncapped bool) (*
 		flags = append(flags, "--disable-gpu-vsync", "--disable-frame-rate-limit")
 	}
 	sess, err := startChrome(ctx, chromeStartTimeout, flags,
+		cdpCall{"Runtime.addBinding", map[string]any{"name": hookBinding}},
+		cdpCall{"Media.enable", nil},
+		cdpCall{"Inspector.enable", nil}, // reports a page that crashed
 		cdpCall{"Page.addScriptToEvaluateOnNewDocument", map[string]any{"source": runtimeAntiCheatJS}},
 		metricsOverride(width, height),
 		cdpCall{"Log.enable", nil}) // reports lost frames, see capturePNG
@@ -345,22 +70,33 @@ type cameraPoseJS struct {
 
 func navigateAndWaitContract(cdp *cdpClient, targetURL string, timeout time.Duration) (contractInfo, string, error) {
 	cdp.redraw = nil
-	if _, err := cdp.call("Page.navigate", map[string]any{"url": targetURL}); err != nil {
+	cdp.eventMu.Lock()
+	cdp.hooksReady, cdp.glRenderer, cdp.gpuAdapter = false, "", ""
+	cdp.eventMu.Unlock()
+	if err := cdp.navigate(targetURL); err != nil {
 		return contractInfo{}, "", err
 	}
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		var ready bool
-		if err := cdp.evalJSONTimeout(`Boolean((window.realismBench || window.lmark) && typeof (window.realismBench || window.lmark).seek === 'function' && typeof (window.realismBench || window.lmark).info === 'function')`, &ready, 3*time.Second); err == nil && ready {
+		err := cdp.evalJSONTimeout(`Boolean((window.realismBench || window.lmark) && typeof (window.realismBench || window.lmark).seek === 'function' && typeof (window.realismBench || window.lmark).info === 'function')`, &ready, 3*time.Second)
+		if errors.Is(err, errChromeLost) {
+			return contractInfo{}, "", err
+		}
+		if err == nil && ready {
 			var info contractInfo
 			_ = cdp.evalJSONTimeout(`(window.realismBench || window.lmark).info()`, &info, 3*time.Second)
-			var gpu string
-			_ = cdp.evalJSONTimeout(`window.__rbGPUAdapter || window.__rbGLRenderer || ''`, &gpu, 3*time.Second)
-			return info, gpu, nil
+			cdp.eventMu.Lock()
+			hooked := cdp.hooksReady
+			cdp.eventMu.Unlock()
+			if !hooked {
+				return contractInfo{}, "", errors.New("the page runs without the hooks for forbidden APIs")
+			}
+			return info, cdp.graphicsCard(), nil
 		}
 		time.Sleep(120 * time.Millisecond)
 	}
-	return contractInfo{}, "", fmt.Errorf("window.realismBench contract did not initialize within %v", timeout)
+	return contractInfo{}, "", timeoutError(fmt.Sprintf("window.realismBench contract did not initialize within %v", timeout))
 }
 
 func isSoftwareRenderer(gpu string) bool {
@@ -397,13 +133,6 @@ func sceneGetCamera(cdp *cdpClient) (cameraPoseJS, error) {
 	var pose cameraPoseJS
 	err := cdp.evalJSONTimeout(`(window.realismBench || window.lmark).getCamera()`, &pose, 3*time.Second)
 	return pose, err
-}
-
-func collectHookHits(cdp *cdpClient) ([]string, []string) {
-	var hooks, losses []string
-	_ = cdp.evalJSONTimeout(`window.__rbHookHits || []`, &hooks, 3*time.Second)
-	_ = cdp.evalJSONTimeout(`window.__rbContextLost || []`, &losses, 3*time.Second)
-	return hooks, losses
 }
 
 func mergeUnique(dst []string, add ...string) []string {
@@ -453,11 +182,21 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 		}
 	}
 
+	// Pictures and films wait next to the run until there is a verdict, see results.
+	res, err := newResults(bundle.Dir)
+	if err != nil {
+		return runstore.EvalReport{}, notEvaluated(bundle, err)
+	}
+	defer res.discard()
+	for _, left := range res.interrupted {
+		logStep("WARN: an earlier evaluation of this run was stopped while it saved. The results that it did not move are still in " + left)
+	}
+	shotDir, offRailDir, segDir := filepath.Join(res.dir, "screenshots"), filepath.Join(res.dir, "offrail"), filepath.Join(res.dir, "segments")
+
 	cfg, cfgFile, cfgRaw, cfgErr := loadSceneConfigBounded(workDir)
 	if cfgErr != nil {
 		rep.FailureReason = fmt.Sprintf("invalid realism.json/lmark.json: %v", cfgErr)
-		_ = store.SaveEval(bundle.Dir, rep)
-		return rep, nil
+		return rep, res.save(store, rep)
 	}
 
 	if !isStarterHarness(bundle.Meta.Harness) {
@@ -465,19 +204,13 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 		if starterErr != nil {
 			rep.Passed = false
 			rep.FailureReason = fmt.Sprintf("starter verification failed: %v", starterErr)
-			if err := store.SaveEval(bundle.Dir, rep); err != nil {
-				return rep, err
-			}
-			return rep, nil
+			return rep, res.save(store, rep)
 		}
 		if unmodified {
 			rep.StarterUnmodified = true
 			rep.Passed = false
 			rep.FailureReason = starterUnmodifiedFailureReason
-			if err := store.SaveEval(bundle.Dir, rep); err != nil {
-				return rep, err
-			}
-			return rep, nil
+			return rep, res.save(store, rep)
 		}
 	}
 
@@ -489,8 +222,7 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 			rep.InstallExit = code
 			if code != 0 {
 				rep.FailureReason = fmt.Sprintf("install failed (exit %d): %s", code, tailLine(out))
-				_ = store.SaveEval(bundle.Dir, rep)
-				return rep, nil
+				return rep, res.save(store, rep)
 			}
 		}
 	}
@@ -503,8 +235,7 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 		rep.BuildSeconds = round2(time.Since(t0).Seconds())
 		if code != 0 {
 			rep.FailureReason = fmt.Sprintf("build failed (exit %d): %s", code, tailLine(out))
-			_ = store.SaveEval(bundle.Dir, rep)
-			return rep, nil
+			return rep, res.save(store, rep)
 		}
 	}
 
@@ -534,15 +265,13 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 		railBytes, rReadErr = tasks.ReadBoundedRegularFileInDir(workDir, "rail.json", maxStarterFileBytes)
 		if rReadErr != nil {
 			rep.FailureReason = fmt.Sprintf("read rail.json: %v", rReadErr)
-			_ = store.SaveEval(bundle.Dir, rep)
-			return rep, nil
+			return rep, res.save(store, rep)
 		}
 	}
 	rail, rerr := ParseRail(railBytes)
 	if rerr != nil {
 		rep.FailureReason = fmt.Sprintf("parse rail.json: %v", rerr)
-		_ = store.SaveEval(bundle.Dir, rep)
-		return rep, nil
+		return rep, res.save(store, rep)
 	}
 
 	// 6. Start local static server on an ephemeral port
@@ -550,10 +279,10 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 	rep.HTTPStatus = httpStatus
 	if srvErr != nil {
 		rep.FailureReason = srvErr.Error()
-		_ = store.SaveEval(bundle.Dir, rep)
-		return rep, nil
+		return rep, res.save(store, rep)
 	}
-	defer stopProcessGroup(srvCmd)
+	stopServer := sync.OnceFunc(func() { stopProcessGroup(srvCmd) })
+	defer stopServer()
 
 	// 7. Launch Chrome for conformance probes + deterministic frame-by-frame capture
 	capW, capH := task.Scene.Capture.Width, task.Scene.Capture.Height
@@ -568,13 +297,6 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 		capFPS = rail.FPS
 	}
 
-	shotDir := filepath.Join(bundle.Dir, "screenshots")
-	offRailDir := filepath.Join(bundle.Dir, "offrail")
-	segDir := filepath.Join(bundle.Dir, "segments")
-	_ = os.MkdirAll(shotDir, 0o755)
-	_ = os.MkdirAll(offRailDir, 0o755)
-	_ = os.MkdirAll(segDir, 0o755)
-
 	sess, err := launchSceneChrome(ctx, capW, capH, false)
 	if err != nil {
 		return runstore.EvalReport{}, notEvaluated(bundle, err)
@@ -586,11 +308,9 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 	if err := ctx.Err(); err != nil {
 		return runstore.EvalReport{}, notEvaluated(bundle, err)
 	}
-	if errors.Is(probeErr, errChromeStart) {
-		return runstore.EvalReport{}, notEvaluated(bundle, probeErr)
-	}
 
 	// 8. Seek-stepped master showcase.mp4 + Arena segment videos (frame-by-frame, independent of live FPS!)
+	var filmErr error
 	if !opts.SkipVideo && probeErr == nil {
 		logStep("[3/4] Recording deterministic frame-by-frame BT.709 showcase.mp4 & Arena segments…")
 		if _, ferr := exec.LookPath("ffmpeg"); ferr == nil {
@@ -598,46 +318,67 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 			if opts.VideoSeconds > 0 && float64(opts.VideoSeconds) < durS {
 				durS = float64(opts.VideoSeconds)
 			}
-			videoPath := filepath.Join(bundle.Dir, "showcase.mp4")
+			videoPath := filepath.Join(res.dir, "showcase.mp4")
 			spikes, p95SeekMs, ok, vErr := captureSeekSteppedVideo(ctx, sess.cdp, baseURL, rep.EvalSeed, capFPS, durS, pol, videoPath, logStep)
 			rep.SeekStepMsP95 = round2(p95SeekMs)
 			rep.TemporalSpikes = spikes
 			if ok {
 				rep.VideoFile = "showcase.mp4"
 				rep.SegmentVideos = cutArenaSegments(ctx, videoPath, segDir, task.Scene.ArenaSegmentsS, durS, pol)
-			} else if vErr != nil && rep.FailureReason == "" {
-				rep.FailureReason = fmt.Sprintf("video capture failed: %v", vErr)
+			} else {
+				filmErr = vErr
+				_ = os.Remove(videoPath) // a part of a film
 			}
 		}
 	}
 
 	// Collect all CDP & runtime hook telemetry from session 1
-	collectSessionTelemetry(sess.cdp, &rep)
+	const again = "evaluate the run again with `realism-bench eval`"
+	var failed error // the first step that failed for another reason than a lost Chrome
+	if filmErr != nil && !chromeIsGone(filmErr) {
+		failed = fmt.Errorf("video capture failed: %w", filmErr)
+	}
+	telemetryErr := lostTelemetry(collectSessionTelemetry(sess.cdp, &rep), failed, again)
 	sess.Close()
+	for _, err := range []error{probeErr, telemetryErr} {
+		if errors.Is(err, errChromeStart) {
+			return runstore.EvalReport{}, notEvaluated(bundle, err)
+		}
+	}
 
 	// 9. Separate uninterrupted wall-clock FPS pass (Axis 2 — a low or failed measurement never blocks
 	// Axis 1/3)
 	var (
-		fpsErr    error
-		fpsLoaded bool // an attempt got as far as the submission, so the result is the submission's
+		fpsErr   error
+		attempts [2]rateOutcome
 	)
-	if !opts.SkipFPS && probeErr == nil {
+	if !opts.SkipFPS && probeErr == nil && telemetryErr == nil {
 		logStep("[4/4] Measuring uncapped real-time hardware FPS…")
 		fpsDur := task.Scene.DurationS
 		if opts.VideoSeconds > 0 && float64(opts.VideoSeconds) < fpsDur {
 			fpsDur = float64(opts.VideoSeconds)
 		}
-		_, fpsErr = runRealtimeFPSPass(ctx, 2, 400*time.Millisecond, func(int) (float64, error) {
-			fpsSess, ferr := launchSceneChrome(ctx, capW, capH, true)
-			if ferr != nil {
-				return 0, ferr
+		_, fpsErr = runRealtimeFPSPass(ctx, len(attempts), 400*time.Millisecond, func(attempt int) (float64, error) {
+			outcome := &attempts[attempt-1]
+			*outcome = rateLostEarly
+			fpsSess, err := launchSceneChrome(ctx, capW, capH, true)
+			if err != nil {
+				return 0, err
 			}
 			defer fpsSess.Close()
-			defer func() { fpsLoaded = fpsLoaded || fpsSess.cdp.navigated.Load() }()
 			merr := measureSceneRealtimeFPS(ctx, fpsSess.cdp, baseURL, rep.EvalSeed, task, fpsDur, pol, &rep)
 			// Runtime hook hits and disallowed requests count from every attempt, failed or not.
-			collectSessionTelemetry(fpsSess.cdp, &rep)
-			return rep.AvgFPS, merr
+			lost := collectSessionTelemetry(fpsSess.cdp, &rep)
+			*outcome = rateOutcomeOf(fpsSess.cdp.navigated.Load(), merr, lost)
+			if *outcome == rateLostEarly { // it never loaded the submission, so it has nothing to report
+				return 0, cmp.Or(merr, lost)
+			}
+			if failed == nil && merr != nil && !chromeIsGone(merr) {
+				failed = fmt.Errorf("the frame rate could not be measured: %w", merr)
+			}
+			lost = lostTelemetry(lost, failed, again)
+			telemetryErr = cmp.Or(telemetryErr, lost)
+			return rep.AvgFPS, cmp.Or(lost, merr)
 		}, logStep)
 	}
 
@@ -647,25 +388,49 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 	}
 
 	// Compute overall Axis-1 Gate pass verdict
-	setGateVerdict(&rep, task, probeRes, probeErr)
+	setGateVerdict(&rep, task, probeRes, probeErr, telemetryErr)
+	if rep.Passed && filmErr != nil {
+		rep.FailureReason = fmt.Sprintf("video capture failed: %v", filmErr)
+	}
 
 	if err := ctx.Err(); err != nil {
 		return runstore.EvalReport{}, notEvaluated(bundle, err)
 	}
-	// Without this, a run that passed would get 0 points for performance because Chrome did not start. A
-	// run that failed the gate keeps its verdict: no frame rate can change it.
-	if rep.Passed && !fpsLoaded && errors.Is(fpsErr, errChromeStart) {
+	// A run that failed the gate keeps its verdict: no frame rate can change it.
+	rate := rateKeepsVerdict
+	if rep.Passed {
+		rate = decideRate(attempts[0], attempts[1])
+	}
+	if rate == rateNoVerdict {
 		return runstore.EvalReport{}, notEvaluated(bundle, fpsErr)
 	}
 
-	if err := store.SaveEval(bundle.Dir, rep); err != nil {
-		return rep, err
+	// The machine can only be the reason if a timeout alone decides the result. A broken rule, a check that
+	// failed and a JavaScript exception come from the scene, and lost telemetry could hide one of them.
+	timedOut := rate == rateNeedsMachine
+	if probeErr != nil && rep.FailureReason == probeErr.Error() { // nothing had failed before it
+		timedOut = isTimeout(probeErr)
+	} else if rep.Passed && filmErr != nil {
+		timedOut = isTimeout(filmErr)
 	}
-	return rep, nil
+	if timedOut && telemetryErr == nil {
+		// The page and the server of the submission end first, so that nothing of it can make the machine
+		// look slow.
+		stopServer()
+		if err := checkMachine(ctx, capW, capH, logStep); err != nil {
+			return runstore.EvalReport{}, notEvaluated(bundle, err)
+		}
+	}
+
+	return rep, res.save(store, rep)
 }
+
+// minNonBlankRatio is the smallest part of a picture that differs from its most frequent color.
+const minNonBlankRatio = 0.01
 
 type probeSummary struct {
 	NonBlankOK bool
+	Blank      bool // a checkpoint is below minNonBlankRatio
 	RailErr    string
 	// OffRailErr is the first Probe D failure; it never holds a path separator so the public
 	// leaderboard shows it as is.
@@ -745,6 +510,16 @@ func formatOffRailPosMismatch(poseName string, dist, t float64) string {
 	return fmt.Sprintf("getCamera position off by %sm after off-rail pose %q at t=%.2f", d, poseName, t)
 }
 
+// passUnlessFailed ends a check that sets its result to false as soon as something fails.
+func passUnlessFailed(result **bool) {
+	if *result == nil {
+		*result = boolPtr(true)
+	}
+}
+
+// runSceneProbes runs the checks. A step that decides a check and gets no answer in time ends them all with
+// that timeout as the error: the check cannot pass any more, and a slow machine may be the reason. The same
+// holds for a step whose Chrome is lost.
 func runSceneProbes(
 	ctx context.Context,
 	cdp *cdpClient,
@@ -757,6 +532,7 @@ func runSceneProbes(
 	rep *runstore.EvalReport,
 ) (_ probeSummary, err error) {
 	summary := probeSummary{NonBlankOK: true}
+	ends := func(err error) bool { return isTimeout(err) || errors.Is(err, errChromeLost) || cdp.outOfRedraws }
 	cdp.allowRedraws(checkRedraws)
 	defer func() {
 		if cdp.outOfRedraws { // the checks after it did not run
@@ -781,6 +557,11 @@ func runSceneProbes(
 	rep.Renderer = info.Renderer
 	rep.GPUAdapter = gpu
 	rep.SoftwareGL = isSoftwareRenderer(gpu)
+	defer func() { // a scene can ask for the graphics card later
+		if gpu := cdp.graphicsCard(); gpu != "" && !rep.SoftwareGL {
+			rep.GPUAdapter, rep.SoftwareGL = gpu, isSoftwareRenderer(gpu)
+		}
+	}()
 
 	checkpoints := task.Scene.CheckpointsS
 	if len(checkpoints) == 0 {
@@ -792,9 +573,8 @@ func runSceneProbes(
 	}
 
 	// Probe A: Forward checkpoints + rail conformance + anti-blank
-	railOK := true
 	imgsA := make([]image.Image, len(checkpoints))
-	var minNonBlank float64 = 1.0
+	minNonBlank := 1.0
 	for i, t := range checkpoints {
 		if ctx.Err() != nil {
 			return summary, ctx.Err()
@@ -803,13 +583,15 @@ func runSceneProbes(
 			return summary, fmt.Errorf("seek(%.2f) failed: %w", t, err)
 		}
 		pose, perr := sceneGetCamera(cdp)
-		if perr != nil {
-			railOK = false
+		if ends(perr) {
+			return summary, fmt.Errorf("getCamera() at t=%.2f: %w", t, perr)
+		} else if perr != nil {
+			rep.RailOK = boolPtr(false)
 			summary.RailErr = fmt.Sprintf("getCamera() failed at t=%.2f: %v", t, perr)
 		} else {
 			exp := SampleRail(rail, t)
 			if ok, reason := CompareCameraPose(pose.Pos, pose.Target, pose.VFovDeg, exp, pol); !ok {
-				railOK = false
+				rep.RailOK = boolPtr(false)
 				if summary.RailErr == "" {
 					summary.RailErr = fmt.Sprintf("t=%.2f: %s", t, reason)
 				}
@@ -826,10 +608,11 @@ func runSceneProbes(
 		imgsA[i] = img
 		if LumaStdDev(img) < pol.MinLumaStdDev {
 			summary.NonBlankOK = false
+			rep.FailureReason = fmt.Sprintf("blank or low-contrast frame (luma stddev < %.1f)", pol.MinLumaStdDev)
 		}
-		if nb := nonBlankPixelRatio(pngBytes); nb < minNonBlank {
-			minNonBlank = nb
-		}
+		minNonBlank = math.Min(minNonBlank, nonBlankPixelRatio(pngBytes))
+		rep.NonBlankRatio = round3(minNonBlank)
+		summary.Blank = rep.NonBlankRatio < minNonBlankRatio
 		if shotDir != "" {
 			name := fmt.Sprintf("cp_%d.png", i)
 			_ = os.WriteFile(filepath.Join(shotDir, name), pngBytes, 0o644)
@@ -838,20 +621,15 @@ func runSceneProbes(
 			rep.Screenshots = append(rep.Screenshots, rel)
 		}
 	}
-	rep.RailOK = boolPtr(railOK)
-	rep.NonBlankRatio = round3(minNonBlank)
-	if !summary.NonBlankOK {
-		rep.FailureReason = fmt.Sprintf("blank or low-contrast frame (luma stddev < %.1f)", pol.MinLumaStdDev)
-	}
+	passUnlessFailed(&rep.RailOK)
 
 	// Probe B: Motion check (adjacent checkpoints + 1-frame step at mid checkpoint)
-	motionOK := true
 	midIdx := len(checkpoints) / 2
 	tMid := checkpoints[midIdx]
 	for i := 0; i+1 < len(imgsA); i++ {
 		st := CompareTiles(imgsA[i], imgsA[i+1], pol.TileSizePx)
 		if st.MaxTileMAE < pol.MinMotionMaxTileMAE {
-			motionOK = false
+			rep.MotionOK = boolPtr(false)
 		}
 	}
 	fps := float64(task.Scene.Capture.FPS)
@@ -864,7 +642,7 @@ func runSceneProbes(
 			if pngNext, err := capturePNG(cdp); err == nil {
 				if imgNext, err := decodePNGImage(pngNext); err == nil {
 					if CompareTiles(imgsA[midIdx], imgNext, pol.TileSizePx).MaxTileMAE < pol.MinMotionMaxTileMAE {
-						motionOK = false
+						rep.MotionOK = boolPtr(false)
 					}
 				}
 			}
@@ -873,71 +651,66 @@ func runSceneProbes(
 	if cdp.outOfRedraws {
 		return summary, nil
 	}
-	rep.MotionOK = boolPtr(motionOK)
+	passUnlessFailed(&rep.MotionOK)
 
 	// Probe C: Order-independence determinism (reverse seek order)
-	detOK := true
 	var worstTileErr float64
 	for i := len(checkpoints) - 1; i >= 0; i-- {
-		if _, err := sceneSeek(cdp, checkpoints[i], nil, pol.SeekRandomTimeout); err != nil {
-			detOK = false
-			break
-		}
-		pngB, err := capturePNG(cdp)
-		if err != nil {
-			detOK = false
-			break
-		}
-		imgB, err := decodePNGImage(pngB)
-		if err != nil {
-			detOK = false
+		imgB, err := pictureAt(cdp, checkpoints[i], pol)
+		if ends(err) {
+			return summary, fmt.Errorf("determinism could not be measured: %w", err)
+		} else if err != nil {
+			rep.DeterminismOK = boolPtr(false)
 			break
 		}
 		diff := CompareTiles(imgsA[i], imgB, pol.TileSizePx)
-		if diff.MaxTileMAE > worstTileErr {
-			worstTileErr = diff.MaxTileMAE
-		}
+		worstTileErr = math.Max(worstTileErr, diff.MaxTileMAE)
+		rep.MaxTileError = round3(worstTileErr)
 		if diff.MaxTileMAE > pol.DeterminismMaxTileMAE {
-			detOK = false
+			rep.DeterminismOK = boolPtr(false)
 		}
 	}
-	if cdp.outOfRedraws {
-		return summary, nil
-	}
-	rep.DeterminismOK = boolPtr(detOK)
+	passUnlessFailed(&rep.DeterminismOK)
 
 	// Probe D: Off-rail 4-angle captures (left, right, high, reverse) + 2D billboard check.
 	// getCamera() alone is not trusted: every free-cam frame must also visibly differ from the
 	// on-rail checkpoint, and left from right, so a scene that snaps the camera back to the rail
 	// inside renderAt (while the contract still reports the requested pose) fails.
-	offRailOK := true
 	failOffRail := func(reason string) {
-		offRailOK = false
+		rep.OffRailOK = boolPtr(false)
 		if summary.OffRailErr == "" {
 			summary.OffRailErr = reason
 		}
 	}
 	for i, t := range checkpoints {
 		exp := SampleRail(rail, t)
-		if _, err := sceneSeek(cdp, t, nil, pol.SeekRandomTimeout); err != nil {
+		if _, err := sceneSeek(cdp, t, nil, pol.SeekRandomTimeout); ends(err) {
+			return summary, fmt.Errorf("off-rail probe could not seek to t=%.2f: %w", t, err)
+		} else if err != nil {
 			failOffRail(fmt.Sprintf("off-rail probe could not seek to t=%.2f", t))
 			continue
 		}
 		poses := ComputeOffRailPoses(exp.Pos, exp.Target, exp.VFovDeg)
 		poseImgs := make(map[string]image.Image, len(poses))
 		for _, p := range poses {
-			if err := sceneSetCamera(cdp, p, pol.SeekRandomTimeout); err != nil {
+			if err := sceneSetCamera(cdp, p, pol.SeekRandomTimeout); ends(err) {
+				return summary, fmt.Errorf("setCamera failed for off-rail pose %q at t=%.2f: %w", p.Name, t, err)
+			} else if err != nil {
 				failOffRail(fmt.Sprintf("setCamera failed for off-rail pose %q at t=%.2f", p.Name, t))
 				continue
 			}
 			got, gerr := sceneGetCamera(cdp)
-			if gerr != nil {
+			if ends(gerr) {
+				return summary, fmt.Errorf("getCamera failed after off-rail pose %q at t=%.2f: %w", p.Name, t, gerr)
+			} else if gerr != nil {
 				failOffRail(fmt.Sprintf("getCamera failed after off-rail pose %q at t=%.2f", p.Name, t))
 			} else if d := vecDist(got.Pos, p.Pos); d > 0.05 {
 				failOffRail(formatOffRailPosMismatch(p.Name, d, t))
 			}
 			pngOff, cerr := capturePNG(cdp)
-			if cerr != nil {
+			if ends(cerr) {
+				return summary, fmt.Errorf("capture failed for off-rail pose %q at t=%.2f: %w", p.Name, t, cerr)
+			} else if cerr != nil {
 				failOffRail(fmt.Sprintf("capture failed for off-rail pose %q at t=%.2f", p.Name, t))
 				continue
 			}
@@ -945,6 +718,14 @@ func runSceneProbes(
 				failOffRail(fmt.Sprintf("could not decode off-rail pose %q frame at t=%.2f", p.Name, t))
 			} else {
 				poseImgs[p.Name] = imgOff
+				// Judge it now, because a later step may get no answer. The right view also needs the left one.
+				judge := []OffRailPose{p}
+				if p.Name == "right" && poseImgs["left"] != nil {
+					judge = append(judge, OffRailPose{Name: "left"})
+				}
+				if ok, reason := validateOffRailCheckpoint(imgsA[i], poseImgs, judge, pol.TileSizePx, pol.OffRailMinTileMAE, pol.MinLumaStdDev); !ok {
+					failOffRail(fmt.Sprintf("%s at t=%.2f", reason, t))
+				}
 			}
 			if offRailDir != "" {
 				fname := fmt.Sprintf("cp_%d_%s.png", i, p.Name)
@@ -952,39 +733,34 @@ func runSceneProbes(
 				rep.OffRailShots = append(rep.OffRailShots, "offrail/"+fname)
 			}
 		}
-		if ok, reason := validateOffRailCheckpoint(imgsA[i], poseImgs, poses, pol.TileSizePx, pol.OffRailMinTileMAE, pol.MinLumaStdDev); !ok {
-			failOffRail(fmt.Sprintf("%s at t=%.2f", reason, t))
-		}
 		leftImg, rightImg := poseImgs["left"], poseImgs["right"]
 		if leftImg != nil && rightImg != nil && Check2DBillboardFlag(imgsA[i], leftImg, rightImg) {
 			rep.ParallaxFlag = true
 		}
 	}
-	if cdp.outOfRedraws {
-		return summary, nil
-	}
-	rep.OffRailOK = boolPtr(offRailOK)
+	passUnlessFailed(&rep.OffRailOK)
 
 	// Probe E: Counterfactual causal intervention (if defined by the task)
 	if cf := task.Scene.Counterfactual; cf != nil {
-		summary.CounterfactualErr = probeCounterfactual(cdp, *cf, rail.DurationS, pol)
-		if cdp.outOfRedraws {
-			return summary, nil
+		err := probeCounterfactual(cdp, *cf, rail.DurationS, pol)
+		if ends(err) {
+			return summary, fmt.Errorf("counterfactual intervention %q failed: %w", cf.Control, err)
+		} else if err != nil {
+			summary.CounterfactualErr = firstLine(err)
 		}
-		rep.CounterfactualOK = boolPtr(summary.CounterfactualErr == "")
+		rep.CounterfactualOK = boolPtr(err == nil)
 	}
 
 	// Probe F: Reload stability (same evalSeed after fresh page reload)
 	reloadOK := false
-	if img, err := pictureAfterLoad(cdp, seedURL, tMid, pol); err != nil {
+	if img, err := pictureAfterLoad(cdp, seedURL, tMid, pol); ends(err) {
+		return summary, fmt.Errorf("reload stability could not be measured: %w", err)
+	} else if err != nil {
 		summary.ReloadErr = firstLine(err)
 	} else {
 		diff := CompareTiles(imgsA[midIdx], img, pol.TileSizePx)
 		worstTileErr = math.Max(worstTileErr, diff.MaxTileMAE)
 		reloadOK = diff.MaxTileMAE <= pol.DeterminismMaxTileMAE
-	}
-	if cdp.outOfRedraws {
-		return summary, nil
 	}
 	rep.ReloadOK = boolPtr(reloadOK)
 	rep.MaxTileError = round3(worstTileErr)
@@ -996,25 +772,28 @@ func runSceneProbes(
 		altSeed = evalSeed + 1337
 	}
 	altURL := joinQuery(baseURL, fmt.Sprintf("?bench=1&seed=%d", altSeed))
-	if img, err := pictureAfterLoad(cdp, altURL, tMid, pol); err != nil {
+	if img, err := pictureAfterLoad(cdp, altURL, tMid, pol); ends(err) {
+		return summary, fmt.Errorf("effect of the seed could not be measured: %w", err)
+	} else if err != nil {
 		summary.SeedErr = firstLine(err)
 	} else {
 		seedOK = CompareTiles(imgsA[midIdx], img, pol.TileSizePx).DiffFrac2 >= pol.SeedDiffMinTileFraction
-	}
-	if cdp.outOfRedraws {
-		return summary, nil
 	}
 	rep.SeedSensitiveOK = boolPtr(seedOK)
 
 	// Probe H: Live-vs-Seek Parity
 	parityOK := false
-	if live, err := playAndPause(cdp, seedURL, tMid, pol); err != nil {
+	if live, err := playAndPause(cdp, seedURL, tMid, pol); ends(err) {
+		return summary, fmt.Errorf("live playback against seek(t) could not be measured: %w", err)
+	} else if err != nil {
 		summary.ParityErr = firstLine(err)
 	} else {
 		if live.playErr != nil {
 			rep.Warnings = append(rep.Warnings, "live playback: play() failed, so the check may have compared a scene that never played: "+firstLine(live.playErr))
 		}
-		if seek, err := pictureAt(cdp, live.timeS, pol); err != nil {
+		if seek, err := pictureAt(cdp, live.timeS, pol); ends(err) {
+			return summary, fmt.Errorf("live playback against seek(t) could not be measured: %w", err)
+		} else if err != nil {
 			summary.ParityErr = firstLine(err)
 		} else {
 			parityOK = CompareTiles(live.picture, seek, pol.TileSizePx).P99TileMAE <= pol.ParityP99TileMAE
@@ -1022,9 +801,6 @@ func runSceneProbes(
 				summary.ParityErr = "Chrome lost a frame of the playback, so its last picture may be an old one"
 			}
 		}
-	}
-	if cdp.outOfRedraws {
-		return summary, nil
 	}
 	rep.ParityOK = boolPtr(parityOK)
 	return summary, nil
@@ -1101,13 +877,12 @@ func playAndPause(cdp *cdpClient, pageURL string, tMid float64, pol Policy) (liv
 }
 
 // probeCounterfactual checks that the control changes nothing before its flip time and something visible
-// after it. It returns "" or what failed first: the step with its error, or the measured value with its
-// limit.
-func probeCounterfactual(cdp *cdpClient, cf tasks.CounterfactualSpec, durationS float64, pol Policy) string {
-	var failure string
+// after it. It returns what failed first: the step with its error, or the measured value with its limit.
+func probeCounterfactual(cdp *cdpClient, cf tasks.CounterfactualSpec, durationS float64, pol Policy) error {
+	var failure error
 	fail := func(format string, args ...any) {
-		if failure == "" {
-			failure, _, _ = strings.Cut(fmt.Sprintf(format, args...), "\n") // without a JavaScript stack
+		if failure == nil {
+			failure = fmt.Errorf(format, args...)
 		}
 	}
 	// frames captures t under both sets of controls, and compares them unless a step failed.
@@ -1121,12 +896,12 @@ func probeCounterfactual(cdp *cdpClient, cf tasks.CounterfactualSpec, durationS 
 			}
 			if _, err := sceneSeek(cdp, t, controls, pol.SeekRandomTimeout); err != nil {
 				failed = true
-				fail("%s, seek(%.2f)%s: %v", when, t, with, err)
+				fail("%s, seek(%.2f)%s: %w", when, t, with, err)
 			}
 			raw, err := capturePNG(cdp)
 			if err != nil {
 				failed = true
-				fail("%s, capture at t=%.2f%s: %v", when, t, with, err)
+				fail("%s, capture at t=%.2f%s: %w", when, t, with, err)
 			}
 			if img, err := decodePNGImage(raw); err == nil {
 				imgs = append(imgs, img)
@@ -1146,6 +921,9 @@ func probeCounterfactual(cdp *cdpClient, cf tasks.CounterfactualSpec, durationS 
 	tPre := math.Max(0, cf.FlipTimeS-dt)
 	if diff, ok := frames("before the flip", tPre, nil, on); ok && diff.MaxTileMAE > pol.DeterminismMaxTileMAE {
 		fail("before the flip, t=%.2f: max tile MAE %.3f, want at most %.3f", tPre, diff.MaxTileMAE, pol.DeterminismMaxTileMAE)
+	}
+	if isTimeout(failure) {
+		return failure // it decides the check, so nothing else needs an answer
 	}
 	// Post-flip causal divergence: on vs off must visibly change rendered tiles
 	tPost := math.Min(durationS, cf.FlipTimeS+dt)
@@ -1331,7 +1109,7 @@ func measureSceneRealtimeFPS(
 	seedURL := joinQuery(baseURL, fmt.Sprintf("?bench=1&seed=%d", evalSeed))
 	// The renderer this attempt saw is only adopted by scoreRealtimeFPS once its samples pass
 	// validation, so a failed attempt never changes the report or the scoring of a retry.
-	_, measuredGPU, err := navigateAndWaitContract(cdp, seedURL, 15*time.Second)
+	_, _, err := navigateAndWaitContract(cdp, seedURL, 15*time.Second)
 	if err != nil {
 		return fmt.Errorf("navigateAndWaitContract: %w", err)
 	}
@@ -1373,6 +1151,7 @@ func measureSceneRealtimeFPS(
 	sleepDur := time.Duration(durS*1000+250) * time.Millisecond
 	select {
 	case <-ctx.Done():
+	case <-cdp.closed:
 	case <-time.After(sleepDur):
 	}
 	// If the scene ran slower than real time, wait up to 8s more (checked every 1s) for completion
@@ -1385,7 +1164,9 @@ func measureSceneRealtimeFPS(
 			Playing bool    `json:"playing"`
 			TimeS   float64 `json:"timeS"`
 		}
-		if err := cdp.evalJSONTimeout(fmt.Sprintf(`(() => { const i = (window.realismBench || window.lmark).info() || {}; const t = Number(i.timeS); return { playing: (typeof i.playing === "boolean") ? i.playing : (t < %g - 0.02), timeS: Number.isFinite(t) ? t : 0 }; })()`, durS), &state, 3*time.Second); err == nil {
+		if err := cdp.evalJSONTimeout(fmt.Sprintf(`(() => { const i = (window.realismBench || window.lmark).info() || {}; const t = Number(i.timeS); return { playing: (typeof i.playing === "boolean") ? i.playing : (t < %g - 0.02), timeS: Number.isFinite(t) ? t : 0 }; })()`, durS), &state, 3*time.Second); chromeIsGone(err) {
+			break
+		} else if err == nil {
 			if !state.Playing || state.TimeS >= durS-0.02 {
 				break
 			}
@@ -1402,7 +1183,7 @@ func measureSceneRealtimeFPS(
 	if err := cdp.evalJSONTimeout(`(window.__rbFps || []).map(s => s.map(v => Number.isFinite(v) ? v : 0))`, &samples, 10*time.Second); err != nil {
 		return fmt.Errorf("read rAF samples: %w", err)
 	}
-	return scoreRealtimeFPS(ctx, samples, measuredGPU, task, durS, pol, rep)
+	return scoreRealtimeFPS(ctx, samples, cdp.graphicsCard(), task, durS, pol, rep)
 }
 
 // scoreRealtimeFPS scores one FPS attempt's samples into rep. When rep has no GPU adapter yet,
@@ -1436,7 +1217,7 @@ func computeRealtimeFPS(ctx context.Context, samples [][3]float64, task tasks.Ta
 		return err
 	}
 	if len(samples) < 4 {
-		return fmt.Errorf("insufficient frames: < 4 (got %d)", len(samples))
+		return fmt.Errorf("%w (got %d)", errTooFewFrames, len(samples))
 	}
 	baseWallMs := samples[0][2]
 	samples = samples[2:] // skip initial startup frames
@@ -1576,7 +1357,7 @@ func runRealtimeFPSPass(ctx context.Context, attempts int, cooldown time.Duratio
 			return fps, nil
 		}
 		lastErr = err
-		if i == attempts {
+		if i == attempts || errors.Is(err, errChromeLost) { // no later attempt can make up for its lost reports
 			logStep(fmt.Sprintf("WARN: real-time FPS attempt %d/%d failed: %v; giving up, FPS left unmeasured", i, attempts, err))
 			break
 		}
@@ -1593,9 +1374,9 @@ func runRealtimeFPSPass(ctx context.Context, attempts int, cooldown time.Duratio
 	return 0, lastErr
 }
 
-func collectSessionTelemetry(cdp *cdpClient, rep *runstore.EvalReport) {
+func collectSessionTelemetry(cdp *cdpClient, rep *runstore.EvalReport) error {
 	rep.LostFrames += cdp.redraws
-	hooks, losses := collectHookHits(cdp)
+	hooks, losses, err := collectHookHits(cdp)
 	rep.RuntimeHookHits = mergeUnique(rep.RuntimeHookHits, hooks...)
 	cdp.eventMu.Lock()
 	rep.ConsoleErrors = mergeUnique(rep.ConsoleErrors, cdp.consoleErrors...)
@@ -1605,20 +1386,43 @@ func collectSessionTelemetry(cdp *cdpClient, rep *runstore.EvalReport) {
 	for _, l := range losses {
 		rep.PageErrors = mergeUnique(rep.PageErrors, l)
 	}
+	return err
 }
 
 // setGateVerdict sets Passed and the reason. Probes that ended with an error never pass, whatever the checks
-// before it found.
-func setGateVerdict(rep *runstore.EvalReport, task tasks.Task, p probeSummary, probeErr error) {
-	if probeErr != nil {
+// before it found. The error is the reason only if none of them failed. The same holds for telemetryErr: a
+// call of a forbidden API may be missing from the report.
+func setGateVerdict(rep *runstore.EvalReport, task tasks.Task, p probeSummary, probeErr, telemetryErr error) {
+	if chromeIsGone(probeErr) { // telemetryErr says the same, and what to do
+		probeErr, telemetryErr = telemetryErr, probeErr
+	}
+	if err := cmp.Or(probeErr, telemetryErr); err != nil {
 		rep.Passed = false
-		rep.FailureReason = probeErr.Error()
+		rep.FailureReason = cmp.Or(rep.FailureReason, sceneFault(rep, task, p), err.Error())
 		return
 	}
 	rep.Passed = computeScenePass(rep, task, p)
 	if !rep.Passed && rep.FailureReason == "" {
 		rep.FailureReason = firstSceneFailureReason(rep, task, p)
 	}
+}
+
+// chromeIsGone says that a step failed only because Chrome or the connection to it is lost.
+func chromeIsGone(err error) bool {
+	return errors.Is(err, errChromeLost) || errors.Is(err, errChromeStart)
+}
+
+// lostTelemetry adds to err, from collectSessionTelemetry, what the user can do. What had failed before comes
+// first.
+func lostTelemetry(err, failed error, again string) error {
+	if err == nil || errors.Is(err, errChromeStart) {
+		return err
+	}
+	err = fmt.Errorf("%w. If the machine was the reason, %s", err, again)
+	if failed != nil {
+		err = fmt.Errorf("%v; then %w", failed, err)
+	}
+	return err
 }
 
 func computeScenePass(rep *runstore.EvalReport, task tasks.Task, p probeSummary) bool {
@@ -1631,7 +1435,7 @@ func computeScenePass(rep *runstore.EvalReport, task tasks.Task, p probeSummary)
 	if len(rep.PageErrors) > 0 || len(rep.ConsoleErrors) > 0 {
 		return false
 	}
-	if !p.NonBlankOK || rep.NonBlankRatio < 0.01 {
+	if !p.NonBlankOK || rep.NonBlankRatio < minNonBlankRatio {
 		return false
 	}
 	if task.Scene.ZeroAsset && (rep.ZeroAssetOK == nil || !*rep.ZeroAssetOK) {
@@ -1649,6 +1453,11 @@ func computeScenePass(rep *runstore.EvalReport, task tasks.Task, p probeSummary)
 }
 
 func firstSceneFailureReason(rep *runstore.EvalReport, task tasks.Task, p probeSummary) string {
+	return cmp.Or(sceneFault(rep, task, p), "scene failed conformance gate")
+}
+
+// sceneFault names the first rule that is broken or check that failed so far, or is empty.
+func sceneFault(rep *runstore.EvalReport, task tasks.Task, p probeSummary) string {
 	switch {
 	case rep.StarterUnmodified:
 		return starterUnmodifiedFailureReason
@@ -1704,8 +1513,10 @@ func firstSceneFailureReason(rep *runstore.EvalReport, task tasks.Task, p probeS
 			return p.OffRailErr
 		}
 		return "off-rail setCamera/getCamera probe failed"
+	case p.Blank:
+		return fmt.Sprintf("blank frame (%.1f%% of the pixels differ from the most frequent color)", rep.NonBlankRatio*100)
 	default:
-		return "scene failed conformance gate"
+		return ""
 	}
 }
 
@@ -1822,7 +1633,10 @@ func Shot(ctx context.Context, workDir string, opts ShotOptions) (ShotResult, er
 		dt = sess.cdp.stepTook // with redraws of lost frames
 	}
 	cam, _ := sceneGetCamera(sess.cdp)
-	hooks, losses := collectHookHits(sess.cdp)
+	hooks, losses, err := collectHookHits(sess.cdp)
+	if err != nil {
+		return ShotResult{}, err
+	}
 	var std float64
 	if img, derr := decodePNGImage(pngBytes); derr == nil {
 		std = round2(LumaStdDev(img))
@@ -2011,17 +1825,19 @@ func Check(ctx context.Context, workDir string, opts CheckOptions) (runstore.Eva
 	defer sess.Close()
 
 	probeRes, probeErr := runSceneProbes(ctx, sess.cdp, baseURL, rep.EvalSeed, task, rail, pol, "", "", &rep)
+	telemetryErr := lostTelemetry(collectSessionTelemetry(sess.cdp, &rep), nil, "run the check again")
 	if err := ctx.Err(); err != nil {
 		return runstore.EvalReport{}, notChecked(err)
 	}
-	if errors.Is(probeErr, errChromeStart) {
-		return runstore.EvalReport{}, notChecked(probeErr)
+	for _, err := range []error{probeErr, telemetryErr} {
+		if errors.Is(err, errChromeStart) {
+			return runstore.EvalReport{}, notChecked(err)
+		}
 	}
-	collectSessionTelemetry(sess.cdp, &rep)
 	if len(rep.RuntimeHookHits) > 0 || len(rep.DisallowedRequests) > 0 {
 		rep.ZeroAssetOK = boolPtr(false)
 	}
-	setGateVerdict(&rep, task, probeRes, probeErr)
+	setGateVerdict(&rep, task, probeRes, probeErr, telemetryErr)
 	return rep, nil
 }
 
