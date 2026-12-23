@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useBallot, type Ballot } from "../ballot.ts";
+import { useBallot, type Ahead, type Ballot } from "../ballot.ts";
 import { Maker, SceneOf, VoteProblem, VotingNotice, VotingRoom } from "../components/VotingRoom";
 import { Link } from "../nav";
 import type { RealityNextResponse, RealityVoteResponse } from "../types";
@@ -21,10 +21,15 @@ function resultText({ is_real, correct, realism_tier }: RealityVoteResponse): st
   return `${chosen ? `You gave it ${chosen.tier} of 5, "${chosen.name.toLowerCase()}". ` : ""}An AI model coded it.`;
 }
 
+const AHEAD: Ahead<RealityNextResponse> = {
+  id: (clip) => clip.challenge_id,
+  films: (clip) => (clip.light && clip.video_url ? [clip.video_url] : []),
+};
+
 export function Rate() {
   const [voter] = useState(getVoterID);
   const query = new URLSearchParams({ suite: "2.0", voter });
-  const ballot = useBallot<RealityNextResponse, RealityVoteResponse>(`/api/v1/reality/next?${query}`, "/api/v1/reality/vote");
+  const ballot = useBallot<RealityNextResponse, RealityVoteResponse>(`/api/v1/reality/next?${query}`, "/api/v1/reality/vote", AHEAD);
   return <RateView ballot={ballot} voter={voter} />;
 }
 
@@ -33,8 +38,9 @@ export function RateView({ ballot, voter }: { ballot: Ballot<RealityNextResponse
   const after = useRef<HTMLButtonElement>(null);
   const asked = useRef(0);
 
+  const id = clip?.challenge_id;
+  useEffect(() => void (asked.current = Date.now()), [id]);
   useEffect(() => {
-    if (phase === "loading") asked.current = Date.now();
     if (phase === "done") after.current?.focus({ preventScroll: true });
   }, [phase]);
 
@@ -87,6 +93,8 @@ export function RateView({ ballot, voter }: { ballot: Ballot<RealityNextResponse
       note={<><SceneOf task={clip?.task} /> Choose 5 only if it looks like real camera footage. Ratings are not verified yet, so they do not change scores.</>}
       tools={<p className={progress ? "vote-count" : "vote-count waiting"}>{progress || "0 of 100 films rated"}</p>}
       round={clip?.challenge_id ?? ""}
+      light={Boolean(clip?.light)}
+      onLoaded={ballot.prepare}
       onSkip={() => next()}
       onKey={onKey}
       status={done ? `Your answer is saved. ${resultText(answer)}` : phase === "saving" ? "Saving your answer" : ""}

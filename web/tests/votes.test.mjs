@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createServer } from "vite";
-import { pressPlay, sendVote, startBallot, watchedEnough } from "../src/ballot.ts";
+import { sendVote, startBallot, watchedEnough } from "../src/ballot.ts";
 
 const real = globalThis.fetch;
 afterEach(() => {
@@ -163,14 +163,6 @@ test("no connection and nothing left are told apart", async () => {
   }
 });
 
-test("the play button pauses whatever plays, and starts films together", () => {
-  const film = (paused, currentTime) => ({ paused, currentTime });
-  assert.equal(pressPlay([film(false, 2), film(true, 0)]), "pause", "the other film is still loading");
-  assert.equal(pressPlay([film(false, 2), film(false, 2)]), "pause");
-  assert.deepEqual(pressPlay([film(true, 4), film(true, 1)]), { from: 1 });
-  assert.deepEqual(pressPlay([film(true, 5)]), { from: 5 }, "the film that did not load is not there");
-});
-
 /* The pages, in each state of a ballot */
 
 test("each state of a ballot has its own page", async (t) => {
@@ -217,4 +209,100 @@ test("each state of a ballot has its own page", async (t) => {
     assert.match(text(view, { phase: "none", item: { available: false, all_done: true } }), /You have (compared every pair|rated every film).*(Compare|Rate) again/);
     assert.doesNotMatch(text(view, { phase: "none", item: { available: false } }), /You have|again/);
   }
+});
+
+/* The next item, loaded ahead */
+
+const AHEAD = { id: (i) => i.id, films: (i) => i.films ?? [] };
+/** A server for items and films, and the films that are in memory. */
+function filmServer(t) {
+  const asked = [];
+  const held = new Set();
+  t.mock.method(URL, "createObjectURL", () => {
+    const u = `blob:${Math.random()}`;
+    held.add(u);
+    return u;
+  });
+  t.mock.method(URL, "revokeObjectURL", (u) => held.delete(u));
+  globalThis.fetch = (url, init) =>
+    url.startsWith("/film")
+      ? (asked.push({ url }), Promise.resolve(new Response("film")))
+      : new Promise((done) => asked.push({ url, answer: (body, status = 200) => done(new Response(JSON.stringify(body), { status })), init }));
+  return { asked, held, urls: () => asked.map((a) => a.url) };
+}
+
+test("the next item is asked for once, its films load, and it is shown without another request", async (t) => {
+  const { asked, held, urls } = filmServer(t);
+  let now;
+  const ballot = startBallot("/next?s", "/vote", (s) => (now = s), AHEAD);
+  ballot.prepare();
+  assert.equal(asked.length, 0, "nothing is open yet");
+  ballot.next();
+  asked[0].answer({ available: true, id: "p1", judged_by_voter: 4 });
+  await settle();
+  ballot.prepare();
+  ballot.prepare();
+  assert.deepEqual(urls(), ["/next?s", "/next?s&after=p1"]);
+  asked[1].answer({ available: true, id: "p2", films: ["/film/a", "/film/b"], judged_by_voter: 4 });
+  await settle();
+  await settle();
+  assert.deepEqual(urls().slice(2), ["/film/a", "/film/b"]);
+  assert.deepEqual([held.size, now.item.id], [2, "p1"]);
+  ballot.vote({ outcome: "A" });
+  asked[4].answer({ outcome: "A" });
+  await settle();
+  ballot.next();
+  await settle();
+  assert.deepEqual([now.phase, now.item.id, now.item.judged_by_voter, asked.length], ["open", "p2", 5, 5]);
+  assert.equal(held.size, 2, "its films are still there");
+  // Skipped: no vote is added to the count, and what was prepared is used all the same.
+  ballot.prepare();
+  asked[5].answer({ available: true, id: "p3", judged_by_voter: 5 });
+  await settle();
+  ballot.next();
+  await settle();
+  assert.deepEqual([now.item.id, now.item.judged_by_voter], ["p3", 5]);
+  // Left: the films that were loaded ahead are dropped, also when their answer comes late.
+  ballot.prepare();
+  asked[6].answer({ available: true, id: "p4", films: ["/film/c"] });
+  await settle();
+  await settle();
+  const before = held.size;
+  ballot.stop();
+  await settle();
+  assert.equal(held.size, before - 1);
+});
+
+test("a prepared item that cannot be used is asked for again", async (t) => {
+  for (const [body, status] of [[{ available: false, all_done: true }, 200], [{}, 500]]) {
+    const { asked, urls } = filmServer(t);
+    let now;
+    const ballot = startBallot("/next?s", "/vote", (s) => (now = s), AHEAD);
+    ballot.next();
+    asked[0].answer({ available: true, id: "p1" });
+    await settle();
+    ballot.prepare();
+    ballot.next(); // pressed before the answer is there
+    assert.equal(now.phase, "loading");
+    asked[1].answer(body, status);
+    await settle();
+    assert.equal(urls()[2], "/next?s", "asked afresh, without the pair that is no longer open");
+    asked[2].answer({ available: true, id: "p1b" });
+    await settle();
+    assert.deepEqual([now.phase, now.item.id], ["open", "p1b"]);
+  }
+  // Two hours later the server has forgotten it.
+  t.mock.timers.enable({ apis: ["Date"], now: 0 });
+  const { asked, urls } = filmServer(t);
+  const ballot = startBallot("/next?s", "/vote", () => {}, AHEAD);
+  ballot.next();
+  asked[0].answer({ available: true, id: "p1" });
+  await settle();
+  ballot.prepare();
+  asked[1].answer({ available: true, id: "p2" });
+  await settle();
+  t.mock.timers.setTime(2 * 3_600_000);
+  ballot.next();
+  await settle();
+  assert.deepEqual(urls().slice(2), ["/next?s"]);
 });

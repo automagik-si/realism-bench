@@ -1,5 +1,6 @@
 // Asks for something to vote on and sends the vote. The server decides what counts as a vote.
 import { useEffect, useMemo, useState } from "react";
+import { dropFilm, preloadFilms } from "./filmLoads.ts";
 
 const LIMIT_MS = 20_000;
 
@@ -45,28 +46,84 @@ export interface Ballot<I, R> {
   problem: Exclude<Sent<R>["state"], "saved"> | null;
   /** Loads the next item. Its argument allows items that this person has already voted on. */
   next: (repeats?: boolean) => void;
+  /** Loads the next item now, while this one is still open. next() then shows it at once. */
+  prepare: () => void;
   vote: (body: object) => void;
   retry: () => void;
 }
+
+/** What prepare() needs to know about an item. */
+export interface Ahead<I> {
+  id: (item: I) => string | undefined;
+  /** The films to load, and to drop when the item is not shown after all. */
+  films: (item: I) => string[];
+}
+interface Item {
+  available: boolean;
+  judged_by_voter?: number;
+}
+
+interface Prepared<I> {
+  item: Promise<I | null>;
+  at: number;
+  dropped: boolean;
+}
+
+/** The server forgets what it handed out after two hours. */
+const STALE_MS = 3_600_000;
 
 type State<I, R> = Pick<Ballot<I, R>, "phase" | "item" | "answer" | "problem">;
 const LOADING = { phase: "loading", item: null, answer: null, problem: null } as const;
 
 /** One item at a time, and one vote on each. show gets every new state. */
-export function startBallot<I extends { available: boolean }, R>(nextURL: string, voteURL: string, show: (s: State<I, R>) => void) {
+export function startBallot<I extends Item, R>(nextURL: string, voteURL: string, show: (s: State<I, R>) => void, ahead?: Ahead<I>) {
   let turn = 0;
   let state: State<I, R> = LOADING;
   const set = (change: Partial<State<I, R>>) => show((state = { ...state, ...change }));
   let open = false;
   // The vote that may be sent. While it is on its way, and once the server has it, there is none.
   let ready: object | null = null;
+  let prepared: Prepared<I> | null = null;
+
+  function prepare() {
+    const id = state.item?.available && ahead?.id(state.item);
+    if (!ahead || !id || prepared) return;
+    const mine: Prepared<I> = { at: Date.now(), dropped: false, item: Promise.resolve(null) };
+    prepared = mine;
+    mine.item = ask<I>(`${nextURL}&after=${encodeURIComponent(id)}`).then(
+      (item) => {
+        // "Nothing left" is not certain while this item is open: it may be skipped.
+        if (!item.available || mine.dropped) return null;
+        preloadFilms(ahead.films(item));
+        return item;
+      },
+      () => null,
+    );
+  }
+
+  /** The prepared item, if it can be used. Whatever happens, it is gone afterwards. */
+  async function take(repeats: boolean): Promise<I | null> {
+    const mine = prepared;
+    prepared = null;
+    if (!mine) return null;
+    const voted = state.phase === "done" ? 1 : 0; // the server did not know of this vote yet
+    if (!repeats && Date.now() - mine.at < STALE_MS) {
+      const item = await mine.item;
+      return item && { ...item, judged_by_voter: (item.judged_by_voter ?? 0) + voted };
+    }
+    mine.dropped = true;
+    void mine.item.then((item) => item && ahead?.films(item).forEach(dropFilm));
+    return null;
+  }
 
   function next(repeats = false) {
     const mine = ++turn;
+    const early = prepared && take(repeats);
     open = false;
     ready = null;
     set(LOADING);
-    ask<I>(nextURL + (repeats ? "&allow_repeats=1" : "")).then(
+    const fresh = () => ask<I>(nextURL + (repeats ? "&allow_repeats=1" : ""));
+    (early ? early.then((item) => item ?? fresh()) : fresh()).then(
       (item) => {
         if (mine !== turn) return;
         open = item.available;
@@ -101,27 +158,21 @@ export function startBallot<I extends { available: boolean }, R>(nextURL: string
     turn++;
     open = false;
     ready = null;
+    void take(true);
   }
 
-  return { next, vote, retry, stop };
+  return { next, prepare, vote, retry, stop };
 }
 
-export function useBallot<I extends { available: boolean }, R>(nextURL: string, voteURL: string): Ballot<I, R> {
+/** Keep "ahead" outside the component: a new one starts a new ballot. */
+export function useBallot<I extends Item, R>(nextURL: string, voteURL: string, ahead?: Ahead<I>): Ballot<I, R> {
   const [state, setState] = useState<State<I, R>>(LOADING);
-  const { next, vote, retry, stop } = useMemo(() => startBallot<I, R>(nextURL, voteURL, setState), [nextURL, voteURL]);
+  const { next, prepare, vote, retry, stop } = useMemo(() => startBallot<I, R>(nextURL, voteURL, setState, ahead), [nextURL, voteURL, ahead]);
   useEffect(() => {
     next();
     return stop;
   }, [next, stop]);
-  return { ...state, next, vote, retry };
-}
-
-type Player = Pick<HTMLVideoElement, "paused" | "currentTime">;
-
-/** What the play button does: pause when any film plays. Otherwise play all, from where the one that is furthest behind stands. */
-export function pressPlay(players: Player[]): "pause" | { from: number } {
-  if (players.some((p) => !p.paused)) return "pause";
-  return { from: Math.min(...players.map((p) => p.currentTime)) };
+  return { ...state, next, prepare, vote, retry };
 }
 
 /** Voting opens once 40% of the film or three seconds of it have been watched. */
