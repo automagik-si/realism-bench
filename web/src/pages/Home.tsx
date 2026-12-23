@@ -89,11 +89,16 @@ export function Home({ voteCutoff }: { voteCutoff?: string }) {
   const playing = filmed ? wanted && reel.state !== "failed" : stepping;
   const play = (on: boolean) => {
     if (!filmed) return setStepping(on);
-    if (!on) return setWanted(false), reel.pause();
+    if (!on) {
+      setWanted(false);
+      if (!stillsThere) setMounted(false); // nothing is loaded for a wall that was paused before it began
+      return reel.pause();
+    }
     // Phones may start films only right in the tap, so they have to be on the page by then.
     flushSync(() => {
       setWanted(true);
       setMounted(true);
+      setStillsThere(true); // whoever presses play does not wait for the stills
       setTries(tries + 1);
     });
     reel.play();

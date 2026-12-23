@@ -196,6 +196,7 @@ export function playWall({ autoplay = false, covered, onChange, onTime }: Option
       for (const f of films) f.quiet = 0; // nothing had to arrive
       return jump(at);
     }
+    if (films.every((f) => f.phase === "refused")) return halt("blocked"); // those that played have left
     const now = Date.now();
     if (hold) {
       const late = now - hold.since > (ran ? JUMP_MS : FIRST_MS);
@@ -274,7 +275,8 @@ export function playWall({ autoplay = false, covered, onChange, onTime }: Option
     films = films.filter((o) => o !== f);
     f.off.forEach((off) => off());
     rest(f);
-    if (films.length) return look();
+    // Not at once: a scroll takes films away and then brings others.
+    if (films.length) return queueMicrotask(look);
     clearInterval(timer);
     timer = undefined;
     if (wanted) tell("ready");
@@ -312,6 +314,7 @@ export function playWall({ autoplay = false, covered, onChange, onTime }: Option
       return at;
     },
     add(v, inStep, gone) {
+      if (stopped) return;
       const now = Date.now();
       const f: Film = { v, phase: "new", aim: 0, asked: now, took: 0, nudged: false, at: v.currentTime, moved: now, quiet: 0, ran: false, inStep, gone, off: [] };
       if (!films.length) {

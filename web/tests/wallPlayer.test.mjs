@@ -260,6 +260,44 @@ test("a refused start asks for a tap, and a film that came after the tap waits f
   assert.equal(s.state, "blocked");
 });
 
+test("when only refused films are left, the button asks for a tap, and one tap plays them", async () => {
+  for (const how of ["remove", "error"]) {
+    const a = full();
+    const s = wall([a]);
+    await run(500);
+    const [b, c] = [full({ refuse: true }), full({ refuse: true })];
+    s.enter(b);
+    s.enter(c);
+    await run(1500);
+    assert.deepEqual([a.paused, s.state], [false, "playing"]);
+    if (how === "remove") s.remove(a);
+    else (a.error = {}), a.say("error");
+    await run(1000);
+    assert.equal(s.state, "blocked", how);
+    b.refuse = c.refuse = false;
+    s.play();
+    await run(1000);
+    assert.deepEqual([b.paused, c.paused, s.state], [false, false, "playing"], how);
+    assert.ok(spread([b, c]) < FRAME);
+    s.stop();
+  }
+  // A scroll that takes the last one that plays and brings one that can play asks for nothing.
+  const [a, b, c] = [full(), full({ refuse: true }), full()];
+  const s = wall([a]);
+  await run(500);
+  s.enter(b);
+  await run(1500);
+  s.remove(a);
+  s.enter(c);
+  await run(1000);
+  assert.deepEqual([c.paused, s.state, s.states.includes("blocked")], [false, "playing", false]);
+  // And without any film there is nothing to ask for.
+  s.remove(b);
+  s.remove(c);
+  await run(1000);
+  assert.equal(s.state, "ready");
+});
+
 test("a film that never sends anything is given up after 15 seconds, but one that sends a little is not", async () => {
   const [a, b, c] = [full(), new Film(), new Film()];
   const s = wall([a, b, c]);
