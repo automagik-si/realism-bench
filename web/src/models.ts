@@ -84,9 +84,9 @@ export function sameAsJudges(votes: Vote[], models: Models): { same: number; of:
   return { same, of };
 }
 
-/** "3 times", "1.6 times", "520 times": two digits at most, because more would not be true. */
-export function times(ratio: number): string {
-  return `${ratio < 9.95 ? Number(ratio.toFixed(1)) : Number(ratio.toPrecision(2)).toLocaleString("en-US")} times`;
+/** "3", "1.6", "520": two digits at most, because more would not be true. */
+export function ratioText(ratio: number): string {
+  return ratio < 9.95 ? String(Number(ratio.toFixed(1))) : Number(ratio.toPrecision(2)).toLocaleString("en-US");
 }
 
 /** What a provider charged for a film. Electricity is no such price: it leaves out the computer. */
@@ -94,23 +94,26 @@ export function apiPrice(f: Film | null): number | null {
   return f?.cost && !f.cost.low && !f.row.is_local && f.scene.cost_basis === "billed" ? f.cost.usd : null;
 }
 
-/** The one difference between two films that is worth a line. It says the same whichever one was chosen. */
-export function difference(pick: Film | null, other: Film | null, chosen: boolean): string {
-  if (!pick || !other) return "";
-  const who = chosen ? "Your pick" : "The first one";
+export interface Difference {
+  /** Null when both are about the same. */
+  ratio: number | null;
+  words: string;
+}
+
+/** The one difference between two films that is worth a line: price if both have one, else time. It is told in the same way whichever film was chosen. */
+export function difference(pick: Film | null, other: Film | null): Difference | null {
+  if (!pick || !other) return null;
   const [c, d] = [apiPrice(pick), apiPrice(other)];
   if (c && d) {
-    if (d / c >= 1.5) return `${who} cost ${times(d / c)} less`;
-    if (c / d >= 1.5) return `${who} cost ${times(c / d)} more`;
+    if (d / c >= 1.5) return { ratio: d / c, words: "cheaper" };
+    if (c / d >= 1.5) return { ratio: c / d, words: "more expensive" };
   }
   const [s, o] = [pick.seconds, other.seconds];
   if (s && o) {
-    if (o / s >= 1.5) return `${who} was made ${times(o / s)} faster`;
-    if (s / o >= 1.5) return `${who} took ${times(s / o)} as long`;
+    if (o / s >= 1.5) return { ratio: o / s, words: "faster" };
+    if (s / o >= 1.5) return { ratio: s / o, words: "slower" };
   }
-  if (c && d) return "Both cost about the same";
-  if (s && o) return "Both took about the same time";
-  return "";
+  if (c && d) return { ratio: null, words: "about the same price" };
+  if (s && o) return { ratio: null, words: "about the same time" };
+  return null;
 }
-
-export { modelName };

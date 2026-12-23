@@ -1,13 +1,15 @@
 // The voting feed: one vote per pair, a profile that does not see favourites in noise, and a memory
 // that survives a browser without storage.
-import test, { afterEach, beforeEach } from "node:test";
+import test, { after, afterEach, before, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { createServer } from "vite";
 import { LOOK_MS, startFeed } from "../src/feed.ts";
 import { forget, keep, remember, streak, withRound, withVote } from "../src/memory.ts";
-import { difference, gamesOf, modelsOf, sameAsJudges, times } from "../src/models.ts";
+import { difference, gamesOf, modelsOf, ratioText, sameAsJudges } from "../src/models.ts";
 import { againstJudges, baseModels, chancesToBeFirst, ENOUGH, fit, judgesStart, prefers, profile } from "../src/taste.ts";
-import { cardLink, readCard } from "../src/card.ts";
+import { cardLink, lively, readCard, siteAddress } from "../src/card.ts";
 import { getVoterID, newVoterID } from "../src/voter.ts";
 
 const realFetch = globalThis.fetch;
@@ -261,15 +263,15 @@ test("two versions of a model are one choice, and say nothing about a taste", ()
   assert.deepEqual(sameAsJudges([vote("s/1", "s/2", "A"), vote("s/3", "s/1", "A"), vote("s/1", "s/2", "tie")], m), { same: 1, of: 2 });
 });
 
-test("the difference is told in the same words both ways, and only when it was measured", () => {
+test("the difference is told in the same way for both films, and only when it was measured", () => {
   const m = modelsOf(board);
   const [astra, qwen, swift] = ["s/1", "s/2", "s/3"].map(m.film);
-  assert.equal(difference(swift, astra, true), "Your pick cost 400 times less");
-  assert.equal(difference(astra, swift, true), "Your pick cost 400 times more");
-  assert.equal(difference(astra, qwen, true), "Your pick was made 5 times faster");
-  assert.equal(difference(qwen, astra, true), "Your pick took 5 times as long");
-  assert.equal(difference(null, astra, true), "");
-  assert.deepEqual([times(1.64), times(9.94), times(9.96), times(1234)], ["1.6 times", "9.9 times", "10 times", "1,200 times"]);
+  assert.deepEqual(difference(swift, astra), { ratio: 400, words: "cheaper" });
+  assert.deepEqual(difference(astra, swift), { ratio: 400, words: "more expensive" });
+  assert.deepEqual(difference(astra, qwen), { ratio: 5, words: "faster" });
+  assert.deepEqual(difference(qwen, astra), { ratio: 5, words: "slower" });
+  assert.equal(difference(null, astra), null);
+  assert.deepEqual([ratioText(1.64), ratioText(9.94), ratioText(9.96), ratioText(1234)], ["1.6", "9.9", "10", "1,200"]);
 });
 
 /* The memory */
@@ -324,41 +326,79 @@ test("a shared link carries only models of this site", () => {
   assert.deepEqual(readCard("#other", ["gpt-6.3-astra"]), []);
 });
 
+test("the picture takes a still with something to see, and names the public address", () => {
+  const still = (pixel) => Array.from({ length: 64 * 36 }, (_, i) => [...pixel(i % 64, Math.floor(i / 64)), 255]).flat();
+  const grey = (l) => [l, l, l];
+  const night = lively(still((x, y) => grey(x === 30 && y === 20 ? 255 : 6)), 64);
+  const boat = lively(still((x, y) => grey((x >> 2) + (y >> 2) & 1 ? 150 : 70)), 64);
+  const white = lively(still(() => grey(255)), 64);
+  assert.ok(boat > white && white > night, `${boat} ${white} ${night}`);
+  assert.deepEqual(["127.0.0.1:8080", "localhost:5173", "bench.example"].map(siteAddress), ["realism.automagik.si", "realism.automagik.si", "bench.example"]);
+});
+
+/* The page and its answer moment */
+
+let vite;
+let page;
+before(async () => {
+  vite = await createServer({ root: fileURLToPath(new URL("..", import.meta.url)), server: { middlewareMode: true, hmr: false, ws: false }, appType: "custom", logLevel: "error" });
+  page = await vite.ssrLoadModule("/src/pages/Vote.tsx");
+});
+after(() => vite.close());
+
+test("only a finger or a mouse makes the next pair come by itself", () => {
+  const touch = { pointerType: "touch", width: 23, height: 23, pressure: 1 };
+  assert.equal(page.byHand(touch), true);
+  assert.equal(page.byHand({ pointerType: "mouse", width: 1, height: 1, pressure: 0.5 }), true);
+  // What screen readers send for a double tap on a button.
+  for (const e of [{ pointerType: "mouse", width: 1, height: 1, pressure: 0 }, { pointerType: "", width: 0, height: 0, pressure: 0 }, { pointerType: "touch", width: 0, height: 0, pressure: 0 }]) assert.equal(page.byHand(e), false);
+});
+
+test("the answer moment uses the same words for either film", () => {
+  const m = modelsOf(board);
+  const films = { A: m.film("s/1"), B: m.film("s/3") };
+  const words = { A: "Top", B: "Bottom" };
+  assert.deepEqual(page.factOf("A", films, words), { who: "Your pick:", ratio: 400, words: "more expensive" });
+  assert.deepEqual(page.factOf("B", films, words), { who: "Your pick:", ratio: 400, words: "cheaper" });
+  assert.deepEqual(page.factOf("tie", films, words), { who: "Bottom one:", ratio: 400, words: "cheaper" });
+  assert.deepEqual(page.factOf("tie", { A: films.B, B: films.A }, words), { who: "Top one:", ratio: 400, words: "cheaper" });
+  assert.equal(page.factOf("A", { A: null, B: null }, words), null);
+
+  assert.equal(page.othersText({ others: { people: 0 } }, "A"), "first vote on this pair");
+  assert.equal(page.othersText({ others: { people: 9 } }, "A"), "one of the first votes");
+  const many = { others: { people: 12, a: 3, b: 7, same: 2 } };
+  assert.deepEqual(["A", "B", "tie"].map((o) => page.othersText(many, o)), ["3 of 12 others said so too", "7 of 12 others said so too", "2 of 12 others said so too"]);
+  assert.equal(page.leftText(profile(six, [])), "Your favourite: 6 left");
+});
+
 /* The page that names a model */
 
 test("the needs follow the rules of the start page, and few votes say that they are few", async () => {
-  const { createServer } = await import("vite");
-  const { fileURLToPath } = await import("node:url");
-  const vite = await createServer({ root: fileURLToPath(new URL("..", import.meta.url)), server: { middlewareMode: true, hmr: false, ws: false }, appType: "custom", logLevel: "error" });
-  try {
-    const { fits, choices, howSure } = await vite.ssrLoadModule("/src/pages/YourModel.tsx");
-    const none = new Set();
-    const any = { need: "", time: "" };
-    const priced = { model: "a", cost_basis: "billed", has_cost: true, avg_cost_usd: 0.4, avg_wall_s: 600, scene_scores: [] };
-    const local = { ...priced, is_local: true, cost_basis: "electricity", avg_cost_usd: 0.01 };
-    assert.equal(fits(priced, { ...any, need: "price" }, none), true);
-    assert.equal(fits({ ...priced, avg_cost_usd: 1 }, { ...any, need: "price" }, none), false);
-    assert.equal(fits({ ...priced, has_cost: false, avg_cost_usd: undefined }, { ...any, need: "price" }, none), false);
-    // Electricity is not an API price, however low it is.
-    assert.equal(fits(local, { ...any, need: "price" }, none), false);
-    assert.deepEqual([fits(local, { ...any, need: "local" }, none), fits(priced, { ...any, need: "local" }, none)], [true, false]);
+  const { fits, choices, howSure } = await vite.ssrLoadModule("/src/pages/YourModel.tsx");
+  const none = new Set();
+  const any = { need: "", time: "" };
+  const priced = { model: "a", cost_basis: "billed", has_cost: true, avg_cost_usd: 0.4, avg_wall_s: 600, scene_scores: [] };
+  const local = { ...priced, is_local: true, cost_basis: "electricity", avg_cost_usd: 0.01 };
+  assert.equal(fits(priced, { ...any, need: "price" }, none), true);
+  assert.equal(fits({ ...priced, avg_cost_usd: 1 }, { ...any, need: "price" }, none), false);
+  assert.equal(fits({ ...priced, has_cost: false, avg_cost_usd: undefined }, { ...any, need: "price" }, none), false);
+  // Electricity is not an API price, however low it is.
+  assert.equal(fits(local, { ...any, need: "price" }, none), false);
+  assert.deepEqual([fits(local, { ...any, need: "local" }, none), fits(priced, { ...any, need: "local" }, none)], [true, false]);
 
-    const m = modelsOf(board);
-    const p = profile(m.ids, [], judgesStart(m.judges));
-    const list = choices(p, m, any, none);
-    assert.equal(list[0].id, "gpt-6.3-astra");
-    assert.ok(Math.abs(list.reduce((s, c) => s + c.first, 0) - 1) < 1e-9);
-    assert.equal(howSure(0, list, m.name).word, "Not your votes yet");
-    assert.equal(howSure(9, list, m.name).word, "Mostly the AI judges");
-    assert.notEqual(howSure(10, list, m.name).word, "Mostly the AI judges");
-  } finally {
-    await vite.close();
-  }
+  const m = modelsOf(board);
+  const p = profile(m.ids, [], judgesStart(m.judges));
+  const list = choices(p, m, any, none);
+  assert.equal(list[0].id, "gpt-6.3-astra");
+  assert.ok(Math.abs(list.reduce((s, c) => s + c.first, 0) - 1) < 1e-9);
+  assert.equal(howSure(0, list, m.name).word, "Not your votes yet");
+  assert.equal(howSure(9, list, m.name).word, "Mostly the AI judges");
+  assert.notEqual(howSure(10, list, m.name).word, "Mostly the AI judges");
 });
 
 test("an API bill is never compared with electricity", () => {
   const cheap = { rows: [board.rows[0], row("local/x", "s", "s/9", 30, 0.01, 480, { is_local: true })] };
   cheap.rows[1].scene_scores[0].cost_basis = "electricity";
   const m = modelsOf(cheap);
-  assert.equal(difference(m.film("s/9"), m.film("s/1"), true), "Both took about the same time");
+  assert.deepEqual(difference(m.film("s/9"), m.film("s/1")), { ratio: null, words: "about the same time" });
 });

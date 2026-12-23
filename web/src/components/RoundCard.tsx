@@ -1,5 +1,5 @@
-import { useState } from "react";
-import { cardLink, cardPicture, drawCard } from "../card.ts";
+import { useEffect, useRef, useState } from "react";
+import { bestStill, cardLink, drawCard } from "../card.ts";
 import { OPENS, type Kind, type Memory } from "../memory.ts";
 import type { Models } from "../models.ts";
 import { sameAsJudges } from "../models.ts";
@@ -62,6 +62,14 @@ export function RoundCard({ profile, before, models, memory, kind, votes, streak
 
   const seen = (place: number) => `Number ${place} of the ${places.length} ${places.length === 1 ? "model" : "models"} you have judged.`;
 
+  // Chosen while the visitor reads: a phone lets a page share only right after the touch.
+  const still = useRef<Promise<string | undefined>>(undefined);
+  const favouriteShots = (models.rows(top[0]?.model ?? "").find((r) => r.scene_scores?.some((s) => s.screenshot_url))?.scene_scores ?? []).flatMap((s) => s.screenshot_url ?? []);
+  const shots = favouriteShots.join("\n");
+  useEffect(() => {
+    still.current = shots ? bestStill(shots.split("\n")) : undefined;
+  }, [shots]);
+
   async function share(how: "picture" | "link") {
     setShared("");
     const url = cardLink(top.map((p) => p.model));
@@ -71,18 +79,17 @@ export function RoundCard({ profile, before, models, memory, kind, votes, streak
         else await navigator.clipboard.writeText(url).then(() => setShared("The link is copied."));
         return;
       }
-      const shot = models.rows(top[0].model).flatMap((r) => r.scene_scores ?? []).find((s) => s.screenshot_url)?.screenshot_url;
       const blob = await drawCard({
         title,
         names: top.map((p) => models.name(p.model)),
-        line: `${profile.games} blind votes. ${running.length} of ${models.ids.length} models still in the running.`,
+        line: `${profile.games} blind votes. ${running.length === 1 ? "One model is" : `${running.length} of ${models.ids.length} models are`} left.`,
         spokes,
         focus: profile.focus,
-        picture: cardPicture(shot),
+        picture: await still.current,
       });
       if (!blob) throw new Error("no picture");
       const file = new File([blob], "my-eye.png", { type: "image/png" });
-      if (navigator.canShare?.({ files: [file] })) return await navigator.share({ files: [file] });
+      if (navigator.canShare?.({ files: [file] })) return await navigator.share({ files: [file], text: "Which one is yours?" });
       const link = document.createElement("a");
       link.href = URL.createObjectURL(blob);
       link.download = file.name;
@@ -119,9 +126,10 @@ export function RoundCard({ profile, before, models, memory, kind, votes, streak
       {kind !== "versions" && top.length > 0 && (
         <>
           <p className="card-running">
-            <strong>{running.length} of {models.ids.length}</strong> models can still be your first.
-            {running.length < before.running.length && ` This round ruled out ${before.running.length - running.length}.`}
+            {favourite ? "One model is left. " : <>Your favourite: <strong>{running.length} of {models.ids.length}</strong> models left. </>}
+            {running.length < before.running.length && `This round ruled out ${before.running.length - running.length}.`}
           </p>
+          {memory.rounds === 1 && <p>The round picture above is your eye. Each line is a model. When your votes rule one out, its line goes dark.</p>}
           <ol className="card-top">
             {top.map((p) => (
               <li key={p.model}>

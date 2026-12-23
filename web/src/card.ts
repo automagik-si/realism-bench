@@ -15,6 +15,11 @@ export interface CardFacts {
 const W = 1080;
 const H = 1350;
 
+/** A picture made on a test server shows the public address. */
+export function siteAddress(host: string): string {
+  return /^(localhost|127\.|\[::1\])/.test(host) ? "realism.automagik.si" : host;
+}
+
 /** The link opens the voting page. What stands behind the # never reaches a server. */
 export function cardLink(ids: string[], origin = window.location.origin): string {
   return `${origin}/vote#top=${ids.slice(0, 3).map(encodeURIComponent).join(",")}`;
@@ -113,13 +118,16 @@ export async function drawCard(f: CardFacts): Promise<Blob | null> {
   c.font = "400 38px 'DM Sans', sans-serif";
   c.fillStyle = "#b3aba3";
   for (const l of lines(c, f.line, W - 144)) c.fillText(l, 72, (y += 54) - 30);
+  c.fillStyle = "#7fd8ea";
+  c.font = "500 58px Fredoka, 'DM Sans', sans-serif";
+  c.fillText("Which one is yours?", 72, H - 168);
   c.fillStyle = "#f3e9dd";
   c.font = "500 42px Fredoka, 'DM Sans', sans-serif";
   c.fillText("Realism Mark", 72, H - 76);
   c.font = "400 36px 'DM Sans', sans-serif";
   c.fillStyle = "#b3aba3";
   c.textAlign = "right";
-  c.fillText(`${window.location.host}/vote`, W - 72, H - 76);
+  c.fillText(`${siteAddress(window.location.host)}/vote`, W - 72, H - 76);
   // A picture from another address can make the canvas unreadable.
   try {
     return await new Promise((done) => canvas.toBlob(done, "image/png"));
@@ -128,7 +136,39 @@ export async function drawCard(f: CardFacts): Promise<Blob | null> {
   }
 }
 
-/** The middle frame of a film, small enough for the card. */
-export function cardPicture(shot?: string): string | undefined {
-  return shot ? `${frameAt(shot, 1)}?w=1280` : undefined;
+/** How much there is to see in a small picture: light, and edges between light and dark. Pixels as RGBA. */
+export function lively(rgba: ArrayLike<number>, width: number): number {
+  const luma = Array.from({ length: rgba.length / 4 }, (_, i) => (0.21 * rgba[i * 4] + 0.72 * rgba[i * 4 + 1] + 0.07 * rgba[i * 4 + 2]) / 255);
+  let light = 0;
+  let edges = 0;
+  luma.forEach((l, i) => {
+    light += l;
+    if (i % width) edges += Math.abs(l - luma[i - 1]);
+    if (i >= width) edges += Math.abs(l - luma[i - width]);
+  });
+  // Beyond a normal exposure more light is no gain.
+  return Math.min(light / luma.length, 0.45) + 4 * Math.min(edges / luma.length, 0.12);
+}
+
+/** The still with the most to see, of these films at each of their moments. */
+export async function bestStill(shots: string[]): Promise<string | undefined> {
+  const stills = shots.flatMap((s) => [0, 1, 2].map((stop) => frameAt(s, stop)));
+  const [w, h] = [64, 36];
+  const canvas = document.createElement("canvas");
+  canvas.width = w;
+  canvas.height = h;
+  const c = canvas.getContext("2d", { willReadFrequently: true });
+  let best: { url: string; score: number } | undefined;
+  for (const [i, img] of (await Promise.all(stills.map((s) => picture(`${s}?w=320`)))).entries()) {
+    if (!img || !c) continue;
+    c.drawImage(img, 0, 0, w, h);
+    try {
+      const score = lively(c.getImageData(0, 0, w, h).data, w);
+      if (!best || score > best.score) best = { url: stills[i], score };
+    } catch {
+      // A picture from another address may not be read. Then the first one will do.
+    }
+  }
+  const url = best?.url ?? stills[1];
+  return url && `${url}?w=1280`;
 }

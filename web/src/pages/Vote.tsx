@@ -1,13 +1,13 @@
 import "../styles/feed.css";
-import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent, type RefObject } from "react";
 import { NO_FILTERS, useBoard } from "../board.ts";
 import { readCard } from "../card.ts";
 import { Eye } from "../components/Eye";
 import { MoreRounds, RoundCard, sureText } from "../components/RoundCard";
-import { LOOK_MS, startFeed, type Answer, type Feed, type FeedState } from "../feed.ts";
+import { startFeed, type Answer, type Feed, type FeedState } from "../feed.ts";
 import { dropFilm, preloadFilms } from "../filmLoads.ts";
 import { dayOf, forget, keep, remember, streak, withRound, withVote, type Kind, type Memory, type Outcome } from "../memory.ts";
-import { apiPrice, difference, gamesOf, modelsOf, type Film, type Models } from "../models.ts";
+import { apiPrice, difference, gamesOf, modelsOf, ratioText, type Film, type Models } from "../models.ts";
 import { Link } from "../nav";
 import { modelName } from "../plain.ts";
 import { sceneName } from "../scenes.ts";
@@ -20,6 +20,12 @@ import { getVoterID } from "../voter";
 const SIDE = "(orientation: landscape), (min-width: 900px)";
 /** So far must a finger move before letting go chooses a film. */
 const SWIPE_PX = 48;
+/** So long do the names stay before the next pair comes by itself. */
+export const NAMES_MS = 2400;
+/** A second tap that belonged to the first one must not skip the names. */
+const DOUBLE_TAP_MS = 350;
+/** A longer touch is a hold and not a tap. */
+const HOLD_MS = 300;
 const ALL = { ...NO_FILTERS, allSetups: true, unfinished: true };
 
 const calm = () => window.matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -27,6 +33,14 @@ const saver = () => Boolean((navigator as { connection?: { saveData?: boolean } 
 const buzz = (pattern: number | number[]) => {
   if (!calm()) navigator.vibrate?.(pattern);
 };
+
+/**
+ * A real finger or mouse. Screen readers and switches send taps without a contact area or pressure;
+ * for them, as for the keyboard, nothing moves on by itself. In doubt the answer is no.
+ */
+export function byHand(e: { pointerType: string; width: number; height: number; pressure: number }): boolean {
+  return e.pointerType === "mouse" ? e.pressure > 0 : (e.pointerType === "touch" || e.pointerType === "pen") && (e.width > 1 || e.height > 1 || e.pressure > 0);
+}
 
 function useMedia(query: string): boolean {
   const [on, setOn] = useState(() => window.matchMedia(query).matches);
@@ -137,7 +151,7 @@ export function Vote() {
       </div>
     );
   } else {
-    body = <Stage state={state} feed={feed} side={side} paused={menu} models={models} now={now} last={last} onSeen={() => setWantBoard(true)} />;
+    body = <Stage state={state} feed={feed} side={side} paused={menu} models={models} now={now} last={last} first={!memory.votes.length} onSeen={() => setWantBoard(true)} />;
   }
 
   return (
@@ -189,13 +203,15 @@ interface StageProps {
   models: Models;
   now: Profile;
   last: Profile;
+  /** This visitor has not voted yet. */
+  first: boolean;
   /** The first films play. */
   onSeen: () => void;
 }
 
 const LEAVE_MS = 150;
 
-function Stage({ state, feed, side, paused, models, now, last, onSeen }: StageProps) {
+function Stage({ state, feed, side, paused, models, now, last, first, onSeen }: StageProps) {
   const { phase, pair, pick, answer, problem, round } = state;
   const [autoplay] = useState(() => !calm() && !saver());
   const [turn, setTurn] = useState<"" | "leaving">("");
@@ -204,6 +220,12 @@ function Stage({ state, feed, side, paused, models, now, last, onSeen }: StagePr
   const forward = useRef<HTMLButtonElement>(null);
   const before = useRef(0);
   const finger = useRef<{ id: number; x: number; y: number } | null>(null);
+  const stage = useRef<HTMLDivElement>(null);
+  // The next pair comes by itself only after an answer by hand.
+  const hand = useRef(false);
+  const [held, setHeld] = useState(false);
+  const shownAt = useRef(0);
+  const downAt = useRef(0);
 
   const show = useTogether([pair?.side_a.video_url ?? "", pair?.side_b.video_url ?? ""], {
     autoplay,
@@ -250,13 +272,16 @@ function Stage({ state, feed, side, paused, models, now, last, onSeen }: StagePr
   const named = phase === "names";
   useEffect(() => {
     if (named) {
+      shownAt.current = performance.now();
       buzz([8, 40, 14]);
       forward.current?.focus({ preventScroll: true });
     }
   }, [named]);
+  const flows = named && hand.current && !calm() && !saver();
 
   const next = useCallback(() => {
     if (turn) return;
+    setHeld(false);
     if (calm()) return feed.next();
     setTurn("leaving");
     window.setTimeout(() => {
@@ -288,6 +313,7 @@ function Stage({ state, feed, side, paused, models, now, last, onSeen }: StagePr
       const control = at?.closest("a, button, select");
       if (control && (e.key === " " || e.key === "Enter")) return;
       const key = e.key.toLowerCase();
+      if (phase === "watch") hand.current = false;
       if (key === " ") show.toggle();
       else if (key === "arrowleft" || key === "a") choose("A");
       else if (key === "arrowright" || key === "b") choose("B");
@@ -300,13 +326,16 @@ function Stage({ state, feed, side, paused, models, now, last, onSeen }: StagePr
     }
     window.addEventListener("keydown", press);
     return () => window.removeEventListener("keydown", press);
-  }, [paused, choose, next, named, side, show.toggle]);
+  }, [paused, choose, next, named, phase, side, show.toggle]);
 
   const along = (e: PointerEvent) => (finger.current ? (side ? e.clientX - finger.current.x : e.clientY - finger.current.y) : 0);
   function down(e: PointerEvent) {
     if (e.button !== 0 || (e.target as Element).closest("button, a")) return;
     finger.current = { id: e.pointerId, x: e.clientX, y: e.clientY };
+    downAt.current = e.timeStamp;
     e.currentTarget.setPointerCapture(e.pointerId);
+    if (named) setHeld(true);
+    else hand.current = byHand(e);
   }
   function move(e: PointerEvent) {
     if (finger.current?.id === e.pointerId && phase === "watch") setDrag(along(e));
@@ -317,7 +346,13 @@ function Stage({ state, feed, side, paused, models, now, last, onSeen }: StagePr
     const across = side ? Math.abs(e.clientY - finger.current.y) : Math.abs(e.clientX - finger.current.x);
     finger.current = null;
     setDrag(0);
-    if (named) return next();
+    if (named) {
+      // Holding only stops the clock. Letting go starts it again.
+      const wasHeld = e.timeStamp - downAt.current > HOLD_MS;
+      setHeld(false);
+      if (Math.abs(way) >= SWIPE_PX || (!wasHeld && performance.now() - shownAt.current > DOUBLE_TAP_MS)) next();
+      return;
+    }
     if (Math.abs(way) >= SWIPE_PX && Math.abs(way) > across) choose(way < 0 ? "A" : "B");
     else if (film && Math.abs(way) < 10 && across < 10) choose(film);
   }
@@ -332,8 +367,10 @@ function Stage({ state, feed, side, paused, models, now, last, onSeen }: StagePr
   const films = { A: models.film(answer?.reveal_a?.meta.id ?? ""), B: models.film(answer?.reveal_b?.meta.id ?? "") };
   const loading = phase === "loading" || show.state === "loading";
   const stuck = show.failed.length > 0;
+  const fact = named ? factOf(pick!, films, words) : null;
+  const left = named && now.running.length !== last.running.length ? leftText(now) : "";
   const status = named
-    ? `${pick === "tie" ? "About the same" : `Your pick: ${words[pick as "A" | "B"]}`}. ${words.A}: ${nameOf(answer?.reveal_a)}. ${words.B}: ${nameOf(answer?.reveal_b)}.`
+    ? `${pick === "tie" ? "About the same" : `Your pick: ${words[pick as "A" | "B"]}`}. ${words.A}: ${nameOf(answer?.reveal_a)}. ${words.B}: ${nameOf(answer?.reveal_b)}. ${fact ? `${fact.who} ${fact.ratio ? `${ratioText(fact.ratio)} times ` : ""}${fact.words}. ` : ""}${othersText(answer!, pick!)}. ${left}`
     : phase === "sending" ? "Sending your answer" : "";
 
   return (
@@ -342,9 +379,15 @@ function Stage({ state, feed, side, paused, models, now, last, onSeen }: StagePr
         <div>
           <h1 ref={heading} tabIndex={-1}>Which looks more real?</h1>
           <p>
-            {state.renewed ? "The last round was open for too long, so this is a new one. " : ""}
-            {round?.kind === "daily" ? "Today's round. " : ""}
-            {pair ? sceneName(pair.task) : "\u00a0"}
+            {left ? (
+              <strong className="feed-left">{left}</strong>
+            ) : (
+              <>
+                {state.renewed ? "The last round was open for too long, so this is a new one. " : ""}
+                {round?.kind === "daily" ? "Today's round. " : ""}
+                {pair ? sceneName(pair.task) : "\u00a0"}
+              </>
+            )}
           </p>
         </div>
         <button type="button" className="round" onClick={show.toggle} aria-label={playing ? "Pause the films" : "Play the films"}>
@@ -352,10 +395,11 @@ function Stage({ state, feed, side, paused, models, now, last, onSeen }: StagePr
         </button>
       </div>
 
+      <Glow stage={stage} side={side} on={playing && autoplay} />
       <div
-        className={`feed-stage ${side ? "side" : "stacked"} ${turn}`}
-        data-named={named || undefined} data-ready={(!loading && !turn) || undefined}
-        onPointerDown={down} onPointerMove={move} onPointerUp={(e) => up(e, under(e))} onPointerCancel={() => ((finger.current = null), setDrag(0))}
+        ref={stage} className={`feed-stage ${side ? "side" : "stacked"} ${turn}`}
+        data-named={named || undefined} data-pick={named ? pick! : undefined} data-ready={(!loading && !turn) || undefined}
+        onPointerDown={down} onPointerMove={move} onPointerUp={(e) => up(e, under(e))} onPointerCancel={() => ((finger.current = null), setDrag(0), setHeld(false))}
       >
         {(["A", "B"] as const).map((f, i) => (
           <figure
@@ -363,9 +407,11 @@ function Stage({ state, feed, side, paused, models, now, last, onSeen }: StagePr
             style={{ "--lean": Math.max(0, f === "A" ? -lean : lean) } as React.CSSProperties}
           >
             <video ref={show.hold(i)} muted playsInline aria-label={`${words[f]} film. It has no sound.`} />
-            {named && <Name run={i ? answer?.reveal_b : answer?.reveal_a} film={films[f]} chosen={pick === f} />}
+            {named && <Name run={i ? answer?.reveal_b : answer?.reveal_a} film={films[f]} mark={pick === f ? `Your pick · ${othersText(answer!, pick)}` : ""} />}
           </figure>
         ))}
+        {named && pick === "tie" && <p className="feed-tie"><em>About the same · {othersText(answer!, pick)}</em></p>}
+        {first && phase === "watch" && !pick && playing && <p className="feed-hint">{window.matchMedia("(hover: hover)").matches ? "Click" : "Tap"} the one that looks more real</p>}
         {loading && !stuck && (
           <div className="feed-loading" role="status">
             <span className="sr">Loading the films</span>
@@ -401,11 +447,18 @@ function Stage({ state, feed, side, paused, models, now, last, onSeen }: StagePr
             </div>
           </div>
         ) : named && answer ? (
-          <Reveal answer={answer} pick={pick!} films={films} now={now} last={last} models={models}>
-            <button ref={forward} type="button" className="button feed-go" onClick={next}>{coming ? "Next" : "See your card"}</button>
-          </Reveal>
+          <div className="feed-reveal" onPointerDown={down} onPointerUp={(e) => up(e)} onPointerCancel={() => ((finger.current = null), setHeld(false))}>
+            <p className="feed-fact" aria-hidden="true">
+              {fact ? <>{fact.who} {fact.ratio && <><CountUp to={fact.ratio} />× </>}{fact.words}</> : "Saved"}
+            </p>
+            {flows ? (
+              <span className="feed-clock"><i style={{ animationDuration: `${NAMES_MS}ms`, animationPlayState: held || paused || !playing ? "paused" : "running" }} onAnimationEnd={next} /></span>
+            ) : (
+              <button ref={forward} type="button" className="button feed-go" onClick={next}>{coming ? "Next" : "See your card"}</button>
+            )}
+          </div>
         ) : (
-          <div className="feed-choices" role="group" aria-label="Your answer">
+          <div className="feed-choices" role="group" aria-label="Your answer" onPointerDown={(e) => (hand.current = byHand(e))}>
             <Choice o="A" pick={pick} phase={phase} onPick={choose}>
               <svg viewBox="0 0 20 20" width="22" height="22" aria-hidden="true"><path d={side ? "M12.5 4 6.5 10l6 6" : "M4 12.5 10 6.5l6 6"} /></svg>
               {words.A}
@@ -427,7 +480,6 @@ function Choice({ o, pick, phase, onPick, children }: { o: Outcome; pick: Outcom
   return (
     <button
       type="button" className="feed-choice" aria-pressed={pick === o} disabled={phase === "loading" || phase === "sending"} onClick={() => onPick(o)}
-      style={{ "--look": `${LOOK_MS}ms` } as React.CSSProperties}
     >
       {children}
     </button>
@@ -436,13 +488,13 @@ function Choice({ o, pick, phase, onPick, children }: { o: Outcome; pick: Outcom
 
 const nameOf = (run?: RunBundle | null) => (run ? modelName(run.meta) : "Unknown");
 
-function Name({ run, film, chosen }: { run?: RunBundle | null; film: Film | null; chosen: boolean }) {
+function Name({ run, film, mark }: { run?: RunBundle | null; film: Film | null; mark: string }) {
   if (!run) return null;
   const price = apiPrice(film);
   const facts = [timeText(film?.seconds ?? run.meta.wall_s, ""), film && (film.row.is_local ? "runs on one computer" : price ? costText(price) : "price unknown"), film?.scene.mixed_models && "other models helped"];
   return (
     <figcaption className="feed-name">
-      {chosen && <em>Your pick</em>}
+      {mark && <em>{mark}</em>}
       <strong>{modelName(run.meta)}</strong>
       <span>{facts.filter(Boolean).join(" · ")}</span>
     </figcaption>
@@ -452,47 +504,63 @@ function Name({ run, film, chosen }: { run?: RunBundle | null; film: Film | null
 /** What other people chose on this pair, or that there are too few of them. */
 export function othersText(answer: Pick<Answer, "others">, pick: Outcome): string {
   const o = answer.others;
-  if (!o) return "";
-  if (!o.people) return "You are the first to judge this pair.";
+  if (!o?.people) return "first vote on this pair";
   const split = { A: o.a ?? 0, B: o.b ?? 0, tie: o.same ?? 0 };
-  if (split.A + split.B + split.tie === 0) return `You are one of the first: ${o.people} ${o.people === 1 ? "person" : "people"} before you.`;
-  return `${split[pick]} of ${o.people} others said the same.`;
+  return split.A + split.B + split.tie === 0 ? "one of the first votes" : `${split[pick]} of ${o.people} others said so too`;
 }
 
-interface RevealProps {
-  answer: Answer;
-  pick: Outcome;
-  films: { A: Film | null; B: Film | null };
-  now: Profile;
-  last: Profile;
-  models: Models;
-  children: React.ReactNode;
+/** How far the search for the visitor's favourite is. */
+export function leftText(p: Profile): string {
+  return p.favourite ? "Your favourite: found" : `Your favourite: ${p.running.length} left`;
 }
 
-function Reveal({ answer, pick, films, now, last, models, children }: RevealProps) {
-  const [mine, other] = pick === "B" ? [films.B, films.A] : [films.A, films.B];
-  const fact = pick === "tie" ? "About the same to you" : difference(mine, other, true) || "Your answer is saved";
-  const out = last.running.filter((id) => !now.running.includes(id));
-  const back = now.running.filter((id) => !last.running.includes(id));
-  const moved = [out, back].flatMap((ids, i) => (ids.length ? [`${ids.length > 1 ? ids.length : models.name(ids[0])} ${ids.length > 1 ? "are" : "is"} ${i ? "back" : "out"}`] : []));
-  return (
-    <div className="feed-reveal">
-      <div>
-        <p className="feed-fact">{fact}</p>
-        <p>{othersText(answer, pick)}</p>
-        {models.ids.length > 1 && now.games > 0 && (
-          <p className="feed-running">
-            <Eye spokes={models.ids.map((id) => now.running.includes(id))} focus={now.focus} size={26} />
-            <span>
-              <b>{now.running.length} of {models.ids.length}</b> models can still be your first
-              {moved.length > 0 && `. ${moved.join(", ")}`}
-            </span>
-          </p>
-        )}
-      </div>
-      {children}
-    </div>
-  );
+/** The line under the films. After "about the same" it speaks of the cheaper or faster one. */
+export function factOf(pick: Outcome, films: { A: Film | null; B: Film | null }, words: { A: string; B: string }) {
+  if (pick !== "tie") {
+    const d = pick === "A" ? difference(films.A, films.B) : difference(films.B, films.A);
+    return d && { who: "Your pick:", ...d };
+  }
+  const [a, b] = [difference(films.A, films.B), difference(films.B, films.A)];
+  const better = a?.words === "cheaper" || a?.words === "faster" || !a?.ratio ? "A" : "B";
+  const d = better === "A" ? a : b;
+  return d && { who: d.ratio ? `${words[better]} one:` : "Both:", ...d };
+}
+
+/** Counts from 1 up to the number in half a second. */
+function CountUp({ to }: { to: number }) {
+  const [n, setN] = useState(calm() ? to : 1);
+  useEffect(() => {
+    if (calm()) return;
+    let frame = 0;
+    const start = performance.now();
+    const step = (t: number) => {
+      const x = Math.min(1, Math.max(0, (t - start) / 500));
+      setN(x === 1 ? to : 1 + (to - 1) * (1 - (1 - x) ** 3));
+      if (x < 1) frame = requestAnimationFrame(step);
+    };
+    frame = requestAnimationFrame(step);
+    return () => cancelAnimationFrame(frame);
+  }, [to]);
+  return <b>{ratioText(n)}</b>;
+}
+
+/** The light of the films on the wall behind them: a few pixels of each, stretched over the page. */
+function Glow({ stage, side, on }: { stage: RefObject<HTMLDivElement | null>; side: boolean; on: boolean }) {
+  const canvas = useRef<HTMLCanvasElement>(null);
+  useEffect(() => {
+    const c = canvas.current?.getContext("2d");
+    if (!c || !on) return;
+    const draw = () => {
+      c.globalAlpha = 0.25; // soft changes, whatever the films do
+      stage.current?.querySelectorAll("video").forEach((v, i) => {
+        if (v.readyState >= 2) side ? c.drawImage(v, i * 5, 0, 5, 10) : c.drawImage(v, 0, i * 5, 10, 5);
+      });
+    };
+    draw();
+    const timer = window.setInterval(draw, 160);
+    return () => window.clearInterval(timer);
+  }, [on, side]);
+  return <canvas ref={canvas} className="feed-glow" width="10" height="10" aria-hidden="true" />;
 }
 
 interface MenuProps {
@@ -537,7 +605,7 @@ function Menu({ now, models, memory, kept, days, dailyOpen, onPlay, onClose, onF
             <p>{sureText(now, models.name)}</p>
           </>
         )}
-        <p className="menu-key">Each bright line of the eye is a model that can still be your first.</p>
+        <p className="menu-key">Each line of the eye is a model. When your votes rule one out, its line goes dark.</p>
         <div className="buttons">
           {dailyOpen && <button type="button" className="button" onClick={() => onPlay("daily")}>Today&apos;s round</button>}
           <button type="button" className="button quiet" onClick={() => onPlay("free")}>New round</button>
