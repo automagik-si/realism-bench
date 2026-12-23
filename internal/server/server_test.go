@@ -1918,6 +1918,18 @@ func TestSummarizePublicFailureNeverLeaksPathsOrCommands(t *testing.T) {
 			forbidden: []string{"alice", "main.js"},
 		},
 		{
+			name:      "unfinished reload check with a path",
+			ev:        runstore.EvalReport{FailureReason: `reload stability could not be measured: seek(5.00): js exception: Error at /home/alice/main.js:3`},
+			want:      `reload stability could not be measured`,
+			forbidden: []string{"alice", "main.js"},
+		},
+		{
+			name:      "unfinished seed check with a path",
+			ev:        runstore.EvalReport{FailureReason: `effect of the seed could not be measured: seek(5.00): js exception: Error at /home/alice/main.js:3`},
+			want:      `effect of the seed could not be measured`,
+			forbidden: []string{"alice", "main.js"},
+		},
+		{
 			name:      "unfinished check with a path keeps only the check",
 			ev:        runstore.EvalReport{FailureReason: `live playback against seek(t) could not be measured: pause(): js exception: Error at /home/alice/main.js:3`},
 			want:      `live playback against seek(t) could not be measured`,

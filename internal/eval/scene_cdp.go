@@ -381,9 +381,7 @@ func sceneSeek(cdp *cdpClient, t float64, controls map[string]float64, timeout t
 	} else {
 		expr = fmt.Sprintf(`(async () => { const api = window.realismBench || window.lmark; api.setMode('rail'); await api.seek(%f); return true; })()`, t)
 	}
-	t0 := time.Now()
-	err := cdp.changeScene(func() error { return cdp.evalJSONTimeout(expr, nil, timeout) })
-	return time.Since(t0), err
+	return cdp.changeScene(timeout, func(limit time.Duration) error { return cdp.evalJSONTimeout(expr, nil, limit) })
 }
 
 func sceneSetCamera(cdp *cdpClient, pose OffRailPose, timeout time.Duration) error {
@@ -391,7 +389,8 @@ func sceneSetCamera(cdp *cdpClient, pose OffRailPose, timeout time.Duration) err
 		pose.Pos[0], pose.Pos[1], pose.Pos[2],
 		pose.Target[0], pose.Target[1], pose.Target[2],
 		pose.VFovDeg)
-	return cdp.changeScene(func() error { return cdp.evalJSONTimeout(expr, nil, timeout) })
+	_, err := cdp.changeScene(timeout, func(limit time.Duration) error { return cdp.evalJSONTimeout(expr, nil, limit) })
+	return err
 }
 
 func sceneGetCamera(cdp *cdpClient) (cameraPoseJS, error) {
@@ -679,8 +678,7 @@ type probeSummary struct {
 	OffRailErr string
 	// CounterfactualErr is the first Probe E failure. It may hold the text of a page error.
 	CounterfactualErr string
-	// The step that did not finish in Probe F, G or H, see measureTwice. They may hold the text of a page
-	// error.
+	// Why Probe F, G or H could not be measured. They may hold the text of a page error.
 	ReloadErr, SeedErr, ParityErr string
 }
 
@@ -763,8 +761,14 @@ func runSceneProbes(
 	pol Policy,
 	shotDir, offRailDir string,
 	rep *runstore.EvalReport,
-) (probeSummary, error) {
+) (_ probeSummary, err error) {
 	summary := probeSummary{NonBlankOK: true}
+	cdp.allowRedraws(checkRedraws)
+	defer func() {
+		if cdp.outOfRedraws { // whichever check it hit, also one that ignores a missing picture
+			err = fmt.Errorf("the scene %w", errLostFrames)
+		}
+	}()
 	seedURL := joinQuery(baseURL, fmt.Sprintf("?bench=1&seed=%d", evalSeed))
 
 	cdp.eventMu.Lock()
@@ -966,16 +970,13 @@ func runSceneProbes(
 
 	// Probe F: Reload stability (same evalSeed after fresh page reload)
 	reloadOK := false
-	summary.ReloadErr = measureTwice(func() error {
-		img, err := pictureAfterLoad(cdp, seedURL, tMid, pol)
-		if err != nil {
-			return err
-		}
+	if img, err := pictureAfterLoad(cdp, seedURL, tMid, pol); err != nil {
+		summary.ReloadErr = firstLine(err)
+	} else {
 		diff := CompareTiles(imgsA[midIdx], img, pol.TileSizePx)
 		worstTileErr = math.Max(worstTileErr, diff.MaxTileMAE)
 		reloadOK = diff.MaxTileMAE <= pol.DeterminismMaxTileMAE
-		return nil
-	})
+	}
 	rep.ReloadOK = boolPtr(reloadOK)
 	rep.MaxTileError = round3(worstTileErr)
 
@@ -986,43 +987,38 @@ func runSceneProbes(
 		altSeed = evalSeed + 1337
 	}
 	altURL := joinQuery(baseURL, fmt.Sprintf("?bench=1&seed=%d", altSeed))
-	summary.SeedErr = measureTwice(func() error {
-		img, err := pictureAfterLoad(cdp, altURL, tMid, pol)
-		if err != nil {
-			return err
-		}
+	if img, err := pictureAfterLoad(cdp, altURL, tMid, pol); err != nil {
+		summary.SeedErr = firstLine(err)
+	} else {
 		seedOK = CompareTiles(imgsA[midIdx], img, pol.TileSizePx).DiffFrac2 >= pol.SeedDiffMinTileFraction
-		return nil
-	})
+	}
 	rep.SeedSensitiveOK = boolPtr(seedOK)
 
 	// Probe H: Live-vs-Seek Parity
 	parityOK := false
-	summary.ParityErr = measureTwice(func() error {
-		live, seek, err := liveAndSeekPictures(cdp, seedURL, tMid, pol)
-		if err != nil {
-			return err
+	if live, err := playAndPause(cdp, seedURL, tMid, pol); err != nil {
+		summary.ParityErr = firstLine(err)
+	} else {
+		if live.playErr != nil {
+			rep.Warnings = append(rep.Warnings, "live playback: play() failed, so the check may have compared a scene that never played: "+firstLine(live.playErr))
 		}
-		parityOK = CompareTiles(live, seek, pol.TileSizePx).P99TileMAE <= pol.ParityP99TileMAE
-		return nil
-	})
+		if seek, err := pictureAt(cdp, live.timeS, pol); err != nil {
+			summary.ParityErr = firstLine(err)
+		} else {
+			parityOK = CompareTiles(live.picture, seek, pol.TileSizePx).P99TileMAE <= pol.ParityP99TileMAE
+			if !parityOK && live.lostFrame {
+				summary.ParityErr = "Chrome lost a frame of the playback, so its last picture may be an old one"
+			}
+		}
+	}
 	rep.ParityOK = boolPtr(parityOK)
 	return summary, nil
 }
 
-// measureTwice runs check once more if a step of it did not finish, which says nothing about the scene. A
-// check that finished is never repeated, whatever it found. It returns "" or the second error; the caller's
-// result then stays failed, or a scene that hangs could avoid its verdict.
-func measureTwice(check func() error) string {
-	if check() == nil {
-		return ""
-	}
-	err := check()
-	if err == nil {
-		return ""
-	}
-	reason, _, _ := strings.Cut(err.Error(), "\n") // without a JavaScript stack
-	return reason
+// firstLine is err without a JavaScript stack.
+func firstLine(err error) string {
+	line, _, _ := strings.Cut(err.Error(), "\n")
+	return line
 }
 
 func pictureAfterLoad(cdp *cdpClient, pageURL string, t float64, pol Policy) (image.Image, error) {
@@ -1051,38 +1047,42 @@ func captureImage(cdp *cdpClient) (image.Image, error) {
 	return decodePNGImage(raw)
 }
 
-// liveAndSeekPictures plays the scene for a moment, pauses it, and returns the picture at that time and the
-// one after seek to the same time.
-func liveAndSeekPictures(cdp *cdpClient, pageURL string, tMid float64, pol Policy) (live, seek image.Image, err error) {
+type livePlayback struct {
+	picture   image.Image
+	timeS     float64 // where it was paused
+	playErr   error
+	lostFrame bool
+}
+
+// playAndPause plays the scene for a moment, pauses it and takes a picture. It does so once: a scene that
+// could get a second playback by losing a frame could wait for a good one. Drawing the paused moment again
+// would need a seek, and then the picture would no longer be one of live playback.
+func playAndPause(cdp *cdpClient, pageURL string, tMid float64, pol Policy) (live livePlayback, err error) {
 	if _, _, err := navigateAndWaitContract(cdp, pageURL, 15*time.Second); err != nil {
-		return nil, nil, fmt.Errorf("load the page: %w", err)
+		return live, fmt.Errorf("load the page: %w", err)
 	}
 	tStart := math.Max(0, tMid-1.2)
 	if _, err := sceneSeek(cdp, tStart, nil, pol.SeekRandomTimeout); err != nil {
-		return nil, nil, fmt.Errorf("seek(%.2f): %w", tStart, err)
+		return live, fmt.Errorf("seek(%.2f): %w", tStart, err)
 	}
-	var tStar float64
-	err = cdp.changeScene(func() error {
-		_ = cdp.evalJSONTimeout(fmt.Sprintf(`(() => { const a = window.realismBench || window.lmark; a.setMode('rail'); a.play(%f); return true; })()`, tStart), nil, 3*time.Second)
-		time.Sleep(1100 * time.Millisecond)
-		if err := cdp.evalJSONTimeout(`(async () => {
-			const a = window.realismBench || window.lmark;
-			a.pause();
-			await new Promise(r => requestAnimationFrame(() => r()));
-			return a.info().timeS;
-		})()`, &tStar, 3*time.Second); err != nil {
-			return fmt.Errorf("pause(): %w", err)
-		}
-		return nil
-	})
-	if err != nil {
-		return nil, nil, err
+	cdp.redraw = nil
+	lostBefore := cdp.lostFrames.Load()
+	live.playErr = cdp.evalJSONTimeout(fmt.Sprintf(`(() => { const a = window.realismBench || window.lmark; a.setMode('rail'); a.play(%f); return true; })()`, tStart), nil, 3*time.Second)
+	time.Sleep(1100 * time.Millisecond)
+	if err := cdp.evalJSONTimeout(`(async () => {
+		const a = window.realismBench || window.lmark;
+		a.pause();
+		await new Promise(r => requestAnimationFrame(() => r()));
+		return a.info().timeS;
+	})()`, &live.timeS, 3*time.Second); err != nil {
+		return live, fmt.Errorf("pause(): %w", err)
 	}
-	if live, err = captureImage(cdp); err != nil {
-		return nil, nil, fmt.Errorf("capture live playback: %w", err)
+	if live.picture, err = captureImage(cdp); err != nil {
+		return live, fmt.Errorf("capture live playback: %w", err)
 	}
-	seek, err = pictureAt(cdp, tStar, pol)
-	return live, seek, err
+	_ = cdp.evalJSON("true", nil) // as in capturePNG; lostFrame only explains a failure
+	live.lostFrame = cdp.lostFrames.Load() != lostBefore
+	return live, nil
 }
 
 // probeCounterfactual checks that the control changes nothing before its flip time and something visible
@@ -1176,6 +1176,7 @@ func captureSeekSteppedVideo(
 		return nil, 0, false, err
 	}
 
+	cdp.allowRedraws(filmRedraws)
 	totalFrames := int(math.Round(durS * float64(fps)))
 	if totalFrames < 12 {
 		totalFrames = 12
@@ -1196,19 +1197,19 @@ func captureSeekSteppedVideo(
 		if i == 0 {
 			timeout = pol.SeekRandomTimeout
 		}
-		dt, serr := sceneSeek(cdp, t, nil, timeout)
+		_, serr := sceneSeek(cdp, t, nil, timeout)
 		if serr != nil {
 			_ = stdin.Close()
 			_ = ff.Wait()
 			return spikes, percentile(seekMs, 0.95), false, fmt.Errorf("seek step frame %d (t=%.3fs): %w", i, t, serr)
 		}
-		seekMs = append(seekMs, float64(dt.Microseconds())/1000.0)
 		pngBytes, cerr := capturePNG(cdp)
 		if cerr != nil {
 			_ = stdin.Close()
 			_ = ff.Wait()
 			return spikes, percentile(seekMs, 0.95), false, fmt.Errorf("capture frame %d: %w", i, cerr)
 		}
+		seekMs = append(seekMs, float64(cdp.stepTook.Microseconds())/1000.0) // with redraws of lost frames
 		if _, werr := stdin.Write(pngBytes); werr != nil {
 			break
 		}
@@ -1578,6 +1579,7 @@ func runRealtimeFPSPass(ctx context.Context, attempts int, cooldown time.Duratio
 }
 
 func collectSessionTelemetry(cdp *cdpClient, rep *runstore.EvalReport) {
+	rep.LostFrames += cdp.redraws
 	hooks, losses := collectHookHits(cdp)
 	rep.RuntimeHookHits = mergeUnique(rep.RuntimeHookHits, hooks...)
 	cdp.eventMu.Lock()
@@ -1782,9 +1784,13 @@ func Shot(ctx context.Context, workDir string, opts ShotOptions) (ShotResult, er
 			return ShotResult{}, fmt.Errorf("unknown --offrail %q (want left|right|high|reverse)", opts.OffRail)
 		}
 	}
+	sess.cdp.allowRedraws(checkRedraws)
 	pngBytes, err := capturePNG(sess.cdp)
 	if err != nil {
 		return ShotResult{}, err
+	}
+	if opts.OffRail == "" {
+		dt = sess.cdp.stepTook // with redraws of lost frames
 	}
 	cam, _ := sceneGetCamera(sess.cdp)
 	hooks, losses := collectHookHits(sess.cdp)

@@ -1,13 +1,16 @@
 package eval
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"encoding/base64"
-	"errors"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,23 +20,33 @@ import (
 	"github.com/automagik-si/realism-bench/v2/internal/tasks"
 )
 
-// When Chrome reports a lost frame, the change before the picture is made again. The number of repeats has
-// a limit, and nothing is repeated without such a report.
+// A lost frame is drawn again, within the time limit and the budget. Nothing is repeated without the
+// report of Chrome, after a change that failed, or for a change that must not be repeated.
 func TestCapturePNGDrawsALostFrameAgain(t *testing.T) {
+	const budget = 3
 	cases := []struct {
-		name  string
-		lost  int  // so many seeks lose their frame
-		live  bool // the evaluator has not changed the page
-		seeks int
+		name   string
+		lost   int           // so many seeks lose their frame
+		source string        // of the report, "rendering" if empty
+		slow   time.Duration // each seek takes so long
+		limit  time.Duration
+		fails  bool // the seeks fail
+		live   bool // the change must not be repeated
+		seeks  int
+		err    string
 	}{
 		{name: "no lost frame", seeks: 1},
 		{name: "one lost frame", lost: 1, seeks: 2},
-		{name: "every frame lost", lost: 100, seeks: 1 + maxRedraws},
-		{name: "page the evaluator does not drive", lost: 100, live: true, seeks: 1},
+		{name: "whole budget", lost: budget, seeks: 1 + budget},
+		{name: "every frame lost", lost: 100, seeks: 1 + budget, err: errLostFrames.Error()},
+		{name: "same text from another source", lost: 100, source: "javascript", seeks: 1},
+		{name: "no time left", lost: 2, slow: 200 * time.Millisecond, limit: 450 * time.Millisecond, seeks: 3, err: "timeout"},
+		{name: "failed change", lost: 100, fails: true, seeks: 1},
+		{name: "live playback", lost: 100, live: true, seeks: 1},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			seeks := 0
+			var seeks, waits atomic.Int32
 			srv := httptest.NewServer(websocket.Handler(func(ws *websocket.Conn) {
 				for {
 					var call struct {
@@ -49,15 +62,21 @@ func TestCapturePNGDrawsALostFrameAgain(t *testing.T) {
 					result := map[string]any{}
 					switch {
 					case strings.Contains(call.Params.Expression, "api.seek"):
-						seeks++
+						seeks.Add(1)
+						time.Sleep(tc.slow)
+						if tc.fails {
+							result["exceptionDetails"] = map[string]any{"text": "no"}
+						}
+					case call.Params.Expression == "true":
+						waits.Add(1)
 					case call.Method == "Page.captureScreenshot":
-						result["data"] = base64.StdEncoding.EncodeToString([]byte{byte(seeks)})
+						result["data"] = base64.StdEncoding.EncodeToString([]byte{byte(seeks.Load())})
 					}
 					_ = websocket.JSON.Send(ws, map[string]any{"id": call.ID, "result": result})
 					// The report comes after the picture.
-					if call.Method == "Page.captureScreenshot" && seeks <= tc.lost {
+					if call.Method == "Page.captureScreenshot" && int(seeks.Load()) <= tc.lost {
 						_ = websocket.JSON.Send(ws, map[string]any{"method": "Log.entryAdded", "params": map[string]any{
-							"entry": map[string]any{"source": "rendering", "text": "[.WebGL-0x1] " + lostFrameError},
+							"entry": map[string]any{"source": cmp.Or(tc.source, "rendering"), "text": "[.WebGL-0x1] " + lostFrameError},
 						}})
 					}
 				}
@@ -69,58 +88,65 @@ func TestCapturePNGDrawsALostFrameAgain(t *testing.T) {
 			}
 			defer cdp.Close()
 
-			if _, err := sceneSeek(cdp, 1, nil, 10*time.Second); err != nil {
+			cdp.allowRedraws(budget)
+			if _, err := sceneSeek(cdp, 1, nil, cmp.Or(tc.limit, 10*time.Second)); (err != nil) != tc.fails {
 				t.Fatal(err)
 			}
 			if tc.live {
 				cdp.redraw = nil
 			}
 			got, err := capturePNG(cdp)
+			if n := int(seeks.Load()); n != tc.seeks {
+				t.Errorf("%d seeks, want %d", n, tc.seeks)
+			}
+			if tc.err != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.err) {
+					t.Fatalf("got error %v, want %q", err, tc.err)
+				}
+				return
+			}
 			if err != nil {
 				t.Fatal(err)
 			}
 			if len(got) != 1 || int(got[0]) != tc.seeks {
-				t.Fatalf("got the picture after seek %v, want the one after seek %d", got, tc.seeks)
+				t.Errorf("got the picture after seek %v, want the one after seek %d", got, tc.seeks)
+			}
+			if (tc.fails || tc.live) && waits.Load() != 0 {
+				t.Error("waited for reports that cannot matter")
+			}
+			if want := time.Duration(tc.seeks) * tc.slow; cdp.stepTook < want || cdp.redraws != tc.seeks-1 {
+				t.Errorf("step took %v with %d redraws, want at least %v with %d", cdp.stepTook, cdp.redraws, want, tc.seeks-1)
 			}
 		})
 	}
 }
 
-// A check with a step that did not finish runs once more. A finished check stands.
-func TestMeasureTwice(t *testing.T) {
-	slow, broken := errors.New("seek(2.00): timeout"), errors.New("pause(): js exception: Error: no\n    at main.js:3")
+func TestFailureReasonNamesTheStepThatFailed(t *testing.T) {
+	no := boolPtr(false)
 	for _, tc := range []struct {
-		name  string
-		steps []error
-		runs  int
-		want  string
+		rep  runstore.EvalReport
+		p    probeSummary
+		want string
 	}{
-		{"finished", []error{nil, slow}, 1, ""},
-		{"finished the second time", []error{slow, nil}, 2, ""},
-		{"never finished", []error{slow, broken}, 2, "pause(): js exception: Error: no"},
+		{runstore.EvalReport{ReloadOK: no}, probeSummary{}, "reload stability check failed"},
+		{runstore.EvalReport{ReloadOK: no}, probeSummary{ReloadErr: "x"}, "reload stability could not be measured: x"},
+		{runstore.EvalReport{SeedSensitiveOK: no}, probeSummary{}, "scene did not visibly change under alternate seed"},
+		{runstore.EvalReport{SeedSensitiveOK: no}, probeSummary{SeedErr: "x"}, "effect of the seed could not be measured: x"},
+		{runstore.EvalReport{ParityOK: no}, probeSummary{}, "live playback diverged from seek(t)"},
+		{runstore.EvalReport{ParityOK: no}, probeSummary{ParityErr: "x"}, "live playback against seek(t) could not be measured: x"},
 	} {
-		runs := 0
-		got := measureTwice(func() error { runs++; return tc.steps[runs-1] })
-		if got != tc.want || runs != tc.runs {
-			t.Errorf("%s: got %q after %d runs, want %q after %d", tc.name, got, runs, tc.want, tc.runs)
-		}
-	}
-
-	rep := runstore.EvalReport{HTTPStatus: 200, ParityOK: boolPtr(false)}
-	for err, want := range map[string]string{
-		"":                 "live playback diverged from seek(t)",
-		"pause(): timeout": "live playback against seek(t) could not be measured: pause(): timeout",
-	} {
-		if got := firstSceneFailureReason(&rep, tasks.Task{Scene: &tasks.SceneSpec{}}, probeSummary{ParityErr: err}); got != want {
-			t.Errorf("reason %q, want %q", got, want)
+		tc.rep.HTTPStatus = 200
+		if got := firstSceneFailureReason(&tc.rep, tasks.Task{Scene: &tasks.SceneSpec{}}, tc.p); got != tc.want {
+			t.Errorf("reason %q, want %q", got, tc.want)
 		}
 	}
 }
 
-// Two faults that are not the scene's. Every other seek and camera change loses its frame, with the state
-// and the error message of the real fault: the page has moved on, its canvas has not. And each of the
-// checks that load the page again fails at its first seek. The good starter scene must still pass.
-func TestLiveChromeLostFramesDoNotFailAGoodScene(t *testing.T) {
+// lossyScene is the starter scene with more code. That code can stop its picture with window.loseFrame, as
+// a lost frame does, and call lostFrame() for the message that Chrome writes then. load counts the loads of
+// the page in this Chrome.
+func lossyScene(t *testing.T, code string) (tasks.Task, string) {
+	t.Helper()
 	if _, err := findChrome(); err != nil {
 		t.Skip("Chrome not installed:", err)
 	}
@@ -150,37 +176,196 @@ gl.renderbufferStorage(gl.RENDERBUFFER, gl.RGBA8, 1, 1);
 gl.bindFramebuffer(gl.FRAMEBUFFER, target);
 gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, buffer);
 gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-for (const name of ['seek', 'setCamera']) {
-  const original = window.realismBench[name];
-  let lose = false;
-  window.realismBench[name] = (...args) => {
-    lose = !lose;
-    window.loseFrame = lose;
-    const done = original(...args);
-    window.loseFrame = false;
-    if (lose) {
-      gl.bindFramebuffer(gl.FRAMEBUFFER, target);
-      gl.blitFramebuffer(0, 0, 1, 1, 0, 0, 1, 1, gl.COLOR_BUFFER_BIT, gl.NEAREST);
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-      gl.finish(); // the real error is part of a frame that Chrome shows, so it is reported by then
-    }
-    return done;
-  };
+function lostFrame() {
+  gl.bindFramebuffer(gl.FRAMEBUFFER, target);
+  gl.blitFramebuffer(0, 0, 1, 1, 0, 0, 1, 1, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.finish(); // the real error is part of a frame that Chrome shows, so it is reported by then
 }
-const loads = Number(sessionStorage.getItem('loads')) + 1;
-sessionStorage.setItem('loads', loads);
-if (loads % 2 === 0) window.realismBench.seek = async () => { throw new Error('seek failed'); };
-`
+const load = Number(sessionStorage.getItem('loads')) + 1;
+sessionStorage.setItem('loads', load);
+const api = window.realismBench;
+const { seek, setCamera, play, pause } = api;
+` + code
 	if err := os.WriteFile(path, []byte(lossy), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	return task, workDir
+}
+
+// losesFrames loses the frames of the calls in the set, such as 1:seek:0 for the first seek after the first
+// load. The canvas stays old until the next call.
+func losesFrames(calls string) string {
+	return `
+const calls = { seek: 0, setCamera: 0 };
+for (const name of ['seek', 'setCamera']) {
+  const original = api[name];
+  api[name] = (...args) => {
+    window.loseFrame = ` + calls + `.includes(load + ':' + name + ':' + calls[name]++);
+    const done = original(...args);
+    if (window.loseFrame) lostFrame();
+    return done;
+  };
+}
+`
+}
+
+// What a scene does to its frames, its playback and its steps must not get it a verdict that it would not
+// get without that.
+func TestLiveChromeLostFramesAndFailedSteps(t *testing.T) {
+	cases := []struct {
+		name    string
+		code    string
+		limit   time.Duration // SeekRandomTimeout
+		pass    bool
+		reason  string
+		redraws int
+		warning string
+	}{
+		{name: "good scene loses two frames", code: losesFrames(`['1:seek:0', '1:setCamera:1']`), pass: true, redraws: 2},
+		{name: "every frame lost", code: `
+api.seek = (...args) => { const done = seek(...args); lostFrame(); return done; };
+`, reason: "the scene could not be measured: Chrome lost too many frames", redraws: checkRedraws},
+		// The playback is wrong eleven times. A replay or a second measurement would reach the twelfth.
+		{name: "bad playback with lost frames and an exception", code: `
+const cover = document.createElement('div');
+cover.style.cssText = 'position:fixed;inset:0;background:#fff;z-index:9999;display:none';
+document.body.append(cover);
+const tries = () => Number(sessionStorage.getItem('tries'));
+let played = false;
+api.play = (t) => {
+  sessionStorage.setItem('tries', tries() + 1);
+  played = true;
+  cover.style.display = tries() < 12 ? 'block' : 'none';
+  return play(t);
+};
+api.pause = () => { pause(); if (tries() % 6 !== 0) lostFrame(); };
+api.seek = async (...args) => {
+  cover.style.display = 'none';
+  if (played && tries() === 6) throw new Error('retry please');
+  return seek(...args);
+};
+`, reason: "live playback against seek(t) could not be measured: Chrome lost a frame"},
+		{name: "one step in three slices", limit: 450 * time.Millisecond, code: `
+let slices = load === 1 ? 3 : 0;
+api.seek = async (...args) => {
+  if (slices > 0) {
+    slices--;
+    for (const end = performance.now() + 200; performance.now() < end;);
+    if (slices > 0) { lostFrame(); return; }
+  }
+  return seek(...args);
+};
+`, reason: "timeout"},
+		{name: "exception after the second load", code: `
+if (load === 2) api.seek = async () => { throw new Error('seek failed'); };
+`, reason: "reload stability could not be measured: seek(5.00): js exception: Error: seek failed"},
+		{name: "play fails", code: `
+api.play = () => { throw new Error('no playback'); };
+`, pass: true, warning: "live playback: play() failed"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			task, workDir := lossyScene(t, tc.code)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+			defer cancel()
+			pol := DefaultPolicy()
+			pol.SeekRandomTimeout = cmp.Or(tc.limit, pol.SeekRandomTimeout)
+			rep, err := Check(ctx, workDir, CheckOptions{TaskID: task.ID, Width: 640, Height: 360, Policy: &pol})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rep.Passed != tc.pass || !strings.Contains(rep.FailureReason, tc.reason) || (tc.pass && rep.FailureReason != "") {
+				t.Errorf("passed=%v reason=%q, want %v %q", rep.Passed, rep.FailureReason, tc.pass, tc.reason)
+			}
+			if rep.LostFrames < tc.redraws { // Chrome can lose more on its own
+				t.Errorf("%d redraws, want at least %d", rep.LostFrames, tc.redraws)
+			}
+			if got := strings.Join(rep.Warnings, "\n"); !strings.Contains(got, tc.warning) || (tc.warning == "") != (got == "") {
+				t.Errorf("warnings %q, want %q", got, tc.warning)
+			}
+		})
+	}
+}
+
+// The film and a shot show no lost frame either.
+func TestLiveChromeLostFramesInFilmAndShot(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not installed:", err)
+	}
+	_, workDir := lossyScene(t, losesFrames(`['1:seek:0', '1:setCamera:0', '1:seek:5', '1:seek:9']`))
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
-	rep, err := Check(ctx, workDir, CheckOptions{TaskID: task.ID, Width: 640, Height: 360})
+	const width, height, at = 640, 360, 2.0
+	shot, err := Shot(ctx, workDir, ShotOptions{TimeS: at, Seed: 42, OffRail: "left", Width: width, Height: height})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !rep.Passed {
-		t.Fatalf("a good scene failed for faults that are not its own: %s", rep.FailureReason)
+
+	cfg, _, _, err := loadSceneConfigBounded(workDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, url, _, err := startSubmissionServer(ctx, workDir, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stopProcessGroup(srv)
+	sess, err := launchSceneChrome(ctx, width, height, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+
+	pol := DefaultPolicy()
+	pol.SeekStepTimeout = 10 * time.Second
+	var films [2][]byte // only the first load loses frames
+	for i := range films {
+		path := filepath.Join(t.TempDir(), "film.mp4")
+		before := sess.cdp.redraws
+		_, p95, ok, err := captureSeekSteppedVideo(ctx, sess.cdp, url, 42, 12, 1, pol, path, func(string) {})
+		if err != nil || !ok || p95 <= 0 {
+			t.Fatalf("film %d: ok=%v p95=%v err=%v", i, ok, p95, err)
+		}
+		if n := sess.cdp.redraws - before; i == 0 && n < 3 {
+			t.Fatalf("%d redraws in the film, want at least 3", n)
+		}
+		if films[i], err = os.ReadFile(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !bytes.Equal(films[0], films[1]) {
+		t.Error("the film with lost frames is not the film without them")
+	}
+
+	rail, err := os.ReadFile(filepath.Join(workDir, "rail.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := ParseRail(rail)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sceneSeek(sess.cdp, at, nil, 10*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	cam := SampleRail(parsed, at)
+	if err := sceneSetCamera(sess.cdp, ComputeOffRailPoses(cam.Pos, cam.Target, cam.VFovDeg)[0], 10*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	want, err := captureImage(sess.cdp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(shot.ImagePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := decodePNGImage(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if diff := CompareTiles(want, got, pol.TileSizePx); diff.MaxTileMAE > pol.DeterminismMaxTileMAE {
+		t.Errorf("the shot shows a lost frame: max tile MAE %.2f", diff.MaxTileMAE)
 	}
 }
