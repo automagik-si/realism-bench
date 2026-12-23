@@ -1,7 +1,7 @@
 // The models on the site as a visitor chooses between them: every version of a model counts as it.
 import type { Vote } from "./memory.ts";
 import { modelName } from "./plain.ts";
-import { baseModels, plainName, type Game } from "./taste.ts";
+import { baseModels, chancesToBeFirst, plainName, profile, type Game, type Profile } from "./taste.ts";
 import type { LeaderboardResponse, LeaderboardRow, SceneScore } from "./types.ts";
 import { friendlyModelName } from "./types.ts";
 import { amount, mark, sceneCost, sceneJudge, type Cost } from "./values.ts";
@@ -69,6 +69,35 @@ export function gamesOf(votes: Vote[], models: Models): Game[] {
     const [a, b] = [models.baseOf(v.ma), models.baseOf(v.mb)];
     return a === b ? [] : [{ a, b, won: v.o === "A" ? 1 : v.o === "B" ? 0 : 0.5 } as Game];
   });
+}
+
+/** What the votes say about the visitor's taste in all these models. */
+export const tasteOf = (votes: Vote[], models: Models): Profile => profile(models.ids, gamesOf(votes, models), models.judges);
+
+export interface Choice {
+  id: string;
+  /** The setup of this model that the site scored best among those that fit. */
+  row: LeaderboardRow;
+  /** How likely it is the visitor's first among those that fit. */
+  first: number;
+  /** The visitor's votes on this model. */
+  met: number;
+}
+
+/** The models with a setup that fits, in the order of the profile. The card and /your-model both use it. */
+export function choices(p: Profile, models: Models, fits: (row: LeaderboardRow) => boolean): Choice[] {
+  const list = p.places.flatMap(({ model, met }) => {
+    const row = models.rows(model).find(fits);
+    return row ? [{ id: model, row, met }] : [];
+  });
+  const firsts = chancesToBeFirst(p.taste, list.map((c) => p.taste.models.indexOf(c.id)));
+  return list.map((c, i) => ({ ...c, first: firsts[i] }));
+}
+
+/** "A", "A and B", "A, B and C", "A, B and 4 more". */
+export function named(names: string[]): string {
+  const some = names.length > 3 ? [...names.slice(0, 2), `${names.length - 2} more`] : names;
+  return some.length < 2 ? some.join("") : `${some.slice(0, -1).join(", ")} and ${some.at(-1)}`;
 }
 
 /** How often the AI judges put the same film first, among the pairs where both have an opinion. */

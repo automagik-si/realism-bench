@@ -54,6 +54,8 @@ export interface FeedOptions {
   show: (s: FeedState) => void;
   /** Called once for every vote that the server has stored. */
   saved: (pair: FeedPair, pick: Outcome, answer: Answer, round: Round) => void;
+  /** Called when a round has no pairs for this visitor. */
+  empty?: (round: Round) => void;
   /** Called once when the last pair is behind us, unless no pair got a vote. */
   finished: (round: Round) => void;
   wait?: (ms: number) => Promise<void>;
@@ -61,11 +63,12 @@ export interface FeedOptions {
 
 const START: FeedState = { phase: "loading", round: null, at: 0, pair: null, pick: null, answer: null, problem: null, marks: [], note: "" };
 
-export function startFeed({ voter, layout, show, saved, finished, wait = (ms) => new Promise((r) => setTimeout(r, ms)) }: FeedOptions) {
+export function startFeed({ voter, layout, show, saved, empty, finished, wait = (ms) => new Promise((r) => setTimeout(r, ms)) }: FeedOptions) {
   let state = START;
   let turn = 0; // answers that belong to an earlier pair or round are ignored
   let looked = 0;
   let key = "";
+  let owner = "";
   let wish: { kind: Kind; task: string } = { kind: "free", task: "" };
   const set = (change: Partial<FeedState>) => show((state = { ...state, ...change }));
 
@@ -73,12 +76,16 @@ export function startFeed({ voter, layout, show, saved, finished, wait = (ms) =>
     const note = renewed ? "renewed" : "";
     const mine = ++turn;
     wish = { kind, task };
+    owner = voter();
     set({ ...START, note });
-    const query = new URLSearchParams({ kind, voter: voter(), ...(task && { task }) });
+    const query = new URLSearchParams({ kind, voter: owner, ...(task && { task }) });
     ask<Round>(`/api/v1/arena/round?${query}`).then(
       (round) => {
         if (mine !== turn) return;
-        if (!round.pairs.length) return set({ phase: "empty", round });
+        if (!round.pairs.length) {
+          empty?.(round);
+          return void (mine === turn && set({ phase: "empty", round }));
+        }
         open(round, 0, round.pairs.map(() => ""), note);
       },
       () => mine === turn && set({ phase: "offline" }),
@@ -150,7 +157,8 @@ export function startFeed({ voter, layout, show, saved, finished, wait = (ms) =>
     if (at + 1 < round.pairs.length) return open(round, at + 1, now, note);
     turn++;
     set({ phase: "end", pair: null, marks: now, note });
-    if (now.includes("voted")) finished(round);
+    // Whoever has forgotten everything in the meantime has not played this round.
+    if (now.includes("voted") && owner === voter()) finished(round);
   }
 
   return {

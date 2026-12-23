@@ -6,13 +6,15 @@ import { Eye } from "../components/Eye";
 import { MoreRounds, RoundCard, sureText } from "../components/RoundCard";
 import { startFeed, type Answer, type Feed, type FeedState } from "../feed.ts";
 import { dropFilm, loadFilm, preloadFilms } from "../filmLoads.ts";
-import { dayOf, forget, isKept, keep, onOtherTab, remember, streak, withRound, withVote, type Kind, type Memory, type Outcome } from "../memory.ts";
-import { apiPrice, difference, gamesOf, modelsOf, ratioText, type Film, type Models } from "../models.ts";
-import { Link } from "../nav";
+import { dayOf, forget, isKept, remember, streak, update, withRound, withVote, type Kind, type Memory, type Outcome } from "../memory.ts";
+import { apiPrice, difference, modelsOf, ratioText, tasteOf, type Film, type Models } from "../models.ts";
+import { Link, useOver } from "../nav";
 import { modelName } from "../plain.ts";
+import { useWrongChipRuns } from "../power.ts";
 import { sceneName } from "../scenes.ts";
-import { profile, type Profile } from "../taste.ts";
+import { leaders, type Profile } from "../taste.ts";
 import type { LeaderboardResponse, RunBundle } from "../types";
+import { useMemory, useVoterID } from "../useMemory.ts";
 import { useTogether } from "../useTogether.ts";
 import { costText, timeText } from "../values.ts";
 import { getVoterID } from "../voter";
@@ -67,68 +69,78 @@ export function Vote() {
   const side = useMedia(SIDE);
   const layout = useRef(side);
   layout.current = side;
-  const [memory, setMemory] = useState<Memory>(remember);
-  const [kept, setKept] = useState(isKept); // after remember, which finds out
+  const memory = useMemory();
+  const kept = isKept(); // after useMemory, which finds out
   const [board, setBoard] = useState<LeaderboardResponse | null>(null);
   const [wantBoard, setWantBoard] = useState(false);
-  const [menu, setMenu] = useState(false);
+  const menu = useOver("menu");
   const [state, setState] = useState<FeedState | null>(null);
   // What the round started with, and where its votes begin.
   const [start, setStart] = useState({ votes: memory.votes, kind: "free" as Kind });
-  const latest = useRef(memory);
+  // Nobody has asked for this daily round. If nothing of it is left, another round is as good.
+  const unasked = useRef(false);
 
-  const change = useCallback((m: Memory) => {
-    latest.current = m;
-    setMemory(m);
-    keep(m);
-    setKept(isKept());
+  const feed = useMemo<Feed>(() => {
+    const f: Feed = startFeed({
+      voter: getVoterID,
+      layout: () => (layout.current ? "side" : "stacked"),
+      show: setState,
+      saved(pair, pick, answer, round) {
+        const [a, b] = [answer.reveal_a?.meta, answer.reveal_b?.meta];
+        if (!a || !b) return;
+        update((m) => withVote(m, { t: Math.round(Date.now() / 1000), kind: round.kind, scene: pair.task, a: a.id, b: b.id, ma: a.model, mb: b.model, o: pick }));
+      },
+      empty(round) {
+        if (round.kind !== "daily") return;
+        // All of its pairs were judged in other rounds, so today's round is behind this visitor.
+        if (round.done && round.day) update((m) => ({ ...m, daily: round.day! }));
+        if (!unasked.current) return;
+        setStart({ votes: remember().votes, kind: "free" });
+        f.begin("free");
+      },
+      finished: (round) => update((m) => withRound(m, dayOf(new Date()), round.kind === "daily" ? round.day : "")),
+    });
+    return f;
   }, []);
 
-  const feed = useMemo<Feed>(
-    () =>
-      startFeed({
-        voter: getVoterID,
-        layout: () => (layout.current ? "side" : "stacked"),
-        show: setState,
-        saved(pair, pick, answer, round) {
-          const [a, b] = [answer.reveal_a?.meta, answer.reveal_b?.meta];
-          if (!a || !b) return;
-          change(withVote(latest.current, { t: Math.round(Date.now() / 1000), kind: round.kind, scene: pair.task, a: a.id, b: b.id, ma: a.model, mb: b.model, o: pick }));
-        },
-        finished: (round) => change(withRound(latest.current, dayOf(new Date()), round.kind === "daily" ? round.day : "")),
-      }),
-    [change],
-  );
-
-  const play = useCallback(
+  const begin = useCallback(
     (kind: Kind, task = "") => {
-      setMenu(false);
-      setStart({ votes: latest.current.votes, kind });
+      unasked.current = false;
+      setStart({ votes: remember().votes, kind });
       feed.begin(kind, task);
     },
     [feed],
   );
+  const play = useCallback(
+    (kind: Kind, task = "") => {
+      menu.close();
+      begin(kind, task);
+    },
+    [begin, menu.close],
+  );
   useEffect(() => {
     // Somebody who has finished a round before starts with the round of the day.
-    play(latest.current.rounds > 0 && latest.current.daily !== new Date().toISOString().slice(0, 10) ? "daily" : "free");
+    const { rounds, daily } = remember();
+    begin(rounds > 0 && daily !== new Date().toISOString().slice(0, 10) ? "daily" : "free");
+    unasked.current = true;
     return feed.stop;
-  }, [feed, play]);
+  }, [feed, begin]);
 
-  useEffect(
-    () =>
-      onOtherTab((m, forgotten) => {
-        latest.current = m;
-        setMemory(m);
-        // This round belongs to an ID that is gone.
-        if (forgotten) play("free");
-      }),
-    [play],
-  );
+  // A new ID means that somebody has pressed "Forget everything", here or in another tab. The round
+  // belongs to the ID that is gone.
+  const voter = useVoterID();
+  const playing = useRef(voter);
+  useEffect(() => {
+    if (playing.current === voter) return;
+    playing.current = voter;
+    play("free");
+  }, [voter, play]);
 
+  const wrong = useWrongChipRuns(board);
   const models = useMemo(() => modelsOf(board, memory.votes), [board, memory.votes]);
-  const now = useMemo(() => profile(models.ids, gamesOf(memory.votes, models)), [models, memory.votes]);
-  const before = useMemo(() => profile(models.ids, gamesOf(start.votes, models)), [models, start.votes]);
-  const last = useMemo(() => profile(models.ids, gamesOf(memory.votes.slice(0, -1), models)), [models, memory.votes]);
+  const now = useMemo(() => tasteOf(memory.votes, models), [models, memory.votes]);
+  const before = useMemo(() => tasteOf(start.votes, models), [models, start.votes]);
+  const last = useMemo(() => tasteOf(memory.votes.slice(0, -1), models), [models, memory.votes]);
   const days = streak(memory.days, dayOf(new Date()));
   const friend = useMemo(() => readCard(window.location.hash, models.ids), [models]);
 
@@ -142,7 +154,7 @@ export function Vote() {
     body = (
       <div className="feed-scroll">
         <RoundCard
-          profile={now} before={before} models={models} memory={memory} kind={start.kind} votes={memory.votes.slice(start.votes.length)}
+          profile={now} before={before} models={models} wrong={wrong} memory={memory} kind={start.kind} votes={memory.votes.slice(start.votes.length)}
           streak={days} dailyOpen={dailyOpen} kept={kept} onPlay={play}
         />
         {friend.length > 0 && (
@@ -164,7 +176,7 @@ export function Vote() {
       </div>
     );
   } else {
-    body = <Stage state={state} feed={feed} side={side} paused={menu} models={models} now={now} last={last} first={!memory.votes.length} onSeen={() => setWantBoard(true)} />;
+    body = <Stage state={state} feed={feed} side={side} paused={menu.on} models={models} now={now} last={last} first={!memory.votes.length} onSeen={() => setWantBoard(true)} />;
   }
 
   return (
@@ -174,20 +186,15 @@ export function Vote() {
           <svg viewBox="0 0 20 20" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"><path d="M5 5l10 10M15 5L5 15" /></svg>
         </Link>
         <Steps state={state} total={total} />
-        <button type="button" className="feed-eye" onClick={() => setMenu(true)} aria-label={`Your eye: ${now.games} votes. Open`}>
+        <button type="button" className="feed-eye" onClick={menu.open} aria-label={`Your eye: ${now.games} ${now.games === 1 ? "vote" : "votes"}. Open`}>
           <Eye spokes={models.ids.map((id) => now.running.includes(id))} focus={now.focus} size={34} />
         </button>
       </header>
       {body}
-      {menu && (
+      {menu.on && (
         <Menu
-          now={now} models={models} memory={memory} kept={kept} days={days} dailyOpen={dailyOpen} onPlay={play} onClose={() => setMenu(false)}
-          onForget={() => {
-            const empty = forget();
-            latest.current = empty;
-            setMemory(empty);
-            play("free");
-          }}
+          now={now} models={models} memory={memory} kept={kept} days={days} dailyOpen={dailyOpen} onPlay={play} onClose={menu.close}
+          onForget={forget}
         />
       )}
       {wantBoard && <LoadBoard give={setBoard} />}
@@ -453,7 +460,7 @@ function Stage({ state, feed, side, paused, models, now, last, first, onSeen }: 
         </button>
       </div>
 
-      <Glow stage={stage} side={side} on={playing && autoplay} />
+      <Glow stage={stage} side={side} on={playing && autoplay && !still} />
       <div
         ref={stage} className={`feed-stage ${side ? "side" : "stacked"} ${turn}`}
         data-named={named || undefined} data-pick={named ? pick! : undefined} data-ready={(!loading && !turn) || undefined}
@@ -636,6 +643,7 @@ interface MenuProps {
 function Menu({ now, models, memory, kept, days, dailyOpen, onPlay, onClose, onForget }: MenuProps) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [sure, setSure] = useState(false);
+  const top = leaders(now).slice(0, 5);
   useEffect(() => dialog.current?.showModal(), []);
   return (
     <dialog ref={dialog} className="room feed-menu" aria-labelledby="menu-title" onClose={onClose} onClick={(e) => e.target === dialog.current && dialog.current.close()}>
@@ -650,10 +658,10 @@ function Menu({ now, models, memory, kept, days, dailyOpen, onPlay, onClose, onF
             <svg viewBox="0 0 20 20" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"><path d="M5 5l10 10M15 5L5 15" /></svg>
           </button>
         </div>
-        {now.places.length > 0 && (
+        {top.length > 0 && (
           <>
             <ol className="card-top">
-              {now.places.slice(0, 5).map((p) => (
+              {top.map((p) => (
                 <li key={p.model} data-out={!now.running.includes(p.model) || undefined}>
                   <b>{models.name(p.model)}</b>
                   <span>{p.met} {p.met === 1 ? "vote" : "votes"}</span>

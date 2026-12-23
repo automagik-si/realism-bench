@@ -1,12 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import { bestStill, cardLink, drawCard } from "../card.ts";
 import { OPENS, type Kind, type Memory } from "../memory.ts";
-import type { Models } from "../models.ts";
-import { sameAsJudges } from "../models.ts";
+import { choices, named, sameAsJudges, type Models } from "../models.ts";
 import { Link } from "../nav";
 import { LOW_PRICE_USD, underLowPrice } from "../picks.ts";
 import { SCENES } from "../scenes.ts";
-import { againstJudges, ENOUGH, type Profile } from "../taste.ts";
+import { againstJudges, ENOUGH, leaders, type Profile } from "../taste.ts";
 import type { LeaderboardRow } from "../types";
 import { Eye } from "./Eye";
 
@@ -14,26 +13,30 @@ import { Eye } from "./Eye";
 export function sureText(p: Profile, name: (id: string) => string): string {
   if (p.favourite) return "Your votes are clear enough to call this your favourite.";
   if (p.games < ENOUGH) return `After ${p.games} ${p.games === 1 ? "vote" : "votes"} this can still turn around.`;
+  const missing = p.places.filter((m) => !m.met).map((m) => name(m.model));
+  if (missing.length) return `It is too early to call it your favourite. You have not seen ${named(missing)} yet.`;
   const rival = p.running.find((m) => m !== p.places[0].model);
   return `It is too early to call it your favourite.${rival ? ` ${name(rival)} could still be it.` : ""}`;
 }
 
-/** The visitor's highest model that has a setup of a kind, with that setup. */
-export function firstWith(p: Profile, models: Models, ok: (row: LeaderboardRow) => boolean): { id: string; row: LeaderboardRow; place: number } | null {
-  for (const [i, { model }] of p.places.entries()) {
-    const row = models.rows(model).find(ok);
-    if (row) return { id: model, row, place: i + 1 };
-  }
-  return null;
+/** The best model of a kind for this visitor: the first one that /your-model shows for the same need. */
+export function bestOf(p: Profile, models: Models, fits: (row: LeaderboardRow) => boolean): { id: string; note: string } | null {
+  const list = choices(p, models, fits);
+  if (!list.length) return null;
+  const [{ id, met }] = list;
+  const judged = p.places.filter((m) => m.met);
+  if (met) return { id, note: `Number ${judged.findIndex((m) => m.model === id) + 1} of the ${judged.length} ${judged.length === 1 ? "model" : "models"} you have judged.` };
+  if (list.some((c) => c.met)) return { id, note: "You have not seen it yet. The ones you have seen did not win you over." };
+  return { id, note: `You have not seen any of these yet.${models.judges[id] === undefined ? "" : " The AI judges put it first."}` };
 }
-
-const none: ReadonlySet<string> = new Set();
 
 interface Props {
   profile: Profile;
   /** The profile before this round. */
   before: Profile;
   models: Models;
+  /** Runs whose power was read from the wrong chip. */
+  wrong: ReadonlySet<string>;
   memory: Memory;
   /** The kind of the round that has just ended. */
   kind: Kind;
@@ -45,20 +48,18 @@ interface Props {
   onPlay: (kind: Kind, task?: string) => void;
 }
 
-export function RoundCard({ profile, before, models, memory, kind, votes, streak, dailyOpen, kept, onPlay }: Props) {
+export function RoundCard({ profile, before, models, wrong, memory, kind, votes, streak, dailyOpen, kept, onPlay }: Props) {
   const [shared, setShared] = useState("");
-  const { places, running, favourite } = profile;
-  const top = places.slice(0, 3);
+  const { running, favourite } = profile;
+  const top = leaders(profile).slice(0, 3);
   const spokes = models.ids.map((id) => running.includes(id));
   const judges = sameAsJudges(votes, models);
   const against = againstJudges(profile.taste, models.judges);
-  const money = firstWith(profile, models, (r) => underLowPrice(r, none));
-  const local = firstWith(profile, models, (r) => Boolean(r.is_local));
+  const money = bestOf(profile, models, (r) => underLowPrice(r, wrong));
+  const local = bestOf(profile, models, (r) => Boolean(r.is_local));
   const opened = OPENS.find((o) => o.after === memory.rounds);
   const same = votes.filter((v) => v.o === "tie").length;
   const title = favourite ? "Your favourite" : "Leading for you so far";
-
-  const seen = (place: number) => `Number ${place} of the ${places.length} ${places.length === 1 ? "model" : "models"} you have judged.`;
 
   const heading = useRef<HTMLHeadingElement>(null);
   useEffect(() => heading.current?.focus({ preventScroll: true }), []);
@@ -140,8 +141,8 @@ export function RoundCard({ profile, before, models, memory, kind, votes, streak
             ))}
           </ol>
           <dl className="card-facts">
-            {money && <Fact term={`Best under $${LOW_PRICE_USD} a scene by API`} value={models.name(money.id)} note={seen(money.place)} />}
-            {local && <Fact term="Best on your own computer" value={models.name(local.id)} note={seen(local.place)} />}
+            {money && <Fact term={`Best under $${LOW_PRICE_USD} a scene by API`} value={models.name(money.id)} note={money.note} />}
+            {local && <Fact term="Best on your own computer" value={models.name(local.id)} note={local.note} />}
             {judges.of > 0 && <Fact term="You and the AI judges" value={`Same choice in ${judges.same} of ${judges.of} this round`} note={against ? `Over all your votes you like ${models.name(against.liked)} better than ${models.name(against.judged)}. They say the opposite.` : "Neither of you is wrong. It is about taste."} />}
           </dl>
         </>

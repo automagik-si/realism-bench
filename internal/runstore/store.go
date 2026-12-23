@@ -1954,18 +1954,24 @@ func appendJSONL(p string, v any) error {
 	}
 	b = append(b, '\n')
 	// A last line that was cut off, by a crash or a full disk, must not take the new one with it.
-	st, err := f.Stat()
-	if err != nil {
-		return err
-	}
-	if st.Size() > 0 {
-		last := make([]byte, 1)
-		if _, err := f.ReadAt(last, st.Size()-1); err != nil {
+	last := make([]byte, 1)
+	for {
+		st, err := f.Stat()
+		if err != nil {
+			return err
+		}
+		if st.Size() == 0 {
+			break
+		}
+		if _, err := f.ReadAt(last, st.Size()-1); errors.Is(err, io.EOF) {
+			continue // another program has just made the file shorter
+		} else if err != nil {
 			return err
 		}
 		if last[0] != '\n' {
 			b = append([]byte{'\n'}, b...)
 		}
+		break
 	}
 	_, err = f.Write(b)
 	return err

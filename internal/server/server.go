@@ -5682,9 +5682,6 @@ func (s *Server) handleArenaVote(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	d, err := s.feedData()
-	if err == nil {
-		err = s.votes.update()
-	}
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "could not check earlier votes")
 		return
@@ -5747,10 +5744,14 @@ func (s *Server) handleArenaVote(w http.ResponseWriter, r *http.Request) {
 
 // recordVote stores a vote unless its pair was judged before, or its verified voter knows the
 // matchup. The same vote sent again carries the same key: it is not stored again, and the stored
-// one is returned. The lock covers only what decides that, in memory, and the new line.
+// one is returned. The lock covers only what decides that and the new line. The votes are read inside
+// it, so a vote that somebody else has stored a moment ago counts, too.
 func (s *Server) recordVote(p *blindPair, d *feedData, vote runstore.VoteRecord) (stored runstore.VoteRecord, refused string, err error) {
 	s.arenaVoteMu.Lock()
 	defer s.arenaVoteMu.Unlock()
+	if err := s.votes.update(); err != nil {
+		return vote, "", err
+	}
 	if p.Nonce != nil {
 		// The stored votes decide, so nothing can forget that a pair was judged.
 		if old, ok := s.votes.answer(*p.Nonce); ok {
@@ -5765,13 +5766,13 @@ func (s *Server) recordVote(p *blindPair, d *feedData, vote runstore.VoteRecord)
 	if runstore.IsVerifiedVoterTier(vote.VoterTier) && d.duplicate(s.votes.of(ballotOwner(true, vote.Voter)), p) {
 		return vote, "you already voted on this matchup", nil
 	}
-	if err := s.opts.Store.AppendVote(vote); err != nil {
+	if err := s.votes.append(vote); err != nil {
 		return vote, "", err
 	}
 	s.mu.Lock()
 	p.Voted = true
 	s.mu.Unlock()
-	return vote, "", s.votes.update()
+	return vote, "", nil
 }
 
 // submitMemory is how much of a submission is held in memory. Files beyond it go to the

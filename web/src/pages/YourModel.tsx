@@ -2,15 +2,15 @@ import "../styles/feed.css";
 import { useMemo, useState } from "react";
 import { NO_FILTERS, useBoard } from "../board.ts";
 import { Eye } from "../components/Eye";
-import { remember } from "../memory.ts";
-import { gamesOf, modelsOf, type Models } from "../models.ts";
+import { choices, gamesOf, modelsOf, named, tasteOf, type Choice } from "../models.ts";
 import { Link, runLink, setQuery } from "../nav";
 import { LOW_PRICE_USD, underLowPrice } from "../picks.ts";
 import { effortText, modelName } from "../plain.ts";
 import { useWrongChipRuns } from "../power.ts";
 import { sceneName } from "../scenes.ts";
-import { chancesToBeFirst, ENOUGH, judgesStart, needed, profile, type Game, type Profile } from "../taste.ts";
+import { ENOUGH, needed, type Game } from "../taste.ts";
 import type { LeaderboardRow } from "../types";
+import { useMemory } from "../useMemory.ts";
 import { costText, rowCost, rowTime, timeText } from "../values.ts";
 
 const ALL = { ...NO_FILTERS, allSetups: true, unfinished: true };
@@ -35,43 +35,10 @@ export function fits(row: LeaderboardRow, w: Wishes, wrong: ReadonlySet<string>)
   return w.need === "price" ? underLowPrice(row, wrong) : w.need === "local" ? Boolean(row.is_local) : true;
 }
 
-export interface Choice {
-  id: string;
-  /** The setup of this model that the site scored best among those that fit. */
-  row: LeaderboardRow;
-  first: number;
-  /** The visitor's votes on this model. */
-  met: number;
-}
-
-/** The profile behind the page: the AI judges until the first vote, then the visitor's own votes, as on the card. */
-export function yours(models: Models, games: Game[]): Profile {
-  return profile(models.ids, games, games.length ? {} : judgesStart(models.judges));
-}
-
-/**
- * The models that fit, and how likely each is the first of them. The order is that of the card: the
- * most likely strengths. A model without votes counts as average there, so it stands behind the ones
- * the visitor liked and before the ones they did not. Among equals the AI judges decide.
- */
-export function choices(p: Profile, models: Models, w: Wishes, wrong: ReadonlySet<string>): Choice[] {
-  const fit = models.ids.flatMap((id, i) => {
-    const row = models.rows(id).find((r) => fits(r, w, wrong));
-    return row ? [{ id, row, i }] : [];
-  });
-  const firsts = chancesToBeFirst(p.taste, fit.map((f) => f.i));
-  const place = new Map(p.places.map((m, k) => [m.model, k]));
-  const mean = (id: string) => p.taste.mean[p.taste.models.indexOf(id)];
-  return fit
-    .map(({ id, row, i }, k) => ({ id, row, first: firsts[k], met: p.taste.met[i] }))
-    .sort((a, b) =>
-      a.met && b.met ? place.get(a.id)! - place.get(b.id)! : mean(b.id) - mean(a.id) || b.met - a.met || (models.judges[b.id] ?? -1) - (models.judges[a.id] ?? -1),
-    );
-}
-
 /** What the votes say about the first of these models. Only votes on models of the list count. */
 export function howSure(games: Game[], list: Choice[], name: (id: string) => string): { word: string; text: string } {
   const [a, b] = list;
+  const missing = list.filter((c) => !c.met).map((c) => name(c.id));
   if (!games.length) return { word: "Not your votes yet", text: "This is the order of the AI judges. Ten pairs, about two minutes, make it yours." };
   if (!b) return { word: "The only one", text: "No other model does what you need." };
   const shown = new Set(list.map((c) => c.id));
@@ -80,8 +47,8 @@ export function howSure(games: Game[], list: Choice[], name: (id: string) => str
   if (!own) return { word: "Not judged by you yet", text: "You have not seen these models in a blind pair. This is the order of the AI judges." };
   if (!a.met) return { word: "Not judged by you yet", text: `You have not seen ${name(a.id)} in a blind pair. It stands first because the others that fit and that you have seen did not win you over.` };
   if (own < ENOUGH) return { word: "Leading for you so far", text: `Only ${votes} so far, so this can still change.` };
+  if (missing.length) return { word: "Too early", text: `It leads after your ${votes}, but you have not seen ${named(missing)} in a blind pair yet.` };
   if (a.first >= needed(list.length)) return { word: "Quite sure", text: `By your ${votes}, a ${Math.min(99, Math.round(a.first * 100))}% chance that this is your first among them.` };
-  if (!b.met) return { word: "Too early", text: `It leads after your ${votes}, but you have not seen ${name(b.id)} in a blind pair yet.` };
   if (a.first >= 0.6) return { word: "Likely", text: `A ${Math.round(a.first * 100)}% chance that this is your first among them, from your ${votes}. ${name(b.id)} is next.` };
   return { word: "Too early", text: `${name(a.id)} and ${name(b.id)} are close for you. One more round would help.` };
 }
@@ -95,12 +62,12 @@ function facts(row: LeaderboardRow, wrong: ReadonlySet<string>): string {
 export function YourModel() {
   const { data, failed, reload } = useBoard(ALL);
   const wrong = useWrongChipRuns(data);
-  const [votes] = useState(() => remember().votes);
+  const { votes } = useMemory();
   const [wishes, setWishes] = useState(readWishes);
   const models = useMemo(() => modelsOf(data, votes), [data, votes]);
   const games = useMemo(() => gamesOf(votes, models), [votes, models]);
-  const p = useMemo(() => yours(models, games), [models, games]);
-  const list = useMemo(() => choices(p, models, wishes, wrong), [p, models, wishes, wrong]);
+  const p = useMemo(() => tasteOf(votes, models), [votes, models]);
+  const list = useMemo(() => choices(p, models, (row) => fits(row, wishes, wrong)), [p, models, wishes, wrong]);
 
   function wish(change: Partial<Wishes>) {
     const w = { ...wishes, ...change };
@@ -135,7 +102,7 @@ export function YourModel() {
         ) : (
           <>
             <section className="yours-best">
-              <Eye spokes={models.ids.map((id) => p.running.includes(id))} focus={games.length ? p.focus : 0} size={132} />
+              <Eye spokes={models.ids.map((id) => p.running.includes(id))} focus={p.focus} size={132} />
               <div>
                 <p className="yours-sure">{sure!.word}</p>
                 <h2>{models.name(best.id)}</h2>

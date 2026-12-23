@@ -1,4 +1,4 @@
-import type { AnchorHTMLAttributes, MouseEvent } from "react";
+import { useCallback, useEffect, useState, type AnchorHTMLAttributes, type MouseEvent } from "react";
 
 const CHANGE = "rb:navigate";
 
@@ -25,6 +25,30 @@ export function setQuery(values: Record<string, string>) {
     else url.searchParams.delete(k);
   }
   window.history.replaceState(window.history.state, "", url);
+}
+
+const isOver = (name: string) => (window.history.state as { over?: string } | null)?.over === name;
+
+/**
+ * Something that covers the page, such as a menu. It is an entry of the history, so the Back button of
+ * a phone closes it and does not leave the page.
+ */
+export function useOver(name: string): { on: boolean; open: () => void; close: () => void } {
+  const [on, setOn] = useState(() => isOver(name));
+  useEffect(() => {
+    const look = () => setOn(isOver(name));
+    window.addEventListener("popstate", look);
+    return () => window.removeEventListener("popstate", look);
+  }, [name]);
+  const open = useCallback(() => {
+    if (!isOver(name)) window.history.pushState({ ...window.history.state, over: name }, "");
+    setOn(true);
+  }, [name]);
+  const close = useCallback(() => {
+    setOn(false);
+    if (isOver(name)) window.history.back();
+  }, [name]);
+  return { on, open, close };
 }
 
 type LinkProps = AnchorHTMLAttributes<HTMLAnchorElement> & { href: string; state?: object };

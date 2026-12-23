@@ -562,10 +562,10 @@ func TestSubmitUploadsLightClips(t *testing.T) {
 		clip := filepath.Join(dir, "light", "seg_0.mp4")
 		body := readFile(t, clip)
 		sizes = append(sizes, len(body))
-		for _, trace := range []string{"SECRET", "x264 - core", "Lavc6", "Lavf"} {
-			if strings.Contains(body, trace) {
-				t.Errorf("%s: the clip contains %q", name, trace)
-			}
+		// ffmpeg signs with its name and version, such as Lavf62.3.100. The name alone can also turn up
+		// by chance: the film is 2 MB of nearly random bytes, and different ones in every run.
+		if trace := regexp.MustCompile(`SECRET|x264 - core|Lav[cf]\d+\.`).FindString(body); trace != "" {
+			t.Errorf("%s: the clip contains %q", name, trace)
 		}
 		if i, j := strings.Index(body, "moov"), strings.Index(body, "mdat"); i < 0 || i > j {
 			t.Errorf("%s: the index is not in front", name)

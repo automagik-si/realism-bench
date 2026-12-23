@@ -70,18 +70,17 @@ export interface Taste {
 }
 
 /**
- * The most likely strengths with their uncertainty. start gives the strengths to begin with, 0 for
- * a model without one; every one of them is uncertain by 1.
+ * The most likely strengths with their uncertainty. Before the first answer every strength is 0, and
+ * uncertain by 1.
  */
-export function fit(models: string[], games: Game[], start: Record<string, number> = {}): Taste {
+export function fit(models: string[], games: Game[]): Taste {
   const n = models.length;
   const at = new Map(models.map((m, i) => [m, i]));
   const known = games.flatMap((g) => {
     const [i, j] = [at.get(g.a), at.get(g.b)];
     return i === undefined || j === undefined || i === j ? [] : [{ i, j, won: g.won }];
   });
-  const begin = models.map((m) => start[m] ?? 0);
-  const mean = [...begin];
+  const mean = models.map(() => 0);
   let cov: number[][] = [];
   const met = models.map(() => 0);
   for (const g of known) {
@@ -90,7 +89,7 @@ export function fit(models: string[], games: Game[], start: Record<string, numbe
   }
   for (let round = 0; round < 25; round++) {
     cov = models.map((_, i) => models.map((_, j) => (i === j ? 1 : 0)));
-    const pull = mean.map((m, i) => begin[i] - m);
+    const pull = mean.map((m) => -m);
     for (const g of known) {
       const p = chance(mean[g.i] - mean[g.j]);
       pull[g.i] += g.won - p;
@@ -196,7 +195,7 @@ export interface Place {
 }
 
 export interface Profile {
-  /** The models that the visitor has met, the liked ones first. */
+  /** All models, the liked ones first. */
   places: Place[];
   /** The models that can still be the visitor's first, the likeliest first: see IN_THE_RUNNING. */
   running: string[];
@@ -214,25 +213,34 @@ export interface Profile {
  */
 const IN_THE_RUNNING = 1 / 3;
 
-export function profile(models: string[], games: Game[], start: Record<string, number> = {}): Profile {
-  const taste = fit(models, games, start);
+export function profile(models: string[], games: Game[], judges: Record<string, number> = {}): Profile {
+  const taste = fit(models, games);
   const firsts = chancesToBeFirst(taste, models.map((_, i) => i));
   const all = models.map((model, i) => ({ model, met: taste.met[i], first: firsts[i], mean: taste.mean[i] }));
-  // One order for everything: the most likely strengths. A model without votes has 0, the average.
-  const places = all
-    .filter((m) => m.met > 0)
-    .sort((x, y) => y.mean - x.mean || y.met - x.met || (x.model < y.model ? -1 : 1))
+  // One order for everything: the most likely strengths. A model without votes counts as average (0), so
+  // it stands behind the ones that the visitor liked and before the ones they did not. Among equals the
+  // AI judges decide, and models without their score come last.
+  const places = [...all]
+    .sort((x, y) => y.mean - x.mean || y.met - x.met || (judges[y.model] ?? -1) - (judges[x.model] ?? -1) || (x.model < y.model ? -1 : 1))
     .map(({ mean: _, ...place }) => place);
-  const favourite = taste.games >= ENOUGH && models.length > 1 && places[0]?.first >= needed(models.length) ? places[0] : null;
+  // Nobody has a favourite among models that they have not seen.
+  const sure = taste.games >= ENOUGH && models.length > 1 && places[0].first >= needed(models.length) && places.every((p) => p.met);
+  const favourite = sure ? places[0] : null;
   const running: string[] = [];
-  let sure = 0;
+  let covered = 0;
   for (const m of [...all].sort((x, y) => y.first - x.first || (x.model < y.model ? -1 : 1))) {
     // Without a favourite there are at least two.
-    if (running.length > 1 && sure >= GROUP && m.first < IN_THE_RUNNING / models.length) break;
-    sure += m.first;
+    if (running.length > 1 && covered >= GROUP && m.first < IN_THE_RUNNING / models.length) break;
+    covered += m.first;
     running.push(m.model);
   }
   return { places, running: favourite ? [favourite.model] : running, favourite, focus: focus(taste), games: taste.games, taste };
+}
+
+/** The first places up to the first model that the visitor has not seen. Behind that nobody knows the order. */
+export function leaders(p: Profile): Place[] {
+  const end = p.places.findIndex((m) => !m.met);
+  return end < 0 ? p.places : p.places.slice(0, end);
 }
 
 /** The clearest pair where the visitor and the AI judges say the opposite. */
@@ -247,12 +255,4 @@ export function againstJudges(t: Taste, judges: Record<string, number>): { liked
     }),
   );
   return found;
-}
-
-/** The AI judges' scores as strengths to begin with: how far each is from their average, in standard deviations. */
-export function judgesStart(judges: Record<string, number>): Record<string, number> {
-  const all = Object.values(judges);
-  const mean = all.reduce((a, b) => a + b, 0) / (all.length || 1);
-  const sd = Math.sqrt(all.reduce((a, b) => a + (b - mean) ** 2, 0) / (all.length || 1)) || 1;
-  return Object.fromEntries(Object.entries(judges).map(([m, s]) => [m, (s - mean) / sd]));
 }

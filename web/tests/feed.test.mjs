@@ -4,13 +4,14 @@ import test, { after, afterEach, before, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { createServer } from "vite";
 import { LOOK_MS, startFeed } from "../src/feed.ts";
-import { forget, isKept, keep, onOtherTab, remember, reread, streak, withRound, withVote } from "../src/memory.ts";
-import { difference, gamesOf, modelsOf, ratioText, sameAsJudges } from "../src/models.ts";
-import { againstJudges, baseModels, chancesToBeFirst, ENOUGH, fit, judgesStart, needed, prefers, profile } from "../src/taste.ts";
+import { streak, withRound, withVote } from "../src/memory.ts";
+import { choices, difference, gamesOf, modelsOf, named, ratioText, sameAsJudges, tasteOf } from "../src/models.ts";
+import { againstJudges, baseModels, chancesToBeFirst, ENOUGH, fit, leaders, needed, prefers, profile } from "../src/taste.ts";
 import { cardLink, lively, readCard, siteAddress } from "../src/card.ts";
-import { getVoterID, newVoterID } from "../src/voter.ts";
 
 const realFetch = globalThis.fetch;
 /** What a browser with working storage has. */
@@ -18,12 +19,26 @@ function storage() {
   const kept = new Map();
   return { getItem: (k) => kept.get(k) ?? null, setItem: (k, v) => void kept.set(k, String(v)), removeItem: (k) => void kept.delete(k) };
 }
-/** A browser, or another tab of it when it gets a storage. */
-function openTab(localStorage = storage(), host = "bench.example") {
-  globalThis.window = Object.assign(new EventTarget(), { localStorage, location: { host } });
-  reread();
+let vite;
+let page;
+before(async () => {
+  vite = await createServer({ root: fileURLToPath(new URL("..", import.meta.url)), server: { middlewareMode: true, hmr: false, ws: false }, appType: "custom", logLevel: "error" });
+  page = await vite.ssrLoadModule("/src/pages/Vote.tsx");
+});
+after(() => vite.close());
+
+/** What one tab has of the memory: its own copy of the modules, on the storage that all tabs share. */
+async function newTab() {
+  vite.moduleGraph.invalidateAll();
+  return { ...(await vite.ssrLoadModule("/src/memory.ts")), ...(await vite.ssrLoadModule("/src/voter.ts")) };
 }
-beforeEach(() => openTab());
+/** A browser, with one tab open. */
+let forget, isKept, onChange, remember, update, getVoterID, newVoterID;
+async function openBrowser(localStorage = storage(), host = "bench.example") {
+  globalThis.window = Object.assign(new EventTarget(), { localStorage, location: { host } });
+  ({ forget, isKept, onChange, remember, update, getVoterID, newVoterID } = await newTab());
+}
+beforeEach(() => openBrowser());
 afterEach(() => {
   globalThis.fetch = realFetch;
   delete globalThis.window;
@@ -192,6 +207,30 @@ test("no pairs and no connection are said, and trying again asks again", async (
   assert.match(asked.at(-1).url, /kind=close&voter=v_test&task=last-call/);
 });
 
+test("the page may ask for another round when one has no pairs", async () => {
+  let more = false;
+  const one = await opened(0, { empty: (round) => more && one.feed.begin("free", round.kind) });
+  assert.equal(one.now().phase, "empty");
+  more = true;
+  one.feed.begin("daily");
+  one.asked.at(-1).answer(200, { kind: "daily", day: "2026-12-23", done: 10, pairs: [] });
+  await settle();
+  assert.match(one.asked.at(-1).url, /kind=free&voter=v_test&task=daily/);
+  assert.equal(one.now().phase, "loading"); // no "nothing left" in between
+  assert.equal(one.log.states.filter((s) => s.phase === "empty").length, 1);
+});
+
+test("whoever forgets everything has not played the round that was open", async () => {
+  const { feed, votes, now, log } = await opened(1, { voter: () => getVoterID() });
+  feed.look(LOOK_MS);
+  feed.pick("p0", "A");
+  votes()[0].answer(200, reveal());
+  await settle();
+  forget();
+  feed.next("p0");
+  assert.deepEqual([now().phase, log.finished], ["end", 0]);
+});
+
 /* The profile */
 
 const six = ["a", "b", "c", "d", "e", "f"];
@@ -307,7 +346,7 @@ test("a clear taste is found, and not before ten votes", () => {
 
 test("before the first vote every model is in the running", () => {
   const p = profile(six, []);
-  assert.deepEqual([p.places, p.running.length, p.favourite, p.focus], [[], 6, null, 0]);
+  assert.deepEqual([leaders(p), p.running.length, p.favourite, p.focus], [[], 6, null, 0]);
   assert.equal(profile([], []).favourite, null);
 });
 
@@ -342,8 +381,21 @@ test("a difference from the AI judges needs clear votes", () => {
   assert.equal(againstJudges(wins(40), { a: 78, b: 80, c: 82 }), null);
 });
 
-test("without votes the order is that of the AI judges", () => {
-  assert.equal(profile(six, [], judgesStart({ a: 80, b: 40, c: 30, d: 20, e: 20, f: 20 })).running[0], "a");
+test("without votes the order is that of the AI judges, and models without a score come last", () => {
+  const order = (games) => profile(six, games, { a: 40, b: 90, c: 0, e: 60 }).places.map((p) => p.model);
+  assert.deepEqual(order([]), ["b", "e", "a", "c", "d", "f"]);
+  // They also decide among the models that the visitor has not seen.
+  assert.deepEqual(order([{ a: "d", b: "b", won: 1 }]), ["d", "e", "a", "c", "f", "b"]);
+});
+
+test("nobody has a favourite before they have seen every model", () => {
+  const games = ["b", "c", "d", "e"].flatMap((b) => Array.from({ length: 40 }, () => ({ a: "a", b, won: 1 })));
+  const p = profile(six, games);
+  assert.ok(p.places[0].first >= needed(6), String(p.places[0].first));
+  assert.equal(p.favourite, null);
+  assert.ok(p.running.length > 1);
+  assert.deepEqual(leaders(p).map((m) => m.model), ["a"]);
+  assert.equal(profile(six, [...games, { a: "a", b: "f", won: 1 }]).favourite?.model, "a");
 });
 
 /* The models */
@@ -380,33 +432,41 @@ test("the difference is told in the same way for both films, and only when it wa
 
 /* The memory */
 
-test("the profile stays on the device, and forgetting also changes the voter ID", () => {
+const nothing = { votes: [], rounds: 0, days: [], daily: "" };
+const stored = () => window.localStorage.getItem("rb_feed");
+const add = (tab, a, b) => tab.update((m) => withVote(m, vote(a, b, "A")));
+
+test("the profile stays on the device, and forgetting also changes the voter ID", async () => {
   const id = getVoterID();
   assert.equal(getVoterID(), id);
-  const m = withRound(withVote(remember(), vote("s/1", "s/2", "A")), "2026-12-22", "2026-12-22");
-  keep(m);
+  update((m) => withRound(withVote(m, vote("s/1", "s/2", "A")), "2026-12-22", "2026-12-22"));
   assert.equal(isKept(), true);
-  assert.deepEqual(reread(), m);
-  assert.deepEqual(forget(), { votes: [], rounds: 0, days: [], daily: "" });
-  assert.deepEqual(reread().votes, []);
+  assert.equal(remember(), remember());
+  assert.deepEqual((await newTab()).remember(), remember());
+  forget();
+  assert.deepEqual(remember(), nothing);
+  assert.equal(stored(), null);
+  const later = await newTab();
+  assert.deepEqual(later.remember(), nothing);
   assert.notEqual(getVoterID(), id);
+  assert.equal(later.getVoterID(), getVoterID());
 });
 
-test("blocked or full storage loses nothing during the visit", () => {
+test("blocked or full storage loses nothing during the visit", async () => {
   const no = () => {
     throw new DOMException("no", "QuotaExceededError");
   };
   const old = storage();
   old.setItem("realism_bench_voter_id", "v_old_111122223333");
-  old.setItem("rb_feed", JSON.stringify(withVote({ votes: [], rounds: 0, days: [], daily: "" }, vote("s/1", "s/2", "A"))));
+  old.setItem("rb_feed", JSON.stringify(withVote(nothing, vote("s/1", "s/2", "A"))));
   const blocked = { getItem: no, setItem: no, removeItem: no };
   const full = { ...old, setItem: no };
   for (const [name, broken, before] of [["blocked", blocked, 0], ["full", full, 1]]) {
-    openTab(broken);
+    await openBrowser(broken);
     assert.equal(remember().votes.length, before, name);
     assert.equal(isKept(), false, name);
     const id = getVoterID();
-    keep(withVote(remember(), vote("s/1", "s/3", "B")));
+    add({ update }, "s/1", "s/3");
     // Another page of the same visit asks again.
     assert.equal(remember().votes.length, before + 1, name);
     assert.equal(getVoterID(), id, name);
@@ -416,34 +476,68 @@ test("blocked or full storage loses nothing during the visit", () => {
     assert.notEqual(getVoterID(), id, name);
     assert.equal(getVoterID(), getVoterID(), name);
     // The next visit finds nothing of the old one either.
-    reread();
-    assert.equal(remember().votes.length, 0, name);
-    assert.notEqual(getVoterID(), id, name);
+    const later = await newTab();
+    assert.equal(later.remember().votes.length, 0, name);
+    assert.notEqual(later.getVoterID(), id, name);
   }
 });
 
-test("another tab that forgets everything, forgets for this one too", () => {
+test("forgetting everything counts in every open tab, whatever page it shows", async () => {
+  const other = await newTab(); // it shows no page that listens
+  add({ update }, "s/1", "s/2");
+  assert.equal(other.remember().votes.length, 1);
+  assert.equal(other.getVoterID(), getVoterID());
   const id = getVoterID();
-  keep(withVote(remember(), vote("s/1", "s/2", "A")));
-  const heard = [];
-  const stop = onOtherTab((m, forgotten) => heard.push([m.votes.length, forgotten]));
-  const change = (key) => window.dispatchEvent(Object.assign(new Event("storage"), { key }));
-  change("theme");
-  window.localStorage.setItem("rb_feed", JSON.stringify(withVote(remember(), vote("s/1", "s/3", "A"))));
-  change("rb_feed");
+
+  forget();
+  assert.deepEqual(other.remember(), nothing);
+  assert.notEqual(other.getVoterID(), id);
+  assert.equal(other.getVoterID(), getVoterID());
+  // The next vote there brings nothing back.
+  add(other, "s/1", "s/3");
+  assert.deepEqual(remember().votes.map((v) => v.b), ["s/3"]);
+  assert.equal(JSON.parse(stored()).votes.length, 1);
+
+  // Also when the browser itself has deleted the data of the site.
   window.localStorage.removeItem("rb_feed");
-  window.localStorage.setItem("realism_bench_voter_id", "v_0123456789abcdef");
-  change("realism_bench_voter_id");
-  assert.deepEqual(heard, [[2, false], [0, true]]);
-  assert.notEqual(getVoterID(), id);
-  stop();
+  window.localStorage.removeItem("realism_bench_voter_id");
+  add(other, "s/1", "s/2");
+  assert.equal(remember().votes.length, 1);
 });
 
-test("damaged memory counts as nothing", () => {
+test("a tab that could not store its votes forgets them, too", async () => {
+  add({ update }, "s/1", "s/2");
+  const other = await newTab();
+  const { setItem } = window.localStorage;
+  window.localStorage.setItem = () => {
+    throw new DOMException("full", "QuotaExceededError");
+  };
+  add(other, "s/1", "s/3");
+  assert.deepEqual([other.remember().votes.length, other.isKept()], [2, false]);
+  window.localStorage.setItem = setItem;
+  forget();
+  assert.deepEqual(other.remember(), nothing);
+});
+
+test("pages hear of votes and of forgetting, here and in other tabs", async () => {
+  const other = await newTab();
+  const heard = [];
+  const stop = other.onChange(() => heard.push([other.remember().votes.length, other.getVoterID() === getVoterID()]));
+  add(other, "s/1", "s/2");
+  add({ update }, "s/1", "s/3");
+  window.dispatchEvent(new Event("storage"));
+  forget();
+  window.dispatchEvent(new Event("pageshow"));
+  assert.deepEqual(heard, [[1, true], [2, true], [0, true]]);
+  stop();
+  window.dispatchEvent(new Event("storage"));
+  assert.equal(heard.length, 3);
+});
+
+test("damaged memory counts as nothing", async () => {
   for (const bad of ["{", "null", "[]", '{"votes":7,"rounds":-1,"days":"x"}', '{"votes":[null,{"a":1}],"days":["today"]}']) {
     window.localStorage.setItem("rb_feed", bad);
-    reread();
-    assert.deepEqual(remember(), { votes: [], rounds: 0, days: [], daily: "" }, bad);
+    assert.deepEqual((await newTab()).remember(), nothing, bad);
   }
 });
 
@@ -453,7 +547,7 @@ test("one day off does not end the days in a row, two do", () => {
   assert.equal(streak(["2026-12-17", "2026-12-20", "2026-12-21"], "2026-12-22"), 2);
   assert.equal(streak(["2026-12-19"], "2026-12-22"), 0);
   assert.equal(streak(["2026-12-31", "2027-01-01"], "2027-01-02"), 2);
-  assert.deepEqual(withRound(withRound(remember(), "2026-12-22"), "2026-12-22").days, ["2026-12-22"]);
+  assert.deepEqual(withRound(withRound(nothing, "2026-12-22"), "2026-12-22").days, ["2026-12-22"]);
 });
 
 /* The card */
@@ -467,7 +561,7 @@ test("a shared link carries only models of this site", () => {
   assert.deepEqual(readCard("#other", ["gpt-6.3-astra"]), []);
 });
 
-test("the picture takes a still with something to see, and names the public address", () => {
+test("the picture takes a still with something to see, and names the public address", async () => {
   const still = (pixel) => Array.from({ length: 64 * 36 }, (_, i) => [...pixel(i % 64, Math.floor(i / 64)), 255]).flat();
   const grey = (l) => [l, l, l];
   const night = lively(still((x, y) => grey(x === 30 && y === 20 ? 255 : 6)), 64);
@@ -478,20 +572,12 @@ test("the picture takes a still with something to see, and names the public addr
   // An address inside a network means nothing to others, and is nobody's business.
   for (const host of ["127.0.0.1:8080", "localhost:5173", "[::1]:80", "[fd00::1]", "10.0.0.7", "192.168.1.5:3000", "box", "box.tail1234.ts.net", "bench.internal", "nas.local", "x.home.arpa"]) {
     assert.equal(siteAddress(host), "realism.automagik.si", host);
-    openTab(undefined, host);
+    await openBrowser(undefined, host);
     assert.equal(cardLink(["x"]), "https://realism.automagik.si/vote#top=x", host);
   }
 });
 
 /* The page and its answer moment */
-
-let vite;
-let page;
-before(async () => {
-  vite = await createServer({ root: fileURLToPath(new URL("..", import.meta.url)), server: { middlewareMode: true, hmr: false, ws: false }, appType: "custom", logLevel: "error" });
-  page = await vite.ssrLoadModule("/src/pages/Vote.tsx");
-});
-after(() => vite.close());
 
 test("only a finger or a mouse makes the next pair come by itself", () => {
   const touch = { pointerType: "touch", width: 23, height: 23, pressure: 1 };
@@ -521,7 +607,7 @@ test("the answer moment uses the same words for either film", () => {
 /* The page that names a model */
 
 test("the needs follow the rules of the start page, and few votes say that they are few", async () => {
-  const { fits, choices, howSure, yours } = await vite.ssrLoadModule("/src/pages/YourModel.tsx");
+  const { fits, howSure } = await vite.ssrLoadModule("/src/pages/YourModel.tsx");
   const none = new Set();
   const any = { need: "", time: "" };
   const priced = { model: "a", cost_basis: "billed", has_cost: true, avg_cost_usd: 0.4, avg_wall_s: 600, scene_scores: [] };
@@ -534,33 +620,24 @@ test("the needs follow the rules of the start page, and few votes say that they 
   assert.deepEqual([fits(local, { ...any, need: "local" }, none), fits(priced, { ...any, need: "local" }, none)], [true, false]);
 
   const m = modelsOf(board);
-  const list = choices(yours(m, []), m, any, none);
+  const all = (games) => choices(profile(m.ids, games, m.judges), m, () => true);
+  const list = all([]);
   assert.equal(list[0].id, "gpt-6.3-astra");
   assert.ok(Math.abs(list.reduce((s, c) => s + c.first, 0) - 1) < 1e-9);
   assert.equal(howSure([], list, m.name).word, "Not your votes yet");
   const sure = (n) => {
     const games = Array.from({ length: n }, () => ({ a: list[0].id, b: list[1].id, won: 1 }));
-    return howSure(games, choices(yours(m, games), m, any, none), m.name).word;
+    return howSure(games, all(games), m.name).word;
   };
   assert.deepEqual([1, 9, 10, 40].map(sure), ["Leading for you so far", "Leading for you so far", "Likely", "Quite sure"]);
-
-  // From the first vote on, the page names the same model as the card, whatever the judges say.
-  const [first, last] = [list[0].id, list.at(-1).id];
-  for (const votes of [1, 4, 12]) {
-    const games = Array.from({ length: votes }, () => ({ a: last, b: first, won: 1 }));
-    const page = choices(yours(m, games), m, any, none);
-    assert.equal(page[0].id, last);
-    assert.equal(page[0].id, profile(m.ids, games).places[0].model);
-  }
 });
 
 test("a rejected model never stands before one that the visitor has not seen, and only votes on the list count", async () => {
-  const { choices, howSure, yours } = await vite.ssrLoadModule("/src/pages/YourModel.tsx");
+  const { howSure } = await vite.ssrLoadModule("/src/pages/YourModel.tsx");
   const local = (model, run, judge) => row(model, "s", run, judge, 0.01, 480, { is_local: true });
   const m = modelsOf({ rows: [row("api-one", "s", "s/1", 80, 4, 480), row("api-two", "s", "s/2", 70, 4, 480), local("bad-local", "s/3", 60), local("good-local", "s/4", 20)] });
-  const only = { need: "local", time: "" };
   const see = (games) => {
-    const list = choices(yours(m, games), m, only, new Set());
+    const list = choices(profile(m.ids, games, m.judges), m, (r) => r.is_local);
     return [list.map((c) => c.id), howSure(games, list, m.name)];
   };
   const times = (n, g) => Array.from({ length: n }, () => g);
@@ -580,6 +657,59 @@ test("a rejected model never stands before one that the visitor has not seen, an
   const [liked, early] = see(times(12, { a: "bad-local", b: "api-one", won: 1 }));
   assert.deepEqual([liked[0], early.word], ["bad-local", "Too early"]);
   assert.match(early.text, /you have not seen Good Local/);
+});
+
+test("the page is not sure about models that the visitor has not seen, and says which", async () => {
+  const { howSure } = await vite.ssrLoadModule("/src/pages/YourModel.tsx");
+  const locals = [1, 2, 3, 4, 5].map((n) => row(`l${n}-x`, "s", `s/l${n}`, 60 - n, 0.01, 480, { is_local: true }));
+  const m = modelsOf({ rows: [...locals, ...[1, 2, 3, 4, 5, 6, 7, 8].map((n) => row(`api${n}-x`, "s", `s/a${n}`, 70 - n, 4, 480))] });
+  const say = (games) => {
+    const list = choices(profile(m.ids, games, m.judges), m, (r) => r.is_local);
+    return [list[0], howSure(games, list, m.name)];
+  };
+  const games = [1, 2, 3, 4, 5, 6, 7, 8].flatMap((n) => Array.from({ length: 10 }, () => ({ a: "l1-x", b: `api${n}-x`, won: 1 })));
+  const [best, sure] = say(games);
+  assert.ok(best.id === "l1-x" && best.first >= needed(5), `${best.id} ${best.first}`);
+  assert.deepEqual(sure, { word: "Too early", text: "It leads after your 80 votes on these models, but you have not seen L2 X, L3 X and 2 more in a blind pair yet." });
+  assert.equal(profile(m.ids, games, m.judges).favourite, null);
+  assert.equal(say([...games, ...[2, 3, 4, 5].map((n) => ({ a: "l1-x", b: `l${n}-x`, won: 1 }))])[1].word, "Quite sure");
+  assert.deepEqual([[], ["A"], ["A", "B"], ["A", "B", "C"], ["A", "B", "C", "D"]].map(named), ["", "A", "A and B", "A, B and C", "A, B and 2 more"]);
+});
+
+test("the card names the same models as the page, for any votes", async () => {
+  const { RoundCard, bestOf } = await vite.ssrLoadModule("/src/components/RoundCard.tsx");
+  const { fits } = await vite.ssrLoadModule("/src/pages/YourModel.tsx");
+  const none = new Set();
+  const cheap = { cost_basis: "billed", has_cost: true, avg_cost_usd: 0.4 };
+  const local = { is_local: true, cost_basis: "electricity", has_cost: true, avg_cost_usd: 0.01 };
+  const rows = [["one-api", 80, cheap], ["two-api", 70, cheap], ["three-api", 60, { ...cheap, avg_cost_usd: 4 }], ["four-api", 50, cheap], ["one-local", 45, local], ["two-local", null, local], ["three-local", 20, local]];
+  const m = modelsOf({ rows: rows.map(([name, judge, more]) => row(name, "s", `s/${name}`, judge, 1, 480, more)) });
+  const text = (type, props) => renderToStaticMarkup(createElement(type, props)).replace(/<[^>]+>/g, "|");
+  const roll = dice(7);
+  let rejected = 0;
+  for (let n = 1; n <= 300; n++) {
+    // Some visitors have seen only a few of the models.
+    const met = m.ids.filter(() => roll() < 0.6);
+    if (met.length < 2) continue;
+    const votes = Array.from({ length: 1 + (n % 25) }, () => {
+      const { a, b, won } = toss(met, roll);
+      return { ...vote("s/1", "s/2", won ? "A" : "B"), a: `s/${a}`, b: `s/${b}`, ma: a, mb: b };
+    });
+    const p = tasteOf(votes, m);
+    const card = text(RoundCard, { profile: p, before: p, models: m, wrong: none, memory: { ...nothing, votes, rounds: 2 }, kind: "free", votes, streak: 0, dailyOpen: false, kept: true, onPlay() {} });
+    const first = (need) => choices(p, m, (r) => fits(r, { need, time: "" }, none))[0];
+    assert.match(card, new RegExp(`Leading for you so far\\|+${m.name(first("").id)}\\|`), `visitor ${n}`);
+    for (const [need, term] of [["price", "Best under \\$1 a scene by API"], ["local", "Best on your own computer"]]) {
+      const best = first(need);
+      assert.match(card, new RegExp(`${term}\\|+${m.name(best.id)}\\|`), `visitor ${n}, ${need}`);
+      if (!best.met && choices(p, m, (r) => fits(r, { need, time: "" }, none)).some((c) => c.met)) rejected++;
+    }
+  }
+  assert.ok(rejected > 20, `only ${rejected} visitors had rejected all they knew of a kind`);
+  const lost = tasteOf(Array.from({ length: 10 }, () => ({ ...vote("s/1", "s/2", "B"), a: "s/one-local", b: "s/one-api", ma: "one-local", mb: "one-api" })), m);
+  assert.deepEqual(bestOf(lost, m, (r) => r.is_local), { id: "three-local", note: "You have not seen it yet. The ones you have seen did not win you over." });
+  assert.deepEqual(bestOf(lost, m, (r) => !r.is_local), { id: "one-api", note: "Number 1 of the 2 models you have judged." });
+  assert.equal(bestOf(lost, m, () => false), null);
 });
 
 test("an API bill is never compared with electricity", () => {

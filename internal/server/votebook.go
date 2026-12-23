@@ -15,15 +15,14 @@ import (
 	"github.com/automagik-si/realism-bench/v2/internal/runstore"
 )
 
-// voteBook keeps the side-by-side votes in memory. The file stays the only truth: every read looks
-// at its size and takes in the lines that are new, whoever wrote them. A file that was replaced or
-// cut is read again from the start.
+// voteBook keeps the side-by-side votes in memory. The file stays the only truth. Only a line that
+// the server itself has just written is added to what is known; after any other change of the file
+// all of it is read again.
 type voteBook struct {
 	store *runstore.Store
 
 	mu      sync.RWMutex
-	file    os.FileInfo
-	read    int64 // bytes of the file that are in here
+	file    os.FileInfo // the file that is in here, nil when there is none
 	votes   []runstore.VoteRecord
 	byVoter map[string][]int32    // by ballotOwner
 	byFilms map[[2]string][]int32 // by filmsOf
@@ -31,7 +30,11 @@ type voteBook struct {
 	rated   map[[2]string]int     // how many of byFilms the public rating counts
 }
 
-func newVoteBook(st *runstore.Store) *voteBook { return &voteBook{store: st} }
+func newVoteBook(st *runstore.Store) *voteBook {
+	b := &voteBook{store: st}
+	b.reset()
+	return b
+}
 
 // ballotOwner is who cast a vote. A visitor who is not signed in may send the ID of one who is.
 func ballotOwner(verified bool, voter string) string {
@@ -41,57 +44,126 @@ func ballotOwner(verified bool, voter string) string {
 	return "u:" + voter
 }
 
-// update takes in what is new in the file. Usually that costs one look at its size.
+// update takes in what has changed in the file. Usually nothing has, and that costs one look at it.
 func (b *voteBook) update() error {
 	b.mu.RLock()
-	known, read := b.file, b.read
+	known := b.isCurrent()
 	b.mu.RUnlock()
-	st, err := os.Stat(b.store.VotesPath())
-	if errors.Is(err, os.ErrNotExist) {
-		b.mu.Lock()
-		b.reset()
-		b.mu.Unlock()
+	if known {
 		return nil
 	}
-	if err != nil {
-		return err
-	}
-	if known != nil && os.SameFile(known, st) && st.Size() == read && st.ModTime().Equal(known.ModTime()) {
-		return nil
-	}
-
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	return b.reread()
+}
+
+func (b *voteBook) isCurrent() bool {
+	st, err := os.Stat(b.store.VotesPath())
+	if errors.Is(err, os.ErrNotExist) {
+		return b.file == nil
+	}
+	return err == nil && b.holds(st)
+}
+
+func (b *voteBook) holds(st os.FileInfo) bool {
+	return b.file != nil && os.SameFile(b.file, st) && b.file.Size() == st.Size() && b.file.ModTime().Equal(st.ModTime())
+}
+
+// reread reads the file unless it is the one that is in here. The caller holds the lock, and what
+// another request has done in the meantime counts. A change while it reads is found by the next look,
+// because the size and time are the ones from before.
+func (b *voteBook) reread() error {
 	f, err := os.Open(b.store.VotesPath())
+	if errors.Is(err, os.ErrNotExist) {
+		if b.file != nil {
+			b.reset()
+		}
+		return nil
+	}
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	if st, err = f.Stat(); err != nil {
-		return err
-	}
-	if b.file == nil || !os.SameFile(b.file, st) || st.Size() < b.read || st.Size() == b.read && !st.ModTime().Equal(b.file.ModTime()) {
-		b.reset()
-	}
-	b.file = st
-	rest, err := io.ReadAll(io.NewSectionReader(f, b.read, st.Size()-b.read))
+	st, err := f.Stat()
 	if err != nil {
 		return err
 	}
-	// Another program may be in the middle of a line. It is taken in when it is complete.
-	rest = rest[:bytes.LastIndexByte(rest, '\n')+1]
-	b.read += int64(len(rest))
-	for line := range bytes.Lines(rest) {
-		var v runstore.VoteRecord
-		if json.Unmarshal(line, &v) == nil {
-			b.add(v)
-		}
+	if b.holds(st) {
+		return nil
+	}
+	all, err := io.ReadAll(io.LimitReader(f, st.Size()))
+	if err != nil {
+		return err
+	}
+	b.reset()
+	b.file = st
+	for line := range bytes.Lines(all) {
+		b.addLine(line)
 	}
 	return nil
 }
 
+// append stores a vote and adds it to what is known.
+func (b *voteBook) append(v runstore.VoteRecord) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if err := b.reread(); err != nil {
+		return err
+	}
+	if err := b.store.AppendVote(v); err != nil {
+		return err
+	}
+	if !b.addOwn(v) {
+		return b.reread()
+	}
+	return nil
+}
+
+// addOwn adds the vote that was just written, if the file has grown by exactly this line.
+func (b *voteBook) addOwn(v runstore.VoteRecord) bool {
+	line, err := json.Marshal(v)
+	if err != nil {
+		return false
+	}
+	line = append(line, '\n')
+	f, err := os.Open(b.store.VotesPath())
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	at := int64(0)
+	if b.file != nil {
+		if at = b.file.Size(); !os.SameFile(b.file, st) {
+			return false
+		}
+	}
+	end := make([]byte, len(line))
+	if st.Size() != at+int64(len(line)) {
+		return false
+	}
+	if _, err := f.ReadAt(end, at); err != nil || !bytes.Equal(end, line) {
+		return false
+	}
+	b.file = st
+	b.addLine(line)
+	return true
+}
+
+// addLine leaves out what is no vote, as the store does. That may be a line which another program is
+// still writing; when it is complete, the file has changed.
+func (b *voteBook) addLine(line []byte) {
+	var v runstore.VoteRecord
+	if json.Unmarshal(line, &v) == nil {
+		b.add(v)
+	}
+}
+
 func (b *voteBook) reset() {
-	b.file, b.read, b.votes = nil, 0, nil
+	b.file, b.votes = nil, nil
 	b.byVoter, b.byFilms = map[string][]int32{}, map[[2]string][]int32{}
 	b.byPair, b.rated = map[pairNonce]int32{}, map[[2]string]int{}
 }
