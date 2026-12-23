@@ -212,13 +212,24 @@ A step of the evaluation that gets no answer in time can mean two things: the sc
 - **Slow too** (more than 1 second for a frame with its picture): the run is **not evaluated**. No new verdict is saved. The folder of the run stays as it was, except for the installed packages and the build in its `workspace`.
 - **Fast:** the result stands. A scene that hangs fails, and a scene too heavy to measure keeps its 0 performance points.
 
-A scene cannot reach "not evaluated" by hanging or by loading the processor or the graphics card, because none of its processes run during the measurement. It cannot hide a forbidden call either: the page reports each one to the evaluator at once, so it counts even if the page blocks its thread right after. If the evaluator has lost the connection to Chrome and could miss a report, the run fails. Such calls count from every page load of the evaluation, not only from the last one.
+A scene cannot reach "not evaluated" by hanging or by loading the processor or the graphics card, because none of its processes run during the measurement. It cannot hide a forbidden call either: the page reports each one to the evaluator at once, so it counts even if the page blocks its thread right after. If the evaluator has lost the connection to one of its Chromes, also only while it measured the frame rate, it could miss a report, and the run fails. Such calls count from every page load of the evaluation, not only from the last one.
+
+**The reports cannot be switched off.** The code that reports a call runs before the submission, keeps nothing on the page, and calls only functions that it took before the submission could replace them. Chrome itself reports every frame, new window and media player, however it was made, because the same APIs are also available there. A page that runs without the code fails. The rules are the old ones; new is that four ways around them count as well: `window.open`, a worklet module, `new WebAssembly.Module` and a video that arrives through HTML.
 
 **No checks after a timeout.** A timeout that decides a check ends the checks, because the run cannot pass any more. The report then has no result for the later ones.
 
 **A run without a verdict is an attempt.** It is no failure. `attempts` includes it, and `unevaluated_attempts` says how many there are, so nobody can hide a bad first attempt by not evaluating it. Before Season 1 opens it changes no score. From the opening on, a first attempt without a verdict holds its scene, and the row has no rank (`pending_eval`) until it is evaluated. This is visible in the operator's own store, with `realism-bench view` and `list --compare`. A public server neither accepts nor counts such runs.
 
-**Pictures, films and the verdict belong together.** They are written to a folder `.eval-<run>-…` next to the run and moved in at the end: first the old `eval.json` is removed, then the media are moved, then the new `eval.json`. If the program is killed during the move, the run has no `eval.json` and counts as not evaluated. The `.eval-…` folder is still there then, with an `eval.json` and everything that was not moved yet. Evaluating the run again repairs it. If the program is killed earlier, the folder has no `eval.json` and the run is unchanged. An evaluation removes such folders of its run once they are a day old.
+**Pictures, films and the verdict belong together.** They are written to a folder `.eval-<run>-…` next to the run. Only together with the verdict do they move into the run, and then they replace everything of the evaluation before: `screenshots`, `offrail`, `segments`, `showcase.mp4` and its small copies in `web` and `light`. So a run never shows an old film under a new verdict:
+
+- An evaluation that ends early, for example because the build fails, leaves a run without pictures and film.
+- An evaluation with `--no-video` leaves a run without a film, also if it had one. To keep the film, evaluate without that option.
+
+The move takes whole entries of the folder and follows no symlink. First the old ones move aside, into the folder `old` in `.eval-<run>-…`, `eval.json` before the others. Then the new ones move in, `eval.json` last. Only then are the old ones deleted.
+
+- **If a move fails,** everything goes back, and the run has its earlier verdict and media.
+- **If the program is killed during the move,** the run has no `eval.json` and counts as not evaluated. The `.eval-…` folder has an `eval.json` and a folder `old` with files in it. Nothing is lost: every file is in the run or in that folder. The evaluator never deletes it. The next evaluation of the run gives it a verdict again and names the folder.
+- **If the program is killed earlier,** the run is unchanged. The `.eval-…` folder has nothing in `old`, and the next evaluation of the run removes it once it is a day old.
 
 **What this cannot do.** A machine that was busy only for a moment is fast again when it is measured, so that run fails as before. The build and the server of a submission run as ordinary programs of the operator, so one that hides a process on purpose could still slow the machine down. `realism-bench check` does not make this measurement.
 

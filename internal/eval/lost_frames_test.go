@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/base64"
+	"errors"
 	"net/http/httptest"
 	"os"
 	"os/exec"
@@ -143,17 +144,22 @@ func TestFailureReasonNamesTheStepThatFailed(t *testing.T) {
 	}
 }
 
-// Probes that ended with an error never pass, also when every check that ran was fine.
+// Probes that ended with an error never pass, also when every check that ran was fine. The same holds for
+// a lost connection, which can hide a forbidden call.
 func TestProbeErrorNeverPasses(t *testing.T) {
 	ok := boolPtr(true)
-	for _, probeErr := range []error{nil, errLostFrames} {
+	lost := errors.New("connection lost")
+	for _, tc := range []struct {
+		probeErr, telemetryErr error
+		want                   string
+	}{{nil, nil, ""}, {errLostFrames, nil, errLostFrames.Error()}, {nil, lost, lost.Error()}, {errLostFrames, lost, errLostFrames.Error()}} {
 		rep := runstore.EvalReport{
 			HTTPStatus: 200, NonBlankRatio: 1, RailOK: ok, DeterminismOK: ok, ReloadOK: ok, SeedSensitiveOK: ok,
 			ParityOK: ok, MotionOK: ok, OffRailOK: ok,
 		}
-		setGateVerdict(&rep, tasks.Task{Scene: &tasks.SceneSpec{}}, probeSummary{NonBlankOK: true}, probeErr)
-		if rep.Passed != (probeErr == nil) || (rep.FailureReason == "") != (probeErr == nil) {
-			t.Errorf("error %v: passed=%v reason=%q", probeErr, rep.Passed, rep.FailureReason)
+		setGateVerdict(&rep, tasks.Task{Scene: &tasks.SceneSpec{}}, probeSummary{NonBlankOK: true}, tc.probeErr, tc.telemetryErr)
+		if rep.Passed != (tc.want == "") || rep.FailureReason != tc.want {
+			t.Errorf("%+v: passed=%v reason=%q", tc, rep.Passed, rep.FailureReason)
 		}
 	}
 }
@@ -368,7 +374,7 @@ for (const name of ['seek', 'setCamera']) {
 			defer sess.Close()
 			rep := runstore.EvalReport{HTTPStatus: status, ZeroAssetOK: boolPtr(true)}
 			p, err := runSceneProbes(ctx, sess.cdp, joinQuery(url, "lose="+tc.lose), 42, task, rail, pol, "", "", &rep)
-			setGateVerdict(&rep, task, p, err)
+			setGateVerdict(&rep, task, p, err, nil)
 			results := []*bool{rep.RailOK, rep.MotionOK, rep.DeterminismOK, rep.OffRailOK, rep.CounterfactualOK, rep.ReloadOK, rep.SeedSensitiveOK, rep.ParityOK}
 			for j, ok := range results {
 				if (ok != nil) != (j < tc.ends) || ok != nil && !*ok {

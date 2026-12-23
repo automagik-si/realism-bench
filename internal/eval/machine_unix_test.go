@@ -38,7 +38,15 @@ func TestLiveChromeTimeoutOnASlowMachine(t *testing.T) {
 		// No slow machine changes what the sign lights up.
 		noSign    = "\nObject.defineProperty(signLight, 'intensity', { get: () => 6.5, set() {} });\n"
 		slowStart = "\nfor (const end = performance.now() + 3500; performance.now() < end;);\n"
-		play0     = `
+		// Almost all of the picture is one color.
+		cover = `
+const api = window.realismBench;
+const cover = document.createElement('div');
+cover.style.cssText = 'position:fixed;inset:0;background:#000;z-index:9999;display:none';
+cover.innerHTML = '<div style="width:24px;height:24px;background:#fff"></div>';
+document.body.append(cover);
+`
+		play0 = `
 const benchPlay = window.realismBench.play;
 window.realismBench.play = (t) => {
   if (t === 0) { %s }
@@ -51,6 +59,7 @@ window.realismBench.play = (t) => {
 		name      string
 		add       string        // code added to the scene
 		frame     time.Duration // of the trivial page
+		limit     time.Duration // SeekRandomTimeout
 		film, fps bool
 		checks    int // of the machine
 		// noVerdict: the run is not evaluated, and its folder stays as it was.
@@ -64,6 +73,20 @@ window.realismBench.play = (t) => {
 		{name: "scene breaks a rule and hangs", add: hangs + "fetch('/x.png');\n", frame: time.Minute, wantReason: "forbidden runtime API called: fetch:/x.png"},
 		{name: "scene breaks a rule and blocks its thread", add: blocks + "document.createElement('canvas').getContext('2d').fillText('x', 0, 0);\n",
 			frame: time.Minute, wantReason: "forbidden runtime API called: Canvas2D.fillText"},
+		{name: "scene breaks a rule and blocks its thread in the same step", add: "\nwindow.realismBench.seek = () => { document.createElement('canvas').getContext('2d').fillText('x', 0, 0); for (;;); };\n",
+			limit: time.Second, frame: time.Minute, wantReason: "forbidden runtime API called: Canvas2D.fillText"},
+		{name: "blank picture before a step that hangs", add: cover + `
+const { seek } = api;
+let seeks = 0;
+api.seek = (...args) => (++seeks > 1 ? new Promise(() => {}) : (cover.style.display = 'block', seek(...args)));
+`, frame: time.Minute, wantReason: "blank frame (0."},
+		{name: "blank off-rail picture before a step that hangs", add: cover + `
+const { setCamera } = api;
+let moves = 0;
+api.setCamera = (...args) => (++moves > 1 ? new Promise(() => {}) : (cover.style.display = 'block', cover.replaceChildren(), setCamera(...args)));
+`, frame: time.Minute, wantReason: `off-rail camera pose "left" rendered blank`},
+		{name: "scene breaks the connection to Chrome on a slow machine", film: true, fps: true, frame: time.Minute, wantReason: "lost the connection to Chrome",
+			add: fmt.Sprintf(play0, "console.log('x'.repeat(5e7));")},
 		{name: "check fails after a slow start", add: noSign + slowStart, frame: time.Minute, wantReason: `counterfactual intervention "openSignE" failed: after the flip`},
 		{name: "check fails before a film that times out", add: noSign, film: true, frame: time.Minute, wantReason: `counterfactual intervention "openSignE" failed: after the flip`},
 		{name: "check fails before a step that hangs", frame: time.Minute, wantReason: "camera pose did not follow rail.json", add: `
@@ -127,7 +150,7 @@ api.seek = (...args) => (++seeks > 1 ? new Promise(() => {}) : seek(...args));
 			}
 
 			// An earlier evaluation of the same run.
-			for name, text := range map[string]string{"eval.json": `{"passed":true,"video_file":"showcase.mp4"}`, "showcase.mp4": "film", "screenshots/cp_0.png": "picture", "offrail/cp_0_left.png": "picture"} {
+			for name, text := range map[string]string{"eval.json": `{"passed":true,"video_file":"showcase.mp4"}`, "showcase.mp4": "film", "screenshots/cp_0.png": "picture", "offrail/cp_0_left.png": "picture", "offrail/cp_9_left.png": "picture", "segments/seg_9.mp4": "film"} {
 				if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0o644); err != nil {
 					t.Fatal(err)
 				}
@@ -159,6 +182,8 @@ api.seek = (...args) => (++seeks > 1 ? new Promise(() => {}) : seek(...args));
 
 			pol := DefaultPolicy()
 			switch {
+			case tc.limit > 0:
+				pol.SeekRandomTimeout = tc.limit
 			case strings.Contains(tc.add, hangs), strings.Contains(tc.add, blocks):
 				pol.SeekRandomTimeout = time.Second // the first seek hangs, so nothing else needs time
 			case strings.Contains(tc.add, "new Promise"):
@@ -192,7 +217,12 @@ api.seek = (...args) => (++seeks > 1 ? new Promise(() => {}) : seek(...args));
 			if tc.fps && rep.AvgFPS != 0 {
 				t.Errorf("got %.1f frames a second", rep.AvgFPS)
 			}
-			if before["eval.json"] == after["eval.json"] || before["screenshots/cp_0.png"] == after["screenshots/cp_0.png"] && rep.RailOK != nil {
+			for name, state := range before {
+				if name != "meta.json" && state != "folder" && after[name] == state {
+					t.Errorf("%s is still the one of the earlier evaluation", name)
+				}
+			}
+			if after["eval.json"] == "" || after["screenshots/cp_0.png"] == "" && rep.NonBlankRatio > 0 {
 				t.Errorf("the new results are not in the folder of the run: %v", after)
 			}
 		})
@@ -234,7 +264,7 @@ func folderState(t *testing.T, dir string) map[string]string {
 
 // A trivial page that hangs shows a slow machine within seconds, and a canceled evaluation ends at once.
 func TestTrivialPageThatHangs(t *testing.T) {
-	const setup = 8 // calls before the first frame
+	const setup = 9 // calls before the first frame
 	useChrome(t, "export FAKE_CHROME_THEN_HANGS=1; "+fakeDevTools(0, setup))
 	quiet := func(string) {}
 	start := time.Now()
@@ -252,58 +282,5 @@ func TestTrivialPageThatHangs(t *testing.T) {
 	}
 	if took := time.Since(start); took >= trivialStepLimit {
 		t.Errorf("a canceled check took %v", took)
-	}
-}
-
-// What is left when the results could not be moved, or the program was killed while it moved them: no
-// verdict in the folder of the run, and all results in one place or the other.
-func TestResultsThatCouldNotBeMoved(t *testing.T) {
-	st, err := runstore.Open(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	id, dir, err := st.NewRunDir("r-rain-window", "starter", "test")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := st.SaveMeta(dir, runstore.RunMeta{ID: id, Task: "r-rain-window", Harness: "starter", Model: "baseline"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := st.SaveEval(dir, runstore.EvalReport{Passed: true}); err != nil {
-		t.Fatal(err)
-	}
-	stale := filepath.Join(filepath.Dir(dir), resultsPrefix+filepath.Base(dir)+"-1")
-	if err := os.Mkdir(stale, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	old := time.Now().Add(-48 * time.Hour)
-	if err := os.Chtimes(stale, old, old); err != nil {
-		t.Fatal(err)
-	}
-	res, err := newResults(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(stale); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("the folder of a killed evaluation is still there: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(res.dir, "offrail", "cp_0_left.png"), []byte("new"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	// A folder in the place of the picture stops the move.
-	if err := os.MkdirAll(filepath.Join(dir, "offrail", "cp_0_left.png", "x"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	kept := res.dir
-	if err := res.save(st, runstore.EvalReport{RunID: id}); err == nil || !strings.Contains(err.Error(), kept) {
-		t.Fatalf("want an error that names %s, got: %v", kept, err)
-	}
-	res.discard()
-	if hasVerdict(t, dir) || !hasVerdict(t, kept) {
-		t.Errorf("verdict in the run: %v, next to it: %v; want only the second", hasVerdict(t, dir), hasVerdict(t, kept))
-	}
-	runs, err := st.List("")
-	if err != nil || len(runs) != 1 || runs[0].Meta.ID != id || runs[0].Eval != nil {
-		t.Errorf("want one run that is not evaluated, got %+v, %v", runs, err)
 	}
 }

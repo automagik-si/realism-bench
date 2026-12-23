@@ -95,8 +95,11 @@ type cdpClient struct {
 	consoleWarnings  []string
 	pageErrors       []string
 	disallowedReqs   []string
-	hookHits         []string // see runtimeAntiCheatJS
+	hookHits         []string // see hooks.js
 	contextLosses    []string
+	hooksReady       bool   // hooks.js runs in the page of the last navigation
+	glRenderer       string // of that page
+	gpuAdapter       string
 	enforceNetPolicy bool
 	transferBytes    int64
 	countingXfer     bool
@@ -168,15 +171,15 @@ func (c *cdpClient) handleEvent(m cdpMsg) {
 		if json.Unmarshal(m.Params, &p) != nil || p.Name != hookBinding {
 			return
 		}
-		kind, text, _ := strings.Cut(p.Payload, " ")
-		c.eventMu.Lock()
-		switch { // the page can call the binding itself, so the lists need a limit
-		case kind == "hit" && len(c.hookHits) < 64:
-			c.hookHits = mergeUnique(c.hookHits, text)
-		case kind == "lost" && len(c.contextLosses) < 16:
-			c.contextLosses = mergeUnique(c.contextLosses, text)
-		}
-		c.eventMu.Unlock()
+		c.hookReport(p.Payload)
+
+	// hooks.js runs in frames too, but a frame can live in another process, which this session does not see.
+	case "Page.frameAttached":
+		c.hookReport("hit iframe")
+	case "Page.windowOpen":
+		c.hookReport("hit window.open")
+	case "Media.playerCreated": // also for a data: URL in HTML, which is no request and calls no hook
+		c.hookReport("hit HTMLMediaElement")
 
 	case "Runtime.exceptionThrown":
 		var p struct {

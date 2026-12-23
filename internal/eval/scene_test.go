@@ -194,11 +194,8 @@ srv.listen(%d, '127.0.0.1');`, port)), 0o644)
 	}
 	waitForCanvasPage(t, sess.cdp, baseURL, time.Minute)
 
-	// Trigger every hooked API and verify each is recorded in window.__rbHookHits
-	var got struct {
-		Hits   []string `json:"hits"`
-		Errors []string `json:"errors"`
-	}
+	// Trigger every hooked API and verify that each is reported
+	var errs []string
 	err = sess.cdp.evalJSON(`(async () => {
 		const errors = [];
 		const failed = (what, e) => errors.push(what + ': ' + e);
@@ -211,15 +208,19 @@ srv.listen(%d, '127.0.0.1');`, port)), 0o644)
 		try { new DecompressionStream('gzip'); } catch (e) { failed('DecompressionStream', e); }
 		try { document.createElement('iframe'); } catch (e) { failed('iframe', e); }
 		try { createImageBitmap(document.getElementById('c')).catch(() => {}); } catch (e) { failed('createImageBitmap', e); }
-		return { hits: window.__rbHookHits || [], errors };
-	})()`, &got)
+		return errors;
+	})()`, &errs)
 	if err != nil {
 		t.Fatalf("trigger hooks: %v", err)
 	}
-	joined := strings.Join(got.Hits, ",")
+	hits, _, err := collectHookHits(sess.cdp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(hits, ",")
 	for _, want := range []string{"HTMLImageElement.src", "Canvas2D.fillText", "FontFace", "fetch:", "XMLHttpRequest:", "WebAssembly.compile", "DecompressionStream", "iframe", "createImageBitmap"} {
 		if !strings.Contains(joined, want) {
-			t.Errorf("expected runtime hook %q to trigger; got %v; errors thrown by the triggers: %q", want, got.Hits, got.Errors)
+			t.Errorf("expected runtime hook %q to trigger; got %v; errors thrown by the triggers: %q", want, hits, errs)
 		}
 	}
 }

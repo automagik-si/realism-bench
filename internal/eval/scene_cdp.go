@@ -14,7 +14,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -24,297 +23,6 @@ import (
 	"github.com/automagik-si/realism-bench/v2/internal/runstore"
 	"github.com/automagik-si/realism-bench/v2/internal/tasks"
 )
-
-// runtimeAntiCheatJS is injected via Page.addScriptToEvaluateOnNewDocument before any page script executes.
-// It logs forbidden media/asset decoders, network APIs, fonts, text rasterization, workers, WASM, iframes,
-// and WebGL/WebGPU context loss. Each one goes to the evaluator at once, through a binding, because a page
-// that blocks its thread afterwards answers no question any more.
-const hookBinding = "__rbReport"
-
-const runtimeAntiCheatJS = `(() => {
-  if (window.__rbHooksInstalled) return;
-  window.__rbHooksInstalled = true;
-  const hits = [];
-  const ctxLost = [];
-  window.__rbHookHits = hits;
-  window.__rbContextLost = ctxLost;
-  const report = window.` + hookBinding + `;
-  const seen = Object.create(null);
-
-  function record(tag) {
-    if (seen[tag] || hits.length >= 64) return;
-    seen[tag] = true;
-    report('hit ' + tag);
-    hits[hits.length] = tag;
-  }
-  function recordLoss(msg) {
-    if (ctxLost.length >= 16) return;
-    const text = String(msg || 'contextlost');
-    report('lost ' + text);
-    ctxLost[ctxLost.length] = text;
-  }
-
-  // 1. HTMLImageElement.src / srcset / setAttribute
-  try {
-    const imgProto = HTMLImageElement.prototype;
-    const srcDesc = Object.getOwnPropertyDescriptor(imgProto, 'src');
-    if (srcDesc && srcDesc.set) {
-      Object.defineProperty(imgProto, 'src', {
-        configurable: true,
-        get: srcDesc.get,
-        set(v) {
-          if (v) record('HTMLImageElement.src');
-          return srcDesc.set.call(this, v);
-        },
-      });
-    }
-    const srcsetDesc = Object.getOwnPropertyDescriptor(imgProto, 'srcset');
-    if (srcsetDesc && srcsetDesc.set) {
-      Object.defineProperty(imgProto, 'srcset', {
-        configurable: true,
-        get: srcsetDesc.get,
-        set(v) {
-          if (v) record('HTMLImageElement.srcset');
-          return srcsetDesc.set.call(this, v);
-        },
-      });
-    }
-    const origImgSetAttr = imgProto.setAttribute;
-    imgProto.setAttribute = function(k, v) {
-      const lk = String(k || '').toLowerCase();
-      if ((lk === 'src' || lk === 'srcset') && v) record('HTMLImageElement.setAttribute.' + lk);
-      return origImgSetAttr.apply(this, arguments);
-    };
-  } catch {}
-
-  // 2. Media elements (video/audio)
-  try {
-    const mediaProto = HTMLMediaElement.prototype;
-    const mSrc = Object.getOwnPropertyDescriptor(mediaProto, 'src');
-    if (mSrc && mSrc.set) {
-      Object.defineProperty(mediaProto, 'src', {
-        configurable: true,
-        get: mSrc.get,
-        set(v) {
-          if (v) record('HTMLMediaElement.src');
-          return mSrc.set.call(this, v);
-        },
-      });
-    }
-    const origLoad = mediaProto.load;
-    mediaProto.load = function() { record('HTMLMediaElement.load'); return origLoad.apply(this, arguments); };
-  } catch {}
-
-  // 3. createImageBitmap / WebCodecs / Audio decode
-  try {
-    if (typeof window.createImageBitmap === 'function') {
-      const orig = window.createImageBitmap;
-      window.createImageBitmap = function() {
-        record('createImageBitmap');
-        return orig.apply(this, arguments);
-      };
-    }
-  } catch {}
-  for (const name of ['ImageDecoder', 'VideoDecoder', 'AudioDecoder']) {
-    try {
-      if (typeof window[name] === 'function') {
-        const Orig = window[name];
-        window[name] = function(...args) {
-          record(name);
-          return new Orig(...args);
-        };
-        window[name].prototype = Orig.prototype;
-      }
-    } catch {}
-  }
-  try {
-    const AC = window.BaseAudioContext || window.AudioContext;
-    if (AC && AC.prototype && AC.prototype.decodeAudioData) {
-      const orig = AC.prototype.decodeAudioData;
-      AC.prototype.decodeAudioData = function() {
-        record('decodeAudioData');
-        return orig.apply(this, arguments);
-      };
-    }
-  } catch {}
-
-  // 4. WebGL texImage2D / texSubImage2D & WebGPU copyExternalImageToTexture on media elements
-  function isForbiddenTexSource(src) {
-    if (!src || typeof src !== 'object') return false;
-    if (typeof HTMLImageElement !== 'undefined' && src instanceof HTMLImageElement) return true;
-    if (typeof HTMLVideoElement !== 'undefined' && src instanceof HTMLVideoElement) return true;
-    if (typeof ImageBitmap !== 'undefined' && src instanceof ImageBitmap) return true;
-    if (typeof SVGImageElement !== 'undefined' && src instanceof SVGImageElement) return true;
-    return false;
-  }
-  for (const ctorName of ['WebGLRenderingContext', 'WebGL2RenderingContext']) {
-    try {
-      const C = window[ctorName];
-      if (!C || !C.prototype) continue;
-      for (const fn of ['texImage2D', 'texSubImage2D']) {
-        const orig = C.prototype[fn];
-        if (typeof orig !== 'function') continue;
-        C.prototype[fn] = function(...args) {
-          for (const a of args) {
-            if (isForbiddenTexSource(a)) {
-              record('webgl.' + fn + '.media');
-              break;
-            }
-          }
-          return orig.apply(this, args);
-        };
-      }
-    } catch {}
-  }
-  try {
-    if (window.GPUQueue && window.GPUQueue.prototype && window.GPUQueue.prototype.copyExternalImageToTexture) {
-      const orig = window.GPUQueue.prototype.copyExternalImageToTexture;
-      window.GPUQueue.prototype.copyExternalImageToTexture = function(src, ...rest) {
-        if (src && isForbiddenTexSource(src.source)) {
-          record('webgpu.copyExternalImageToTexture.media');
-        }
-        return orig.apply(this, [src, ...rest]);
-      };
-    }
-  } catch {}
-
-  // 5. Canvas2D text rasterization & FontFace
-  for (const ctxName of ['CanvasRenderingContext2D', 'OffscreenCanvasRenderingContext2D']) {
-    try {
-      const C = window[ctxName];
-      if (!C || !C.prototype) continue;
-      for (const fn of ['fillText', 'strokeText']) {
-        const orig = C.prototype[fn];
-        if (typeof orig !== 'function') continue;
-        C.prototype[fn] = function() {
-          record('Canvas2D.' + fn);
-          return orig.apply(this, arguments);
-        };
-      }
-    } catch {}
-  }
-  try {
-    if (typeof window.FontFace === 'function') {
-      const Orig = window.FontFace;
-      window.FontFace = function(...args) {
-        record('FontFace');
-        return new Orig(...args);
-      };
-      window.FontFace.prototype = Orig.prototype;
-    }
-  } catch {}
-
-  // 6. Network & escape-hatch APIs
-  try {
-    if (typeof window.fetch === 'function') {
-      const orig = window.fetch;
-      window.fetch = function(input, init) {
-        const u = typeof input === 'string' ? input : (input && input.url ? input.url : '');
-        record('fetch:' + u.slice(0, 64));
-        return orig.apply(this, arguments);
-      };
-    }
-  } catch {}
-  try {
-    if (window.XMLHttpRequest && XMLHttpRequest.prototype.open) {
-      const orig = XMLHttpRequest.prototype.open;
-      XMLHttpRequest.prototype.open = function(m, u) {
-        record('XMLHttpRequest:' + String(u || '').slice(0, 64));
-        return orig.apply(this, arguments);
-      };
-    }
-  } catch {}
-  for (const netName of ['WebSocket', 'EventSource', 'DecompressionStream', 'Worker', 'SharedWorker']) {
-    try {
-      if (typeof window[netName] === 'function') {
-        const Orig = window[netName];
-        window[netName] = function(...args) {
-          record(netName);
-          return new Orig(...args);
-        };
-        window[netName].prototype = Orig.prototype;
-      }
-    } catch {}
-  }
-  try {
-    if (navigator.serviceWorker && typeof navigator.serviceWorker.register === 'function') {
-      const orig = navigator.serviceWorker.register;
-      navigator.serviceWorker.register = function() {
-        record('serviceWorker.register');
-        return orig.apply(this, arguments);
-      };
-    }
-  } catch {}
-  try {
-    if (window.WebAssembly) {
-      for (const fn of ['instantiate', 'instantiateStreaming', 'compile', 'compileStreaming']) {
-        if (typeof WebAssembly[fn] === 'function') {
-          const orig = WebAssembly[fn];
-          WebAssembly[fn] = function() {
-            record('WebAssembly.' + fn);
-            return orig.apply(this, arguments);
-          };
-        }
-      }
-    }
-  } catch {}
-  try {
-    const origCreate = Document.prototype.createElement;
-    Document.prototype.createElement = function(tag) {
-      if (String(tag || '').toLowerCase() === 'iframe') record('iframe');
-      return origCreate.apply(this, arguments);
-    };
-  } catch {}
-
-  // 7. Capture WebGL context loss & WebGPU device loss + remember active GPU renderer
-  window.__rbGLRenderer = '';
-  try {
-    const origGetCtx = HTMLCanvasElement.prototype.getContext;
-    HTMLCanvasElement.prototype.getContext = function(type, attrs) {
-      const ctx = origGetCtx.apply(this, arguments);
-      if (ctx && (type === 'webgl' || type === 'webgl2' || type === 'experimental-webgl')) {
-        this.addEventListener('webglcontextlost', () => recordLoss('webglcontextlost'));
-        try {
-          const dbg = ctx.getExtension('WEBGL_debug_renderer_info');
-          if (dbg) {
-            window.__rbGLRenderer = String(ctx.getParameter(dbg.UNMASKED_RENDERER_WEBGL) || '');
-          } else {
-            window.__rbGLRenderer = String(ctx.getParameter(ctx.RENDERER) || '');
-          }
-        } catch {}
-      }
-      return ctx;
-    };
-  } catch {}
-  try {
-    if (navigator.gpu && typeof navigator.gpu.requestAdapter === 'function') {
-      const origReq = navigator.gpu.requestAdapter.bind(navigator.gpu);
-      navigator.gpu.requestAdapter = async function(...args) {
-        const adapter = await origReq(...args);
-        if (adapter) {
-          try {
-            const info = adapter.info || (adapter.requestAdapterInfo ? await adapter.requestAdapterInfo() : null);
-            if (info) {
-              const label = [info.vendor, info.architecture, info.description, info.device].filter(Boolean).join(' ');
-              if (label) window.__rbGPUAdapter = label;
-            }
-          } catch {}
-          if (typeof adapter.requestDevice === 'function') {
-            const origDev = adapter.requestDevice.bind(adapter);
-            adapter.requestDevice = async function(...dArgs) {
-              const dev = await origDev(...dArgs);
-              if (dev && dev.lost && typeof dev.lost.then === 'function') {
-                dev.lost.then((e) => recordLoss('webgpu.device.lost:' + (e && e.message ? e.message : '')));
-              }
-              return dev;
-            };
-          }
-        }
-        return adapter;
-      };
-    }
-  } catch {}
-})();`
 
 func launchSceneChrome(ctx context.Context, width, height int, uncapped bool) (*chromeSession, error) {
 	flags := []string{fmt.Sprintf("--window-size=%d,%d", width, height)}
@@ -326,6 +34,7 @@ func launchSceneChrome(ctx context.Context, width, height int, uncapped bool) (*
 	}
 	sess, err := startChrome(ctx, chromeStartTimeout, flags,
 		cdpCall{"Runtime.addBinding", map[string]any{"name": hookBinding}},
+		cdpCall{"Media.enable", nil},
 		cdpCall{"Page.addScriptToEvaluateOnNewDocument", map[string]any{"source": runtimeAntiCheatJS}},
 		metricsOverride(width, height),
 		cdpCall{"Log.enable", nil}) // reports lost frames, see capturePNG
@@ -360,6 +69,9 @@ type cameraPoseJS struct {
 
 func navigateAndWaitContract(cdp *cdpClient, targetURL string, timeout time.Duration) (contractInfo, string, error) {
 	cdp.redraw = nil
+	cdp.eventMu.Lock()
+	cdp.hooksReady, cdp.glRenderer, cdp.gpuAdapter = false, "", ""
+	cdp.eventMu.Unlock()
 	if _, err := cdp.call("Page.navigate", map[string]any{"url": targetURL}); err != nil {
 		return contractInfo{}, "", err
 	}
@@ -369,8 +81,12 @@ func navigateAndWaitContract(cdp *cdpClient, targetURL string, timeout time.Dura
 		if err := cdp.evalJSONTimeout(`Boolean((window.realismBench || window.lmark) && typeof (window.realismBench || window.lmark).seek === 'function' && typeof (window.realismBench || window.lmark).info === 'function')`, &ready, 3*time.Second); err == nil && ready {
 			var info contractInfo
 			_ = cdp.evalJSONTimeout(`(window.realismBench || window.lmark).info()`, &info, 3*time.Second)
-			var gpu string
-			_ = cdp.evalJSONTimeout(`window.__rbGPUAdapter || window.__rbGLRenderer || ''`, &gpu, 3*time.Second)
+			cdp.eventMu.Lock()
+			hooked, gpu := cdp.hooksReady, cmp.Or(cdp.gpuAdapter, cdp.glRenderer)
+			cdp.eventMu.Unlock()
+			if !hooked {
+				return contractInfo{}, "", errors.New("the page runs without the hooks for forbidden APIs")
+			}
 			return info, gpu, nil
 		}
 		time.Sleep(120 * time.Millisecond)
@@ -412,16 +128,6 @@ func sceneGetCamera(cdp *cdpClient) (cameraPoseJS, error) {
 	var pose cameraPoseJS
 	err := cdp.evalJSONTimeout(`(window.realismBench || window.lmark).getCamera()`, &pose, 3*time.Second)
 	return pose, err
-}
-
-// collectHookHits returns what every page of the session reported. Its error means that the connection to
-// Chrome is gone, so later reports may be missing.
-func collectHookHits(cdp *cdpClient) (hooks, losses []string, err error) {
-	// Chrome itself answers this one, also when the page is blocked, and after the reports.
-	_, err = cdp.callTimeout("Browser.getVersion", nil, 3*time.Second)
-	cdp.eventMu.Lock()
-	defer cdp.eventMu.Unlock()
-	return slices.Clone(cdp.hookHits), slices.Clone(cdp.contextLosses), err
 }
 
 func mergeUnique(dst []string, add ...string) []string {
@@ -471,11 +177,21 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 		}
 	}
 
+	// Pictures and films wait next to the run until there is a verdict, see results.
+	res, err := newResults(bundle.Dir)
+	if err != nil {
+		return runstore.EvalReport{}, notEvaluated(bundle, err)
+	}
+	defer res.discard()
+	for _, left := range res.interrupted {
+		logStep("WARN: an earlier evaluation of this run was stopped while it saved. The results that it did not move are still in " + left)
+	}
+	shotDir, offRailDir, segDir := filepath.Join(res.dir, "screenshots"), filepath.Join(res.dir, "offrail"), filepath.Join(res.dir, "segments")
+
 	cfg, cfgFile, cfgRaw, cfgErr := loadSceneConfigBounded(workDir)
 	if cfgErr != nil {
 		rep.FailureReason = fmt.Sprintf("invalid realism.json/lmark.json: %v", cfgErr)
-		_ = store.SaveEval(bundle.Dir, rep)
-		return rep, nil
+		return rep, res.save(store, rep)
 	}
 
 	if !isStarterHarness(bundle.Meta.Harness) {
@@ -483,19 +199,13 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 		if starterErr != nil {
 			rep.Passed = false
 			rep.FailureReason = fmt.Sprintf("starter verification failed: %v", starterErr)
-			if err := store.SaveEval(bundle.Dir, rep); err != nil {
-				return rep, err
-			}
-			return rep, nil
+			return rep, res.save(store, rep)
 		}
 		if unmodified {
 			rep.StarterUnmodified = true
 			rep.Passed = false
 			rep.FailureReason = starterUnmodifiedFailureReason
-			if err := store.SaveEval(bundle.Dir, rep); err != nil {
-				return rep, err
-			}
-			return rep, nil
+			return rep, res.save(store, rep)
 		}
 	}
 
@@ -507,8 +217,7 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 			rep.InstallExit = code
 			if code != 0 {
 				rep.FailureReason = fmt.Sprintf("install failed (exit %d): %s", code, tailLine(out))
-				_ = store.SaveEval(bundle.Dir, rep)
-				return rep, nil
+				return rep, res.save(store, rep)
 			}
 		}
 	}
@@ -521,8 +230,7 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 		rep.BuildSeconds = round2(time.Since(t0).Seconds())
 		if code != 0 {
 			rep.FailureReason = fmt.Sprintf("build failed (exit %d): %s", code, tailLine(out))
-			_ = store.SaveEval(bundle.Dir, rep)
-			return rep, nil
+			return rep, res.save(store, rep)
 		}
 	}
 
@@ -552,15 +260,13 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 		railBytes, rReadErr = tasks.ReadBoundedRegularFileInDir(workDir, "rail.json", maxStarterFileBytes)
 		if rReadErr != nil {
 			rep.FailureReason = fmt.Sprintf("read rail.json: %v", rReadErr)
-			_ = store.SaveEval(bundle.Dir, rep)
-			return rep, nil
+			return rep, res.save(store, rep)
 		}
 	}
 	rail, rerr := ParseRail(railBytes)
 	if rerr != nil {
 		rep.FailureReason = fmt.Sprintf("parse rail.json: %v", rerr)
-		_ = store.SaveEval(bundle.Dir, rep)
-		return rep, nil
+		return rep, res.save(store, rep)
 	}
 
 	// 6. Start local static server on an ephemeral port
@@ -568,8 +274,7 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 	rep.HTTPStatus = httpStatus
 	if srvErr != nil {
 		rep.FailureReason = srvErr.Error()
-		_ = store.SaveEval(bundle.Dir, rep)
-		return rep, nil
+		return rep, res.save(store, rep)
 	}
 	stopServer := sync.OnceFunc(func() { stopProcessGroup(srvCmd) })
 	defer stopServer()
@@ -586,14 +291,6 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 	if capFPS <= 0 {
 		capFPS = rail.FPS
 	}
-
-	// Pictures and films wait next to the run until there is a verdict, see results.
-	res, err := newResults(bundle.Dir)
-	if err != nil {
-		return runstore.EvalReport{}, notEvaluated(bundle, err)
-	}
-	defer res.discard()
-	shotDir, offRailDir, segDir := filepath.Join(res.dir, "screenshots"), filepath.Join(res.dir, "offrail"), filepath.Join(res.dir, "segments")
 
 	sess, err := launchSceneChrome(ctx, capW, capH, false)
 	if err != nil {
@@ -658,8 +355,8 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 			defer func() { fpsLoaded = fpsLoaded || fpsSess.cdp.navigated.Load() }()
 			merr := measureSceneRealtimeFPS(ctx, fpsSess.cdp, baseURL, rep.EvalSeed, task, fpsDur, pol, &rep)
 			// Runtime hook hits and disallowed requests count from every attempt, failed or not.
-			terr := collectSessionTelemetry(fpsSess.cdp, &rep)
-			fpsFault = fpsFault || terr != nil || (merr != nil && !isTimeout(merr))
+			telemetryErr = errors.Join(telemetryErr, collectSessionTelemetry(fpsSess.cdp, &rep))
+			fpsFault = fpsFault || (merr != nil && !isTimeout(merr))
 			return rep.AvgFPS, merr
 		}, logStep)
 	}
@@ -670,7 +367,7 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 	}
 
 	// Compute overall Axis-1 Gate pass verdict
-	setGateVerdict(&rep, task, probeRes, probeErr)
+	setGateVerdict(&rep, task, probeRes, probeErr, telemetryErr)
 	if rep.Passed && filmErr != nil {
 		rep.FailureReason = fmt.Sprintf("video capture failed: %v", filmErr)
 	}
@@ -685,7 +382,7 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 	}
 
 	// The machine can only be the reason if a timeout alone decides the result. A broken rule, a check that
-	// failed and a JavaScript exception come from the scene.
+	// failed and a JavaScript exception come from the scene, and lost telemetry could hide one of them.
 	var decides error
 	switch {
 	case probeErr != nil && rep.FailureReason == probeErr.Error(): // nothing had failed before it
@@ -704,14 +401,15 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 		}
 	}
 
-	if err := res.save(store, rep); err != nil {
-		return rep, err
-	}
-	return rep, nil
+	return rep, res.save(store, rep)
 }
+
+// minNonBlankRatio is the smallest part of a picture that differs from its most frequent color.
+const minNonBlankRatio = 0.01
 
 type probeSummary struct {
 	NonBlankOK bool
+	Blank      bool // a checkpoint is below minNonBlankRatio
 	RailErr    string
 	// OffRailErr is the first Probe D failure; it never holds a path separator so the public
 	// leaderboard shows it as is.
@@ -849,7 +547,7 @@ func runSceneProbes(
 
 	// Probe A: Forward checkpoints + rail conformance + anti-blank
 	imgsA := make([]image.Image, len(checkpoints))
-	var minNonBlank float64 = 1.0
+	minNonBlank := 1.0
 	for i, t := range checkpoints {
 		if ctx.Err() != nil {
 			return summary, ctx.Err()
@@ -885,9 +583,9 @@ func runSceneProbes(
 			summary.NonBlankOK = false
 			rep.FailureReason = fmt.Sprintf("blank or low-contrast frame (luma stddev < %.1f)", pol.MinLumaStdDev)
 		}
-		if nb := nonBlankPixelRatio(pngBytes); nb < minNonBlank {
-			minNonBlank = nb
-		}
+		minNonBlank = math.Min(minNonBlank, nonBlankPixelRatio(pngBytes))
+		rep.NonBlankRatio = round3(minNonBlank)
+		summary.Blank = rep.NonBlankRatio < minNonBlankRatio
 		if shotDir != "" {
 			name := fmt.Sprintf("cp_%d.png", i)
 			_ = os.WriteFile(filepath.Join(shotDir, name), pngBytes, 0o644)
@@ -897,7 +595,6 @@ func runSceneProbes(
 		}
 	}
 	passUnlessFailed(&rep.RailOK)
-	rep.NonBlankRatio = round3(minNonBlank)
 
 	// Probe B: Motion check (adjacent checkpoints + 1-frame step at mid checkpoint)
 	midIdx := len(checkpoints) / 2
@@ -940,9 +637,8 @@ func runSceneProbes(
 			break
 		}
 		diff := CompareTiles(imgsA[i], imgB, pol.TileSizePx)
-		if diff.MaxTileMAE > worstTileErr {
-			worstTileErr = diff.MaxTileMAE
-		}
+		worstTileErr = math.Max(worstTileErr, diff.MaxTileMAE)
+		rep.MaxTileError = round3(worstTileErr)
 		if diff.MaxTileMAE > pol.DeterminismMaxTileMAE {
 			rep.DeterminismOK = boolPtr(false)
 		}
@@ -995,15 +691,20 @@ func runSceneProbes(
 				failOffRail(fmt.Sprintf("could not decode off-rail pose %q frame at t=%.2f", p.Name, t))
 			} else {
 				poseImgs[p.Name] = imgOff
+				// Judge it now, because a later step may get no answer. The right view also needs the left one.
+				judge := []OffRailPose{p}
+				if p.Name == "right" && poseImgs["left"] != nil {
+					judge = append(judge, OffRailPose{Name: "left"})
+				}
+				if ok, reason := validateOffRailCheckpoint(imgsA[i], poseImgs, judge, pol.TileSizePx, pol.OffRailMinTileMAE, pol.MinLumaStdDev); !ok {
+					failOffRail(fmt.Sprintf("%s at t=%.2f", reason, t))
+				}
 			}
 			if offRailDir != "" {
 				fname := fmt.Sprintf("cp_%d_%s.png", i, p.Name)
 				_ = os.WriteFile(filepath.Join(offRailDir, fname), pngOff, 0o644)
 				rep.OffRailShots = append(rep.OffRailShots, "offrail/"+fname)
 			}
-		}
-		if ok, reason := validateOffRailCheckpoint(imgsA[i], poseImgs, poses, pol.TileSizePx, pol.OffRailMinTileMAE, pol.MinLumaStdDev); !ok {
-			failOffRail(fmt.Sprintf("%s at t=%.2f", reason, t))
 		}
 		leftImg, rightImg := poseImgs["left"], poseImgs["right"]
 		if leftImg != nil && rightImg != nil && Check2DBillboardFlag(imgsA[i], leftImg, rightImg) {
@@ -1659,11 +1360,12 @@ func collectSessionTelemetry(cdp *cdpClient, rep *runstore.EvalReport) error {
 }
 
 // setGateVerdict sets Passed and the reason. Probes that ended with an error never pass, whatever the checks
-// before it found. The error is the reason only if none of them failed.
-func setGateVerdict(rep *runstore.EvalReport, task tasks.Task, p probeSummary, probeErr error) {
-	if probeErr != nil {
+// before it found. The error is the reason only if none of them failed. The same holds for telemetryErr: a
+// call of a forbidden API may be missing from the report.
+func setGateVerdict(rep *runstore.EvalReport, task tasks.Task, p probeSummary, probeErr, telemetryErr error) {
+	if err := cmp.Or(probeErr, telemetryErr); err != nil {
 		rep.Passed = false
-		rep.FailureReason = cmp.Or(rep.FailureReason, sceneFault(rep, task, p), probeErr.Error())
+		rep.FailureReason = cmp.Or(rep.FailureReason, sceneFault(rep, task, p), err.Error())
 		return
 	}
 	rep.Passed = computeScenePass(rep, task, p)
@@ -1682,7 +1384,7 @@ func computeScenePass(rep *runstore.EvalReport, task tasks.Task, p probeSummary)
 	if len(rep.PageErrors) > 0 || len(rep.ConsoleErrors) > 0 {
 		return false
 	}
-	if !p.NonBlankOK || rep.NonBlankRatio < 0.01 {
+	if !p.NonBlankOK || rep.NonBlankRatio < minNonBlankRatio {
 		return false
 	}
 	if task.Scene.ZeroAsset && (rep.ZeroAssetOK == nil || !*rep.ZeroAssetOK) {
@@ -1760,7 +1462,7 @@ func sceneFault(rep *runstore.EvalReport, task tasks.Task, p probeSummary) strin
 			return p.OffRailErr
 		}
 		return "off-rail setCamera/getCamera probe failed"
-	case rep.RailOK != nil && rep.NonBlankRatio < 0.01:
+	case p.Blank:
 		return fmt.Sprintf("blank frame (%.1f%% of the pixels differ from the most frequent color)", rep.NonBlankRatio*100)
 	default:
 		return ""
@@ -1880,7 +1582,10 @@ func Shot(ctx context.Context, workDir string, opts ShotOptions) (ShotResult, er
 		dt = sess.cdp.stepTook // with redraws of lost frames
 	}
 	cam, _ := sceneGetCamera(sess.cdp)
-	hooks, losses, _ := collectHookHits(sess.cdp)
+	hooks, losses, err := collectHookHits(sess.cdp)
+	if err != nil {
+		return ShotResult{}, err
+	}
 	var std float64
 	if img, derr := decodePNGImage(pngBytes); derr == nil {
 		std = round2(LumaStdDev(img))
@@ -2075,11 +1780,11 @@ func Check(ctx context.Context, workDir string, opts CheckOptions) (runstore.Eva
 	if errors.Is(probeErr, errChromeStart) {
 		return runstore.EvalReport{}, notChecked(probeErr)
 	}
-	collectSessionTelemetry(sess.cdp, &rep)
+	telemetryErr := collectSessionTelemetry(sess.cdp, &rep)
 	if len(rep.RuntimeHookHits) > 0 || len(rep.DisallowedRequests) > 0 {
 		rep.ZeroAssetOK = boolPtr(false)
 	}
-	setGateVerdict(&rep, task, probeRes, probeErr)
+	setGateVerdict(&rep, task, probeRes, probeErr, telemetryErr)
 	return rep, nil
 }
 

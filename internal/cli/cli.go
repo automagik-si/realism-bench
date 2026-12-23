@@ -565,7 +565,7 @@ func cmdRun(ctx context.Context, args []string) error {
 func cmdEval(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("eval", flag.ExitOnError)
 	videoSec := fs.Int("video-seconds", 0, "override showcase video capture duration (seconds)")
-	skipVideo := fs.Bool("no-video", false, "skip showcase.mp4 capture")
+	skipVideo := fs.Bool("no-video", false, "skip showcase.mp4 capture; removes the film of an earlier evaluation")
 	skipFPS := fs.Bool("no-fps", false, "skip separate real-time wall-clock FPS pass")
 	posArgs, flagArgs := splitPositionalAndFlags(fs, args)
 	if err := fs.Parse(flagArgs); err != nil {
