@@ -7,7 +7,7 @@ import { MoreRounds, RoundCard, sureText } from "../components/RoundCard";
 import { LOOK_MS, startFeed, type Answer, type Feed, type FeedState } from "../feed.ts";
 import { dropFilm, preloadFilms } from "../filmLoads.ts";
 import { dayOf, forget, keep, remember, streak, withRound, withVote, type Kind, type Memory, type Outcome } from "../memory.ts";
-import { difference, gamesOf, modelsOf, type Film, type Models } from "../models.ts";
+import { apiPrice, difference, gamesOf, modelsOf, type Film, type Models } from "../models.ts";
 import { Link } from "../nav";
 import { modelName } from "../plain.ts";
 import { sceneName } from "../scenes.ts";
@@ -132,7 +132,7 @@ export function Vote() {
         <div className="buttons">
           {phase === "offline" && <button type="button" className="button" onClick={feed.retry}>Try again</button>}
           {phase === "empty" && start.kind !== "free" && <button type="button" className="button" onClick={() => play("free")}>Play another round</button>}
-          <Link className="button quiet" href="/choose">Choose a model</Link>
+          <Link className="button quiet" href="/your-model">Find your model</Link>
         </div>
       </div>
     );
@@ -436,8 +436,8 @@ const nameOf = (run?: RunBundle | null) => (run ? modelName(run.meta) : "Unknown
 
 function Name({ run, film, chosen }: { run?: RunBundle | null; film: Film | null; chosen: boolean }) {
   if (!run) return null;
-  const cost = film?.cost && !film.cost.low ? `${costText(film.cost.usd)}${film.scene.cost_basis === "electricity" ? " electricity" : ""}` : film ? "cost unknown" : "";
-  const facts = [timeText(film?.seconds ?? run.meta.wall_s, ""), cost, film?.row.is_local && "on one computer", film?.scene.mixed_models && "other models helped"];
+  const price = apiPrice(film);
+  const facts = [timeText(film?.seconds ?? run.meta.wall_s, ""), film && (film.row.is_local ? "runs on one computer" : price ? costText(price) : "price unknown"), film?.scene.mixed_models && "other models helped"];
   return (
     <figcaption className="feed-name">
       {chosen && <em>Your pick</em>}
@@ -539,7 +539,7 @@ function Menu({ now, models, memory, kept, days, dailyOpen, onPlay, onClose, onF
         <div className="buttons">
           {dailyOpen && <button type="button" className="button" onClick={() => onPlay("daily")}>Today&apos;s round</button>}
           <button type="button" className="button quiet" onClick={() => onPlay("free")}>New round</button>
-          <Link className="button quiet" href="/choose">Choose a model</Link>
+          <Link className="button quiet" href="/your-model">Find your model</Link>
         </div>
         <MoreRounds rounds={memory.rounds} onPlay={onPlay} />
         <h2>Your votes</h2>

@@ -323,3 +323,42 @@ test("a shared link carries only models of this site", () => {
   assert.deepEqual(readCard("#top=Buy%20now,%E0%A4%A,gpt-6.3-astra,gpt-6.3-astra", ["gpt-6.3-astra"]), ["gpt-6.3-astra"]);
   assert.deepEqual(readCard("#other", ["gpt-6.3-astra"]), []);
 });
+
+/* The page that names a model */
+
+test("the needs follow the rules of the start page, and few votes say that they are few", async () => {
+  const { createServer } = await import("vite");
+  const { fileURLToPath } = await import("node:url");
+  const vite = await createServer({ root: fileURLToPath(new URL("..", import.meta.url)), server: { middlewareMode: true, hmr: false, ws: false }, appType: "custom", logLevel: "error" });
+  try {
+    const { fits, choices, howSure } = await vite.ssrLoadModule("/src/pages/YourModel.tsx");
+    const none = new Set();
+    const any = { need: "", time: "" };
+    const priced = { model: "a", cost_basis: "billed", has_cost: true, avg_cost_usd: 0.4, avg_wall_s: 600, scene_scores: [] };
+    const local = { ...priced, is_local: true, cost_basis: "electricity", avg_cost_usd: 0.01 };
+    assert.equal(fits(priced, { ...any, need: "price" }, none), true);
+    assert.equal(fits({ ...priced, avg_cost_usd: 1 }, { ...any, need: "price" }, none), false);
+    assert.equal(fits({ ...priced, has_cost: false, avg_cost_usd: undefined }, { ...any, need: "price" }, none), false);
+    // Electricity is not an API price, however low it is.
+    assert.equal(fits(local, { ...any, need: "price" }, none), false);
+    assert.deepEqual([fits(local, { ...any, need: "local" }, none), fits(priced, { ...any, need: "local" }, none)], [true, false]);
+
+    const m = modelsOf(board);
+    const p = profile(m.ids, [], judgesStart(m.judges));
+    const list = choices(p, m, any, none);
+    assert.equal(list[0].id, "gpt-6.3-astra");
+    assert.ok(Math.abs(list.reduce((s, c) => s + c.first, 0) - 1) < 1e-9);
+    assert.equal(howSure(0, list, m.name).word, "Not your votes yet");
+    assert.equal(howSure(9, list, m.name).word, "Mostly the AI judges");
+    assert.notEqual(howSure(10, list, m.name).word, "Mostly the AI judges");
+  } finally {
+    await vite.close();
+  }
+});
+
+test("an API bill is never compared with electricity", () => {
+  const cheap = { rows: [board.rows[0], row("local/x", "s", "s/9", 30, 0.01, 480, { is_local: true })] };
+  cheap.rows[1].scene_scores[0].cost_basis = "electricity";
+  const m = modelsOf(cheap);
+  assert.equal(difference(m.film("s/9"), m.film("s/1"), true), "Both took about the same time");
+});

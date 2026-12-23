@@ -49,8 +49,8 @@ var fixedPages = map[string]pageTags{
 		Title:       "Which film looks more real? · Realism Mark",
 		Description: "Two films, one touch. Ten quick pairs show which AI model suits your eye.",
 	},
-	"/choose": {
-		Title:       "Choose a model · Realism Mark",
+	"/your-model": {
+		Title:       "Your model · Realism Mark",
 		Description: "Your own votes, your budget and your computer: which AI model fits, and how sure that is.",
 	},
 	"/compare": {

@@ -6880,7 +6880,7 @@ func (s *Server) handleSitemapXML(w http.ResponseWriter, r *http.Request) {
 			`<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">` + "\n" +
 			`  <url><loc>https://realism.automagik.si/</loc><changefreq>daily</changefreq><priority>1.0</priority></url>` + "\n" +
 			`  <url><loc>https://realism.automagik.si/vote</loc><changefreq>daily</changefreq><priority>0.9</priority></url>` + "\n" +
-			`  <url><loc>https://realism.automagik.si/choose</loc><changefreq>daily</changefreq><priority>0.8</priority></url>` + "\n" +
+			`  <url><loc>https://realism.automagik.si/your-model</loc><changefreq>daily</changefreq><priority>0.8</priority></url>` + "\n" +
 			`  <url><loc>https://realism.automagik.si/compare</loc><changefreq>daily</changefreq><priority>0.8</priority></url>` + "\n" +
 			`  <url><loc>https://realism.automagik.si/rate</loc><changefreq>daily</changefreq><priority>0.8</priority></url>` + "\n" +
 			`  <url><loc>https://realism.automagik.si/about</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>` + "\n" +

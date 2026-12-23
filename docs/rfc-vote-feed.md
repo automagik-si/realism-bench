@@ -2,7 +2,7 @@
 
 - **Status:** Implemented in the same pull request.
 - **Date:** 2026-12-22
-- **Scope:** a phone-first voting page (`/vote`), a page that turns the votes into a choice (`/choose`), one new endpoint, and optional fields on a side-by-side vote. No score changes: side-by-side votes have no weight in any score, before or after.
+- **Scope:** a phone-first voting page (`/vote`), a page that turns the votes into a choice (`/your-model`), one new endpoint, and optional fields on a side-by-side vote. No score changes: side-by-side votes have no weight in any score, before or after.
 - **Does not block:** [the "Real or AI?" page](https://github.com/automagik-si/realism-bench/pull/11). The feed never shows real footage and never mentions it.
 
 ## 1. The loop
@@ -12,7 +12,7 @@
 3. The names appear, with what other people chose, the build time and the price.
 4. One touch anywhere moves on. The next two films are already loaded.
 5. After ten pairs: a card with your top models, and one more round if you want one.
-6. `/choose` turns the votes plus a budget, a time limit and "runs on my own computer" into a recommendation with links to the runs.
+6. `/your-model` turns the votes plus a need (under $1 a scene, or runs on my own computer) and a time limit into a recommendation with links to the runs.
 
 On a wide screen the films stand side by side, and the keys are `←` `→`, `↓` for the same, `Enter` for next, space for pause, `Esc` to leave.
 
@@ -67,7 +67,8 @@ A Bradley-Terry model with a normal prior (mean 0, standard deviation 1) on each
 - **A favourite is named only** when one model is left in the running, after at least 10 votes. A test lets visitors answer by coin toss: at most 1 in 20 may be told that they have a favourite after 10, 20, 40 or 80 votes. (The simulations gave 0% to 3%.) Below that the page says "leading so far".
 - **Focus of "your eye"** = 1 minus the remaining variance of the difference between two models, divided by that variance before any vote, averaged over all pairs of models.
 - **Different from the AI judges** is said only about a pair of models where you prefer one with 90% certainty and the judges scored the other one at least 5 points higher.
-- **`/choose`** uses the same model, but starts from the AI judges' scores (in standard deviations from their average) instead of from zero. With few votes it therefore repeats the judges, and says so. **Best for the money** is the cheapest model that your votes do not place clearly below your first one (90%).
+- **`/your-model`** uses the same model, but starts from the scores of the AI judges (in standard deviations from their average) instead of from zero. With few votes it therefore repeats the judges, and says so. Its needs ("under $1 a scene by API", "runs on my own computer") are the rules of the "Which model should I choose?" block on the start page (`web/src/picks.ts`); only the order differs: there the judges, here your votes. The card uses the same two rules.
+- **Prices.** A film is called cheaper than another only when both have an API bill. Electricity leaves out the computer, so it is never compared with a bill.
 
 Votes from "versions" rounds do not enter the profile, because both films belong to one model.
 

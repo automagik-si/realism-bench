@@ -4,10 +4,10 @@ import { OPENS, type Kind, type Memory } from "../memory.ts";
 import type { Models } from "../models.ts";
 import { sameAsJudges } from "../models.ts";
 import { Link } from "../nav";
+import { LOW_PRICE_USD, underLowPrice } from "../picks.ts";
 import { SCENES } from "../scenes.ts";
 import { againstJudges, ENOUGH, prefers, SURE, type Profile } from "../taste.ts";
 import type { LeaderboardRow } from "../types";
-import { costText, rowCost } from "../values.ts";
 import { Eye } from "./Eye";
 
 /** How sure the site is about somebody's first model, in one sentence. */
@@ -20,32 +20,16 @@ export function sureText(p: Profile, name: (id: string) => string): string {
   return prefers(p.taste, at(a.model), at(b.model)) >= SURE ? `Clearly ahead of ${name(b.model)}, but not of every model yet.` : `Close: ${name(b.model)} could still pass it.`;
 }
 
-export interface Bargain {
-  id: string;
-  row: LeaderboardRow;
-  usd: number;
-}
-
-/** "$0.40 a film", and what the number leaves out. */
-export const priceText = (row: LeaderboardRow, usd: number) => `${costText(usd)} a film${row.cost_basis === "electricity" ? " for electricity, without the computer" : ""}`;
-
-/** The liked model that costs least among those the votes do not place clearly below the first one. */
-export function bestForMoney(p: Profile, models: Models, allowed: (id: string) => boolean = () => true): Bargain | null {
-  if (p.games < ENOUGH || !p.places.length) return null;
-  const at = (m: string) => p.taste.models.indexOf(m);
-  const first = at(p.places[0].model);
-  let best: Bargain | null = null;
-  for (const { model } of p.places) {
-    if (!allowed(model) || (at(model) !== first && prefers(p.taste, first, at(model)) >= SURE)) continue;
-    for (const row of models.rows(model)) {
-      const cost = rowCost(row, new Set());
-      if (cost && !cost.low && !cost.scenes && (!best || cost.usd < best.usd)) best = { id: model, row, usd: cost.usd };
-    }
+/** The visitor's highest model that has a setup of a kind, with that setup. */
+export function firstWith(p: Profile, models: Models, ok: (row: LeaderboardRow) => boolean): { id: string; row: LeaderboardRow; place: number } | null {
+  for (const [i, { model }] of p.places.entries()) {
+    const row = models.rows(model).find(ok);
+    if (row) return { id: model, row, place: i + 1 };
   }
-  return best;
+  return null;
 }
 
-export const isLocal = (models: Models, id: string) => models.rows(id).some((r) => r.is_local);
+const none: ReadonlySet<string> = new Set();
 
 interface Props {
   profile: Profile;
@@ -70,11 +54,13 @@ export function RoundCard({ profile, before, models, memory, kind, votes, streak
   const spokes = models.ids.map((id) => running.includes(id));
   const judges = sameAsJudges(votes, models);
   const against = againstJudges(profile.taste, models.judges);
-  const money = bestForMoney(profile, models);
-  const local = places.find((p) => isLocal(models, p.model));
+  const money = firstWith(profile, models, (r) => underLowPrice(r, none));
+  const local = firstWith(profile, models, (r) => Boolean(r.is_local));
   const opened = OPENS.find((o) => o.after === memory.rounds);
   const same = votes.filter((v) => v.o === "tie").length;
   const title = favourite ? "Your favourite" : "Leading for you so far";
+
+  const seen = (place: number) => `Number ${place} of the ${places.length} ${places.length === 1 ? "model" : "models"} you have judged.`;
 
   async function share(how: "picture" | "link") {
     setShared("");
@@ -145,8 +131,8 @@ export function RoundCard({ profile, before, models, memory, kind, votes, streak
             ))}
           </ol>
           <dl className="card-facts">
-            {money && <Fact term="Best for the money" value={models.name(money.id)} note={`${priceText(money.row, money.usd)}. Your votes do not place it clearly below your first.`} />}
-            {local && <Fact term="Best on your own computer" value={models.name(local.model)} note={`Number ${places.indexOf(local) + 1} of the ${places.length} models you have seen.`} />}
+            {money && <Fact term={`Best under $${LOW_PRICE_USD} a scene by API`} value={models.name(money.id)} note={seen(money.place)} />}
+            {local && <Fact term="Best on your own computer" value={models.name(local.id)} note={seen(local.place)} />}
             {judges.of > 0 && <Fact term="You and the AI judges" value={`Same choice in ${judges.same} of ${judges.of}`} note={against ? `You like ${models.name(against.liked)} better than ${models.name(against.judged)}. They say the opposite.` : "Neither of you is wrong. It is about taste."} />}
           </dl>
         </>
@@ -168,7 +154,7 @@ export function RoundCard({ profile, before, models, memory, kind, votes, streak
           </>
         )}
         <div className="buttons">
-          <Link className="button quiet" href="/choose">Choose a model</Link>
+          <Link className="button quiet" href="/your-model">Find your model</Link>
           {top.length > 0 && kind !== "versions" && (
             <>
               <button type="button" className="button quiet" onClick={() => share("picture")}>Share as a picture</button>

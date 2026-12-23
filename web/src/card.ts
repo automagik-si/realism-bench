@@ -95,7 +95,7 @@ export async function drawCard(f: CardFacts): Promise<Blob | null> {
     c.fillStyle = fade;
     c.fillRect(0, 0, W, h + 2);
   }
-  drawEye(c, W - 190, 620, 120, f.spokes, f.focus, "#7fd8ea", "rgba(243,233,221,0.18)");
+  drawEye(c, W - 190, 540, 112, f.spokes, f.focus, "#7fd8ea", "rgba(243,233,221,0.18)");
   c.fillStyle = "#b3aba3";
   c.font = "400 40px 'DM Sans', sans-serif";
   c.fillText(f.title, 72, 640);
