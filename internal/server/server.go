@@ -2267,6 +2267,9 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if suiteFilter != "" && suiteFilter != "all" && suiteFilter != tasks.SuiteVersionV2 {
+		scoring = scoringVersionV22 // v2.3 is for Suite 2.0 only, and so are its files
+	}
 	scored, err := s.scoredRuns(r, scoring, taskFilter)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error()) // names no path, see scoredRuns
@@ -4584,9 +4587,9 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 			respBody["real_control_votes"] = v22Ledger.realControlTotal
 			respBody["real_control_rate"] = roundPct(p)
 		}
-	}
-	if len(scored.corrections.unmatched) > 0 {
-		respBody["corrections_unmatched"] = scored.corrections.unmatched
+		if len(scored.corrections.unmatched) > 0 {
+			respBody["corrections_unmatched"] = scored.corrections.unmatched
+		}
 	}
 	writeJSON(w, http.StatusOK, respBody)
 }
@@ -4658,7 +4661,7 @@ func (s *Server) handleRunDetail(w http.ResponseWriter, r *http.Request) {
 	out := map[string]any{"meta": pub.Meta, "eval": pub.Eval}
 	var scored scoredStore
 	stored := b.Meta
-	if scoring == scoringVersionV23 {
+	if isV2Run && scoring == scoringVersionV23 {
 		if scored, err = s.scoredRuns(r, scoring, ""); err != nil {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
@@ -6863,12 +6866,13 @@ func (s *Server) handleLLMsTxt(w http.ResponseWriter, r *http.Request) {
 		"# Realism Mark (realism-bench)\n\n" +
 			"> Zero-asset procedural 3D WebGL2/WebGPU visual coding benchmark and blind human Turing arena for AI coding agents.\n\n" +
 			"- Live Benchmark & Arena: https://realism.automagik.si\n" +
-			"- Suite: v2.0, scoring v2.2 (0-10,000 points per scene: Conformance Gate 1,600 + Rendering 400 + Visual Craft 6,200 + Human Reality Test 400 + Delivery Speed 600 + Cost Efficiency 800; orchestration is telemetry only and earns no points)\n" +
-			"- Judging: an independent AI judge scores Visual Craft; verified human ratings blend in when they exist. Only verified human ratings count toward the score. Side-by-side picks feed a separate Arena rating with no weight in the score.\n" +
-			"- On realism.automagik.si today: verified voting is not switched on yet, so human ratings do not change scores. Scores are provisional because runs were judged by different AI judges.\n" +
+			"- Suite: v2.0, scoring v2.3 (0-10,000 points per scene: Conformance Gate 1,600 + Rendering 400 + Visual Craft 6,200 + Human Reality Test 400 + Delivery Speed 600 + Cost Efficiency 800; orchestration is telemetry only and earns no points)\n" +
+			"- Judging: a fixed panel of three AI judges scores Visual Craft without being told which model made the scene, and no judge scores a run of its own model family; verified human ratings blend in when they exist. Only verified human ratings count toward the score. Side-by-side picks feed a separate Arena rating with no weight in the score.\n" +
+			"- On realism.automagik.si today: verified voting is not switched on yet, so human ratings do not change scores. A setup with incomplete evidence, for example an unknown cost, keeps its score but has no rank.\n" +
 			"- Rules: Pinned three@0.187.0 + custom GLSL/WGSL, zero external textures/meshes/fonts/images, deterministic rail & causal counterfactual physics gates.\n\n" +
 			"## Public JSON API\n\n" +
 			"- Leaderboard (Suite v2.0, complete best-per-model): https://realism.automagik.si/api/v1/leaderboard?suite=2.0&best_per_model=1&complete=1\n" +
+			"- Add scoring=v2.2 to the leaderboard or to one run for the scores before v2.3\n" +
 			"- Service Health: https://realism.automagik.si/api/v1/health\n" +
 			"- Scene Ladder: https://realism.automagik.si/api/v1/tasks\n" +
 			"- Evaluated Runs: https://realism.automagik.si/api/v1/runs\n\n" +

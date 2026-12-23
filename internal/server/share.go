@@ -147,7 +147,7 @@ func (s *Server) runTags(r *http.Request, b runstore.RunBundle, version string) 
 	}
 	if version == scoringVersionV23 {
 		// As on the run page. With a broken record the page has no score either.
-		cs, err := loadCorrections(r, s.opts.Store, []runstore.RunBundle{b})
+		cs, err := loadCorrections(func(err error) { logStoreError(r, err) }, s.opts.Store, []runstore.RunBundle{b})
 		if err != nil {
 			return pageTags{}, false
 		}

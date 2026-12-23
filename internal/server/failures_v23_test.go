@@ -308,11 +308,11 @@ func TestUnreadableFailuresFolder(t *testing.T) {
 	}
 	logged := captureLog(t)
 	for path, want := range map[string]int{
-		"/api/v1/runs?failures=1":                           http.StatusInternalServerError,
-		"/api/v1/runs/r-wet-lot/failed_20251231-230000_x_y": http.StatusInternalServerError,
-		"/api/v1/leaderboard?suite=2.0&scoring=v2.3":        http.StatusInternalServerError,
-		"/api/v1/leaderboard?suite=2.0&scoring=v2.2":        http.StatusOK,
-		"/api/v1/runs/" + v23RunID(v23Neutral, "r-wet-lot"): http.StatusOK,
+		"/api/v1/runs?failures=1":                                             http.StatusInternalServerError,
+		"/api/v1/runs/r-wet-lot/failed_20251231-230000_x_y":                   http.StatusInternalServerError,
+		"/api/v1/leaderboard?suite=2.0&scoring=v2.3":                          http.StatusInternalServerError,
+		"/api/v1/leaderboard?suite=2.0&scoring=v2.2":                          http.StatusOK,
+		"/api/v1/runs/" + v23RunID(v23Neutral, "r-wet-lot") + "?scoring=v2.2": http.StatusOK,
 	} {
 		code, body := v23Get(t, st, false, path)
 		if code != want || strings.Contains(string(body), st.Root) {
@@ -606,7 +606,6 @@ func TestFailureRecordsChangeNothingBeforeTheOpening(t *testing.T) {
 // A public server keeps the v2.2 rule for runs it does not show: they pin their scene, and nothing
 // tells of them. The opening changes nothing about that.
 func TestHiddenRunsKeepTheirPinAndStayHidden(t *testing.T) {
-	server.PublishV23(t)
 	st := seedPanelStore(t)
 	failed := failedMeta(t, st, v23OpenAI, "r-wet-lot", "")
 	failed.Failure = nil
