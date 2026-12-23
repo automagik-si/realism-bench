@@ -50,7 +50,7 @@ flat.style.cssText = 'position:fixed;inset:0;width:100%;height:100%';
 document.body.append(flat);
 const mean = (draw) => async (...args) => {
   const [w, h] = [canvas.width, canvas.height];
-  Object.assign(flat, { width: w, height: h, hidden: false });
+  Object.assign(flat, { width: w, height: h });
   const sum = new Float32Array(w * h * 4);
   for (const [x, y] of [[-1, -3], [3, -1], [1, 3], [-3, 1]]) {
     camera.setViewOffset(w, h, x / 16, y / 16, w, h);
@@ -64,7 +64,10 @@ const mean = (draw) => async (...args) => {
 };
 api.seek = mean(seek);
 api.setCamera = mean(setCamera);
-api.play = (from) => { flat.hidden = true; play(from); };`},
+const copy = () => { // the loop of the scene has drawn before in the same frame
+  if (api.info().playing) { pen.drawImage(canvas, 0, 0); requestAnimationFrame(copy); }
+};
+api.play = (from) => { play(from); requestAnimationFrame(copy); };`},
 		// It draws only the last call before a frame. So a check that does not wait for each call sees nothing.
 		{"feedback on the next frame", `
 let wanted, done, before = 0;
