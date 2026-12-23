@@ -1,0 +1,556 @@
+package server_test
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/automagik-si/realism-bench/v2/internal/runstore"
+	"github.com/automagik-si/realism-bench/v2/internal/server"
+)
+
+const filmsHost = "https://films.example.test"
+
+func filmsServer(t *testing.T, st *runstore.Store, filmsURL string) *httptest.Server {
+	t.Helper()
+	opts := server.Options{Store: st, AllowSubmit: true, SubmitToken: "tok", ValidRunsOnly: true}
+	if filmsURL != "" {
+		u, err := server.ParseFilmsURL(filmsURL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		opts.FilmsURL = u
+	}
+	srv := server.New(opts)
+	t.Cleanup(srv.Close)
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+	return ts
+}
+
+func openStore(t *testing.T) *runstore.Store {
+	t.Helper()
+	st, err := runstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return st
+}
+
+// filmRun is a run with a master, a web copy and a segment, all with different bytes.
+func filmRun(t *testing.T, st *runstore.Store, model string) runstore.RunBundle {
+	t.Helper()
+	b := seedWebRun(t, st, model)
+	for _, dir := range []string{"web", "segments"} {
+		if err := os.MkdirAll(filepath.Join(b.Dir, dir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFile(t, filepath.Join(b.Dir, "showcase.mp4"), webTestMaster+model)
+	writeFile(t, filepath.Join(b.Dir, "web", "showcase.mp4"), "copy of "+model)
+	writeFile(t, filepath.Join(b.Dir, "segments", "seg_0.mp4"), "segment of "+model)
+	return b
+}
+
+func sha(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+func listFilms(t *testing.T, st *runstore.Store, b runstore.RunBundle, assets ...string) {
+	t.Helper()
+	films, err := st.LoadFilmList()
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	if films == nil {
+		films = map[string]runstore.StoredFilm{}
+	}
+	for _, asset := range assets {
+		name := filepath.Join(b.Dir, asset)
+		info, err := os.Stat(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		films[b.Meta.Task+"/"+filepath.Base(b.Dir)+"/"+asset] = runstore.StoredFilm{Size: info.Size(), ModTime: info.ModTime(), SHA256: sha(readFile(t, name))}
+	}
+	if err := st.SaveFilmList(films); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// replaceFile swaps a file in one step, as the sync does.
+func replaceFile(t *testing.T, name, body string) {
+	t.Helper()
+	writeFile(t, name+".new", body)
+	if err := os.Rename(name+".new", name); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type reply struct {
+	code   int
+	header http.Header
+	body   string
+}
+
+// ask sends one request and does not follow a redirect.
+func ask(t *testing.T, method, url string, headers ...string) reply {
+	t.Helper()
+	req, err := http.NewRequest(method, url, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < len(headers); i += 2 {
+		req.Header.Set(headers[i], headers[i+1])
+	}
+	resp, err := http.DefaultTransport.RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	resp.Header.Del("Date")
+	return reply{resp.StatusCode, resp.Header, string(body)}
+}
+
+func wantLocal(t *testing.T, what string, got reply, body string) {
+	t.Helper()
+	if got.code != http.StatusOK || got.body != body || got.header.Get("Location") != "" {
+		t.Errorf("%s: got %d %q to %q, want the local file", what, got.code, got.body, got.header.Get("Location"))
+	}
+}
+
+func TestFilmsRedirectOnlyListedFilms(t *testing.T) {
+	st := openStore(t)
+	listed, unlisted := filmRun(t, st, "model-a"), filmRun(t, st, "model-b")
+	listFilms(t, st, listed, "showcase.mp4", "web/showcase.mp4")
+	on, off := filmsServer(t, st, filmsHost), filmsServer(t, st, "")
+
+	for _, asset := range runstore.FilmFiles {
+		film := readFile(t, filepath.Join(listed.Dir, asset))
+		want := filmsHost + "/" + sha(film) + "/showcase.mp4"
+		media := "/media/" + listed.Meta.ID + "/" + asset
+		for _, method := range []string{"GET", "HEAD"} {
+			for _, h := range [][]string{nil, {"Range", "bytes=3-9"}, {"Range", "bytes=999999-"}} {
+				got := ask(t, method, on.URL+media, h...)
+				if got.code != http.StatusTemporaryRedirect || got.header.Get("Location") != want || got.header.Get("Cache-Control") != "no-store" {
+					t.Errorf("%s %s %v: got %d to %q (%s), want a redirect to %q that no cache keeps", method, asset, h, got.code, got.header.Get("Location"), got.header.Get("Cache-Control"), want)
+				}
+			}
+		}
+		if strings.Contains(want, listed.Meta.ID) {
+			t.Errorf("the address of %s names the run", asset)
+		}
+		wantLocal(t, "without the setting, "+asset, ask(t, "GET", off.URL+media), film)
+	}
+
+	// Whatever is not a listed film gets the same answer, header by header, with and without the setting.
+	for _, path := range []string{
+		listed.Meta.ID + "/segments/seg_0.mp4",
+		listed.Meta.ID + "/meta.json",
+		unlisted.Meta.ID + "/showcase.mp4",
+		unlisted.Meta.ID + "/web/showcase.mp4",
+		"r-glass-counter/no-such-run/showcase.mp4",
+	} {
+		for _, method := range []string{"GET", "HEAD"} {
+			for _, h := range [][]string{nil, {"Range", "bytes=3-9"}, {"Range", "bytes=999999-"}} {
+				a, b := ask(t, method, off.URL+"/media/"+path, h...), ask(t, method, on.URL+"/media/"+path, h...)
+				aj, _ := json.Marshal([]any{a.code, a.header, a.body})
+				bj, _ := json.Marshal([]any{b.code, b.header, b.body})
+				if string(aj) != string(bj) || b.code == http.StatusTemporaryRedirect {
+					t.Errorf("%s %s %v changes with the setting:\noff %s\non  %s", method, path, h, aj, bj)
+				}
+			}
+		}
+	}
+
+	// Pages and API answers keep the address on this server.
+	if got := ask(t, "GET", on.URL+"/api/v1/runs/"+listed.Meta.ID); got.code != 200 || strings.Contains(got.body, filmsHost) || strings.Contains(got.body, sha(readFile(t, filepath.Join(listed.Dir, "showcase.mp4")))) {
+		t.Errorf("the run API names the films store: %d %s", got.code, got.body)
+	}
+}
+
+func TestFilmsReplacedFileIsServedLocally(t *testing.T) {
+	st := openStore(t)
+	b := filmRun(t, st, "model-a")
+	ts := filmsServer(t, st, filmsHost)
+	master := filepath.Join(b.Dir, "showcase.mp4")
+	media := ts.URL + "/media/" + b.Meta.ID + "/showcase.mp4"
+
+	for name, change := range map[string]func(string) string{
+		"another size": func(old string) string { return old + "more" },
+		"same size":    func(old string) string { return old[1:] + old[:1] },
+	} {
+		film := change(readFile(t, master))
+		listFilms(t, st, b, "showcase.mp4")
+		if got := ask(t, "GET", media); got.code != http.StatusTemporaryRedirect {
+			t.Fatalf("%s: listed film: got %d", name, got.code)
+		}
+		if code := postRunFile(t, ts, b.Meta.ID, "kind=video", "tok", strings.NewReader(film)); code != http.StatusOK {
+			t.Fatalf("%s: upload: got %d", name, code)
+		}
+		wantLocal(t, "replaced film, "+name, ask(t, "GET", media), film)
+	}
+
+	// An old time with another size is not the checked file either.
+	listFilms(t, st, b, "showcase.mp4")
+	info, err := os.Stat(master)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, master, "short")
+	if err := os.Chtimes(master, info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	wantLocal(t, "another size with the old time", ask(t, "GET", media), "short")
+
+	if err := os.Remove(master); err != nil {
+		t.Fatal(err)
+	}
+	if got := ask(t, "GET", media); got.code != http.StatusNotFound {
+		t.Errorf("a listed film without a local file: got %d, want 404", got.code)
+	}
+}
+
+func TestFilmsBadListServesLocalFiles(t *testing.T) {
+	st := openStore(t)
+	b := filmRun(t, st, "model-a")
+	listFilms(t, st, b, "showcase.mp4")
+	good := readFile(t, st.FilmListPath())
+	key := b.Meta.Task + "/" + filepath.Base(b.Dir)
+	film := readFile(t, filepath.Join(b.Dir, "showcase.mp4"))
+	logs := captureLog(t)
+	ts := filmsServer(t, st, filmsHost)
+	media := ts.URL + "/media/" + b.Meta.ID
+
+	for name, bad := range map[string]string{
+		"cut off":       good[:len(good)/2],
+		"empty":         "",
+		"other version": strings.Replace(good, `"version": 1`, `"version": 2`, 1),
+		"bad hash":      strings.Replace(good, sha(film), "../"+sha(film)[3:], 1),
+		"upper case":    strings.Replace(good, sha(film), strings.ToUpper(sha(film)), 1),
+		"a segment":     strings.Replace(good, key+"/showcase.mp4", key+"/segments/seg_0.mp4", 1),
+		"another path":  strings.Replace(good, key+"/showcase.mp4", key+"/../showcase.mp4", 1),
+	} {
+		logs.take()
+		if bad == good {
+			t.Fatalf("%s: the list was not changed", name)
+		}
+		replaceFile(t, st.FilmListPath(), bad)
+		for range 3 {
+			wantLocal(t, name, ask(t, "GET", media+"/showcase.mp4"), film)
+		}
+		if lines := logs.take(); len(lines) != 1 || !strings.Contains(lines[0], "films: this server serves every film itself") {
+			t.Errorf("%s: logged %q, want one line", name, lines)
+		}
+		if got := ask(t, "GET", media+"/segments/seg_0.mp4"); got.code != http.StatusOK {
+			t.Errorf("%s: segment: got %d", name, got.code)
+		}
+		// A repaired list works without a restart.
+		replaceFile(t, st.FilmListPath(), good)
+		if got := ask(t, "GET", media+"/showcase.mp4"); got.code != http.StatusTemporaryRedirect {
+			t.Errorf("%s: after the repair: got %d", name, got.code)
+		}
+	}
+
+	if err := os.Remove(st.FilmListPath()); err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		wantLocal(t, "no list", ask(t, "GET", media+"/showcase.mp4"), film)
+	}
+	if lines := logs.take(); len(lines) != 1 {
+		t.Errorf("no list: logged %q, want one line", lines)
+	}
+}
+
+func TestFilmsOfHiddenRunsAreNeverRedirected(t *testing.T) {
+	st := openStore(t)
+	b := filmRun(t, st, "model-a")
+	listFilms(t, st, b, runstore.FilmFiles...)
+	ts := filmsServer(t, st, filmsHost)
+	media := ts.URL + "/media/" + b.Meta.ID + "/"
+	if got := ask(t, "GET", media+"showcase.mp4"); got.code != http.StatusTemporaryRedirect {
+		t.Fatalf("public run: got %d", got.code)
+	}
+
+	ev := *b.Eval
+	ev.Passed = false
+	if err := st.SaveEval(b.Dir, ev); err != nil {
+		t.Fatal(err)
+	}
+	for _, asset := range runstore.FilmFiles {
+		if got := ask(t, "GET", media+asset); got.code != http.StatusNotFound || got.header.Get("Location") != "" {
+			t.Errorf("%s of a run that no longer passes: got %d to %q, want 404", asset, got.code, got.header.Get("Location"))
+		}
+	}
+
+	// A run folder that was moved to a private name is not a run any more.
+	if err := st.SaveEval(b.Dir, *b.Eval); err != nil {
+		t.Fatal(err)
+	}
+	private := ".quarantine-" + filepath.Base(b.Dir)
+	if err := os.Rename(b.Dir, filepath.Join(filepath.Dir(b.Dir), private)); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{b.Meta.ID, b.Meta.Task + "/" + private} {
+		if got := ask(t, "GET", ts.URL+"/media/"+id+"/showcase.mp4"); got.code != http.StatusNotFound || got.header.Get("Location") != "" {
+			t.Errorf("quarantined run as %s: got %d to %q, want 404", id, got.code, got.header.Get("Location"))
+		}
+	}
+}
+
+// A run without segments shows its master in the blind votes. That is the one clip which is also
+// in the films store, so it must not lead there.
+func TestBlindClipsNeverLeadToTheFilmsStore(t *testing.T) {
+	st := openStore(t)
+	var films []string
+	for _, model := range []string{"model-a", "model-b"} {
+		b := filmRun(t, st, model)
+		listFilms(t, st, b, runstore.FilmFiles...)
+		films = append(films, readFile(t, filepath.Join(b.Dir, "showcase.mp4")))
+	}
+	ts := filmsServer(t, st, filmsHost)
+
+	var pair struct {
+		SideA, SideB struct {
+			VideoURL string `json:"video_url"`
+		}
+	}
+	var raw struct {
+		A json.RawMessage `json:"side_a"`
+		B json.RawMessage `json:"side_b"`
+	}
+	got := ask(t, "GET", ts.URL+"/api/v1/arena/pair?task=r-glass-counter&suite=all")
+	if err := json.Unmarshal([]byte(got.body), &raw); err != nil || json.Unmarshal(raw.A, &pair.SideA) != nil || json.Unmarshal(raw.B, &pair.SideB) != nil {
+		t.Fatalf("pair: %v %s", err, got.body)
+	}
+	var clip struct {
+		VideoURL string `json:"video_url"`
+	}
+	next := ask(t, "GET", ts.URL+"/api/v1/reality/next?task=r-glass-counter&suite=all")
+	if err := json.Unmarshal([]byte(next.body), &clip); err != nil {
+		t.Fatalf("clip: %v %s", err, next.body)
+	}
+
+	replies := []reply{got, next}
+	for _, u := range []string{pair.SideA.VideoURL, pair.SideB.VideoURL, clip.VideoURL} {
+		if u == "" {
+			t.Fatalf("no clip address in %s or %s", got.body, next.body)
+		}
+		full := ask(t, "GET", ts.URL+u)
+		if full.code != http.StatusOK || (full.body != films[0] && full.body != films[1]) {
+			t.Errorf("clip: got %d %q, want one of the masters from this server", full.code, full.body)
+		}
+		replies = append(replies, full, ask(t, "HEAD", ts.URL+u), ask(t, "GET", ts.URL+u, "Range", "bytes=3-9"))
+	}
+	for _, r := range replies {
+		all := r.body
+		for k, v := range r.header {
+			all += k + strings.Join(v, "")
+		}
+		for _, secret := range []string{filmsHost, sha(films[0]), sha(films[1])} {
+			if r.code >= 300 || strings.Contains(all, secret) {
+				t.Errorf("a blind answer leads to the films store: %d %s", r.code, all)
+			}
+		}
+	}
+}
+
+func TestFilmListIsNotServed(t *testing.T) {
+	st := openStore(t)
+	b := filmRun(t, st, "model-a")
+	listFilms(t, st, b, "showcase.mp4")
+	ts := filmsServer(t, st, filmsHost)
+	hash := sha(readFile(t, filepath.Join(b.Dir, "showcase.mp4")))
+	for _, p := range []string{"/films.json", "/media/films.json", "/media/" + b.Meta.ID + "/films.json", "/media/" + b.Meta.ID + "/../../../films.json"} {
+		if got := ask(t, "GET", ts.URL+p); strings.Contains(got.body, hash) {
+			t.Errorf("%s serves the list of films", p)
+		}
+	}
+}
+
+func TestParseFilmsURL(t *testing.T) {
+	for _, ok := range []string{"https://films.example.org", "https://films.example.org/", "https://films.example.org:8443"} {
+		if u, err := server.ParseFilmsURL(ok); err != nil || u.String() != strings.TrimSuffix(ok, "/") {
+			t.Errorf("%s: %v %v", ok, u, err)
+		}
+	}
+	for _, bad := range []string{
+		"", "films.example.org", "http://films.example.org", "//films.example.org", "https://", "https://:443",
+		"https://user:secret-word@films.example.org", "https://films.example.org/secret-word", "https://films.example.org?secret-word",
+		"https://films.example.org#secret-word", "https://films.example.org?", "https://films .example.org/secret-word",
+	} {
+		if u, err := server.ParseFilmsURL(bad); err == nil {
+			t.Errorf("%q was accepted as %s", bad, u)
+		} else if strings.Contains(err.Error(), "secret-word") {
+			t.Errorf("%q: the error repeats the value: %v", bad, err)
+		}
+	}
+}
+
+// fakeRclone puts a small rclone for folders in the PATH, so the sync is tested without a network.
+// The variable BREAK damages what it stores: once, or always.
+func fakeRclone(t *testing.T) (remote, calls string) {
+	t.Helper()
+	bin := t.TempDir()
+	remote, calls = filepath.Join(t.TempDir(), "bucket"), filepath.Join(bin, "calls")
+	if err := os.MkdirAll(remote, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	script := `#!/bin/bash
+set -eu
+echo "$*" >> "` + calls + `"
+[[ "$1" == --config && -z "$2" ]] || { echo "a config file is in use" >&2; exit 2; }
+cmd="$3"
+case "$cmd" in
+copyto)
+  dst="${@: -1}"; src="${@: -2:1}"
+  if [[ "$4" == --ignore-existing && -e "$dst" ]]; then exit 0; fi
+  mkdir -p "$(dirname "$dst")"
+  cp "$src" "$dst"
+  if [[ "${BREAK:-}" == always || ( "${BREAK:-}" == once && "$4" == --ignore-existing ) ]]; then printf X | dd of="$dst" conv=notrunc 2>/dev/null; fi ;;
+cat) cat "$4" ;;
+lsf) cd "${@: -1}" && find . -type f | sed 's#^\./##' ;;
+*) exit 9 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(bin, "rclone"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	return remote, calls
+}
+
+func syncFilms(st *runstore.Store, remote string, apply bool) (string, error) {
+	var out bytes.Buffer
+	err := server.FilmSync{Store: st, Remote: remote, Apply: apply, Out: &out}.Run(context.Background())
+	return out.String(), err
+}
+
+func TestFilmSync(t *testing.T) {
+	st := openStore(t)
+	a := filmRun(t, st, "model-a")
+	hidden := filmRun(t, st, "model-hidden")
+	ev := *hidden.Eval
+	ev.Passed = false
+	if err := st.SaveEval(hidden.Dir, ev); err != nil {
+		t.Fatal(err)
+	}
+	remote, calls := fakeRclone(t)
+	ts := filmsServer(t, st, filmsHost)
+
+	out, err := syncFilms(st, "", false)
+	if err != nil || !strings.Contains(out, "2 to copy") || !strings.Contains(out, "dry run") {
+		t.Fatalf("dry run: %v\n%s", err, out)
+	}
+	if _, err := os.Stat(st.FilmListPath()); !os.IsNotExist(err) {
+		t.Fatal("the dry run wrote a list")
+	}
+	if _, err := os.Stat(calls); !os.IsNotExist(err) {
+		t.Fatal("the dry run called rclone")
+	}
+
+	if out, err := syncFilms(st, remote, true); err != nil {
+		t.Fatalf("sync: %v\n%s", err, out)
+	}
+	objects, _ := filepath.Glob(filepath.Join(remote, "*", "*"))
+	if len(objects) != 2 {
+		t.Fatalf("stored %v, want the two films of the public run and no segment", objects)
+	}
+	for _, asset := range runstore.FilmFiles {
+		film := readFile(t, filepath.Join(a.Dir, asset))
+		if got := readFile(t, filepath.Join(remote, sha(film), "showcase.mp4")); got != film {
+			t.Errorf("%s: stored %q", asset, got)
+		}
+		if got := ask(t, "GET", ts.URL+"/media/"+a.Meta.ID+"/"+asset); got.code != http.StatusTemporaryRedirect {
+			t.Errorf("%s after the sync: got %d", asset, got.code)
+		}
+	}
+
+	// A second sync copies nothing. A withdrawn run leaves the list, and its objects are named.
+	if err := os.Remove(calls); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := syncFilms(st, remote, true); err != nil || !strings.Contains(out, "2 films are stored, 0 to copy") || strings.Contains(readFile(t, calls), "copyto") {
+		t.Errorf("second sync: %v\n%s", err, out)
+	}
+	ev = *a.Eval
+	ev.Passed = false
+	if err := st.SaveEval(a.Dir, ev); err != nil {
+		t.Fatal(err)
+	}
+	out, err = syncFilms(st, remote, true)
+	if films, _ := st.LoadFilmList(); err != nil || len(films) != 0 || strings.Count(out, "not used by any public film") != 2 {
+		t.Errorf("withdrawn run: %v, %d films listed\n%s", err, len(films), out)
+	}
+}
+
+func TestFilmSyncListsOnlyCheckedCopies(t *testing.T) {
+	st := openStore(t)
+	b := filmRun(t, st, "model-a")
+	remote, _ := fakeRclone(t)
+
+	t.Setenv("BREAK", "always")
+	out, err := syncFilms(st, remote, true)
+	if films, _ := st.LoadFilmList(); err == nil || !strings.Contains(err.Error(), "differs") || len(films) != 0 {
+		t.Fatalf("a damaged copy: %v, %d films listed\n%s", err, len(films), out)
+	}
+
+	// The damaged object is still there. The next sync finds and replaces it.
+	t.Setenv("BREAK", "")
+	if out, err := syncFilms(st, remote, true); err != nil {
+		t.Fatalf("repair: %v\n%s", err, out)
+	}
+	master := readFile(t, filepath.Join(b.Dir, "showcase.mp4"))
+	if got := readFile(t, filepath.Join(remote, sha(master), "showcase.mp4")); got != master {
+		t.Errorf("after the repair the store holds %q", got)
+	}
+
+	// A bad list is never overwritten.
+	writeFile(t, st.FilmListPath(), "{")
+	if _, err := syncFilms(st, remote, true); err == nil || readFile(t, st.FilmListPath()) != "{" {
+		t.Errorf("bad list: %v", err)
+	}
+}
+
+// A sync that stops half way keeps what it has checked.
+func TestFilmSyncGoesOnAfterAStop(t *testing.T) {
+	st := openStore(t)
+	filmRun(t, st, "model-a")
+	remote, calls := fakeRclone(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stop := writerFunc(func(p []byte) (int, error) {
+		if strings.HasPrefix(string(p), "1/2 checked") {
+			cancel()
+		}
+		return len(p), nil
+	})
+	if err := (server.FilmSync{Store: st, Remote: remote, Apply: true, Out: stop}).Run(ctx); err == nil {
+		t.Fatal("the sync did not stop")
+	}
+	if films, err := st.LoadFilmList(); err != nil || len(films) != 1 {
+		t.Fatalf("after the stop: %d films listed, %v", len(films), err)
+	}
+	if err := os.Remove(calls); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := syncFilms(st, remote, true); err != nil || !strings.Contains(out, "1 films are stored, 1 to copy") || strings.Count(readFile(t, calls), "copyto") != 1 {
+		t.Fatalf("the next sync: %v\n%s", err, out)
+	}
+}
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }

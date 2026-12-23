@@ -91,6 +91,7 @@ realism-bench submit <run-id>  # also uploads a small web copy for the run page 
 
 # Host the public/private Realism Mark server (exact same binary & embedded React UI)
 realism-bench serve --addr 0.0.0.0:8080 --token "$REALISM_BENCH_SUBMIT_TOKEN"
+# Optional: REALISM_BENCH_FILMS_URL and `realism-bench films` keep the films of the run pages in Cloudflare R2 (docs/rfc-films-r2.md)
 ```
 
 `submit` and the server take a model, route or recipe name only when all of it reads as a public model name: `org/model` with the usual tags and revisions, or a link to a model on Hugging Face or GitHub. File paths, hosts, IP addresses and logins are refused, and so is every form they do not know; replace such a name with `org/model`.
