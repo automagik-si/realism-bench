@@ -45,18 +45,21 @@ const later = (draw) => (...args) => new Promise((done, failed) => requestAnimat
 api.seek = later(seek);
 api.setCamera = later(setCamera);`},
 		{name: "temporal antialiasing with a reset", code: `
-const flat = document.createElement('canvas'), pen = flat.getContext('2d'); // shows the mean of 8 frames
+const flat = document.createElement('canvas'), pen = flat.getContext('2d', { willReadFrequently: true }); // shows the mean of 4 frames
 flat.style.cssText = 'position:fixed;inset:0;width:100%;height:100%';
 document.body.append(flat);
 const mean = (draw) => async (...args) => {
-  Object.assign(flat, { width: canvas.width, height: canvas.height, hidden: false });
-  for (let i = 0; i < 8; i++) {
-    camera.setViewOffset(flat.width, flat.height, (i % 4) / 4 - 0.375, (i % 3) / 3 - 0.29, flat.width, flat.height);
+  const [w, h] = [canvas.width, canvas.height];
+  Object.assign(flat, { width: w, height: h, hidden: false });
+  const sum = new Float32Array(w * h * 4);
+  for (const [x, y] of [[-1, -3], [3, -1], [1, 3], [-3, 1]]) {
+    camera.setViewOffset(w, h, x / 16, y / 16, w, h);
     const drawn = draw(...args);
-    pen.globalAlpha = 1 / (i + 1);
     pen.drawImage(canvas, 0, 0);
+    pen.getImageData(0, 0, w, h).data.forEach((v, i) => { sum[i] += v / 4; });
     await drawn;
   }
+  pen.putImageData(new ImageData(Uint8ClampedArray.from(sum), w, h), 0, 0);
   camera.clearViewOffset();
 };
 api.seek = mean(seek);
