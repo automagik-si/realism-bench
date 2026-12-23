@@ -41,6 +41,8 @@
 }
 .waiting { visibility: hidden; } /* keeps the place of a text that needs the data */
 .hero p { max-width: 78ch; color: var(--muted); font-size: var(--size-lead); text-wrap: pretty; }
+.hero .hero-links { display: flex; flex-wrap: wrap; gap: 0 22px; margin-top: 4px; }
+.hero-links a { padding: 6px 0; font-weight: 600; }
 @media (min-width: 1200px) {
   .hero { grid-template-columns: auto minmax(0, 1fr); align-items: end; }
   .hero h1 { max-width: 13em; }
@@ -58,8 +60,8 @@
 .scenes { display: flex; flex: none; margin-left: -12px; }
 .scene-choice { position: relative; padding: 21px 12px 19px; color: var(--room-muted); white-space: nowrap; }
 .scene-choice:hover { color: var(--room-text); }
-.scene-choice:has(:checked) { color: var(--room-text); font-weight: 600; }
-.scene-choice:has(:checked)::after {
+.scene-choice:is(:has(:checked), [aria-current]) { color: var(--room-text); font-weight: 600; }
+.scene-choice:is(:has(:checked), [aria-current])::after {
   content: "";
   position: absolute;
   left: 12px;
@@ -123,7 +125,10 @@
 
 /* The wall */
 .wall-note { padding: 2px var(--gutter) 12px; color: var(--room-muted); }
-.wall-more { display: none; }
+.hover-hint { display: none; }
+@media (hover: hover) and (prefers-reduced-motion: no-preference) { .hover-hint { display: inline; } }
+.wall-more { display: none; padding: 0 var(--gutter) 28px; }
+.wall-more.folded { display: block; }
 .tile-score .none { font-weight: 400; color: var(--room-muted); }
 .wall {
   display: grid;
@@ -160,7 +165,7 @@
 @media (max-width: 1180px) {
   .moment { flex-direction: column; align-items: stretch; }
   .scene-choice { padding: 14px 12px 12px; }
-  .scene-choice:has(:checked)::after { bottom: 5px; }
+  .scene-choice:is(:has(:checked), [aria-current])::after { bottom: 5px; }
 }
 @media (max-width: 999px) { .wall { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
 @media (max-width: 639px) {
@@ -168,9 +173,10 @@
   .wall-note { padding-top: 6px; }
   .wall:not(.all, .small) .tile:nth-child(n + 9) { display: none; }
   .wall:has(+ .wall-more) { padding-bottom: 0; }
-  .wall-more { display: grid; place-content: center; min-height: 82px; }
+  .wall-more, .wall-more.folded { display: grid; place-content: center; min-height: 82px; padding-bottom: 0; }
   .tile-foot { padding-inline: 4px; font-size: 13px; min-height: 42px; }
   .scenes { margin: 0 -8px; }
+  .scenes > li { flex: 1; }
   .scene-choice { flex: 1; padding: 13px 2px 11px; text-align: center; }
   .scene-long { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   .scene-short { display: inline; }

@@ -262,9 +262,9 @@ test("a failure shows 0 points only where the server's list counts it", () => {
   for (const broken of [null, undefined, {}, { rows: null }]) assert.equal(failureCounts(run.meta.id, broken), null, "an answer without a list says nothing");
 
   const page = (counts) => text(Run.RunView, { run, counts });
-  assert.match(page(true), /Score 0 of 10,000 .*It counts as 0 for this scene\./);
-  assert.match(page(false), /Score No score .*It has no score, and it does not change the score of the model\./);
-  assert.match(page(null), /Score Not known /);
+  assert.match(page(true), /Score for this scene 0 of 10,000 .*It counts as 0 for this scene\./);
+  assert.match(page(false), /Score for this scene No score .*It has no score, and it does not change the score of the model\./);
+  assert.match(page(null), /Score for this scene Not known /);
   for (const counts of [false, null]) assert.doesNotMatch(page(counts), /\b0 of|counts as 0|Score without human votes/);
   assert.match(text(Run.RunView, { run: v23.mixed_run }), /of 10,000/, "a run that passed keeps its score");
 });

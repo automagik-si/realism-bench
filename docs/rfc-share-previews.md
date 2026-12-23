@@ -46,7 +46,7 @@ For caches in between, the HTML pages say `Cache-Control: no-cache`, and the pic
 ## 4. Cost and safety
 
 - **Per request:** the records of one run are read. For an address that is not a stored ID, it is the records of one scene, as in the API today.
-- **Pictures:** the existing limits apply (made once, two at a time, at most 64 waiting, 48 MB in memory). Making one took 0.3 s (median), 0.6 s at most. With a full queue, the address in the tags answers 503 with `Retry-After`. Without `share=1` the original PNG of 2 to 4 MB is sent, as before.
+- **Pictures:** each small picture is made once and then kept in `small-frames` in the store (at most 1 GB, the oldest go first; today about 2,000 files and 120 MB). The name depends on the size and the time of the original, so a changed original gets a new one. The folder is only a copy and can be deleted. Every request still passes the check that the run is public. `serve` makes the pictures ahead, one at a time and never while a visitor waits. At most two are made at once, always with one processor left free, and at most 64 wait. A client that leaves is taken out of the queue. With a full queue, the answer is a 503 with `Retry-After` and `no-store`, and the pages ask again by themselves. The original PNG of 2 to 4 MB is sent only when no small picture can be made of it.
 - **Names:** `html/template` escapes them. Control and invisible characters are removed.
 - **Addresses** start with the constant `https://realism.automagik.si`, as `canonical` and the sitemap do today. The `Host` header is never read. Only `serve` writes these tags; `view` is local.
 

@@ -11,9 +11,13 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"os"
+	"runtime"
 	"strconv"
 	"sync"
 	"time"
+
+	"github.com/automagik-si/realism-bench/v2/internal/runstore"
 )
 
 // The stored frames are 1920x1080 PNG files of 2 to 4 MB, and the ranking page shows dozens of
@@ -26,7 +30,7 @@ const (
 	frameCacheBytes  = 48 << 20
 	// What an entry costs besides its picture, so that remembered failures are limited too.
 	frameEntryBytes = 512
-	// Frames being made or waiting for their turn. Past that, requests get the original.
+	// Frames being made or waiting for their turn. Past that, a request is told to come back.
 	frameMaxJobs = 64
 	// Stored frames are 1920x1080 with 8 bits per channel, 2 to 4 MB. Anything beyond these limits
 	// is served as it is, before its pixels are read.
@@ -41,18 +45,27 @@ type frameKey struct {
 	modTime  time.Time
 }
 
+// newFrameKey names a stored frame. The width is still to be set.
+func newFrameKey(b runstore.RunBundle, rel string, st os.FileInfo) frameKey {
+	return frameKey{run: b.Meta.ID, rel: rel, size: st.Size(), modTime: st.ModTime()}
+}
+
 // frameJob is one small frame being made. Everyone who asks for it meanwhile waits for done.
 type frameJob struct {
-	done  chan struct{}
-	small []byte
+	done    chan struct{}
+	small   []byte
+	waiting int  // clients that have not left
+	started bool // one of them is making the frame
 }
 
 // frameCache keeps small frames in memory, up to frameCacheBytes, dropping the oldest first. An
-// empty entry means that no small frame can be made of that file, so that nobody tries again.
+// empty entry means that no small frame can be made of that file, so that nobody tries again. Behind
+// it, the disk keeps what was made before.
 //
 // Anyone can ask for any published frame, so the work is limited: each frame is made once however
-// many ask for it, two at a time (at most about 40 MB and 100 ms each), and never while an answer
-// is being sent, because a client may read as slowly as it likes.
+// many ask for it, at most two at a time (about 40 MB and 100 to 300 ms each) and always with one
+// processor left for everything else, and never while an answer is being sent, because a client may
+// read as slowly as it likes.
 type frameCache struct {
 	mu     sync.Mutex
 	frames map[frameKey][]byte
@@ -60,46 +73,80 @@ type frameCache struct {
 	bytes  int
 	jobs   map[frameKey]*frameJob
 	slots  chan struct{}
+	disk   *frameStore // nil without a store
 }
 
 func newFrameCache() *frameCache {
-	return &frameCache{frames: map[frameKey][]byte{}, jobs: map[frameKey]*frameJob{}, slots: make(chan struct{}, 2)}
+	return &frameCache{frames: map[frameKey][]byte{}, jobs: map[frameKey]*frameJob{}, slots: make(chan struct{}, min(2, max(1, runtime.GOMAXPROCS(0)-1)))}
 }
 
 // load returns the small frame, making it if needed. Without one, known tells whether none can be made
 // of this file, or whether a later request could still get it.
 func (c *frameCache) load(ctx context.Context, k frameKey, f io.ReadSeeker) (small []byte, known bool) {
 	c.mu.Lock()
+	small, known = c.frames[k]
+	c.mu.Unlock()
+	if known {
+		return small, true
+	}
+	if small := c.disk.read(k); small != nil {
+		c.mu.Lock()
+		c.put(k, small)
+		c.mu.Unlock()
+		return small, true
+	}
+
+	c.mu.Lock()
 	if small, ok := c.frames[k]; ok {
 		c.mu.Unlock()
 		return small, true
 	}
-	if job := c.jobs[k]; job != nil {
-		c.mu.Unlock()
+	job := c.jobs[k]
+	if job == nil {
+		if len(c.jobs) >= frameMaxJobs {
+			c.mu.Unlock()
+			return nil, false
+		}
+		job = &frameJob{done: make(chan struct{})}
+		c.jobs[k] = job
+	}
+	job.waiting++
+	c.mu.Unlock()
+
+	// Whoever gets a slot first does the work, with their own open file. Nobody works for a client
+	// that has left.
+	select {
+	case <-job.done:
+		return job.small, true
+	case <-ctx.Done():
+		c.leave(k, job)
+		return nil, false
+	case c.slots <- struct{}{}:
+	}
+	c.mu.Lock()
+	mine := !job.started && ctx.Err() == nil
+	job.started = job.started || mine
+	c.mu.Unlock()
+	if !mine {
+		<-c.slots
 		select {
 		case <-job.done:
 			return job.small, true
 		case <-ctx.Done():
+			c.leave(k, job)
 			return nil, false
 		}
 	}
-	if len(c.jobs) >= frameMaxJobs {
-		c.mu.Unlock()
-		return nil, false
-	}
-	job := &frameJob{done: make(chan struct{})}
-	c.jobs[k] = job
-	c.mu.Unlock()
 
-	// This runs to the end even if the client leaves, because others may be waiting for it.
-	c.slots <- struct{}{}
+	// From here on it runs to the end even if the client leaves, because others may be waiting for it.
 	defer func() {
-		<-c.slots
 		c.mu.Lock()
 		delete(c.jobs, k)
 		c.put(k, job.small)
 		c.mu.Unlock()
 		close(job.done)
+		c.disk.write(k, job.small)
+		<-c.slots
 	}()
 	if small, err := shrinkFrame(f, k.size, k.width); err == nil {
 		job.small = small
@@ -107,8 +154,21 @@ func (c *frameCache) load(ctx context.Context, k frameKey, f io.ReadSeeker) (sma
 	return job.small, true
 }
 
+// leave takes a client out of the queue. A job that nobody waits for is dropped before it starts.
+func (c *frameCache) leave(k frameKey, job *frameJob) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	job.waiting--
+	if job.waiting == 0 && !job.started {
+		delete(c.jobs, k)
+	}
+}
+
 // put needs c.mu.
 func (c *frameCache) put(k frameKey, small []byte) {
+	if _, ok := c.frames[k]; ok {
+		return
+	}
 	c.frames[k] = small
 	c.order = append(c.order, k)
 	c.bytes += len(small) + frameEntryBytes
@@ -137,11 +197,15 @@ func (c *frameCache) serveSmallFrame(w http.ResponseWriter, r *http.Request, k f
 	k.width = width
 	small, known := c.load(r.Context(), k, f)
 	if small == nil {
-		if !known && isSharePicture(r, k.rel) {
-			// The original is too heavy for a preview, and the service may keep whatever it gets
-			// for days.
+		if !known {
+			// Not the original: that is a hundred times as heavy, and caches would keep it under the
+			// address of the small picture. The page asks again by itself.
+			retry := "3"
+			if isSharePicture(r, k.rel) {
+				retry = "30"
+			}
 			w.Header().Set("Cache-Control", "no-store")
-			w.Header().Set("Retry-After", "30")
+			w.Header().Set("Retry-After", retry)
 			http.Error(w, "too many pictures at once", http.StatusServiceUnavailable)
 			return true
 		}

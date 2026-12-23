@@ -1,18 +1,22 @@
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { NO_FILTERS, useBoard, type Filters } from "../board";
 import { BestAt } from "../components/BestAt";
+import { Choose } from "../components/Choose";
 import { preloadFrames } from "../components/Frame";
-import { MomentPicker, type Moment } from "../components/MomentPicker";
+import { MomentPicker, nextMoment, type Moment } from "../components/MomentPicker";
 import { Ranking } from "../components/Ranking";
 import { Screen } from "../components/Screen";
 import { Tradeoff } from "../components/Tradeoff";
 import { PHONE, PHONE_TILES, Wall, WALL_SIZES } from "../components/Wall";
+import { hoverPlay, savesData, type Actions } from "../hoverPlay.ts";
 import { Link, setQuery } from "../nav";
 import { useWrongChipRuns, WrongChipRuns } from "../power.ts";
 import { matches, orderRows, ORDERS, type OrderKey } from "../order";
 import { idText, judgeNames, severalJudges, standingText } from "../plain.ts";
 import { findScene, frameAt, middleStop, SCENES, sceneOf } from "../scenes.ts";
 import { resolveEngineFilter } from "../types";
+import { foldVariants } from "../variants.ts";
+import type { LeaderboardRow } from "../types";
 
 function firstMoment(): Moment {
   const q = new URLSearchParams(window.location.search);
@@ -30,36 +34,60 @@ export function Home({ voteCutoff }: { voteCutoff?: string }) {
   const [shown, setShown] = useState<Moment>(moment); // what the pictures show
   const [open, setOpen] = useState(-1);
   const [all, setAll] = useState(false);
+  const [playing, setPlaying] = useState(false);
   const latest = useRef(moment);
+  const actions = useRef<Actions>(null!);
+  const hover = useRef<ReturnType<typeof hoverPlay>>(null!);
+  hover.current ??= hoverPlay(() => actions.current);
+  const folded = useMemo(() => foldVariants(wallRows ?? []).hidden, [wallRows]);
 
   const go = useCallback(
-    async (next: Moment) => {
+    // large are the models that fill the screen; without them the pictures of the wall change.
+    async (next: Moment, large?: LeaderboardRow[]) => {
       latest.current = next;
       setMoment(next);
-      setQuery({ scene: next.scene.id, at: String(next.scene.stops[next.stop]) });
-      const seen = !all && window.matchMedia(PHONE).matches ? wallRows?.slice(0, PHONE_TILES) : wallRows;
-      const srcs = (seen ?? []).map((r) => frameAt(sceneOf(r, next.scene.id)?.screenshot_url, next.stop));
-      await preloadFrames(srcs, WALL_SIZES);
+      if (!hover.current.on) setQuery({ scene: next.scene.id, at: String(next.scene.stops[next.stop]) });
+      const open = all ? wallRows : wallRows?.filter((r) => !folded.has(r.system_key));
+      const seen = !all && window.matchMedia(PHONE).matches ? open?.slice(0, PHONE_TILES) : open;
+      const srcs = (large ?? seen ?? []).map((r) => frameAt(sceneOf(r, next.scene.id)?.screenshot_url, next.stop));
+      await preloadFrames(srcs, large ? "100vw" : WALL_SIZES);
       if (latest.current === next) setShown(next);
     },
-    [wallRows, all],
+    [wallRows, all, folded],
   );
+  const step = useCallback((next: Moment) => void go(next), [go]);
+  actions.current = { moment, next: nextMoment(moment), playing, setPlaying, go: step };
+  useEffect(() => () => hover.current.stop(), []);
+  const playByHand = (on: boolean) => {
+    hover.current.stop();
+    setPlaying(on);
+  };
+
+  // An address such as /#ranking opens at that part, once everything above it has its height.
+  const loaded = wallRows !== null;
+  useEffect(() => {
+    if (loaded) document.getElementById(window.location.hash.slice(1))?.scrollIntoView();
+  }, [loaded]);
 
   const count = wallRows?.length;
+  const answers = !wallRows || wallRows.some((r) => r.rank > 0); // without ranks there is no such part
 
   return (
     <>
       <div className="hero">
-        <h1>The same second, coded by different AI models</h1>
-        <p>
-          {count ?? "All"} models and variants got the same brief: write a program that draws this scene as if a camera had filmed it. No
-          photos, no 3D files, only code. Open a picture to compare two. {(!plain.data || plain.data.provisional) && <a href="#ranking" className={plain.data ? undefined : "waiting"}>Scores are provisional.</a>}
-        </p>
+        <h1>Which AI model codes the most realistic film?</h1>
+        <div>
+          <p>
+            {count ?? "All"} models and variants got the same brief: write a program that draws this scene as if a camera had filmed it. No
+            photos, no 3D files, only code. {(!plain.data || plain.data.provisional) && <a href="#ranking" className={plain.data ? undefined : "waiting"}>Scores are provisional.</a>}
+          </p>
+          <p className="hero-links">{answers && <a href="#choose">Help me choose</a>} <a href="#ranking">See the ranking</a></p>
+        </div>
       </div>
 
       <div className="room">
         <div className="room-controls">
-          <MomentPicker moment={moment} onChange={go} />
+          <MomentPicker moment={moment} shown={shown} onChange={step} playing={playing} onPlaying={playByHand} />
         </div>
         {plain.failed && !wallRows ? (
           <div className="empty">
@@ -67,7 +95,18 @@ export function Home({ voteCutoff }: { voteCutoff?: string }) {
             <button type="button" className="button" onClick={plain.reload}>Try again</button>
           </div>
         ) : (
-          <Wall rows={wallRows} shown={shown} all={all} onAll={() => setAll(true)} onOpen={setOpen} />
+          <Wall
+            rows={wallRows}
+            shown={shown}
+            folded={folded}
+            all={all}
+            onAll={() => setAll(true)}
+            onOpen={(i) => {
+              playByHand(false);
+              setOpen(i);
+            }}
+            onHover={savesData() ? undefined : (on) => (on && window.matchMedia(HOVER_PLAY).matches ? hover.current.enter() : hover.current.leave())}
+          />
         )}
       </div>
 
@@ -84,10 +123,14 @@ export function Home({ voteCutoff }: { voteCutoff?: string }) {
         />
       )}
 
+      <Choose data={plain.data} shown={shown} cutoff={plain.cutoff} failed={plain.failed} onRetry={plain.reload} />
       <List voteCutoff={voteCutoff} moment={shown} />
     </>
   );
 }
+
+// The same condition as for the hint in room.css.
+const HOVER_PLAY = "(hover: hover) and (prefers-reduced-motion: no-preference)";
 
 function List({ voteCutoff, moment }: { voteCutoff?: string; moment: Moment }) {
   const [filters, setFilters] = useState<Filters>(NO_FILTERS);
@@ -111,6 +154,9 @@ function List({ voteCutoff, moment }: { voteCutoff?: string; moment: Moment }) {
     return orderRows(kept, order, withoutVotes);
   }, [data, search, activeEngine, order, withoutVotes]);
 
+  const official = order === "score" && !withoutVotes;
+  // Only the plain list hides variants. Whoever searches or filters sees everything that was found.
+  const plainList = official && !search.trim() && !activeEngine && !Object.values(filters).some(Boolean);
   const standing = data && standingText(data);
   const set = (change: Partial<Filters>) => setFilters((f) => ({ ...f, ...change }));
   const counted = data?.vote_cutoff_at ? new Date(data.vote_cutoff_at) : null;
@@ -133,7 +179,6 @@ function List({ voteCutoff, moment }: { voteCutoff?: string; moment: Moment }) {
               The score runs from 0 to 10,000. Most of it is how real the picture looks to {data?.judge_panel ? "a panel of AI judges" : "an AI judge"}; the
               rest is passing the checks, speed, cost and smooth playback.{" "}
               {data && !data.rows.some((r) => (r.tier_votes ?? 0) > 0 || (r.fooling_total ?? 0) > 0) && "No human votes are counted yet. "}
-              {data?.rows.some((r) => r.rank > 0) && data.rows.some((r) => !r.is_reality && r.rank <= 0) && "Models without a rank come after the ranked ones; their details say why. "}
               <Link href="/about">How it works</Link>
             </p>
             {data && (standing || data.judge_models?.length) && (
@@ -210,7 +255,9 @@ function List({ voteCutoff, moment }: { voteCutoff?: string; moment: Moment }) {
               <button type="button" className="button" onClick={reload}>Try again</button>
             </div>
           ) : !data ? (
-            <div className="empty tall">Loading the list</div>
+            <div className="board" aria-hidden="true">
+              {Array.from({ length: 9 }, (_, i) => <div key={i} className="row ghost" />)}
+            </div>
           ) : rows.length === 0 ? (
             <div className="empty">
               <p>No model matches.</p>
@@ -228,7 +275,7 @@ function List({ voteCutoff, moment }: { voteCutoff?: string; moment: Moment }) {
             </div>
           ) : (
             <div className={loading ? "busy" : undefined}>
-              <Ranking rows={rows} official={order === "score" && !withoutVotes} withoutVotes={withoutVotes} hardwareRate={hardwareRate} cutoff={cutoff} />
+              <Ranking rows={rows} official={official} fold={plainList} withoutVotes={withoutVotes} hardwareRate={hardwareRate} cutoff={cutoff} />
             </div>
           )}
           {data && !filters.unfinished && !filters.task && (

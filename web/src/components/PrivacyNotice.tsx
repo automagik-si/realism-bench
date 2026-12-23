@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 const PRIVACY_NOTICE_KEY = "automagik_privacy_notice_v1";
 export const PRIVACY_POLICY_URL = "https://automagik.si/privacy/";
@@ -11,10 +11,26 @@ function readDismissed(): boolean {
   }
 }
 
-/** Explains cookies, anonymous votes and AI labels once. It takes its own space and covers nothing. */
-export function PrivacyNotice() {
+/**
+ * Explains cookies, anonymous votes and AI labels once. low keeps it at the bottom edge of the window,
+ * where it stands after everything else on the page.
+ */
+export function PrivacyNotice({ low = false }: { low?: boolean }) {
   const [dismissed, setDismissed] = useState(readDismissed);
   const [open, setOpen] = useState(false); // phones show one line of the text until then
+  const notice = useRef<HTMLElement>(null);
+  useEffect(() => {
+    const el = notice.current;
+    if (!low || !el) return;
+    // What the keyboard reaches is scrolled to above the notice, never under it.
+    const root = document.documentElement.style;
+    const sized = new ResizeObserver(() => (root.scrollPaddingBottom = `${el.offsetHeight + 12}px`));
+    sized.observe(el);
+    return () => {
+      sized.disconnect();
+      root.scrollPaddingBottom = "";
+    };
+  }, [low, dismissed]);
   if (dismissed) return null;
 
   function dismiss() {
@@ -27,10 +43,10 @@ export function PrivacyNotice() {
   }
 
   return (
-    <aside className={open ? "privacy open" : "privacy"} aria-label="Privacy and AI notice">
+    <aside ref={notice} className={`privacy${open ? " open" : ""}${low ? " low" : ""}`} aria-label="Privacy and AI notice">
       <p id="privacy-text">
-        No tracking cookies — only an essential sign-in cookie when you vote with Automagik ID. Public votes use anonymous hashes, and AI
-        outputs are labeled.{" "}
+        <strong>No tracking cookies.</strong> Only an essential sign-in cookie when you vote with Automagik ID. Public votes use anonymous
+        hashes, and AI outputs are labeled.{" "}
         <a href={PRIVACY_POLICY_URL} target="_blank" rel="noopener noreferrer">
           Privacy policy
         </a>
