@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"syscall"
 )
 
 type Config struct {
@@ -115,11 +116,14 @@ func ReadConfig(work string) (Config, ConfigCheck, error) {
 	if !info.Mode().IsRegular() {
 		return Config{}, check, fmt.Errorf("%s must be a regular file", fileName)
 	}
-	f, err := root.Open(fileName)
+	f, err := root.OpenFile(fileName, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOCTTY, 0) // a pipe must not block it
 	if err != nil {
 		return Config{}, check, err
 	}
 	defer f.Close()
+	if info, err := f.Stat(); err != nil || !info.Mode().IsRegular() {
+		return Config{}, check, fmt.Errorf("%s must be a regular file", fileName)
+	}
 	const maxSize = 1 << 20
 	data, err := io.ReadAll(io.LimitReader(f, maxSize+1))
 	if err != nil {
