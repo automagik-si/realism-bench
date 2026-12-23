@@ -94,7 +94,7 @@ Chrome without a graphics card, with a private copy of the page and the real fil
 | Slow line | Before | Phone, 390x844 | Computer, 1440x900 |
 | --- | --- | --- | --- |
 | First stills painted | 0.8 s | 0.8 s | 0.9 s |
-| Films run, from opening the page: parking lot | never | **2.4 s** | **2.7 to 3.0 s** |
+| Films run, from opening the page: parking lot | never | **2.3 to 2.6 s** | **2.6 to 3.0 s** |
 | The same: sailboat, diner | never | 2.3 s, 2.3 s | 3.0 s, 2.8 s |
 | Speed against the clock | | 1.00 | 0.99 to 1.00 |
 | Films apart, median | | 0 to 3 ms | 0 to 4 ms |
