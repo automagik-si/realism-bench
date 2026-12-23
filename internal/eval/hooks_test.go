@@ -310,3 +310,16 @@ func TestLiveChromeCardThatIsUsedLater(t *testing.T) {
 		t.Errorf("card %q, software %v (%v)", rep.GPUAdapter, rep.SoftwareGL, err)
 	}
 }
+
+// A page can use a software renderer through one API and a graphics card through the other.
+func TestSoftwareRendererCounts(t *testing.T) {
+	const card, software = "AMD Radeon", "llvmpipe"
+	for _, tc := range []struct{ gl, gpu, want string }{
+		{card, "", card}, {"", card, card}, {software, card, software}, {card, software, software},
+	} {
+		c := &cdpClient{glRenderer: tc.gl, gpuAdapter: tc.gpu}
+		if got := c.graphicsCard(); got != tc.want {
+			t.Errorf("WebGL %q, WebGPU %q: got %q, want %q", tc.gl, tc.gpu, got, tc.want)
+		}
+	}
+}

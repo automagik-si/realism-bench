@@ -73,7 +73,7 @@ func navigateAndWaitContract(cdp *cdpClient, targetURL string, timeout time.Dura
 	cdp.eventMu.Lock()
 	cdp.hooksReady, cdp.glRenderer, cdp.gpuAdapter = false, "", ""
 	cdp.eventMu.Unlock()
-	if _, err := cdp.call("Page.navigate", map[string]any{"url": targetURL}); err != nil {
+	if err := cdp.navigate(targetURL); err != nil {
 		return contractInfo{}, "", err
 	}
 	deadline := time.Now().Add(timeout)
@@ -349,9 +349,8 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 	// 9. Separate uninterrupted wall-clock FPS pass (Axis 2 — a low or failed measurement never blocks
 	// Axis 1/3)
 	var (
-		fpsErr    error
-		fpsFault  bool // an attempt failed for another reason than a timeout
-		fpsLoaded bool // an attempt got as far as the submission, so the result is the submission's
+		fpsErr   error
+		attempts [2]rateOutcome
 	)
 	if !opts.SkipFPS && probeErr == nil && telemetryErr == nil {
 		logStep("[4/4] Measuring uncapped real-time hardware FPS…")
@@ -359,25 +358,27 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 		if opts.VideoSeconds > 0 && float64(opts.VideoSeconds) < fpsDur {
 			fpsDur = float64(opts.VideoSeconds)
 		}
-		_, fpsErr = runRealtimeFPSPass(ctx, 2, 400*time.Millisecond, func(int) (float64, error) {
+		_, fpsErr = runRealtimeFPSPass(ctx, len(attempts), 400*time.Millisecond, func(attempt int) (float64, error) {
+			outcome := &attempts[attempt-1]
+			*outcome = rateLostEarly
 			fpsSess, err := launchSceneChrome(ctx, capW, capH, true)
 			if err != nil {
 				return 0, err
 			}
 			defer fpsSess.Close()
 			merr := measureSceneRealtimeFPS(ctx, fpsSess.cdp, baseURL, rep.EvalSeed, task, fpsDur, pol, &rep)
+			// Runtime hook hits and disallowed requests count from every attempt, failed or not.
+			lost := collectSessionTelemetry(fpsSess.cdp, &rep)
+			*outcome = rateOutcomeOf(fpsSess.cdp.navigated.Load(), merr, lost)
+			if *outcome == rateLostEarly { // it never loaded the submission, so it has nothing to report
+				return 0, cmp.Or(merr, lost)
+			}
 			if failed == nil && merr != nil && !chromeIsGone(merr) {
 				failed = fmt.Errorf("the frame rate could not be measured: %w", merr)
 			}
-			// Runtime hook hits and disallowed requests count from every attempt, failed or not.
-			err = lostTelemetry(collectSessionTelemetry(fpsSess.cdp, &rep), failed, again)
-			if errors.Is(err, errChromeStart) { // it never loaded the submission, so it has nothing to report
-				return 0, err
-			}
-			fpsLoaded = true
-			fpsFault = fpsFault || (merr != nil && !isTimeout(merr))
-			telemetryErr = cmp.Or(telemetryErr, err)
-			return rep.AvgFPS, cmp.Or(err, merr)
+			lost = lostTelemetry(lost, failed, again)
+			telemetryErr = cmp.Or(telemetryErr, lost)
+			return rep.AvgFPS, cmp.Or(lost, merr)
 		}, logStep)
 	}
 
@@ -395,24 +396,24 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 	if err := ctx.Err(); err != nil {
 		return runstore.EvalReport{}, notEvaluated(bundle, err)
 	}
-	// Without this, a run that passed would get 0 points for performance because Chrome did not start. A
-	// run that failed the gate keeps its verdict: no frame rate can change it.
-	if rep.Passed && !fpsLoaded && errors.Is(fpsErr, errChromeStart) {
+	// A run that failed the gate keeps its verdict: no frame rate can change it.
+	rate := rateKeepsVerdict
+	if rep.Passed {
+		rate = decideRate(attempts[0], attempts[1])
+	}
+	if rate == rateNoVerdict {
 		return runstore.EvalReport{}, notEvaluated(bundle, fpsErr)
 	}
 
 	// The machine can only be the reason if a timeout alone decides the result. A broken rule, a check that
 	// failed and a JavaScript exception come from the scene, and lost telemetry could hide one of them.
-	var decides error
-	switch {
-	case probeErr != nil && rep.FailureReason == probeErr.Error(): // nothing had failed before it
-		decides = probeErr
-	case rep.Passed && filmErr != nil:
-		decides = filmErr
-	case rep.Passed && !fpsFault:
-		decides = fpsErr
+	timedOut := rate == rateNeedsMachine
+	if probeErr != nil && rep.FailureReason == probeErr.Error() { // nothing had failed before it
+		timedOut = isTimeout(probeErr)
+	} else if rep.Passed && filmErr != nil {
+		timedOut = isTimeout(filmErr)
 	}
-	if isTimeout(decides) && telemetryErr == nil {
+	if timedOut && telemetryErr == nil {
 		// The page and the server of the submission end first, so that nothing of it can make the machine
 		// look slow.
 		stopServer()
