@@ -14,6 +14,9 @@ var (
 	SetupKey     = setupKey
 )
 
+// CopyHashed copies a film to the private file that a sync uploads.
+var CopyHashed = copyHashed
+
 // OpenSeasonAt sets the opening of the current season for one test.
 func OpenSeasonAt(t *testing.T, at time.Time) {
 	t.Helper()
