@@ -4,11 +4,14 @@ on:
   pull_request:
   push:
     branches: [dev]
+  workflow_dispatch:
+  schedule:
+    - cron: "17 4 * * 1"
 
 permissions:
   contents: read
 
-# A new push supersedes the running check of the same pull request. Every push to dev runs in full.
+# A new push supersedes the running check of the same pull request.
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
@@ -21,18 +24,38 @@ env:
   NODE_VERSION: "22"
 
 jobs:
-  go-static:
-    name: go fmt, tidy, vet, build
+  # The short checks share one job, because each job waits for a machine of its own. The parts do not
+  # stop each other, so one run shows every failure.
+  checks:
+    name: static checks, model names, web
     runs-on: ubuntu-26.04
     timeout-minutes: 15
+    outputs:
+      voicegate: ${{ steps.plan.outputs.voicegate }}
+      voicegate-shards: ${{ steps.plan.outputs.shards }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2 # the plan compares the merge with its first parent
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-      - name: gofmt
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Plan the voicegate jobs
+        id: plan
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          voicegate="$(scripts/ci-plan.sh voicegate)"
+          shards="$(scripts/ci-go-test.sh --voicegate)"
+          printf '%s\n' "voicegate=$voicegate" "shards=$shards" | tee -a "$GITHUB_OUTPUT"
+      - name: Test the plan
+        run: scripts/ci-plan-test.sh
+      - name: go fmt, tidy, vet, build
+        if: ${{ !cancelled() }}
         run: |
           unformatted="$(gofmt -l .)"
           if [[ -n "$unformatted" ]]; then
@@ -40,36 +63,41 @@ jobs:
             echo "$unformatted"
             exit 1
           fi
-      - run: go mod tidy -diff
-      - run: go vet ./...
-      - run: go build ./...
-
-  shards:
-    name: list test shards
-    runs-on: ubuntu-26.04
-    timeout-minutes: 5
-    outputs:
-      shards: ${{ steps.list.outputs.shards }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - id: list
+          go mod tidy -diff
+          go vet ./...
+          go build ./...
+      # Under -race these tests take a sample, because they are slow there and share no data.
+      - name: Every case of the rules for model names
+        if: ${{ !cancelled() }}
+        run: scripts/ci-go-test.sh --names
+      - name: web test, typecheck, build
+        if: ${{ !cancelled() }}
+        working-directory: web
         run: |
-          shards="$(scripts/ci-go-test.sh --shards)"
-          echo "shards=$shards" | tee -a "$GITHUB_OUTPUT"
+          npm ci
+          npm test
+          npm run typecheck
+          npm run build
+          # web/dist is committed and embedded in the binary, so it must match its source.
+          changes="$(git status --porcelain -- dist)"
+          if [[ -n "$changes" ]]; then
+            echo "::error::web/dist is stale. Run 'npm ci && npm run build' in web/ and commit the result."
+            echo "$changes"
+            exit 1
+          fi
 
   go-test:
     name: go test -race (${{ matrix.shard }})
-    needs: shards
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        shard: ${{ fromJSON(needs.shards.outputs.shards) }}
+        # As scripts/ci-go-test.sh --shards prints it.
+        shard: ["internal/server","internal/eval","internal/runner internal/harness","rest"]
     env:
       RENDER_PACKAGES: ffmpeg mesa-vulkan-drivers
+      SHARD: ${{ matrix.shard }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -112,18 +140,18 @@ jobs:
       # The runner tests, and the internal/cli tests in the "rest" shard, start real bubblewrap sandboxes.
       # The runner image has the package already, so there is nothing to cache.
       - name: Provide bubblewrap
-        if: matrix.shard == 'internal/runner' || matrix.shard == 'rest'
+        if: contains(matrix.shard, 'internal/runner') || matrix.shard == 'rest'
         timeout-minutes: 8
         run: |
           scripts/ci-apt.sh /var/tmp/ci-apt/sandbox bubblewrap
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           bwrap --bind / / --dev /dev --proc /proc true
       - name: go test -race
-        run: scripts/ci-go-test.sh "${{ matrix.shard }}"
+        run: scripts/ci-go-test.sh "$SHARD"
       - name: Find a name for the log
         if: always()
         id: log
-        run: echo "name=go-test-$(basename "${{ matrix.shard }}")" >> "$GITHUB_OUTPUT"
+        run: echo "name=go-test-${SHARD//[^a-z]/-}" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
@@ -131,33 +159,41 @@ jobs:
           path: go-test.json
           retention-days: 7
 
-  web:
-    name: web test, typecheck, build
+  # Nothing but a change of its own files can break this package, see scripts/ci-plan.sh. Every shard
+  # also runs once a week and by hand.
+  voicegate:
+    name: go test -race (${{ matrix.shard }})
+    needs: checks
+    if: needs.checks.outputs.voicegate == 'true'
     runs-on: ubuntu-26.04
-    timeout-minutes: 10
-    defaults:
-      run:
-        working-directory: web
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.checks.outputs.voicegate-shards) }}
+    env:
+      SHARD: ${{ matrix.shard }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ env.NODE_VERSION }}
-      - run: npm ci
-      - run: npm test
-      - run: npm run typecheck
-      - run: npm run build
-      # web/dist is committed and embedded in the binary, so it must match its source.
-      - name: Committed web/dist matches a fresh build
-        run: |
-          changes="$(git status --porcelain -- dist)"
-          if [[ -n "$changes" ]]; then
-            echo "::error::web/dist is stale. Run 'npm ci && npm run build' in web/ and commit the result."
-            echo "$changes"
-            exit 1
-          fi
+      - run: scripts/ci-go-test.sh "$SHARD"
+      - name: Find a name for the log
+        if: always()
+        id: log
+        run: echo "name=go-test-${SHARD#internal/}" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: ${{ steps.log.outputs.name }}
+          path: go-test.json
+          retention-days: 7
 
   package:
     name: npm packaging smoke test
@@ -194,17 +230,19 @@ jobs:
           diff <(cd "$repo/tasks" && ls -d -- */task.json | grep -vx viewer/task.json) \
             <(cd node_modules/realism-bench/tasks && ls -d -- */task.json)
 
-  # The one check to require: it passes only when every job above succeeded.
+  # The one check to require: it passes only when every job above succeeded. The voicegate jobs may
+  # also be skipped, if the plan says that they are not needed.
   ci:
     name: ci
     if: always()
-    needs: [go-static, shards, go-test, web, package]
+    needs: [checks, go-test, voicegate, package]
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Every job succeeded
         env:
           NEEDS: ${{ toJSON(needs) }}
-        run: |
-          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<<"$NEEDS"
-          jq -e 'length > 0 and all(.[]; .result == "success")' <<<"$NEEDS" >/dev/null
+        run: scripts/ci-plan.sh verdict "$NEEDS"
