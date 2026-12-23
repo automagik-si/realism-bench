@@ -280,6 +280,8 @@
   const maxFrames = 100000;
   let samples = null;
   let frames = 0;
+  let played = 0; // frames until the page said for the first time that the playback is over
+  let over = false;
   const startSamples = (durationS) => {
     const api = window.realismBench || window.lmark;
     samples = new Float64Array(maxFrames * 3);
@@ -299,6 +301,8 @@
       }
       previous = time;
       const more = typeof playing === 'boolean' ? playing : timeS < durationS - 0.02;
+      if (!over) played = frames;
+      if (!more) over = true;
       // A scene that never stops is not recorded forever.
       if (time < endsAt || (more && time < endsAt + 8500)) apply(requestAnimationFrame, window, [tick]);
     };
@@ -310,7 +314,7 @@
       for (let n = 0; n < 600 && i < frames * 3; n++, i++) part += ' ' + samples[i];
       send(part);
     }
-    send('framesend ' + frames);
+    send('framesend ' + frames + ' ' + played);
   };
   apply(addEventListener, window, ['SAMPLER_EVENT', (event) => {
     apply(stopImmediatePropagation, event, []);

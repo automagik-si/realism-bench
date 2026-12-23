@@ -85,8 +85,13 @@ func (c *cdpClient) endFrameSamples(timeout time.Duration) ([][3]float64, error)
 	}
 	c.eventMu.Lock()
 	defer c.eventMu.Unlock()
-	if c.framesEnd != strconv.Itoa(len(c.frameSamples)/3) {
-		return nil, fmt.Errorf("the page sent %d frame samples, want %q", len(c.frameSamples)/3, c.framesEnd)
+	total, played, _ := strings.Cut(c.framesEnd, " ")
+	if total != strconv.Itoa(len(c.frameSamples)/3) {
+		return nil, fmt.Errorf("the page sent %d frame samples, want %q", len(c.frameSamples)/3, total)
+	}
+	// The frames of a scene that stands still are no playback.
+	if n, err := strconv.Atoi(played); err != nil || n < minFrameSamples {
+		return nil, fmt.Errorf("%w (got %s)", errTooFewFrames, played)
 	}
 	var samples [][3]float64
 	for s := range slices.Chunk(c.frameSamples, 3) {

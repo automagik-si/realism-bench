@@ -65,6 +65,9 @@ slow = false;
 api.play = (t) => { play(t); end = realNow() + 300; };
 api.info = () => { slow = end > 0 && realNow() > end; return { ...info(), ...(slow ? { playing: false } : {}) }; };
 `},
+		{name: "a scene that stands still", wantErr: errTooFewFrames.Error(), code: `
+api.play = (t) => { play(t); api.pause(); };
+`},
 		{name: "a sampler that is cancelled after fast frames", wantErr: "the frame samples end after", code: `
 slow = false;
 api.play = (t) => {

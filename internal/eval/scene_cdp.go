@@ -1166,7 +1166,7 @@ func measureSceneRealtimeFPS(
 	if err != nil {
 		return fmt.Errorf("read the frame samples: %w", err)
 	}
-	if n := len(samples); n >= 4 {
+	if n := len(samples); n >= minFrameSamples {
 		if seconds := (samples[n-1][2] - samples[0][2] + samples[0][0]) / 1000; seconds < durS-0.5 {
 			return fmt.Errorf("the frame samples end after %.1f of %.1f seconds", seconds, durS)
 		}
@@ -1204,7 +1204,7 @@ func computeRealtimeFPS(ctx context.Context, samples [][3]float64, task tasks.Ta
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if len(samples) < 4 {
+	if len(samples) < minFrameSamples {
 		return fmt.Errorf("%w (got %d)", errTooFewFrames, len(samples))
 	}
 	baseWallMs := samples[0][2]
