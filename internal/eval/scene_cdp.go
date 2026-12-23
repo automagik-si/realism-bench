@@ -234,19 +234,20 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 	}
 
 	// 2. Build
-	if strings.TrimSpace(cfg.Build) != "" {
-		t0 := time.Now()
-		code, out := runShell(ctx, workDir, cfg.Build, 3*time.Minute, nil)
-		rep.BuildExit = code
-		rep.BuildSeconds = round2(time.Since(t0).Seconds())
-		if code != 0 {
-			rep.FailureReason = fmt.Sprintf("build failed (exit %d): %s", code, tailLine(out))
-			return rep, res.save(store, rep)
-		}
+	t0 := time.Now()
+	built, code, out := buildScene(ctx, workDir, cfg, pol)
+	rep.BuildExit = code
+	rep.BuildSeconds = round2(time.Since(t0).Seconds())
+	if code != 0 {
+		rep.FailureReason = fmt.Sprintf("build failed (exit %d): %s", code, tailLine(out))
+		return rep, res.save(store, rep)
 	}
 
 	// 3. Static Zero-Asset & Provenance Audit (runs after build so dist/ is scanned too)
 	audit := AuditScene(workDir, pol)
+	if pol.Gate >= runstore.SeasonGate {
+		auditBuild(workDir, pol, built, &audit)
+	}
 	rep.ZeroAssetOK = boolPtr(audit.ZeroAssetOK)
 	rep.ZeroAssetViolations = audit.ZeroAssetViolations
 	rep.DepViolations = audit.DepViolations
@@ -1871,6 +1872,7 @@ func Check(ctx context.Context, workDir string, opts CheckOptions) (runstore.Eva
 			return rep, nil
 		}
 	}
+	var built *buildRecord
 	if !opts.NoBuild {
 		if strings.TrimSpace(cfg.Install) != "" {
 			if _, err := os.Stat(filepath.Join(workDir, "node_modules")); err != nil {
@@ -1882,19 +1884,26 @@ func Check(ctx context.Context, workDir string, opts CheckOptions) (runstore.Eva
 				}
 			}
 		}
-		if strings.TrimSpace(cfg.Build) != "" {
-			t0 := time.Now()
-			code, out := runShell(ctx, workDir, cfg.Build, 3*time.Minute, nil)
-			rep.BuildExit = code
-			rep.BuildSeconds = round2(time.Since(t0).Seconds())
-			if code != 0 {
-				rep.FailureReason = fmt.Sprintf("build failed (%d): %s", code, tailLine(out))
-				return rep, nil
-			}
+		t0 := time.Now()
+		var code int
+		var out string
+		built, code, out = buildScene(ctx, workDir, cfg, pol)
+		rep.BuildExit = code
+		rep.BuildSeconds = round2(time.Since(t0).Seconds())
+		if code != 0 {
+			rep.FailureReason = fmt.Sprintf("build failed (%d): %s", code, tailLine(out))
+			return rep, nil
 		}
 	}
 
 	audit := AuditScene(workDir, pol)
+	switch {
+	case pol.Gate < runstore.SeasonGate:
+	case opts.NoBuild:
+		audit.Warnings = append(audit.Warnings, "without a build, nothing says which packages are in dist/. Check once more with a build")
+	default:
+		auditBuild(workDir, pol, built, &audit)
+	}
 	rep.ZeroAssetOK = boolPtr(audit.ZeroAssetOK)
 	rep.ZeroAssetViolations = audit.ZeroAssetViolations
 	rep.DepViolations = audit.DepViolations

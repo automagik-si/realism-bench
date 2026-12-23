@@ -10,8 +10,6 @@ import (
 	"regexp"
 	"slices"
 	"strings"
-
-	"github.com/automagik-si/realism-bench/v2/internal/runstore"
 )
 
 type AuditResult struct {
@@ -51,9 +49,6 @@ func AuditScene(workDir string, pol Policy) AuditResult {
 	res := AuditResult{ZeroAssetOK: true}
 	scanDeps(workDir, pol, &res)
 	scanWorkspaceAndSource(workDir, pol, &res)
-	if pol.Gate >= runstore.SeasonGate {
-		scanPackagePaths(workDir, pol, &res)
-	}
 	scanDist(filepath.Join(workDir, "dist"), pol, &res)
 	if len(res.DepViolations) > 0 || len(res.ImportViolations) > 0 || len(res.ZeroAssetViolations) > 0 {
 		res.ZeroAssetOK = false

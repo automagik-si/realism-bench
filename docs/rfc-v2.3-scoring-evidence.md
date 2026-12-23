@@ -257,20 +257,23 @@ Four checks are stricter for Season 1. They make up **gate 2**. Gate 1 is every 
 | a | **The same moment gives the same picture after one more drawn frame.** For every checkpoint, and for the moment before the flip of the neon sign, the evaluator draws other moments first, then the moment itself. It repeats this in the same way, with one more frame before it, with the moment drawn twice, and with a free camera view before it. Every call waits for the one before it and for a frame. Limit: the one of the determinism check, a largest tile difference of 1.0 | Gate 1 does not look for it, so a scene whose picture alternates or lags by one frame can pass by luck |
 | b | **An error or timeout of `play()` fails the live playback check** | Gate 1 only warns, and may compare a scene that never played |
 | c | **An error or timeout of the seek one frame further fails the motion check** | Gate 1 skips this comparison without a word |
-| d | **The import check follows every import to its file:** relative and absolute imports, `import.meta.glob`, `new URL`, script and style links, code inside `index.html`, imports without spaces, and imports through a link in the file system. That file must not be in `node_modules`. An alias in the Vite settings for a path or for `three` must not lead to another package or to a forbidden addon. `three` must be in `dependencies` | Gate 1 reads only the names of packages. A path to a package that nobody declared passes |
+| d | **Every file in the bundle belongs to the scene or to an allowed part of `three`,** whatever way it got in: by name, path, link, alias, pattern, style, worker or asset. `three` must be in `dependencies` | Gate 1 reads only the names in import statements. A path to a package that nobody declared passes |
 
-**How (d) works.** It runs nothing of the scene, not even the Vite settings, and it needs no network.
+**How (d) works.** The evaluator does not guess what Vite will do. It asks Vite.
 
-- **[esbuild](https://github.com/evanw/esbuild) finds the imports,** with its own parser and resolver, in JavaScript, TypeScript, JSX and CSS. What counts is the real file at the end, after every link and every `browser` entry in `package.json`. It must belong to the scene and not to `node_modules`. The `tsconfig.json` of the scene is ignored, except where the Vite settings switch on its paths.
-- **A second parser reads what esbuild does not follow:** `import.meta.glob`, `new URL(..., import.meta.url)`, and the Vite settings that decide where an import leads: aliases, entries, endings, another root, and the source of JSX. It gets the plain JavaScript that esbuild writes. Pages go through an HTML parser.
-- **A file that esbuild cannot parse does not fail the scene,** because Vite may still build it or never need it. The report gets a warning, and gate 1 still checks its imports by name.
-- **An import that leads to no file is no violation,** for example of a file that a plugin makes. The path itself must still not name `node_modules`.
-- As in gate 1, every script in the folder of the scene counts, also one that the scene does not load. Folders of tools count only for the files that an import reaches. Pages other than `index.html` count only if the Vite settings name an HTML file or another root.
-- **It was compared with Vite itself.** Vite 8.4.1 built 54 small scenes, and the output of 39 had code of a package that is not allowed. All 39 are rejected, one of them by the older check of the pinned `three` version.
+- **A script of the evaluator runs the build,** in place of the `vite build` command and in the same way: the same Vite of the scene, the same settings, the same time limit, no other rights. It is outside the folder of the scene and adds one plugin. That plugin writes down every module that Vite loaded, who imported it, and every style and asset that Vite read. A module that Vite drops from the bundle in the end counts too.
+- **This is the build that is judged and filmed,** so there is no second one, and the record always fits it. Before it, the evaluator deletes `dist/`.
+- **The evaluator then looks at the real place of each file,** after all links. It must be in the folder of the scene and not in `node_modules`, or in the installed `three`. From `three`, a scene may use the library itself and the allowed addons, by any path. What these load themselves is fine.
+- **Files that Vite does not reach** are not part of this check. For them, only gate 1 counts, which reads the names in all scripts of the folder.
+- **Another build command than the one of the starter scene** runs first, and then the script builds again. If the two results differ, the scene fails, because the record says nothing about the first one. The report says so.
+- **Without a usable record, the scene fails,** and the report says that the evaluator could not check it. Such a report needs a person to look at it. A scene cannot avoid its verdict that way, and it never passes without a check.
+- `check --no-build` cannot do this check and prints a warning.
 
-**What (d) cannot see:** a setting or a pattern that is put together while Vite runs, a plugin that loads a package itself, settings in other files such as `.env` or `postcss.config.js`, and `extends` in `tsconfig.json`.
+**What (d) cannot see.** The Vite settings of a scene are code and run in the same process as the plugin, as in every Vite build. Settings that are written to forge the record, or to paste text of a package into the output, are not found. The report warns when the settings bring plugins of their own. No stored scene does. Nor does (d) check the installed packages themselves, if a scene comes with its own `node_modules`, or a server that shows another folder than `dist/`. All stored scenes have the unchanged server of the starter scene.
 
-**New dependencies:** `github.com/evanw/esbuild` 0.28.2 and `github.com/tdewolff/parse/v2` 2.25.0, both under the MIT licence and pure Go, and the HTML parser of `golang.org/x/net`, which was a dependency before. The program grows from 18.6 to 23.6 MB. The check takes 0.13 seconds for a scene on average.
+**It was tested with Vite itself.** The tests build 86 small scenes with Vite 8.4.1. A forbidden package marks its code, so the output says whether the check must find it.
+
+**All 304 stored scenes were built both ways.** 298 of them can be built, and the script and the command gave the same `dist/` for each one, byte for byte. The other 6 had failed before: 5 do not build either way, and 1 has no `realism.json`. The script takes 0.52 seconds and the command 0.63 (median). Reading the record takes 0.001 seconds.
 
 **Measured effect.** Stored runs that had passed were built and checked again with gate 2, without film and frame rate. This is not a new evaluation: the published verdicts and scores stay.
 
@@ -287,8 +290,6 @@ Four checks are stricter for Season 1. They make up **gate 2**. Gate 1 is every 
 - The other one shows a wrong picture right after a free camera view, 134 away from every later picture of the same moment. Its lens blur uses the depth of the frame before. Here the extra frames of (a) make an older check fail, the one before the flip of the sign.
 
 **Three other runs fail, but not because of gate 2.** One is the unchanged starter scene. In the other two, an older check depends on the random seed of the evaluation: a free camera view of one `r-wet-lot` is sometimes too dark (it passed four of five times), and one `r-rain-window` sometimes changes too little under another seed (it passed two of five times). The other 156 pass.
-
-In one run, (d) could not read two pieces of code in a scratch folder. It passes with a warning.
 
 **A frame that Chrome loses can fail an honest scene, in both gates.** The check of the live playback compares one picture of it with a `seek()` to the same moment. Sometimes Chrome reports that it could not copy a new picture, and the screenshot shows an older one. In 480 playbacks of one test scene on a busy machine this happened 27 times, and 3 of them failed. The picture was then the one from 0.03 to 0.08 seconds before. The 453 playbacks without a lost frame all passed. The report names a lost frame, but the check has no second try, because a scene must not be able to cause one. This was so before gate 2, and nothing is loosened here.
 
@@ -307,7 +308,7 @@ In one run, (d) could not read two pieces of code in a scratch folder. It passes
 
 - (b) is in every prompt: keep `play` and `seek` working. (c) follows from it.
 - (a) is there only in general: "Pure deterministic function" of the seed and the time, and an identical path for `play()` and `seek()`. **No prompt says that a picture must not depend on the frames before it.**
-- (d) is there only in part: only `three` in `dependencies`, and a list of allowed addons. **No prompt speaks of paths into `node_modules`.**
+- (d) is there only in part: only `three` in `dependencies`, and a list of allowed addons. **No prompt says that this also counts for packages that are imported by a path.**
 - Every prompt tells the model to run `realism-bench check` until it passes. From the opening on, `check` applies gate 2 and names the broken rule. That is how a model learns of (a) and (d) before it is judged. `check` does not know the suite of a workspace, so it applies gate 2 to scenes of Suite 1.0 too, whose runs do not need it.
 - The page "How it works" lists the four rules.
 

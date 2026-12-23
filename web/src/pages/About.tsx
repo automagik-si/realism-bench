@@ -28,7 +28,7 @@ function NewChecks() {
         <li>A moment gives the same picture, however many frames were drawn before it. An effect that mixes in the previous picture, such as a trail, fails.</li>
         <li><code>play()</code> works without an error.</li>
         <li><code>seek()</code> to the next frame of the film works without an error.</li>
-        <li>Libraries are imported by their name, never by a path into <code>node_modules</code>, and <code>package.json</code> lists them.</li>
+        <li>The built scene has no code of other packages than <code>three</code>, however it is imported, and <code>package.json</code> lists <code>three</code>.</li>
       </ul>
     </>
   );
