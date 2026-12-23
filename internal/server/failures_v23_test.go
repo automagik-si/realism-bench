@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/automagik-si/realism-bench/v2/internal/client"
 	"github.com/automagik-si/realism-bench/v2/internal/runstore"
 	"github.com/automagik-si/realism-bench/v2/internal/server"
 )
@@ -1160,9 +1161,18 @@ func TestPrivateModelNamesAreRefused(t *testing.T) {
 		srv.Handler().ServeHTTP(rec, req)
 		return rec.Code, rec.Body.String()
 	}
+	requests := 0
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		srv.Handler().ServeHTTP(w, r)
+	}))
+	defer ts.Close()
+	private := func(text string) bool {
+		return slices.ContainsFunc([]string{"secret", "fd00", "2001:db8", "localhost"}, func(word string) bool { return strings.Contains(text, word) })
+	}
 	check := func(what, field, kind string, code int, answer string) {
 		t.Helper()
-		if code != http.StatusBadRequest || !strings.Contains(answer, field+" holds "+kind) || strings.Contains(answer, "secret") {
+		if code != http.StatusBadRequest || !strings.Contains(answer, field+" holds "+kind) || private(answer) {
 			t.Errorf("%s, %s: %d %s", what, field, code, answer)
 		}
 	}
@@ -1170,8 +1180,11 @@ func TestPrivateModelNamesAreRefused(t *testing.T) {
 	log.SetOutput(&logged)
 	defer log.SetOutput(os.Stderr)
 	for bad, kind := range map[string]string{
-		"/srv/alice-secret/qwen4.gguf": "a file path", `C:\Users\alice-secret\qwen4.gguf`: "a Windows path", "alice-secret.local:8000/qwen4": "a private host",
+		"/srv/alice-secret/qwen4.gguf": "a file path", `C:\Users\alice-secret\qwen4.gguf`: "a Windows path", "alice-secret.local:8000/qwen4": "a host",
 		"http://user:alice-secret@box/qwen4": "a login", "https://huggingface.co/x/y?token=alice-secret": "a query",
+		"qwen4:fd00::5": "a host", "qwen4:2001:db8::1": "a host", "vllm-fd00::5": "a host", "qwen4:localhost": "a host", "qwen4:alice-secret:8000": "a host", "qwen4:alice-secret:hunter-secret": "a host",
+		"qwen4@refs/../../home/alice-secret/qwen4": "a login", "qwen4@refs/alice-secret.local/qwen4": "a login", "qwen4@alice-secret.local_4bit": "a login", "qwen4@4bit_alice-secret.ts.net": "a login",
+		"/ data/alice-secret/qwen4": "a file path", "/ alice-secret/qwen4": "a file path", "C:alice-secret": "a Windows path", "local/C:alice-secret": "a Windows path",
 	} {
 		for field, edit := range map[string]func(*runstore.RunMeta){
 			"model":               func(m *runstore.RunMeta) { m.Model = bad },
@@ -1195,6 +1208,19 @@ func TestPrivateModelNamesAreRefused(t *testing.T) {
 				_ = mw.Close()
 				code, answer := send(http.MethodPost, "/api/v1/submissions", mw.FormDataContentType(), body.Bytes())
 				check(fmt.Sprintf("submit, failed = %v", failed), field, kind, code, answer)
+				bundle := runstore.RunBundle{Dir: "/home/alice-secret/runs/" + m.ID, Meta: m}
+				if !failed {
+					bundle.Eval = &runstore.EvalReport{Passed: true}
+				}
+				errs := []error{func() error { _, err := client.Submit(ts.URL, "tok", bundle); return err }()}
+				if m.Recipe != nil && strings.HasPrefix(field, "recipe.") {
+					errs = append(errs, client.AttachRecipe(ts.URL, "tok", runID, m.Recipe))
+				}
+				for _, err := range errs {
+					if err == nil || !strings.Contains(err.Error(), field+" holds "+kind) || private(err.Error()) {
+						t.Errorf("the client on %s %q: %v", field, bad, err)
+					}
+				}
 			}
 			if name, ok := strings.CutPrefix(field, "recipe."); ok {
 				recipe, _ := json.Marshal(map[string]string{"id": "x", name: bad})
@@ -1205,7 +1231,15 @@ func TestPrivateModelNamesAreRefused(t *testing.T) {
 			}
 		}
 	}
-	if strings.Contains(logged.String(), "secret") {
+	if requests != 0 {
+		t.Errorf("the client sent %d requests with refused names", requests)
+	}
+	for _, path := range []string{"/api/v1/runs", "/api/v1/runs/" + runID + "?scoring=v2.3", "/api/v1/leaderboard?suite=2.0&scoring=v2.3"} {
+		if code, answer := send(http.MethodGet, path, "", nil); code != http.StatusOK || private(answer) {
+			t.Errorf("%s = %d, or it shows a refused name", path, code)
+		}
+	}
+	if private(logged.String()) {
 		t.Errorf("the log repeats a refused name: %s", &logged)
 	}
 	if after, err := os.ReadFile(metaFile); err != nil || !bytes.Equal(after, stored) || count() != before {

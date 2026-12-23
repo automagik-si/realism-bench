@@ -93,7 +93,7 @@ realism-bench submit <run-id>  # also uploads a small web copy for the run page 
 realism-bench serve --addr 0.0.0.0:8080 --token "$REALISM_BENCH_SUBMIT_TOKEN"
 ```
 
-`submit` and the server refuse a model, route or recipe name that holds a file path, a private host, an IP address or a login. Replace it with the model's public name, such as `org/model`; links to Hugging Face and GitHub are fine.
+`submit` and the server take a model, route or recipe name only when all of it reads as a public model name: `org/model` with the usual tags and revisions, or a link to a model on Hugging Face or GitHub. File paths, hosts, IP addresses and logins are refused, and so is every form they do not know; replace such a name with `org/model`.
 
 ### Agent sandbox
 

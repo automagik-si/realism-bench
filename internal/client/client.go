@@ -47,7 +47,7 @@ func ValidatePublishable(b runstore.RunBundle) error {
 	} else if b.Eval.StarterUnmodified {
 		return fmt.Errorf("cannot publish run with unmodified starter scene (starter_unmodified=true)")
 	}
-	if err := checkNames(b); err != nil {
+	if err := CheckNames(b.Meta); err != nil {
 		return err
 	}
 	sanitized := runstore.SanitizeMetaForPublic(b.Meta)
@@ -64,17 +64,18 @@ func ValidatePublishable(b runstore.RunBundle) error {
 	return nil
 }
 
-// checkNames refuses what the server refuses, and says where to change it. The names count
-// as they were declared and as they would be sent.
-func checkNames(b runstore.RunBundle) error {
-	declared := b.Meta
+// CheckNames refuses what the server refuses, and says where to change it. The names count as they
+// were declared and as they would be sent. The error shows no folder and no run ID, because the
+// runner makes both from the model's name.
+func CheckNames(meta runstore.RunMeta) error {
+	declared := meta
 	declared.ProducingRoute = declared.Route()
 	err := declared.CheckNames()
 	if err == nil {
-		err = wireMeta(b.Meta).CheckNames()
+		err = wireMeta(meta).CheckNames()
 	}
 	if err != nil {
-		return fmt.Errorf("cannot publish run: %w. Change it in %s (and \"model\" there, if it comes from the same name) or, for a recipe field, in the recipe of --recipe, and submit again", err, filepath.Join(b.Dir, "meta.json"))
+		return fmt.Errorf("cannot publish run: %w. Change it in the meta.json of this run (and \"model\" there, if it comes from the same name) or, for a recipe field, in the recipe of --recipe, and submit again", err)
 	}
 	return nil
 }

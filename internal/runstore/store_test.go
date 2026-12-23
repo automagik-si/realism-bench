@@ -1823,9 +1823,24 @@ func TestComparableModel(t *testing.T) {
 		"mistral.Q4_K_M.gguf":                         {"mistral-q4_k_m", "mistral"},
 		"Qwen/Qwen4-FP8":                              {"qwen4-fp8", "qwen4-fp8"}, // published as a model of its own
 		"-high":                                       {"", ""},
+		"deepseek-ai/deepseek-v4/":                    {"deepseek-v4", "deepseek-v4"},
+		"Qwen4-35B.IQ3_XXS.gguf":                      {"qwen4-35b-iq3_xxs", "qwen4-35b"},
+		"qwen4:q4_k_m_evil":                           {"qwen4:q4_k_m_evil", "qwen4:q4_k_m_evil"},
 	} {
 		if key, weights := comparableModel(name); key != want[0] || weights != want[1] {
 			t.Errorf("%s: %q and %q, want %q", name, key, weights, want)
+		}
+	}
+}
+
+// A route that names no model counts as none, for the first cleaning and for the next one.
+func TestDefaultRouteIsNoRoute(t *testing.T) {
+	for _, route := range []string{"", "default", "/", " "} {
+		m := RunMeta{Model: "qwen/qwen4-35b-a3b", ProducingRoute: route, ModelAliases: []string{"local/nightly"}, IsLocal: true,
+			Usage: &UsageInfo{TotalTokens: 9, ModelsServed: map[string]int64{"nightly": 9}}}
+		once := SanitizeMetaForPublic(m)
+		if m.Route() != "local/nightly" || once.Usage.ModelsServed["nightly"] != 9 || !reflect.DeepEqual(SanitizeMetaForPublic(once), once) {
+			t.Errorf("route %q: %q, served %v", route, m.Route(), once.Usage.ModelsServed)
 		}
 	}
 }

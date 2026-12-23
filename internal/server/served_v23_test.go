@@ -134,7 +134,7 @@ func TestDeclaredNamesShow(t *testing.T) {
 			t.Fatal(err)
 		}
 		ids := []string{id}
-		if !strings.HasPrefix(tc.route, "/") { // an upload with a path is refused
+		if b.Meta.CheckNames() == nil { // or the upload is refused
 			ids = append(ids, uploadRun(t, st, b.Meta))
 		}
 		for _, id := range ids {

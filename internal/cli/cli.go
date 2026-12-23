@@ -531,9 +531,9 @@ func cmdRun(ctx context.Context, args []string) error {
 
 			if shouldSubmit {
 				if bundle.Eval == nil || !bundle.Eval.Passed {
-					fmt.Printf("SKIP auto-submit: run did not pass eval (%s)\n", bundle.Meta.ID)
+					fmt.Printf("SKIP auto-submit: run did not pass eval (%s)\n", runLabel(bundle.Meta))
 				} else {
-					fmt.Printf("▶ Auto-submitting %s to %s…\n", bundle.Meta.ID, cfg.CloudURL)
+					fmt.Printf("▶ Auto-submitting %s to %s…\n", runLabel(bundle.Meta), cfg.CloudURL)
 					// A run's auto-submit never carries a judge report: judging is a separate,
 					// independent step (`judge --submit`), never something from the authoring phase.
 					bundle.Judge = nil
@@ -544,7 +544,7 @@ func cmdRun(ctx context.Context, args []string) error {
 							writePaneSummaryIfActive(summary)
 							return err
 						}
-						fmt.Fprintf(os.Stderr, "WARN: auto-submit failed: %v (retry with `realism-bench submit %s`)\n", err, bundle.Meta.ID)
+						fmt.Fprintf(os.Stderr, "WARN: auto-submit failed: %v (retry with `realism-bench submit` and the ID of the run)\n", err)
 					} else {
 						bundle.Meta.SubmittedURL = res.URL
 						_ = store.SaveMeta(bundle.Dir, bundle.Meta)
@@ -1090,7 +1090,7 @@ func cmdSubmit(args []string) error {
 			if err := store.SaveMeta(bundle.Dir, bundle.Meta); err != nil {
 				return fmt.Errorf("save local meta with recipe: %w", err)
 			}
-			fmt.Printf("✓ Stamped recipe %s onto local run %s\n", resolvedRecipe.ID, bundle.Meta.ID)
+			fmt.Printf("✓ Stamped recipe %s onto local run %s\n", resolvedRecipe.ID, runLabel(bundle.Meta))
 		}
 		targetID := strings.TrimSpace(*cloudRunID)
 		if targetID == "" {
@@ -1099,22 +1099,26 @@ func cmdSubmit(args []string) error {
 		if targetID == "" {
 			targetID = bundle.Meta.ID
 		}
+		shownID := targetID
+		if targetID == bundle.Meta.ID {
+			shownID = runLabel(bundle.Meta)
+		}
 		explicitOrchOnly := *patchOrch && resolvedRecipe == nil && !*patchJudge
 		wantJudge := *patchJudge || (!explicitOrchOnly && resolvedRecipe == nil && bundle.Meta.Recipe == nil && (bundle.Judge != nil || len(bundle.Judges) > 0))
 		wantRecipe := resolvedRecipe != nil || (!*patchJudge && !explicitOrchOnly && bundle.Meta.Recipe != nil)
 		wantOrch := (*patchOrch || recomputedOrch) && bundle.Meta.Orchestration != nil
 		if *patchOrch && bundle.Meta.Orchestration == nil {
-			return fmt.Errorf("--orchestration specified but %s has no orchestration telemetry", bundle.Meta.ID)
+			return fmt.Errorf("--orchestration specified but %s has no orchestration telemetry", runLabel(bundle.Meta))
 		}
 		if !wantRecipe && !wantJudge && !wantOrch {
 			return fmt.Errorf("--patch requires --recipe, --judge (with local judge.json), --orchestration, or a run with recipe/judge/orchestration attached")
 		}
 		if wantJudge {
 			if bundle.Judge == nil && len(bundle.Judges) == 0 {
-				return fmt.Errorf("--judge specified but %s has no local judge.json or judges.json", bundle.Meta.ID)
+				return fmt.Errorf("--judge specified but %s has no local judge.json or judges.json", runLabel(bundle.Meta))
 			}
 			if bundle.Judge != nil {
-				fmt.Printf("▶ Patching judge verdict (%.1f/100) onto cloud run %s at %s...\n", bundle.Judge.Overall, targetID, url)
+				fmt.Printf("▶ Patching judge verdict (%.1f/100) onto cloud run %s at %s...\n", bundle.Judge.Overall, shownID, url)
 				if err := client.AttachJudge(url, tok, targetID, bundle.Judge); err != nil {
 					return err
 				}
@@ -1124,21 +1128,21 @@ func cmdSubmit(args []string) error {
 					return err
 				}
 			}
-			fmt.Printf("✓ Judge attached to cloud run: %s\n", targetID)
+			fmt.Printf("✓ Judge attached to cloud run: %s\n", shownID)
 		}
 		if wantRecipe {
-			fmt.Printf("▶ Patching recipe %s onto cloud run %s at %s...\n", bundle.Meta.Recipe.ID, targetID, url)
+			fmt.Printf("▶ Patching recipe %s onto cloud run %s at %s...\n", bundle.Meta.Recipe.ID, shownID, url)
 			if err := client.AttachRecipe(url, tok, targetID, bundle.Meta.Recipe); err != nil {
 				return err
 			}
-			fmt.Printf("✓ Recipe attached to cloud run: %s\n", targetID)
+			fmt.Printf("✓ Recipe attached to cloud run: %s\n", shownID)
 		}
 		if wantOrch {
-			fmt.Printf("▶ Patching orchestration telemetry onto cloud run %s at %s...\n", targetID, url)
+			fmt.Printf("▶ Patching orchestration telemetry onto cloud run %s at %s...\n", shownID, url)
 			if err := client.PatchOrchestration(context.Background(), url, tok, targetID, bundle.Meta.Orchestration); err != nil {
 				return err
 			}
-			fmt.Printf("✓ Orchestration attached to cloud run: %s\n", targetID)
+			fmt.Printf("✓ Orchestration attached to cloud run: %s\n", shownID)
 		}
 		return nil
 	}
@@ -1152,11 +1156,11 @@ func cmdSubmit(args []string) error {
 		if err := store.SaveMeta(bundle.Dir, bundle.Meta); err != nil {
 			return fmt.Errorf("save local meta with recipe: %w", err)
 		}
-		fmt.Printf("✓ Stamped recipe %s onto local run %s\n", resolvedRecipe.ID, bundle.Meta.ID)
+		fmt.Printf("✓ Stamped recipe %s onto local run %s\n", resolvedRecipe.ID, runLabel(bundle.Meta))
 	}
 
 	fmt.Printf("▶ Submitting %s (%s / %s / %s) to %s...\n",
-		bundle.Meta.ID, bundle.Meta.User, bundle.Meta.Harness, bundle.Meta.Model, url)
+		runLabel(bundle.Meta), bundle.Meta.User, bundle.Meta.Harness, bundle.Meta.Model, url)
 	res, err := client.Submit(url, tok, bundle)
 	if err != nil {
 		return err
@@ -1173,6 +1177,15 @@ func cmdSubmit(args []string) error {
 		}
 	}
 	return nil
+}
+
+// runLabel is how a line about an upload names a local run. The run's ID is made from the model's
+// name, so it does not show when that name must not be published.
+func runLabel(m runstore.RunMeta) string {
+	if client.CheckNames(m) != nil {
+		return "this run"
+	}
+	return runstore.PublicRunID(m)
 }
 
 func extractCloudRunID(raw string) string {

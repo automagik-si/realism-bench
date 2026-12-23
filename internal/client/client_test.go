@@ -692,9 +692,9 @@ func TestPrivateNamesAreRefusedBeforeUpload(t *testing.T) {
 			}
 		}
 	}
-	// Cleaning turns this link without a model into "https:/hf.co", which the server refuses.
-	if _, err := Submit(ts.URL, "tok", runstore.RunBundle{Meta: runstore.RunMeta{Model: "https://hf.co"}, Eval: &runstore.EvalReport{Passed: true}}); err == nil || !strings.Contains(err.Error(), "model holds") {
-		t.Errorf("a link without a model: %v", err)
+	// Cleaning leaves "tree/sha256:…" of this public link, which the server refuses.
+	if _, err := Submit(ts.URL, "tok", runstore.RunBundle{Meta: runstore.RunMeta{Model: "https://huggingface.co/x/y/tree/sha256:4e5f06d72b5a"}, Eval: &runstore.EvalReport{Passed: true}}); err == nil || !strings.Contains(err.Error(), "model holds") {
+		t.Errorf("a link that cleaning breaks: %v", err)
 	}
 	if n := hits.Load(); n != 0 {
 		t.Errorf("%d requests were sent", n)

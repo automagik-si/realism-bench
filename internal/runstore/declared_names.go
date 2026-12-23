@@ -2,6 +2,7 @@ package runstore
 
 import (
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -15,116 +16,144 @@ func (e *PrivateNameError) Error() string {
 	return e.Field + " holds " + e.Kind + "; give the model's public name instead, such as org/model"
 }
 
+// What a refused name seems to hold. Only the message depends on it, and what RouteToRecord keeps.
 const (
 	privatePath    = "a file path"
 	privateWindows = "a Windows path"
-	privateHost    = "a private host name or IP address"
+	privateHost    = "a host, a port or an unknown tag"
 	privateLogin   = "a login, or an unknown revision after @"
 	privateQuery   = "a query, a fragment, a variable or encoded text"
+	privateOther   = "more than a public model name"
+)
+
+// A declared name is published only when all of it matches the forms below. Nothing looks for
+// private data, because a search always misses a form of it.
+const (
+	quantPart = `(?:ud-|i1-)?i?q\d{1,2}(?:_(?:\d|k|xxs|xs|s|m|l|xl))*|(?:b?f|fp|int|nvfp|mxfp|nf)\d{1,2}|w\d{1,2}a\d{1,2}|` +
+		`\d(?:\.\d{1,2})?[_-]?(?:bits?|bpw)|gptq|awq|exl[23]|\d{2,3}g|actorder_(?:true|false)`
+	datePart    = `20\d{6}|20\d{2}-\d{2}-\d{2}|\d{2}-20\d{2}`
+	versionPart = `v\d{1,3}(?:\.\d{1,3}){0,2}`
+	tagPart     = quantPart + `|` + datePart + `|` + versionPart + `|2[3-9](?:0[1-9]|1[0-2])|\d{1,3}(?:\.\d{1,2})?[bmk]|\d{1,2}x\d{1,3}b|[ae]\d{1,3}b|` +
+		`latest|free|nitro|floor|online|extended|exacto|cloud|instruct|it|chat|base|text|thinking|think|reasoning|coder|code|vision|vl|tools|` +
+		`mini|small|medium|large|low|high|max|fast|flash|pro|turbo|preview|beta|distill|qat|mlx|gguf|uncensored`
+	awsRegion = `(?:us|eu|ap|ca|sa|me|af|cn)(?:-gov)?-(?:north|south|east|west|central|northeast|northwest|southeast|southwest)-\d`
 )
 
 var (
-	namedRegistry = regexp.MustCompile(`(?i)^(hf|huggingface|ollama):/{1,2}`)
-	// A foundation model of Bedrock has no account number in its ARN.
-	bedrockARN = regexp.MustCompile(`^(bedrock/)?arn:aws[a-z-]*:bedrock:[a-z0-9-]*::foundation-model/`)
-	// Cloudflare's names start with "@cf/" or "@hf/".
-	cloudflareName = regexp.MustCompile(`(^|/)@(cf|hf)/`)
-	// publicRevision is what follows "@" in an honest name: a date, a version, a commit, a digest,
-	// a usual branch, or a branch that names the precision, such as "gptq-4bit-32g".
-	publicRevision = regexp.MustCompile(`(?i)^(\d{4}-\d{2}-\d{2}|v?\d+([.:_]\d+)*|[0-9a-f]{7,40}|sha256:[0-9a-f]{12,64}|main|master|latest|default|refs/[\w./-]+|([\w.-]*[_-])?\d+(\.\d+)?_?(bit|bits|bpw)([_-][\w.-]*)?)$`)
-	ipv4Inside     = regexp.MustCompile(`(^|[^\d.])((25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(25[0-5]|2[0-4]\d|1?\d?\d)($|[^\d.])`)
-	ipv6Bracket    = regexp.MustCompile(`\[[^\]]*:[^\]]*\]`)
-	// portTag is ":8000" at the end of a name. ":2407" is a release in Ollama's names.
-	portTag     = regexp.MustCompile(`^\d{4,5}$`)
-	releaseTag  = regexp.MustCompile(`^2[3-9](0[1-9]|1[0-2])$`)
-	hostEnding  = regexp.MustCompile(`^[a-z]{2,}$`)
-	leafHostTLD = regexp.MustCompile(`^(com|net|org|io|dev|app|me|xyz|cloud|info|biz|tech|site|online|example|test|invalid)$`)
-	// privateRoots are folders at the start of a path. A model's name has none before two more parts.
-	privateRoots = map[string]bool{"home": true, "users": true, "srv": true, "mnt": true, "root": true, "var": true,
-		"tmp": true, "opt": true, "etc": true, "media": true, "volumes": true, "private": true}
-	// publicModelHosts serve models or their code to everybody.
-	publicModelHosts = map[string]bool{"huggingface.co": true, "www.huggingface.co": true, "hf.co": true, "github.com": true, "www.github.com": true,
-		"raw.githubusercontent.com": true, "gitlab.com": true, "modelscope.cn": true, "www.modelscope.cn": true, "modelscope.ai": true,
-		"ollama.com": true, "registry.ollama.ai": true, "openrouter.ai": true, "ghcr.io": true, "docker.io": true, "nvcr.io": true}
-	// Endings of two letters that are no countries here: "model.Q4.pt", "whisper.base.en".
-	noCountry = map[string]bool{"pt": true, "en": true}
+	nameWord     = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9_-]{0,126}[A-Za-z0-9])?$`)
+	nameVersion  = regexp.MustCompile(`\d+(?:\.\d+){1,2}`) // two dots at most: an IPv4 address has three
+	nameEnding   = regexp.MustCompile(`(?i)(?:(?:\.(?:` + quantPart + `))?(?:-\d{5}-of-\d{5})?\.(?:gguf|safetensors)|\.cpp|\.js)$`)
+	nameTag      = regexp.MustCompile(`(?i)^(?:` + tagPart + `)(?:[-_](?:` + tagPart + `))*$`)
+	nameRevision = regexp.MustCompile(`(?i)^(?:main|master|latest|[0-9a-f]{7,40}|sha256:[0-9a-f]{12,64}|\d{1,3}\.\d{1,3}(?:\.\d{1,3})?|` +
+		datePart + `|` + versionPart + `|(?:` + quantPart + `)(?:[-_](?:` + quantPart + `))*)$`)
+	// bedrockName is "us.anthropic.claude-opus-5-6-v1:0". Every such model has a digit or "-" in its
+	// name, and "meta.local" has not.
+	bedrockName = regexp.MustCompile(`^(?:(?:us|eu|apac|global|us-gov|au|jp|ca)\.)?` +
+		`(?:ai21|amazon|anthropic|cohere|deepseek|google|meta|minimax|mistral|moonshot|moonshotai|nvidia|openai|qwen|stability|twelvelabs|writer|zai)` +
+		`\.([a-z0-9._-]*[\d-][a-z0-9._-]*)(?::\d{1,2}(?::\d{1,4}k)?)?$`)
+	// routePart is a leading part that only says who serves the model, besides knownPublicModelPrefixes.
+	routePart = regexp.MustCompile(`^(?:bedrock|converse|` + awsRegion + `|arn:aws(?:-cn|-us-gov)?:bedrock:(?:` + awsRegion + `)?::foundation-model|` +
+		`vertex|vertex_ai|publishers|accounts|fireworks|fireworks_ai|azure|azure_ai|gemini|groq|cerebras|together|together_ai|deepinfra|nvidia_nim|sambanova|` +
+		`workers-ai|@cf|@hf|litellm|litellm_proxy|custom_openai|library|deepseek-ai|zai|zai-org|z\.ai|x\.ai|cohere|ai21)$`)
+	publicLink = regexp.MustCompile(`(?i)^(?:(?:https?://)?(?:www\.)?(?:huggingface\.co|hf\.co|github\.com|modelscope\.cn|ollama\.com|registry\.ollama\.ai|openrouter\.ai)/|hf://)`)
+	linkView   = map[string]bool{"tree": true, "blob": true, "resolve": true, "raw": true}
+	// noPublicWord are words that start a path or name this machine.
+	noPublicWord = map[string]bool{"home": true, "users": true, "user": true, "srv": true, "mnt": true, "root": true, "var": true, "tmp": true, "opt": true,
+		"etc": true, "usr": true, "media": true, "volumes": true, "private": true, "localhost": true}
+	windowsDrive = regexp.MustCompile(`(?:^|/)\s*[A-Za-z]:(?:[^:]|$)`)
 )
 
-// hostLike reports whether a part of a name can only be a host that is not known to be public.
-func hostLike(part string, leaf bool) bool {
-	host := strings.ToLower(strings.TrimSuffix(part, "."))
-	if isPrivateRoleHost(host) {
-		return true
-	}
-	labels := strings.Split(host, ".")
-	last := labels[len(labels)-1]
-	switch {
-	case len(labels) < 2 || publicModelHosts[host] || last == "cpp" || !hostEnding.MatchString(last):
-		return false
-	case last == "ai": // "z.ai/glm-5" is a vendor
-		return len(labels) > 2
-	case leaf: // "model.gguf" is a file
-		return leafHostTLD.MatchString(last) || len(last) == 2 && len(labels) > 2 && !noCountry[last]
-	}
-	return true
+// isNameWord reports whether part is one plain word: letters, digits, "-" and "_", with dots only
+// inside a version.
+func isNameWord(part string) bool {
+	return nameWord.MatchString(nameVersion.ReplaceAllString(part, "0")) && !noPublicWord[strings.ToLower(part)]
 }
 
-// privateNameKind returns what makes a declared model name unfit to publish, or "". It refuses only
-// what a public name does not have. "alice-box/qwen4" and "qwen4:alice" read as public names and pass.
-func privateNameKind(name string) string {
+func isFileWord(part string) bool { return isNameWord(nameEnding.ReplaceAllString(part, "")) }
+
+func isRoute(part string) bool {
+	part = strings.ToLower(part)
+	return knownPublicModelPrefixes[part] || routePart.MatchString(part)
+}
+
+// isPublicLeaf reports whether part is a model with at most one tag, one revision and "[1m]".
+func isPublicLeaf(part string) bool {
+	part = strings.TrimSuffix(part, "[1m]")
+	if m := bedrockName.FindStringSubmatch(strings.ToLower(part)); m != nil {
+		return isNameWord(m[1])
+	}
+	part, revision, revised := strings.Cut(part, "@")
+	model, tag, tagged := strings.Cut(part, ":")
+	return isFileWord(model) && (!tagged || nameTag.MatchString(tag)) && (!revised || nameRevision.MatchString(revision))
+}
+
+// isPublicName reports whether all of name reads as a public model name. When CanonicalModel cleans
+// the name before anybody sees it, one more word may lead, which it cuts off: "my-host/org/model".
+func isPublicName(name string, cleaned bool) bool {
 	name = strings.TrimSpace(name)
-	name = bedrockARN.ReplaceAllString(namedRegistry.ReplaceAllString(name, ""), "")
-	name = strings.TrimSuffix(cloudflareName.ReplaceAllString(name, "$1"), "[1m]")
-	switch {
-	case len(splitModelParts(name)) == 0:
-		return "" // refused elsewhere, as no model
-	case strings.Contains(name, `\`):
-		return privateWindows
-	case strings.HasPrefix(strings.ToLower(name), "file:"), len(name) > 1 && name[0] == '/' && name[1] != ' ':
-		return privatePath
-	case ipv4Inside.MatchString(name), ipv6Bracket.MatchString(name):
-		return privateHost
+	if len(splitModelParts(name)) == 0 {
+		return true // refused elsewhere, as no model
 	}
-	base, revision, revised := strings.Cut(name, "@")
-	if revised {
-		_, tag, _ := strings.Cut(base[strings.LastIndex(base, "/")+1:], ":")
-		if base == "" || !publicRevision.MatchString(revision) || tag != "" && !strings.HasPrefix(revision, "sha256:") {
-			return privateLogin
+	link := publicLink.FindString(name)
+	parts := strings.Split(strings.TrimSuffix(name[len(link):], "/"), "/")
+	if link != "" {
+		if len(parts) > 3 && linkView[parts[2]] {
+			if !nameRevision.MatchString(parts[3]) || slices.ContainsFunc(parts[4:], func(p string) bool { return !isFileWord(p) }) {
+				return false
+			}
+			parts = parts[:2]
 		}
-	}
-	if strings.ContainsAny(name, "?#%$") {
-		return privateQuery
-	}
-	if _, rest, isURL := strings.Cut(base, "://"); isURL {
-		host, _, _ := strings.Cut(rest, "/")
-		if !publicModelHosts[strings.ToLower(host)] {
-			return privateHost
+		if len(parts) < 2 {
+			return false
 		}
-		base = rest
-	}
-	parts := strings.Split(strings.TrimRight(base, "/ "), "/")
-	for i, part := range parts {
-		part = strings.TrimSpace(part)
-		after := len(parts) - 1 - i
-		switch {
-		case after > 0 && len(part) == 2 && isDrivePrefix(part):
-			return privateWindows
-		case strings.HasPrefix(part, "."), strings.HasPrefix(part, "~"), after > 1 && privateRoots[strings.ToLower(part)]:
-			return privatePath
-		case after > 0 && strings.Contains(part, ":"), hostLike(part, after == 0):
-			return privateHost
-		}
-		if host, tag, tagged := strings.Cut(part, ":"); tagged {
-			if portTag.MatchString(tag) && !releaseTag.MatchString(tag) || hostLike(host, true) {
-				return privateHost
+	} else {
+		cutRoutes := func() {
+			for len(parts) > 1 && isRoute(parts[0]) {
+				parts = parts[1:]
 			}
 		}
+		if cutRoutes(); cleaned && len(parts) > 2 && isNameWord(parts[0]) {
+			parts = parts[1:]
+			cutRoutes()
+		}
 	}
-	return ""
+	if len(parts) == 3 && strings.HasSuffix(strings.ToLower(parts[1]), "-gguf") { // a file of a repository
+		if !isFileWord(parts[2]) {
+			return false
+		}
+		parts = parts[:2]
+	}
+	return len(parts) == 1 && isPublicLeaf(parts[0]) || len(parts) == 2 && isNameWord(parts[0]) && isPublicLeaf(parts[1])
 }
 
-func checkDeclaredName(field, name string) error {
-	if kind := privateNameKind(name); kind != "" {
+// privateNameKind returns "" for a public name, and otherwise what the name seems to hold.
+func privateNameKind(name string, cleaned bool) string {
+	if isPublicName(name, cleaned) {
+		return ""
+	}
+	name = strings.TrimSpace(name)
+	low := strings.ToLower(name)
+	folder := slices.ContainsFunc(strings.Split(low, "/"), func(part string) bool {
+		part = strings.TrimSpace(part)
+		return strings.HasPrefix(part, ".") || strings.HasPrefix(part, "~") || noPublicWord[part] && part != "localhost"
+	})
+	switch {
+	case strings.Contains(name, `\`), windowsDrive.MatchString(name):
+		return privateWindows
+	case strings.HasPrefix(name, "/"), strings.HasPrefix(low, "file:"), folder && !strings.ContainsAny(name, "@:"):
+		return privatePath
+	case strings.Contains(name, "@"):
+		return privateLogin
+	case strings.ContainsAny(name, "?#%$"):
+		return privateQuery
+	case strings.ContainsAny(name, ":."), strings.Contains(low, "localhost"):
+		return privateHost
+	}
+	return privateOther
+}
+
+func checkDeclaredName(field, name string, cleaned bool) error {
+	if kind := privateNameKind(name, cleaned); kind != "" {
 		return &PrivateNameError{Field: field, Kind: kind}
 	}
 	return nil
@@ -136,20 +165,20 @@ func (r *RecipeInfo) CheckNames() error {
 	if r == nil {
 		return nil
 	}
-	if err := checkDeclaredName("recipe.model", r.Model); err != nil {
+	if err := checkDeclaredName("recipe.model", r.Model, true); err != nil {
 		return err
 	}
-	return checkDeclaredName("recipe.weights_repo", r.WeightsRepo)
+	return checkDeclaredName("recipe.weights_repo", r.WeightsRepo, false)
 }
 
 // CheckNames returns a PrivateNameError for the first name that the run gives to its model
 // and that must not be published. It needs the names as they were declared: cleaning
 // "/home/alice/qwen4" leaves "alice/qwen4", which reads as a public name.
 func (m RunMeta) CheckNames() error {
-	if err := checkDeclaredName("model", m.Model); err != nil {
+	if err := checkDeclaredName("model", m.Model, true); err != nil {
 		return err
 	}
-	if err := checkDeclaredName("producing_route", m.ProducingRoute); err != nil {
+	if err := checkDeclaredName("producing_route", m.ProducingRoute, true); err != nil {
 		return err
 	}
 	return m.Recipe.CheckNames()
@@ -160,7 +189,7 @@ func (m RunMeta) CheckNames() error {
 // would read as an organization.
 func RouteToRecord(model string, isLocal bool) string {
 	route := CanonicalModel(model, nil, isLocal)
-	if kind := privateNameKind(model); (kind == privatePath || kind == privateWindows) && strings.Contains(strings.TrimPrefix(route, "local/"), "/") {
+	if kind := privateNameKind(model, true); (kind == privatePath || kind == privateWindows) && strings.Contains(strings.TrimPrefix(route, "local/"), "/") {
 		return strings.TrimSpace(model)
 	}
 	return route

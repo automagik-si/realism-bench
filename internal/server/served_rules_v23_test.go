@@ -382,7 +382,7 @@ func TestPrivateNamesNeverGetThrough(t *testing.T) {
 			for j, model := range []string{"qwen4-35b-a3b", "claude-opus-5-6", "swarm", "gpt-oss:20b"} {
 				for k, ending := range nameEndings {
 					name := place + provider.text + model + ending
-					marked := showsSecret([]byte(place+ending)) && ending != ":hunter-secret" || place != "" // "llama3:instruct" is honest
+					marked := showsSecret([]byte(place + ending))
 					for field := range 4 {
 						m := runstore.RunMeta{Task: "r-wet-lot", User: "demo", Harness: "omp", SuiteVersion: "2.0", Model: "qwen4", IsLocal: (i+j+k)%2 == 0, Recipe: &runstore.RecipeInfo{ID: "x"}}
 						*[]*string{&m.Model, &m.ProducingRoute, &m.Recipe.Model, &m.Recipe.WeightsRepo}[field] = name
@@ -393,7 +393,7 @@ func TestPrivateNamesNeverGetThrough(t *testing.T) {
 						if err != nil {
 							refused++
 						}
-						if ending == ":hunter-secret" || (p+i+j+k+field)%23 != 0 { // some of them through the real client
+						if (p+i+j+k+field)%23 != 0 { // some of them through the real client
 							continue
 						}
 						_, subErr := client.Submit(ts.URL, "", runstore.RunBundle{Meta: m, Eval: &runstore.EvalReport{Passed: true}})
@@ -424,19 +424,29 @@ func TestPrivateNamesNeverGetThrough(t *testing.T) {
 
 // No common form of a model name is refused, or an honest run could not be published.
 func TestHonestNamesAreAccepted(t *testing.T) {
-	names := slices.Collect(maps.Keys(unusualModels))
+	names := append(slices.Collect(maps.Keys(unusualModels)), "https://huggingface.co/org/model.gguf/resolve/main/file.gguf", "bedrock/arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-opus-5-6-v1:0",
+		"Qwen/Qwen4-35B@fp8", "Qwen/Qwen4-35B@Q4_K_M", "Qwen/Qwen4-35B@main", "@cf/meta/llama-4-8b", "accounts/fireworks/models/qwen4", "https://github.com/ggml-org/llama.cpp")
 	for vendor, models := range publishedModels {
 		for _, model := range models {
 			names = append(names, ownForms(vendor, model)...)
 		}
 	}
-	for _, name := range names {
+	_, ts := judgeTestServer(t)
+	for i, name := range names {
 		if showsSecret([]byte(name)) {
 			continue
 		}
-		m := runstore.RunMeta{Model: name, ProducingRoute: name, Recipe: &runstore.RecipeInfo{Model: name, WeightsRepo: name}}
-		if err := m.CheckNames(); err != nil {
-			t.Errorf("%s: %v", name, err)
+		for _, local := range []bool{false, true} {
+			m := runstore.RunMeta{Task: "r-wet-lot", User: "demo", Harness: "omp", SuiteVersion: "2.0", IsLocal: local,
+				Model: name, ProducingRoute: name, Recipe: &runstore.RecipeInfo{ID: "x", Model: name, WeightsRepo: name}}
+			if err := client.CheckNames(m); err != nil {
+				t.Errorf("%s, local %v: %v", name, local, err)
+			}
+			if i%10 == 0 || i < len(unusualModels)+8 { // some of them all the way
+				if _, err := client.Submit(ts.URL, "", runstore.RunBundle{Meta: m, Eval: &runstore.EvalReport{Passed: true}}); err != nil {
+					t.Errorf("%s, local %v: %v", name, local, err)
+				}
+			}
 		}
 	}
 }
@@ -459,7 +469,7 @@ func TestRunOfAModelPathIsNotUploaded(t *testing.T) {
 			t.Fatal(err)
 		}
 		b.Eval = &runstore.EvalReport{Passed: true}
-		if _, err := client.Submit(ts.URL, "", b); err == nil || !strings.Contains(err.Error(), "producing_route holds a file path") {
+		if _, err := client.Submit(ts.URL, "", b); err == nil || !strings.Contains(err.Error(), "producing_route holds a file path") || showsSecret([]byte(err.Error())) || strings.Contains(err.Error(), b.Dir) {
 			t.Errorf("recipe %v: %v", recipe != nil, err)
 		}
 	}

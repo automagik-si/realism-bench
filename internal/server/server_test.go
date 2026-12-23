@@ -2270,7 +2270,7 @@ func TestDirectAndClientSubmitStoreIdenticalLocality(t *testing.T) {
 		wantModel   string
 	}{
 		{"default route with ollama recipe", "default", "ollama/Weights", "ollama/Weights"},
-		{"spaced local route", " / local / Weights / ", "", "local/Weights"},
+		{"spaced local route", " local/Weights/ ", "", "local/Weights"},
 		{"host alias hiding local runtime", "default", "test-rack/local/Weights", "local/Weights"},
 	}
 	for _, tc := range cases {
