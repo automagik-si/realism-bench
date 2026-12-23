@@ -16,6 +16,7 @@ import (
 
 	"github.com/automagik-si/realism-bench/v2/internal/app"
 	"github.com/automagik-si/realism-bench/v2/internal/hangtest"
+	"github.com/automagik-si/realism-bench/v2/internal/runstore"
 )
 
 // background starts a program that writes its ID to a file and then sleeps with the output still open.
@@ -85,7 +86,9 @@ func TestRunShellDoesNotWaitForEver(t *testing.T) {
 			select {
 			case <-done:
 			case <-hangtest.TimedOut():
-				sleeper(t, dir)
+				if strings.Contains(tc.script, "pid") {
+					sleeper(t, dir)
+				}
 				hangtest.Fatalf(t, "it waits for ever")
 			}
 			if strings.Contains(tc.script, "pid") {
@@ -94,6 +97,118 @@ func TestRunShellDoesNotWaitForEver(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Without a way to see an exit before the command is collected, nobody may signal the group once the wait for
+// the command has begun. So the program in the background stays. It must not hold us up, and the command itself
+// is still ended.
+func TestRunShellWithoutWaitExit(t *testing.T) {
+	old := watchExit
+	t.Cleanup(func() { watchExit = old })
+	watchExit = func(*exec.Cmd) error { return errors.ErrUnsupported }
+	for _, tc := range []struct {
+		name, script string
+		code         int
+		out          string
+	}{
+		{"command ends", background + "echo ok", 0, "ok\n"},
+		{"command ends with an error", background + "echo no; exit 3", 3, "no\n"},
+		{"too slow", background + "echo slow; wait", -1, "slow\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			start := time.Now()
+			code, out := runShell(t.Context(), dir, tc.script, 2*time.Second, nil)
+			pid := sleeper(t, dir)
+			if code != tc.code || out != tc.out {
+				t.Errorf("got %d %q, want %d %q", code, out, tc.code, tc.out)
+			}
+			if took := time.Since(start); took > 40*time.Second {
+				t.Errorf("it took %v", took)
+			}
+			if !running(pid) {
+				t.Error("somebody signalled the group")
+			}
+		})
+	}
+}
+
+func TestRunShellWithoutTimeDoesNotStart(t *testing.T) {
+	ended, cancel := context.WithCancel(t.Context())
+	cancel()
+	for _, tc := range []struct {
+		name    string
+		ctx     context.Context
+		timeout time.Duration
+		want    string
+	}{
+		{"cancelled", ended, time.Minute, "not started: context canceled"},
+		{"no time", t.Context(), 0, "not started: context deadline exceeded"},
+		{"less than no time", t.Context(), -time.Millisecond, "not started: context deadline exceeded"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			for range 20 {
+				if code, out := runShell(tc.ctx, dir, "echo ok > ran", tc.timeout, nil); code != -1 || out != tc.want {
+					t.Fatalf("got %d %q, want -1 %q", code, out, tc.want)
+				}
+			}
+			if _, err := os.Stat(filepath.Join(dir, "ran")); err == nil {
+				t.Error("the command ran")
+			}
+		})
+	}
+}
+
+// Our own time limit keeps the exit code (see "output kept open"), but a caller that gives up gets no success.
+func TestRunShellStoppedDuringTheWait(t *testing.T) {
+	old := watchExit
+	t.Cleanup(func() { watchExit = old })
+	for _, tc := range []struct {
+		script string
+		code   int
+		out    string
+	}{
+		{"echo ok", -1, "ok\n\ncontext canceled"},
+		{"echo no; exit 3", 3, "no\n"},
+	} {
+		dir := t.TempDir()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		watchExit = func(cmd *exec.Cmd) error {
+			err := old(cmd)
+			time.AfterFunc(200*time.Millisecond, cancel) // the command has ended
+			return err
+		}
+		if code, out := runShell(ctx, dir, background+tc.script, time.Minute, nil); code != tc.code || out != tc.out {
+			t.Errorf("%s: got %d %q, want %d %q", tc.script, code, out, tc.code, tc.out)
+		}
+		if running(sleeper(t, dir)) {
+			t.Errorf("%s: the program in the background still runs", tc.script)
+		}
+	}
+}
+
+// The first build ends with 0 just when the time is up.
+func TestNoTimeForTheSecondBuild(t *testing.T) {
+	oldTimeout, oldWatch := buildTimeout, watchExit
+	t.Cleanup(func() { buildTimeout, watchExit = oldTimeout, oldWatch })
+	buildTimeout = 2 * time.Second
+	watchExit = func(cmd *exec.Cmd) error {
+		err := oldWatch(cmd)
+		time.Sleep(2 * time.Second)
+		return err
+	}
+	pol := DefaultPolicy()
+	pol.Gate = runstore.SeasonGate
+	built, err := buildScene(t.Context(), t.TempDir(), app.Config{Build: "mkdir dist && echo x > dist/index.html"}, pol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if built.code != -1 || built.out != "not started: context deadline exceeded" || built.record != nil {
+		t.Errorf("got %+v", built)
 	}
 }
 

@@ -25,13 +25,11 @@ var errChromeStart = errors.New("chrome did not start")
 // chromeSession is a running Chrome with its own process group and profile folder.
 type chromeSession struct {
 	cdp      *cdpClient
-	cmd      *exec.Cmd
 	userData string
 	stderr   lockedBuffer
 	exited   chan struct{} // closed when Chrome and its helpers have ended
 
-	mu   sync.Mutex
-	kill func() error // nil once Chrome's process ID may belong to somebody else
+	processGroup
 }
 
 // maxOutput is how much of the output of a program is kept at least.
@@ -106,20 +104,22 @@ func startChrome(ctx context.Context, timeout time.Duration, flags []string, set
 	}, flags...)
 
 	s := &chromeSession{
-		cmd:      exec.CommandContext(ctx, bin, append(args, "about:blank")...),
 		userData: userData,
 		exited:   make(chan struct{}),
 	}
-	s.kill = func() error { return killProcessGroup(s.cmd) }
+	s.lead(exec.CommandContext(ctx, bin, append(args, "about:blank")...))
 	s.cmd.Stderr = &s.stderr
 	s.cmd.WaitDelay = time.Second // a process outside the group that keeps stderr open must not hide the exit
 	s.cmd.Cancel = s.killGroup
-	setProcessGroup(s.cmd)
 	if err := s.cmd.Start(); err != nil {
 		_ = os.RemoveAll(userData)
 		return nil, err
 	}
-	go s.reap()
+	go func() {
+		defer close(s.exited)
+		s.awaitExit()
+		_ = s.collect() // helpers may outlive Chrome, so this ends them too
+	}()
 
 	readyCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -145,32 +145,6 @@ func startChrome(ctx context.Context, timeout time.Duration, flags []string, set
 		err = fmt.Errorf("%w (stderr: %s)", err, detail)
 	}
 	return nil, err
-}
-
-// reap collects Chrome when it exits. Helpers may outlive it, so it first ends the group, while Chrome's
-// process ID still names that group and no other.
-func (s *chromeSession) reap() {
-	defer close(s.exited)
-	watchErr := waitExit(s.cmd)
-	s.mu.Lock()
-	if watchErr == nil {
-		_ = s.kill()
-		s.kill = nil
-	} else {
-		s.kill = s.cmd.Process.Kill // knows by itself when the process is gone
-	}
-	s.mu.Unlock()
-	_ = s.cmd.Wait()
-	waitProcessGroupGone(s.cmd)
-}
-
-func (s *chromeSession) killGroup() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.kill == nil {
-		return os.ErrProcessDone
-	}
-	return s.kill()
 }
 
 // Close ends Chrome and its helpers, and only then removes the profile folder they write to. It may be

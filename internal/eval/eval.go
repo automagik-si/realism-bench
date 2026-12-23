@@ -245,17 +245,21 @@ func parseLenientConfig(raw []byte) (app.Config, error) {
 }
 
 // runShell runs a command of a scene and gives its exit code and output. Programs that the command leaves behind
-// may write until the timeout. Then they are ended, and the exit code of the command still counts.
+// may write until the timeout. Then they are ended, and the exit code of the command still counts. If the caller
+// gives up in the meantime, the command has not succeeded.
 func runShell(ctx context.Context, dir, script string, timeout time.Duration, extraEnv []string) (int, string) {
 	code, out, _ := runShellTimed(ctx, dir, script, timeout, extraEnv)
 	return code, out
 }
 
 // runShellTimed also gives the time of the command itself, without the wait for what it left behind.
-func runShellTimed(ctx context.Context, dir, script string, timeout time.Duration, extraEnv []string) (int, string, time.Duration) {
+func runShellTimed(caller context.Context, dir, script string, timeout time.Duration, extraEnv []string) (int, string, time.Duration) {
 	start := time.Now()
-	ctx, cancel := context.WithTimeout(ctx, timeout)
+	ctx, cancel := context.WithTimeout(caller, timeout)
 	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return -1, "not started: " + err.Error(), 0
+	}
 	r, w, err := os.Pipe()
 	if err != nil {
 		return 1, err.Error(), 0
@@ -265,7 +269,8 @@ func runShellTimed(ctx context.Context, dir, script string, timeout time.Duratio
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), extraEnv...)
 	cmd.Stdout, cmd.Stderr = w, w
-	setProcessGroup(cmd)
+	var group processGroup
+	group.lead(cmd)
 	err = cmd.Start()
 	_ = w.Close()
 	if err != nil {
@@ -273,16 +278,13 @@ func runShellTimed(ctx context.Context, dir, script string, timeout time.Duratio
 	}
 
 	var out lockedBuffer
-	written := make(chan struct{})
+	written, exited := make(chan struct{}), make(chan struct{})
 	go func() {
 		_, _ = io.Copy(&out, r) // ends when no program has the output open
 		close(written)
 	}()
-	exited, collected := make(chan struct{}), false
 	go func() {
-		if waitExit(cmd) != nil { // not on this system
-			err, collected = cmd.Wait(), true
-		}
+		group.awaitExit()
 		close(exited)
 	}()
 	select {
@@ -294,28 +296,28 @@ func runShellTimed(ctx context.Context, dir, script string, timeout time.Duratio
 	case <-written:
 	case <-ctx.Done():
 	}
+	stopped := caller.Err()
 	select {
 	case <-exited:
 	default:
-		_ = killProcessGroup(cmd)
+		_ = group.killGroup()
 		<-exited
 	}
-	if !collected {
-		_ = killProcessGroup(cmd) // what it left behind; its ID is still reserved
-		err = cmd.Wait()
-		waitProcessGroupGone(cmd)
-	}
+	err = group.collect()
 	select {
 	case <-written:
-	case <-time.After(time.Second): // a program that left the group can keep the output open
-	}
-	if err == nil {
-		return 0, out.String(), took
+	case <-time.After(time.Second): // a program that is out of our reach can keep the output open
 	}
 	if ee, ok := err.(*exec.ExitError); ok {
 		return ee.ExitCode(), out.String(), took
 	}
-	return 1, out.String() + "\n" + err.Error(), took
+	if err != nil {
+		return 1, out.String() + "\n" + err.Error(), took
+	}
+	if stopped != nil {
+		return -1, out.String() + "\n" + stopped.Error(), took
+	}
+	return 0, out.String(), took
 }
 
 func pickPort() (int, error) {
