@@ -78,6 +78,9 @@ type cdpClient struct {
 
 	navigated atomic.Bool // Chrome began to load a page, so code of the submission may have run
 
+	samplerEvent string // see hooksFor
+	ownWorld     int    // a JavaScript world for the evaluator in the current page, or 0
+
 	// The last change that the evaluator made to the scene, for capturePNG: redraw makes it again, or is
 	// nil if it must not be repeated; stepTook is its time with all redraws; lostBefore is the number of
 	// lost frames before it.
@@ -100,6 +103,9 @@ type cdpClient struct {
 	hooksReady       bool   // hooks.js runs in the page of the last navigation
 	glRenderer       string // of that page
 	gpuAdapter       string
+	frameSamples     []float64 // three for each frame, see endFrameSamples
+	framesEnd        string
+	framesFailed     string
 	enforceNetPolicy bool
 	transferBytes    int64
 	countingXfer     bool
@@ -427,11 +433,20 @@ func (c *cdpClient) lost(method string) error {
 }
 
 func (c *cdpClient) evalJSONTimeout(expr string, out any, timeout time.Duration) error {
-	raw, err := c.callTimeout("Runtime.evaluate", map[string]any{
+	return c.evalIn(0, expr, out, timeout)
+}
+
+// evalIn evaluates in one JavaScript world of the page, or in that of its scripts if world is 0.
+func (c *cdpClient) evalIn(world int, expr string, out any, timeout time.Duration) error {
+	params := map[string]any{
 		"expression":    expr,
 		"returnByValue": true,
 		"awaitPromise":  true,
-	}, timeout)
+	}
+	if world != 0 {
+		params["contextId"] = world
+	}
+	raw, err := c.callTimeout("Runtime.evaluate", params, timeout)
 	if err != nil {
 		return err
 	}
