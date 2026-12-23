@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/automagik-si/realism-bench/v2/internal/hangtest"
 	"github.com/automagik-si/realism-bench/v2/internal/runstore"
 	"github.com/automagik-si/realism-bench/v2/internal/tasks"
 	"golang.org/x/sys/unix"
@@ -53,8 +54,8 @@ func TestCheckStarterSceneUnmodifiedRejectsFIFOWithoutBlocking(t *testing.T) {
 		if res.unmodified {
 			t.Fatalf("expected unmodified=false for FIFO, got true")
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("checkStarterSceneUnmodified blocked on FIFO at src/main.js")
+	case <-hangtest.TimedOut():
+		hangtest.Fatalf(t, "checkStarterSceneUnmodified blocked on FIFO at src/main.js")
 	}
 }
 
@@ -103,8 +104,8 @@ func TestEvalRunAndCheckRejectFIFOConfigAndRailWithoutBlocking(t *testing.T) {
 				if got.err == nil && (got.rep.Passed || got.rep.FailureReason == "") {
 					t.Fatalf("expected Check to fail on FIFO at %s, got rep=%+v err=%v", fifoRel, got.rep, got.err)
 				}
-			case <-time.After(2 * time.Second):
-				t.Fatalf("Check blocked on FIFO at %s", fifoRel)
+			case <-hangtest.TimedOut():
+				hangtest.Fatalf(t, "Check blocked on FIFO at %s", fifoRel)
 			}
 		})
 
@@ -151,8 +152,8 @@ func TestEvalRunAndCheckRejectFIFOConfigAndRailWithoutBlocking(t *testing.T) {
 				if got.err == nil && (got.rep.Passed || got.rep.FailureReason == "") {
 					t.Fatalf("expected eval.Run to fail on FIFO at %s, got rep=%+v err=%v", fifoRel, got.rep, got.err)
 				}
-			case <-time.After(2 * time.Second):
-				t.Fatalf("eval.Run blocked on FIFO at %s", fifoRel)
+			case <-hangtest.TimedOut():
+				hangtest.Fatalf(t, "eval.Run blocked on FIFO at %s", fifoRel)
 			}
 		})
 	}
@@ -201,8 +202,8 @@ func TestCheckStarterExcludedManifestRejectsSymlinkAndFIFOWithoutBlocking(t *tes
 			if err == nil {
 				t.Fatal("FIFO starter_excluded.json = nil error, want fail-closed error")
 			}
-		case <-time.After(2 * time.Second):
-			t.Fatal("checkStarterSceneUnmodified blocked on FIFO starter_excluded.json")
+		case <-hangtest.TimedOut():
+			hangtest.Fatalf(t, "checkStarterSceneUnmodified blocked on FIFO starter_excluded.json")
 		}
 	})
 }
@@ -244,8 +245,8 @@ func TestIsNodeDiagnosticArtifactInRootNonBlockingAndIdentity(t *testing.T) {
 			if got {
 				t.Fatal("isNodeDiagnosticArtifactInRoot on FIFO replacement = true, want false")
 			}
-		case <-time.After(100 * time.Millisecond):
-			t.Fatal("isNodeDiagnosticArtifactInRoot blocked on FIFO replacement")
+		case <-hangtest.TimedOut():
+			hangtest.Fatalf(t, "isNodeDiagnosticArtifactInRoot blocked on FIFO replacement")
 		}
 	})
 
@@ -356,8 +357,8 @@ func TestIsNodeDiagnosticArtifactInRootNonBlockingAndIdentity(t *testing.T) {
 			if got {
 				t.Fatal("isNodeDiagnosticArtifactInRoot on V8 log FIFO replacement = true, want false")
 			}
-		case <-time.After(100 * time.Millisecond):
-			t.Fatal("isNodeDiagnosticArtifactInRoot blocked on V8 log FIFO replacement")
+		case <-hangtest.TimedOut():
+			hangtest.Fatalf(t, "isNodeDiagnosticArtifactInRoot blocked on V8 log FIFO replacement")
 		}
 	})
 }

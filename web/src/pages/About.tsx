@@ -137,8 +137,8 @@ export function AboutView({ data, wrong }: { data: LeaderboardResponse | null; w
             {panel && (
               <>
                 <li>
-                  <strong>The judges are a fixed panel.</strong> The judging result comes from the mean of their scores. If a report is missing, there is no result
-                  yet. {judgesText}
+                  <strong>The judges are a fixed panel.</strong> The judging result is the mean of their scores, after a fixed correction for how strict each judge is. If a
+                  report is missing, there is no result yet. {judgesText}
                 </li>
                 <li><strong>The judges are not told who made the scene.</strong> They may still recognise the style of a model.</li>
               </>

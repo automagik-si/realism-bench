@@ -515,9 +515,9 @@ func runWizard(ctx context.Context, binName string) error {
 		// Auto-submit to cloud when configured with a token and eval passed
 		if strings.TrimSpace(cfg.CloudURL) != "" && strings.TrimSpace(cfg.CloudToken) != "" {
 			if bundle.Eval == nil || !bundle.Eval.Passed {
-				fmt.Printf("SKIP auto-submit: run did not pass eval (%s)\n", bundle.Meta.ID)
+				fmt.Printf("SKIP auto-submit: run did not pass eval (%s)\n", runLabel(bundle.Meta))
 			} else {
-				fmt.Printf("▶ Auto-submitting %s to %s…\n", bundle.Meta.ID, cfg.CloudURL)
+				fmt.Printf("▶ Auto-submitting %s to %s…\n", runLabel(bundle.Meta), cfg.CloudURL)
 				subRes, subErr := client.Submit(cfg.CloudURL, cfg.CloudToken, bundle)
 				if subErr != nil {
 					fmt.Printf("%s  Auto-submit failed: %v\n", styleFail.Render("WARN"), subErr)
@@ -599,13 +599,13 @@ func runWizard(ctx context.Context, binName string) error {
 			}
 		case "submit":
 			if err := client.ValidatePublishable(bundle); err != nil {
-				fmt.Printf("%s  Cannot submit %s: %v\n", styleFail.Render("SKIP"), bundle.Meta.ID, err)
+				fmt.Printf("%s  Cannot submit %s: %v\n", styleFail.Render("SKIP"), runLabel(bundle.Meta), err)
 				continue
 			}
-			fmt.Printf("▶ Uploading %s to %s…\n", bundle.Meta.ID, cfg.CloudURL)
+			fmt.Printf("▶ Uploading %s to %s…\n", runLabel(bundle.Meta), cfg.CloudURL)
 			subRes, subErr := client.Submit(cfg.CloudURL, cfg.CloudToken, bundle)
 			if subErr != nil {
-				fmt.Printf("%s  Submit failed (%s): %v\n", styleFail.Render("FAIL"), bundle.Meta.ID, subErr)
+				fmt.Printf("%s  Submit failed (%s): %v\n", styleFail.Render("FAIL"), runLabel(bundle.Meta), subErr)
 			} else {
 				bundle.Meta.SubmittedURL = subRes.URL
 				_ = store.SaveMeta(bundle.Dir, bundle.Meta)

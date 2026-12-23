@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/automagik-si/realism-bench/v2/internal/hangtest"
 	"github.com/automagik-si/realism-bench/v2/internal/runstore"
 )
 
@@ -757,8 +758,8 @@ func TestLedgerRefusesFIFOAndSymlinkedArenaDirectory(t *testing.T) {
 			if err == nil {
 				t.Fatalf("step %d: a FIFO ledger must be refused", i)
 			}
-		case <-time.After(5 * time.Second):
-			t.Fatal("a FIFO ledger must not block")
+		case <-hangtest.TimedOut():
+			hangtest.Fatalf(t, "a FIFO ledger must not block")
 		}
 	}
 	if err := os.Remove(path); err != nil {
@@ -858,8 +859,8 @@ func withinDeadline(t *testing.T, what string, fn func() error) error {
 	select {
 	case err := <-done:
 		return err
-	case <-time.After(5 * time.Second):
-		t.Fatalf("%s: blocked on a FIFO", what)
+	case <-hangtest.TimedOut():
+		hangtest.Fatalf(t, "%s: blocked on a FIFO", what)
 		return nil
 	}
 }
