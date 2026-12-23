@@ -359,6 +359,17 @@ test("a panel's criteria stand once, with the score of every judge that counts",
   assert.match(text(Run.RunView, { run: older }), /The steel counter Gemini 4 Neon \d+\.\d of 10 Steam/);
 });
 
+test("the judge program is the one of the reports that count", () => {
+  const program = (judges) => text(Run.RunView, { run: { ...v23.mixed_run, judge: { judge_harness: "old-single-judge", judge_model: "x", criteria: [] }, judges } }).match(/Judge program (.*?) (Cost, not rounded|Sandbox program)/)?.[1];
+  const report = (judge_harness, counted, i) => ({ ...v23.mixed_run.judges[0], judge_model: `judge-${i}`, judge_harness, counted });
+  const panel = (...reports) => program(reports.map(([harness, counted], i) => report(harness, counted, i)));
+  assert.equal(panel(["agy", true], ["codex", true], ["agy", true]), "agy and codex");
+  assert.equal(panel(["agy", true], ["codex", false]), "agy", "a report that does not count");
+  assert.equal(panel([undefined, true], ["claude", true]), "claude");
+  for (const none of [panel(), panel([undefined, true]), panel(["codex", false])]) assert.equal(none, undefined, "no line");
+  assert.equal(program(undefined), "old-single-judge", "v2.2 has no panel");
+});
+
 test("How it works says only what is true for the version that is served", () => {
   const panelOnly = /judge of the model's own company|fixed panel|not told who made/;
   const singleOnly = /One judge for each scene|to be hidden from it/;

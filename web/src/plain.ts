@@ -286,6 +286,12 @@ export function servedText(served: Served, { meta, score }: RunBundle): string {
   return models.length > 0 && Object.hasOwn(HIDDEN, models[0][0]) ? all.charAt(0).toUpperCase() + all.slice(1) : all;
 }
 
+/** The programs of the judges whose score counts. Only v2.3 has a panel, and its "judge" is the old single one. */
+export function judgePrograms({ judge, judges }: RunBundle): string {
+  if (!judges) return judge?.judge_harness ?? "";
+  return listed([...new Set(judges.filter((j) => j.counted && j.judge_harness).map((j) => j.judge_harness as string))]);
+}
+
 /** The pictures keep the server's order, which puts models with a rank before those without. */
 export function orderText(rows: LeaderboardRow[]): string {
   const byScore = rows.every((r, i) => i === 0 || r.score <= rows[i - 1].score);

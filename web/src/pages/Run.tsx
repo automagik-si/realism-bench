@@ -9,7 +9,7 @@ import {
   costText, failureCounts, fpsText, helpersText, join, mark as given, NOT_MEASURED, ratingsText, runCost, runEnergy, runEnergyText, runFailure, runJudge, runServed, runTokens, sceneJudge, takenForRealText, timeText, tokensText,
 } from "../values.ts";
 import {
-  countText, criterionName, criterionText, effortText, failureFacts, failureNotes, idText, isSuite2Scoring, judgeWord, modelName, notCountedText, points,
+  countText, criterionName, criterionText, effortText, failureFacts, failureNotes, idText, isSuite2Scoring, judgePrograms, judgeWord, modelName, notCountedText, points,
   orderText, programText, runNotes, scoreParts, servedText, severalJudges, withoutReferences,
 } from "../plain.ts";
 import { ANGLES, CHECKS, findScene, sceneName, sceneOf, timecode, type Scene } from "../scenes.ts";
@@ -572,7 +572,7 @@ function Checks({ run, ev, scene, scored }: { run: RunBundle; ev: EvalReport; sc
             ["Run", <code>{meta.id}</code>],
             ["Model id", <code>{meta.model}</code>],
             ["Suite and scoring", [meta.suite_version, run.score?.scoring_version].filter(Boolean).join(", ")],
-            ["Judge program", run.judge?.judge_harness],
+            ["Judge program", judgePrograms(run)],
             ["Cost, not rounded", cost && `$${cost.usd}`],
             ["Sandbox program", meta.sandbox && meta.sandbox !== "none" ? meta.sandbox : ""],
             ["Score without human votes", scored && run.score?.score_automation !== undefined && isSuite2Scoring(run.score.scoring_version) ? points(run.score.score_automation) : ""],
