@@ -98,7 +98,7 @@ export function App() {
     if (route.page !== "run") document.title = TITLES[route.page];
     if (firstPlace.current === place) return;
     firstPlace.current = "";
-    window.scrollTo(0, 0);
+    if (!window.location.hash) window.scrollTo(0, 0); // else the page goes to that part itself
     main.current?.focus({ preventScroll: true });
   }, [place, route.page]);
 
@@ -112,11 +112,15 @@ export function App() {
     }
   }
 
+  // Pages for voting need the bottom edge themselves.
+  const lowNotice = ["home", "run", "about"].includes(route.page);
+
   return (
     <>
       <FamilyDrawer open={drawer} onClose={() => setDrawer(false)} />
       <div className="shell" data-family-page>
-        <PrivacyNotice />
+        {/* It stands in the reading order where it is seen. The key keeps its state when it moves. */}
+        {!lowNotice && <PrivacyNotice key="privacy" />}
         <header className="topbar">
           <button
             type="button"
@@ -169,6 +173,7 @@ export function App() {
           </div>
           <a className="oi-tag" href="https://weunfold.ai/" aria-label="Open Intelligence by we unfold" />
         </footer>
+        {lowNotice && <PrivacyNotice key="privacy" low />}
       </div>
     </>
   );

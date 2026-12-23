@@ -1,6 +1,40 @@
 .section-head { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 14px 24px; }
 .season { color: var(--muted); }
-#ranking { padding-top: clamp(40px, 5vw, 72px); scroll-margin-top: 0; }
+#ranking, .choose { padding-top: clamp(40px, 5vw, 72px); }
+
+/* Which model should I choose? */
+.choose h2 { margin-bottom: 8px; }
+.picks { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr)); gap: 12px clamp(20px, 2.6vw, 40px); margin-top: 24px; }
+/* The parts of the three answers stand on common lines, however long a name is. */
+.pick { display: grid; grid-row: span 7; grid-template-rows: subgrid; gap: 12px; }
+.pick.ghost { grid-row: auto; grid-template-rows: auto auto 1fr; }
+.pick > a:not(.button) { display: block; }
+.pick > a:not(.button):hover { outline: 2px solid var(--accent); outline-offset: 2px; }
+.pick-name { display: flex; flex-wrap: wrap; align-items: baseline; align-content: start; gap: 0 10px; color: var(--muted); }
+.pick-name strong { font-family: var(--head-font); font-size: 25px; font-weight: 450; line-height: 1.2; color: var(--text); }
+.pick-mark p { margin-top: 4px; color: var(--muted); }
+.pick-mark b { font-family: var(--head-font); font-size: 25px; font-weight: 450; color: var(--text); }
+.pick-facts div { display: grid; grid-template-columns: minmax(110px, 38%) minmax(0, 1fr); gap: 14px; padding: 7px 0; border-top: 1px solid var(--border); }
+.pick-facts dt { color: var(--muted); }
+.pick-facts small { margin-left: 7px; color: var(--muted); }
+.pick-why { color: var(--muted); font-size: 14px; text-wrap: pretty; }
+.pick .button { justify-self: start; }
+@media (max-width: 899px) { .pick-facts div { grid-template-columns: minmax(0, 1fr); gap: 0; } }
+@media (max-width: 639px) {
+  .pick-facts div { grid-template-columns: minmax(110px, 38%) minmax(0, 1fr); gap: 14px; }
+  /* The picture beside the name, so that all three answers fit in little more than one screen. */
+  .picks { gap: 30px; }
+  .pick, .pick.ghost { grid-row: auto; grid-template: "title title" "picture name" "picture mark" 1fr "facts facts" "why why" "film film" / 44% minmax(0, 1fr); gap: 6px 14px; }
+  .pick h3 { grid-area: title; }
+  .pick > a:not(.button), .pick > .frame { grid-area: picture; align-self: start; }
+  .pick-name { grid-area: name; font-size: 14px; }
+  .pick-name strong { font-size: 21px; }
+  .pick-mark { grid-area: mark; font-size: 14px; }
+  .pick-mark b { font-size: 21px; }
+  .pick-facts { grid-area: facts; margin-top: 6px; }
+  .pick-why { grid-area: why; }
+  .pick .button { grid-area: film; margin-top: 4px; }
+}
 
 .standing { display: grid; gap: 6px; margin: 14px 0 26px; max-width: 86ch; color: var(--muted); }
 .standing strong { color: var(--text); font-weight: 650; }
@@ -46,6 +80,15 @@
 .row-score { text-align: right; font-family: var(--head-font); font-size: 29px; font-weight: 420; line-height: 1; font-variant-numeric: tabular-nums; }
 .row-num { text-align: right; font-size: var(--size-lead); line-height: 1.3; font-variant-numeric: tabular-nums; }
 .row-num small { display: block; color: var(--muted); }
+.unranked { padding: 30px 0 14px; border-top: 1px solid var(--border-hi); }
+.unranked p { max-width: 86ch; margin-top: 2px; color: var(--muted); }
+.no-rank .row-score { color: var(--muted); font-size: 23px; }
+.no-rank h3 { font-weight: 500; }
+.unfold { display: block; width: 100%; padding: 16px 0; border: 0; border-bottom: 1px solid var(--border); background: none; color: var(--accent); font-weight: 600; text-align: left; }
+.unfold:hover { background: var(--bt-hover); }
+.row.ghost { height: 87px; }
+.pick.ghost { min-height: 560px; }
+@media (max-width: 639px) { .pick.ghost { min-height: 340px; } }
 .none { color: var(--muted); font-size: var(--size-body); font-weight: 400; }
 .row .round svg { transition: transform 0.18s ease; }
 .row.open .round svg { transform: rotate(180deg); }
@@ -81,6 +124,8 @@
 }
 @media (max-width: 639px) {
   .filters-bar { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .filters-bar .grow { grid-column: 1 / -1; max-width: none; }
+  .filters-more[open] { grid-column: 1 / -1; }
 }
 
 /* The chart */

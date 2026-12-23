@@ -28,6 +28,14 @@
 .earning small { display: block; margin-top: 2px; color: var(--muted); }
 
 .points-list { max-width: 86ch; margin-top: 18px; }
+.points-list li:last-child { border-bottom: 1px solid var(--border); }
+/* The heading stands beside its text, so that wide windows are used. */
+@media (min-width: 1000px) {
+  .about-split { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.9fr); gap: 0 clamp(40px, 6vw, 110px); align-items: start; }
+  .about-split .points-list { margin-top: 0; }
+  .about-split .points-list li:first-child { border-top: 0; padding-top: 5px; }
+}
+.about .buttons { margin-top: 28px; }
 .points-list li { padding: 13px 0; border-top: 1px solid var(--border); text-wrap: pretty; }
 .points-list strong { font-weight: 600; }
 

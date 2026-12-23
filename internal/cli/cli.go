@@ -959,6 +959,7 @@ func cmdServe(ctx context.Context, binName string, args []string, localView bool
 	}
 	if !localView {
 		srv.LogStoreRecords()
+		go srv.MakeFramesAhead(ctx)
 	}
 	if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		return err

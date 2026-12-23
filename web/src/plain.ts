@@ -250,7 +250,7 @@ function servedNames({ models }: Served, meta: Named): string[] {
   return words.map((word, i) => (same(word, i) ? models[i][0] : word));
 }
 
-function listed(names: string[]): string {
+export function listed(names: string[]): string {
   return names.length < 2 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
 }
 
@@ -392,11 +392,13 @@ export function criterionName(id: string): string {
   return idText(id).replace(/\b3d\b/i, "3D");
 }
 
-// Judges cite source files and pictures in brackets. Readers want the sentence first.
+// Judges cite source files and pictures, in brackets or after "in". Readers want the sentence first.
+const FILE = String.raw`(?!(?:three|Three|THREE)\.js)(?:[\w.-]+/)*[\w-]+\.(?:js|glsl)\b(?::\d+(?:[-–]\d+)?(?:, ?\d+(?:[-–]\d+)?)*)?`;
+const IN_FILE = new RegExp(String.raw`(?<![:;,])\s+(?:in|at) ${FILE}(?:(?:,| and|, and) ${FILE})*(?=[\s.,;:]|$)`, "g");
 const REFERENCE = /\s*\((?=[^()]*(?:workspace\/|\.js\b|\.glsl\b|\.json\b|\.png\b|\blines? \d))[^()]*\)/g;
 
 export function withoutReferences(text: string): string {
-  return text.replace(REFERENCE, "").replace(/\s+([.,;:])/g, "$1").trim();
+  return text.replace(REFERENCE, "").replace(IN_FILE, "").replace(/\s+([.,;:])/g, "$1").trim();
 }
 
 export interface Part {

@@ -38,7 +38,7 @@ export function pin(askedCutoff: string, data: Pick<LeaderboardResponse, "vote_c
 }
 
 /** The wall and the list ask for the same thing at the start; they share one request. */
-function load(key: string, url: string): Promise<LeaderboardResponse> {
+export function load(key: string, url: string): Promise<LeaderboardResponse> {
   const running = asked.get(key);
   if (running) return running;
   const request = fetch(url)
