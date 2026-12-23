@@ -69,7 +69,7 @@ func UploadLightClip(httpClient *http.Client, cloudURL, token, runID, name, clip
 	return postSmallCopy(httpClient, cloudURL, token, runID, url.Values{"kind": {"light"}, "name": {name}}.Encode(), f, st.Size())
 }
 
-// MakeLightClip writes the light clip of a segment to dst: 1280x720, a keyframe every second, no
+// MakeLightClip writes the light clip of a segment to dst: 1280x720, a keyframe at least every 30 frames, no
 // sound, nothing in the file that says where it comes from, and exactly
 // runstore.LightClipBytes(seconds) bytes. It has every frame of the segment, at the same times. The
 // work files go next to dst.

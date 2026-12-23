@@ -30,7 +30,7 @@
 .film-note progress::-webkit-progress-bar { background: var(--room-line); }
 .film-note progress::-webkit-progress-value { background: var(--room-text); transition: inline-size 0.2s linear; }
 .film-note progress::-moz-progress-bar { background: var(--room-text); }
-.film-note.blocked span, .film-note.waiting span { padding: 8px 16px; border-radius: 999px; background: rgb(0 0 0 / 0.7); color: var(--room-text); }
+.film-note:is(.ready, .blocked, .waiting) span { padding: 8px 16px; border-radius: 999px; background: rgb(0 0 0 / 0.7); color: var(--room-text); }
 .film-note.waiting { align-content: end; }
 .vote-broken { pointer-events: auto; background: var(--room-2); color: var(--room-text); }
 .vote-broken .buttons, .vote-notice .buttons { justify-content: center; }

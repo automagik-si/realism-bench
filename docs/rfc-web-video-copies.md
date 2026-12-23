@@ -1,8 +1,8 @@
-# RFC: Web Copies of Showcase Videos
+# RFC: Small Copies of Videos
 
 - **Status:** Proposed
 - **Date:** 2026-12-22
-- **Scope:** which video file the run page plays. Scoring ([`rfc-v2.2-outcome-first-scoring.md`](rfc-v2.2-outcome-first-scoring.md)), the stored JSON schema, judge inputs and the rating pages do not change.
+- **Scope:** which video files the run page (sections 1 to 6) and the rating pages (section 7) play. Scoring ([`rfc-v2.2-outcome-first-scoring.md`](rfc-v2.2-outcome-first-scoring.md)), the stored JSON schema, and judge inputs do not change.
 
 ## 1. Problem
 
@@ -12,7 +12,7 @@ Every visitor to a run page downloads the master, `showcase.mp4`, encoded at CRF
 
 - **`submit` makes one small copy of the master** and uploads it after the other media. The server stores it as `web/showcase.mp4` in the run directory.
 - **The run page plays the copy** and links to the master. If there is no copy, or it breaks during playback, the page plays the master.
-- **The rating pages keep using masters** (section 4).
+- **The rating pages do not use this copy** (section 4). They have their own, see section 7.
 - **The master is never changed.** The judge works in the local run directory, so the copy is encoded to a temporary file outside it.
 - **No schema field records the copy.** The file is there or it is not.
 
@@ -62,7 +62,7 @@ At the chosen setting:
 
 The server enforces this. The rating pages accept only a top-level video or one in `segments/`, so a copy is refused even if a submitted `eval.json` names it. The blind endpoints are unchanged, and so are the names, headers and sizes they expose.
 
-The rating pages therefore stay as heavy as they are today. Making them lighter needs one encoding for every clip, including real footage, and a decision about existing votes. That is a separate RFC.
+Section 7 solves the first and the third point with one encoding for every clip, and marks the votes for the second.
 
 ## 5. Existing runs: a separate step
 
@@ -80,3 +80,58 @@ To undo it, delete the `web/` directories. The pages then play masters again.
 2. **A missing copy can be remembered.** The CDN lets browsers cache the 404 for four hours, so a recent visitor may play the master for that long after a copy is added.
 3. **`ffmpeg` is needed on the submitting machine.** It is already needed to record the master. It reads the master as a stream, so an MP4 with its index at the end gets no copy. The recorder always writes the index first. Servers without this change refuse the copy, and `submit` prints the warning.
 4. **`realism-bench view` plays masters,** because local runs have no copy.
+
+## 7. Light clips for the rating pages
+
+Compare plays two films at once. Their full segments are 35 MB each at the median and up to 301 MB, for 10 to 16 seconds. On a phone they never played together.
+
+**Every segment gets one light clip**, `light/seg_<n>.mp4`: H.264, 1280x720, about 1.6 Mbit/s, a keyframe at least every 30 frames, the index first, no sound and no metadata. It has the same frames at the same times as the segment. The run page still offers the master.
+
+- **All clips of a scene have exactly the same size:** 2.0 MB for 10 seconds, 3.0 MB for 15, 3.2 MB for 16. The encoder aims just below that and a `free` box, which players skip, fills the rest. The server refuses any other size. Until now the size of a full segment could be compared with the public one and named the run.
+- **Never mixed.** Both sides of a pair are light, or both are full. The choice is made when the pair is handed out and holds until the vote. While any real camera take of the scene has no light clip, all films there are full, because "full" would mean "probably real".
+- **No public address.** `/media/` refuses light clips. Only an open pair or an open single film leads to one.
+- **Votes say what was seen.** New votes carry `light: true` when the clips were light. Nothing uses this field yet. It lets a later rule separate them from votes on full segments.
+- **Upload:** `kind=light&name=seg_0.mp4`, with the rules of section 2. A new segment deletes its old light clip. `submit` makes the clips; if that fails, the run is still published and voters get the full segments.
+
+### What is lost
+
+| Setting (hardest clips) | SSIM at 1080p |
+| --- | --- |
+| Rain on glass, 157 MB: 540p at 1.2, 2.0, 2.8 Mbit/s | 0.609, 0.614, 0.618 |
+| The same: 720p at 1.2, 2.0 Mbit/s | 0.606, 0.611 |
+| Night street with grain, 226 MB: 720p, 540p at 1.6 Mbit/s | 0.502, 0.503 |
+| Glass and steam, 126 MB: 720p, 540p | 0.797, 0.798 |
+| Wet parking lot, 53 MB: 720p, 540p | 0.891, 0.891 |
+| Regatta at dusk, 28 MB: 720p, 540p | 0.938, 0.933 |
+
+Low values come from film grain, which changes in every frame. More bits hardly help. Side by side, shapes, rain streaks, reflections and steam survive. Grain becomes smoother, and dark or misty areas lose some fine gradation. That can make a noisy film look a little cleaner than it is, so votes on light clips are marked.
+
+### Playing together
+
+`web/src/together.ts` starts the films only when all can play through. If one runs out of data, all wait. Small distances are closed by speed, large ones by a seek, and the films loop together.
+
+Light clips are loaded completely before they start. The alternative is to let the browser stream them:
+
+| Wet parking lot, measured in Chrome | Full segments, old page | Light, streamed | **Light, loaded first** |
+| --- | --- | --- | --- |
+| Bytes for the pair | 69.6 MB | 8.1 MB (loaded twice, because blind films may not be cached) | **4.0 MB** |
+| Both play, fast 4G | 61 s | 2.4 s | **5.8 s** |
+| Both play, slow 4G | not within 330 s | 8.7 s, with stops on the way | **28 s, then smooth** |
+| Pictures apart, no stall (median, 99%, largest) | 300, 467, 667 ms | not measured without a throttle | **0, 33, 67 ms** |
+| Pictures apart, one film stalls for 4 s (three runs) | 133 to 267 ms at the median, never repaired | 0 to 33 ms, largest 267 ms | **0 ms, largest 33 to 67 ms** |
+| Together again after the stall | never | 11 to 75 ms | **47 to 119 ms** |
+
+One frame is 33 ms here. The machine was busy and dropped frames, so 0 to 1% of the pictures were more than one frame apart. In one run without a graphics card, 0.1% were late, by up to 400 ms, while the clocks agreed. The clocks of the two films stayed within 4 ms, apart from one reading of 19 ms on fast 4G. Fast and slow 4G are Chrome's own presets, about 8 and 1.4 Mbit/s. The numbers come from `web/tests/chrome/together.mjs`.
+
+The next pair loads while the visitor watches this one, so this wait happens only once. With data saver nothing is loaded ahead and nothing starts by itself.
+
+### Published runs
+
+`scripts/lightclips` makes the clips on another machine and uploads them. The upload is a dry run by default. **It writes to production and needs the owner's approval.** All clips should go up in one go: until then a single film on Rate shows by its size whether its run already has a clip.
+
+### Known limits
+
+1. A person who encodes the public segments with the same settings can still recognise a clip. Full segments had the same weakness.
+2. A run without a light clip stays recognisable as the one that is not light, for example after a submission from an old version of the tool.
+3. As with web copies, the server checks the size and structure of a clip, not its picture. Here that matters more, because people vote on it. Uploading needs the submit token.
+4. On slow 4G the first pair takes about half a minute. A second size for phones (640x360, about half the bytes) would halve that. It would also be a second version that must never be mixed within a pair.

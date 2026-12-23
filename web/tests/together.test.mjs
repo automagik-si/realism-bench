@@ -13,7 +13,9 @@ class Film extends EventTarget {
   error = null;
   playbackRate = 1;
   loop = true;
-  currentSrc = "x";
+  /** 0: no address. The browser keeps the last currentSrc even then. */
+  networkState = 2;
+  currentSrc = "the film before";
   duration = 10;
   /** How far the film is loaded, in seconds. */
   data = 0;
@@ -35,7 +37,7 @@ class Film extends EventTarget {
     this.dispatchEvent(new Event(name));
   }
   getAttribute() {
-    return this.currentSrc;
+    return this.networkState ? "x" : null;
   }
   get readyState() {
     if (this.data <= 0) return 0;
@@ -248,6 +250,7 @@ test("play, pause and seek move all films", async () => {
   s.toggle();
   await run(500);
   assert.equal(s.state, "playing");
+  assert.ok(!s.states.includes("waiting"), "a wait of a moment is not worth telling");
   s.pause();
   await run(50);
   assert.deepEqual([s.state, a.paused, b.paused], ["paused", true, true]);
@@ -350,11 +353,11 @@ test("a broken film stops the others and is named", async () => {
 });
 
 test("a connection that hangs is given up after 15 seconds, but not while there is no address yet", async () => {
-  const [a, b] = [new Film({ data: 10 }), new Film({ currentSrc: "" })];
+  const [a, b] = [new Film({ data: 10 }), new Film({ networkState: 0 })];
   const s = show([a, b]);
   await run(20_000);
   assert.equal(s.state, "loading");
-  b.currentSrc = "x";
+  b.networkState = 2;
   await run(14_000);
   assert.equal(s.state, "loading");
   await run(2000);
