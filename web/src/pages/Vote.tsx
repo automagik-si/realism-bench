@@ -455,7 +455,7 @@ export function othersText(answer: Pick<Answer, "others">, pick: Outcome): strin
   if (!o) return "";
   if (!o.people) return "You are the first to judge this pair.";
   const split = { A: o.a ?? 0, B: o.b ?? 0, tie: o.same ?? 0 };
-  if (split.A + split.B + split.tie === 0) return `You are one of the first: ${o.people} ${o.people === 1 ? "other person has" : "other people have"} judged this pair.`;
+  if (split.A + split.B + split.tie === 0) return `You are one of the first: ${o.people} ${o.people === 1 ? "person" : "people"} before you.`;
   return `${split[pick]} of ${o.people} others said the same.`;
 }
 

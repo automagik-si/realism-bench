@@ -10,11 +10,13 @@
 1. `/vote` opens with two films of the same scene, one above the other, playing together. There is no start page.
 2. One touch on the better film, a swipe towards it, or a button under the thumb answers. "About the same" is always there.
 3. The names appear, with what other people chose, the build time and the price.
-4. One touch anywhere moves on. The next two films are already loaded.
+4. One touch anywhere moves on to the next two films.
 5. After ten pairs: a card with your top models, and one more round if you want one.
 6. `/your-model` turns the votes plus a need (under $1 a scene, or runs on my own computer) and a time limit into a recommendation with links to the runs.
 
-On a wide screen the films stand side by side, and the keys are `←` `→`, `↓` for the same, `Enter` for next, space for pause, `Esc` to leave.
+On a wide screen the films stand side by side, and the keys are `←` `→`, `↓` for the same, `Enter` for next and space for pause.
+
+**Loading.** The first pair plays while it loads. In a test at 9 Mbit/s it started after 2 to 3 seconds; loading both light clips whole first took almost 6. The following pairs are loaded whole while the visitor watches, and appear within half a second. Somebody who answers at once waits about 3 seconds for the second pair.
 
 ## 2. What we use to make it enjoyable, and what we refuse
 
@@ -74,7 +76,7 @@ Votes from "versions" rounds do not enter the profile, because both films belong
 
 ## 6. What is stored
 
-**On the device** (`rb_feed` in local storage): the visitor's own votes as model names and answers, the days played and the number of rounds. If storage is blocked or full, everything works for the visit and the page says that it will not be remembered. "Forget everything" deletes it together with the random voter ID, so that later votes cannot be connected to earlier ones.
+**On the device** (`rb_feed` in local storage): the visitor's own votes (scene, films, models, answer and time), the days played and the number of rounds. If storage is blocked or full, everything works for the visit and the page says that it will not be remembered. "Forget everything" deletes it together with the random voter ID, so that later votes cannot be connected to earlier ones.
 
 **On the server**, in today's `votes.jsonl`. All new fields are optional and older lines are read as before:
 
@@ -84,7 +86,9 @@ Votes from "versions" rounds do not enter the profile, because both films belong
 | `layout` | `stacked` or `side` |
 | `watch_ms` | How long both films had played when the answer was given |
 
-**A shared card** is a picture made in the browser, or a link that carries the names of the top models behind the `#`, which browsers do not send to servers. It holds no ID and no votes, and says that nobody has checked it.
+`light` comes from the playback change and says whether both films were light clips.
+
+**A shared card** is a picture made in the browser, or a link that carries the names of the top models behind the `#`, which browsers do not send to servers. It holds no ID and no votes. The page that opens such a link shows the names only if they are models of this site, and says that nobody has checked them.
 
 ## 7. Failures
 
