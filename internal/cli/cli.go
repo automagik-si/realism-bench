@@ -1299,9 +1299,12 @@ func printScoringComparison(store *runstore.Store, taskFilter string, asJSON boo
 		Passed      int `json:"attempts_passed"`
 		Attempts    int `json:"attempts"`
 		Unevaluated int `json:"unevaluated_attempts"`
+
+		Gates []int `json:"gate_versions"`
 	}
 	var before, after struct {
 		Rows      []row    `json:"rows"`
+		Gates     []int    `json:"gate_versions"`
 		Unmatched []string `json:"corrections_unmatched"`
 	}
 	if err := errors.Join(json.Unmarshal(v22, &before), json.Unmarshal(v23, &after)); err != nil {
@@ -1327,6 +1330,13 @@ func printScoringComparison(store *runstore.Store, taskFilter string, asJSON boo
 		attempts := fmt.Sprintf("%d of %d", r.Passed, r.Attempts)
 		if r.Unevaluated > 0 {
 			attempts += fmt.Sprintf(", %d not evaluated yet", r.Unevaluated)
+		}
+		if len(after.Gates) > 1 && r.Passed > 0 { // rows of different checks in one list
+			gates := r.Gates
+			if len(gates) == 0 {
+				gates = []int{runstore.FirstGate}
+			}
+			attempts += " with checks v" + strings.Trim(strings.ReplaceAll(fmt.Sprint(gates), " ", "+v"), "[]")
 		}
 		fmt.Fprintf(tw, "%d\t%d\t%d\t%d\t%+d\t%+d\t%+d\t%s\t%s\t%s\n",
 			o.Rank, r.Rank, o.Score, r.Score, r.Score-o.Score, r.Craft-o.Craft, r.Efficiency-o.Efficiency, r.Judging, attempts, r.SystemKey)
@@ -1368,7 +1378,7 @@ func printSceneCheckReport(ev runstore.EvalReport) {
 	if ev.Passed {
 		status = "PASS"
 	}
-	fmt.Printf("\n  Overall Gate:   %s  (task=%s, suite=v%s, three=%s)\n", status, ev.Task, ev.SuiteVersion, emptyDash(ev.ThreeVersion))
+	fmt.Printf("\n  Overall Gate:   %s  (task=%s, suite=v%s, checks=v%d, three=%s)\n", status, ev.Task, ev.SuiteVersion, ev.Gate(), emptyDash(ev.ThreeVersion))
 	fmt.Printf("  Zero-Asset:     %s  (opaque=%dB, arrays=%d elems, src=%dB)\n",
 		fmtBoolPtr(ev.ZeroAssetOK), ev.LiteralOpaqueBytes, ev.LiteralArrayElements, ev.FirstPartySourceBytes)
 	fmt.Printf("  Rail / Motion:  rail=%s  motion=%s  offrail=%s  billboard_flag=%v\n",

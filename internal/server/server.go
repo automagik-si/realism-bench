@@ -1245,6 +1245,7 @@ type SceneScore struct {
 	JudgePanel           string `json:"judge_panel,omitempty"`
 	JudgeStatus          string `json:"judge_status,omitempty"`
 	MixedModels          bool   `json:"mixed_models,omitempty"`
+	GateVersion          int    `json:"gate_version,omitempty"` // only if it is not the first
 	Runs                 int    `json:"runs"`
 	RunID                string `json:"run_id,omitempty"`
 	ScreenshotURL        string `json:"screenshot_url,omitempty"`
@@ -1343,6 +1344,7 @@ type sceneScoreV22 struct {
 	JudgePanel           string   `json:"judge_panel,omitempty"`
 	JudgeStatus          string   `json:"judge_status,omitempty"`
 	MixedModels          bool     `json:"mixed_models,omitempty"`
+	GateVersion          int      `json:"gate_version,omitempty"`
 	Runs                 int      `json:"runs"`
 	RunID                string   `json:"run_id,omitempty"`
 	ScreenshotURL        string   `json:"screenshot_url,omitempty"`
@@ -1476,6 +1478,7 @@ func (s SceneScore) MarshalJSON() ([]byte, error) {
 		JudgePanel:           s.JudgePanel,
 		JudgeStatus:          s.JudgeStatus,
 		MixedModels:          s.MixedModels,
+		GateVersion:          s.GateVersion,
 		Corrections:          s.Corrections,
 		Film:                 s.Film,
 		TileFilmURL:          s.TileFilmURL,
@@ -1504,6 +1507,7 @@ var (
 	failureOpPrefix       = regexp.MustCompile(`^(build|install|tests) failed(?: \((?:exit )?(-?\d+)\))?\s*(?::|$)`)
 	failureChromeLaunch   = regexp.MustCompile(`^chrome launch(?: failed)?\s*(?::|$)`)
 	failureVideoCapture   = regexp.MustCompile(`^video capture failed\s*(?::|$)`)
+	failureBundle         = regexp.MustCompile(`^the files in the bundle could not be checked\b`)
 	failureParseRail      = regexp.MustCompile(`^parse rail\.json\s*(?::|$)`)
 	failureBrowserEval    = regexp.MustCompile(`^browser eval error\s*(?::|$)`)
 	failureCameraProbe    = regexp.MustCompile(`^off-rail setCamera/getCamera probe failed\s*(?::|$)`)
@@ -1575,6 +1579,8 @@ func publicOperationFailure(reason string) (string, bool) {
 		return "chrome launch failed", true
 	case failureVideoCapture.MatchString(reason):
 		return "video capture failed", true
+	case failureBundle.MatchString(reason):
+		return "the files in the bundle could not be checked", true
 	case failureParseRail.MatchString(reason):
 		return "invalid rail.json", true
 	case failureBrowserEval.MatchString(reason):
@@ -1706,6 +1712,8 @@ type LeaderboardRow struct {
 	JudgePanel             string   `json:"judge_panel,omitempty"`
 	*AttemptTally                   // v2.3 only
 	MixedModels            bool     `json:"mixed_models,omitempty"`
+	GateVersions           []int    `json:"gate_versions,omitempty"` // of its passed scenes; none if all have the first
+	wrongGate              bool
 	Provisional            bool     `json:"provisional"`
 	Eligible               bool     `json:"eligible"`
 	ExclusionReasons       []string `json:"exclusion_reasons,omitempty"`
@@ -1939,6 +1947,7 @@ type leaderboardRowV22 struct {
 	JudgePanel             string               `json:"judge_panel,omitempty"`
 	*AttemptTally                               // v2.3 only
 	MixedModels            bool                 `json:"mixed_models,omitempty"`
+	GateVersions           []int                `json:"gate_versions,omitempty"`
 	Provisional            bool                 `json:"provisional"`
 	Eligible               bool                 `json:"eligible"`
 	ExclusionReasons       []string             `json:"exclusion_reasons"`
@@ -2211,6 +2220,7 @@ func (r LeaderboardRow) MarshalJSON() ([]byte, error) {
 		JudgePanel:             r.JudgePanel,
 		AttemptTally:           r.AttemptTally,
 		MixedModels:            r.MixedModels,
+		GateVersions:           r.GateVersions,
 		Provisional:            r.Provisional,
 		Eligible:               r.Eligible,
 		ExclusionReasons:       ex,
@@ -3705,6 +3715,11 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 					ss.JudgePanel, ss.JudgeStatus = res.Judging.panel, res.Judging.status
 					ss.MixedModels = res.Mixed
 					r.MixedModels = r.MixedModels || res.Mixed
+					ss.GateVersion = shownGate(res.GateVersion)
+					r.wrongGate = r.wrongGate || res.WrongGate
+					if res.GateVersion != 0 {
+						r.GateVersions = append(r.GateVersions, res.GateVersion)
+					}
 					judgingPartial = judgingPartial || res.Judging.status == "partial"
 					judgingError = judgingError || res.Judging.status == "error"
 					if pinVisible && sa.bestRun != nil {
@@ -4296,6 +4311,10 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 			if r.needsReview() {
 				reasons = append(reasons, "unclassified_failure")
 			}
+			if r.wrongGate {
+				reasons = append(reasons, "wrong_gate")
+			}
+			r.GateVersions = shownGates(r.GateVersions)
 			r.ExclusionReasons = reasons
 			if len(reasons) == 0 {
 				r.Eligible = true
@@ -4665,6 +4684,9 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 		if boardProvisionalReason != "" {
 			respBody["provisional_reason"] = boardProvisionalReason
 		}
+		if gates := gatesOfRows(finalRows); len(gates) > 0 {
+			respBody["gate_versions"] = gates
+		}
 		respBody["judge_models"] = boardJudgeModels
 		respBody["badge_scope"] = v22BadgeScopeAllConfigs
 		respBody["categories"] = categories
@@ -4866,6 +4888,9 @@ func (s *Server) handleRunDetail(w http.ResponseWriter, r *http.Request) {
 		}
 		if res.Mixed {
 			exclusionReasons = append(exclusionReasons, "mixed_models")
+		}
+		if res.WrongGate {
+			exclusionReasons = append(exclusionReasons, "wrong_gate")
 		}
 		eligible := len(exclusionReasons) == 0
 		provisional := !eligible || res.Cost.Basis == "provisional_proxy"
@@ -5898,6 +5923,11 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 	}
 	if ev.StarterUnmodified {
 		writeErr(w, http.StatusUnprocessableEntity, "submission rejected: unmodified starter scene (starter_unmodified=true) cannot be published")
+		return
+	}
+	if got, want := ev.Gate(), expectedGate(meta); got != want {
+		writeErr(w, http.StatusUnprocessableEntity, fmt.Sprintf(
+			"submission rejected: the start time of this run asks for version %d of the checks, but its report is from version %d. Update realism-bench to the release of this server, evaluate the run again and publish it then", want, got))
 		return
 	}
 

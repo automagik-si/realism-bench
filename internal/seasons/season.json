@@ -1,6 +1,7 @@
 {
   "id": "season-1",
   "opens_at": null,
+  "gate": 2,
   "panel": {
     "id": "panel-2",
     "seats": [

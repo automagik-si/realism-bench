@@ -77,6 +77,7 @@ const REASONS: Record<string, string> = {
   mixed_row_judges: "its scenes were scored by different judges",
   mixed_models: "the log does not show that this model did all of the work",
   pending_eval: "some scenes have not been checked yet",
+  wrong_gate: "some scenes passed another version of the checks than their start time asks for",
   unclassified_failure: "nobody has decided yet why one of its attempts failed",
   missing_started_at: "the start time is missing for some scenes",
   unverified_cost_provenance: "the source of the cost is not documented",
@@ -123,9 +124,21 @@ export function countText(n: number, one: string, many = `${one}s`): string {
   return `${n} ${n === 1 ? one : many}`;
 }
 
-/** What a reader must know before comparing this row with another one. */
-export function rowTags(row: LeaderboardRow): string[] {
+/** The versions of the checks behind the scenes that a row passed. */
+function gatesOf(row: LeaderboardRow): number[] {
+  return row.gate_versions?.length ? row.gate_versions : !row.is_reality && row.scenes_passed ? [1] : [];
+}
+
+/** The latest version of the checks behind any row of a list. */
+export function newestGate(rows: LeaderboardRow[]): number {
+  return Math.max(1, ...rows.flatMap(gatesOf));
+}
+
+/** What a reader must know before comparing this row with another one. newest is the newestGate of the list. */
+export function rowTags(row: LeaderboardRow, newest = 1): string[] {
   const tags: string[] = [];
+  const older = gatesOf(row).filter((g) => g < newest).length;
+  if (older > 0) tags.push(older < gatesOf(row).length ? "Some scenes passed only the older checks" : "Passed only the older checks");
   if (row.mixed_models || row.exclusion_reasons?.includes("mixed_models")) tags.push("No rank: the log does not show that this model did all of the work");
   if (!row.is_reality && row.scenes_total > 0 && (row.scenes_passed ?? row.scenes_total) < row.scenes_total) {
     tags.push(`${row.scenes_passed ?? 0} of ${row.scenes_total} scenes passed`);
@@ -146,12 +159,13 @@ export function attemptLinkText(s: SceneScore): string {
   return s.completed && s.evaluated ? "See the failed attempt" : "See the attempt";
 }
 
-/** What stands under the name of a scene in the table of a row. */
-export function sceneNotes(s: SceneScore): string[] {
+/** What stands under the name of a scene in the table of a row. newest is the newestGate of the list. */
+export function sceneNotes(s: SceneScore, newest = 1): string[] {
   const notes: string[] = [];
   if (!s.completed) notes.push("Not finished");
   else if (!s.evaluated) notes.push("Not checked yet");
   else if (!s.passed) notes.push(`Failed${s.failure_reason ? `: ${s.failure_reason}` : ""}`);
+  if (s.passed && (s.gate_version ?? 1) < newest) notes.push("Passed only the older checks");
   if (s.mixed_models) notes.push("The log does not show that this model did all of the work");
   if (s.passed && judgingProblem(s.judge_status)) notes.push(judgingProblem(s.judge_status));
   for (const c of s.corrections ?? []) notes.push(`Corrected: ${correctedText(c)} (${c.reason.replace(/\.$/, "")})`);
@@ -225,6 +239,9 @@ function failureNote({ category, reason }: Failure, counts?: boolean | null): st
 export function runNotes({ meta, score }: RunBundle, failure: Failure | null, served: Served, counts?: boolean | null): string[] {
   const notes = failure ? [failureNote(failure, counts)] : [];
   if (score?.mixed_models) notes.push(`${mixedNote(served, meta)} The score stays, but the model gets no rank and no award.`);
+  if (score?.exclusion_reasons?.includes("wrong_gate")) {
+    notes.push("No rank: the start time of this run asks for other checks than those that it passed.");
+  }
   if (score?.energy_status === "not_measured") {
     notes.push("Energy counts as not measured, because the stored reading cannot be trusted.");
   }
@@ -319,6 +336,7 @@ const PROVISIONAL: [string[], string][] = [
   [["mixed_models"], "For some models, the log does not show that they did all of the work."],
   [["not_all_scenes"], "A rank needs all five scenes, and this list does not have them all."],
   [["pending_eval"], "Some scenes have not been checked yet."],
+  [["wrong_gate"], "Some scenes passed another version of the checks than their start time asks for."],
   [["incomplete_passes"], "Some models did not pass every scene."],
   [["incomplete_judging"], "Some scenes have no valid result from the judges yet."],
   [["incomplete_wall"], "The build time of some scenes is missing."],

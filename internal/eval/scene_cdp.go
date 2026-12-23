@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -22,6 +23,7 @@ import (
 	"github.com/automagik-si/realism-bench/v2/internal/app"
 	"github.com/automagik-si/realism-bench/v2/internal/runstore"
 	"github.com/automagik-si/realism-bench/v2/internal/scenefile"
+	"github.com/automagik-si/realism-bench/v2/internal/seasons"
 	"github.com/automagik-si/realism-bench/v2/internal/tasks"
 )
 
@@ -161,6 +163,9 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 	if opts.Policy != nil {
 		pol = *opts.Policy
 	}
+	if pol.Gate == 0 {
+		pol.Gate = seasons.Current.GateOf(task.SuiteVersion, bundle.Meta.StartedAt)
+	}
 	if opts.FastEncode {
 		pol.FFmpegPreset = "veryfast"
 	}
@@ -168,6 +173,7 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 	workDir := filepath.Join(bundle.Dir, "workspace")
 	rep := runstore.EvalReport{
 		RunID:           bundle.Meta.ID,
+		GateVersion:     pol.Gate,
 		Task:            bundle.Meta.Task,
 		SuiteVersion:    task.SuiteVersion,
 		ProtocolVersion: task.ProtocolVersion,
@@ -229,19 +235,28 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 	}
 
 	// 2. Build
-	if strings.TrimSpace(cfg.Build) != "" {
-		t0 := time.Now()
-		code, out := runShell(ctx, workDir, cfg.Build, 3*time.Minute, nil)
-		rep.BuildExit = code
-		rep.BuildSeconds = round2(time.Since(t0).Seconds())
-		if code != 0 {
-			rep.FailureReason = fmt.Sprintf("build failed (exit %d): %s", code, tailLine(out))
-			return rep, res.save(store, rep)
-		}
+	t0 := time.Now()
+	built, err := buildScene(ctx, workDir, cfg, pol)
+	if err != nil {
+		return runstore.EvalReport{}, notEvaluated(bundle, err)
+	}
+	rep.BuildExit = built.code
+	rep.BuildSeconds = round2(time.Since(t0).Seconds())
+	if built.code != 0 {
+		rep.FailureReason = fmt.Sprintf("build failed (exit %d): %s", built.code, tailLine(built.out))
+		return rep, res.save(store, rep)
+	}
+	const again = "evaluate the run again with `realism-bench eval`"
+	if built.unchecked != "" {
+		rep.FailureReason = uncheckedBundle(built.unchecked, again)
+		return rep, res.save(store, rep)
 	}
 
 	// 3. Static Zero-Asset & Provenance Audit (runs after build so dist/ is scanned too)
 	audit := AuditScene(workDir, pol)
+	if pol.Gate >= runstore.SeasonGate {
+		auditBuild(workDir, pol, built.record, &audit)
+	}
 	rep.ZeroAssetOK = boolPtr(audit.ZeroAssetOK)
 	rep.ZeroAssetViolations = audit.ZeroAssetViolations
 	rep.DepViolations = audit.DepViolations
@@ -251,6 +266,7 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 	rep.FirstPartySourceBytes = audit.FirstPartySourceBytes
 	rep.ThreeVersion = audit.ThreeVersion
 	rep.BuildSHA256 = audit.BuildSHA256
+	rep.Warnings = append(rep.Warnings, audit.Warnings...)
 
 	// 4. Optional unit tests
 	if strings.TrimSpace(cfg.Test) != "" {
@@ -334,7 +350,6 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 	}
 
 	// Collect all CDP & runtime hook telemetry from session 1
-	const again = "evaluate the run again with `realism-bench eval`"
 	var failed error // the first step that failed for another reason than a lost Chrome
 	if filmErr != nil && !chromeIsGone(filmErr) {
 		failed = fmt.Errorf("video capture failed: %w", filmErr)
@@ -440,6 +455,8 @@ type probeSummary struct {
 	CounterfactualErr string
 	// Why Probe F, G or H could not be measured. They may hold the text of a page error.
 	ReloadErr, SeedErr, ParityErr string
+	// Why the one-frame step of Probe B and the picture after more drawn frames failed, in the season gate.
+	MotionErr, HistoryErr string
 }
 
 // offRailFrameChanged reports whether b differs visibly from a: its max tile MAE reaches
@@ -639,14 +656,17 @@ func runSceneProbes(
 	}
 	tStep := math.Min(rail.DurationS, tMid+1.0/fps)
 	if tStep > tMid {
-		if _, err := sceneSeek(cdp, tStep, nil, pol.SeekRandomTimeout); err == nil {
-			if pngNext, err := capturePNG(cdp); err == nil {
-				if imgNext, err := decodePNGImage(pngNext); err == nil {
-					if CompareTiles(imgsA[midIdx], imgNext, pol.TileSizePx).MaxTileMAE < pol.MinMotionMaxTileMAE {
-						rep.MotionOK = boolPtr(false)
-					}
-				}
+		imgNext, err := pictureAt(cdp, tStep, pol)
+		if err == nil {
+			if CompareTiles(imgsA[midIdx], imgNext, pol.TileSizePx).MaxTileMAE < pol.MinMotionMaxTileMAE {
+				rep.MotionOK = boolPtr(false)
 			}
+		} else if pol.Gate >= runstore.SeasonGate {
+			if ends(err) {
+				return summary, fmt.Errorf("motion could not be measured one frame after t=%.2f: %w", tMid, err)
+			}
+			rep.MotionOK = boolPtr(false)
+			summary.MotionErr = fmt.Sprintf("one frame after t=%.2f: %s", tMid, firstLine(err))
 		}
 	}
 	if cdp.outOfRedraws {
@@ -752,6 +772,23 @@ func runSceneProbes(
 		rep.CounterfactualOK = boolPtr(err == nil)
 	}
 
+	// The same time must show the same picture, however many frames were drawn before. Since the season gate.
+	if pol.Gate >= runstore.SeasonGate {
+		times := slices.Clone(checkpoints)
+		if cf := task.Scene.Counterfactual; cf != nil {
+			times = append(times, math.Max(0, cf.FlipTimeS-0.25))
+		}
+		worst, err := probeFrameHistory(cdp, times, rail, pol)
+		worstTileErr = math.Max(worstTileErr, worst)
+		rep.MaxTileError = round3(worstTileErr)
+		if ends(err) {
+			return summary, fmt.Errorf("the picture after one more drawn frame could not be measured: %w", err)
+		} else if err != nil {
+			rep.DeterminismOK = boolPtr(false)
+			summary.HistoryErr = firstLine(err)
+		}
+	}
+
 	// Probe F: Reload stability (same evalSeed after fresh page reload)
 	reloadOK := false
 	if img, err := pictureAfterLoad(cdp, seedURL, tMid, pol); ends(err) {
@@ -831,6 +868,59 @@ func pictureAt(cdp *cdpClient, t float64, pol Policy) (image.Image, error) {
 	return img, nil
 }
 
+// probeFrameHistory checks that a picture depends on its time and not on the frames that were drawn before
+// it. A scene that mixes in its previous picture, for example, keeps something of them. For each time it draws
+// another moment twice and then the time itself; and then it does so in four other ways. It returns the largest
+// difference of a tile.
+//
+// Every call waits for the one before it, as in the other checks: a scene may refuse a second call while it is
+// busy. Then it waits for the next frame, for a scene that only draws there.
+func probeFrameHistory(cdp *cdpClient, times []float64, rail Rail, pol Policy) (worst float64, err error) {
+	for _, t := range times {
+		exp := SampleRail(rail, t)
+		beside := ComputeOffRailPoses(exp.Pos, exp.Target, exp.VFovDeg)[0]
+		seek := func(t float64) string { return fmt.Sprintf("a.setMode('rail'); await a.seek(%f); await frame();\n", t) }
+		other, same := seek(math.Mod(t+rail.DurationS/3, rail.DurationS)), seek(t)
+		camera := fmt.Sprintf("await a.setCamera([%f,%f,%f], [%f,%f,%f], %f); await frame();\n",
+			beside.Pos[0], beside.Pos[1], beside.Pos[2], beside.Target[0], beside.Target[1], beside.Target[2], beside.VFovDeg)
+		shot := func(before string) (image.Image, error) {
+			expr := `(async () => {
+				const a = window.realismBench || window.lmark, frame = () => new Promise((r) => requestAnimationFrame(() => r()));
+				` + before + same + `return true;
+			})()`
+			limit := 5 * pol.SeekRandomTimeout // for up to four calls that draw
+			if _, err := cdp.changeScene(limit, func(limit time.Duration) error { return cdp.evalJSONTimeout(expr, nil, limit) }); err != nil {
+				return nil, fmt.Errorf("seek(%.2f) after other frames: %w", t, err)
+			}
+			img, err := captureImage(cdp)
+			if err != nil {
+				return nil, fmt.Errorf("capture after seek(%.2f): %w", t, err)
+			}
+			return img, nil
+		}
+		first, err := shot(other + other)
+		if err != nil {
+			return worst, err
+		}
+		for _, again := range []struct{ before, what string }{
+			{other + other, "drawn again in the same way"},
+			{other + other + other, "after one more drawn frame"},
+			{other + other + same, "drawn twice in a row"},
+			{other + other + camera, "after a frame from beside the path"},
+		} {
+			img, err := shot(again.before)
+			if err != nil {
+				return worst, err
+			}
+			d := CompareTiles(first, img, pol.TileSizePx).MaxTileMAE
+			if worst = math.Max(worst, d); d > pol.DeterminismMaxTileMAE {
+				return worst, fmt.Errorf("t=%.2f shows another picture %s: max tile MAE %.2f, want at most %.2f", t, again.what, d, pol.DeterminismMaxTileMAE)
+			}
+		}
+	}
+	return worst, nil
+}
+
 func captureImage(cdp *cdpClient) (image.Image, error) {
 	raw, err := capturePNG(cdp)
 	if err != nil {
@@ -860,6 +950,9 @@ func playAndPause(cdp *cdpClient, pageURL string, tMid float64, pol Policy) (liv
 	cdp.redraw = nil
 	lostBefore := cdp.lostFrames.Load()
 	live.playErr = cdp.evalJSONTimeout(fmt.Sprintf(`(() => { const a = window.realismBench || window.lmark; a.setMode('rail'); a.play(%f); return true; })()`, tStart), nil, 3*time.Second)
+	if live.playErr != nil && pol.Gate >= runstore.SeasonGate {
+		return live, fmt.Errorf("play(): %w", live.playErr)
+	}
 	time.Sleep(1100 * time.Millisecond)
 	if err := cdp.evalJSONTimeout(`(async () => {
 		const a = window.realismBench || window.lmark;
@@ -1514,6 +1607,9 @@ func sceneFault(rep *runstore.EvalReport, task tasks.Task, p probeSummary) strin
 	case rep.RailOK != nil && !*rep.RailOK:
 		return "camera pose did not follow rail.json"
 	case rep.DeterminismOK != nil && !*rep.DeterminismOK:
+		if p.HistoryErr != "" {
+			return "determinism failed: " + p.HistoryErr
+		}
 		return fmt.Sprintf("determinism failed (max tile MAE %.2f)", rep.MaxTileError)
 	case rep.ReloadOK != nil && !*rep.ReloadOK:
 		if p.ReloadErr != "" {
@@ -1537,6 +1633,9 @@ func sceneFault(rep *runstore.EvalReport, task tasks.Task, p probeSummary) strin
 		}
 		return reason
 	case rep.MotionOK != nil && !*rep.MotionOK:
+		if p.MotionErr != "" {
+			return "motion could not be measured: " + p.MotionErr
+		}
 		return "scene appears static across timestamps"
 	case rep.OffRailOK != nil && !*rep.OffRailOK:
 		if p.OffRailErr != "" {
@@ -1776,8 +1875,12 @@ func Check(ctx context.Context, workDir string, opts CheckOptions) (runstore.Eva
 		}
 	}
 
+	if pol.Gate == 0 { // the strictest checks for a run that starts now, because the suite is not known here
+		pol.Gate = seasons.Current.GateOf(tasks.SuiteVersionV2, time.Now())
+	}
 	rep := runstore.EvalReport{
 		RunID:           "local-check",
+		GateVersion:     pol.Gate,
 		Task:            task.ID,
 		SuiteVersion:    task.SuiteVersion,
 		ProtocolVersion: task.ProtocolVersion,
@@ -1806,6 +1909,7 @@ func Check(ctx context.Context, workDir string, opts CheckOptions) (runstore.Eva
 			return rep, nil
 		}
 	}
+	var built sceneBuild
 	if !opts.NoBuild {
 		if strings.TrimSpace(cfg.Install) != "" {
 			if _, err := os.Stat(filepath.Join(workDir, "node_modules")); err != nil {
@@ -1817,19 +1921,31 @@ func Check(ctx context.Context, workDir string, opts CheckOptions) (runstore.Eva
 				}
 			}
 		}
-		if strings.TrimSpace(cfg.Build) != "" {
-			t0 := time.Now()
-			code, out := runShell(ctx, workDir, cfg.Build, 3*time.Minute, nil)
-			rep.BuildExit = code
-			rep.BuildSeconds = round2(time.Since(t0).Seconds())
-			if code != 0 {
-				rep.FailureReason = fmt.Sprintf("build failed (%d): %s", code, tailLine(out))
-				return rep, nil
-			}
+		t0 := time.Now()
+		var err error
+		if built, err = buildScene(ctx, workDir, cfg, pol); err != nil {
+			return runstore.EvalReport{}, notChecked(err)
+		}
+		rep.BuildExit = built.code
+		rep.BuildSeconds = round2(time.Since(t0).Seconds())
+		if built.code != 0 {
+			rep.FailureReason = fmt.Sprintf("build failed (%d): %s", built.code, tailLine(built.out))
+			return rep, nil
+		}
+		if built.unchecked != "" {
+			rep.FailureReason = uncheckedBundle(built.unchecked, "run the check again")
+			return rep, nil
 		}
 	}
 
 	audit := AuditScene(workDir, pol)
+	switch {
+	case pol.Gate < runstore.SeasonGate:
+	case opts.NoBuild:
+		audit.Warnings = append(audit.Warnings, "without a build, nothing says which packages are in dist/. Check once more with a build")
+	default:
+		auditBuild(workDir, pol, built.record, &audit)
+	}
 	rep.ZeroAssetOK = boolPtr(audit.ZeroAssetOK)
 	rep.ZeroAssetViolations = audit.ZeroAssetViolations
 	rep.DepViolations = audit.DepViolations
@@ -1839,6 +1955,7 @@ func Check(ctx context.Context, workDir string, opts CheckOptions) (runstore.Eva
 	rep.FirstPartySourceBytes = audit.FirstPartySourceBytes
 	rep.ThreeVersion = audit.ThreeVersion
 	rep.BuildSHA256 = audit.BuildSHA256
+	rep.Warnings = append(rep.Warnings, audit.Warnings...)
 
 	srvCmd, baseURL, httpStatus, srvErr := startSubmissionServer(ctx, workDir, cfg)
 	rep.HTTPStatus = httpStatus

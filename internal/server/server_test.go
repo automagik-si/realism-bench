@@ -1855,6 +1855,12 @@ func TestSummarizePublicFailureNeverLeaksPathsOrCommands(t *testing.T) {
 			forbidden: []string{"ffmpeg", "cap.mp4"},
 		},
 		{
+			name:      "bundle that could not be checked",
+			ev:        runstore.EvalReport{FailureReason: `the files in the bundle could not be checked: open /home/u/record.json: no such file (last line of the build: "x").`},
+			want:      "the files in the bundle could not be checked",
+			forbidden: []string{"record.json", "/home/u", "policy"},
+		},
+		{
 			name:      "build failure with command and profile args",
 			ev:        runstore.EvalReport{BuildExit: 2, FailureReason: "build failed (exit 2): npx vite build --profile secret-prof --outDir /home/u/x"},
 			want:      "build failed (exit 2)",

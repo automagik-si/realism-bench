@@ -369,6 +369,7 @@ export interface SceneScore {
   evaluated?: boolean;
   score: number;
   score_human: number;
+  gate_version?: number; // absent if it passed only the first version of the checks
   score_craft?: number;
   score_craft_cold?: number;
   score_turing?: number;
@@ -469,6 +470,7 @@ export interface OutlierCategory {
 }
 
 export interface LeaderboardRow {
+  gate_versions?: number[]; // versions of the checks behind its scenes; absent if all passed the first one
   rank: number;
   rank_best: number;
   rank_worst: number;

@@ -570,6 +570,8 @@ type v22SceneResult struct {
 	Evaluated                bool
 	Passed                   bool
 	MissingStartedAt         bool
+	GateVersion              int  // the version of the checks it passed, 0 if it did not
+	WrongGate                bool // not the version that its start time asks for
 	Gate                     int
 	Perf                     int
 	Craft                    int
@@ -606,7 +608,8 @@ type v22SceneResult struct {
 	DistinctVot              int
 }
 
-// The scoring version decides where the judge's verdict comes from, and only v2.3 labels mixed runs.
+// The scoring version decides where the judge's verdict comes from, and only v2.3 labels mixed runs and
+// knows the versions of the checks: the answers of v2.2 stay as they were published.
 func scoreScene(version string, b *runstore.RunBundle, votes *v22RunVotes) v22SceneResult {
 	var res v22SceneResult
 	if b == nil {
@@ -615,6 +618,10 @@ func scoreScene(version string, b *runstore.RunBundle, votes *v22RunVotes) v22Sc
 	res.Completed = true
 	if version == scoringVersionV23 {
 		res.Mixed = mixedModels(b.Meta)
+		if hasPassed(*b) {
+			res.GateVersion = b.Eval.Gate()
+			res.WrongGate = res.GateVersion != expectedGate(b.Meta)
+		}
 	}
 	res.MissingStartedAt = b.Meta.StartedAt.IsZero()
 	if isFinitePos(b.Meta.WallSeconds) {
@@ -1347,7 +1354,7 @@ func computeV22OutlierCategoriesAndBadges(
 			continue
 		}
 		rows[i].BadgeScope = v22BadgeScopeAllConfigs
-		if !rows[i].MixedModels && !rows[i].needsReview() { // both never in v2.2
+		if !rows[i].MixedModels && !rows[i].needsReview() && !rows[i].wrongGate { // the first two never in v2.2
 			v2Idx = append(v2Idx, i)
 		}
 	}

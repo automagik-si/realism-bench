@@ -1,6 +1,6 @@
 # RFC v2.3: Better Evidence for Suite 2.0 Scoring
 
-- **Status:** v2.3 is the default. v2.2 stays available with `?scoring=v2.2`. Still to be set, as data: the opening time of Season 1 (section 3.4).
+- **Status:** v2.3 is the default. v2.2 stays available with `?scoring=v2.2`. Still to be set, as data: the opening time of Season 1 (section 3.4). It also switches on the four stricter checks of section 6.3.
 - **Scope:** Suite 2.0 only. Suite 1.0 and v2.2 results do not change.
 - **Base:** [`rfc-v2.2-outcome-first-scoring.md`](rfc-v2.2-outcome-first-scoring.md). Everything not mentioned here works as in v2.2.
 
@@ -101,10 +101,11 @@ All rows judged by the same panel are comparable, so different judges on differe
 Frontier models change quickly, and a score should not move because a judge was replaced. So the panel is locked for a season. The season is one data record:
 
 ```json
-{"id": "season-1", "opens_at": null, "panel": {"id": "panel-2", "seats": []}}
+{"id": "season-1", "opens_at": null, "gate": 2, "panel": {"id": "panel-2", "seats": []}}
 ```
 
-- `opens_at` is the opening time. It is unset for now; the owner sets it. It matters only for failed runs (section 6).
+- `opens_at` is the opening time. It is unset for now; the owner sets it. It matters for failed runs (section 6) and for the version of the checks (section 6.3).
+- `gate` is the version of the checks that runs of the season must pass. The record is `internal/seasons/season.json`, and the evaluator and the server read the same one.
 - Changing a seat or a correction means a new panel `id`, and every run is rescored by the new panel. `panel-1` had the same seats with corrections of 0 and was never the default; `panel-2` has the measured ones. The old season's board stays archived and is not compared with the new one.
 - A new judge must first pass an **entry test**: it scores the reference runs, and its order, slope and spread are compared with the seated judges before it gets a seat and a correction.
 
@@ -225,8 +226,8 @@ A scene cannot reach "not evaluated" by hanging or by loading the processor or t
 
 | One of the attempts | Result |
 |---|---|
-| gave a frame rate, or failed through a fault of the submission | the verdict is saved |
 | lost Chrome after the submission began to load | the verdict is saved, and the run fails |
+| gave a frame rate, or failed through a fault of the submission | the verdict is saved |
 | ended in a timeout | the machine is measured, as above |
 | lost Chrome before the submission began to load, and so did the other one | not evaluated |
 
@@ -250,6 +251,81 @@ The move takes whole entries of the folder and follows no symlink. First the old
 **What the evaluator reads from a scene has limits:** 64 MB for a file, and 256 MB and 20,000 files for the whole scene, without `node_modules`. No scene so far had more than 5 MB of scripts or 170 files. A device, a pipe or a socket is never read. All of these are violations with their own text, and they do not hold up the evaluator. Links to normal files work as before. Of the output of the build, the tests and the server, only the end is kept.
 
 **Open point:** the build and the server of a scene can still use any amount of memory themselves. Only a limit on these processes would stop that, for example a systemd scope on Linux. That is not decided yet.
+
+### 6.3 Checks of Season 1
+
+Four checks are stricter for Season 1. They make up **gate 2**. Gate 1 is every check from before. A new or stricter check always needs a new gate.
+
+| | What gate 2 adds | Why |
+| --- | --- | --- |
+| a | **The same moment gives the same picture after one more drawn frame.** For every checkpoint, and for the moment before the flip of the neon sign, the evaluator draws other moments first, then the moment itself. It repeats this in the same way, with one more frame before it, with the moment drawn twice, and with a free camera view before it. Every call waits for the one before it and for a frame. Limit: the one of the determinism check, a largest tile difference of 1.0 | Gate 1 does not look for it, so a scene whose picture alternates or lags by one frame can pass by luck |
+| b | **An error or timeout of `play()` fails the live playback check** | Gate 1 only warns, and may compare a scene that never played |
+| c | **An error or timeout of the seek one frame further fails the motion check** | Gate 1 skips this comparison without a word |
+| d | **Every file in the bundle belongs to the scene or to an allowed part of `three`,** whatever way it got in: by name, path, link, alias, pattern, style, worker or asset. `three` must be in `dependencies` | Gate 1 reads only the names in import statements. A path to a package that nobody declared passes |
+
+**How (d) works.** The evaluator does not guess what Vite will do. It asks Vite.
+
+- **A script of the evaluator runs the build,** in place of the `vite build` command and in the same way: the same Vite of the scene, the same settings, no other rights. It is outside the folder of the scene and adds one plugin. That plugin writes down every module that Vite loaded, who imported it, and every style and asset that Vite read. Only the lookups of Vite itself are left out, such as the one for the settings of a package. It is the reading function that decides this, never the name of a file. A module that Vite drops from the bundle in the end counts too.
+- **This is the build that is judged and filmed,** so there is no second one, and the record always fits it. Before it, the evaluator deletes `dist/`.
+- **The evaluator then looks at the real place of each file,** after all links. It must be in the folder of the scene and not in `node_modules`, or in the installed `three`. From `three`, a scene may use the library itself and the allowed addons, by any path. One allowed addon needs a helper that is not allowed itself (`MaskPass.js`, for `EffectComposer.js`), and only that addon may load it. No other importer excuses a file.
+- **The installed `three` must be the published one.** The evaluator compares its content with a fixed hash, because the lock file can name any archive for it, and a scene can bring its own `node_modules`. All 26 stored installs have this hash.
+- **The public folder must hold plain files and folders.** Vite copies what a link in it leads to into `dist/`, and nothing in `dist/` tells where a copy is from. So a link there fails, and the report says to put the file itself there. The folder must be in the scene, and not in a package. No stored scene has one.
+- **Files that Vite does not reach** are not part of this check. For them, only gate 1 counts, which reads the names in all scripts of the folder.
+- **Another build command than the one of the starter scene** runs first, and then the script builds again. Both have one time limit together. If the two results differ, the scene fails, because the record says nothing about the first one. The report says so.
+- **If the evaluator cannot even start the build,** for example because it cannot write its script, there is no verdict, and nothing is saved. No code of the scene has run at that point, so the scene cannot be the reason.
+- **If the build ran but its record is missing or broken,** the reason can be the machine or the code of the scene, and the evaluator cannot tell which. The run is saved and does not pass. Its reason is "the files in the bundle could not be checked", not a broken rule, and the class of the failure stays open until a person decides. There is no automatic second try, because a scene must not be able to cause one. The operator can evaluate the run again if the machine was the reason. The website shows the reason without the details.
+- `check --no-build` cannot do this check and prints a warning.
+
+**What (d) cannot see.** The Vite settings of a scene are code and run in the same process as the plugin, as in every Vite build. Settings that are written to forge the record, or to paste text of a package into the output, are not found. The report warns when the settings bring plugins of their own. No stored scene does. Nor does (d) check Vite and the other installed packages, if a scene comes with its own `node_modules`, or a server that shows another folder than `dist/`. All stored scenes have the unchanged server of the starter scene. Code that was copied from a package into the folder of the scene counts as code of the scene.
+
+**It was tested with Vite itself.** The tests build 137 small scenes with Vite 8.4.1. A forbidden package marks its code, so the output says whether the check must find it.
+
+**All 304 stored scenes were built both ways.** 298 of them can be built, and the script and the command gave the same `dist/` for each one, byte for byte. The other 6 had failed before: 5 do not build either way, and 1 has no `realism.json`. The script takes 0.52 seconds and the command 0.63 (median). Judging the record takes 0.05 seconds, most of it for the hash of `three`.
+
+**Measured effect.** Stored runs that had passed were built and checked again with gate 2, without film and frame rate. This is not a new evaluation: the published verdicts and scores stay.
+
+| Check | Measured on | Runs that fail it |
+| --- | --- | --- |
+| a | 162 runs, every combination of scene, model and program at least once | 2, both of `r-rain-window` |
+| b | the same | 0 |
+| c | the same | 0 |
+| d | all 231 runs | 1, a run of `r-wet-lot` that imports a file of `postprocessing` by its path |
+
+**Both failures of (a) are real.** Drawing the same moment again and again shows it:
+
+- One scene alternates between two pictures that differ by 74, where 1.0 is the limit. It draws the background of its glass before it moves the rain, and reads the depth of the frame before in every second frame.
+- The other one shows a wrong picture right after a free camera view, 134 away from every later picture of the same moment. Its lens blur uses the depth of the frame before. Here the extra frames of (a) make an older check fail, the one before the flip of the sign.
+
+**Three other runs fail, but not because of gate 2.** One is the unchanged starter scene. In the other two, an older check depends on the random seed of the evaluation: a free camera view of one `r-wet-lot` is sometimes too dark (it passed four of five times), and one `r-rain-window` sometimes changes too little under another seed (it passed two of five times). The other 156 pass.
+
+**A frame that Chrome loses can fail an honest scene, in both gates.** The check of the live playback compares one picture of it with a `seek()` to the same moment. Sometimes Chrome reports that it could not copy a new picture, and the screenshot shows an older one. In 480 playbacks of one test scene on a busy machine this happened 27 times, and 3 of them failed. The picture was then the one from 0.03 to 0.08 seconds before. The 453 playbacks without a lost frame all passed. The report names a lost frame, but the check has no second try, because a scene must not be able to cause one. This was so before gate 2, and nothing is loosened here.
+
+**From when.** The switch is `opens_at` of the season record, and there is no second one:
+
+- A run of Suite 2.0 that starts at or after `opens_at` is judged by `gate` of the season. Every other run is judged by gate 1, also when somebody evaluates it again later.
+- `opens_at` is `null`, so today nothing changes for anybody.
+- The program does not start with a record whose `gate` is missing, is 1, or is newer than the program knows, or whose `opens_at` is the zero time.
+- `eval.json` stores the gate as `gate_version`. Reports without it are from gate 1.
+
+**The server never judges a run again.** It compares the gate of the report with the start time of the run. If they do not fit, it refuses the submission and says what to do. That also catches an old program in Season 1. If such a run is in the store anyway, its row has no rank (`wrong_gate`). A failure record has no gate: whatever fails gate 1 also fails gate 2.
+
+**Two gates in one list.** Once the season is open, a list can hold rows of both gates. Then the answer has `gate_versions`, for the list, each row and each scene with a later gate than 1. The website marks each row with older scenes "Passed only the older checks", and `list --compare` prints the version. An answer with only gate 1 has none of these fields and stays as it was.
+
+**What the authors of scenes can know.** The task prompts of Suite 2.0 are frozen and do not change.
+
+- (b) is in every prompt: keep `play` and `seek` working. (c) follows from it.
+- (a) is there only in general: "Pure deterministic function" of the seed and the time, and an identical path for `play()` and `seek()`. **No prompt says that a picture must not depend on the frames before it.**
+- (d) is there only in part: only `three` in `dependencies`, and a list of allowed addons. **No prompt says that this also counts for packages that are imported by a path.**
+- Every prompt tells the model to run `realism-bench check` until it passes. From the opening on, `check` applies gate 2 and names the broken rule. That is how a model learns of (a) and (d) before it is judged. `check` does not know the suite of a workspace, so it applies gate 2 to scenes of Suite 1.0 too, whose runs do not need it.
+- The page "How it works" lists the four rules.
+
+**What this cannot do.** The start time is the claim of the submitter, as for failures. A false one gets the older checks, and the mark that goes with them. A `play()` that returns a promise is not awaited, because it may end only with the film; so (b) does not see one that hangs.
+
+**To be decided by the owner**
+
+1. The opening time. Before that, participants should update the program, because the server refuses reports of an old one for runs of the season.
+2. Whether rows of the two gates share one ranking with the mark, as here, or whether Season 1 gets a ranking of its own.
+3. Whether a later suite should name (a) and (d) in its prompts.
 
 ## 7. What really ran
 

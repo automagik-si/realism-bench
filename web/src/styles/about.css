@@ -53,3 +53,5 @@
   .earning td[data-label] { grid-column: 1 / -1; padding-top: 5px; }
   .earning td[data-label]::before { content: attr(data-label) ": "; color: var(--muted); }
 }
+.about .facts dd ul { list-style: disc; margin: 0.35em 0 0; padding-left: 1.1em; }
+.about .facts dd li + li { margin-top: 0.35em; }

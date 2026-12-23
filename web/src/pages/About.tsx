@@ -19,6 +19,21 @@ export function About() {
   return <AboutView data={data} wrong={useWrongChipRuns(data)} />;
 }
 
+/** The gate of Season 1, for the authors of scenes. The scoring document has the same rules in full. */
+function NewChecks() {
+  return (
+    <>
+      A run that starts when Season 1 opens or later must also pass these checks. Earlier runs keep their result.
+      <ul>
+        <li>A moment gives the same picture, however many frames were drawn before it. An effect that mixes in the previous picture, such as a trail, fails.</li>
+        <li><code>play()</code> works without an error.</li>
+        <li><code>seek()</code> to the next frame of the film works without an error.</li>
+        <li>The built scene has no code of other packages than <code>three</code>, however it is imported, and <code>package.json</code> lists <code>three</code>.</li>
+      </ul>
+    </>
+  );
+}
+
 /** Without data, for example while it loads, the page says only what is true for every version. */
 export function AboutView({ data, wrong }: { data: LeaderboardResponse | null; wrong: ReadonlySet<string> }) {
   const [flat, setFlat] = useState(false); // no pictures from other angles
@@ -183,6 +198,7 @@ export function AboutView({ data, wrong }: { data: LeaderboardResponse | null; w
               ["Same picture every time", `The same moments are drawn in different orders and after a reload, then compared in squares of ${RULES.tilePx} by ${RULES.tilePx} pixels`],
               ["Random seed", "The check uses a seed that the model does not know. The picture must change with it"],
               ["Cause and effect", "In the four scenes with a neon sign, the check switches off one letter. The picture must change with it"],
+              ["From Season 1 on", <NewChecks key="new" />],
               ["Film", `1920 by 1080, H.264 (CRF ${RULES.filmQuality}, BT.709), recorded frame by frame, so that a slow computer does not spoil it`],
               ["Smooth playback", `Measured separately, live. No stutter means at least ${RULES.realTimeFPS} frames a second, 95% of frames within ${RULES.realTimeSlowMs} ms and at most ${RULES.stalls} pause over ${RULES.stallMs} ms in each measured part`],
               ["Tokens and helpers", "Read from the log files of the agent program, or from the local model server. Helpers earn no points"],

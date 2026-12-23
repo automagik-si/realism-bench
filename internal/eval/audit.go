@@ -25,6 +25,7 @@ type AuditResult struct {
 	FirstPartySourceBytes int
 	ThreeVersion          string
 	BuildSHA256           string
+	Warnings              []string
 }
 
 var forbiddenWorkspaceExts = map[string]bool{
@@ -146,15 +147,6 @@ func scanDeps(workDir string, pol Policy, res *AuditResult) {
 }
 
 func scanWorkspaceAndSource(workDir string, pol Policy, files *sceneFiles, res *AuditResult) {
-	allowedExact := map[string]bool{}
-	for _, s := range pol.AllowedAddonExact {
-		allowedExact[s] = true
-	}
-	bannedExact := map[string]bool{}
-	for _, s := range pol.BannedAddonExact {
-		bannedExact[s] = true
-	}
-
 	_ = filepath.WalkDir(workDir, func(p string, d os.DirEntry, err error) error {
 		if err != nil {
 			return nil
@@ -188,7 +180,7 @@ func scanWorkspaceAndSource(workDir string, pol Policy, files *sceneFiles, res *
 				return nil
 			}
 			src := stripJSComments(raw)
-			checkSourceImports(relSlash, src, pol, allowedExact, bannedExact, res)
+			checkSourceImports(relSlash, src, pol, res)
 			checkSourceLiterals(relSlash, src, pol, res)
 		}
 		return nil
@@ -203,33 +195,27 @@ func scanWorkspaceAndSource(workDir string, pol Policy, files *sceneFiles, res *
 	}
 }
 
-func checkSourceImports(rel, src string, pol Policy, allowedExact, bannedExact map[string]bool, res *AuditResult) {
+// packageRule names the rule that an import breaks, or is empty. It does not judge paths.
+func packageRule(spec string, pol Policy) string {
+	hasPrefix := func(prefix string) bool { return strings.HasPrefix(spec, prefix) }
+	switch {
+	case hasPrefix("."), hasPrefix("/"), spec == "three", spec == "three/webgpu", spec == "three/tsl":
+		return ""
+	case slices.Contains(pol.BannedAddonExact, spec):
+		return fmt.Sprintf("banned addon %q (embeds assets or pre-made content)", spec)
+	case slices.ContainsFunc(pol.BannedAddonPrefix, hasPrefix):
+		return fmt.Sprintf("banned addon %q", spec)
+	case slices.Contains(pol.AllowedAddonExact, spec), slices.ContainsFunc(pol.AllowedAddonPrefix, hasPrefix):
+		return ""
+	}
+	return fmt.Sprintf("disallowed import %q", spec)
+}
+
+func checkSourceImports(rel, src string, pol Policy, res *AuditResult) {
 	checkSpec := func(spec string) {
-		if strings.HasPrefix(spec, ".") || strings.HasPrefix(spec, "/") {
-			return
+		if broken := packageRule(spec, pol); broken != "" {
+			res.ImportViolations = append(res.ImportViolations, rel+": "+broken)
 		}
-		if spec == "three" || spec == "three/webgpu" || spec == "three/tsl" {
-			return
-		}
-		if bannedExact[spec] {
-			res.ImportViolations = append(res.ImportViolations, fmt.Sprintf("%s: banned addon %q (embeds assets or pre-made content)", rel, spec))
-			return
-		}
-		for _, pref := range pol.BannedAddonPrefix {
-			if strings.HasPrefix(spec, pref) {
-				res.ImportViolations = append(res.ImportViolations, fmt.Sprintf("%s: banned addon %q", rel, spec))
-				return
-			}
-		}
-		if allowedExact[spec] {
-			return
-		}
-		for _, pref := range pol.AllowedAddonPrefix {
-			if strings.HasPrefix(spec, pref) {
-				return
-			}
-		}
-		res.ImportViolations = append(res.ImportViolations, fmt.Sprintf("%s: disallowed import %q", rel, spec))
 	}
 
 	for _, m := range reImportStatic.FindAllStringSubmatch(src, -1) {
