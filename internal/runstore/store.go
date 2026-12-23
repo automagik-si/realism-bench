@@ -1268,6 +1268,11 @@ type VoteRecord struct {
 	ArenaID      string    `json:"arena_id,omitempty"`
 	VoterTier    string    `json:"voter_tier,omitempty"` // VoterTierPublicPasskey | VoterTierUnverified ("" = legacy unverified)
 	CreatedAt    time.Time `json:"created_at"`
+
+	// Votes from the feed only.
+	Round   string `json:"round,omitempty"`    // "<kind>:<random>" or "daily:<date>"
+	Layout  string `json:"layout,omitempty"`   // "stacked" | "side"
+	WatchMs int64  `json:"watch_ms,omitempty"` // how long both films had played
 }
 
 // RealityVote stores a single-clip human realism evaluation (1-5 Realism Ladder).

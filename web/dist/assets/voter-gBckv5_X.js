@@ -1,0 +1,1 @@
+const r="realism_bench_voter_id";let e="";function o(){try{const t=window.localStorage.getItem(r);if(t&&t.length>=8)return t}catch{}return e||n()}function n(){e=`v_${Array.from(crypto.getRandomValues(new Uint8Array(8)),t=>t.toString(16).padStart(2,"0")).join("")}`;try{window.localStorage.setItem(r,e)}catch{}return e}export{o as g,n};

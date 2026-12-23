@@ -75,6 +75,13 @@ type blindPair struct {
 	SideB        arenaSide
 	CreatedAt    time.Time
 	Voted        bool
+
+	// Pairs of a round (round.go) only.
+	Round string
+	// VoteKey is the random key that came with the recorded vote. The same vote sent again carries
+	// the same key and gets the same answer.
+	VoteKey string
+	Vote    runstore.VoteRecord
 }
 
 type realityChallenge struct {
@@ -175,6 +182,7 @@ func (s *Server) Handler() http.Handler {
 
 	// Blind Pairwise A/B Arena (AI vs AI and AI vs Reality)
 	mux.HandleFunc("/api/v1/arena/pair", s.handleArenaPair)
+	mux.HandleFunc("/api/v1/arena/round", s.handleArenaRound)
 	mux.HandleFunc("/api/v1/arena/video/", s.handleArenaMedia)
 	mux.HandleFunc("/api/v1/arena/vote", s.handleArenaVote)
 
@@ -2942,7 +2950,7 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 		}
 		var suiteVotes []runstore.VoteRecord
 		hasReality := false
-		for _, v := range votes {
+		for _, v := range withoutDailyFlood(votes) {
 			if isV2 {
 				if !voteCutoff.IsZero() && !v.CreatedAt.IsZero() && v.CreatedAt.After(voteCutoff) {
 					continue
@@ -5542,11 +5550,14 @@ func (s *Server) handleArenaVote(w http.ResponseWriter, r *http.Request) {
 		FooledA bool   `json:"fooled_a"`
 		FooledB bool   `json:"fooled_b"`
 		Voter   string `json:"voter"`
+		VoteKey string `json:"vote_key"`
+		Layout  string `json:"layout"` // "stacked" | "side"
+		WatchMs int64  `json:"watch_ms"`
 	}
 	if !decodeVoteBody(w, r, &req) {
 		return
 	}
-	if !voteFieldsWithinLimit(w, map[string]string{"pair_id": req.PairID, "outcome": req.Outcome, "voter": req.Voter}) {
+	if !voteFieldsWithinLimit(w, map[string]string{"pair_id": req.PairID, "outcome": req.Outcome, "voter": req.Voter, "vote_key": req.VoteKey}) {
 		return
 	}
 	switch req.Outcome {
@@ -5566,7 +5577,8 @@ func (s *Server) handleArenaVote(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "pair expired or not found")
 		return
 	}
-	if voted {
+	again := voted && p.VoteKey != "" && p.VoteKey == req.VoteKey
+	if voted && !again {
 		writeErr(w, http.StatusConflict, "pair already voted")
 		return
 	}
@@ -5574,6 +5586,10 @@ func (s *Server) handleArenaVote(w http.ResponseWriter, r *http.Request) {
 	liveRunB, okB := s.resolveBlindRun(p.SideB)
 	if !okA || !okB {
 		writeErr(w, http.StatusNotFound, "pair expired or not found")
+		return
+	}
+	if again {
+		s.writeArenaReveal(w, p, p.Vote, liveRunA, liveRunB)
 		return
 	}
 
@@ -5609,16 +5625,27 @@ func (s *Server) handleArenaVote(w http.ResponseWriter, r *http.Request) {
 		ArenaID:      votingArenaID,
 		VoterTier:    vid.tier,
 		CreatedAt:    time.Now().UTC(),
+		Round:        p.Round,
+	}
+	if req.Layout == "stacked" || req.Layout == "side" {
+		vote.Layout = req.Layout
+	}
+	if req.WatchMs > 0 && req.WatchMs <= time.Hour.Milliseconds() {
+		vote.WatchMs = req.WatchMs
 	}
 	if err := s.opts.Store.AppendVote(vote); err != nil {
 		writeStoreErr(w, r, "could not store the vote", err)
 		return
 	}
 	s.mu.Lock()
-	p.Voted = true
+	p.Voted, p.VoteKey, p.Vote = true, req.VoteKey, vote
 	s.mu.Unlock()
+	s.writeArenaReveal(w, p, vote, liveRunA, liveRunB)
+}
 
-	writeJSON(w, http.StatusOK, map[string]any{
+// writeArenaReveal tells who made the two films of a pair, once its vote is stored.
+func (s *Server) writeArenaReveal(w http.ResponseWriter, p *blindPair, vote runstore.VoteRecord, liveRunA, liveRunB *runstore.RunBundle) {
+	reveal := map[string]any{
 		"recorded":    true,
 		"vote_id":     vote.ID,
 		"outcome":     vote.Outcome,
@@ -5631,7 +5658,14 @@ func (s *Server) handleArenaVote(w http.ResponseWriter, r *http.Request) {
 		"reveal_b":    publicBundle(liveRunB),
 		"real_take_a": p.SideA.RealTake,
 		"real_take_b": p.SideB.RealTake,
-	})
+	}
+	if p.Round != "" {
+		// Without the earlier votes the answer lacks only what other people chose.
+		if votes, err := s.opts.Store.ListVotes(p.Task); err == nil {
+			reveal["others"] = otherVoters(votes, p, vote.Voter)
+		}
+	}
+	writeJSON(w, http.StatusOK, reveal)
 }
 
 // submitMemory is how much of a submission is held in memory. Files beyond it go to the
@@ -6845,6 +6879,8 @@ func (s *Server) handleSitemapXML(w http.ResponseWriter, r *http.Request) {
 		`<?xml version="1.0" encoding="UTF-8"?>` + "\n" +
 			`<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">` + "\n" +
 			`  <url><loc>https://realism.automagik.si/</loc><changefreq>daily</changefreq><priority>1.0</priority></url>` + "\n" +
+			`  <url><loc>https://realism.automagik.si/vote</loc><changefreq>daily</changefreq><priority>0.9</priority></url>` + "\n" +
+			`  <url><loc>https://realism.automagik.si/choose</loc><changefreq>daily</changefreq><priority>0.8</priority></url>` + "\n" +
 			`  <url><loc>https://realism.automagik.si/compare</loc><changefreq>daily</changefreq><priority>0.8</priority></url>` + "\n" +
 			`  <url><loc>https://realism.automagik.si/rate</loc><changefreq>daily</changefreq><priority>0.8</priority></url>` + "\n" +
 			`  <url><loc>https://realism.automagik.si/about</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>` + "\n" +
