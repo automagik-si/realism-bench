@@ -13,6 +13,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
+	"time"
 
 	"github.com/automagik-si/realism-bench/v2/internal/runstore"
 )
@@ -49,9 +51,15 @@ func (f FilmSync) Run(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("%w (remove the file to build it again)", err)
 	}
-	kept, todo, err := f.plan(list)
+	kept, todo, large, err := f.plan(list)
 	if err != nil {
 		return err
+	}
+	for _, film := range large {
+		fmt.Fprintf(f.Out, "stays here: %s (%.1f MB)\n", film.label, float64(film.info.Size())/1e6)
+	}
+	if len(large) > 0 {
+		fmt.Fprintf(f.Out, "%d films stay on this server: they are over %d MB, and the CDN does not cache files over 512 MB\n", len(large), runstore.FilmMaxBytes/1_000_000)
 	}
 	var total int64
 	for _, film := range todo {
@@ -87,7 +95,7 @@ func (f FilmSync) Run(ctx context.Context) error {
 	}
 
 	// A long sync may outlive a film that it has listed.
-	still, _, err := f.plan(kept)
+	still, _, _, err := f.plan(kept)
 	if err != nil {
 		return err
 	}
@@ -107,21 +115,24 @@ func (f FilmSync) Run(ctx context.Context) error {
 	return nil
 }
 
-// plan splits the films of the public runs into those that list still describes and the others.
-func (f FilmSync) plan(list map[string]runstore.StoredFilm) (kept map[string]runstore.StoredFilm, todo []localFilm, err error) {
+// plan splits the films of the public runs into those that list still describes, those to copy, and
+// those that are too large for the films store.
+func (f FilmSync) plan(list map[string]runstore.StoredFilm) (kept map[string]runstore.StoredFilm, todo, large []localFilm, err error) {
 	films, err := f.publicFilms()
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	kept = map[string]runstore.StoredFilm{}
 	for _, film := range films {
-		if old, ok := list[film.name]; ok && old.Matches(film.info) {
+		if film.info.Size() > runstore.FilmMaxBytes {
+			large = append(large, film)
+		} else if old, ok := list[film.name]; ok && old.Matches(film.info) {
 			kept[film.name] = old
 		} else {
 			todo = append(todo, film)
 		}
 	}
-	return kept, todo, nil
+	return kept, todo, large, nil
 }
 
 // publicFilms lists the films that the public server would serve, opened by the same rules.
@@ -177,19 +188,22 @@ func (f FilmSync) copyFilm(ctx context.Context, film localFilm) (runstore.Stored
 	if err != nil {
 		return none, err
 	}
+	if info.Size() == 0 || info.Size() > runstore.FilmMaxBytes {
+		return none, fmt.Errorf("%w, the film is now empty or too large", errSkipped)
+	}
 	tmp, err := os.CreateTemp("", "film-*.mp4") // rclone takes the content type from the name
 	if err != nil {
 		return none, err
 	}
 	defer os.Remove(tmp.Name())
-	sum, size, err := copyHashed(tmp, file)
+	sum, err := copyHashed(ctx, tmp, file, info.Size())
 	if cerr := tmp.Close(); err == nil {
 		err = cerr
 	}
 	if err != nil {
 		return none, err
 	}
-	stored := runstore.StoredFilm{Size: size, ModTime: info.ModTime(), SHA256: sum}
+	stored := runstore.StoredFilm{Size: info.Size(), ModTime: info.ModTime(), SHA256: sum}
 	if err := f.recheck(film, info, stored); err != nil {
 		return none, err
 	}
@@ -205,7 +219,7 @@ func (f FilmSync) copyFilm(ctx context.Context, film localFilm) (runstore.Stored
 		if err := f.rclone(ctx, io.MultiWriter(h, n), "cat", remote); err != nil {
 			return none, err
 		}
-		if same = n.n == size && hex.EncodeToString(h.Sum(nil)) == sum; same {
+		if same = n.n == stored.Size && hex.EncodeToString(h.Sum(nil)) == sum; same {
 			break
 		}
 	}
@@ -228,8 +242,8 @@ func (f FilmSync) recheck(film localFilm, opened os.FileInfo, stored runstore.St
 	}
 	defer file.Close()
 	now, err := file.Stat()
-	if err != nil || now.Size() == 0 || !os.SameFile(opened, now) || !stored.Matches(now) {
-		return fmt.Errorf("%w, the film changed or is empty", errSkipped)
+	if err != nil || !os.SameFile(opened, now) || !stored.Matches(now) {
+		return fmt.Errorf("%w, the film changed", errSkipped)
 	}
 	return nil
 }
@@ -256,21 +270,46 @@ func (f FilmSync) object(key string) string {
 	return strings.TrimRight(f.Remote, "/") + "/" + key
 }
 
-// rclone runs one command without a config file, so keys can only come from the environment.
+// rclone runs one command without a config file, so keys can only come from the environment. It has
+// its own process group: a Ctrl-C reaches this program, which then asks rclone once to stop, and
+// waits a little so that it can drop a half-finished upload.
 func (f FilmSync) rclone(ctx context.Context, stdout io.Writer, args ...string) error {
 	cmd := exec.CommandContext(ctx, "rclone", append([]string{"--config", ""}, args...)...)
 	cmd.Stdout = stdout
 	cmd.Stderr = f.Out
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return cmd.Process.Signal(os.Interrupt) }
+	cmd.WaitDelay = 10 * time.Second
 	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return fmt.Errorf("rclone %s: %w", args[0], err)
 	}
 	return nil
 }
 
-func copyHashed(w io.Writer, r io.Reader) (string, int64, error) {
+// copyHashed copies r to w until ctx ends, and refuses another number of bytes than size: the film
+// was then written to during the copy, which its time does not always show.
+func copyHashed(ctx context.Context, w io.Writer, r io.Reader, size int64) (string, error) {
 	h := sha256.New()
-	n, err := io.Copy(io.MultiWriter(w, h), r)
-	return hex.EncodeToString(h.Sum(nil)), n, err
+	n, err := io.Copy(io.MultiWriter(w, h), ctxReader{ctx, r})
+	if err == nil && n != size {
+		err = fmt.Errorf("%w, the film changed", errSkipped)
+	}
+	return hex.EncodeToString(h.Sum(nil)), err
+}
+
+type ctxReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c ctxReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.r.Read(p)
 }
 
 type countWriter struct{ n int64 }
