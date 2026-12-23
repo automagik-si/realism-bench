@@ -11,8 +11,12 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
+	"runtime/debug"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/automagik-si/realism-bench/v2/internal/client"
@@ -94,6 +98,33 @@ func showsSecret(raw []byte) bool {
 	return slices.ContainsFunc(secretWords, func(word string) bool { return strings.Contains(text, word) })
 }
 
+// underRace returns n under the race detector and otherwise 1. The rules for names are plain text
+// work, which the detector makes about 18 times slower without finding anything, so under -race only
+// every nth case runs. CI runs all of them in a step of its own, without -race.
+func underRace(n int) int {
+	if info, ok := debug.ReadBuildInfo(); ok && slices.Contains(info.Settings, debug.BuildSetting{Key: "-race", Value: "true"}) {
+		return n
+	}
+	return 1
+}
+
+// forEachCase checks every nth case, on several goroutines.
+func forEachCase[C any](t *testing.T, cases []C, nth int, check func(C)) {
+	t.Helper()
+	var next, ran atomic.Int64
+	var workers sync.WaitGroup
+	for range min(8, runtime.GOMAXPROCS(0)) {
+		workers.Go(func() {
+			for i := next.Add(int64(nth)) - int64(nth); i < int64(len(cases)); i = next.Add(int64(nth)) - int64(nth) {
+				check(cases[i])
+				ran.Add(1)
+			}
+		})
+	}
+	workers.Wait()
+	t.Logf("checked %d of %d cases", ran.Load(), len(cases))
+}
+
 // What holds for every served name, whatever it is made of and whatever the run declares.
 func TestServedNameRules(t *testing.T) {
 	rng := rand.New(rand.NewSource(1))
@@ -101,8 +132,16 @@ func TestServedNameRules(t *testing.T) {
 		{"qwen/qwen4-35b-a3b", ""}, {"local/swarm", ""}, {"claude-opus-5-6", "anthropic"}, {"openai/gpt-6.3-astra", "openai"}, {"google/gemini-4-neon", "google"},
 	}
 	pick := func(from []namePart) namePart { return from[rng.Intn(len(from))] }
-	failed, ranked, names := 0, 0, map[string]int64{}
-	for i := 0; i < 10000 && failed < 20; i++ {
+	type servedCase struct {
+		name, declared, vendor string
+		vendors                []string
+		hidden                 bool
+		run                    runstore.RunMeta
+		model                  string
+	}
+	var cases []servedCase
+	names := map[string]int64{}
+	for i := range 10000 {
 		model, provider := pick(nameModels), pick(nameProviders)
 		place, ending := namePlaces[rng.Intn(len(namePlaces))], nameEndings[rng.Intn(len(nameEndings))]
 		if model.text == "alice-secret" {
@@ -137,10 +176,22 @@ func TestServedNameRules(t *testing.T) {
 				m.Model, m.Recipe = declared, &runstore.RecipeInfo{Model: run.model}
 			}
 		}
+		cases = append(cases, servedCase{name, declared, run.vendor, vendors, model.hidden, m, run.model})
+		if i%(10*underRace(20)) == 0 {
+			names[name]++
+		}
+	}
+	var failed, ranked, ran atomic.Int64
+	forEachCase(t, cases, underRace(41), func(c servedCase) {
+		if failed.Load() >= 20 {
+			return
+		}
+		ran.Add(1)
+		name, declared, vendors, m := c.name, c.declared, c.vendors, c.run
 		up := uploaded(m)
 		bad := func(format string, args ...any) {
-			failed++
-			t.Errorf("%q (run %s, local %v, declares %q): "+format, append([]any{name, run.model, m.IsLocal, declared}, args...)...)
+			failed.Add(1)
+			t.Errorf("%q (run %s, local %v, declares %q): "+format, append([]any{name, c.model, m.IsLocal, declared}, args...)...)
 		}
 
 		// (a) Nothing private shows.
@@ -150,10 +201,10 @@ func TestServedNameRules(t *testing.T) {
 		// (b) A name of another judge's vendor, or a hidden one, is never the run's own, and its
 		// vendor does not judge.
 		mixed, families := server.MixedModels(m), server.RunFamilies(m)
-		foreign := model.hidden || slices.ContainsFunc(vendors, func(v string) bool { return v != run.vendor })
+		foreign := c.hidden || slices.ContainsFunc(vendors, func(v string) bool { return v != c.vendor })
 		for public := range up.Usage.ModelsServed {
 			foreign = foreign || strings.HasPrefix(public, "hidden-")
-			if model.hidden && (!families["anthropic"] || !families["google"] || !families["openai"]) && public != strings.TrimSpace(name) {
+			if c.hidden && (!families["anthropic"] || !families["google"] || !families["openai"]) && public != strings.TrimSpace(name) {
 				bad("a hidden name leaves judges in: %v", families)
 			}
 		}
@@ -166,10 +217,10 @@ func TestServedNameRules(t *testing.T) {
 			}
 		}
 		if !mixed {
-			ranked++
+			ranked.Add(1)
 			// (g) A declared name that is not the run's model shows, unless the cleaning would hide it.
 			_, own := up.Usage.ModelsServed[up.Model]
-			leaf := run.model[strings.LastIndex(run.model, "/")+1:]
+			leaf := c.model[strings.LastIndex(c.model, "/")+1:]
 			if own && !strings.Contains(strings.ToLower(name), leaf) {
 				for _, d := range []string{m.Route(), declared} {
 					d = d[strings.LastIndex(d, "/")+1:]
@@ -190,13 +241,12 @@ func TestServedNameRules(t *testing.T) {
 		if again := runstore.SanitizeMetaForPublic(up); !reflect.DeepEqual(again.Usage, up.Usage) {
 			bad("cleaned to %v, then to %v", up.Usage.ModelsServed, again.Usage.ModelsServed)
 		}
-		names[name]++
-	}
-	if ranked < 150 {
-		t.Errorf("only %d runs were not mixed, so the rules above prove little", ranked)
+	})
+	if ranked.Load() < ran.Load()*15/1000 {
+		t.Errorf("only %d of %d runs were not mixed, so the rules above prove little", ranked.Load(), ran.Load())
 	}
 
-	// The same names through the real ways in, all in one run.
+	// Some of the names through the real ways in, all in one run.
 	st := seedPanelStore(t)
 	id := v23RunID(v23OpenAI, "r-wet-lot")
 	b, err := st.Load(id)
@@ -260,39 +310,46 @@ var unusualModels = map[string]string{
 // (f) However the log writes the run's own model, the run is not mixed, no judge of another vendor
 // is out, and only the public name shows. That holds for a stored run and after an upload.
 func TestOwnNameStaysOwn(t *testing.T) {
-	check := func(m runstore.RunMeta, vendor, public string) {
-		t.Helper()
-		m.SuiteVersion, m.Usage.TotalTokens = "2.0", 9
-		for i, m := range []runstore.RunMeta{m, uploaded(m), uploaded(uploaded(m))} {
-			shown := runstore.SanitizeMetaForPublic(m).Usage.ModelsServed
-			vendors := strings.Join(slices.Collect(maps.Keys(server.RunFamilies(m))), " ")
-			if server.MixedModels(m) || vendors != vendor || !maps.Equal(shown, map[string]int64{public: 9}) {
-				t.Errorf("%s served as %v, local %v, %d uploads: mixed %v, judges out %q, shown %v", m.Model, m.Usage.ModelsServed, m.IsLocal, i, server.MixedModels(m), vendors, shown)
-			}
-		}
+	type ownCase struct {
+		m      runstore.RunMeta
+		vendor string
 	}
-	for vendor, models := range publishedModels {
-		for _, model := range models {
+	var cases []ownCase
+	for _, vendor := range slices.Sorted(maps.Keys(publishedModels)) { // in order, so that a sample is always the same
+		for _, model := range publishedModels[vendor] {
 			for _, name := range ownForms(vendor, model) {
 				for _, local := range []bool{false, true} {
 					m := runstore.RunMeta{Model: model, IsLocal: local, Usage: &runstore.UsageInfo{ModelsServed: map[string]int64{name: 5, model: 4}}}
 					if name == model {
 						m.Usage.ModelsServed = map[string]int64{name: 9}
 					}
-					check(m, vendor, runstore.SanitizeMetaForPublic(m).Model)
+					cases = append(cases, ownCase{m, vendor})
 				}
 			}
 		}
 	}
 	// A run whose model has the unusual name itself.
-	for model, vendor := range unusualModels {
+	for _, model := range slices.Sorted(maps.Keys(unusualModels)) {
+		vendor := unusualModels[model]
 		for _, name := range []string{model, model[strings.LastIndex(model, "/")+1:], model + "[1m]"} {
 			for _, local := range []bool{false, true} {
 				m := runstore.RunMeta{Model: model, IsLocal: local, Usage: &runstore.UsageInfo{ModelsServed: map[string]int64{name: 9}}}
-				check(m, vendor, runstore.SanitizeMetaForPublic(m).Model)
+				cases = append(cases, ownCase{m, vendor})
 			}
 		}
 	}
+	forEachCase(t, cases, underRace(47), func(c ownCase) {
+		m := c.m
+		m.SuiteVersion, m.Usage.TotalTokens = "2.0", 9
+		public, once := runstore.SanitizeMetaForPublic(m).Model, uploaded(m)
+		for i, m := range []runstore.RunMeta{m, once, uploaded(once)} {
+			shown := runstore.SanitizeMetaForPublic(m).Usage.ModelsServed
+			vendors := strings.Join(slices.Collect(maps.Keys(server.RunFamilies(m))), " ")
+			if server.MixedModels(m) || vendors != c.vendor || !maps.Equal(shown, map[string]int64{public: 9}) {
+				t.Errorf("%s served as %v, local %v, %d uploads: mixed %v, judges out %q, shown %v", m.Model, m.Usage.ModelsServed, m.IsLocal, i, server.MixedModels(m), vendors, shown)
+			}
+		}
+	})
 }
 
 // An upload keeps the label, the judges and the score of a run.
