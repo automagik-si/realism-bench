@@ -235,11 +235,8 @@ test("a difference from the AI judges needs clear votes", () => {
   assert.equal(againstJudges(fit(["a", "b", "c"], [...some, ...some, ...some]), { a: 78, b: 80, c: 82 }), null);
 });
 
-test("the choice starts from the judges and moves to the visitor", () => {
-  const start = judgesStart({ a: 80, b: 40, c: 30, d: 20, e: 20, f: 20 });
-  assert.equal(profile(six, [], start).running[0], "a");
-  const games = Array.from({ length: 20 }, () => ({ a: "b", b: "a", won: 1 }));
-  assert.equal(profile(six, games, start).places[0].model, "b");
+test("without votes the order is that of the AI judges", () => {
+  assert.equal(profile(six, [], judgesStart({ a: 80, b: 40, c: 30, d: 20, e: 20, f: 20 })).running[0], "a");
 });
 
 /* The models */
@@ -374,7 +371,7 @@ test("the answer moment uses the same words for either film", () => {
 /* The page that names a model */
 
 test("the needs follow the rules of the start page, and few votes say that they are few", async () => {
-  const { fits, choices, howSure } = await vite.ssrLoadModule("/src/pages/YourModel.tsx");
+  const { fits, choices, howSure, yours } = await vite.ssrLoadModule("/src/pages/YourModel.tsx");
   const none = new Set();
   const any = { need: "", time: "" };
   const priced = { model: "a", cost_basis: "billed", has_cost: true, avg_cost_usd: 0.4, avg_wall_s: 600, scene_scores: [] };
@@ -387,13 +384,21 @@ test("the needs follow the rules of the start page, and few votes say that they 
   assert.deepEqual([fits(local, { ...any, need: "local" }, none), fits(priced, { ...any, need: "local" }, none)], [true, false]);
 
   const m = modelsOf(board);
-  const p = profile(m.ids, [], judgesStart(m.judges));
-  const list = choices(p, m, any, none);
+  const list = choices(yours(m, []), m, any, none);
   assert.equal(list[0].id, "gpt-6.3-astra");
   assert.ok(Math.abs(list.reduce((s, c) => s + c.first, 0) - 1) < 1e-9);
   assert.equal(howSure(0, list, m.name).word, "Not your votes yet");
-  assert.equal(howSure(9, list, m.name).word, "Mostly the AI judges");
-  assert.notEqual(howSure(10, list, m.name).word, "Mostly the AI judges");
+  assert.equal(howSure(9, list, m.name).word, "Leading for you so far");
+  assert.notEqual(howSure(10, list, m.name).word, "Leading for you so far");
+
+  // From the first vote on, the page names the same model as the card, whatever the judges say.
+  const [first, last] = [list[0].id, list.at(-1).id];
+  for (const votes of [1, 4, 12]) {
+    const games = Array.from({ length: votes }, () => ({ a: last, b: first, won: 1 }));
+    const page = choices(yours(m, games), m, any, none);
+    assert.equal(page[0].id, last);
+    assert.equal(page[0].id, profile(m.ids, games).places[0].model);
+  }
 });
 
 test("an API bill is never compared with electricity", () => {

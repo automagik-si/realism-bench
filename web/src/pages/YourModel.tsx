@@ -9,7 +9,7 @@ import { LOW_PRICE_USD, underLowPrice } from "../picks.ts";
 import { effortText, modelName } from "../plain.ts";
 import { useWrongChipRuns } from "../power.ts";
 import { sceneName } from "../scenes.ts";
-import { chancesToBeFirst, ENOUGH, judgesStart, profile, SURE, type Profile } from "../taste.ts";
+import { chancesToBeFirst, ENOUGH, judgesStart, profile, SURE, type Game, type Profile } from "../taste.ts";
 import type { LeaderboardRow } from "../types";
 import { costText, rowCost, rowTime, timeText } from "../values.ts";
 
@@ -42,24 +42,31 @@ export interface Choice {
   first: number;
 }
 
-/** The models that fit, best for this visitor first, and how likely each is the first of them. */
+/** The profile behind the page: the AI judges until the first vote, then the visitor's own votes, as on the card. */
+export function yours(models: Models, games: Game[]): Profile {
+  return profile(models.ids, games, games.length ? {} : judgesStart(models.judges));
+}
+
+/** The models that fit, in the order of the card, and how likely each is the first of them. Models that the visitor has not met come last. */
 export function choices(p: Profile, models: Models, w: Wishes, wrong: ReadonlySet<string>): Choice[] {
   const fit = models.ids.flatMap((id, i) => {
     const row = models.rows(id).find((r) => fits(r, w, wrong));
     return row ? [{ id, row, i }] : [];
   });
   const firsts = chancesToBeFirst(p.taste, fit.map((f) => f.i));
-  return fit.map(({ id, row, i }, k) => ({ id, row, first: firsts[k], mean: p.taste.mean[i] })).sort((a, b) => b.mean - a.mean).map(({ mean: _, ...c }) => c);
+  const place = new Map(p.places.map((m, k) => [m.model, k]));
+  const at = (id: string) => place.get(id) ?? place.size;
+  return fit.map(({ id, row, i }, k) => ({ id, row, first: firsts[k], mean: p.taste.mean[i] })).sort((a, b) => at(a.id) - at(b.id) || b.mean - a.mean).map(({ mean: _, ...c }) => c);
 }
 
 export function howSure(own: number, list: Choice[], name: (id: string) => string): { word: string; text: string } {
   const [a, b] = list;
   if (!own) return { word: "Not your votes yet", text: "This is the order of the AI judges. Ten pairs, about two minutes, make it yours." };
   const votes = `${own} ${own === 1 ? "vote" : "votes"}`;
-  if (own < ENOUGH) return { word: "Mostly the AI judges", text: `You have ${votes}, too few to stand alone, so this still leans on the AI judges.` };
+  if (own < ENOUGH) return { word: "Leading for you so far", text: `Only ${votes} so far, so this can still change.` };
   if (!b) return { word: "The only one", text: "No other model does what you need." };
-  if (a.first >= SURE) return { word: "Quite sure", text: `Your ${votes} and the AI judges together leave a ${Math.round(a.first * 100)}% chance that this is your first.` };
-  if (a.first >= 0.6) return { word: "Likely", text: `A ${Math.round(a.first * 100)}% chance, from your ${votes} and the AI judges. ${name(b.id)} is next.` };
+  if (a.first >= SURE) return { word: "Quite sure", text: `By your ${votes}, a ${Math.round(a.first * 100)}% chance that this is your first.` };
+  if (a.first >= 0.6) return { word: "Likely", text: `A ${Math.round(a.first * 100)}% chance, from your ${votes}. ${name(b.id)} is next.` };
   return { word: "Open", text: `${name(a.id)} and ${name(b.id)} are close for you. One more round would help.` };
 }
 
@@ -76,7 +83,7 @@ export function YourModel() {
   const [wishes, setWishes] = useState(readWishes);
   const models = useMemo(() => modelsOf(data, votes), [data, votes]);
   const games = useMemo(() => gamesOf(votes, models), [votes, models]);
-  const p = useMemo(() => profile(models.ids, games, judgesStart(models.judges)), [models, games]);
+  const p = useMemo(() => yours(models, games), [models, games]);
   const list = useMemo(() => choices(p, models, wishes, wrong), [p, models, wishes, wrong]);
 
   function wish(change: Partial<Wishes>) {
