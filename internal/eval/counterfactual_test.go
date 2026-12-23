@@ -62,6 +62,9 @@ func TestCounterfactualFailureNamesTheStep(t *testing.T) {
 					var call struct {
 						ID     int    `json:"id"`
 						Method string `json:"method"`
+						Params struct {
+							Expression string `json:"expression"`
+						} `json:"params"`
 					}
 					if websocket.JSON.Receive(ws, &call) != nil {
 						return
@@ -69,6 +72,10 @@ func TestCounterfactualFailureNamesTheStep(t *testing.T) {
 					answer := map[string]any{"id": call.ID}
 					switch call.Method {
 					case "Runtime.evaluate":
+						if call.Params.Expression == "true" { // capturePNG waits for the reports of Chrome
+							answer["result"] = map[string]any{}
+							break
+						}
 						seeks++
 						if seeks == tc.hangAt {
 							continue

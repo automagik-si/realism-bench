@@ -261,11 +261,18 @@ func TestLiveChromeStarterE2EAndNegativeControl(t *testing.T) {
 	})
 
 	// 1. Full eval.Run with short 2s FastEncode video + uncapped FPS pass
+	const fpsAttempts = 2
+	var fpsErrors []string
 	rep, err := Run(ctx, store, runID, Options{
 		VideoSeconds:  2,
 		FastEncode:    true,
 		CaptureWidth:  960,
 		CaptureHeight: 540,
+		OnProgress: func(msg string) {
+			if strings.HasPrefix(msg, "WARN: real-time FPS") {
+				fpsErrors = append(fpsErrors, msg)
+			}
+		},
 	})
 	if err != nil {
 		t.Fatalf("eval.Run error: %v", err)
@@ -284,7 +291,14 @@ func TestLiveChromeStarterE2EAndNegativeControl(t *testing.T) {
 	if len(rep.OffRailShots) != 12 { // 3 checkpoints x 4 angles
 		t.Fatalf("expected 12 off-rail screenshots, got %d (%v)", len(rep.OffRailShots), rep.OffRailShots)
 	}
-	if rep.AvgFPS <= 0 {
+	t.Logf("frame rate %.1f, failed attempts: %q", rep.AvgFPS, fpsErrors)
+	// A software renderer on a busy machine may draw too few frames to measure, or keep the page so busy
+	// that it does not answer in time. Nothing else may leave the frame rate out.
+	tooSlow := rep.SoftwareGL && len(fpsErrors) == fpsAttempts
+	for _, msg := range fpsErrors {
+		tooSlow = tooSlow && (strings.Contains(msg, "insufficient frames: < 4") || strings.Contains(msg, "cdp Runtime.evaluate timeout"))
+	}
+	if rep.AvgFPS <= 0 && !tooSlow {
 		t.Fatalf("expected positive measured AvgFPS, got %.1f", rep.AvgFPS)
 	}
 
