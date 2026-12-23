@@ -20,7 +20,7 @@
 
 On a wide screen the films stand side by side, and the keys are `←` `→`, `↓` for the same, `Enter` for next and space for pause.
 
-**Loading.** The first pair plays while it loads. In a test at 9 Mbit/s it started after 2 to 3 seconds; loading both light clips whole first took almost 6. The following pairs are loaded while the visitor watches. For a visitor who answers at once, both films were visible and moving about 0.2 seconds after the last pair had left at 20 Mbit/s, and after up to 1.3 seconds at 9 Mbit/s. A pair that is not nearly loaded when its turn comes plays while it loads, like the first one.
+**Loading.** The first pair plays while it loads. In a test at 9 Mbit/s it started after 2 to 3 seconds; loading both light clips whole first took almost 6. The following pairs are loaded while the visitor watches. For a visitor who answers at once, both films were visible and moving about 0.2 seconds after the last pair had left at 20 Mbit/s, and after 0.2 to 3 seconds at 9 Mbit/s, longest at the start of the round. A pair that is not nearly loaded when its turn comes plays while it loads, like the first one.
 
 ## 2. What we use to make it enjoyable, and what we refuse
 
