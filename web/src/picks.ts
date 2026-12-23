@@ -22,6 +22,13 @@ export interface Pick {
   why: string;
 }
 
+/** An API model that costs less than LOW_PRICE_USD a scene, by a number that is known to be right. */
+export function underLowPrice(row: LeaderboardRow, wrong: ReadonlySet<string>): boolean {
+  const cost = rowCost(row, wrong);
+  // As it is shown: $0.996 stands on the page as $1.00.
+  return !row.is_local && row.cost_basis === "billed" && cost !== null && !cost.low && Number(cost.usd.toFixed(2)) < LOW_PRICE_USD;
+}
+
 /** The first of the largest. The list is in the server's order, which decides between equals. */
 function top(rows: LeaderboardRow[], value: (r: LeaderboardRow) => number): LeaderboardRow | undefined {
   return rows.reduce<LeaderboardRow | undefined>((best, r) => (best && value(best) >= value(r) ? best : r), undefined);
@@ -39,11 +46,7 @@ export function picks(rows: LeaderboardRow[], wrong: ReadonlySet<string>): Pick[
   const ranked = rows.filter((r) => !r.is_reality && r.rank > 0);
   const judged = ranked.filter((r) => rowJudge(r));
   const best = (of: LeaderboardRow[]) => top(of, (r) => rowJudge(r)!.mean);
-  const cheap = judged.filter((r) => {
-    const cost = rowCost(r, wrong);
-    // As it is shown: $0.996 stands on the page as $1.00.
-    return !r.is_local && r.cost_basis === "billed" && cost && !cost.low && Number(cost.usd.toFixed(2)) < LOW_PRICE_USD;
-  });
+  const cheap = judged.filter((r) => underLowPrice(r, wrong));
   const all = `all ${judged.length} ranked models${judged.length < ranked.length ? " with a picture score" : ""}`;
   const found: [Pick["key"], string, LeaderboardRow | undefined, (judges: string) => string][] = [
     ["picture", "The most realistic picture", best(judged), (judges) => (judged.length === 1 ? "The only ranked model with a picture score." : `The highest mean score from the ${judges} of ${all}.`)],

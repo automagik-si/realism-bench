@@ -415,6 +415,8 @@ export interface SceneScore {
   runs: number;
   run_id?: string;
   screenshot_url?: string;
+  /** The voting feed can show the film of this run. */
+  film?: boolean;
   failure_reason?: string;
 }
 

@@ -39,6 +39,8 @@ export interface Together {
   readonly failed: number[];
   /** Says that a film will not come, for whoever loads the films. It stops all of them. */
   fail(i: number): void;
+  /** Asks covered() at once, and not only at the next tick. */
+  look(): void;
   /** Ends it. The films stay where they are, paused. */
   stop(): void;
 }
@@ -48,6 +50,8 @@ export interface TogetherOptions {
   autoplay?: boolean;
   /** Default true. */
   loop?: boolean;
+  /** Something lies over the films. Then they wait, as in a hidden tab. It is asked again and again. */
+  covered?: () => boolean;
   onChange?: (state: TogetherState) => void;
   /** About ten times a second while the films play. */
   onTime?: (at: number, length: number) => void;
@@ -69,8 +73,8 @@ const SETTLE_MS = 700;
 const QUIET_MS = 250;
 /** Some phones load nothing before play() is called, and some never promise to play through. */
 const NUDGE_MS = 2_500;
-/** So long may a film that is needed receive nothing at all. */
-const DEAD_MS = 15_000;
+/** So many ticks may a film that is needed receive nothing at all: 15 seconds. The clock does not say it: it goes on while a computer sleeps. */
+const DEAD_TICKS = 15_000 / TICK_MS;
 
 const NETWORK_EMPTY = 0;
 const HAVE_METADATA = 1;
@@ -78,7 +82,7 @@ const HAVE_FUTURE_DATA = 3;
 const HAVE_ENOUGH_DATA = 4;
 
 export function playTogether(films: HTMLVideoElement[], options: TogetherOptions = {}): Together {
-  const { autoplay = false, loop = true, onChange, onTime } = options;
+  const { autoplay = false, loop = true, covered, onChange, onTime } = options;
   let wanted = autoplay;
   let mode: "gathering" | "running" | "still" = "gathering";
   let everReady = false;
@@ -88,7 +92,7 @@ export function playTogether(films: HTMLVideoElement[], options: TogetherOptions
   let since = Date.now(); // start of the current mode
   let calmMs = SETTLE_MS; // grows when gathering does not help, so that slow phones do not stutter
   const broken = new Set<number>();
-  const seen = films.map((v) => ({ at: v.currentTime, moved: Date.now(), data: Date.now(), nudged: false, placed: false }));
+  const seen = films.map((v) => ({ at: v.currentTime, moved: Date.now(), quiet: 0, nudged: false, placed: false }));
 
   const over = (v: HTMLVideoElement) => v.ended || (v.duration > 0 && v.currentTime >= v.duration - 0.02);
   const running = () => films.filter((v) => !over(v));
@@ -97,7 +101,8 @@ export function playTogether(films: HTMLVideoElement[], options: TogetherOptions
     return (left.length ? Math.min(...left.map((v) => v.currentTime)) : length()) || 0;
   };
   const length = () => Math.max(0, ...films.map((v) => (Number.isFinite(v.duration) ? v.duration : 0)));
-  const hidden = () => typeof document !== "undefined" && document.hidden;
+  /** The one rule: the films play when somebody wants them to, and only while nobody is kept from seeing them. */
+  const hidden = () => (typeof document !== "undefined" && document.hidden) || Boolean(covered?.());
   const hasEnough = (v: HTMLVideoElement) => {
     if (v.seeking) return false;
     const patient = Date.now() - since < NUDGE_MS;
@@ -142,7 +147,7 @@ export function playTogether(films: HTMLVideoElement[], options: TogetherOptions
   function gather(at = where()) {
     hold();
     goal = at;
-    seen.forEach((s) => ((s.data = Date.now()), (s.nudged = s.placed = false)));
+    seen.forEach((s) => ((s.quiet = 0), (s.nudged = s.placed = false)));
     enter("gathering");
     place();
     check();
@@ -159,7 +164,7 @@ export function playTogether(films: HTMLVideoElement[], options: TogetherOptions
     if (seen.some((s) => !s.placed)) {
       hold();
       place();
-      if (films.some((v) => v.seeking)) return;
+      if (!films.every(hasEnough)) return;
     }
     everReady = true;
     if (!wanted) {
@@ -167,7 +172,7 @@ export function playTogether(films: HTMLVideoElement[], options: TogetherOptions
       enter("still");
       tell(state === "loading" || state === "ready" ? "ready" : state === "blocked" ? "blocked" : "paused");
     } else if (hidden()) {
-      hold(); // the return to the tab gathers again
+      hold(); // returned() gathers again
     } else {
       start();
     }
@@ -218,6 +223,7 @@ export function playTogether(films: HTMLVideoElement[], options: TogetherOptions
 
   /** The last film has ended. */
   function again() {
+    if (hidden()) return returned();
     onTime?.(length(), length());
     if (loop) return gather(0);
     wanted = false;
@@ -231,12 +237,14 @@ export function playTogether(films: HTMLVideoElement[], options: TogetherOptions
     broken.add(i);
     hold();
     enter("still");
-    tell("failed");
+    // One more film is news, too.
+    if (state === "failed") onChange?.(state);
+    else tell("failed");
   }
 
   function tick() {
     if (stopped || broken.size) return;
-    if (mode === "running") return steer();
+    if (mode === "running") return hidden() ? returned() : steer();
     if (mode !== "gathering") return;
     check();
     if (mode !== "gathering" || hidden()) return;
@@ -244,27 +252,30 @@ export function playTogether(films: HTMLVideoElement[], options: TogetherOptions
       if (hasEnough(v)) return;
       const s = seen[i];
       // Without a source there is nothing to nudge or to give up on: it is still on its way to us.
-      if (v.networkState === NETWORK_EMPTY) return void (s.data = Date.now());
+      if (v.networkState === NETWORK_EMPTY) return void (s.quiet = 0);
       if (wanted && !s.nudged && Date.now() - since > NUDGE_MS) {
         s.nudged = true;
         s.placed = false;
         const mine = turn;
         v.play().catch((why) => refused(why, mine));
       }
-      if (Date.now() - s.data > DEAD_MS) fail(i);
+      if (++s.quiet > DEAD_TICKS) fail(i);
     });
   }
 
+  /** The films can be seen again, or no longer. */
   function returned() {
     // Nothing had to arrive in a hidden tab, and on a locked phone no timer ran.
-    seen.forEach((s) => (s.data = Date.now()));
+    seen.forEach((s) => (s.quiet = 0));
     if (stopped || broken.size || !wanted) return;
     if (!hidden()) {
-      if (mode !== "running") gather();
-    } else if (mode === "running") {
-      hold();
-      enter("gathering");
-      goal = where();
+      if (mode !== "running") gather(mode === "gathering" ? goal : where());
+    } else {
+      if (mode === "running") {
+        goal = where();
+        enter("gathering");
+      }
+      hold(); // also a film that was nudged
     }
   }
 
@@ -277,7 +288,7 @@ export function playTogether(films: HTMLVideoElement[], options: TogetherOptions
     v.loop = false; // each film would go back on its own
     for (const name of ["loadedmetadata", "loadeddata", "canplay", "canplaythrough", "seeked", "progress"]) {
       on(v, name, () => {
-        seen[i].data = Date.now();
+        seen[i].quiet = 0;
         check();
       });
     }
@@ -330,6 +341,7 @@ export function playTogether(films: HTMLVideoElement[], options: TogetherOptions
       return [...broken];
     },
     fail,
+    look: returned,
     stop() {
       if (stopped) return;
       hold();

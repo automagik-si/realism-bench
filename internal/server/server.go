@@ -24,6 +24,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -81,6 +82,10 @@ type blindPair struct {
 	CreatedAt    time.Time
 	Voted        bool
 	HandOut      handOut
+
+	// Pairs of the feed only: the round, and the number of the ticket (ticket.go).
+	Round string
+	Nonce *pairNonce
 }
 
 type realityChallenge struct {
@@ -115,9 +120,18 @@ type Server struct {
 	// both validate against the state before the other and together store a self-judging pair.
 	patchMu sync.Mutex
 
-	// voteMu serializes the duplicate check, append and Voted mark of every vote submission, so
-	// one pair or challenge is recorded once and one verified human votes once per matchup.
-	voteMu sync.Mutex
+	// voteMu serializes the duplicate check, append and Voted mark of every vote on a film, so one
+	// challenge is recorded once and one verified human votes once per film. arenaVoteMu does the
+	// same for pairs and matchups.
+	voteMu      sync.Mutex
+	arenaVoteMu sync.Mutex
+
+	// What the feed knows about runs and votes, and the key of its pair IDs.
+	feed       atomic.Pointer[feedData]
+	feedMu     sync.Mutex // held by the request that builds feed
+	runChanges atomic.Uint64
+	votes      *voteBook
+	tickets    *ticketOffice
 
 	// failureMu keeps two uploads of one failed attempt from storing two records.
 	failureMu sync.Mutex
@@ -144,6 +158,8 @@ func New(opts Options) *Server {
 		opts:           opts,
 		preview:        preview.NewManager(),
 		pairs:          make(map[string]*blindPair),
+		votes:          newVoteBook(opts.Store),
+		tickets:        newTicketOffice(),
 		challenges:     make(map[string]*realityChallenge),
 		allowedOrigins: compileAllowedOrigins(opts.AllowedOrigins),
 		arenas:         newArenaEngine(opts.Store),
@@ -192,6 +208,7 @@ func (s *Server) Handler() http.Handler {
 
 	// Blind Pairwise A/B Arena (AI vs AI and AI vs Reality)
 	mux.HandleFunc("/api/v1/arena/pair", s.handleArenaPair)
+	mux.HandleFunc("/api/v1/arena/round", s.handleArenaRound)
 	mux.HandleFunc("/api/v1/arena/video/", s.handleArenaMedia)
 	mux.HandleFunc("/api/v1/arena/vote", s.handleArenaVote)
 
@@ -388,9 +405,12 @@ func (s *Server) resolveBlindRun(side arenaSide) (*runstore.RunBundle, bool) {
 	if runID == "" {
 		runID = side.ClipID
 	}
-	b, err := s.loadExactPublicRun(runID)
-	if err != nil {
-		return nil, false
+	// The ID of a stored run names its folder, so nothing has to be searched.
+	b, err := s.opts.Store.Load(runID)
+	if err != nil || b.Meta.ID != runID || !s.isRunVisible(b) {
+		if b, err = s.loadExactPublicRun(runID); err != nil {
+			return nil, false
+		}
 	}
 	if b.Meta.ID != runID || (side.Run.Dir != "" && b.Dir != side.Run.Dir) {
 		return nil, false
@@ -1225,6 +1245,7 @@ type SceneScore struct {
 	RunID                string `json:"run_id,omitempty"`
 	ScreenshotURL        string `json:"screenshot_url,omitempty"`
 	FailureReason        string `json:"failure_reason,omitempty"`
+	Film                 bool   `json:"film,omitempty"` // v2.3 only: see hasFilm
 
 	Corrections []CorrectionNote `json:"corrections,omitempty"` // v2.3 only
 }
@@ -1321,6 +1342,7 @@ type sceneScoreV22 struct {
 	RunID                string   `json:"run_id,omitempty"`
 	ScreenshotURL        string   `json:"screenshot_url,omitempty"`
 	FailureReason        string   `json:"failure_reason,omitempty"`
+	Film                 bool     `json:"film,omitempty"` // v2.3 only
 
 	Corrections []CorrectionNote `json:"corrections,omitempty"` // v2.3 only
 }
@@ -1449,6 +1471,7 @@ func (s SceneScore) MarshalJSON() ([]byte, error) {
 		JudgeStatus:          s.JudgeStatus,
 		MixedModels:          s.MixedModels,
 		Corrections:          s.Corrections,
+		Film:                 s.Film,
 		Runs:                 s.Runs,
 		RunID:                s.RunID,
 		ScreenshotURL:        s.ScreenshotURL,
@@ -2370,6 +2393,7 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "could not read the vote ledger")
 		return
 	}
+	allVotes = ratedVotes(allVotes)
 	rawAllRealityVotes, err := s.opts.Store.ListRealityVotes("")
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		writeErr(w, http.StatusInternalServerError, "could not read the reality vote ledger")
@@ -3550,6 +3574,7 @@ func (s *Server) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 						ss.RunID = runstore.PublicRunID(sa.bestRun.Meta)
 						selectedRunIDs = append(selectedRunIDs, ss.RunID)
 						ss.ScreenshotURL = s.pickRunScreenshotURL(*sa.bestRun, ss.RunID)
+						ss.Film = scoring == scoringVersionV23 && s.hasFilm(sa.bestRun)
 					}
 					ss.Evaluated = sa.bestRun.Eval != nil
 					if !ss.Evaluated {
@@ -4940,7 +4965,7 @@ func (s *Server) handleRunDetail(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if vs, err := s.opts.Store.ListVotes(b.Meta.Task); err == nil {
-		for _, v := range vs {
+		for _, v := range ratedVotes(vs) {
 			if v.RunA == b.Meta.ID || v.RunA == pub.Meta.ID {
 				tot++
 				if v.FooledA {
@@ -5235,7 +5260,9 @@ func (s *Server) handleArenaPair(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		pk := canonicalPairKey(v.Task, v.Segment, sa, sb)
-		globalPairVotes[pk]++
+		if countsInRating(v) {
+			globalPairVotes[pk]++
+		}
 		if voter != "" && v.Voter == voter && runstore.IsVerifiedVoterTier(v.VoterTier) == vid.verified {
 			voterSeenPairs[pk] = true
 		}
@@ -5578,10 +5605,9 @@ func (s *Server) handleArenaMedia(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	pairID, sideName := parts[0], parts[1]
-	s.mu.Lock()
-	p, ok := s.pairs[pairID]
-	s.mu.Unlock()
+	p, ok := s.openPair(pairID, s.filmVoter(r))
 	if !ok {
+		w.Header().Set("Cache-Control", "no-store")
 		writeErr(w, http.StatusNotFound, "pair not found")
 		return
 	}
@@ -5623,11 +5649,14 @@ func (s *Server) handleArenaVote(w http.ResponseWriter, r *http.Request) {
 		FooledA bool   `json:"fooled_a"`
 		FooledB bool   `json:"fooled_b"`
 		Voter   string `json:"voter"`
+		VoteKey string `json:"vote_key"`
+		Layout  string `json:"layout"` // "stacked" | "side"
+		WatchMs int64  `json:"watch_ms"`
 	}
 	if !decodeVoteBody(w, r, &req) {
 		return
 	}
-	if !voteFieldsWithinLimit(w, map[string]string{"pair_id": req.PairID, "outcome": req.Outcome, "voter": req.Voter}) {
+	if !voteFieldsWithinLimit(w, map[string]string{"pair_id": req.PairID, "outcome": req.Outcome, "voter": req.Voter, "vote_key": req.VoteKey}) {
 		return
 	}
 	switch req.Outcome {
@@ -5637,42 +5666,29 @@ func (s *Server) handleArenaVote(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.voteMu.Lock()
-	defer s.voteMu.Unlock()
-	s.mu.Lock()
-	p, ok := s.pairs[req.PairID]
-	voted := ok && p.Voted
-	s.mu.Unlock()
+	voter := strings.TrimSpace(req.Voter)
+	if vid.verified {
+		voter = vid.voter
+	}
+	p, ok := s.openPair(req.PairID, voterMark(vid, voter))
 	if !ok {
 		writeErr(w, http.StatusNotFound, "pair expired or not found")
 		return
 	}
-	if voted {
-		writeErr(w, http.StatusConflict, "pair already voted")
-		return
+	if voter == "" {
+		voter = nobody
 	}
+	// Everything that reads runs or old votes comes before the lock.
 	liveRunA, okA := s.resolveBlindRun(p.SideA)
 	liveRunB, okB := s.resolveBlindRun(p.SideB)
 	if !okA || !okB {
 		writeErr(w, http.StatusNotFound, "pair expired or not found")
 		return
 	}
-
-	voter := strings.TrimSpace(req.Voter)
-	if voter == "" {
-		voter = "local-voter"
-	}
-	if vid.verified {
-		voter = vid.voter
-		dup, err := s.verifiedArenaDuplicate(voter, p)
-		if err != nil {
-			writeErr(w, http.StatusInternalServerError, "could not check earlier votes")
-			return
-		}
-		if dup {
-			writeErr(w, http.StatusConflict, "you already voted on this matchup")
-			return
-		}
+	d, err := s.feedData()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "could not check earlier votes")
+		return
 	}
 	vote := runstore.VoteRecord{
 		ID:           randomHex(8),
@@ -5692,15 +5708,25 @@ func (s *Server) handleArenaVote(w http.ResponseWriter, r *http.Request) {
 		Light:        p.Light,
 		CreatedAt:    time.Now().UTC(),
 	}
-	if err := s.opts.Store.AppendVote(vote); err != nil {
+	if p.Nonce != nil {
+		vote.Round, vote.Pair, vote.Key = p.Round, hex.EncodeToString(p.Nonce[:]), req.VoteKey
+		if req.Layout == "stacked" || req.Layout == "side" {
+			vote.Layout = req.Layout
+		}
+		if req.WatchMs > 0 && req.WatchMs <= time.Hour.Milliseconds() {
+			vote.WatchMs = req.WatchMs
+		}
+	}
+	vote, refused, err := s.recordVote(p, d, vote)
+	if err != nil {
 		writeStoreErr(w, r, "could not store the vote", err)
 		return
 	}
-	s.mu.Lock()
-	p.Voted = true
-	s.mu.Unlock()
-
-	writeJSON(w, http.StatusOK, map[string]any{
+	if refused != "" {
+		writeErr(w, http.StatusConflict, refused)
+		return
+	}
+	reveal := map[string]any{
 		"recorded":    true,
 		"vote_id":     vote.ID,
 		"outcome":     vote.Outcome,
@@ -5713,7 +5739,44 @@ func (s *Server) handleArenaVote(w http.ResponseWriter, r *http.Request) {
 		"reveal_b":    publicBundle(liveRunB),
 		"real_take_a": p.SideA.RealTake,
 		"real_take_b": p.SideB.RealTake,
-	})
+	}
+	if p.Nonce != nil {
+		reveal["others"] = otherVoters(s.votes.on(filmsOf(vote)), vote)
+	}
+	writeJSON(w, http.StatusOK, reveal)
+}
+
+// recordVote stores a vote unless its pair was judged before, or its verified voter knows the
+// matchup. The same vote sent again carries the same key: it is not stored again, and the stored
+// one is returned. The lock covers only what decides that and the new line. The votes are read inside
+// it, so a vote that somebody else has stored a moment ago counts, too.
+func (s *Server) recordVote(p *blindPair, d *feedData, vote runstore.VoteRecord) (stored runstore.VoteRecord, refused string, err error) {
+	s.arenaVoteMu.Lock()
+	defer s.arenaVoteMu.Unlock()
+	if err := s.votes.update(); err != nil {
+		return vote, "", err
+	}
+	if p.Nonce != nil {
+		// The stored votes decide, so nothing can forget that a pair was judged.
+		if old, ok := s.votes.answer(*p.Nonce); ok {
+			if old.Key != "" && old.Key == vote.Key {
+				return old, "", nil
+			}
+			return old, "pair already voted", nil
+		}
+	} else if p.Voted {
+		return vote, "pair already voted", nil
+	}
+	if runstore.IsVerifiedVoterTier(vote.VoterTier) && d.duplicate(s.votes.of(ballotOwner(true, vote.Voter)), p) {
+		return vote, "you already voted on this matchup", nil
+	}
+	if err := s.votes.append(vote); err != nil {
+		return vote, "", err
+	}
+	s.mu.Lock()
+	p.Voted = true
+	s.mu.Unlock()
+	return vote, "", nil
 }
 
 // submitMemory is how much of a submission is held in memory. Files beyond it go to the
@@ -5736,6 +5799,7 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	defer s.runsChanged()
 	if err := r.ParseMultipartForm(submitMemory); err != nil {
 		if pathErr := (*os.PathError)(nil); errors.As(err, &pathErr) {
 			writeStoreErr(w, r, "failed to store submission", err)
@@ -6109,6 +6173,7 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	defer s.runsChanged()
 	rest := strings.TrimPrefix(r.URL.Path, "/api/v1/submissions/")
 	if strings.HasSuffix(rest, "/recipe") {
 		if r.Method != http.MethodPatch && r.Method != http.MethodPut && r.Method != http.MethodPost {
@@ -6964,6 +7029,8 @@ func (s *Server) handleSitemapXML(w http.ResponseWriter, r *http.Request) {
 		`<?xml version="1.0" encoding="UTF-8"?>` + "\n" +
 			`<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">` + "\n" +
 			`  <url><loc>https://realism.automagik.si/</loc><changefreq>daily</changefreq><priority>1.0</priority></url>` + "\n" +
+			`  <url><loc>https://realism.automagik.si/vote</loc><changefreq>daily</changefreq><priority>0.9</priority></url>` + "\n" +
+			`  <url><loc>https://realism.automagik.si/your-model</loc><changefreq>daily</changefreq><priority>0.8</priority></url>` + "\n" +
 			`  <url><loc>https://realism.automagik.si/compare</loc><changefreq>daily</changefreq><priority>0.8</priority></url>` + "\n" +
 			`  <url><loc>https://realism.automagik.si/rate</loc><changefreq>daily</changefreq><priority>0.8</priority></url>` + "\n" +
 			`  <url><loc>https://realism.automagik.si/about</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>` + "\n" +
