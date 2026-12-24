@@ -189,21 +189,23 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 		}
 	}
 
-	// Pictures and films wait next to the run until there is a verdict, see results.
-	res, err := newResults(bundle.Dir)
+	res, err := stageResults(bundle, opts)
 	if err != nil {
-		return runstore.EvalReport{}, notEvaluated(bundle, err)
+		return runstore.EvalReport{}, err
 	}
 	defer res.discard()
-	for _, left := range res.interrupted {
-		logStep("WARN: an earlier evaluation of this run was stopped while it saved. The results that it did not move are still in " + left)
+	finish := func() (runstore.EvalReport, error) {
+		if err := stopped(ctx, bundle); err != nil {
+			return runstore.EvalReport{}, err
+		}
+		return rep, res.save(store, rep)
 	}
 	shotDir, offRailDir, segDir := filepath.Join(res.dir, "screenshots"), filepath.Join(res.dir, "offrail"), filepath.Join(res.dir, "segments")
 
 	cfg, cfgFile, cfgRaw, cfgErr := loadSceneConfigBounded(workDir)
 	if cfgErr != nil {
 		rep.FailureReason = fmt.Sprintf("invalid realism.json/lmark.json: %v", cfgErr)
-		return rep, res.save(store, rep)
+		return finish()
 	}
 
 	if !isStarterHarness(bundle.Meta.Harness) {
@@ -211,13 +213,13 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 		if starterErr != nil {
 			rep.Passed = false
 			rep.FailureReason = fmt.Sprintf("starter verification failed: %v", starterErr)
-			return rep, res.save(store, rep)
+			return finish()
 		}
 		if unmodified {
 			rep.StarterUnmodified = true
 			rep.Passed = false
 			rep.FailureReason = starterUnmodifiedFailureReason
-			return rep, res.save(store, rep)
+			return finish()
 		}
 	}
 
@@ -229,9 +231,13 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 			rep.InstallExit = code
 			if code != 0 {
 				rep.FailureReason = fmt.Sprintf("install failed (exit %d): %s", code, tailLine(out))
-				return rep, res.save(store, rep)
+				return finish()
 			}
 		}
+	}
+
+	if err := stopped(ctx, bundle); err != nil {
+		return runstore.EvalReport{}, err
 	}
 
 	// 2. Build
@@ -244,12 +250,12 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 	rep.BuildSeconds = round2(time.Since(t0).Seconds())
 	if built.code != 0 {
 		rep.FailureReason = fmt.Sprintf("build failed (exit %d): %s", built.code, tailLine(built.out))
-		return rep, res.save(store, rep)
+		return finish()
 	}
 	const again = "evaluate the run again with `realism-bench eval`"
 	if built.unchecked != "" {
 		rep.FailureReason = uncheckedBundle(built.unchecked, again)
-		return rep, res.save(store, rep)
+		return finish()
 	}
 
 	// 3. Static Zero-Asset & Provenance Audit (runs after build so dist/ is scanned too)
@@ -268,6 +274,10 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 	rep.BuildSHA256 = audit.BuildSHA256
 	rep.Warnings = append(rep.Warnings, audit.Warnings...)
 
+	if err := stopped(ctx, bundle); err != nil {
+		return runstore.EvalReport{}, err
+	}
+
 	// 4. Optional unit tests
 	if strings.TrimSpace(cfg.Test) != "" {
 		code, out := runShell(ctx, workDir, cfg.Test, 2*time.Minute, nil)
@@ -282,13 +292,17 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 		railBytes, rReadErr = tasks.ReadBoundedRegularFileInDir(workDir, "rail.json", maxStarterFileBytes)
 		if rReadErr != nil {
 			rep.FailureReason = fmt.Sprintf("read rail.json: %v", rReadErr)
-			return rep, res.save(store, rep)
+			return finish()
 		}
 	}
 	rail, rerr := ParseRail(railBytes)
 	if rerr != nil {
 		rep.FailureReason = fmt.Sprintf("parse rail.json: %v", rerr)
-		return rep, res.save(store, rep)
+		return finish()
+	}
+
+	if err := stopped(ctx, bundle); err != nil {
+		return runstore.EvalReport{}, err
 	}
 
 	// 6. Start local static server on an ephemeral port
@@ -296,7 +310,7 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 	rep.HTTPStatus = httpStatus
 	if srvErr != nil {
 		rep.FailureReason = srvErr.Error()
-		return rep, res.save(store, rep)
+		return finish()
 	}
 	stopServer := sync.OnceFunc(func() { stopProcessGroup(srvCmd) })
 	defer stopServer()
@@ -322,8 +336,8 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 
 	logStep("[2/4] Running Chrome conformance, tile determinism, counterfactual & 4-angle off-rail probes…")
 	probeRes, probeErr := runSceneProbes(ctx, sess.cdp, baseURL, rep.EvalSeed, task, rail, pol, shotDir, offRailDir, &rep)
-	if err := ctx.Err(); err != nil {
-		return runstore.EvalReport{}, notEvaluated(bundle, err)
+	if err := stopped(ctx, bundle); err != nil {
+		return runstore.EvalReport{}, err
 	}
 
 	// 8. Seek-stepped master showcase.mp4 + Arena segment videos (frame-by-frame, independent of live FPS!)
@@ -409,8 +423,8 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 		rep.FailureReason = fmt.Sprintf("video capture failed: %v", filmErr)
 	}
 
-	if err := ctx.Err(); err != nil {
-		return runstore.EvalReport{}, notEvaluated(bundle, err)
+	if err := stopped(ctx, bundle); err != nil {
+		return runstore.EvalReport{}, err
 	}
 	// A run that failed the gate keeps its verdict: no frame rate can change it.
 	rate := rateKeepsVerdict
@@ -438,7 +452,7 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 		}
 	}
 
-	return rep, res.save(store, rep)
+	return finish()
 }
 
 // minNonBlankRatio is the smallest part of a picture that differs from its most frequent color.

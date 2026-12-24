@@ -1258,7 +1258,7 @@ func TestFix47StarterGateNewlyAddedSceneFiles(t *testing.T) {
 		}
 		railJSON := `{"scene":"custom-additive-rain","duration_s":2,"fps":24,"keys":[{"t":0,"pos":[0,1,3],"target":[0,1,0],"vfov":50},{"t":2,"pos":[0,1,3],"target":[0,1,0],"vfov":50}]}`
 		taskJSON := `{"id":"custom-additive-rain","title":"Additive Rain","kind":"scene","suite_version":"2.0","protocol_version":"1.0","starter_dir":"starter","scene":{"tier":"anchored","duration_s":2,"capture":{"width":640,"height":360,"fps":24},"rail":"rail.json","checkpoints_s":[0.5,1.5],"zero_asset":true}}`
-		cfgBody := `{"install":"","build":"","serve":"node serve.mjs --port {port}","port":0,"entry":"/"}`
+		cfgBody := `{"install":"exit 3","build":"","serve":"node serve.mjs --port {port}","port":0,"entry":"/"}`
 		mainJS := "export async function render() {\n  try {\n    const mod = await import('./rain.mjs');\n    return mod.renderRain();\n  } catch {\n    return '<svg></svg>';\n  }\n}\n"
 		indexHTML := "<!doctype html><html><body><script type=\"module\">import { render } from './src/main.js'; render();</script></body></html>\n"
 		if err := os.WriteFile(filepath.Join(taskDir, "task.json"), []byte(taskJSON), 0o644); err != nil {
@@ -1358,12 +1358,13 @@ func TestFix47StarterGateNewlyAddedSceneFiles(t *testing.T) {
 		if chkRep.StarterUnmodified {
 			t.Fatalf("Check(submission) set StarterUnmodified=true despite added src/rain.mjs: %+v", chkRep)
 		}
-		runRep, err := Run(ctx, store, runID, Options{})
+		// The install fails, so Run ends right after the starter gate.
+		runRep, err := Run(context.Background(), store, runID, Options{})
 		if err != nil {
 			t.Fatalf("Run(submission): %v", err)
 		}
-		if runRep.StarterUnmodified {
-			t.Fatalf("Run(submission) set StarterUnmodified=true despite added src/rain.mjs: %+v", runRep)
+		if runRep.StarterUnmodified || runRep.InstallExit != 3 {
+			t.Fatalf("Run(submission) did not get past the starter gate to the install despite added src/rain.mjs: %+v", runRep)
 		}
 	})
 

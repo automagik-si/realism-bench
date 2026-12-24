@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -98,5 +99,16 @@ window.lmark = {
 	stVid, err := os.Stat(filepath.Join(dir, "showcase.mp4"))
 	if err != nil || stVid.Size() < 1024 {
 		t.Fatalf("showcase.mp4 missing or empty: err=%v size=%v", err, stVid)
+	}
+	var files []string
+	for _, pattern := range []string{"*", "*/*.png", "../.eval-*"} {
+		found, _ := filepath.Glob(filepath.Join(dir, pattern))
+		for _, f := range found {
+			rel, _ := filepath.Rel(dir, f)
+			files = append(files, rel)
+		}
+	}
+	if want := []string{"eval.json", "meta.json", "offrail", "screenshots", "segments", "showcase.mp4", "workspace", "screenshots/desktop-1440.png", "screenshots/mobile-390.png"}; !slices.Equal(files, want) {
+		t.Errorf("the run has %q, want %q", files, want)
 	}
 }
