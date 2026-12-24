@@ -66,8 +66,9 @@ func noStagingLeft(t *testing.T, dir string) {
 	}
 }
 
-// stopAt runs the evaluation, stops it when the file mark appears, and checks that nothing changed.
-func stopAt(t *testing.T, st *runstore.Store, id, dir, mark string, opts Options) {
+// stopAt evaluates the run in dir, stops that when the file mark appears, and checks that there is no verdict and
+// that nothing changed. mark can be a pattern.
+func stopAt(t *testing.T, dir, mark, want string, evaluate func(context.Context) (runstore.EvalReport, error)) {
 	t.Helper()
 	before := folderState(t, dir)
 	ctx, cancel := context.WithCancel(t.Context())
@@ -78,14 +79,14 @@ func stopAt(t *testing.T, st *runstore.Store, id, dir, mark string, opts Options
 	}
 	done := make(chan result, 1)
 	go func() {
-		rep, err := Run(ctx, st, id, opts)
+		rep, err := evaluate(ctx)
 		done <- result{rep, err}
 	}()
 	waitForFile(t, mark)
 	cancel()
 	select {
 	case r := <-done:
-		if !errors.Is(r.err, context.Canceled) || !strings.Contains(r.err.Error(), "was not evaluated") {
+		if !errors.Is(r.err, context.Canceled) || !strings.Contains(r.err.Error(), want) {
 			t.Errorf("got err=%v, reason %q", r.err, r.rep.FailureReason)
 		}
 	case <-hangtest.TimedOut():
@@ -97,25 +98,59 @@ func stopAt(t *testing.T, st *runstore.Store, id, dir, mark string, opts Options
 	noStagingLeft(t, dir)
 }
 
+// The same goes for the check of a scene that has no run yet.
 func TestStoppedEvaluationSavesNoVerdict(t *testing.T) {
 	// The server is ended with SIGTERM, which its shell would not survive long enough to show that it had
 	// started. Programs inherit that a signal is ignored.
 	signal.Ignore(syscall.SIGTERM)
 	defer signal.Reset(syscall.SIGTERM)
-	steps := []string{"install", "build", "test", "serve"}
-	for _, kind := range []string{"scene", "app"} {
-		for i, step := range steps {
-			t.Run(kind+" "+step, func(t *testing.T) {
+	for _, tc := range []struct {
+		kind  string
+		gate  int
+		steps []string
+	}{
+		{"scene", runstore.FirstGate, []string{"install", "build", "test", "serve"}},
+		{"season scene", runstore.SeasonGate, []string{"build", "vite", "test", "serve"}}, // our own build comes second
+		{"app", 0, []string{"install", "build", "test", "serve"}},
+		{"check", runstore.FirstGate, []string{"install", "build", "serve"}},
+		{"season check", runstore.SeasonGate, []string{"build", "vite", "serve"}},
+	} {
+		for i, step := range tc.steps {
+			t.Run(tc.kind+" "+step, func(t *testing.T) {
+				if _, err := exec.LookPath("node"); tc.gate == runstore.SeasonGate && err != nil {
+					t.Skip("no node here")
+				}
 				marks := t.TempDir()
 				commands := map[string]string{}
-				for _, name := range steps {
+				for _, name := range []string{"install", "build", "test", "serve"} {
 					commands[name] = "touch '" + filepath.Join(marks, name) + "'"
 				}
 				commands["build"] += "; mkdir -p dist; echo x > dist/index.html"
 				commands[step] += "; exec sleep 100"
-				st, id, dir := runWithCommands(t, kind == "scene", commands)
-				stopAt(t, st, id, dir, filepath.Join(marks, step), Options{SkipVideo: true, SkipFPS: true})
-				for _, later := range steps[i+1:] {
+				st, id, dir := runWithCommands(t, tc.kind != "app", commands)
+				workDir := filepath.Join(dir, "workspace")
+				if tc.gate == runstore.SeasonGate {
+					vite := "fs.writeFileSync('" + filepath.Join(marks, "vite") + "', '');"
+					if step == "vite" {
+						vite += " await new Promise((done) => setTimeout(done, 1e5));"
+					}
+					writeTexts(t, workDir, map[string]string{
+						"node_modules/vite/package.json": `{"type":"module","main":"i.js"}`,
+						"node_modules/vite/i.js":         strings.NewReplacer("BREAK", vite, "SCENE", "{}", "IDS", "[process.cwd() + '/package.json']").Replace(standInVite),
+					})
+				}
+				pol := DefaultPolicy()
+				pol.Gate = tc.gate
+				want, evaluate := "was not evaluated", func(ctx context.Context) (runstore.EvalReport, error) {
+					return Run(ctx, st, id, Options{SkipVideo: true, SkipFPS: true, Policy: &pol})
+				}
+				if strings.HasSuffix(tc.kind, "check") {
+					want, evaluate = "could not be checked", func(ctx context.Context) (runstore.EvalReport, error) {
+						return Check(ctx, workDir, CheckOptions{AllowStarter: true, Policy: &pol})
+					}
+				}
+				stopAt(t, dir, filepath.Join(marks, step), want, evaluate)
+				for _, later := range tc.steps[i+1:] {
 					if _, err := os.Stat(filepath.Join(marks, later)); err == nil {
 						t.Errorf("%s ran after the stop", later)
 					}
@@ -137,12 +172,11 @@ func TestLiveChromeStoppedAppRunKeepsItsPictures(t *testing.T) {
 		t.Run(step, func(t *testing.T) {
 			mark := filepath.Join(t.TempDir(), step)
 			st, id, dir := runWithCommands(t, false, map[string]string{"serve": "exec node server.mjs"})
-			// The film begins 0.8 s after its page is loaded.
 			server := `import { createServer } from 'node:http';
 import { writeFileSync } from 'node:fs';
 let loads = 0;
 createServer((req, res) => {
-  if (req.url === '/' && ++loads === ` + map[string]string{"narrow": "2", "film": "3"}[step] + `) setTimeout(() => writeFileSync('` + mark + `', ''), loads === 3 ? 3000 : 0);
+  if (req.url === '/' && ++loads === 2) writeFileSync('` + mark + `', '');
   res.setHeader('Content-Type', 'text/html');
   res.end('<body style="background:linear-gradient(red,blue);height:100vh">x</body>');
 }).listen(process.env.PORT, '127.0.0.1');
@@ -155,7 +189,12 @@ createServer((req, res) => {
 			if err := os.WriteFile(filepath.Join(dir, "screenshots", "desktop-1440.png"), []byte("old picture"), 0o644); err != nil {
 				t.Fatal(err)
 			}
-			stopAt(t, st, id, dir, mark, Options{})
+			if step == "film" { // ffmpeg opens it only after 5 s of the film
+				mark = filepath.Join(filepath.Dir(dir), resultsPrefix+"*", runstore.MasterFilmFile)
+			}
+			stopAt(t, dir, mark, "was not evaluated", func(ctx context.Context) (runstore.EvalReport, error) {
+				return Run(ctx, st, id, Options{})
+			})
 		})
 	}
 }

@@ -641,11 +641,8 @@ func TestIsStarterSceneUnmodified(t *testing.T) {
 			NoBuild:      true,
 			AllowStarter: false,
 		})
-		if err != nil {
-			t.Fatalf("Check returned unexpected error: %v", err)
-		}
-		if rep.StarterUnmodified {
-			t.Fatalf("expected Check StarterUnmodified=false when workspace adds realism.json over legacy lmark.json starter, got %+v", rep)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected Check to stop only after the starter gate when workspace adds realism.json over legacy lmark.json starter, got err=%v %+v", err, rep)
 		}
 	})
 }
@@ -718,7 +715,7 @@ func TestCheckIndexHTMLStrictSHA256(t *testing.T) {
 			}
 
 			// Use an already-cancelled context with NoBuild so non-starter cases stop immediately
-			// after passing the starter gate without launching Chrome.
+			// after passing the starter gate, without a verdict and without launching Chrome.
 			ctx, cancel := context.WithCancel(context.Background())
 			cancel()
 			rep, err := Check(ctx, workDir, CheckOptions{
@@ -726,11 +723,8 @@ func TestCheckIndexHTMLStrictSHA256(t *testing.T) {
 				NoBuild:      true,
 				AllowStarter: false,
 			})
-			if err != nil {
-				t.Fatalf("Check returned unexpected error: %v", err)
-			}
-			if rep.StarterUnmodified != tc.wantStarterUnmod {
-				t.Fatalf("Check StarterUnmodified = %v, want %v (FailureReason=%q)", rep.StarterUnmodified, tc.wantStarterUnmod, rep.FailureReason)
+			if rep.StarterUnmodified != tc.wantStarterUnmod || (err == nil) != tc.wantStarterUnmod || (err != nil && !errors.Is(err, context.Canceled)) {
+				t.Fatalf("Check StarterUnmodified = %v, want %v (FailureReason=%q, err=%v)", rep.StarterUnmodified, tc.wantStarterUnmod, rep.FailureReason, err)
 			}
 		})
 	}
@@ -1345,18 +1339,15 @@ func TestFix47StarterGateNewlyAddedSceneFiles(t *testing.T) {
 			t.Fatalf("submission with added src/rain.mjs = (%v, %v), want (false, nil)", unmod, err)
 		}
 
-		// Both Check and Run must proceed past the starter gate (StarterUnmodified == false).
+		// Both Check and Run must proceed past the starter gate. Check is stopped right after it.
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 		chkRep, err := Check(ctx, workDir, CheckOptions{
 			TaskID:  taskID,
 			NoBuild: true,
 		})
-		if err != nil {
-			t.Fatalf("Check(submission): %v", err)
-		}
-		if chkRep.StarterUnmodified {
-			t.Fatalf("Check(submission) set StarterUnmodified=true despite added src/rain.mjs: %+v", chkRep)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Check(submission) did not get past the starter gate despite added src/rain.mjs: err=%v %+v", err, chkRep)
 		}
 		// The install fails, so Run ends right after the starter gate.
 		runRep, err := Run(context.Background(), store, runID, Options{})

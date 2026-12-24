@@ -1923,6 +1923,16 @@ func Check(ctx context.Context, workDir string, opts CheckOptions) (runstore.Eva
 			return rep, nil
 		}
 	}
+	// From here on programs of the scene run. What one looks like that was ended by a stop is no fault of the scene.
+	finish := func() (runstore.EvalReport, error) {
+		if err := ctx.Err(); err != nil {
+			return runstore.EvalReport{}, notChecked(err)
+		}
+		return rep, nil
+	}
+	if ctx.Err() != nil {
+		return finish()
+	}
 	var built sceneBuild
 	if !opts.NoBuild {
 		if strings.TrimSpace(cfg.Install) != "" {
@@ -1931,7 +1941,7 @@ func Check(ctx context.Context, workDir string, opts CheckOptions) (runstore.Eva
 				rep.InstallExit = code
 				if code != 0 {
 					rep.FailureReason = fmt.Sprintf("install failed (%d): %s", code, tailLine(out))
-					return rep, nil
+					return finish()
 				}
 			}
 		}
@@ -1944,11 +1954,11 @@ func Check(ctx context.Context, workDir string, opts CheckOptions) (runstore.Eva
 		rep.BuildSeconds = round2(time.Since(t0).Seconds())
 		if built.code != 0 {
 			rep.FailureReason = fmt.Sprintf("build failed (%d): %s", built.code, tailLine(built.out))
-			return rep, nil
+			return finish()
 		}
 		if built.unchecked != "" {
 			rep.FailureReason = uncheckedBundle(built.unchecked, "run the check again")
-			return rep, nil
+			return finish()
 		}
 	}
 
@@ -1975,7 +1985,7 @@ func Check(ctx context.Context, workDir string, opts CheckOptions) (runstore.Eva
 	rep.HTTPStatus = httpStatus
 	if srvErr != nil {
 		rep.FailureReason = srvErr.Error()
-		return rep, nil
+		return finish()
 	}
 	defer stopProcessGroup(srvCmd)
 

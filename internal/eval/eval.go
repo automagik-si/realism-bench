@@ -266,6 +266,8 @@ func runShell(ctx context.Context, dir, script string, timeout time.Duration, ex
 	return code, out
 }
 
+var closeOutput = (*os.File).Close // a variable only for the tests
+
 // runShellTimed also gives the time of the command itself, without the wait for what it left behind.
 func runShellTimed(caller context.Context, dir, script string, timeout time.Duration, extraEnv []string) (int, string, time.Duration) {
 	start := time.Now()
@@ -278,7 +280,7 @@ func runShellTimed(caller context.Context, dir, script string, timeout time.Dura
 	if err != nil {
 		return 1, err.Error(), 0
 	}
-	defer r.Close()
+	defer func() { go closeOutput(r) }() // on Windows it can wait for the read below, and so for any program that is left
 	cmd := exec.Command("sh", "-c", script)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), extraEnv...)

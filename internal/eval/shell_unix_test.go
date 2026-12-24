@@ -121,17 +121,43 @@ func TestRunShellWithoutWaitExit(t *testing.T) {
 			dir := t.TempDir()
 			start := time.Now()
 			code, out := runShell(t.Context(), dir, tc.script, 2*time.Second, nil)
+			took := time.Since(start)
 			pid := sleeper(t, dir)
 			if code != tc.code || out != tc.out {
 				t.Errorf("got %d %q, want %d %q", code, out, tc.code, tc.out)
 			}
-			if took := time.Since(start); took > 40*time.Second {
+			// 2 s are the time limit, and 1 s is for the output, which stays open. A wait for the group takes 5 s more.
+			if took > 7*time.Second {
 				t.Errorf("it took %v", took)
 			}
 			if !running(pid) {
 				t.Error("somebody signalled the group")
 			}
 		})
+	}
+}
+
+// On Windows, closing the output can wait as long as a program has it open. That must not hold us up.
+func TestRunShellDoesNotWaitForTheClose(t *testing.T) {
+	old := closeOutput
+	t.Cleanup(func() { closeOutput = old })
+	ended := make(chan struct{})
+	defer close(ended)
+	closeOutput = func(f *os.File) error {
+		<-ended
+		return old(f)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if code, out := runShell(t.Context(), t.TempDir(), "echo ok", time.Minute, nil); code != 0 || out != "ok\n" {
+			t.Errorf("got %d %q", code, out)
+		}
+	}()
+	select {
+	case <-done:
+	case <-hangtest.TimedOut():
+		hangtest.Fatalf(t, "it waits for ever")
 	}
 }
 

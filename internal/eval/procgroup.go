@@ -58,7 +58,7 @@ func (g *processGroup) collect() error {
 		g.kill = nil
 		g.mu.Unlock()
 		g.err = g.cmd.Wait()
+		waitProcessGroupGone(g.cmd)
 	}
-	waitProcessGroupGone(g.cmd)
 	return g.err
 }
