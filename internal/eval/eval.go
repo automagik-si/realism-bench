@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -134,6 +135,7 @@ func Run(ctx context.Context, store *runstore.Store, runID string, opts Options)
 	var srvLog lockedBuffer
 	srvCmd.Stdout = &srvLog
 	srvCmd.Stderr = &srvLog
+	srvCmd.WaitDelay = time.Second // a program that left the group can keep the output open
 	if err := srvCmd.Start(); err != nil {
 		rep.FailureReason = fmt.Sprintf("start serve: %v", err)
 		_ = store.SaveEval(bundle.Dir, rep)
@@ -242,22 +244,80 @@ func parseLenientConfig(raw []byte) (app.Config, error) {
 	}, nil
 }
 
+// runShell runs a command of a scene and gives its exit code and output. Programs that the command leaves behind
+// may write until the timeout. Then they are ended, and the exit code of the command still counts. If the caller
+// gives up in the meantime, the command has not succeeded.
 func runShell(ctx context.Context, dir, script string, timeout time.Duration, extraEnv []string) (int, string) {
-	cctx, cancel := context.WithTimeout(ctx, timeout)
+	code, out, _ := runShellTimed(ctx, dir, script, timeout, extraEnv)
+	return code, out
+}
+
+// runShellTimed also gives the time of the command itself, without the wait for what it left behind.
+func runShellTimed(caller context.Context, dir, script string, timeout time.Duration, extraEnv []string) (int, string, time.Duration) {
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(caller, timeout)
 	defer cancel()
-	cmd := exec.CommandContext(cctx, "sh", "-c", script)
+	if err := ctx.Err(); err != nil {
+		return -1, "not started: " + err.Error(), 0
+	}
+	r, w, err := os.Pipe()
+	if err != nil {
+		return 1, err.Error(), 0
+	}
+	defer r.Close()
+	cmd := exec.Command("sh", "-c", script)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), extraEnv...)
+	cmd.Stdout, cmd.Stderr = w, w
+	var group processGroup
+	group.lead(cmd)
+	err = cmd.Start()
+	_ = w.Close()
+	if err != nil {
+		return 1, err.Error(), 0
+	}
+
 	var out lockedBuffer
-	cmd.Stdout, cmd.Stderr = &out, &out
-	err := cmd.Run()
-	if err == nil {
-		return 0, out.String()
+	written, exited := make(chan struct{}), make(chan struct{})
+	go func() {
+		_, _ = io.Copy(&out, r) // ends when no program has the output open
+		close(written)
+	}()
+	go func() {
+		group.awaitExit()
+		close(exited)
+	}()
+	select {
+	case <-exited:
+	case <-ctx.Done():
+	}
+	took := time.Since(start)
+	select {
+	case <-written:
+	case <-ctx.Done():
+	}
+	stopped := caller.Err()
+	select {
+	case <-exited:
+	default:
+		_ = group.killGroup()
+		<-exited
+	}
+	err = group.collect()
+	select {
+	case <-written:
+	case <-time.After(time.Second): // a program that is out of our reach can keep the output open
 	}
 	if ee, ok := err.(*exec.ExitError); ok {
-		return ee.ExitCode(), out.String()
+		return ee.ExitCode(), out.String(), took
 	}
-	return 1, out.String() + "\n" + err.Error()
+	if err != nil {
+		return 1, out.String() + "\n" + err.Error(), took
+	}
+	if stopped != nil {
+		return -1, out.String() + "\n" + stopped.Error(), took
+	}
+	return 0, out.String(), took
 }
 
 func pickPort() (int, error) {

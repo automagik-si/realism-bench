@@ -368,6 +368,7 @@ func TestBuildWithoutRecord(t *testing.T) {
 		name, build, script, broken, settings, ids string
 		noDist                                     bool // the scene comes without one
 		code                                       int
+		limit                                      time.Duration
 		log, unchecked, want, warning              string
 	}{
 		{name: "plain"},
@@ -390,7 +391,8 @@ func TestBuildWithoutRecord(t *testing.T) {
 		{name: "a command that leaves a link", script: same + " && ln -s index.html dist/x.html", noDist: true, want: other},
 		{name: "a command that leaves a device", script: same + " && ln -s /dev/zero dist/x.js", noDist: true, want: other},
 		{name: "more after the build", script: same + " && cp package.json dist/x.js", noDist: true, want: other},
-		{name: "two builds share the time", script: "sleep 2 && " + same, noDist: true, broken: "await new Promise((done) => setTimeout(done, 2000));", code: -1},
+		{name: "two builds share the time", script: "sleep 2 && " + same, noDist: true, broken: "await new Promise((done) => setTimeout(done, 2000));", code: -1, limit: 3 * time.Second},
+		{name: "a program left behind does not use up the time", script: "(sleep 30 &) ; " + same, noDist: true, limit: 10 * time.Second},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -405,10 +407,10 @@ func TestBuildWithoutRecord(t *testing.T) {
 				delete(files, "dist/old.js")
 			}
 			writeTexts(t, dir, files)
-			if tc.code == -1 {
+			if tc.limit > 0 {
 				old := buildTimeout
 				t.Cleanup(func() { buildTimeout = old })
-				buildTimeout = 3 * time.Second
+				buildTimeout = tc.limit
 			}
 			pol := DefaultPolicy()
 			pol.Gate = runstore.SeasonGate
