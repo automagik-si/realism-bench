@@ -21,6 +21,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -5996,6 +5997,16 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	for _, kind := range []string{"video", "screenshots", "offrail", "segments"} {
+		// A file without a name arrives as a text field. Any other name will do for the video.
+		if len(r.MultipartForm.Value[kind]) > 0 || kind != "video" && slices.ContainsFunc(r.MultipartForm.File[kind], func(fh *multipart.FileHeader) bool {
+			return !isFileName(filepath.Base(fh.Filename))
+		}) {
+			writeErr(w, http.StatusBadRequest, "missing or invalid file name in "+kind)
+			return
+		}
+	}
+
 	runID, dir, err := s.opts.Store.NewRunDir(meta.Task, meta.Harness, meta.Model)
 	if err != nil {
 		writeStoreErr(w, r, "failed to store submission", err)
@@ -6022,7 +6033,13 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// saveSubmission fills the folder of a new run. It is a run only with meta.json, which comes last.
+// isFileName tells whether a name from filepath.Base can name a file.
+func isFileName(base string) bool {
+	return base != "." && base != ".." && base != string(filepath.Separator)
+}
+
+// saveSubmission fills the folder of a new run. It is a run only with meta.json, which comes last. The names of the
+// files have been checked.
 func (s *Server) saveSubmission(dir string, files map[string][]*multipart.FileHeader, meta runstore.RunMeta, ev runstore.EvalReport, judge *runstore.JudgeReport) error {
 	save := func(target string, fh *multipart.FileHeader) error {
 		f, err := fh.Open()
@@ -6040,11 +6057,7 @@ func (s *Server) saveSubmission(dir string, files map[string][]*multipart.FileHe
 	}
 	for _, kind := range []string{"screenshots", "offrail", "segments"} {
 		for _, fh := range files[kind] {
-			name := filepath.Base(fh.Filename)
-			if name == "." || name == ".." || name == string(filepath.Separator) {
-				continue
-			}
-			if err := save(filepath.Join(dir, kind, name), fh); err != nil {
+			if err := save(filepath.Join(dir, kind, filepath.Base(fh.Filename)), fh); err != nil {
 				return err
 			}
 		}
@@ -6554,7 +6567,7 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 	case "video":
 		target = filepath.Join(dir, "showcase.mp4")
 	case "screenshots", "offrail", "segments":
-		if name == "" || name == "." || name == ".." || name == string(filepath.Separator) || len(name) > 255 || strings.ContainsFunc(name, unicode.IsControl) {
+		if !isFileName(name) || len(name) > 255 || strings.ContainsFunc(name, unicode.IsControl) {
 			writeErr(w, http.StatusBadRequest, "missing or invalid file name")
 			return
 		}

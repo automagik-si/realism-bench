@@ -370,7 +370,6 @@ func TestSubmissionInOneRequestHasTheLimit(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		name   string
-		memory int64 // for the parsed form
 		fields map[string]string
 		files  []formFile
 		want   string // "" for a run that is stored
@@ -429,6 +428,31 @@ func TestSubmissionInOneRequestHasTheLimit(t *testing.T) {
 		}()
 		wantAnswer(t, code, http.StatusRequestEntityTooLarge)
 	})
+}
+
+// No run may silently lose a file.
+func TestSubmissionRefusesFilesWithoutAName(t *testing.T) {
+	st, ts := webCopyServer(t)
+	fields := map[string]string{"meta": `{"task":"r-rain-window","suite_version":"2.0","user":"demo","harness":"omp","model":"Qwen/Qwen4-35B-A3B"}`, "eval": `{"passed":true}`}
+	refused := []formFile{{"video", "", "x"}}
+	for _, kind := range []string{"screenshots", "offrail", "segments"} {
+		for _, name := range []string{"", ".", "..", "/", "a/.."} {
+			refused = append(refused, formFile{kind, name, "x"})
+		}
+	}
+	for _, f := range refused {
+		code, reply := postForm(t, ts, fields, formFile{f.field, "good.png", "x"}, f)
+		if code != http.StatusBadRequest || !strings.Contains(reply, "missing or invalid file name in "+f.field) {
+			t.Errorf("%s %q: got %d %s", f.field, f.name, code, reply)
+		}
+	}
+	if n := countRunDirs(t, st); n != 0 {
+		t.Errorf("%d runs, want 0", n)
+	}
+	// The name of the video was never used, and a folder in front of a name does not matter.
+	if code, reply := postForm(t, ts, fields, formFile{"video", ".", "x"}, formFile{"screenshots", "a/b.png", "x"}); code != http.StatusCreated {
+		t.Errorf("got %d %s", code, reply)
+	}
 }
 
 func checkSubmission(t *testing.T, st *runstore.Store, code int, reply, refusal string) {
