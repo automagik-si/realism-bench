@@ -74,12 +74,23 @@ func Run(ctx context.Context, store *runstore.Store, runID string, opts Options)
 		PageErrors:    []string{},
 	}
 
+	res, err := stageResults(bundle, opts)
+	if err != nil {
+		return runstore.EvalReport{}, err
+	}
+	defer res.discard()
+	finish := func() (runstore.EvalReport, error) {
+		if err := stopped(ctx, bundle); err != nil {
+			return runstore.EvalReport{}, err
+		}
+		return rep, res.save(store, rep)
+	}
+
 	cfg, _, _, cfgErr := loadSceneConfigBounded(workDir)
 	if cfgErr != nil {
 		rep.Passed = false
 		rep.FailureReason = fmt.Sprintf("invalid lmark.json: %v", cfgErr)
-		_ = store.SaveEval(bundle.Dir, rep)
-		return rep, nil
+		return finish()
 	}
 
 	// 1. Install (skip if empty or node_modules already present)
@@ -90,10 +101,13 @@ func Run(ctx context.Context, store *runstore.Store, runID string, opts Options)
 			if code != 0 {
 				rep.Passed = false
 				rep.FailureReason = fmt.Sprintf("install failed (exit %d): %s", code, tailLine(out))
-				_ = store.SaveEval(bundle.Dir, rep)
-				return rep, nil
+				return finish()
 			}
 		}
+	}
+
+	if err := stopped(ctx, bundle); err != nil {
+		return runstore.EvalReport{}, err
 	}
 
 	// 2. Build
@@ -105,9 +119,12 @@ func Run(ctx context.Context, store *runstore.Store, runID string, opts Options)
 		if code != 0 {
 			rep.Passed = false
 			rep.FailureReason = fmt.Sprintf("build failed (exit %d): %s", code, tailLine(out))
-			_ = store.SaveEval(bundle.Dir, rep)
-			return rep, nil
+			return finish()
 		}
+	}
+
+	if err := stopped(ctx, bundle); err != nil {
+		return runstore.EvalReport{}, err
 	}
 
 	// 3. Tests
@@ -117,14 +134,17 @@ func Run(ctx context.Context, store *runstore.Store, runID string, opts Options)
 		rep.TestsPassed, rep.TestsFailed = parseTestCounts(out)
 	}
 
+	if err := stopped(ctx, bundle); err != nil {
+		return runstore.EvalReport{}, err
+	}
+
 	// 4. Serve submission on an ephemeral port
 	port := cfg.Port
 	if port == 0 {
 		p, err := pickPort()
 		if err != nil {
 			rep.FailureReason = fmt.Sprintf("pick port: %v", err)
-			_ = store.SaveEval(bundle.Dir, rep)
-			return rep, nil
+			return finish()
 		}
 		port = p
 	}
@@ -138,8 +158,7 @@ func Run(ctx context.Context, store *runstore.Store, runID string, opts Options)
 	srvCmd.WaitDelay = time.Second // a program that left the group can keep the output open
 	if err := srvCmd.Start(); err != nil {
 		rep.FailureReason = fmt.Sprintf("start serve: %v", err)
-		_ = store.SaveEval(bundle.Dir, rep)
-		return rep, nil
+		return finish()
 	}
 	defer func() {
 		stopProcessGroupWithGrace(srvCmd, 250*time.Millisecond)
@@ -154,28 +173,24 @@ func Run(ctx context.Context, store *runstore.Store, runID string, opts Options)
 	rep.HTTPStatus = status
 	if err != nil || status >= 400 {
 		rep.FailureReason = fmt.Sprintf("serve did not reach HTTP 200 (status=%d, err=%v): %s", status, err, tailLine(srvLog.String()))
-		_ = store.SaveEval(bundle.Dir, rep)
-		return rep, nil
+		return finish()
 	}
 
 	// 5. Real Chrome CDP visual audit + showcase.mp4 capture
-	shotDir := filepath.Join(bundle.Dir, "screenshots")
-	_ = os.MkdirAll(shotDir, 0o755)
 	videoOut := ""
 	if !opts.SkipVideo {
-		videoOut = filepath.Join(bundle.Dir, "showcase.mp4")
+		videoOut = filepath.Join(res.dir, "showcase.mp4")
 	}
-	cdpRes, cdpErr := inspectWithChrome(ctx, baseURL, task, shotDir, videoOut)
-	if err := ctx.Err(); err != nil {
-		return runstore.EvalReport{}, notEvaluated(bundle, err)
+	cdpRes, cdpErr := inspectWithChrome(ctx, baseURL, task, filepath.Join(res.dir, "screenshots"), videoOut)
+	if err := stopped(ctx, bundle); err != nil {
+		return runstore.EvalReport{}, err
 	}
 	if errors.Is(cdpErr, errChromeStart) {
 		return runstore.EvalReport{}, notEvaluated(bundle, cdpErr)
 	}
 	if cdpErr != nil {
 		rep.FailureReason = fmt.Sprintf("browser eval error: %v", cdpErr)
-		_ = store.SaveEval(bundle.Dir, rep)
-		return rep, nil
+		return finish()
 	}
 
 	rep.ConsoleErrors = cdpRes.ConsoleErrors
@@ -190,6 +205,8 @@ func Run(ctx context.Context, store *runstore.Store, runID string, opts Options)
 	rep.Screenshots = cdpRes.Screenshots
 	if cdpRes.VideoRecorded {
 		rep.VideoFile = "showcase.mp4"
+	} else if videoOut != "" {
+		_ = os.Remove(videoOut) // a part of a film
 	}
 
 	// Pass criteria: build OK, tests OK (if declared), HTTP 200, non-blank (>1% non-modal pixels), zero page errors
@@ -209,10 +226,7 @@ func Run(ctx context.Context, store *runstore.Store, runID string, opts Options)
 		}
 	}
 
-	if err := store.SaveEval(bundle.Dir, rep); err != nil {
-		return rep, err
-	}
-	return rep, nil
+	return finish()
 }
 
 func parseLenientConfig(raw []byte) (app.Config, error) {
@@ -397,4 +411,27 @@ func round3(v float64) float64 { return float64(int(v*1000+0.5)) / 1000 }
 // without a new verdict, so it can be evaluated again.
 func notEvaluated(bundle runstore.RunBundle, err error) error {
 	return fmt.Errorf("run %s was not evaluated (evaluate it again with `realism-bench eval %s`): %w", bundle.Meta.ID, bundle.Meta.ID, err)
+}
+
+// stopped is checked before each step and before a verdict is saved: after a stop from outside nothing of the
+// submission starts any more, and what a program looks like that was ended by the stop is no verdict.
+func stopped(ctx context.Context, bundle runstore.RunBundle) error {
+	if err := ctx.Err(); err != nil {
+		return notEvaluated(bundle, err)
+	}
+	return nil
+}
+
+// stageResults makes the folder where pictures and films wait next to the run until there is a verdict.
+func stageResults(bundle runstore.RunBundle, opts Options) (*results, error) {
+	res, err := newResults(bundle.Dir)
+	if err != nil {
+		return nil, notEvaluated(bundle, err)
+	}
+	if opts.OnProgress != nil {
+		for _, left := range res.interrupted {
+			opts.OnProgress("WARN: an earlier evaluation of this run was stopped while it saved. The results that it did not move are still in " + left)
+		}
+	}
+	return res, nil
 }
