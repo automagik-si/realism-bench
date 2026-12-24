@@ -14,6 +14,7 @@ import (
 	"io/fs"
 	"math"
 	mrand "math/rand/v2"
+	"mime/multipart"
 	"net/http"
 	"net/url"
 	"os"
@@ -119,6 +120,9 @@ type Server struct {
 	// PATCH /orchestration, so two updates to one run (addressed by raw or public ID) can never
 	// both validate against the state before the other and together store a self-judging pair.
 	patchMu sync.Mutex
+
+	uploadsMu sync.Mutex
+	uploads   map[string]*runUploads // by the folder of the run
 
 	// voteMu serializes the duplicate check, append and Voted mark of every vote on a film, so one
 	// challenge is recorded once and one verified human votes once per film. arenaVoteMu does the
@@ -5835,7 +5839,20 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	defer s.runsChanged()
+	if r.ContentLength > maxRunBytes {
+		writeErr(w, http.StatusRequestEntityTooLarge, runFullText())
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxRunBytes)
 	if err := r.ParseMultipartForm(submitMemory); err != nil {
+		if tooLarge := (*http.MaxBytesError)(nil); errors.As(err, &tooLarge) {
+			writeErr(w, http.StatusRequestEntityTooLarge, runFullText())
+			return
+		}
+		if errors.Is(err, multipart.ErrMessageTooLarge) {
+			writeErr(w, http.StatusRequestEntityTooLarge, "the text fields of the submission are too large")
+			return
+		}
 		if pathErr := (*os.PathError)(nil); errors.As(err, &pathErr) {
 			writeStoreErr(w, r, "failed to store submission", err)
 			return
@@ -5861,6 +5878,12 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	metaRaw := metaVals[0]
+	for _, name := range []string{"meta", "eval"} {
+		if v := r.MultipartForm.Value[name]; len(v) > 0 && len(v[0]) > maxReportBytes {
+			writeErr(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("the %s field is larger than %d MB", name, maxReportBytes>>20))
+			return
+		}
+	}
 	var meta runstore.RunMeta
 	if err := decodeSingleJSON(metaRaw, &meta); err != nil || meta.Task == "" || meta.User == "" || meta.Harness == "" {
 		writeErr(w, http.StatusBadRequest, "meta must include task, user, harness, and model")
@@ -5950,7 +5973,7 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 			}
 			jr, err := decodeJudgeReport(strings.NewReader(vals[0]))
 			if err != nil {
-				writeErr(w, http.StatusBadRequest, err.Error())
+				writeJudgeErr(w, err)
 				return
 			}
 			// Validate source run_id binding BEFORE assigning a new cloud run ID so a wrong-ID
@@ -5978,48 +6001,18 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 		writeStoreErr(w, r, "failed to store submission", err)
 		return
 	}
-	meta.ID = runID
-	if err := s.opts.Store.SaveMeta(dir, meta); err != nil {
-		writeStoreErr(w, r, "failed to store submission", err)
-		return
-	}
-	ev.RunID = runID
-	if err := s.opts.Store.SaveEval(dir, ev); err != nil {
-		writeStoreErr(w, r, "failed to store submission", err)
-		return
-	}
+	meta.ID, ev.RunID = runID, runID
 	if judge != nil {
+		judge.RunID = ""
 		if judgeSourceBound || (effectiveSuiteVersion(meta.SuiteVersion) != tasks.SuiteVersionV2 && strings.TrimSpace(rawMeta.ID) == "") {
 			judge.RunID = runID
-		} else {
-			judge.RunID = ""
-		}
-		_ = s.opts.Store.SaveJudge(dir, *judge)
-	}
-	if f, _, err := r.FormFile("video"); err == nil {
-		defer f.Close()
-		dst, derr := os.Create(filepath.Join(dir, "showcase.mp4"))
-		if derr == nil {
-			_, _ = io.Copy(dst, f)
-			_ = dst.Close()
 		}
 	}
-	saveUploads := func(field, subDir string) {
-		for _, fh := range r.MultipartForm.File[field] {
-			name := filepath.Base(fh.Filename)
-			if f, err := fh.Open(); err == nil {
-				dst, derr := os.Create(filepath.Join(dir, subDir, name))
-				if derr == nil {
-					_, _ = io.Copy(dst, f)
-					_ = dst.Close()
-				}
-				_ = f.Close()
-			}
-		}
+	if err := s.saveSubmission(dir, r.MultipartForm.File, meta, ev, judge); err != nil {
+		_ = os.RemoveAll(dir)
+		writeSaveErr(w, r, "failed to store submission", err)
+		return
 	}
-	saveUploads("screenshots", "screenshots")
-	saveUploads("offrail", "offrail")
-	saveUploads("segments", "segments")
 
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"ok":             true,
@@ -6027,6 +6020,49 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 		"url":            "/runs/" + runID,
 		"chunked_upload": true,
 	})
+}
+
+// saveSubmission fills the folder of a new run. It is a run only with meta.json, which comes last.
+func (s *Server) saveSubmission(dir string, files map[string][]*multipart.FileHeader, meta runstore.RunMeta, ev runstore.EvalReport, judge *runstore.JudgeReport) error {
+	save := func(target string, fh *multipart.FileHeader) error {
+		f, err := fh.Open()
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		_, err = s.saveFile(dir, target, 0, fh.Size, f)
+		return err
+	}
+	if video := files["video"]; len(video) > 0 {
+		if err := save(filepath.Join(dir, "showcase.mp4"), video[0]); err != nil {
+			return err
+		}
+	}
+	for _, kind := range []string{"screenshots", "offrail", "segments"} {
+		for _, fh := range files[kind] {
+			name := filepath.Base(fh.Filename)
+			if name == "." || name == ".." || name == string(filepath.Separator) {
+				continue
+			}
+			if err := save(filepath.Join(dir, kind, name), fh); err != nil {
+				return err
+			}
+		}
+	}
+
+	u := s.beginUpload(dir)
+	defer u.end()
+	u.run.mu.Lock()
+	defer u.run.mu.Unlock()
+	if err := u.saveJSON("eval.json", ev); err != nil {
+		return err
+	}
+	if judge != nil {
+		if err := u.saveJSON("judge.json", judge); err != nil {
+			return err
+		}
+	}
+	return u.saveJSON("meta.json", meta)
 }
 
 // decodeSingleJSON decodes exactly one JSON value from raw into dst, rejecting any trailing
@@ -6107,12 +6143,28 @@ func judgeModelKeys(model string) []string {
 	return []string{strip(canon), strip(leaf)}
 }
 
+// maxJudgeBytes is the limit for one judge report, on every way to send one. The largest so far has 10 KB.
+const maxJudgeBytes = 512 << 10
+
+var errJudgeTooLarge = fmt.Errorf("the judge report is larger than %d KB", maxJudgeBytes>>10)
+
+func writeJudgeErr(w http.ResponseWriter, err error) {
+	code := http.StatusBadRequest
+	if errors.Is(err, errJudgeTooLarge) {
+		code = http.StatusRequestEntityTooLarge
+	}
+	writeErr(w, code, err.Error())
+}
+
 // decodeJudgeReport decodes a judge report from JSON and requires "overall" to be present as a
 // number: a missing or null score would otherwise decode as a legitimate 0.
 func decodeJudgeReport(r io.Reader) (runstore.JudgeReport, error) {
-	raw, err := io.ReadAll(r)
+	raw, err := io.ReadAll(io.LimitReader(r, maxJudgeBytes+1))
 	if err != nil {
 		return runstore.JudgeReport{}, fmt.Errorf("invalid judge JSON: %v", err)
+	}
+	if len(raw) > maxJudgeBytes {
+		return runstore.JudgeReport{}, errJudgeTooLarge
 	}
 	if strings.TrimSpace(string(raw)) == "" {
 		return runstore.JudgeReport{}, fmt.Errorf("invalid judge JSON: empty report")
@@ -6245,13 +6297,12 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 		// The lock covers only the load-validate-save sequence; the response is written
 		// after it is released, so a slow reader never delays PATCHes of other runs.
 		savedMeta, code, msg := func() (runstore.RunMeta, int, string) {
-			s.patchMu.Lock()
-			defer s.patchMu.Unlock()
-			b, err := s.loadRun(runID)
+			b, run, unlock, err := s.lockRun(runID)
 			if err != nil {
 				code, msg := publicLoadError(r, err)
 				return runstore.RunMeta{}, code, msg
 			}
+			defer unlock()
 			// Pin the alias the run is published under before replacing the recipe: the
 			// derivation reads the declared models, so a new recipe could otherwise turn a
 			// published link into 404 and reveal the host-bearing raw ID.
@@ -6287,9 +6338,9 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 					return runstore.RunMeta{}, http.StatusBadRequest, "recipe conflicts with the attached judge report: " + err.Error()
 				}
 			}
-			if err := s.opts.Store.SaveMeta(b.Dir, b.Meta); err != nil {
-				logStoreError(r, err)
-				return runstore.RunMeta{}, http.StatusInternalServerError, "could not store the recipe"
+			if err := run.saveJSON("meta.json", b.Meta); err != nil {
+				code, msg := saveError(r, "could not store the recipe", err)
+				return runstore.RunMeta{}, code, msg
 			}
 			return b.Meta, http.StatusOK, ""
 		}()
@@ -6317,16 +6368,11 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 		}
 		runID := strings.TrimSuffix(rest, "/judge")
 		// The body is read before the PATCH lock is taken, so a slow client never holds it.
-		body, err := io.ReadAll(io.LimitReader(r.Body, 512<<10))
-		if err != nil {
-			writeErr(w, http.StatusBadRequest, "invalid judge JSON: "+err.Error())
-			return
-		}
 		// Decoding and the run-independent checks also run before the lock, which only
 		// guards the load-validate-save sequence against the stored run.
-		jr, err := decodeJudgeReport(bytes.NewReader(body))
+		jr, err := decodeJudgeReport(r.Body)
 		if err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
+			writeJudgeErr(w, err)
 			return
 		}
 		if err := validateJudgeReportShape(jr); err != nil {
@@ -6336,13 +6382,12 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 		// The shape was validated above; under the lock only the stored-state independence
 		// check runs, and the response is written after the lock is released.
 		savedMeta, savedJudge, code, msg := func() (runstore.RunMeta, runstore.JudgeReport, int, string) {
-			s.patchMu.Lock()
-			defer s.patchMu.Unlock()
-			b, err := s.loadRun(runID)
+			b, run, unlock, err := s.lockRun(runID)
 			if err != nil {
 				code, msg := publicLoadError(r, err)
 				return runstore.RunMeta{}, runstore.JudgeReport{}, code, msg
 			}
+			defer unlock()
 			if err := validateJudgeIndependence(jr, b.Meta); err != nil {
 				return runstore.RunMeta{}, runstore.JudgeReport{}, http.StatusBadRequest, err.Error()
 			}
@@ -6350,9 +6395,9 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 			if jr.JudgedAt.IsZero() {
 				jr.JudgedAt = time.Now().UTC()
 			}
-			if err := s.opts.Store.SaveJudge(b.Dir, jr); err != nil {
-				logStoreError(r, err)
-				return runstore.RunMeta{}, runstore.JudgeReport{}, http.StatusInternalServerError, "could not store the judge report"
+			if err := run.saveJSON("judge.json", jr); err != nil {
+				code, msg := saveError(r, "could not store the judge report", err)
+				return runstore.RunMeta{}, runstore.JudgeReport{}, code, msg
 			}
 			return b.Meta, jr, http.StatusOK, ""
 		}()
@@ -6424,13 +6469,12 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		savedMeta, code, msg := func() (runstore.RunMeta, int, string) {
-			s.patchMu.Lock()
-			defer s.patchMu.Unlock()
-			b, err := s.loadRun(runID)
+			b, run, unlock, err := s.lockRun(runID)
 			if err != nil {
 				code, msg := publicLoadError(r, err)
 				return runstore.RunMeta{}, code, msg
 			}
+			defer unlock()
 			// Pin the public alias before updating orchestration metadata.
 			if prevPub := runstore.PublicRunID(b.Meta); prevPub != b.Meta.ID && strings.TrimSpace(b.Meta.PublicID) == "" {
 				b.Meta.PublicID = prevPub
@@ -6449,9 +6493,9 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 					return runstore.RunMeta{}, http.StatusBadRequest, "orchestration conflicts with the attached judge report: " + err.Error()
 				}
 			}
-			if err := s.opts.Store.SaveMeta(b.Dir, b.Meta); err != nil {
-				logStoreError(r, err)
-				return runstore.RunMeta{}, http.StatusInternalServerError, "could not store the orchestration"
+			if err := run.saveJSON("meta.json", b.Meta); err != nil {
+				code, msg := saveError(r, "could not store the orchestration", err)
+				return runstore.RunMeta{}, code, msg
 			}
 			return b.Meta, http.StatusOK, ""
 		}()
@@ -6514,31 +6558,32 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, "missing or invalid file name")
 			return
 		}
-		if err := os.MkdirAll(filepath.Join(dir, kind), 0o755); err != nil {
-			writeStoreErr(w, r, "could not store the file", err)
-			return
-		}
 		target = filepath.Join(dir, kind, name)
 	default:
 		writeErr(w, http.StatusBadRequest, "kind must be video, web, tile, light, screenshots, offrail, or segments")
 		return
 	}
 
-	var src *os.File
+	body, length, answer := io.Reader(r.Body), r.ContentLength, "written"
+	var offset int64
 	if copyFrom := strings.TrimSpace(r.URL.Query().Get("copy_from")); copyFrom != "" {
 		if kind != "segments" || copyFrom != "showcase.mp4" {
 			writeErr(w, http.StatusBadRequest, "copy_from only supports showcase.mp4 -> segments")
 			return
 		}
-		src, err = os.Open(filepath.Join(dir, "showcase.mp4"))
+		src, err := os.Open(filepath.Join(dir, "showcase.mp4"))
 		if err != nil {
 			writeErr(w, http.StatusNotFound, "showcase.mp4 not uploaded yet")
 			return
 		}
 		defer src.Close()
-	}
-	var offset int64
-	if offStr := strings.TrimSpace(r.URL.Query().Get("offset")); offStr != "" && src == nil {
+		st, err := src.Stat()
+		if err != nil {
+			writeStoreErr(w, r, "could not store the file", err)
+			return
+		}
+		body, length, answer = src, st.Size(), "copied"
+	} else if offStr := strings.TrimSpace(r.URL.Query().Get("offset")); offStr != "" {
 		parsed, err := strconv.ParseInt(offStr, 10, 64)
 		if err != nil || parsed < 0 {
 			writeErr(w, http.StatusBadRequest, "invalid offset")
@@ -6547,8 +6592,7 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 		offset = parsed
 	}
 
-	// Any write to a film makes its small copy stale. The copy goes once the request is known to be
-	// good, and again after the write, for a copy that was uploaded in between.
+	// Any write to a film makes its small copy stale.
 	var stale []smallCopy
 	switch kind {
 	case "video":
@@ -6556,55 +6600,12 @@ func (s *Server) handleSubmitFile(w http.ResponseWriter, r *http.Request) {
 	case "segments":
 		stale = []smallCopy{{dir: runstore.LightDir, name: name}}
 	}
-	for _, c := range stale {
-		if err := s.removeSmallCopy(dir, c); err != nil {
-			writeErr(w, http.StatusInternalServerError, "failed to remove the old small copy")
-			return
-		}
-		defer func() { _ = s.removeSmallCopy(dir, c) }()
-	}
-
-	if src != nil {
-		dst, err := os.Create(target)
-		if err != nil {
-			writeStoreErr(w, r, "could not store the file", err)
-			return
-		}
-		n, cerr := io.Copy(dst, src)
-		_ = dst.Close()
-		if cerr != nil {
-			writeStoreErr(w, r, "could not store the file", cerr)
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "copied": n})
-		return
-	}
-
-	flags := os.O_CREATE | os.O_WRONLY
-	if offset == 0 {
-		flags |= os.O_TRUNC
-	}
-	dst, err := os.OpenFile(target, flags, 0o644)
+	n, err := s.saveFile(dir, target, offset, length, body, stale...)
 	if err != nil {
-		writeStoreErr(w, r, "could not store the file", err)
+		writeSaveErr(w, r, "could not store the file", err)
 		return
 	}
-	if offset > 0 {
-		if _, err := dst.Seek(offset, io.SeekStart); err != nil {
-			_ = dst.Close()
-			writeStoreErr(w, r, "could not store the file", err)
-			return
-		}
-	}
-	n, cerr := io.Copy(dst, r.Body)
-	if err := dst.Close(); err != nil && cerr == nil {
-		cerr = err
-	}
-	if cerr != nil {
-		writeStoreErr(w, r, "could not store the file", cerr)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "written": n})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, answer: n})
 }
 
 func (s *Server) handlePreview(w http.ResponseWriter, r *http.Request) {

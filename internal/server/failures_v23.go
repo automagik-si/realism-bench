@@ -32,7 +32,7 @@ func (s *Server) submitFailure(w http.ResponseWriter, r *http.Request, meta runs
 	meta.Failure = &f
 	var err error
 	if meta.ID, err = s.storeFailure(meta); err != nil {
-		writeStoreErr(w, r, "failed to store submission", err)
+		writeSaveErr(w, r, "failed to store submission", err)
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{"ok": true, "run_id": meta.ID, "url": "/runs/" + meta.ID})
@@ -61,7 +61,15 @@ func (s *Server) storeFailure(meta runstore.RunMeta) (string, error) {
 		return "", err
 	}
 	meta.ID, meta.Failure.ReceivedAt = id, time.Now().UTC()
-	return id, store.SaveMeta(dir, meta)
+	u := s.beginUpload(dir)
+	defer u.end()
+	u.run.mu.Lock()
+	defer u.run.mu.Unlock()
+	if err := u.saveJSON("meta.json", meta); err != nil {
+		_ = os.RemoveAll(dir)
+		return "", err
+	}
+	return id, nil
 }
 
 // isPublishedFailure reports whether a run is a record that submitFailure stored.

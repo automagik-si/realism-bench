@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path"
+	"path/filepath"
 
 	"github.com/automagik-si/realism-bench/v2/internal/runstore"
 	"github.com/automagik-si/realism-bench/v2/internal/tasks"
@@ -15,7 +16,10 @@ import (
 
 const webCopyDir = "web" // the directory of runstore.WebCopyFile
 
-var errNotRealDir = errors.New("not a real directory")
+var (
+	errNotRealDir    = errors.New("not a real directory")
+	errSourceChanged = errors.New("the source changed")
+)
 
 // openRealDir opens the directory name inside root and refuses a symlink, even one that stays
 // inside root: os.Root alone would follow that.
@@ -177,6 +181,27 @@ func (s *Server) saveSmallCopy(w http.ResponseWriter, r *http.Request, dir strin
 		writeErr(w, http.StatusBadRequest, "empty "+c.what)
 		return
 	}
+	u := s.beginUpload(dir)
+	defer u.end()
+	target := filepath.Join(u.dir, c.dir, c.name)
+	refused := func(err error) {
+		if errors.Is(err, errRunFull) {
+			writeErr(w, http.StatusRequestEntityTooLarge, runFullText())
+			return
+		}
+		failed()
+	}
+	length := r.ContentLength
+	if length < 0 {
+		length = max(c.exact, 1)
+	}
+	u.run.mu.Lock()
+	_, err = u.room(target, 0, length)
+	u.run.mu.Unlock()
+	if err != nil {
+		refused(err)
+		return
+	}
 
 	if err := root.Mkdir(c.dir, 0o755); err != nil && !errors.Is(err, os.ErrExist) {
 		failed()
@@ -192,14 +217,13 @@ func (s *Server) saveSmallCopy(w http.ResponseWriter, r *http.Request, dir strin
 
 	// The media handler refuses dot-prefixed names, so the partial file is never served. The
 	// name is unique per request and O_EXCL never opens a planted file or link.
-	tmpName := ".upload-" + randomHex(8)
-	tmp, err := sub.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o644)
+	tmp, err := sub.OpenFile(u.tmp, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o644)
 	if err != nil {
 		failed()
 		return
 	}
-	defer sub.Remove(tmpName) // no-op after the rename
-	n, err := io.Copy(tmp, http.MaxBytesReader(w, r.Body, limit))
+	defer sub.Remove(u.tmp) // no-op after the rename
+	n, err := u.receive(tmp, http.MaxBytesReader(w, r.Body, limit))
 	complete := err == nil && isCompleteMP4(tmp, n)
 	if cerr := tmp.Close(); err == nil {
 		err = cerr
@@ -210,7 +234,7 @@ func (s *Server) saveSmallCopy(w http.ResponseWriter, r *http.Request, dir strin
 		tooLarge()
 		return
 	case err != nil:
-		failed()
+		refused(err)
 		return
 	case !complete:
 		writeErr(w, http.StatusBadRequest, "the "+c.what+" is not a complete MP4 file")
@@ -220,18 +244,28 @@ func (s *Server) saveSmallCopy(w http.ResponseWriter, r *http.Request, dir strin
 		return
 	}
 
-	s.patchMu.Lock()
-	defer s.patchMu.Unlock()
-	now, err := statSource(root, c.source)
-	if err != nil || !os.SameFile(source, now) || now.Size() != source.Size() || !now.ModTime().Equal(source.ModTime()) {
+	err = func() error {
+		u.run.mu.Lock()
+		defer u.run.mu.Unlock()
+		if _, err := u.room(target, 0, n); err != nil {
+			return err
+		}
+		s.patchMu.Lock()
+		defer s.patchMu.Unlock()
+		now, err := statSource(root, c.source)
+		if err != nil || !os.SameFile(source, now) || now.Size() != source.Size() || !now.ModTime().Equal(source.ModTime()) {
+			return errSourceChanged
+		}
+		return sub.Rename(u.tmp, c.name)
+	}()
+	switch {
+	case errors.Is(err, errSourceChanged):
 		writeErr(w, http.StatusConflict, c.source+" changed during the upload")
-		return
+	case err != nil:
+		refused(err)
+	default:
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "written": n})
 	}
-	if err := sub.Rename(tmpName, c.name); err != nil {
-		failed()
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "written": n})
 }
 
 // isCompleteMP4 walks the top-level boxes of an MP4: it must start with ftyp, contain moov and

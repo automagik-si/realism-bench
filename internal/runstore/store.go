@@ -1404,7 +1404,7 @@ func (s *Store) SaveSuiteBatch(rec SuiteBatchRecord) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	return writeJSONAtomic(dir, "suite.json", rec)
+	return writeJSONAtomic(dir, "suite.json", rec, nil)
 }
 
 // LoadSuiteBatch loads the trusted suite batch manifest for suiteID if present and safe.
@@ -1812,7 +1812,7 @@ func (s *Store) RunDir(runID string) (string, error) {
 // that is synced and then renamed over meta.json. The rename replaces whatever directory entry
 // was there (a symlink or a hard link to a file outside the run) without writing through it.
 func (s *Store) SaveMeta(dir string, m RunMeta) error {
-	return writeJSONAtomic(dir, "meta.json", m)
+	return writeJSONAtomic(dir, "meta.json", m, nil)
 }
 
 func (s *Store) SaveEval(dir string, e EvalReport) error {
@@ -1822,12 +1822,17 @@ func (s *Store) SaveEval(dir string, e EvalReport) error {
 // SaveJudge replaces dir/judge.json atomically: a save that fails part way (a full disk, a file
 // size limit) leaves the earlier verdict byte-for-byte and no temp file behind.
 func (s *Store) SaveJudge(dir string, j JudgeReport) error {
-	return writeJSONAtomic(dir, "judge.json", j)
+	return writeJSONAtomic(dir, "judge.json", j, nil)
 }
 
 // SaveJudges replaces the run's panel reports.
 func (s *Store) SaveJudges(dir string, reports []JudgeReport) error {
-	return writeJSONAtomic(dir, "judges.json", reports)
+	return writeJSONAtomic(dir, "judges.json", reports, nil)
+}
+
+// SaveJSON replaces dir/name atomically, unless check refuses the size that the file will have.
+func (s *Store) SaveJSON(dir, name string, v any, check func(size int64) error) error {
+	return writeJSONAtomic(dir, name, v, check)
 }
 
 func (s *Store) Load(runID string) (RunBundle, error) {
@@ -2083,10 +2088,15 @@ func writeJSON(path string, v any) error {
 
 // writeJSONAtomic writes v as indented JSON to dir/name through a temporary file in dir, so a
 // reader never sees a partial file and an existing entry is replaced rather than written into.
-func writeJSONAtomic(dir, name string, v any) (err error) {
+func writeJSONAtomic(dir, name string, v any, check func(size int64) error) (err error) {
 	b, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
 		return err
+	}
+	if check != nil {
+		if err := check(int64(len(b)) + 1); err != nil {
+			return err
+		}
 	}
 	tmp, err := os.CreateTemp(dir, "."+name+".tmp-*")
 	if err != nil {
