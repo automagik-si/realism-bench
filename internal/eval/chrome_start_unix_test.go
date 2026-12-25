@@ -206,7 +206,7 @@ func watchProfile(t *testing.T, s *chromeSession) (goneEarly func() bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	kill, calls := s.kill, 0
-	s.kill = func() error { // called with s.mu held: first by Close, then by reap
+	s.kill = func() error { // called with s.mu held: first by Close, then by collect
 		look()
 		if calls++; calls == 2 {
 			for end := time.Now().Add(time.Second); time.Now().Before(end) && !gone.Load(); time.Sleep(10 * time.Millisecond) {
@@ -218,15 +218,18 @@ func watchProfile(t *testing.T, s *chromeSession) (goneEarly func() bool) {
 	return gone.Load
 }
 
-func waitForFile(t *testing.T, path string) {
+// waitForFile waits until there is a file that matches the pattern.
+func waitForFile(t *testing.T, pattern string) {
 	t.Helper()
 	for timedOut := hangtest.TimedOut(); ; time.Sleep(10 * time.Millisecond) {
-		if _, err := os.Stat(path); err == nil {
+		if found, err := filepath.Glob(pattern); err != nil {
+			t.Fatal(err)
+		} else if len(found) > 0 {
 			return
 		}
 		select {
 		case <-timedOut:
-			hangtest.Fatalf(t, "%s never appeared", path)
+			hangtest.Fatalf(t, "%s never appeared", pattern)
 		default:
 		}
 	}

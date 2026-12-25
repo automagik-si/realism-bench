@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -121,15 +122,113 @@ func TestRunShellWithoutWaitExit(t *testing.T) {
 			dir := t.TempDir()
 			start := time.Now()
 			code, out := runShell(t.Context(), dir, tc.script, 2*time.Second, nil)
+			took := time.Since(start)
 			pid := sleeper(t, dir)
 			if code != tc.code || out != tc.out {
 				t.Errorf("got %d %q, want %d %q", code, out, tc.code, tc.out)
 			}
-			if took := time.Since(start); took > 40*time.Second {
+			// 2 s are the time limit, and 1 s is for the output, which stays open. A wait for the group takes 5 s more.
+			if took > 7*time.Second {
 				t.Errorf("it took %v", took)
 			}
 			if !running(pid) {
 				t.Error("somebody signalled the group")
+			}
+		})
+	}
+}
+
+// The group is killed while the wait for the exit fails. The helper then counts until this test has collected it, like
+// one that is still ending. See TestRunShellWithoutWaitExit for a group that nobody killed.
+func TestCollectWaitsForAKilledGroup(t *testing.T) {
+	var group processGroup
+	old := watchExit
+	t.Cleanup(func() { watchExit = old })
+	watchExit = func(*exec.Cmd) error {
+		if err := group.killGroup(); err != nil {
+			t.Error(err)
+		}
+		return errors.ErrUnsupported
+	}
+	group.lead(exec.Command("sleep", "1000"))
+	if err := group.cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	helper := exec.Command("sleep", "1000")
+	helper.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pgid: group.cmd.Process.Pid}
+	if err := helper.Start(); err != nil {
+		_ = group.killGroup()
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		group.awaitExit()
+		_ = group.collect()
+	}()
+	select {
+	case <-done:
+		t.Error("the helper is not gone yet")
+	case <-time.After(time.Second):
+	}
+	_ = helper.Wait()
+	<-done
+}
+
+// On Windows, closing the output can wait as long as a program has it open. That must not hold us up.
+func TestRunShellDoesNotWaitForTheClose(t *testing.T) {
+	if _, err := exec.LookPath("setsid"); err != nil {
+		t.Skip("needs setsid")
+	}
+	old := closeOutput
+	t.Cleanup(func() { closeOutput = old })
+	ended := make(chan struct{})
+	defer close(ended)
+	closeOutput = func(f *os.File) error {
+		<-ended
+		return old(f)
+	}
+	dir, done := t.TempDir(), make(chan struct{})
+	go func() {
+		defer close(done)
+		script := strings.Replace(background, "sh -c", "setsid sh -c", 1) + "echo ok"
+		if code, out := runShell(t.Context(), dir, script, 2*time.Second, nil); code != 0 || out != "ok\n" {
+			t.Errorf("got %d %q", code, out)
+		}
+	}()
+	select {
+	case <-done:
+	case <-hangtest.TimedOut():
+		sleeper(t, dir)
+		hangtest.Fatalf(t, "it waits for ever")
+	}
+	sleeper(t, dir)
+}
+
+// Without a read in progress, the close cannot wait for anybody.
+func TestRunShellClosesTheOutput(t *testing.T) {
+	old := closeOutput
+	t.Cleanup(func() { closeOutput = old })
+	dir := t.TempDir()
+	for _, tc := range []struct {
+		name, dir string
+		code      int
+	}{
+		{"command ends", dir, 0},
+		{"command does not start", filepath.Join(dir, "missing"), 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var closed atomic.Bool
+			closeOutput = func(f *os.File) error {
+				time.Sleep(200 * time.Millisecond)
+				defer closed.Store(true)
+				return old(f)
+			}
+			if code, out := runShell(t.Context(), tc.dir, "echo ok", time.Minute, nil); code != tc.code {
+				t.Errorf("got %d %q, want %d", code, out, tc.code)
+			}
+			if !closed.Load() {
+				t.Error("the output is still open")
 			}
 		})
 	}
