@@ -1945,6 +1945,9 @@ func Check(ctx context.Context, workDir string, opts CheckOptions) (runstore.Eva
 				}
 			}
 		}
+		if ctx.Err() != nil {
+			return finish()
+		}
 		t0 := time.Now()
 		var err error
 		if built, err = buildScene(ctx, workDir, cfg, pol); err != nil {
@@ -1981,6 +1984,9 @@ func Check(ctx context.Context, workDir string, opts CheckOptions) (runstore.Eva
 	rep.BuildSHA256 = audit.BuildSHA256
 	rep.Warnings = append(rep.Warnings, audit.Warnings...)
 
+	if ctx.Err() != nil {
+		return finish()
+	}
 	srvCmd, baseURL, httpStatus, srvErr := startSubmissionServer(ctx, workDir, cfg)
 	rep.HTTPStatus = httpStatus
 	if srvErr != nil {

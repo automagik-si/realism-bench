@@ -17,8 +17,9 @@ var watchExit = waitExit // a variable only for the tests
 type processGroup struct {
 	cmd *exec.Cmd
 
-	mu   sync.Mutex
-	kill func() error // nil once the process ID may belong to somebody else
+	mu     sync.Mutex
+	kill   func() error // nil once the process ID may belong to somebody else
+	killed bool         // the whole group, not only the command
 
 	collected bool // by awaitExit
 	err       error
@@ -26,7 +27,10 @@ type processGroup struct {
 
 func (g *processGroup) lead(cmd *exec.Cmd) {
 	setProcessGroup(cmd)
-	g.cmd, g.kill = cmd, func() error { return killProcessGroup(cmd) }
+	g.cmd, g.kill = cmd, func() error { // called with g.mu held
+		g.killed = true
+		return killProcessGroup(cmd)
+	}
 }
 
 func (g *processGroup) killGroup() error {
@@ -50,14 +54,19 @@ func (g *processGroup) awaitExit() {
 }
 
 // collect ends what the command left behind, while its process ID still names the group and no other. Then it
-// collects the command and gives its result.
+// collects the command and gives its result. If the group was killed, now or before, it also waits until that is gone.
 func (g *processGroup) collect() error {
+	g.mu.Lock()
 	if !g.collected {
-		g.mu.Lock()
 		_ = g.kill()
 		g.kill = nil
-		g.mu.Unlock()
+	}
+	killed := g.killed
+	g.mu.Unlock()
+	if !g.collected {
 		g.err = g.cmd.Wait()
+	}
+	if killed {
 		waitProcessGroupGone(g.cmd)
 	}
 	return g.err

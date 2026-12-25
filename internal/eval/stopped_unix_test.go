@@ -160,6 +160,49 @@ func TestStoppedEvaluationSavesNoVerdict(t *testing.T) {
 	}
 }
 
+// The stop comes when the install or the build has just succeeded. The next step must not begin.
+func TestCheckStoppedBetweenItsSteps(t *testing.T) {
+	signal.Ignore(syscall.SIGTERM) // see TestStoppedEvaluationSavesNoVerdict
+	defer signal.Reset(syscall.SIGTERM)
+	old := closeOutput
+	t.Cleanup(func() { closeOutput = old })
+	for _, tc := range []struct {
+		step, install, build string
+		gate                 int
+	}{
+		{"install", "true", "npm run build", runstore.SeasonGate}, // our own build begins with removing dist/
+		{"build", "", "true", runstore.FirstGate},
+	} {
+		t.Run(tc.step, func(t *testing.T) {
+			served := filepath.Join(t.TempDir(), "served")
+			_, _, dir := runWithCommands(t, true, map[string]string{"install": tc.install, "build": tc.build, "serve": "touch '" + served + "'; exec sleep 100"})
+			workDir := filepath.Join(dir, "workspace")
+			writeTexts(t, workDir, map[string]string{
+				"package.json":    `{"scripts":{"build":"vite build"}}`,
+				"dist/index.html": "earlier build",
+			})
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			closeOutput = func(f *os.File) error { // the last thing that a step does
+				cancel()
+				return old(f)
+			}
+			pol := DefaultPolicy()
+			pol.Gate = tc.gate
+			rep, err := Check(ctx, workDir, CheckOptions{AllowStarter: true, Policy: &pol})
+			if !errors.Is(err, context.Canceled) {
+				t.Errorf("got err=%v, reason %q", err, rep.FailureReason)
+			}
+			if _, err := os.Stat(filepath.Join(workDir, "dist", "index.html")); err != nil {
+				t.Errorf("the build began: %v", err)
+			}
+			if _, err := os.Stat(served); err == nil {
+				t.Error("the server was started")
+			}
+		})
+	}
+}
+
 // The page of an app run is loaded for the wide picture, for the narrow one and for the film.
 func TestLiveChromeStoppedAppRunKeepsItsPictures(t *testing.T) {
 	if _, err := findChrome(); err != nil {

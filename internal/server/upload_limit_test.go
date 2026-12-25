@@ -434,9 +434,10 @@ func TestSubmissionInOneRequestHasTheLimit(t *testing.T) {
 func TestSubmissionRefusesFilesWithoutAName(t *testing.T) {
 	st, ts := webCopyServer(t)
 	fields := map[string]string{"meta": `{"task":"r-rain-window","suite_version":"2.0","user":"demo","harness":"omp","model":"Qwen/Qwen4-35B-A3B"}`, "eval": `{"passed":true}`}
+	names := []string{"", ".", "..", "/", "a/..", " ", "a\tb.png", "a\u0085b.png", strings.Repeat("a", 252) + ".png"}
 	refused := []formFile{{"video", "", "x"}}
 	for _, kind := range []string{"screenshots", "offrail", "segments"} {
-		for _, name := range []string{"", ".", "..", "/", "a/.."} {
+		for _, name := range names {
 			refused = append(refused, formFile{kind, name, "x"})
 		}
 	}
@@ -450,8 +451,21 @@ func TestSubmissionRefusesFilesWithoutAName(t *testing.T) {
 		t.Errorf("%d runs, want 0", n)
 	}
 	// The name of the video was never used, and a folder in front of a name does not matter.
-	if code, reply := postForm(t, ts, fields, formFile{"video", ".", "x"}, formFile{"screenshots", "a/b.png", "x"}); code != http.StatusCreated {
+	longest := strings.Repeat("a", 251) + ".png"
+	if code, reply := postForm(t, ts, fields, formFile{"video", ".", "x"}, formFile{"screenshots", "a/b.png", "x"}, formFile{"screenshots", longest, "x"}); code != http.StatusCreated {
 		t.Errorf("got %d %s", code, reply)
+	}
+
+	// A file that is sent alone has the same rules.
+	b := seedRun(t, st, "r-glass-counter", "demo", "codex", "model-a", 60, 90)
+	for _, name := range append(names, longest) {
+		want := http.StatusBadRequest
+		if name == longest {
+			want = http.StatusOK
+		}
+		if code := postRunFile(t, ts, b.Meta.ID, "kind=screenshots&name="+url.QueryEscape(name), "tok", strings.NewReader("x")); code != want {
+			t.Errorf("%q alone: got %d, want %d", name, code, want)
+		}
 	}
 }
 

@@ -280,7 +280,6 @@ func runShellTimed(caller context.Context, dir, script string, timeout time.Dura
 	if err != nil {
 		return 1, err.Error(), 0
 	}
-	defer func() { go closeOutput(r) }() // on Windows it can wait for the read below, and so for any program that is left
 	cmd := exec.Command("sh", "-c", script)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), extraEnv...)
@@ -290,6 +289,7 @@ func runShellTimed(caller context.Context, dir, script string, timeout time.Dura
 	err = cmd.Start()
 	_ = w.Close()
 	if err != nil {
+		_ = closeOutput(r)
 		return 1, err.Error(), 0
 	}
 
@@ -298,6 +298,14 @@ func runShellTimed(caller context.Context, dir, script string, timeout time.Dura
 	go func() {
 		_, _ = io.Copy(&out, r) // ends when no program has the output open
 		close(written)
+	}()
+	defer func() {
+		select {
+		case <-written:
+			_ = closeOutput(r)
+		default:
+			go closeOutput(r) // on Windows it can wait for the read above, and so for any program that is left
+		}
 	}()
 	go func() {
 		group.awaitExit()
