@@ -1,6 +1,6 @@
 # RFC: Session Usage Accounting
 
-- **Status:** Proposed
+- **Status:** Implemented
 - **Scope:** Token and cost collection for the Codex, Claude Code and Antigravity (`agy`) harnesses in `internal/runner`. The stored JSON schema and all scoring formulas are unchanged.
 
 ## Problem

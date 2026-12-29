@@ -16,16 +16,16 @@ Real camera takes compete in the same blind arena, encoded through the exact sam
 ## Quick Start
 
 ```bash
-# Zero-install via npm (prebuilt native Go binary for Linux & macOS)
-npx realism-bench
-
-# Or install locally from checkout (or via curl) into ~/.local/bin/realism-bench
+# Install the current version into ~/.local/bin/realism-bench (needs Go 1.26.9 or newer),
+# from a checkout or with curl
 ./install.sh
 curl -fsSL https://raw.githubusercontent.com/automagik-si/realism-bench/dev/install.sh | bash
 
 # Run all 5 scenes in Suite v1.0 (Standard) or v2.0 (Parallel Swarm Orchestration)
 realism-bench run all --suite 2.0 --harness alex --model alex-swarm --effort high --headless
 ```
+
+`npx realism-bench` needs no Go, but it still installs version 2.0.0 of 5 December 2026. That version has **no agent sandbox**: the agent runs with your user's full access. It also lacks other parts of this page, such as `films` and scoring v2.3.
 
 Or build manually from source:
 
@@ -82,7 +82,8 @@ realism-bench run all --suite 2.0 --sequential --headless --harness omp --model 
 # Re-evaluate, capture deterministic frame-by-frame BT.709 showcase.mp4 + segments + separate FPS pass
 realism-bench eval <run-id>
 
-# Launch local Rankings (/), Blind Compare (/compare), Rate Videos (/rate), and How It Works (/about)
+# Open the local site: Results (/), Vote (/vote), Your model (/your-model), How it works (/about),
+# and the older voting pages Compare (/compare) and Rate (/rate)
 realism-bench view
 
 # Submit evaluated run + media to Realism Mark server (host-neutral public metadata)
