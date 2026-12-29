@@ -14,7 +14,7 @@ All operational surfaces of the benchmark have migrated from the legacy `lmark` 
 - Primary CLI & npm package: `realism-bench` (`cmd/realism-bench`, `npm/realism-bench`)
 - Runtime data directory: `~/.realism-bench/` (zero `lmark` path references in `config.json`)
 
-The Go module declaration in `go.mod` (`module automagik.si/lmark`) and internal Go imports are the remaining legacy build-identity artifact. As noted in the migration continuity handoff (`HANDOFF-2026-12-21-realism-bench-migration.md`), the module path must not be renamed ad hoc without a dedicated RFC that locks:
+The Go module declaration in `go.mod` (`module automagik.si/lmark`) and internal Go imports are the remaining legacy build-identity artifact. The module path must not be renamed ad hoc without a dedicated RFC that locks:
 
 1. The canonical target module path (accounting for Go Semantic Import Versioning and vanity-domain resolution).
 2. A strict mechanical scope boundary with zero behavioral or compatibility regressions.
