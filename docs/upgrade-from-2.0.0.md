@@ -40,8 +40,8 @@ The agent still has your full access, and `run` warns about it each time.
 - **Energy with `--local`:** measured by itself only if the recipe names exactly the NVIDIA cards of this machine. Otherwise use `--power-cmd` or `--watts`.
 - **Evaluating an old run again** replaces its pictures and films. With `--no-video` its film is removed. Copy the run first if you want to keep them.
 - **`judge`** has a default judge now, `gemini-4-neon-medium` through `agy`.
-- **Scores of Suite 2.0** use scoring v2.3. `?scoring=v2.2` gives the older ones.
-- **`serve`** shows and accepts only runs that passed. `view` still shows all of yours.
+- **Scores of Suite 2.0** use scoring v2.3, so they differ from those of 2.0.0. `?scoring=v2.2` gives the v2.2 scores.
+- **`serve`** shows and accepts only runs that passed, and failed ones that were published with `submit --failure`. `view` still shows all of yours.
 
 ## Going back
 
