@@ -60,13 +60,14 @@ for entry in "${TARGETS[@]}"; do
     go build -trimpath -ldflags="-s -w -X main.Version=${VERSION}" \
     -o "$pkgdir/bin/realism-bench" ./cmd/realism-bench
   chmod +x "$pkgdir/bin/realism-bench"
+  cp "$ROOT_DIR/LICENSE" "$pkgdir/LICENSE"
 
   cat > "$pkgdir/package.json" <<EOF
 {
   "name": "${pkgname}",
   "version": "${VERSION}",
   "description": "Prebuilt native binary for realism-bench (${npmos}-${npmcpu})",
-  "license": "MIT",
+  "license": "Apache-2.0",
   "os": ["${npmos}"],
   "cpu": ["${npmcpu}"],
   "files": ["bin/realism-bench"],
@@ -79,7 +80,7 @@ MAIN_DIR="$DIST_DIR/realism-bench"
 mkdir -p "$MAIN_DIR/bin"
 cp "$ROOT_DIR/npm/realism-bench/bin/realism-bench.js" "$MAIN_DIR/bin/realism-bench.js"
 chmod +x "$MAIN_DIR/bin/realism-bench.js"
-cp "$ROOT_DIR/README.md" "$MAIN_DIR/README.md"
+cp "$ROOT_DIR/README.md" "$ROOT_DIR/LICENSE" "$MAIN_DIR/"
 
 python3 - "$ROOT_DIR/tasks" "$MAIN_DIR/tasks" <<'PY'
 import shutil, sys

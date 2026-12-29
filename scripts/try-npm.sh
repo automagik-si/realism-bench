@@ -13,6 +13,7 @@ work="$(mktemp -d)"
 secret="$(mktemp "$HOME/.try-npm.XXXXXX")"
 trap 'rm -rf "$work" "$secret" "$secret.new"' EXIT
 
+unset REALISM_BENCH_TASKS_DIR REALISM_BENCH_SANDBOX # test what the package brings, and its default
 cd "$work"
 echo '{"private": true}' >package.json
 npm install --omit=optional --ignore-scripts --no-audit --no-fund \
@@ -21,6 +22,7 @@ rb="$work/node_modules/.bin/realism-bench"
 reported="$("$rb" --version)"
 echo "$platform: $reported"
 [[ "$reported" == "realism-bench $version "* ]]
+cmp node_modules/realism-bench/LICENSE "node_modules/realism-bench-$platform/LICENSE"
 
 cat >agent.sh <<'AGENT'
 #!/bin/sh
@@ -38,5 +40,5 @@ echo "$platform: the home folder is $saw for the agent, and its file there stays
 if [[ "$platform" == linux-* ]]; then
   [[ "$saw $left" == "hidden no" ]]
 else
-  grep -q "NOT sandboxed" run.log
+  [[ "$saw" == visible ]] && grep -q "NOT sandboxed" run.log
 fi

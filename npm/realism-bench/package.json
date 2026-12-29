@@ -1,13 +1,13 @@
 {
   "name": "realism-bench",
   "version": "2.6.0",
-  "description": "Realism Mark (realism-bench v2.0) — Zero-Asset Procedural 3D Video Benchmark CLI, Parallel Swarm Suite, and Blind Reality Test Arena.",
+  "description": "Realism Mark — Zero-Asset Procedural 3D Video Benchmark CLI, Parallel Swarm Suite, and Blind Reality Test Arena.",
   "homepage": "https://realism.automagik.si",
   "repository": {
     "type": "git",
     "url": "https://github.com/automagik-si/realism-bench.git"
   },
-  "license": "MIT",
+  "license": "Apache-2.0",
   "bin": {
     "realism-bench": "bin/realism-bench.js"
   },
