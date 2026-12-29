@@ -1,6 +1,6 @@
 {
   "name": "realism-bench",
-  "version": "2.0.0",
+  "version": "2.6.0",
   "description": "Realism Mark (realism-bench v2.0) — Zero-Asset Procedural 3D Video Benchmark CLI, Parallel Swarm Suite, and Blind Reality Test Arena.",
   "homepage": "https://realism.automagik.si",
   "repository": {
@@ -34,9 +34,9 @@
     "node": ">=18"
   },
   "optionalDependencies": {
-    "realism-bench-linux-x64": "2.0.0",
-    "realism-bench-linux-arm64": "2.0.0",
-    "realism-bench-darwin-arm64": "2.0.0",
-    "realism-bench-darwin-x64": "2.0.0"
+    "realism-bench-linux-x64": "2.6.0",
+    "realism-bench-linux-arm64": "2.6.0",
+    "realism-bench-darwin-arm64": "2.6.0",
+    "realism-bench-darwin-x64": "2.6.0"
   }
 }

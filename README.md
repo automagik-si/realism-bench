@@ -16,7 +16,10 @@ The arena is built so that real camera takes can compete in it, encoded through 
 ## Quick Start
 
 ```bash
-# Install the current version into ~/.local/bin/realism-bench (needs Go 1.26.9 or newer),
+# Without an installation: a ready program for Linux and macOS (needs Node 18 or newer)
+npx realism-bench
+
+# Or build and install into ~/.local/bin/realism-bench (needs Go 1.26.9 or newer),
 # from a checkout or with curl
 ./install.sh
 curl -fsSL https://raw.githubusercontent.com/automagik-si/realism-bench/dev/install.sh | bash
@@ -25,7 +28,7 @@ curl -fsSL https://raw.githubusercontent.com/automagik-si/realism-bench/dev/inst
 realism-bench run all --suite 2.0 --harness alex --model alex-swarm --effort high --headless
 ```
 
-`npx realism-bench` needs no Go, but it still installs version 2.0.0 of 5 December 2026. That version has **no agent sandbox**: the agent runs with your user's full access. It also lacks other parts of this page, such as `films` and scoring v2.3.
+On Linux, `run` needs [bubblewrap](#agent-sandbox). **Coming from version 2.0.0?** See [what the sandbox changes](#coming-from-version-200).
 
 Or build manually from source:
 
@@ -101,6 +104,23 @@ realism-bench serve --addr 0.0.0.0:8080
 ### Agent sandbox
 
 On Linux, `run` starts the agent inside [bubblewrap](https://github.com/containers/bubblewrap), so it cannot read other runs, the local judge rubrics or your submit token, and does not pick up your personal agents, skills, hooks, MCP servers or model overrides. Install it with your package manager (`apt install bubblewrap`). If it does not work, `run` stops and tells you why; `--sandbox=off` runs without it. macOS runs are not sandboxed and print a warning. If a harness needs another path, add `--sandbox-bind ~/path` (or `~/path:rw`); personal configuration cannot be added back this way. Limits and design: [docs/rfc-agent-run-sandbox.md](docs/rfc-agent-run-sandbox.md).
+
+#### Coming from version 2.0.0
+
+2.0.0 had no sandbox: the agent ran with your full access. On Linux this is different now:
+
+| The agent could | Now |
+|---|---|
+| read your home folder: SSH keys, `~/.gitconfig`, other projects | hidden, except the login and state folder of the harness itself |
+| use your ssh agent, desktop session and the files in `/tmp` | not reachable |
+| read your other runs and your submit token | hidden |
+| use your personal agents, skills, hooks and MCP servers | switched off |
+| leave files in your home folder | they are thrown away after the run |
+| start without bubblewrap | `run` stops and says what is missing |
+
+The internet, your environment variables, `node`, `python3`, `git` and the run's own folder work as before. If your setup needs more, `--sandbox-bind ~/path` shows one path, and `--sandbox=off` brings the old behaviour back. **On macOS nothing is closed off**, and `run` says so each time.
+
+Your stored runs stay as they are, and 2.0.0 can still list runs of this version. To go back: `npx realism-bench@2.0.0`.
 
 ---
 
