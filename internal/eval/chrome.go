@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -83,7 +84,14 @@ func startChrome(ctx context.Context, timeout time.Duration, flags []string, set
 	if err != nil {
 		return nil, err
 	}
-	userData, err := os.MkdirTemp("", "rb-chrome-*")
+	if bin, err = filepath.Abs(bin); err != nil { // Chrome runs in another folder, see below
+		return nil, err
+	}
+	tmp, err := filepath.Abs(os.TempDir())
+	if err != nil {
+		return nil, err
+	}
+	userData, err := os.MkdirTemp(tmp, "rb-chrome-*")
 	if err != nil {
 		return nil, err
 	}
@@ -108,6 +116,10 @@ func startChrome(ctx context.Context, timeout time.Duration, flags []string, set
 		exited:   make(chan struct{}),
 	}
 	s.lead(exec.CommandContext(ctx, bin, append(args, "about:blank")...))
+	// Chrome leaves its temporary folders behind, so they go into the profile folder. "." because the path
+	// of its lock socket may have at most 107 bytes.
+	s.cmd.Dir = userData
+	s.cmd.Env = append(os.Environ(), "TMPDIR=.")
 	s.cmd.Stderr = &s.stderr
 	s.cmd.WaitDelay = time.Second // a process outside the group that keeps stderr open must not hide the exit
 	s.cmd.Cancel = s.killGroup

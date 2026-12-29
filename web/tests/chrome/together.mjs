@@ -65,7 +65,9 @@ await new Promise((r) => proxy.listen(0, "127.0.0.1", r));
 const base = `http://127.0.0.1:${proxy.address().port}`;
 
 const profile = mkdtempSync(join(tmpdir(), "together-chrome-"));
-const chrome = spawn(process.env.CHROME ?? "google-chrome", ["--headless=new", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--mute-audio", "--hide-scrollbars", ...(process.env.CHROME_FLAGS?.split(" ").filter(Boolean) ?? []), `--window-size=${width},${height}`, "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
+// Chrome leaves its temporary folders behind, so they go into the profile. "." because the path of its
+// lock socket may have at most 107 characters.
+const chrome = spawn(process.env.CHROME ?? "google-chrome", ["--headless=new", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--mute-audio", "--hide-scrollbars", ...(process.env.CHROME_FLAGS?.split(" ").filter(Boolean) ?? []), `--window-size=${width},${height}`, "about:blank"], { cwd: profile, env: { ...process.env, TMPDIR: "." }, stdio: ["ignore", "ignore", "pipe"] });
 const address = await new Promise((done, fail) => {
   let text = "";
   chrome.stderr.on("data", (d) => {
