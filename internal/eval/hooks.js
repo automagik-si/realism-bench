@@ -266,4 +266,65 @@
     if (!device || !deviceLost) return;
     whenDone(apply(deviceLost, device, []), (info) => recordLoss('webgpu.device.lost:' + cut(lostMessage ? apply(lostMessage, info, []) : '', 200)));
   });
+
+  // 6. The frame rate. The evaluator starts and ends the samples with an event from a JavaScript world of its
+  // own, which no script of the page can reach. The name of the event is random, and nobody else sees it.
+  // A sample is the time since the frame before, the time of the scene, and the time of Chrome, which it
+  // passes to the callback of the frame. The page can say that the playback is over, but the samples go on for
+  // its whole length. If the page stops them, the evaluator sees that the end is missing.
+  const { now } = Performance.prototype;
+  const { performance, requestAnimationFrame, Number, Float64Array } = window;
+  const { stopImmediatePropagation } = Event.prototype;
+  const eventDetail = getter('CustomEvent', 'detail');
+  const clock = () => apply(now, performance, []);
+  const maxFrames = 100000;
+  let samples = null;
+  let frames = 0;
+  let played = 0; // frames until the page said for the first time that the playback is over
+  let over = false;
+  const startSamples = (durationS) => {
+    const api = window.realismBench || window.lmark;
+    samples = new Float64Array(maxFrames * 3);
+    api.setMode('rail');
+    api.play(0);
+    let previous = clock();
+    const endsAt = previous + durationS * 1000;
+    const tick = (time) => {
+      const info = api.info() || {};
+      const timeS = Number(info.timeS);
+      const { playing } = info;
+      if (frames < maxFrames) {
+        samples[frames * 3] = time - previous;
+        samples[frames * 3 + 1] = timeS;
+        samples[frames * 3 + 2] = time;
+        frames++;
+      }
+      previous = time;
+      const more = typeof playing === 'boolean' ? playing : timeS < durationS - 0.02;
+      if (!over) played = frames;
+      if (!more) over = true;
+      // A scene that never stops is not recorded forever.
+      if (time < endsAt || (more && time < endsAt + 8500)) apply(requestAnimationFrame, window, [tick]);
+    };
+    apply(requestAnimationFrame, window, [tick]);
+  };
+  const sendSamples = () => {
+    for (let i = 0; i < frames * 3;) {
+      let part = 'frames';
+      for (let n = 0; n < 600 && i < frames * 3; n++, i++) part += ' ' + samples[i];
+      send(part);
+    }
+    send('framesend ' + frames + ' ' + played);
+  };
+  apply(addEventListener, window, ['SAMPLER_EVENT', (event) => {
+    apply(stopImmediatePropagation, event, []);
+    if (samples) return sendSamples();
+    try {
+      startSamples(apply(eventDetail, event, []));
+    } catch (error) { // not a page error: only this measurement fails
+      let message = 'an exception';
+      try { message = cut(error, 200); } catch {}
+      send('framesfailed ' + message);
+    }
+  }, true]);
 })();
