@@ -11,15 +11,20 @@ Taken from the site and not checked:
 - the evidence itself: judge marks, check results, frame rates, times, costs, energy readings, votes;
 - which attempt of a scene counts, and the corrections that the site lists for a run;
 - three reasons for "no rank": another model did part of the work, a failure without a known
-  cause, and a run that passed another version of the checks.
+  cause, and a run that passed another version of the checks. The output counts these rows.
+
+The site does not publish the route under which a model was called. If only that name shows whose
+model it was, a judge can be missing here for no visible reason, and the script reports a difference.
 
 Exit code: 0 all the same, 1 something differs, 2 something could not be checked.
 """
+import http.client
 import json
 import math
 import re
 import sys
 import traceback
+import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -41,15 +46,22 @@ EFFORTS = r"(-(minimal|low|medium|high|xhigh|max|ultra|fast))+$"
 PARTS = ("gate", "perf", "craft", "turing", "speed", "efficiency")
 BILLS = {"harness", "pricing_table", "manual", "billed", "api"}
 KWH_USD = 0.15
-# The reasons for "no rank" that this script works out itself.
-OWN_REASONS = {"missing_started_at", "incomplete_passes", "incomplete_judging", "incomplete_wall",
-               "incomplete_cost", "unverified_cost_provenance"}
+SITE_REASONS = {"mixed_models", "unclassified_failure", "wrong_gate"}  # for no rank: taken from the site
+repeated = []  # requests without an answer the first time
 
 
 def get(site, path):
     request = urllib.request.Request(f"{site}/api/v1/{path}", headers={"User-Agent": "Mozilla/5.0 check-public-scores"})
-    with urllib.request.urlopen(request, timeout=30) as answer:
-        return json.load(answer)
+    for last in (False, False, True):
+        try:
+            with urllib.request.urlopen(request, timeout=10) as answer:
+                return json.load(answer)
+        except urllib.error.HTTPError:
+            raise  # the site did answer
+        except (OSError, ValueError, http.client.HTTPException) as error:
+            if last:
+                raise
+            repeated.append(f"{path}: {error!r}")
 
 
 def positive(x):
@@ -71,9 +83,10 @@ def log_utility(x, best, worst):
 def families(names):
     found = set()
     for name in names:
-        name = (name or "").lower().replace("_", "-")
-        if re.search(HIDDEN, name) and name not in {f"hidden-{family}" for family in FAMILIES}:
+        name = name or ""
+        if re.search(HIDDEN, name.lower()) and name.strip() not in {f"hidden-{family}" for family in FAMILIES}:
             return set(FAMILIES)  # it could be a model of anybody
+        name = name.lower().replace("_", "-")
         found |= {family for family, pattern in FAMILIES.items() if re.search(pattern, name)}
     return found
 
@@ -87,13 +100,13 @@ def judge(run):
     """The mean of the corrected marks and the status of the judging (RFC v2.3, section 3)."""
     meta = run["meta"]
     orchestration, recipe = meta.get("orchestration") or {}, meta.get("recipe") or {}
-    names = [meta.get("model"), meta.get("producing_route"), recipe.get("model"), recipe.get("weights_repo")]
+    names = [meta.get("model"), recipe.get("model"), recipe.get("weights_repo")]
     names += [orchestration.get(k) for k in ("orchestrator_model", "worker_model", "verifier_model")]
     own = families(names + list(usage_of(run).get("models_served") or {}))
     expected = {name for name, (family, _) in SEATS.items() if family not in own}
     marks = {}
     for report in run.get("judges") or []:
-        name = re.sub(EFFORTS, "", report["judge_model"].lower().split("/")[-1])
+        name = re.sub(EFFORTS, "", report["judge_model"].strip().strip("/").lower().split("/")[-1])
         mark = report.get("overall")
         if name in expected and name not in marks and report.get("blind") and (mark == 0 or positive(mark)) and mark <= 100:
             marks[name] = mark + SEATS[name][1]
@@ -109,9 +122,10 @@ def cost_of(run):
     meta, usage = run["meta"], usage_of(run)
     energy, bill = meta.get("energy") or {}, usage.get("cost_usd")
     source, coverage = ((usage.get(k) or "").strip().lower() for k in ("cost_source", "cost_coverage"))
-    sensor, hardware = energy.get("source"), (meta.get("recipe") or {}).get("hardware_gpus")
+    sensor = (energy.get("source") or "").strip()
+    hardware = ((meta.get("recipe") or {}).get("hardware_gpus") or "").strip()
     withdrawn = any("energy" in (c.get("fields") or []) for c in run["score"].get("corrections") or [])
-    if energy and (withdrawn or not (sensor == "power-cmd" or (sensor == "nvidia-smi" and hardware))):
+    if withdrawn or (energy and not (sensor == "power-cmd" or (sensor == "nvidia-smi" and hardware))):
         energy = {}
         if source == "electricity":
             bill, source, coverage = None, "", ""
@@ -196,12 +210,17 @@ class Check:
 
 def unchecked_reason(run):
     """Why this script cannot recompute a run, or None."""
-    if not (run.get("eval") or {}).get("passed"):
+    checks, meta, shown = run.get("eval") or {}, run["meta"], run["score"]
+    if not checks.get("passed") or checks.get("starter_unmodified"):
         return None
-    if run["score"].get("tier_votes"):
+    if shown.get("judge_status") == "error":
+        return "the site could not read its judge reports"
+    if shown.get("tier_votes"):
         return "people's ratings are part of the picture score, and single ratings are not public"
-    energy = run["meta"].get("energy") or {}
-    if (energy.get("shared_batch") or energy.get("suite_energy_wh")) and cost_of(run)[1] == "electricity":
+    energy = meta.get("energy") or {}
+    shared = energy.get("shared_batch") or energy.get("suite_energy_wh")
+    refused = shown.get("cost_basis") == "unverified" and (meta.get("orchestration") or {}).get("suite_id")
+    if (shared or refused) and cost_of(run)[1] == "electricity":
         return "its energy was measured for several scenes together"
     return None
 
@@ -221,7 +240,7 @@ def main():
     with ThreadPoolExecutor(6) as pool:
         runs = dict(zip(ids, pool.map(lambda i: get(site, "runs/" + urllib.parse.quote(i) + cutoff), ids)))
 
-    check, competing = Check(), []
+    check, competing, by_site = Check(), [], 0
     for run_id, run in runs.items():
         reason = unchecked_reason(run)
         if reason:
@@ -242,6 +261,7 @@ def main():
             if not scene.get("run_id"):
                 nothing = with_sums(dict.fromkeys(sums, 0))
                 check.scores(f"{key} {scene['id']} without a run", nothing, scene, "score")
+                undated |= bool(scene.get("missing_started_at"))
                 continue
             what, run = scene["run_id"], runs[scene["run_id"]]
             own, page = score_scene(run), run["score"]
@@ -252,7 +272,7 @@ def main():
                 check.same(f"{what} on its own page: short {name}", own[name], page.get(name))
             for name in sums:
                 sums[name] += own[name]
-            undated |= not run["meta"].get("started_at")
+            undated |= (run["meta"].get("started_at") or "0001-").startswith("0001-")  # how Go writes "no time"
             if not own["gate"]:
                 continue
             (mark, status), (cost, basis) = judge(run), cost_of(run)
@@ -275,7 +295,8 @@ def main():
         if good["proven"] < good["paid"] == 5:
             reasons.add("unverified_cost_provenance")
         listed = set(row.get("exclusion_reasons") or [])
-        check.same(f"{key} reasons for no rank", sorted(reasons), sorted(listed & OWN_REASONS))
+        check.same(f"{key} reasons for no rank", sorted(reasons), sorted(listed - SITE_REASONS))
+        by_site += bool(listed) and not reasons
         if reasons or listed:
             for name in ("rank", "rank_best", "rank_worst"):
                 check.same(f"{key} {name}", 0, row.get(name))
@@ -289,9 +310,14 @@ def main():
             check.same(f"{row['system_key']} {name}", own, row.get(name))
     for row in board["rows"]:
         if row.get("is_reality"):
-            check.same("rank of the real footage", 0, row.get("rank") or 0)
+            for name in ("rank", "rank_best", "rank_worst"):
+                check.same(f"{name} of the real footage", 0, row.get(name) or 0)
 
     print(f"{site}: {len(rows)} rows, {len(competing)} with a rank, {len(runs)} runs, {check.compared} values compared")
+    if repeated:
+        print(f"{len(repeated)} requests had no complete answer at first and were repeated, for example {repeated[0]}")
+    if by_site:
+        print(f"{by_site} rows have no rank only for a reason that is taken from the site")
     for line in check.different:
         print("DIFFERENT", line)
     for line in check.unchecked:
