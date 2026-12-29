@@ -7,10 +7,8 @@
 // tap is reduce and refuse together. broken: no film can be loaded, until play is pressed. For the loops, use --seconds=180.
 // --rate is in bytes per second. --do is what the visitor does, or what goes wrong: see below. Browsers
 // open few connections to an HTTP/1.1 server, so use a server with HTTP/2 to see what visitors see.
-import { spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
+import { startChrome } from "./start.mjs";
 
 const opt = Object.fromEntries(process.argv.slice(3).map((a) => a.replace(/^--/, "").split("=")));
 const [width, height] = (opt.size ?? "1440x900").split("x").map(Number);
@@ -19,9 +17,8 @@ const phone = width < 700;
 const taps = opt.do === "refuse" || opt.do === "tap";
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
-const profile = mkdtempSync(join(tmpdir(), "wall-chrome-"));
-const flags = ["--headless=new", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--mute-audio", "--hide-scrollbars", "--ignore-certificate-errors", `--window-size=${width},${height}`];
-const chrome = spawn(process.env.CHROME ?? "google-chrome", [...flags, ...(process.env.CHROME_FLAGS?.split(" ").filter(Boolean) ?? []), "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
+const flags = ["--headless=new", "--remote-debugging-port=0", "--no-first-run", "--mute-audio", "--hide-scrollbars", "--ignore-certificate-errors", `--window-size=${width},${height}`];
+const { chrome, profile } = startChrome("wall", [...flags, ...(process.env.CHROME_FLAGS?.split(" ").filter(Boolean) ?? []), "about:blank"]);
 const address = await new Promise((done, fail) => {
   let text = "";
   chrome.stderr.on("data", (d) => {
