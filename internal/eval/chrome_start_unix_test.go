@@ -398,7 +398,7 @@ func TestLiveChromeFrameRatePassWithoutChrome(t *testing.T) {
 		name        string
 		fpsChrome   string                   // what Chrome does when it starts for the frame-rate pass
 		edit        func(main string) string // changes the submission
-		editFirst   func(main string) string // the same, only for the first evaluation
+		editFirst   string                   // code for lossyMain, only for the first evaluation
 		cancel      bool
 		wantErr     error // no verdict
 		wantVerdict bool  // Passed in the saved verdict
@@ -410,16 +410,14 @@ func TestLiveChromeFrameRatePassWithoutChrome(t *testing.T) {
 		{
 			// The picture stays old in the first evaluation, as on a machine without a graphics card now and then.
 			name: "a lost frame of the playback, then a Chrome that does not start", fpsChrome: neverStarts, wantErr: errChromeStart,
-			editFirst: func(main string) string {
-				return lossyMain(t, main, `
+			editFirst: `
 const cover = document.createElement('div');
 cover.style.cssText = 'position:fixed;inset:0;background:#fff;z-index:9999;display:none';
 document.body.append(cover);
 api.play = (from) => { cover.style.display = 'block'; return play(from); };
 api.pause = () => { pause(); lostFrame(); };
 api.seek = (...args) => { cover.style.display = 'none'; return seek(...args); };
-`)
-			},
+`,
 		},
 		{
 			name: "connection lost before the page loads, once", wantVerdict: true, wantRate: true,
@@ -520,15 +518,22 @@ exec '`+realChrome+`' "$@"
 		}
 		t.Run(tc.name, func(t *testing.T) {
 			first := tc.edit
-			if tc.editFirst != nil {
-				first = tc.editFirst
+			if tc.editFirst != "" {
+				first = func(main string) string { return lossyMain(t, main, tc.editFirst) }
 			}
 			rep, dir, checks, err := evaluate(t, first)
 			// Without a graphics card Chrome loses a frame of the playback now and then. That fails the gate, and a
 			// failed run keeps its verdict, so such an evaluation says nothing about the frame-rate pass.
-			for again := 0; again < 2 && err == nil && !rep.Passed && strings.Contains(rep.FailureReason, lostPlaybackFrame); again++ {
+			again := 0
+			for ; again < 2 && err == nil && !rep.Passed && strings.HasSuffix(rep.FailureReason, lostPlaybackFrame); again++ {
 				t.Logf("evaluated again: %s", rep.FailureReason)
+				if checks != 0 || !hasVerdict(t, dir) {
+					t.Fatalf("a failed gate: %d checks of the machine and verdict=%v, want 0 and a verdict", checks, hasVerdict(t, dir))
+				}
 				rep, dir, checks, err = evaluate(t, tc.edit)
+			}
+			if tc.editFirst != "" && again == 0 {
+				t.Error("the first evaluation lost no frame of the playback, so nothing was evaluated again")
 			}
 			if checks != tc.checks {
 				t.Errorf("%d checks of the machine, want %d", checks, tc.checks)
