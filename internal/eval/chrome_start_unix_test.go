@@ -398,6 +398,7 @@ func TestLiveChromeFrameRatePassWithoutChrome(t *testing.T) {
 		name        string
 		fpsChrome   string                   // what Chrome does when it starts for the frame-rate pass
 		edit        func(main string) string // changes the submission
+		editFirst   func(main string) string // the same, only for the first evaluation
 		cancel      bool
 		wantErr     error // no verdict
 		wantVerdict bool  // Passed in the saved verdict
@@ -406,6 +407,20 @@ func TestLiveChromeFrameRatePassWithoutChrome(t *testing.T) {
 	}{
 		{name: "good submission", fpsChrome: neverStarts, wantErr: errChromeStart},
 		{name: "connection lost before the page loads", fpsChrome: lostBeforeLoad, wantErr: errChromeStart},
+		{
+			// The picture stays old in the first evaluation, as on a machine without a graphics card now and then.
+			name: "a lost frame of the playback, then a Chrome that does not start", fpsChrome: neverStarts, wantErr: errChromeStart,
+			editFirst: func(main string) string {
+				return lossyMain(t, main, `
+const cover = document.createElement('div');
+cover.style.cssText = 'position:fixed;inset:0;background:#fff;z-index:9999;display:none';
+document.body.append(cover);
+api.play = (from) => { cover.style.display = 'block'; return play(from); };
+api.pause = () => { pause(); lostFrame(); };
+api.seek = (...args) => { cover.style.display = 'none'; return seek(...args); };
+`)
+			},
+		},
 		{
 			name: "connection lost before the page loads, once", wantVerdict: true, wantRate: true,
 			fpsChrome: `if [ "$(wc -l <"$0.starts")" -eq 1 ]; then ` + lostBeforeLoad + "; fi",
@@ -440,7 +455,9 @@ window.realismBench.play = (t) => { if (t === 0) throw new Error("no playback fr
 		},
 	}
 	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
+		// evaluate makes a new run and evaluates it.
+		evaluate := func(t *testing.T, edit func(main string) string) (rep runstore.EvalReport, dir string, checks int, err error) {
+			t.Helper()
 			useChrome(t, `for a; do if [ "$a" = --disable-gpu-vsync ]; then
 echo start >>"$0.starts"
 `+tc.fpsChrome+`
@@ -464,13 +481,13 @@ exec '`+realChrome+`' "$@"
 			}); err != nil {
 				t.Fatal(err)
 			}
-			if tc.edit != nil {
+			if edit != nil {
 				path := filepath.Join(dir, "workspace", "src", "main.js")
 				before, err := os.ReadFile(path)
 				if err != nil {
 					t.Fatal(err)
 				}
-				after := tc.edit(string(before))
+				after := edit(string(before))
 				if after == string(before) {
 					t.Fatal("the edit changed nothing")
 				}
@@ -492,20 +509,34 @@ exec '`+realChrome+`' "$@"
 					}
 				}()
 			}
-			checks := 0
 			original := timeTrivialPage
 			defer func() { timeTrivialPage = original }()
 			timeTrivialPage = func(context.Context, int, int) (time.Duration, error) { checks++; return time.Minute, nil }
-			rep, err := Run(ctx, st, id, Options{SkipVideo: true, CaptureWidth: 640, CaptureHeight: 360})
-			if checks != tc.checks {
-				t.Errorf("%d checks of the machine, want %d", checks, tc.checks)
-			}
+			rep, err = Run(ctx, st, id, Options{SkipVideo: true, CaptureWidth: 640, CaptureHeight: 360})
 			if _, serr := os.Stat(starts); serr != nil {
 				t.Fatalf("Chrome was never started for the frame-rate pass: err=%v report=%+v", err, rep)
 			}
+			return rep, dir, checks, err
+		}
+		t.Run(tc.name, func(t *testing.T) {
+			first := tc.edit
+			if tc.editFirst != nil {
+				first = tc.editFirst
+			}
+			rep, dir, checks, err := evaluate(t, first)
+			// Without a graphics card Chrome loses a frame of the playback now and then. That fails the gate, and a
+			// failed run keeps its verdict, so such an evaluation says nothing about the frame-rate pass.
+			for again := 0; again < 2 && err == nil && !rep.Passed && strings.Contains(rep.FailureReason, lostPlaybackFrame); again++ {
+				t.Logf("evaluated again: %s", rep.FailureReason)
+				rep, dir, checks, err = evaluate(t, tc.edit)
+			}
+			if checks != tc.checks {
+				t.Errorf("%d checks of the machine, want %d", checks, tc.checks)
+			}
 			if tc.wantErr != nil {
 				if !errors.Is(err, tc.wantErr) || hasVerdict(t, dir) {
-					t.Fatalf("want %v and no verdict, got err=%v verdict=%v", tc.wantErr, err, hasVerdict(t, dir))
+					t.Fatalf("want %v and no verdict, got err=%v verdict=%v passed=%v reason=%q",
+						tc.wantErr, err, hasVerdict(t, dir), rep.Passed, rep.FailureReason)
 				}
 				return
 			}
