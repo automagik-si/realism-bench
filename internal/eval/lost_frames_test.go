@@ -190,11 +190,20 @@ func lossyScene(t *testing.T, code string) (tasks.Task, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(path, []byte(lossyMain(t, string(main), code)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return task, workDir
+}
+
+// lossyMain is the main.js of lossyScene.
+func lossyMain(t *testing.T, main, code string) string {
+	t.Helper()
 	const render = "renderer.render(scene, camera);"
-	if strings.Count(string(main), render) != 1 {
+	if strings.Count(main, render) != 1 {
 		t.Fatalf("main.js no longer has exactly one %q", render)
 	}
-	lossy := strings.Replace(string(main), render, "if (!window.loseFrame) "+render, 1) + `
+	return strings.Replace(main, render, "if (!window.loseFrame) "+render, 1) + `
 const gl = renderer.getContext();
 const target = gl.createFramebuffer();
 const buffer = gl.createRenderbuffer();
@@ -214,10 +223,6 @@ sessionStorage.setItem('loads', load);
 const api = window.realismBench;
 const { seek, setCamera, play, pause } = api;
 ` + code
-	if err := os.WriteFile(path, []byte(lossy), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	return task, workDir
 }
 
 // losesFrames loses the frames of the calls in the set, such as 1:seek:0 for the first seek after the first

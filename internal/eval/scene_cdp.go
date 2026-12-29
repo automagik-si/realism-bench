@@ -850,7 +850,7 @@ func runSceneProbes(
 		} else {
 			parityOK = CompareTiles(live.picture, seek, pol.TileSizePx).P99TileMAE <= pol.ParityP99TileMAE
 			if !parityOK && live.lostFrame {
-				summary.ParityErr = "Chrome lost a frame of the playback, so its last picture may be an old one"
+				summary.ParityErr = lostPlaybackFrame
 			}
 		}
 	}
@@ -942,6 +942,9 @@ func captureImage(cdp *cdpClient) (image.Image, error) {
 	}
 	return decodePNGImage(raw)
 }
+
+// lostPlaybackFrame is the reason when the playback differs and Chrome reported a lost frame in it.
+const lostPlaybackFrame = "Chrome lost a frame of the playback, so its last picture may be an old one"
 
 type livePlayback struct {
 	picture   image.Image
