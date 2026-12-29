@@ -19,6 +19,11 @@ import (
 // slow machine and never the fault of the page under test.
 const chromeStartTimeout = 2 * time.Minute
 
+const (
+	chromeLockSocket = "/org.chromium.Chromium.XXXXXX/SingletonSocket" // Chromium's; Google Chrome's is shorter
+	maxSocketPath    = 103                                             // bytes, on a Mac; Linux takes 107
+)
+
 // errChromeStart means that Chrome never got as far as the page under test. It says nothing about the
 // submission, so Run returns it as an error and saves no verdict.
 var errChromeStart = errors.New("chrome did not start")
@@ -84,7 +89,7 @@ func startChrome(ctx context.Context, timeout time.Duration, flags []string, set
 	if err != nil {
 		return nil, err
 	}
-	if bin, err = filepath.Abs(bin); err != nil { // Chrome runs in another folder, see below
+	if bin, err = filepath.Abs(bin); err != nil { // Chrome may run in another folder, see below
 		return nil, err
 	}
 	tmp, err := filepath.Abs(os.TempDir())
@@ -116,10 +121,14 @@ func startChrome(ctx context.Context, timeout time.Duration, flags []string, set
 		exited:   make(chan struct{}),
 	}
 	s.lead(exec.CommandContext(ctx, bin, append(args, "about:blank")...))
-	// Chrome leaves its temporary folders behind, so they go into the profile folder. "." because the path
-	// of its lock socket may have at most 107 bytes.
-	s.cmd.Dir = userData
-	s.cmd.Env = append(os.Environ(), "TMPDIR=.")
+	// Chrome leaves its temporary folders behind, so they go into the profile folder. (On a Mac it does not
+	// ask TMPDIR.) If that path is too long for its lock socket, it gets the relative one. Not always: a
+	// script that starts Chrome may change the folder first.
+	tmpdir := userData
+	if len(userData)+len(chromeLockSocket) > maxSocketPath {
+		tmpdir, s.cmd.Dir = ".", userData
+	}
+	s.cmd.Env = append(os.Environ(), "TMPDIR="+tmpdir)
 	s.cmd.Stderr = &s.stderr
 	s.cmd.WaitDelay = time.Second // a process outside the group that keeps stderr open must not hide the exit
 	s.cmd.Cancel = s.killGroup

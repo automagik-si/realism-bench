@@ -4,20 +4,15 @@
 //
 //   node tests/chrome/menu.mjs http://127.0.0.1:4173
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { existsSync, rmSync } from "node:fs";
+import { startChrome } from "./start.mjs";
 
 const base = process.argv[2];
 const SLOW = { offline: false, downloadThroughput: 180_000, uploadThroughput: 84_375, latency: 562.5 };
 const FAST = { offline: false, downloadThroughput: -1, uploadThroughput: -1, latency: 0 };
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
-const profile = mkdtempSync(join(tmpdir(), "menu-chrome-"));
-// Chrome leaves its temporary folders behind, so they go into the profile. "." because the path of its
-// lock socket may have at most 107 characters.
-const chrome = spawn(process.env.CHROME ?? "google-chrome", ["--headless=new", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--mute-audio", "--window-size=390,844", "about:blank"], { cwd: profile, env: { ...process.env, TMPDIR: "." }, stdio: ["ignore", "ignore", "pipe"] });
+const { chrome, profile } = startChrome("menu", ["--headless=new", "--remote-debugging-port=0", "--no-first-run", "--mute-audio", "--window-size=390,844", "about:blank"]);
 const address = await new Promise((done, fail) => {
   let text = "";
   chrome.stderr.on("data", (d) => ((text += d), text.match(/ws:\/\/\S+/) && done(text.match(/ws:\/\/\S+/)[0])));

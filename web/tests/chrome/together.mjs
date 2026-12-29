@@ -7,12 +7,10 @@
 // four seconds' worth of data and for that many seconds, as a bad connection does.
 // "apart" is the distance between the two pictures on the screen, measured at every screen refresh
 // with requestVideoFrameCallback.
-import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { createServer, request } from "node:http";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { rmSync, writeFileSync } from "node:fs";
+import { startChrome } from "./start.mjs";
 
 const server = new URL(process.argv[2]);
 const opt = Object.fromEntries(process.argv.slice(3).map((a) => a.replace(/^--/, "").split("=")));
@@ -64,10 +62,7 @@ const proxy = createServer((req, res) => {
 await new Promise((r) => proxy.listen(0, "127.0.0.1", r));
 const base = `http://127.0.0.1:${proxy.address().port}`;
 
-const profile = mkdtempSync(join(tmpdir(), "together-chrome-"));
-// Chrome leaves its temporary folders behind, so they go into the profile. "." because the path of its
-// lock socket may have at most 107 characters.
-const chrome = spawn(process.env.CHROME ?? "google-chrome", ["--headless=new", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--mute-audio", "--hide-scrollbars", ...(process.env.CHROME_FLAGS?.split(" ").filter(Boolean) ?? []), `--window-size=${width},${height}`, "about:blank"], { cwd: profile, env: { ...process.env, TMPDIR: "." }, stdio: ["ignore", "ignore", "pipe"] });
+const { chrome, profile } = startChrome("together", ["--headless=new", "--remote-debugging-port=0", "--no-first-run", "--mute-audio", "--hide-scrollbars", ...(process.env.CHROME_FLAGS?.split(" ").filter(Boolean) ?? []), `--window-size=${width},${height}`, "about:blank"]);
 const address = await new Promise((done, fail) => {
   let text = "";
   chrome.stderr.on("data", (d) => {
