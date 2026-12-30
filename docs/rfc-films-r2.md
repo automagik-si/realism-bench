@@ -1,6 +1,6 @@
 # RFC: Films in Cloudflare R2
 
-- **Status:** Proposed. Nothing has been created or uploaded. Each step in section 4 needs the owner's approval.
+- **Status:** Live since 2026-12-23. On 2026-12-29, 186 of the 210 public masters and 190 of the 210 small copies came from the store. The rest, such as films over 500 MB and newer runs, still come from our server. Vote clips do too (section 3).
 - **Date:** 2026-12-22
 - **Scope:** where the two films of a run page come from: the master `showcase.mp4` and its small copy `web/showcase.mp4`. Scores, votes, stored JSON, page addresses and API answers do not change.
 

@@ -1,6 +1,6 @@
 # RFC: Small Copies of Videos
 
-- **Status:** Proposed
+- **Status:** Live. On 2026-12-29, all 210 public runs had a small copy.
 - **Date:** 2026-12-22
 - **Scope:** which video files the run page (sections 1 to 6) and the rating pages (section 7) play. Scoring ([`rfc-v2.2-outcome-first-scoring.md`](rfc-v2.2-outcome-first-scoring.md)), the stored JSON schema, and judge inputs do not change.
 
@@ -66,7 +66,7 @@ Section 7 solves the first and the third point with one encoding for every clip,
 
 ## 5. Existing runs: a separate step
 
-Published runs have no copy and keep playing the master. A backfill would add them. **It writes to production and needs the owner's approval.** It is not part of this change:
+Runs that were published before this change had no copy. A backfill added them. **It writes to production and needs the owner's approval each time.** The steps:
 
 1. Check the free space on the production disk again, and stop if it is under 3 GB.
 2. For each run, download the master, encode it with the settings above and upload it with `kind=web`. Work on one run at a time, away from the production server.

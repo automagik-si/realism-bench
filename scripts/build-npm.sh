@@ -60,16 +60,18 @@ for entry in "${TARGETS[@]}"; do
     go build -trimpath -ldflags="-s -w -X main.Version=${VERSION}" \
     -o "$pkgdir/bin/realism-bench" ./cmd/realism-bench
   chmod +x "$pkgdir/bin/realism-bench"
+  cp "$ROOT_DIR/LICENSE" "$pkgdir/LICENSE"
+  GOOS="$goos" GOARCH="$goarch" "$ROOT_DIR/scripts/third-party-notices.sh" > "$pkgdir/THIRD_PARTY_NOTICES.txt"
 
   cat > "$pkgdir/package.json" <<EOF
 {
   "name": "${pkgname}",
   "version": "${VERSION}",
   "description": "Prebuilt native binary for realism-bench (${npmos}-${npmcpu})",
-  "license": "MIT",
+  "license": "Apache-2.0",
   "os": ["${npmos}"],
   "cpu": ["${npmcpu}"],
-  "files": ["bin/realism-bench"],
+  "files": ["bin/realism-bench", "LICENSE", "THIRD_PARTY_NOTICES.txt"],
   "preferUnplugged": true
 }
 EOF
@@ -79,7 +81,7 @@ MAIN_DIR="$DIST_DIR/realism-bench"
 mkdir -p "$MAIN_DIR/bin"
 cp "$ROOT_DIR/npm/realism-bench/bin/realism-bench.js" "$MAIN_DIR/bin/realism-bench.js"
 chmod +x "$MAIN_DIR/bin/realism-bench.js"
-cp "$ROOT_DIR/README.md" "$MAIN_DIR/README.md"
+cp "$ROOT_DIR/README.md" "$ROOT_DIR/LICENSE" "$MAIN_DIR/"
 
 python3 - "$ROOT_DIR/tasks" "$MAIN_DIR/tasks" <<'PY'
 import shutil, sys
@@ -115,7 +117,11 @@ if [[ "$DO_PACK" -eq 1 ]]; then
   for pkg in realism-bench-linux-x64 realism-bench-linux-arm64 realism-bench-darwin-arm64 realism-bench-darwin-x64 realism-bench; do
     (cd "$DIST_DIR/$pkg" && npm pack --pack-destination "$TAR_DIR" >/dev/null)
   done
-  ls -lh "$TAR_DIR"/*.tgz
+  (cd "$TAR_DIR" && node -e '
+    const { createHash } = require("crypto"), fs = require("fs");
+    for (const f of fs.readdirSync(".").filter((f) => f.endsWith(".tgz")).sort())
+      console.log(createHash("sha256").update(fs.readFileSync(f)).digest("hex") + "  " + f);
+  ' > SHA256SUMS && cat SHA256SUMS)
 fi
 
 echo ""

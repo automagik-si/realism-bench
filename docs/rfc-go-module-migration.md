@@ -2,8 +2,6 @@
 
 - **Status:** Accepted & Shipped (Option A — `github.com/automagik-si/realism-bench/v2`)
 - **Date:** 2026-12-21
-- **Owner:** Felipe
-- **Author:** Realism Bench Lead (`t9v0`)
 - **Base Commit:** `dev @ f5d2a287455603d6e7e7168b2c07c29fba3a7f89`
 - **Repository:** `https://github.com/automagik-si/realism-bench` (public, default branch `dev`)
 
@@ -15,9 +13,8 @@ All operational surfaces of the benchmark have migrated from the legacy `lmark` 
 - Production site: `https://realism.automagik.si` (`scoring_version: v2.2`)
 - Primary CLI & npm package: `realism-bench` (`cmd/realism-bench`, `npm/realism-bench`)
 - Runtime data directory: `~/.realism-bench/` (zero `lmark` path references in `config.json`)
-- Canonical local checkout & Herdr Space: `/home/namastex/workspace/repos/realism-bench`
 
-The Go module declaration in `go.mod` (`module automagik.si/lmark`) and internal Go imports are the remaining legacy build-identity artifact. As noted in the migration continuity handoff (`HANDOFF-2026-12-21-realism-bench-migration.md`), the module path must not be renamed ad hoc without a dedicated RFC that locks:
+The Go module declaration in `go.mod` (`module automagik.si/lmark`) and internal Go imports are the remaining legacy build-identity artifact. The module path must not be renamed ad hoc without a dedicated RFC that locks:
 
 1. The canonical target module path (accounting for Go Semantic Import Versioning and vanity-domain resolution).
 2. A strict mechanical scope boundary with zero behavioral or compatibility regressions.
@@ -92,35 +89,15 @@ To keep the diff strictly mechanical, auditable, and zero-risk:
 - **Compatibility binaries & npm wrappers:** Keep `cmd/lmark/main.go` and `npm/lmark/` intact (only updating the import line in `cmd/lmark/main.go`).
 - **Legacy environment variables & disk fallbacks:** Keep `LMARK_HOME`, `LMARK_USER`, `LMARK_RUN_ID`, `LMARK_SUBMIT_TOKEN`, `LMARK_REPO`, `LMARK_REF`, `LMARK_INSTALL_DIR`, `LMARK_JUDGE_OUTPUT`, `LMARK_PROMPT_FILE`, `LMARK_PROMPT`, and `config.LegacyLmarkHome()` (`~/.lmark`) untouched.
 - **Frozen benchmark / starter / web contracts:** Do not touch `tasks/_starter-scene/src/realism/contract.js` (`window.lmark` alias), `tasks/viewer/PROMPT.md` (Suite 1.0 frozen contract), `internal/judge/judge.go` prompt text, or `web/package-lock.json` (`lmark-web`).
-- **Scoring, Voice Gate, & Production Runtime:** Zero changes to `scoring_v22`, `voicegate`, stored run bundles in `~/.realism-bench/`, or live production server `g10 / realism-amgkprod`.
+- **Scoring, Voice Gate, & Production Runtime:** Zero changes to `scoring_v22`, `voicegate`, stored run bundles, or the live server.
 - **Historical git tags & external repos:** Do not move or rewrite `v1.1.0` / `v2.0.0` tags. Do not modify `automagik-si/alexandria` in this PR (track `web/calculator/server/economics.go` as a separate cross-repo note if Alexandria ever adds a `go.mod`).
 
-## 5. Execution & Verification Workflow
+## 5. Verification
 
-Following Realism Bench Lead operating rules (no self-coding; independent cross-family audit before merge; no public push without owner approval):
-
-1. **Owner Sign-Off:** Felipe selects Option A (recommended), B, or C and approves this RFC (`go`).
-2. **Delegated Implementation:** Spawn a scoped implementation worker on **Claude Opus 5.6 `high`** (per owner directive 2026-12-21: offload work immediately to Opus 5.6 `high`) on a dedicated branch (`chore/go-module-realism-bench` from `dev`) to perform the mechanical rewrite in `go.mod` and the 51 `.go` files.
-   - *Operational notes:*
-     - The new `realism-bench` Herdr Space currently has no registered bot in `.herdr/bots.json` (`am whois t9v0` -> unassigned). Before launching `am worker`, attach/register the Realism Bench Lead seat in this Space (or follow owner direction for worker launch).
-     - `am models --agent claude` on `hx470` currently lists `opus` / `claude-opus-5-5`; verify `claude-opus-5-6` vs `opus` alias resolution before dispatch.
-3. **Mandatory Verification Gates (Go `1.26.9`):**
-   - `rg -n 'automagik\.si/lmark'` returns **0 matches** across the repository (excluding historical prose inside this RFC).
-   - `git diff go.sum` is **empty**; `git diff go.mod` changes **only line 1** (`module ...`).
-   - `go vet ./...` exits `0`.
-   - `go test -count=1 ./...` exits `0` across all 23 packages (zero skips introduced, zero flakes).
-   - `go test -race ./...` exits `0` (native `linux/amd64`).
-   - Full cross-compilation parity matrix (matching `scripts/build-npm.sh`) succeeds with `CGO_ENABLED=0` for all 3 binaries (`./cmd/realism-bench`, `./cmd/lmark`, `./cmd/voice-gate`) across:
-     - `linux/amd64`, `linux/arm64`, `darwin/arm64`, `darwin/amd64` (12 builds total).
-   - Smoke check built `./bin/realism-bench --version` and `./bin/voice-gate --help`.
-4. **Independent Cross-Family & Mandatory Sandbagging Review:**
-   - **Always use Gemini 4 Neon (`gemini-4-neon`) as the mandatory cross-family sandbagging reviewer** (per owner directive 2026-12-21: Opus 5.6 `high` implementer paired with Neon sandbagging reviewer; optionally add `codex / gpt-6.3-astra` `--tier standard` if double-review is requested).
-   - Reviewer verifies diff minimality (strictly mechanical import rewrite, zero logic drift, zero `go.sum` drift, zero skipped/weakened tests or hidden downgrades) and issues `# SHIP`.
-5. **Merge, Rebuild & Rollout:**
-   - Merge cleanly onto `dev`, re-run `go test -count=1 ./...` and `go vet ./...` on `dev`.
-   - Rebuild local `/home/namastex/workspace/repos/realism-bench/bin/{realism-bench,voice-gate}` and sync `~/.local/bin/` & `~/.realism-bench/bin/` with verified SHA-256 checksums.
-   - Push `origin/dev` (and optionally cut a new `v2.x` tag if Option A is chosen) **only after explicit owner approval**.
-   - Production deployment to `g10 / realism-amgkprod` is **not required immediately** because HTTP/scoring/storage behavior is unchanged; it will naturally pick up the new module path on the next scheduled production release.
+- No import of `automagik.si/lmark` is left, `go.sum` is unchanged, and `go.mod` changes only in line 1.
+- `go vet ./...`, `go test ./...` and `go test -race ./...` pass.
+- The three programs build for Linux and macOS, on `amd64` and `arm64`.
+- An independent review of another model family found only the mechanical rewrite.
 
 ## 6. Risk Analysis & Rollback
 
@@ -134,6 +111,5 @@ Following Realism Bench Lead operating rules (no self-coding; independent cross-
 ## 7. Decision Log
 
 - **Selected Module Path:** `github.com/automagik-si/realism-bench/v2`
-- **Approved By / Date:** Felipe / 2026-12-21 (implementation & merge/push/tag `go`)
-- **Implementation Branch / Commit:** `chore/housekeep-go-module-v2` @ `f110b9b2377ac932503fabf4a2ebc02433924d91` (fast-forward merged to `dev`)
-- **Independent Review Verdict / Report:** **`# SHIP`** — Gemini 4 Neon High independent sandbagging audit (`review-housekeep-f110b9b-neon.md`, 0 P0/P1/blocking findings)
+- **Approved:** 2026-12-21, by the project owner
+- **Commit:** `f110b9b2377ac932503fabf4a2ebc02433924d91`

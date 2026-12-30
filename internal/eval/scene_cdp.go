@@ -227,7 +227,7 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 	logStep("[1/4] Building workspace & running static Zero-Asset audit…")
 	if strings.TrimSpace(cfg.Install) != "" {
 		if _, err := os.Stat(filepath.Join(workDir, "node_modules")); err != nil {
-			code, out := runShell(ctx, workDir, cfg.Install, 3*time.Minute, nil)
+			code, out := installScene(ctx, workDir, cfg.Install)
 			rep.InstallExit = code
 			if code != 0 {
 				rep.FailureReason = fmt.Sprintf("install failed (exit %d): %s", code, tailLine(out))
@@ -1708,7 +1708,7 @@ func Shot(ctx context.Context, workDir string, opts ShotOptions) (ShotResult, er
 	if !opts.NoBuild {
 		if strings.TrimSpace(cfg.Install) != "" {
 			if _, err := os.Stat(filepath.Join(workDir, "node_modules")); err != nil {
-				if code, out := runShell(ctx, workDir, cfg.Install, 3*time.Minute, nil); code != 0 {
+				if code, out := installScene(ctx, workDir, cfg.Install); code != 0 {
 					return ShotResult{}, fmt.Errorf("install failed (%d): %s", code, tailLine(out))
 				}
 			}
@@ -1937,7 +1937,7 @@ func Check(ctx context.Context, workDir string, opts CheckOptions) (runstore.Eva
 	if !opts.NoBuild {
 		if strings.TrimSpace(cfg.Install) != "" {
 			if _, err := os.Stat(filepath.Join(workDir, "node_modules")); err != nil {
-				code, out := runShell(ctx, workDir, cfg.Install, 3*time.Minute, nil)
+				code, out := installScene(ctx, workDir, cfg.Install)
 				rep.InstallExit = code
 				if code != 0 {
 					rep.FailureReason = fmt.Sprintf("install failed (%d): %s", code, tailLine(out))

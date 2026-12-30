@@ -4,6 +4,14 @@
 const { spawn } = require("child_process");
 const fs = require("fs");
 const path = require("path");
+const { version, engines } = require("../package.json");
+
+// Older versions of Node cannot build the scenes, and a failed build would count as a failed run.
+const [major, minor] = process.versions.node.split(".").map(Number);
+if (!(major > 22 || (major === 22 && minor >= 12) || (major === 20 && minor >= 19))) {
+  console.error(`realism-bench: this is Node ${process.versions.node}, but the scenes need Node ${engines.node}.`);
+  process.exit(1);
+}
 
 const PLATFORM_PACKAGES = {
   "linux-x64": "realism-bench-linux-x64",
@@ -28,16 +36,50 @@ function resolveBinary() {
     process.exit(1);
   }
 
+  // With --include=dev: in a project that has this package for development, npm would otherwise remove it
+  // under NODE_ENV=production, and a script of the project could then start an older version from elsewhere.
+  // With the path of this file: the command realism-bench belongs to one copy of a project, maybe to another.
+  const inProject =
+    `npm install --include=dev --include=optional --save-exact realism-bench@${version}\n` +
+    `Then look at the version, and always start it like this: node "${__filename}" --version\n` +
+    `Or install it away from every project:\n`;
+  // npx keeps its copy in a folder of its own, which an installation in a project does not repair.
+  const again =
+    (__dirname.split(path.sep).includes("_npx") ? "" : inProject) +
+    `npm install --include=optional --prefix ~/realism-bench-${version} realism-bench@${version}\n` +
+    `~/realism-bench-${version}/node_modules/.bin/realism-bench --version`;
+  let manifest;
   try {
-    return require.resolve(`${pkg}/bin/realism-bench`);
+    manifest = require.resolve(`${pkg}/package.json`);
   } catch (err) {
     console.error(
-      `realism-bench: could not locate native binary package "${pkg}" for ${key}.\n` +
-        `If you installed with --no-optional, reinstall with optional dependencies enabled.\n` +
+      `realism-bench: the package "${pkg}" with the program for ${key} is not installed.\n` +
+        `Install again with optional packages: ${again}\n` +
         `Details: ${err.message}`
     );
     process.exit(1);
   }
+
+  // npm can leave the program of another version in place, for example one that has no sandbox, and there
+  // can be several copies. So the version and the program come from this one folder.
+  const folder = path.dirname(manifest);
+  const found = JSON.parse(fs.readFileSync(manifest, "utf8")).version;
+  if (found !== version) {
+    console.error(
+      `realism-bench: this is version ${version}, but its program in ${folder} is version ${found}.\n` +
+        `Nothing was started. Install again: ${again}`
+    );
+    process.exit(1);
+  }
+  const program = path.join(folder, "bin", "realism-bench");
+  if (!fs.existsSync(program)) {
+    console.error(
+      `realism-bench: the program is missing in ${folder}.\n` +
+        `Nothing was started. Remove that folder and install again: ${again}`
+    );
+    process.exit(1);
+  }
+  return program;
 }
 
 const binPath = resolveBinary();
