@@ -38,9 +38,13 @@ function resolveBinary() {
 
   // With --include=dev: in a project that has this package for development, npm would otherwise remove it
   // under NODE_ENV=production, and a script of the project could then start an older version from elsewhere.
+  // With the path of this file: the command realism-bench belongs to one copy of a project, maybe to another.
   const again =
     `npm install --include=dev --include=optional --save-exact realism-bench@${version}\n` +
-    `Then look at the version, and start it by this path: ./node_modules/.bin/realism-bench --version`;
+    `Then look at the version, and always start it like this: node "${__filename}" --version\n` +
+    `Or install it away from every project, also if you used npx:\n` +
+    `npm install --include=optional --prefix ~/realism-bench-${version} realism-bench@${version}\n` +
+    `~/realism-bench-${version}/node_modules/.bin/realism-bench --version`;
   let manifest;
   try {
     manifest = require.resolve(`${pkg}/package.json`);

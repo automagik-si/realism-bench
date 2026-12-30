@@ -2,29 +2,33 @@
 
 What you will notice in 2.6.0. Your runs, their scenes and the five tasks are the same.
 
-Install it in a project with `npm install --include=dev --include=optional --save-exact realism-bench@2.6.0`, or start it with `npx realism-bench@2.6.0`. **Look at `--version` before the first run**: [npx can start another version](#if-npx-starts-another-version), and 2.0.0 has no sandbox. If `REALISM_BENCH_BINARY_PATH` is set, `unset` it first: it chooses the program in every version, without a check.
+Install it in a project with `npm install --include=dev --include=optional --save-exact realism-bench@2.6.0`, or start it with `npx realism-bench@2.6.0`. **Look at `--version` before the first run**: [a project can start another version](#if-another-version-starts), and 2.0.0 has no sandbox. If `REALISM_BENCH_BINARY_PATH` is set, `unset` it first: it chooses the program in every version, without a check.
 
-Keep `--include=dev` in these commands. If your project has `realism-bench` for development and `NODE_ENV` is `production`, npm removes it without that, and a script of your project can then start an older version from another folder. If you do not want the development packages there, use [a folder of its own](#if-npx-starts-another-version).
+Keep `--include=dev` in these commands. If your project has `realism-bench` for development and `NODE_ENV` is `production`, npm removes it without that, and a script of your project can then start an older version from another folder. If you do not want the development packages there, use [a folder of its own](#if-another-version-starts).
 
 It needs **Node 20.19, 22.12 or newer**, as the scenes always did, and refuses to start with an older one. It also refuses if npm left the package of another version in place, or no program, and tells you the command that repairs it. It reads the version of the package, not of the program inside. If `--version` still shows another one, remove `node_modules` and install again. Do not name the program packages, such as `realism-bench-linux-x64`, in your project: npm chooses the right one for each system.
 
 The npm packages now name the license of the project, **Apache 2.0**. Those of 2.0.0 said MIT.
 
-### If npx starts another version
+### If another version starts
 
-This happens in a project that contains `realism-bench` twice, for example 2.0.0 itself and 2.6.0 through another package. npx sees that the version is there and then starts the one that lies on top. `npm ls realism-bench --all` shows both. 2.6.0 cannot notice this, because it is not started. Install the version you want in the project and start it by its path:
+A project can contain `realism-bench` twice, for example 2.0.0 itself and 2.6.0 through another package. All copies share one command, so npx, `node_modules/.bin/realism-bench` and the scripts of the project may start either. **`npm ci` can change which one, even after you looked at the version.** 2.6.0 cannot notice this, because it is not started. `npm ls --all` shows every copy, also one under another name, such as `legacy@npm:realism-bench@2.0.0`.
 
-```bash
-npm install --include=dev --include=optional --save-exact realism-bench@2.6.0
-./node_modules/.bin/realism-bench --version
-```
-
-Or keep it in a folder of its own, away from every project:
+The safe way is a folder of its own, away from every project:
 
 ```bash
 npm install --include=optional --prefix ~/realism-bench-2.6.0 realism-bench@2.6.0
 ~/realism-bench-2.6.0/node_modules/.bin/realism-bench --version
 ```
+
+If it must be in the project, start the file itself, also in the scripts of the project:
+
+```bash
+npm install --include=dev --include=optional --save-exact realism-bench@2.6.0
+node ./node_modules/realism-bench/bin/realism-bench.js --version
+```
+
+In a workspace the file can lie in the `node_modules` of the main folder. If 2.6.0 still finds the program of another version, look for `realism-bench` under `overrides` in your `package.json`.
 
 ### If you leave out packages in your npm settings
 
@@ -79,7 +83,7 @@ The agent still has your full access, and `run` warns about it each time.
 
 Once: `npx realism-bench@2.0.0`. In a project: `npm install --include=dev --include=optional --save-exact realism-bench@2.0.0`. Then look at `--version`, because 2.0.0 starts whatever program it finds. If it is not 2.0.0:
 
-- With npx, your project may contain [two versions](#if-npx-starts-another-version). The commands there work with 2.0.0 as well.
+- With npx, your project may contain [two versions](#if-another-version-starts). The commands there work with 2.0.0 as well.
 - Your project may name a program package itself, such as `realism-bench-linux-x64`. Remove it with `npm uninstall realism-bench-linux-x64` and install 2.0.0 again with the command above.
 - `REALISM_BENCH_BINARY_PATH` may be set. It chooses the program in every version, also without a check: `unset` it.
 

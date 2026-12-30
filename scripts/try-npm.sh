@@ -35,6 +35,11 @@ starts() { # <version> <command...>: the command must start the program of this 
   echo "$out"
   [[ "$out" == "realism-bench $want "* ]] || { echo "it should be $want" >&2; exit 1; }
 }
+own_file() { # the path that the last refusal named must start this version
+  local file
+  file="$(sed -n 's/.*start it like this: node "\(.*\)" --version$/\1/p' out.txt)"
+  starts "$version" node "${file:?the message names no file}"
+}
 refuses() { # <reason>: nothing may start
   if "$rb" --version >out.txt 2>&1; then cat out.txt; echo "it must not start" >&2; exit 1; fi
   if grep '^realism-bench [0-9]' out.txt; then echo "it started a program" >&2; exit 1; fi
@@ -105,6 +110,7 @@ export NODE_ENV=production
 refuses "is version 2.0.0"
 $again --ignore-scripts
 starts "$version" npm run --silent bench --
+own_file # as the message says
 npm install --ignore-scripts --include=dev --include=optional --save-exact realism-bench@2.0.0 # and back
 starts 2.0.0 "$rb"
 $again --ignore-scripts
@@ -126,6 +132,21 @@ for pair in "2.0.0 $version" "$version 2.0.0"; do
   npm install --ignore-scripts --include=dev --include=optional --save-exact "realism-bench@$below"
   starts "$below" "$rb"
 done
+
+# Under another name, 2.0.0 can take the command that both share, here when npm ci makes it anew.
+echo "== 2.0.0 under another name"
+project alias
+npm install --ignore-scripts --save-exact legacy@npm:realism-bench@2.0.0
+npm install --ignore-scripts --omit=optional --save-exact "realism-bench@$version"
+rm -rf "node_modules/$package"
+if node node_modules/realism-bench/bin/realism-bench.js --version >out.txt 2>&1; then echo "it must not start" >&2; exit 1; fi
+$again --ignore-scripts
+own_file
+npm ci --ignore-scripts
+echo "the shared command starts: $("$rb" --version)"
+own_file
+npm install --ignore-scripts --include=optional --prefix "$work/alone" "realism-bench@$version"
+starts "$version" "$work/alone/$rb"
 
 echo "== No program at all"
 project none
