@@ -114,6 +114,8 @@ Realism Mark exposes stable read endpoints consumed by external boards (includin
 
 Without `scoring`, Suite 2.0 answers use scoring v2.3.
 
+**Check the scores yourself:** `python3 scripts/check-public-scores.py` reads these endpoints and recomputes the Suite 2.0 scores and ranks from the public evidence of each run. It needs only Python. It takes the evidence itself as given, for example the judges' marks and the measured times; the top of the script lists everything it does not check.
+
 ---
 
 ## Core Protocol Guarantees
