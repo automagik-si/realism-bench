@@ -3,13 +3,9 @@ package eval
 import (
 	"context"
 	"fmt"
-	"os"
-	"path/filepath"
-	"strings"
+	"regexp"
+	"strconv"
 	"time"
-
-	"github.com/automagik-si/realism-bench/v2/internal/app"
-	"github.com/automagik-si/realism-bench/v2/internal/tasks"
 )
 
 // installScene installs the packages of a scene. It needs those for development (Vite) and their optional parts,
@@ -19,51 +15,28 @@ func installScene(ctx context.Context, workDir, command string) (int, string) {
 	return runShell(ctx, workDir, command, 3*time.Minute, []string{"npm_config_include" + every, "NPM_CONFIG_INCLUDE" + every})
 }
 
-// toolsFault tells whether a scene that did not install or build is no fault of the scene: then the untouched
-// starter scene does not build here either. It gets new packages if the scene got some (fresh), and else those
-// that the scene had. A scene with an install command of its own cannot be compared.
-func toolsFault(ctx context.Context, task tasks.Task, cfg app.Config, pol Policy, workDir string, fresh bool) error {
-	raw, err := task.ReadStarterFile("realism.json")
-	if err != nil {
+var nodeVersion = regexp.MustCompile(`(?m)^v(\d+)\.(\d+)\.\d+`)
+
+// nodeFault tells whether the Node of this machine is missing or too old for every scene. It asks before anything
+// of the scene starts, and from the root folder, because some version managers read the folder they are called in.
+// So a scene cannot use it to escape a verdict. Whatever else goes wrong later counts as a failure of the scene.
+func nodeFault(ctx context.Context) error {
+	const needs = "the scenes need Node 20.19, 22.12 or newer"
+	code, out := runShell(ctx, "/", "node --version", 30*time.Second, nil)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if code != 0 {
+		return fmt.Errorf("Node does not start on this computer (%s): %s", needs, tailLine(out))
+	}
+	v := nodeVersion.FindStringSubmatch(out)
+	if v == nil {
 		return nil
 	}
-	starter, err := parseLenientConfig(raw)
-	if err != nil || cfg.Install != starter.Install || !strings.HasPrefix(cfg.Install, "npm ") {
+	major, _ := strconv.Atoi(v[1])
+	minor, _ := strconv.Atoi(v[2])
+	if major > 22 || (major == 22 && minor >= 12) || (major == 20 && minor >= 19) {
 		return nil
 	}
-	dir, err := os.MkdirTemp("", "rb-starter-")
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(dir)
-	scene := filepath.Join(dir, "scene")
-	if err := task.CopyStarter(scene); err != nil {
-		return err
-	}
-	const needs = "the scenes need npm, its registry and Node 20.19, 22.12 or newer"
-	if fresh {
-		if code, out := installScene(ctx, scene, starter.Install); code != 0 {
-			return fmt.Errorf("the untouched starter scene does not install on this computer either (%s): %s", needs, tailLine(out))
-		}
-	} else {
-		packages, err := filepath.Abs(filepath.Join(workDir, "node_modules"))
-		if err != nil {
-			return err
-		}
-		if err := os.Symlink(packages, filepath.Join(scene, "node_modules")); err != nil {
-			return err
-		}
-	}
-	built, err := buildScene(ctx, scene, starter, pol)
-	if err != nil {
-		return err
-	}
-	if built.code != 0 {
-		if fresh {
-			return fmt.Errorf("the untouched starter scene does not build on this computer either (%s): %s", needs, tailLine(built.out))
-		}
-		return fmt.Errorf("the untouched starter scene does not build with the packages of this run either (%s). If they are incomplete, remove %s first: %s",
-			needs, filepath.Join(workDir, "node_modules"), tailLine(built.out))
-	}
-	return nil
+	return fmt.Errorf("this computer has Node %s, but %s", v[0], needs)
 }

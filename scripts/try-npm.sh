@@ -202,29 +202,48 @@ for omit in optional dev; do
   [[ -s "$run/workspace/dist/index.html" ]]
 done
 
-# The start program of 2.0.0 can find this program in a folder above. Films must survive tools that do not work.
+# The start program of 2.0.0 can find this program in a folder above, and it does not look at Node.
 echo "== Started by 2.0.0"
 cd "$work"
 mkdir -p new/old && cd new/old
 echo '{"private": true}' >package.json
 npm install --ignore-scripts --omit=optional --save-exact realism-bench@2.0.0
 starts "$version" "$rb"
-echo film >"$run/showcase.mp4"
 rm -rf "$run/workspace/node_modules" "$run/workspace/dist"
 evaluate dev "$rb"
 [[ -s "$run/workspace/dist/index.html" ]]
+
+# Films must survive a Node that cannot build any scene.
+echo "== With an old Node"
+mkdir "$work/old-node"
+printf '#!/bin/sh\necho v18.20.8\n' >"$work/old-node/node"
+chmod +x "$work/old-node/node"
 echo film >"$run/showcase.mp4"
-rm -rf "$run/workspace/node_modules"/@rolldown/binding-*
-evaluate dev "$rb"
-grep -q "was not evaluated.*does not build with the packages of this run either" eval.log
+PATH="$work/old-node:$PATH" evaluate dev "$work/new/node_modules/$package/bin/realism-bench"
+grep -q "was not evaluated.*this computer has Node v18.20.8" eval.log
 [[ "$(cat "$run/showcase.mp4")" == film ]]
 
-# A scene that is broken itself still gets its verdict, with its packages and with new ones.
+# A scene that is broken itself gets its verdict, with new packages and with those it has.
+fails() {
+  for _ in new kept; do
+    echo film >"$run/showcase.mp4"
+    evaluate dev "$work/new/$rb"
+    grep -q "FAIL (build=1," eval.log
+    [[ ! -e "$run/showcase.mp4" ]]
+  done
+}
+echo "== A scene that dropped a package it needs"
+cp -R "$run/workspace" "$work/whole"
+(
+  cd "$run/workspace"
+  npm uninstall --ignore-scripts three
+  rm -rf node_modules
+)
+fails
+[[ -d "$run/workspace/node_modules/vite" && ! -e "$run/workspace/node_modules/three" ]]
+rm -rf "$run/workspace"
+mv "$work/whole" "$run/workspace"
 echo "== A broken scene"
 echo "}" >>"$run/workspace/src/main.js"
 rm -rf "$run/workspace/node_modules"
-for _ in new kept; do
-  evaluate dev "$work/new/$rb"
-  grep -q "FAIL (build=1," eval.log
-done
-[[ ! -e "$run/showcase.mp4" ]]
+fails

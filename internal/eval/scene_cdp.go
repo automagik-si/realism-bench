@@ -223,18 +223,17 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 		}
 	}
 
+	if err := nodeFault(ctx); err != nil {
+		return runstore.EvalReport{}, notEvaluated(bundle, err)
+	}
+
 	// 1. Install (only if node_modules missing)
-	fresh := false
 	logStep("[1/4] Building workspace & running static Zero-Asset audit…")
 	if strings.TrimSpace(cfg.Install) != "" {
 		if _, err := os.Stat(filepath.Join(workDir, "node_modules")); err != nil {
-			fresh = true
 			code, out := installScene(ctx, workDir, cfg.Install)
 			rep.InstallExit = code
 			if code != 0 {
-				if err := toolsFault(ctx, task, cfg, pol, workDir, fresh); err != nil {
-					return runstore.EvalReport{}, notEvaluated(bundle, err)
-				}
 				rep.FailureReason = fmt.Sprintf("install failed (exit %d): %s", code, tailLine(out))
 				return finish()
 			}
@@ -254,9 +253,6 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 	rep.BuildExit = built.code
 	rep.BuildSeconds = round2(time.Since(t0).Seconds())
 	if built.code != 0 {
-		if err := toolsFault(ctx, task, cfg, pol, workDir, fresh); err != nil {
-			return runstore.EvalReport{}, notEvaluated(bundle, err)
-		}
 		rep.FailureReason = fmt.Sprintf("build failed (exit %d): %s", built.code, tailLine(built.out))
 		return finish()
 	}

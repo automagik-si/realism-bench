@@ -22,6 +22,12 @@ whoami)
   ;;
 config) echo "a stand-in" ;;
 view)
+  # One question that gets no answer, once this many packages are there.
+  if [[ "$2 $3" == "realism-bench dist-tags.latest" && "$(cat "$STATE/silent-after" 2>/dev/null)" == "$(wc -l <"$STATE/uploads")" ]]; then
+    [[ -e "$STATE/silent-always" ]] || rm "$STATE/silent-after"
+    echo "npm error code E503" >&2
+    exit 1
+  fi
   # As npm does: without a connection, an answer in the cache is good enough.
   cache="$STATE/cache"
   [[ " $* " != *" --cache "* ]] || cache="${*##*--cache }"
@@ -38,6 +44,8 @@ publish)
   echo "${file%-*}" >>"$STATE/uploads"
   [[ " $* " == *" --dry-run "* ]] || echo "sha512-$(openssl dgst -sha512 -binary "$2" | base64 -w0)" >"$STATE/npm/${file%-*}@${file##*-}"
   [[ " $* " == *" --dry-run "* || "${file%-*}" != realism-bench || -e "$STATE/other-tag" ]] || echo "${file##*-}" >"$STATE/npm/realism-bench"
+  # Somebody else publishes a newer version, once this many packages are there.
+  [[ "$(cat "$STATE/newer-after" 2>/dev/null)" != "$(wc -l <"$STATE/uploads")" ]] || echo 10.0.0 >"$STATE/npm/realism-bench"
   ;;
 esac
 NPM
@@ -51,6 +59,9 @@ fresh() {
   : >"$STATE/uploads"
   cp -R "$tarballs" "$p"
 }
+advice="npm dist-tag add"
+says() { grep -q "$1" "$work/out" || { echo "FAILED: it does not say: $1"; cat "$work/out"; failed=1; }; }
+silent() { ! grep -q "$1" "$work/out" || { echo "FAILED: it says: $1"; cat "$work/out"; failed=1; }; }
 sums() { (cd "$p" && sha256sum -- *.tgz >SHA256SUMS); }
 failed=0
 expect() { # <what> <works|stops> <uploads> [arguments]
@@ -79,8 +90,38 @@ expect "npm already gives a newer version" stops 0
 fresh
 touch "$STATE/other-tag"
 expect "people still get the old version afterwards" stops 5
+says "$advice"
 : >"$STATE/uploads"
 expect "a second time, and people still get the old version" stops 0
+
+fresh
+echo 10.0.0 >"$STATE/npm/realism-bench"
+echo 0 >"$STATE/silent-after"
+expect "the first question gets no answer, and npm has a newer version" stops 0
+fresh
+echo something >"$STATE/npm/realism-bench"
+expect "the answer is no version" stops 0
+fresh
+rm "$STATE/npm/realism-bench"
+expect "npm does not know the package" stops 0
+fresh
+echo 4 >"$STATE/newer-after"
+expect "a newer version appears before the main package" stops 4
+fresh
+echo 4 >"$STATE/silent-after"
+expect "no answer right before the main package" stops 4
+fresh
+echo 5 >"$STATE/newer-after"
+expect "a newer version appears after the main package" stops 5
+silent "$advice"
+fresh
+echo 5 >"$STATE/silent-after"
+expect "one question afterwards gets no answer" works 5
+fresh
+echo 5 >"$STATE/silent-after"
+touch "$STATE/silent-always"
+expect "npm never says what people get afterwards" stops 5
+silent "$advice"
 
 fresh
 echo x >>"$p/realism-bench-$version.tgz"

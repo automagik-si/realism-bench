@@ -12,7 +12,7 @@ The npm packages now name the license of the project, **Apache 2.0**. Those of 2
 
 ### If another version starts
 
-A project can contain `realism-bench` twice, for example 2.0.0 itself and 2.6.0 through another package. All copies share one command, so npx, `node_modules/.bin/realism-bench` and the scripts of the project may start either. **`npm ci` can change which one, even after you looked at the version.** 2.6.0 cannot notice this, because it is not started. `npm ls --all --include=dev --include=optional` shows every copy, also one under another name, such as `legacy@npm:realism-bench@2.0.0`.
+A project can contain `realism-bench` twice, for example 2.0.0 itself and 2.6.0 through another package. All copies share one command, so npx, `node_modules/.bin/realism-bench` and the scripts of the project may start either. **`npm ci` can change which one, even after you looked at the version.** 2.6.0 cannot notice this, because it is not started. `npm ls --all --include=dev --include=optional --include=peer` shows the copies, also one under another name, such as `legacy@npm:realism-bench@2.0.0`. `ls -l node_modules/.bin/realism-bench` shows which one has the command now.
 
 The safe way is a folder of its own, away from every project:
 
@@ -32,7 +32,13 @@ In a workspace the file can lie in the `node_modules` of the main folder. If 2.6
 
 ### If the scenes do not build on your computer
 
-2.6.0 installs everything a scene needs, also with `omit=dev` or `omit=optional` in your npm settings. If a scene does not install or build, it tries the untouched starter scene. If that fails too, for example without a network, with an old Node or with an incomplete `node_modules` folder in the run, the run **was not evaluated**: it keeps its old result and films, and the message says what to do. This does not work for a scene that changed its own install command.
+With a Node that is missing or too old, a run is **not evaluated**: it keeps its old result and films. If its packages do not install or it does not build for any other reason, that counts as a failure of the scene, also if the computer was the reason, for example without a network. The program cannot tell the two apart safely. **A failed evaluation replaces the old result, pictures and films.** So before you evaluate an old run again:
+
+- Look that npm reaches its registry: `npm ping`.
+- If the `node_modules` folder in the `workspace` of the run may be incomplete, for example after a stopped installation, remove it. The evaluation installs the packages only if that folder is missing.
+- Copy the run if you want to keep its films in any case.
+
+When the evaluation installs the packages itself, it installs all that a scene needs, also with `omit=dev` or `omit=optional` in your npm settings. **This does not hold for what the agent installs during a run.** If `npm config get omit` prints anything, or `NODE_ENV` is `production`, the agent can end up without Vite, and its scene fails. Change that before `realism-bench run`.
 
 ## Linux: the agent runs in a sandbox
 
