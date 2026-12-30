@@ -6,7 +6,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 part() { printf '\n%s\n%s\n\n' "================================================================================" "$1"; }
 
 echo "The realism-bench program contains the following work by others."
-modules="$(go list -deps -f '{{with .Module}}{{if not .Main}}{{.Path}} {{.Version}} {{.Dir}}{{end}}{{end}}' ./cmd/realism-bench | sort -u)"
+modules="$(CGO_ENABLED=0 go list -deps -f '{{with .Module}}{{if not .Main}}{{.Path}} {{.Version}} {{.Dir}}{{end}}{{end}}' ./cmd/realism-bench | sort -u)"
 while read -r path version dir; do
   [[ -n "$path" ]] || continue
   found=0
@@ -27,6 +27,7 @@ cat "$(go env GOROOT)/LICENSE"
 part "Notices inside single source files of the Go standard library and the modules"
 scripts/source-notices.py
 
-# Data of Unicode in uniseg, x/text and the standard library, and what is in the web pages. No module
-# carries the first text, and a build of the program does not need npm ci, so these texts are kept here.
-cat npm/unicode-notice.txt npm/web-notices.txt
+# Data of Unicode in uniseg, x/text and the standard library, work that the modules took from others without
+# its license, and what is in the web pages. No module carries the first two, and a build of the program
+# does not need npm ci, so these texts are kept here.
+cat npm/unicode-notice.txt npm/go-notices.txt npm/web-notices.txt

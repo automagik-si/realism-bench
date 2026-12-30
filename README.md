@@ -17,9 +17,11 @@ The arena is built so that real camera takes can compete in it, encoded through 
 
 ```bash
 # Without an installation: a ready program for Linux and macOS (needs Node 20.19, 22.12 or newer).
-# Without @latest, npx takes an older version that is already installed. Inside a project that has several
-# versions it can still take the wrong one, so look at the version before the first run.
+# Without @latest, npx takes an older version that is already installed.
 npx realism-bench@latest --version
+
+# Go on only if this says 2.6.0 or newer. Version 2.0.0 gives the AI agent access to all your files, and npx
+# can still start it inside a project that contains it, or if REALISM_BENCH_BINARY_PATH is set.
 npx realism-bench@latest
 
 # Or build and install into ~/.local/bin/realism-bench (needs Go 1.26.9 or newer),
@@ -31,7 +33,7 @@ curl -fsSL https://raw.githubusercontent.com/automagik-si/realism-bench/dev/inst
 realism-bench run all --suite 2.0 --harness alex --model alex-swarm --effort high --headless
 ```
 
-On Linux, `run` needs [bubblewrap](#agent-sandbox). **Coming from version 2.0.0?** See [what changes](https://github.com/automagik-si/realism-bench/blob/dev/docs/upgrade-from-2.0.0.md).
+On Linux, `run` needs [bubblewrap](#agent-sandbox). **Coming from version 2.0.0, or `--version` shows it?** See [what changes and what to do](https://github.com/automagik-si/realism-bench/blob/dev/docs/upgrade-from-2.0.0.md).
 
 Or build manually from source:
 

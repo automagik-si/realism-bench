@@ -55,7 +55,8 @@ starts "$version" "$rb"
 cmp node_modules/realism-bench/LICENSE "node_modules/$package/LICENSE"
 notices="node_modules/$package/THIRD_PARTY_NOTICES.txt"
 for text in github.com/BurntSushi/toml "UNICODE LICENSE V3" "Meta Platforms" "VoidZero Inc. and Vite contributors" "The Fredoka Project Authors" \
-  "by Sun Microsystems" "The fiat-crypto Authors"; do
+  "by Sun Microsystems" "The fiat-crypto Authors" "Alexei Boronine" "Nicholas Marriott" "The Snappy-Go Authors" \
+  "JSON Schema Specification Authors" "Academic Free License version 3.0"; do
   grep -q "$text" "$notices" || { echo "the notices miss: $text" >&2; exit 1; }
 done
 
@@ -118,13 +119,17 @@ starts "$version" "$rb"
 
 echo "== Work with it"
 cd "$work/new"
-# The scenes build with this Node, also if npm is set to leave out optional packages: the start program
-# passes on that they are needed. A small program stands in for the real one, which would need Chrome here.
+# The scenes build with this Node, also if npm is set to leave out packages, and if one part of the settings
+# is in a file and the other in the environment. A small program stands in for the real one.
 cp -R node_modules/realism-bench/tasks/_starter-scene scene
 printf '#!/bin/sh\ncd scene && npm ci --ignore-scripts && npm run build\n' >build.sh
 chmod +x build.sh
-npm_config_omit=optional REALISM_BENCH_BINARY_PATH="$PWD/build.sh" "$rb"
-test -s scene/dist/index.html
+echo "include=dev" >npmrc
+for omit in optional dev; do
+  rm -rf scene/node_modules scene/dist
+  npm_config_userconfig="$PWD/npmrc" npm_config_omit="$omit" REALISM_BENCH_BINARY_PATH="$PWD/build.sh" "$rb"
+  test -s scene/dist/index.html
+done
 
 cat >agent.sh <<'AGENT'
 #!/bin/sh
@@ -144,3 +149,9 @@ if [[ "$platform" == linux-* ]]; then
 else
   [[ "$saw" == visible ]] && grep -q "NOT sandboxed" run.log
 fi
+
+# The real program builds the scene of this run under the same settings. Chrome's part is not the point here.
+npm_config_userconfig="$PWD/npmrc" npm_config_omit=dev "$rb" eval --no-video --no-fps \
+  "$(basename "$(dirname "$(find "$REALISM_BENCH_HOME/runs" -name meta.json)")")" 2>&1 | tee eval.log || true
+if grep -q "vite: not found\|build failed\|install failed" eval.log; then exit 1; fi
+[[ -n "$(find "$REALISM_BENCH_HOME/runs" -path "*/workspace/dist/index.html")" ]]

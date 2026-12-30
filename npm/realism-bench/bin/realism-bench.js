@@ -81,10 +81,13 @@ if (!env.REALISM_BENCH_TASKS_DIR) {
   }
 }
 
-// The scenes are built with npm, and Vite brings a part of itself as an optional package. If you leave out
-// such packages, the scene does not build, which would count as a failed run.
-const include = Object.keys(env).find((name) => name.toLowerCase() === "npm_config_include");
-env[include || "npm_config_include"] = include ? `${env[include]}\n\noptional` : "optional";
+// The program uses npm only to build scenes, and they need their development packages (Vite) and its optional
+// ones. Without them a scene does not build, which would count as a failed run. This value takes the place of
+// the one in your npm settings, so it names every kind and leaves out nothing that you include.
+for (const name of Object.keys(env)) {
+  if (name.toLowerCase() === "npm_config_include") delete env[name];
+}
+env.npm_config_include = "prod\n\ndev\n\noptional\n\npeer";
 
 const child = spawn(binPath, process.argv.slice(2), {
   stdio: "inherit",

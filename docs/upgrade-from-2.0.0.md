@@ -2,9 +2,9 @@
 
 What you will notice in 2.6.0. Your runs, their scenes and the five tasks are the same.
 
-Install it with `npm install --include=optional --save-exact realism-bench@2.6.0`, or start it with `npx realism-bench@2.6.0`. **Look at `--version` before the first run**: [npx can start another version](#if-npx-starts-another-version), and 2.0.0 has no sandbox.
+Install it with `npm install --include=optional --save-exact realism-bench@2.6.0`, or start it with `npx realism-bench@2.6.0`. **Look at `--version` before the first run**: [npx can start another version](#if-npx-starts-another-version), and 2.0.0 has no sandbox. If `REALISM_BENCH_BINARY_PATH` is set, `unset` it first: it chooses the program in every version, without a check.
 
-It needs **Node 20.19, 22.12 or newer**, as the scenes always did, and refuses to start with an older one. It also refuses if npm left the program of another version in place, or none, and tells you the command that repairs it. Do not name the program packages, such as `realism-bench-linux-x64`, in your project: npm chooses the right one for each system.
+It needs **Node 20.19, 22.12 or newer**, as the scenes always did, and refuses to start with an older one. It also refuses if npm left the package of another version in place, or no program, and tells you the command that repairs it. It reads the version of the package, not of the program inside. If `--version` still shows another one, remove `node_modules` and install again. Do not name the program packages, such as `realism-bench-linux-x64`, in your project: npm chooses the right one for each system.
 
 The npm packages now name the license of the project, **Apache 2.0**. Those of 2.0.0 said MIT.
 
@@ -24,9 +24,13 @@ npm install --include=optional --prefix ~/realism-bench-2.6.0 realism-bench@2.6.
 ~/realism-bench-2.6.0/node_modules/.bin/realism-bench --version
 ```
 
-### If you leave out optional packages
+### If you leave out packages in your npm settings
 
-With `omit=optional` in your npm settings, the scenes do not build either, because Vite needs such a package. 2.6.0 includes them when it builds a scene. If you build a scene yourself, use `npm ci --ignore-scripts --include=optional` in its folder.
+With `omit=optional` or `omit=dev`, the scenes do not build, because they need Vite and its optional part. 2.6.0 includes both when it installs the packages of a scene. It installs nothing if the scene already has a `node_modules` folder. So **before you evaluate such a run again**, do this in its `workspace` folder, or the failed build replaces the old result and its films:
+
+```bash
+npm ci --ignore-scripts --include=dev --include=optional
+```
 
 ## Linux: the agent runs in a sandbox
 
