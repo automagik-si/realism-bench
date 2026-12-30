@@ -2,7 +2,7 @@
 
 What you will notice in 2.6.0. Your runs, their scenes and the five tasks are the same.
 
-Install it with `npm install realism-bench@2.6.0`, or start it with `npx realism-bench@2.6.0`, and look at `--version`. It needs **Node 20.19, 22.12 or newer**, as the scenes always did, and refuses to start with an older one. It also refuses if npm left the program of another version in place.
+Install it with `npm install realism-bench@2.6.0`, or start it with `npx realism-bench@2.6.0`, and look at `--version`. It needs **Node 20.19, 22.12 or newer**, as the scenes always did, and refuses to start with an older one. It also refuses if npm left the program of another version in place, or none, and tells you the command that repairs it. Do not name the program packages, such as `realism-bench-linux-x64`, in your project: npm chooses the right one for each system.
 
 The npm packages now name the license of the project, **Apache 2.0**. Those of 2.0.0 said MIT.
 
@@ -49,6 +49,9 @@ The agent still has your full access, and `run` warns about it each time.
 
 ## Going back
 
-Once: `npx realism-bench@2.0.0`. In a project: `npm install --save-exact realism-bench@2.0.0`. Then look at `--version`.
+Once: `npx realism-bench@2.0.0`. In a project: `npm install --save-exact realism-bench@2.0.0`. Then look at `--version`, because 2.0.0 starts whatever program it finds. If it is not 2.0.0:
+
+- Your project may name a program package itself, such as `realism-bench-linux-x64`. Remove it with `npm uninstall realism-bench-linux-x64` and install 2.0.0 again with `--include=optional`.
+- `REALISM_BENCH_BINARY_PATH` may be set. It chooses the program in every version, also without a check: `unset` it.
 
 The agent has your full access again, and films that 2.6.0 replaced do not come back. 2.0.0 can list runs that 2.6.0 made, but it does not know reports of several judges.

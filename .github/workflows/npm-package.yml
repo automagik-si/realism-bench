@@ -5,9 +5,8 @@ on:
   pull_request:
     paths:
       - "npm/**"
-      - "scripts/build-npm.sh"
-      - "scripts/try-npm.sh"
       - "scripts/third-party-notices.sh"
+      - "scripts/*npm*"
       - "go.mod"
       - "web/dist/**"
       - "cmd/realism-bench/**"
@@ -46,6 +45,7 @@ jobs:
         with:
           node-version: "22"
       - run: scripts/build-npm.sh --pack
+      - run: scripts/publish-npm-test.sh dist/npm/tarballs
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: npm-tarballs

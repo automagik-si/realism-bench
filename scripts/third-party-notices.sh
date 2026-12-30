@@ -12,7 +12,8 @@ while read -r path version dir; do
   found=0
   for file in "$dir"/LICEN[SC]E* "$dir"/COPYING* "$dir"/NOTICE* "$dir"/PATENTS*; do
     [[ -f "$file" ]] || continue
-    [[ "$(basename "$file")" == PATENTS* ]] || found=1
+    # A NOTICE or PATENTS file adds to a license and is none.
+    [[ ! -s "$file" || "$(basename "$file")" == NOTICE* || "$(basename "$file")" == PATENTS* ]] || found=1
     part "$path $version, $(basename "$file")"
     cat "$file"
   done
@@ -24,5 +25,6 @@ done <<<"$modules"
 part "The Go standard library, $(go env GOVERSION)"
 cat "$(go env GOROOT)/LICENSE"
 
-# The web pages. npm ci is not needed for a build of the program, so these texts are kept here.
-cat npm/web-notices.txt
+# Data of Unicode in uniseg, x/text and the standard library, and what is in the web pages. No module
+# carries the first text, and a build of the program does not need npm ci, so these texts are kept here.
+cat npm/unicode-notice.txt npm/web-notices.txt

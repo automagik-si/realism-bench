@@ -36,25 +36,39 @@ function resolveBinary() {
     process.exit(1);
   }
 
+  const again = `npm install --include=optional --save-exact realism-bench@${version}`;
+  let manifest;
   try {
-    // npm can leave the program of another version in place, for example one that has no sandbox.
-    const found = require(`${pkg}/package.json`).version;
-    if (found !== version) {
-      console.error(
-        `realism-bench: this is version ${version}, but its program "${pkg}" is version ${found}.\n` +
-          `Nothing was started. Install both again: npm install --include=optional realism-bench@${version} ${pkg}@${version}`
-      );
-      process.exit(1);
-    }
-    return require.resolve(`${pkg}/bin/realism-bench`);
+    manifest = require.resolve(`${pkg}/package.json`);
   } catch (err) {
     console.error(
-      `realism-bench: could not locate native binary package "${pkg}" for ${key}.\n` +
-        `If you installed with --no-optional, reinstall with optional dependencies enabled.\n` +
+      `realism-bench: the package "${pkg}" with the program for ${key} is not installed.\n` +
+        `Install again with optional packages: ${again}\n` +
         `Details: ${err.message}`
     );
     process.exit(1);
   }
+
+  // npm can leave the program of another version in place, for example one that has no sandbox, and there
+  // can be several copies. So the version and the program come from this one folder.
+  const folder = path.dirname(manifest);
+  const found = JSON.parse(fs.readFileSync(manifest, "utf8")).version;
+  if (found !== version) {
+    console.error(
+      `realism-bench: this is version ${version}, but its program in ${folder} is version ${found}.\n` +
+        `Nothing was started. Install again: ${again}`
+    );
+    process.exit(1);
+  }
+  const program = path.join(folder, "bin", "realism-bench");
+  if (!fs.existsSync(program)) {
+    console.error(
+      `realism-bench: the program is missing in ${folder}.\n` +
+        `Nothing was started. Remove that folder and install again: ${again}`
+    );
+    process.exit(1);
+  }
+  return program;
 }
 
 const binPath = resolveBinary();

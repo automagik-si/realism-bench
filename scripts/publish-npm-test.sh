@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+# Tries scripts/publish-npm.sh with a stand-in for the npm command: nothing leaves this machine.
+# usage: scripts/publish-npm-test.sh <folder with the .tgz files and their SHA256SUMS>
+set -euo pipefail
+
+tarballs="$(cd "${1:?usage: publish-npm-test.sh <folder with the .tgz files>}" && pwd)"
+publish="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/publish-npm.sh"
+version="$(basename "$(ls "$tarballs"/realism-bench-[0-9]*.tgz)" .tgz)"
+version="${version#realism-bench-}"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+export STATE="$work/state"
+p="$work/packages"
+
+mkdir "$work/bin"
+cat >"$work/bin/npm" <<'NPM'
+#!/usr/bin/env bash
+case "$1" in
+whoami)
+  [[ ! -e "$STATE/no-login" ]] || { echo "npm error code E401" >&2; exit 1; }
+  echo tester
+  ;;
+view)
+  [[ ! -e "$STATE/down" ]] || { echo "npm error code E503" >&2; exit 1; }
+  [[ -e "$STATE/npm/$2" ]] || { echo "npm error code E404" >&2; exit 1; }
+  cat "$STATE/npm/$2"
+  ;;
+publish)
+  file="$(basename "$2" .tgz)"
+  echo "${file%-*}" >>"$STATE/uploads"
+  [[ " $* " == *" --dry-run "* ]] || echo "sha512-$(openssl dgst -sha512 -binary "$2" | base64 -w0)" >"$STATE/npm/${file%-*}@${file##*-}"
+  ;;
+esac
+NPM
+chmod +x "$work/bin/npm"
+export PATH="$work/bin:$PATH"
+
+fresh() {
+  rm -rf "$p" "$STATE"
+  mkdir -p "$STATE/npm"
+  : >"$STATE/uploads"
+  cp -R "$tarballs" "$p"
+}
+sums() { (cd "$p" && sha256sum -- *.tgz >SHA256SUMS); }
+failed=0
+expect() { # <what> <works|stops> <uploads> [arguments]
+  local what="$1" want="$2" uploads="$3" got=works
+  shift 3
+  "$publish" "$p" "$@" >"$work/out" 2>&1 || got=stops
+  if [[ "$got" == "$want" && "$(wc -l <"$STATE/uploads")" -eq "$uploads" ]]; then
+    echo "ok: $what"
+  else
+    echo "FAILED: $what: it $got after $(wc -l <"$STATE/uploads") uploads"
+    cat "$work/out"
+    failed=1
+  fi
+}
+
+fresh
+expect "the tested packages" works 5
+[[ "$(tail -n 1 "$STATE/uploads")" == realism-bench ]] || { echo "FAILED: the main package must come last"; failed=1; }
+: >"$STATE/uploads"
+expect "a second time" works 0
+fresh
+expect "a trial" works 5 --dry-run
+
+fresh
+echo x >>"$p/realism-bench-$version.tgz"
+expect "a changed package" stops 0
+fresh
+mv "$p/realism-bench-linux-x64-$version.tgz" "$p/realism-bench-linux-x64-${version//./_}.tgz"
+sums
+echo x >"$p/realism-bench-linux-x64-$version.tgz"
+expect "a package with a similar name in the list" stops 0
+fresh
+grep linux-x64 "$p/SHA256SUMS" >"$work/line"
+sed -i "/realism-bench-$version/d" "$p/SHA256SUMS"
+cat "$work/line" >>"$p/SHA256SUMS"
+expect "a package named twice, the main one not at all" stops 0
+fresh
+rm "$p"/*darwin-x64*
+sums
+expect "a missing package" stops 0
+fresh
+cp "$p/realism-bench-linux-arm64-$version.tgz" "$p/realism-bench-linux-x64-$version.tgz"
+sums
+expect "the program of another system" stops 0
+fresh
+mkdir "$work/main"
+tar -xzf "$p/realism-bench-$version.tgz" -C "$work/main"
+sed -i "s/linux-x64\": \"$version\"/linux-x64\": \"2.0.0\"/" "$work/main/package/package.json"
+tar -czf "$p/realism-bench-$version.tgz" -C "$work/main" package
+sums
+expect "a main package that asks for an old program" stops 0
+
+fresh
+touch "$STATE/no-login"
+expect "nobody is logged in" stops 0
+fresh
+touch "$STATE/down"
+expect "npm does not answer" stops 0
+fresh
+echo sha512-other >"$STATE/npm/realism-bench@$version"
+expect "npm has the version with other content" stops 0
+exit "$failed"
