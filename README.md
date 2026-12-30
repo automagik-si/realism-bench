@@ -16,8 +16,9 @@ The arena is built so that real camera takes can compete in it, encoded through 
 ## Quick Start
 
 ```bash
-# Without an installation: a ready program for Linux and macOS (needs Node 18 or newer)
-npx realism-bench
+# Without an installation: a ready program for Linux and macOS (needs Node 20.19, 22.12 or newer).
+# Without @latest, npx takes an older version that is already installed.
+npx realism-bench@latest
 
 # Or build and install into ~/.local/bin/realism-bench (needs Go 1.26.9 or newer),
 # from a checkout or with curl
@@ -28,7 +29,7 @@ curl -fsSL https://raw.githubusercontent.com/automagik-si/realism-bench/dev/inst
 realism-bench run all --suite 2.0 --harness alex --model alex-swarm --effort high --headless
 ```
 
-On Linux, `run` needs [bubblewrap](#agent-sandbox). **Coming from version 2.0.0?** See [what changes](docs/upgrade-from-2.0.0.md).
+On Linux, `run` needs [bubblewrap](#agent-sandbox). **Coming from version 2.0.0?** See [what changes](https://github.com/automagik-si/realism-bench/blob/dev/docs/upgrade-from-2.0.0.md).
 
 Or build manually from source:
 
@@ -105,7 +106,7 @@ REALISM_BENCH_SUBMIT_TOKEN="$(openssl rand -hex 32)" && export REALISM_BENCH_SUB
 
 ### Agent sandbox
 
-On Linux, `run` starts the agent inside [bubblewrap](https://github.com/containers/bubblewrap), so it cannot read other runs, the local judge rubrics or your submit token, and does not pick up your personal agents, skills, hooks, MCP servers or model overrides. Install it with your package manager (`apt install bubblewrap`); [Ubuntu 24.04 needs one more step](docs/upgrade-from-2.0.0.md#install-bubblewrap). If it does not work, `run` stops and tells you why; `--sandbox=off` runs without it. macOS runs are not sandboxed and print a warning. If a harness needs another path, add `--sandbox-bind ~/path` (or `~/path:rw`); personal configuration cannot be added back this way. Limits and design: [docs/rfc-agent-run-sandbox.md](docs/rfc-agent-run-sandbox.md).
+On Linux, `run` starts the agent inside [bubblewrap](https://github.com/containers/bubblewrap), so it cannot read other runs, the local judge rubrics or your submit token, and does not pick up your personal agents, skills, hooks, MCP servers or model overrides. Install it with your package manager (`apt install bubblewrap`); [Ubuntu 24.04 needs one more step](https://github.com/automagik-si/realism-bench/blob/dev/docs/upgrade-from-2.0.0.md#install-bubblewrap). If it does not work, `run` stops and tells you why; `--sandbox=off` runs without it. macOS runs are not sandboxed and print a warning. If a harness needs another path, add `--sandbox-bind ~/path` (or `~/path:rw`); personal configuration cannot be added back this way. Limits and design: [docs/rfc-agent-run-sandbox.md](docs/rfc-agent-run-sandbox.md).
 
 ---
 

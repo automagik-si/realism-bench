@@ -2,13 +2,17 @@
 
 What you will notice in 2.6.0. Your runs, their scenes and the five tasks are the same.
 
+Install it with `npm install realism-bench@2.6.0`, or start it with `npx realism-bench@2.6.0`, and look at `--version`. It needs **Node 20.19, 22.12 or newer**, as the scenes always did, and refuses to start with an older one. It also refuses if npm left the program of another version in place.
+
+The npm packages now name the license of the project, **Apache 2.0**. Those of 2.0.0 said MIT.
+
 ## Linux: the agent runs in a sandbox
 
 2.0.0 started the agent with your full access. Now `realism-bench run` uses [bubblewrap](https://github.com/containers/bubblewrap) and **stops if it does not work**.
 
 | The agent could | Now |
 | --- | --- |
-| read your home folder: SSH keys, `~/.gitconfig`, other projects | hidden, except programs on your `PATH` and the login and state folder of its harness |
+| read your home folder: SSH keys, `~/.gitconfig`, other projects | hidden, except the folders on your `PATH` with everything in them, the libraries of the tools there, and the login, settings and state that its harness needs |
 | use your ssh agent, D-Bus session and the files in `/tmp` | hidden |
 | read your other runs and your submit token | hidden |
 | use your personal agents, skills, hooks and MCP servers | switched off. Claude Code and Qwen also ignore those that the agent writes into its own folder |
@@ -34,15 +38,17 @@ The agent still has your full access, and `run` warns about it each time.
 
 ## On every system
 
-- **Environment:** the agent no longer gets variables that start with `REALISM_BENCH_` or `LMARK_` (except those that choose Chrome), nor any that holds your submit token. In the sandbox it also loses those that choose a personal model, such as `ANTHROPIC_MODEL`.
-- **During a run** the agent can only use `realism-bench shot` and `check`.
+- **Environment:** the agent no longer gets variables that start with `REALISM_BENCH_` or `LMARK_` (except those that choose Chrome), nor any with the submit token that `login` saved. In the sandbox it also loses those that choose a personal model, such as `ANTHROPIC_MODEL`.
+- **During a run** the `realism-bench` command offers the agent only `shot` and `check`, help and the version. This keeps an agent from starting runs by mistake; it is not a lock.
 - **Upload:** a run that fails its checks is no longer uploaded automatically. `submit` refuses model names that look like a path, a host or a login, and also uploads small copies of the film.
-- **Energy with `--local`:** measured by itself only if the recipe names exactly the NVIDIA cards of this machine. Otherwise use `--power-cmd` or `--watts`.
-- **Evaluating an old run again** replaces its pictures and films. With `--no-video` its film is removed. Copy the run first if you want to keep them.
-- **`judge`** has a default judge now, `gemini-4-neon-medium` through `agy`.
+- **Energy with `--local`:** measured by itself only if the model runs on this machine and it has as many NVIDIA cards of each kind as the recipe names. Otherwise use `--power-cmd` or `--watts`.
+- **Evaluating an old run again** replaces its result, pictures and films, **also if the evaluation fails**, for example because the scene does not build. With `--no-video` its film is removed. Copy the run first if you want to keep them.
+- **`judge --headless`** has a default judge now, `gemini-4-neon-medium` through `agy`.
 - **Scores of Suite 2.0** use scoring v2.3, so they differ from those of 2.0.0. `?scoring=v2.2` gives the v2.2 scores.
 - **`serve`** shows and accepts only runs that passed, and failed ones that were published with `submit --failure`. `view` still shows all of yours.
 
 ## Going back
 
-`npx realism-bench@2.0.0`. It can list runs that 2.6.0 made, but it does not know reports of several judges.
+Once: `npx realism-bench@2.0.0`. In a project: `npm install --save-exact realism-bench@2.0.0`. Then look at `--version`.
+
+The agent has your full access again, and films that 2.6.0 replaced do not come back. 2.0.0 can list runs that 2.6.0 made, but it does not know reports of several judges.
