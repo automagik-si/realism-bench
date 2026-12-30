@@ -2,9 +2,31 @@
 
 What you will notice in 2.6.0. Your runs, their scenes and the five tasks are the same.
 
-Install it with `npm install realism-bench@2.6.0`, or start it with `npx realism-bench@2.6.0`, and look at `--version`. It needs **Node 20.19, 22.12 or newer**, as the scenes always did, and refuses to start with an older one. It also refuses if npm left the program of another version in place, or none, and tells you the command that repairs it. Do not name the program packages, such as `realism-bench-linux-x64`, in your project: npm chooses the right one for each system.
+Install it with `npm install --include=optional --save-exact realism-bench@2.6.0`, or start it with `npx realism-bench@2.6.0`. **Look at `--version` before the first run**: [npx can start another version](#if-npx-starts-another-version), and 2.0.0 has no sandbox.
+
+It needs **Node 20.19, 22.12 or newer**, as the scenes always did, and refuses to start with an older one. It also refuses if npm left the program of another version in place, or none, and tells you the command that repairs it. Do not name the program packages, such as `realism-bench-linux-x64`, in your project: npm chooses the right one for each system.
 
 The npm packages now name the license of the project, **Apache 2.0**. Those of 2.0.0 said MIT.
+
+### If npx starts another version
+
+This happens in a project that contains `realism-bench` twice, for example 2.0.0 itself and 2.6.0 through another package. npx sees that the version is there and then starts the one that lies on top. `npm ls realism-bench --all` shows both. 2.6.0 cannot notice this, because it is not started. Install the version you want in the project and start it by its path:
+
+```bash
+npm install --include=optional --save-exact realism-bench@2.6.0
+./node_modules/.bin/realism-bench --version
+```
+
+Or keep it in a folder of its own, away from every project:
+
+```bash
+npm install --include=optional --prefix ~/realism-bench-2.6.0 realism-bench@2.6.0
+~/realism-bench-2.6.0/node_modules/.bin/realism-bench --version
+```
+
+### If you leave out optional packages
+
+With `omit=optional` in your npm settings, the scenes do not build either, because Vite needs such a package. 2.6.0 includes them when it builds a scene. If you build a scene yourself, use `npm ci --ignore-scripts --include=optional` in its folder.
 
 ## Linux: the agent runs in a sandbox
 
@@ -49,8 +71,9 @@ The agent still has your full access, and `run` warns about it each time.
 
 ## Going back
 
-Once: `npx realism-bench@2.0.0`. In a project: `npm install --save-exact realism-bench@2.0.0`. Then look at `--version`, because 2.0.0 starts whatever program it finds. If it is not 2.0.0:
+Once: `npx realism-bench@2.0.0`. In a project: `npm install --include=optional --save-exact realism-bench@2.0.0`. Then look at `--version`, because 2.0.0 starts whatever program it finds. If it is not 2.0.0:
 
+- With npx, your project may contain [two versions](#if-npx-starts-another-version). The commands there work with 2.0.0 as well.
 - Your project may name a program package itself, such as `realism-bench-linux-x64`. Remove it with `npm uninstall realism-bench-linux-x64` and install 2.0.0 again with `--include=optional`.
 - `REALISM_BENCH_BINARY_PATH` may be set. It chooses the program in every version, also without a check: `unset` it.
 

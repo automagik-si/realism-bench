@@ -21,9 +21,16 @@ whoami)
   echo tester
   ;;
 view)
-  [[ ! -e "$STATE/down" ]] || { echo "npm error code E503" >&2; exit 1; }
+  # As npm does: without a connection, an answer in the cache is good enough.
+  cache="$STATE/cache"
+  [[ " $* " != *" --cache "* ]] || cache="${*##*--cache }"
+  if [[ -e "$STATE/down" ]]; then
+    cat "$cache/$2" 2>/dev/null || { echo "npm error code E503" >&2; exit 1; }
+    exit
+  fi
   [[ -e "$STATE/npm/$2" ]] || { echo "npm error code E404" >&2; exit 1; }
-  cat "$STATE/npm/$2"
+  mkdir -p "$cache"
+  tee "$cache/$2" <"$STATE/npm/$2"
   ;;
 publish)
   file="$(basename "$2" .tgz)"
@@ -99,6 +106,14 @@ expect "nobody is logged in" stops 0
 fresh
 touch "$STATE/down"
 expect "npm does not answer" stops 0
+fresh
+expect "the first time" works 5
+: >"$STATE/uploads"
+touch "$STATE/down"
+expect "npm does not answer after an upload" stops 0
+fresh
+: >"$STATE/npm/realism-bench@$version"
+expect "npm has the version and gives no checksum" stops 0
 fresh
 echo sha512-other >"$STATE/npm/realism-bench@$version"
 expect "npm has the version with other content" stops 0

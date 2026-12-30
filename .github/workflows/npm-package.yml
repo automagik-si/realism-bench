@@ -5,14 +5,13 @@ on:
   pull_request:
     paths:
       - "npm/**"
-      - "scripts/third-party-notices.sh"
+      - "scripts/*notices*"
       - "scripts/*npm*"
       - "go.mod"
+      - "go.sum"
       - "web/dist/**"
       - "cmd/realism-bench/**"
-      - "internal/cli/**"
-      - "internal/runner/**"
-      - "internal/sandbox/**"
+      - "internal/**"
       - "tasks/**"
       - "LICENSE"
       - ".github/workflows/npm-package.yml"

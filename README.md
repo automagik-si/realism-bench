@@ -17,7 +17,9 @@ The arena is built so that real camera takes can compete in it, encoded through 
 
 ```bash
 # Without an installation: a ready program for Linux and macOS (needs Node 20.19, 22.12 or newer).
-# Without @latest, npx takes an older version that is already installed.
+# Without @latest, npx takes an older version that is already installed. Inside a project that has several
+# versions it can still take the wrong one, so look at the version before the first run.
+npx realism-bench@latest --version
 npx realism-bench@latest
 
 # Or build and install into ~/.local/bin/realism-bench (needs Go 1.26.9 or newer),
@@ -97,8 +99,9 @@ realism-bench submit <run-id>  # also uploads the small copies for the run page,
 
 # Host the Realism Mark server (exact same binary & embedded React UI). Whoever submits a run needs this token.
 # Without it, everybody who reaches the server can submit. 0.0.0.0:8080 opens the server to your network.
+# To give the token to somebody, choose it yourself or read it from the variable. Keep it out of logs.
 REALISM_BENCH_SUBMIT_TOKEN="$(openssl rand -hex 32)" && export REALISM_BENCH_SUBMIT_TOKEN &&
-  echo "submit token: $REALISM_BENCH_SUBMIT_TOKEN" && realism-bench serve --addr 127.0.0.1:8080
+  realism-bench serve --addr 127.0.0.1:8080
 # Optional: REALISM_BENCH_FILMS_URL and `realism-bench films` keep the films of the run pages in Cloudflare R2 (docs/rfc-films-r2.md)
 ```
 

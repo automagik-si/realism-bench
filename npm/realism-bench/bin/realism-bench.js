@@ -81,6 +81,11 @@ if (!env.REALISM_BENCH_TASKS_DIR) {
   }
 }
 
+// The scenes are built with npm, and Vite brings a part of itself as an optional package. If you leave out
+// such packages, the scene does not build, which would count as a failed run.
+const include = Object.keys(env).find((name) => name.toLowerCase() === "npm_config_include");
+env[include || "npm_config_include"] = include ? `${env[include]}\n\noptional` : "optional";
+
 const child = spawn(binPath, process.argv.slice(2), {
   stdio: "inherit",
   env,

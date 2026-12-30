@@ -31,11 +31,17 @@ cd "$work/packages"
 integrity() { node -e 'console.log("sha512-" + require("crypto").createHash("sha512").update(require("fs").readFileSync(process.argv[1])).digest("base64"))' "$1"; }
 
 # Prints what npm has of this version, or nothing if npm says that it has none. Any other answer is an error.
+# Each question gets an empty cache: npm answers from an old one when it cannot reach the registry.
 on_npm() {
-  if npm view "$1@$version" dist.integrity --prefer-online 2>"$work/error"; then return; fi
-  if grep -q 'code E404' "$work/error"; then return; fi
-  cat "$work/error" >&2
-  return 1
+  local cache answer
+  cache="$(mktemp -d "$work/cache.XXXXXX")"
+  if answer="$(npm view "$1@$version" dist.integrity --cache "$cache" 2>"$work/error")"; then
+    [[ "$answer" == sha512-* ]] || { echo "npm gives no checksum for $1@$version: ${answer:-nothing}" >&2; return 1; }
+    echo "$answer"
+  elif ! grep -q 'code E404' "$work/error"; then
+    cat "$work/error" >&2
+    return 1
+  fi
 }
 
 if [[ "$dry" -eq 0 ]]; then

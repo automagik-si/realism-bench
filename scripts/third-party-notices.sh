@@ -24,6 +24,8 @@ while read -r path version dir; do
 done <<<"$modules"
 part "The Go standard library, $(go env GOVERSION)"
 cat "$(go env GOROOT)/LICENSE"
+part "Notices inside single source files of the Go standard library and the modules"
+scripts/source-notices.py
 
 # Data of Unicode in uniseg, x/text and the standard library, and what is in the web pages. No module
 # carries the first text, and a build of the program does not need npm ci, so these texts are kept here.

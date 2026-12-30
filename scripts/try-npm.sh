@@ -54,7 +54,8 @@ starts "$version" "$rb"
 [[ "$(ls -d node_modules/realism-bench-*)" == "node_modules/$package" ]] # only the program for this system
 cmp node_modules/realism-bench/LICENSE "node_modules/$package/LICENSE"
 notices="node_modules/$package/THIRD_PARTY_NOTICES.txt"
-for text in github.com/BurntSushi/toml "UNICODE LICENSE V3" "Meta Platforms" "VoidZero Inc. and Vite contributors" "The Fredoka Project Authors"; do
+for text in github.com/BurntSushi/toml "UNICODE LICENSE V3" "Meta Platforms" "VoidZero Inc. and Vite contributors" "The Fredoka Project Authors" \
+  "by Sun Microsystems" "The fiat-crypto Authors"; do
   grep -q "$text" "$notices" || { echo "the notices miss: $text" >&2; exit 1; }
 done
 
@@ -91,6 +92,22 @@ npm uninstall --ignore-scripts "$package" # as docs/upgrade-from-2.0.0.md says
 npm install --ignore-scripts --include=optional --save-exact realism-bench@2.0.0
 starts 2.0.0 "$rb"
 
+# npx takes the copy on top of a project, whatever version it was asked for. What the page says must work.
+echo "== Two versions in one project"
+mkdir "$work/tools"
+for pair in "2.0.0 $version" "$version 2.0.0"; do
+  read -r top below <<<"$pair"
+  echo "{\"name\": \"tools\", \"version\": \"1.0.0\", \"dependencies\": {\"realism-bench\": \"$below\"}}" >"$work/tools/package.json"
+  (cd "$work" && npm pack --silent ./tools >/dev/null)
+  project "two-$top"
+  npm install --ignore-scripts --save-exact "realism-bench@$top" "$work/tools-1.0.0.tgz"
+  starts "$top" "$rb"
+  npm install --ignore-scripts --include=optional --prefix "$work/alone-$below" "realism-bench@$below"
+  starts "$below" "$work/alone-$below/$rb"
+  npm install --ignore-scripts --include=optional --save-exact "realism-bench@$below"
+  starts "$below" "$rb"
+done
+
 echo "== No program at all"
 project none
 npm install --ignore-scripts --omit=optional "realism-bench@$version"
@@ -101,9 +118,12 @@ starts "$version" "$rb"
 
 echo "== Work with it"
 cd "$work/new"
-# The scenes build with this Node.
+# The scenes build with this Node, also if npm is set to leave out optional packages: the start program
+# passes on that they are needed. A small program stands in for the real one, which would need Chrome here.
 cp -R node_modules/realism-bench/tasks/_starter-scene scene
-(cd scene && npm ci --ignore-scripts --no-audit --no-fund && npm run build)
+printf '#!/bin/sh\ncd scene && npm ci --ignore-scripts && npm run build\n' >build.sh
+chmod +x build.sh
+npm_config_omit=optional REALISM_BENCH_BINARY_PATH="$PWD/build.sh" "$rb"
 test -s scene/dist/index.html
 
 cat >agent.sh <<'AGENT'
