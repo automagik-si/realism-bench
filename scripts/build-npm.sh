@@ -61,6 +61,7 @@ for entry in "${TARGETS[@]}"; do
     -o "$pkgdir/bin/realism-bench" ./cmd/realism-bench
   chmod +x "$pkgdir/bin/realism-bench"
   cp "$ROOT_DIR/LICENSE" "$pkgdir/LICENSE"
+  GOOS="$goos" GOARCH="$goarch" "$ROOT_DIR/scripts/third-party-notices.sh" > "$pkgdir/THIRD_PARTY_NOTICES.txt"
 
   cat > "$pkgdir/package.json" <<EOF
 {
@@ -70,7 +71,7 @@ for entry in "${TARGETS[@]}"; do
   "license": "Apache-2.0",
   "os": ["${npmos}"],
   "cpu": ["${npmcpu}"],
-  "files": ["bin/realism-bench"],
+  "files": ["bin/realism-bench", "LICENSE", "THIRD_PARTY_NOTICES.txt"],
   "preferUnplugged": true
 }
 EOF
@@ -116,7 +117,11 @@ if [[ "$DO_PACK" -eq 1 ]]; then
   for pkg in realism-bench-linux-x64 realism-bench-linux-arm64 realism-bench-darwin-arm64 realism-bench-darwin-x64 realism-bench; do
     (cd "$DIST_DIR/$pkg" && npm pack --pack-destination "$TAR_DIR" >/dev/null)
   done
-  ls -lh "$TAR_DIR"/*.tgz
+  (cd "$TAR_DIR" && node -e '
+    const { createHash } = require("crypto"), fs = require("fs");
+    for (const f of fs.readdirSync(".").filter((f) => f.endsWith(".tgz")).sort())
+      console.log(createHash("sha256").update(fs.readFileSync(f)).digest("hex") + "  " + f);
+  ' > SHA256SUMS && cat SHA256SUMS)
 fi
 
 echo ""

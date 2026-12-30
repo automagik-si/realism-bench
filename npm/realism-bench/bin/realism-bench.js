@@ -4,6 +4,14 @@
 const { spawn } = require("child_process");
 const fs = require("fs");
 const path = require("path");
+const { version, engines } = require("../package.json");
+
+// Older versions of Node cannot build the scenes, and a failed build would count as a failed run.
+const [major, minor] = process.versions.node.split(".").map(Number);
+if (!(major > 22 || (major === 22 && minor >= 12) || (major === 20 && minor >= 19))) {
+  console.error(`realism-bench: this is Node ${process.versions.node}, but the scenes need Node ${engines.node}.`);
+  process.exit(1);
+}
 
 const PLATFORM_PACKAGES = {
   "linux-x64": "realism-bench-linux-x64",
@@ -29,6 +37,15 @@ function resolveBinary() {
   }
 
   try {
+    // npm can leave the program of another version in place, for example one that has no sandbox.
+    const found = require(`${pkg}/package.json`).version;
+    if (found !== version) {
+      console.error(
+        `realism-bench: this is version ${version}, but its program "${pkg}" is version ${found}.\n` +
+          `Nothing was started. Install both again: npm install --include=optional realism-bench@${version} ${pkg}@${version}`
+      );
+      process.exit(1);
+    }
     return require.resolve(`${pkg}/bin/realism-bench`);
   } catch (err) {
     console.error(
