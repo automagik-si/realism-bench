@@ -80,7 +80,8 @@ realism-bench run all --suite 2.0 --sequential --headless --harness omp --model 
   --recipe qwen4-35b-a3b/rtx-4060-ti-16gb-x2/strata-swarm-6x131k-pipedmtp \
   --power-cmd "nvidia-smi --query-gpu=power.draw --format=csv,noheader,nounits"
 # --power-cmd must print the watts of the machine doing the inference (use ssh for a remote rig), or pass --watts.
-# Without either, energy is recorded only if this machine has exactly the NVIDIA cards that the recipe names (model, memory size and number); otherwise it is unmeasured.
+# Without either, energy is recorded only if the model runs on this machine and it has as many NVIDIA cards of each kind (model and memory size)
+# as the recipe names, no more and no fewer; otherwise it is unmeasured.
 
 # Re-evaluate, capture deterministic frame-by-frame BT.709 showcase.mp4 + segments + separate FPS pass
 realism-bench eval <run-id>
@@ -93,9 +94,10 @@ realism-bench view
 realism-bench login --user <handle> --cloud https://realism.automagik.si
 realism-bench submit <run-id>  # also uploads the small copies for the run page, the votes and the home page
 
-# Host the public/private Realism Mark server (exact same binary & embedded React UI)
-# It reads the submit token from REALISM_BENCH_SUBMIT_TOKEN.
-realism-bench serve --addr 0.0.0.0:8080
+# Host the Realism Mark server (exact same binary & embedded React UI). Whoever submits a run needs this token.
+# Without it, everybody who reaches the server can submit. 0.0.0.0:8080 opens the server to your network.
+REALISM_BENCH_SUBMIT_TOKEN="$(openssl rand -hex 32)" && export REALISM_BENCH_SUBMIT_TOKEN &&
+  echo "submit token: $REALISM_BENCH_SUBMIT_TOKEN" && realism-bench serve --addr 127.0.0.1:8080
 # Optional: REALISM_BENCH_FILMS_URL and `realism-bench films` keep the films of the run pages in Cloudflare R2 (docs/rfc-films-r2.md)
 ```
 
