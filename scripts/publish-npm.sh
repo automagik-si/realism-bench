@@ -30,12 +30,13 @@ cd "$work/packages"
 
 integrity() { node -e 'console.log("sha512-" + require("crypto").createHash("sha512").update(require("fs").readFileSync(process.argv[1])).digest("base64"))' "$1"; }
 
-# Prints what npm has of this version, or nothing if npm says that it has none. Any other answer is an error.
 # Each question gets an empty cache: npm answers from an old one when it cannot reach the registry.
+ask() { npm view "$1" "$2" --cache "$(mktemp -d "$work/cache.XXXXXX")"; }
+
+# Prints what npm has of this version, or nothing if npm says that it has none. Any other answer is an error.
 on_npm() {
-  local cache answer
-  cache="$(mktemp -d "$work/cache.XXXXXX")"
-  if answer="$(npm view "$1@$version" dist.integrity --cache "$cache" 2>"$work/error")"; then
+  local answer
+  if answer="$(ask "$1@$version" dist.integrity 2>"$work/error")"; then
     [[ "$answer" == sha512-* ]] || { echo "npm gives no checksum for $1@$version: ${answer:-nothing}" >&2; return 1; }
     echo "$answer"
   elif ! grep -q 'code E404' "$work/error"; then
@@ -47,7 +48,7 @@ on_npm() {
 if [[ "$dry" -eq 0 ]]; then
   who="$(npm whoami)"
   [[ -n "$who" ]] || { echo "npm does not say who is logged in. Nothing was published." >&2; exit 1; }
-  echo "Publishing $version as $who"
+  echo "Publishing $version as $who to $(npm config get registry)"
 fi
 
 names=(realism-bench-linux-x64 realism-bench-linux-arm64 realism-bench-darwin-arm64 realism-bench-darwin-x64 realism-bench)
@@ -71,7 +72,7 @@ for name in "${names[@]}"; do
     for _ in 1 2 3 4 5 6; do # npm needs a moment
       there="$(on_npm "$name")" || there=""
       [[ -z "$there" ]] || break
-      sleep 10
+      sleep "${PUBLISH_NPM_PAUSE:-10}"
     done
     if [[ "$there" != "$(integrity "$file")" ]]; then
       echo "npm does not have the tested content of $name@$version (it says: ${there:-nothing}). Stopped." >&2
@@ -80,3 +81,16 @@ for name in "${names[@]}"; do
   fi
   echo "$name@$version is on npm with the tested content"
 done
+
+[[ "$dry" -eq 0 ]] || exit 0
+for _ in 1 2 3 4 5 6; do
+  latest="$(ask realism-bench dist-tags.latest)" || latest=""
+  [[ "$latest" != "$version" ]] || break
+  sleep "${PUBLISH_NPM_PAUSE:-10}"
+done
+if [[ "$latest" != "$version" ]]; then
+  echo "All five packages are on npm, but people still get ${latest:-an unknown version}. To change that:" >&2
+  echo "npm dist-tag add realism-bench@$version latest" >&2
+  exit 1
+fi
+echo "npx realism-bench@latest gives $version"

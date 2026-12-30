@@ -56,7 +56,7 @@ cmp node_modules/realism-bench/LICENSE "node_modules/$package/LICENSE"
 notices="node_modules/$package/THIRD_PARTY_NOTICES.txt"
 for text in github.com/BurntSushi/toml "UNICODE LICENSE V3" "Meta Platforms" "VoidZero Inc. and Vite contributors" "The Fredoka Project Authors" \
   "by Sun Microsystems" "The fiat-crypto Authors" "Alexei Boronine" "Nicholas Marriott" "The Snappy-Go Authors" \
-  "JSON Schema Specification Authors" "Academic Free License version 3.0"; do
+  "isis agora lovecruft" "Thomas Pornin" "JSON Schema Specification Authors" "Academic Free License version 3.0"; do
   grep -q "$text" "$notices" || { echo "the notices miss: $text" >&2; exit 1; }
 done
 
@@ -79,7 +79,7 @@ project stale
 npm install --ignore-scripts --save-exact realism-bench@2.0.0 "$package@2.0.0"
 npm install --ignore-scripts --save-exact --omit=optional "realism-bench@$version"
 refuses "is version 2.0.0"
-again="npm install --include=optional --save-exact realism-bench@$version"
+again="npm install --include=dev --include=optional --save-exact realism-bench@$version"
 grep -qF "$again" out.txt
 $again --ignore-scripts
 starts "$version" "$rb"
@@ -90,8 +90,26 @@ rm -r "$own"
 $again --ignore-scripts
 starts "$version" "$rb"
 npm uninstall --ignore-scripts "$package" # as docs/upgrade-from-2.0.0.md says
-npm install --ignore-scripts --include=optional --save-exact realism-bench@2.0.0
+npm install --ignore-scripts --include=dev --include=optional --save-exact realism-bench@2.0.0
 starts 2.0.0 "$rb"
+
+# With production settings npm leaves out what a project has for development. If the repair did that, the
+# script of the project would start the 2.0.0 of the folder above.
+echo "== For development, in a folder below 2.0.0"
+project above
+npm install --ignore-scripts --save-exact realism-bench@2.0.0
+mkdir below && cd below
+echo '{"private": true, "scripts": {"bench": "realism-bench"}}' >package.json
+npm install --ignore-scripts --save-dev --save-exact --omit=optional "realism-bench@$version"
+export NODE_ENV=production
+refuses "is version 2.0.0"
+$again --ignore-scripts
+starts "$version" npm run --silent bench --
+npm install --ignore-scripts --include=dev --include=optional --save-exact realism-bench@2.0.0 # and back
+starts 2.0.0 "$rb"
+$again --ignore-scripts
+starts "$version" npm run --silent bench --
+unset NODE_ENV
 
 # npx takes the copy on top of a project, whatever version it was asked for. What the page says must work.
 echo "== Two versions in one project"
@@ -105,7 +123,7 @@ for pair in "2.0.0 $version" "$version 2.0.0"; do
   starts "$top" "$rb"
   npm install --ignore-scripts --include=optional --prefix "$work/alone-$below" "realism-bench@$below"
   starts "$below" "$work/alone-$below/$rb"
-  npm install --ignore-scripts --include=optional --save-exact "realism-bench@$below"
+  npm install --ignore-scripts --include=dev --include=optional --save-exact "realism-bench@$below"
   starts "$below" "$rb"
 done
 
@@ -147,7 +165,8 @@ echo "$platform: the home folder is $saw for the agent, and its file there stays
 if [[ "$platform" == linux-* ]]; then
   [[ "$saw $left" == "hidden no" ]]
 else
-  [[ "$saw" == visible ]] && grep -q "NOT sandboxed" run.log
+  [[ "$saw" == visible ]]
+  grep -q "NOT sandboxed" run.log
 fi
 
 # The real program builds the scene of this run under the same settings. Chrome's part is not the point here.

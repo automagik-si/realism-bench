@@ -9,7 +9,7 @@ version="$(basename "$(ls "$tarballs"/realism-bench-[0-9]*.tgz)" .tgz)"
 version="${version#realism-bench-}"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
-export STATE="$work/state"
+export STATE="$work/state" PUBLISH_NPM_PAUSE=0
 p="$work/packages"
 
 mkdir "$work/bin"
@@ -20,6 +20,7 @@ whoami)
   [[ ! -e "$STATE/no-login" ]] || { echo "npm error code E401" >&2; exit 1; }
   echo tester
   ;;
+config) echo "a stand-in" ;;
 view)
   # As npm does: without a connection, an answer in the cache is good enough.
   cache="$STATE/cache"
@@ -36,6 +37,7 @@ publish)
   file="$(basename "$2" .tgz)"
   echo "${file%-*}" >>"$STATE/uploads"
   [[ " $* " == *" --dry-run "* ]] || echo "sha512-$(openssl dgst -sha512 -binary "$2" | base64 -w0)" >"$STATE/npm/${file%-*}@${file##*-}"
+  [[ " $* " == *" --dry-run "* || "${file%-*}" != realism-bench || -e "$STATE/other-tag" ]] || echo "${file##*-}" >"$STATE/npm/realism-bench"
   ;;
 esac
 NPM
@@ -45,6 +47,7 @@ export PATH="$work/bin:$PATH"
 fresh() {
   rm -rf "$p" "$STATE"
   mkdir -p "$STATE/npm"
+  echo 2.0.0 >"$STATE/npm/realism-bench" # what npm gives without a version
   : >"$STATE/uploads"
   cp -R "$tarballs" "$p"
 }
@@ -70,6 +73,11 @@ expect "the tested packages" works 5
 expect "a second time" works 0
 fresh
 expect "a trial" works 5 --dry-run
+fresh
+touch "$STATE/other-tag"
+expect "people still get the old version afterwards" stops 5
+: >"$STATE/uploads"
+expect "a second time, and people still get the old version" stops 0
 
 fresh
 echo x >>"$p/realism-bench-$version.tgz"

@@ -29,6 +29,10 @@ npx realism-bench@latest
 ./install.sh
 curl -fsSL https://raw.githubusercontent.com/automagik-si/realism-bench/dev/install.sh | bash
 
+# Look at the version here too: `realism-bench` alone starts the one that is installed. If you use npx,
+# write `npx realism-bench@latest` for `realism-bench` in every example.
+realism-bench --version
+
 # Run all 5 scenes in Suite v1.0 (Standard) or v2.0 (Parallel Swarm Orchestration)
 realism-bench run all --suite 2.0 --harness alex --model alex-swarm --effort high --headless
 ```

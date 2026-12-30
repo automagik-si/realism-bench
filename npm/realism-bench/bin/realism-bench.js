@@ -36,7 +36,11 @@ function resolveBinary() {
     process.exit(1);
   }
 
-  const again = `npm install --include=optional --save-exact realism-bench@${version}`;
+  // With --include=dev: in a project that has this package for development, npm would otherwise remove it
+  // under NODE_ENV=production, and a script of the project could then start an older version from elsewhere.
+  const again =
+    `npm install --include=dev --include=optional --save-exact realism-bench@${version}\n` +
+    `Then look at the version, and start it by this path: ./node_modules/.bin/realism-bench --version`;
   let manifest;
   try {
     manifest = require.resolve(`${pkg}/package.json`);
@@ -83,7 +87,7 @@ if (!env.REALISM_BENCH_TASKS_DIR) {
 
 // The program uses npm only to build scenes, and they need their development packages (Vite) and its optional
 // ones. Without them a scene does not build, which would count as a failed run. This value takes the place of
-// the one in your npm settings, so it names every kind and leaves out nothing that you include.
+// the one in your npm settings, so it names every kind and leaves out nothing that you include. The agent's own npm commands get it too.
 for (const name of Object.keys(env)) {
   if (name.toLowerCase() === "npm_config_include") delete env[name];
 }
