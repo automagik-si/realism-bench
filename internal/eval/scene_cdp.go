@@ -223,10 +223,6 @@ func evalScene(ctx context.Context, store *runstore.Store, bundle runstore.RunBu
 		}
 	}
 
-	if err := nodeFault(ctx); err != nil {
-		return runstore.EvalReport{}, notEvaluated(bundle, err)
-	}
-
 	// 1. Install (only if node_modules missing)
 	logStep("[1/4] Building workspace & running static Zero-Asset audit…")
 	if strings.TrimSpace(cfg.Install) != "" {

@@ -43,9 +43,9 @@ publish)
   file="$(basename "$2" .tgz)"
   echo "${file%-*}" >>"$STATE/uploads"
   [[ " $* " == *" --dry-run "* ]] || echo "sha512-$(openssl dgst -sha512 -binary "$2" | base64 -w0)" >"$STATE/npm/${file%-*}@${file##*-}"
-  [[ " $* " == *" --dry-run "* || "${file%-*}" != realism-bench || -e "$STATE/other-tag" ]] || echo "${file##*-}" >"$STATE/npm/realism-bench"
+  [[ " $* " == *" --dry-run "* || -e "$STATE/other-tag" ]] || echo "${file##*-}" >"$STATE/npm/${file%-*}"
   # Somebody else publishes a newer version, once this many packages are there.
-  [[ "$(cat "$STATE/newer-after" 2>/dev/null)" != "$(wc -l <"$STATE/uploads")" ]] || echo 10.0.0 >"$STATE/npm/realism-bench"
+  [[ "$(cat "$STATE/newer-after" 2>/dev/null)" != "$(wc -l <"$STATE/uploads")" ]] || echo 10.0.0 >"$STATE/npm/$(cat "$STATE/newer-name" 2>/dev/null || echo realism-bench)"
   ;;
 esac
 NPM
@@ -55,7 +55,9 @@ export PATH="$work/bin:$PATH"
 fresh() {
   rm -rf "$p" "$STATE"
   mkdir -p "$STATE/npm"
-  echo 2.0.0 >"$STATE/npm/realism-bench" # what npm gives without a version
+  for name in realism-bench{,-linux-x64,-linux-arm64,-darwin-arm64,-darwin-x64}; do
+    echo 2.0.0 >"$STATE/npm/$name" # what npm gives without a version
+  done
   : >"$STATE/uploads"
   cp -R "$tarballs" "$p"
 }
@@ -98,6 +100,25 @@ fresh
 echo 10.0.0 >"$STATE/npm/realism-bench"
 echo 0 >"$STATE/silent-after"
 expect "the first question gets no answer, and npm has a newer version" stops 0
+fresh
+echo 10.0.0 >"$STATE/npm/realism-bench-darwin-x64"
+expect "npm already gives a newer version of one program" stops 0
+fresh
+echo 1 >"$STATE/newer-after"
+echo realism-bench-darwin-x64 >"$STATE/newer-name"
+expect "a newer version of one program appears before its turn" stops 3
+fresh
+echo "$version-rc.1" >"$STATE/npm/realism-bench"
+expect "people get a trial version now" stops 0
+fresh
+echo 1.10.10 >"$STATE/npm/realism-bench"
+expect "an older version with larger numbers" works 5
+fresh
+echo 10.0.0 >"$STATE/npm/realism-bench"
+printf '#!/bin/sh\nexit 2\n' >"$work/bin/sort"
+chmod +x "$work/bin/sort"
+expect "a newer version, and sort does not work" stops 0
+rm "$work/bin/sort"
 fresh
 echo something >"$STATE/npm/realism-bench"
 expect "the answer is no version" stops 0

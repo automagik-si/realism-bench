@@ -32,10 +32,12 @@ In a workspace the file can lie in the `node_modules` of the main folder. If 2.6
 
 ### If the scenes do not build on your computer
 
-With a Node that is missing or too old, a run is **not evaluated**: it keeps its old result and films. If its packages do not install or it does not build for any other reason, that counts as a failure of the scene, also if the computer was the reason, for example without a network. The program cannot tell the two apart safely. **A failed evaluation replaces the old result, pictures and films.** So before you evaluate an old run again:
+If the packages of a scene do not install, or it does not build, that counts as a failure of the scene. This is so even if the computer was the reason, for example without a network: the program cannot tell the two apart safely. **A failed evaluation replaces the old result, pictures and films.** So before you evaluate an old run again:
 
+- Look at `node --version`. The start program of 2.6.0 refuses a Node that is too old. The program itself does not look, for example if you installed it from source or if the start program of 2.0.0 found it.
 - Look that npm reaches its registry: `npm ping`.
 - If the `node_modules` folder in the `workspace` of the run may be incomplete, for example after a stopped installation, remove it. The evaluation installs the packages only if that folder is missing.
+- Do not use npx or `npm exec` inside the folder of a scene. There, tools that the scene installed come first.
 - Copy the run if you want to keep its films in any case.
 
 When the evaluation installs the packages itself, it installs all that a scene needs, also with `omit=dev` or `omit=optional` in your npm settings. **This does not hold for what the agent installs during a run.** If `npm config get omit` prints anything, or `NODE_ENV` is `production`, the agent can end up without Vite, and its scene fails. Change that before `realism-bench run`.

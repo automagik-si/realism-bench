@@ -305,7 +305,7 @@ func TestRunSavesNoVerdictWhenChromeDoesNotStart(t *testing.T) {
 		"refuses to load the page":              func(t *testing.T) { useChrome(t, fakeDevTools(0, -1)) },
 		"not installed": func(t *testing.T) {
 			path := t.TempDir()
-			for _, tool := range []string{"sh", "bash", "python3", "node"} {
+			for _, tool := range []string{"sh", "bash", "python3"} {
 				if bin, err := exec.LookPath(tool); err == nil {
 					if err := os.Symlink(bin, filepath.Join(path, tool)); err != nil {
 						t.Fatal(err)

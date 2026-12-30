@@ -202,7 +202,7 @@ for omit in optional dev; do
   [[ -s "$run/workspace/dist/index.html" ]]
 done
 
-# The start program of 2.0.0 can find this program in a folder above, and it does not look at Node.
+# The start program of 2.0.0 can find this program in a folder above.
 echo "== Started by 2.0.0"
 cd "$work"
 mkdir -p new/old && cd new/old
@@ -212,16 +212,6 @@ starts "$version" "$rb"
 rm -rf "$run/workspace/node_modules" "$run/workspace/dist"
 evaluate dev "$rb"
 [[ -s "$run/workspace/dist/index.html" ]]
-
-# Films must survive a Node that cannot build any scene.
-echo "== With an old Node"
-mkdir "$work/old-node"
-printf '#!/bin/sh\necho v18.20.8\n' >"$work/old-node/node"
-chmod +x "$work/old-node/node"
-echo film >"$run/showcase.mp4"
-PATH="$work/old-node:$PATH" evaluate dev "$work/new/node_modules/$package/bin/realism-bench"
-grep -q "was not evaluated.*this computer has Node v18.20.8" eval.log
-[[ "$(cat "$run/showcase.mp4")" == film ]]
 
 # A scene that is broken itself gets its verdict, with new packages and with those it has.
 fails() {
