@@ -7,16 +7,26 @@ It needs Python 3.9 or later and nothing else, and it only reads public pages. T
 written out again from docs/rfc-v2.2-outcome-first-scoring.md and docs/rfc-v2.3-scoring-evidence.md.
 They do not come from the server's code, so a fault there shows up here as a difference.
 
+It compares the scores, the judges' marks, the judging status, the cost basis, the counts of votes,
+the ranks and the reasons for "no rank". Other numbers, such as average times, are not compared.
+
 Taken from the site and not checked:
 - the evidence itself: judge marks, check results, frame rates, times, costs, energy readings, votes;
 - which attempt of a scene counts, and the corrections that the site lists for a run;
+- an attempt without a run page: that it exists, whether it has a date and whether it was evaluated;
 - three reasons for "no rank": another model did part of the work, a failure without a known
-  cause, and a run that passed another version of the checks. The output counts these rows.
+  cause, and a run that passed another version of the checks. The output counts these rows;
+- the energy of scenes that ran as one suite: whether the readings add up to that of the suite.
+  The output counts the runs whose reading the site accepts.
+
+Three things are named one by one as NOT CHECKED, while everything else about the run is still
+compared: judge reports that the site cannot read, an energy reading that it refuses or that was
+shared between scenes, and a picture score with older votes, for which only a range is known.
 
 The site does not publish the route under which a model was called. If only that name shows whose
 model it was, a judge can be missing here for no visible reason, and the script reports a difference.
 
-Exit code: 0 all the same, 1 something differs, 2 something could not be checked.
+Exit code: 0 all the same, 1 something differs, 2 nothing differs but something could not be checked.
 """
 import http.client
 import json
@@ -44,6 +54,7 @@ FAMILIES = {  # RFC v2.3, section 3.2
 HIDDEN = r"hidden[^a-z0-9]*(name|anthropic|google|openai)"  # section 7
 EFFORTS = r"(-(minimal|low|medium|high|xhigh|max|ultra|fast))+$"
 PARTS = ("gate", "perf", "craft", "turing", "speed", "efficiency")
+VOTES = ("tier_votes", "reality_votes", "fooled_count")
 BILLS = {"harness", "pricing_table", "manual", "billed", "api"}
 KWH_USD = 0.15
 SITE_REASONS = {"mixed_models", "unclassified_failure", "wrong_gate"}  # for no rank: taken from the site
@@ -65,7 +76,7 @@ def get(site, path):
 
 
 def positive(x):
-    return isinstance(x, (int, float)) and math.isfinite(x) and x > 0
+    return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) and x > 0
 
 
 def clip(x):
@@ -120,17 +131,18 @@ def judge(run):
 def cost_of(run):
     """The cost that counts, or None, and its basis (RFC v2.2, section 3.5; RFC v2.3, section 4)."""
     meta, usage = run["meta"], usage_of(run)
-    energy, bill = meta.get("energy") or {}, usage.get("cost_usd")
+    energy, bill = meta.get("energy"), usage.get("cost_usd")
     source, coverage = ((usage.get(k) or "").strip().lower() for k in ("cost_source", "cost_coverage"))
-    sensor = (energy.get("source") or "").strip()
+    sensor = ((energy or {}).get("source") or "").strip()
     hardware = ((meta.get("recipe") or {}).get("hardware_gpus") or "").strip()
     withdrawn = any("energy" in (c.get("fields") or []) for c in run["score"].get("corrections") or [])
-    if withdrawn or (energy and not (sensor == "power-cmd" or (sensor == "nvidia-smi" and hardware))):
+    if withdrawn or (energy is not None and not (sensor == "power-cmd" or (sensor == "nvidia-smi" and hardware))):
         energy = {}
         if source == "electricity":
             bill, source, coverage = None, "", ""
         elif source == "hybrid":
             coverage = "partial"
+    energy = energy or {}
     if coverage not in ("", "complete") or source in ("partial", "incomplete"):
         return None, "partial"
     place = (meta.get("endpoint_locality") or "").strip().lower()
@@ -155,6 +167,55 @@ def cost_of(run):
     return None, "unverified" if source == "electricity" or positive(amount) else "missing"
 
 
+def passed(run):
+    checks = run.get("eval") or {}
+    return bool(checks.get("passed")) and not checks.get("starter_unmodified")
+
+
+def suite_of(meta):
+    return ((meta.get("orchestration") or {}).get("suite_id") or "").strip()
+
+
+def settle(run):
+    """The judging and the cost, where the site decides something that is not public.
+
+    Returns the mark, the judging status, the cost, its basis and what was not checked."""
+    meta, shown = run["meta"], run["score"]
+    (mark, status), (cost, basis), taken = judge(run), cost_of(run), []
+    if passed(run) and shown.get("judge_status") == "error":
+        mark, status = None, "error"
+        taken.append("its judging: the site says that it cannot read the judge reports")
+    if basis == "electricity":  # RFC v2.2, section 3.5: energy of several scenes counts only if it adds up
+        energy = meta.get("energy") or {}
+        shared = energy.get("shared_batch") or positive(energy.get("suite_energy_wh"))
+        suite = suite_of(meta)
+        if shared and not suite:
+            cost, basis = None, "unverified"
+        elif suite and shown.get("cost_basis") == "unverified":
+            cost, basis = None, "unverified"
+            taken.append("its energy: the site does not count the reading, as when those of a suite do not add up")
+        elif shared:
+            taken.append("its energy: the site accepts a reading that was shared between scenes")
+    return mark, status, cost, basis, taken
+
+
+def rated_picture(share, shown):
+    """The lowest and the highest picture score that the public counts of people's ratings allow
+    (RFC v2.2, section 3.2), and whether they leave one answer. share is the judges' part, 0 to 1.
+
+    A rating is 1 to 5 and gives (min(rating, 4) - 1) / 3. Public are the number of ratings, their
+    average with two decimals, and how many were 5, counted together with older votes for "real"."""
+    n, average = shown["tier_votes"], shown.get("avg_realism_tier") or 0
+    fooled, older = shown.get("fooled_count") or 0, (shown.get("reality_votes") or 0) - n
+    lowest, highest = math.ceil(n * (average - 0.005) - 1e-6), math.floor(n * (average + 0.005) + 1e-6)
+    ends = []
+    for ratings, fives in ((lowest, min(fooled, n)), (highest, max(0, fooled - older))):
+        points = min(n, max(0, (ratings - fives - n) / 3))
+        ends.append(6200 * clip((8 * share + points) / (8 + n)))
+    # The site adds thirds one by one, so an exact half may fall to either side there.
+    return half_up(ends[0] - 1e-6), half_up(ends[1] + 1e-6), ends[0] == ends[1]
+
+
 def with_sums(s):
     """Adds the fields that are sums of the six parts, as RFC v2.2, section 5 names them."""
     s["orch"] = 0
@@ -165,10 +226,11 @@ def with_sums(s):
     return s
 
 
-def score_scene(run):
+def score_scene(run, mark, cost):
+    """The scores of one run, and what was not checked."""
     checks, meta, shown = run.get("eval") or {}, run["meta"], run["score"]
-    if not checks.get("passed") or checks.get("starter_unmodified"):
-        return with_sums(dict.fromkeys(PARTS + ("craft_cold", "craft_high"), 0))
+    if not passed(run):
+        return with_sums(dict.fromkeys(PARTS + ("craft_cold", "craft_high"), 0)), []
     fps, p95, p99 = (checks.get(k) or 0 for k in ("avg_fps", "p95_frame_ms", "p99_frame_ms"))
     realtime = checks.get("realtime")
     if realtime is None:
@@ -176,11 +238,9 @@ def score_scene(run):
     perf = 0
     if positive(fps) and not checks.get("software_gl"):
         perf = half_up(300 * clip(fps / 60)) + (100 if realtime else 0)
-    mark, _ = judge(run)
     cold = half_up(6200 * ((mark or 0) / 100))  # divided first, as in the RFC: one score is an exact tie
     votes, fooled = shown.get("reality_votes") or 0, shown.get("fooled_count") or 0
-    cost, _ = cost_of(run)
-    return with_sums({
+    own = {
         "gate": 1600,
         "perf": perf,
         "craft": cold,
@@ -189,40 +249,59 @@ def score_scene(run):
         "turing": half_up(400 * clip(2 * fooled / (votes + 8))) if votes else 0,
         "speed": half_up(600 * log_utility(meta.get("wall_s"), 180, 7200)),
         "efficiency": half_up(800 * log_utility(cost, 0.0001, 10)),
-    })
+    }
+    taken = []
+    if shown.get("tier_votes"):
+        low, high, certain = rated_picture((mark or 0) / 100, shown)
+        own["craft"] = min(high, max(low, shown.get("score_craft") or 0))
+        if mark is None:  # the best that the missing judges could still give
+            least, most, _ = rated_picture(1, shown)
+            others = sum(own[p] for p in PARTS if p != "craft")
+            own["craft_high"] = min(most, max(least, (shown.get("score_high") or 0) - others))
+        else:
+            own["craft_high"] = own["craft"]
+        if not certain:
+            taken.append(f"its picture score {own['craft']}: with older votes only {low} to {high} is known")
+    return with_sums(own), taken
+
+
+def row_judging(statuses):
+    """The judging status of a row from those of its passed scenes."""
+    judged = statuses.count("complete")
+    if not statuses:
+        return "none"
+    if "error" in statuses:
+        return "error"
+    if not judged and "partial" not in statuses:
+        return "pending"
+    return "complete" if judged == len(SCENES) else "partial"
+
+
+def row_basis(bases):
+    """The cost basis of a row from those of its passed scenes."""
+    paid = [b for b in bases if b not in ("partial", "unverified", "missing")]
+    if not paid:
+        return next((b for b in ("partial", "unverified") if b in bases), "missing")
+    if len(paid) < len(bases):
+        return "partial"
+    if "provisional_proxy" in paid:
+        return "provisional_proxy"
+    return paid[0] if len(set(paid)) == 1 else "hybrid"
 
 
 class Check:
     def __init__(self):
         self.compared, self.different, self.unchecked = 0, [], []
 
-    def same(self, what, own, shown, within=0):
+    def same(self, what, own, shown):
         self.compared += 1
-        numbers = all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in (own, shown))
-        if (abs(own - shown) > within) if numbers else (own != shown):
+        if own != shown or isinstance(own, bool) != isinstance(shown, bool):
             self.different.append(f"{what}: recomputed {own}, the site shows {shown}")
 
     def scores(self, what, own, shown, total):
         for name in PARTS + ("craft_cold", "human", "orch", "automation", "low", "high"):
             self.same(f"{what} {name}", own[name], shown.get(f"score_{name}"))
         self.same(f"{what} {total}", own["total"], shown.get(total))
-
-
-def unchecked_reason(run):
-    """Why this script cannot recompute a run, or None."""
-    checks, meta, shown = run.get("eval") or {}, run["meta"], run["score"]
-    if not checks.get("passed") or checks.get("starter_unmodified"):
-        return None
-    if shown.get("judge_status") == "error":
-        return "the site could not read its judge reports"
-    if shown.get("tier_votes"):
-        return "people's ratings are part of the picture score, and single ratings are not public"
-    energy = meta.get("energy") or {}
-    shared = energy.get("shared_batch") or energy.get("suite_energy_wh")
-    refused = shown.get("cost_basis") == "unverified" and (meta.get("orchestration") or {}).get("suite_id")
-    if (shared or refused) and cost_of(run)[1] == "electricity":
-        return "its energy was measured for several scenes together"
-    return None
 
 
 def main():
@@ -240,68 +319,87 @@ def main():
     with ThreadPoolExecutor(6) as pool:
         runs = dict(zip(ids, pool.map(lambda i: get(site, "runs/" + urllib.parse.quote(i) + cutoff), ids)))
 
-    check, competing, by_site = Check(), [], 0
-    for run_id, run in runs.items():
-        reason = unchecked_reason(run)
-        if reason:
-            check.unchecked.append(f"{run_id}: {reason}")
-    unchecked = {line.split(": ")[0] for line in check.unchecked}
-
+    check, competing, by_site, in_suite = Check(), [], 0, 0
     for row in rows:
         key, scenes = row["system_key"], row["scene_scores"]
         check.same(f"{key} scenes", sorted(SCENES), sorted(s["id"] for s in scenes))
-        if any(s.get("run_id") in unchecked for s in scenes):
-            check.unchecked.append(f"{key}: the row, because of a scene above")
-            if row.get("rank"):  # it still takes a place among the others, with the score that the site shows
-                competing.append((row["score"], row))
-            continue
-        sums, good = dict.fromkeys(PARTS + ("craft_cold", "craft_high"), 0), dict.fromkeys(("passed", "judged", "timed", "paid", "proven"), 0)
-        undated = False
+        sums = dict.fromkeys(PARTS + ("craft_cold", "craft_high"), 0)
+        votes = dict.fromkeys(VOTES, 0)
+        statuses, bases, timed, undated, pending = [], [], 0, False, False  # the first three: of passed scenes
         for scene in scenes:
             if not scene.get("run_id"):
-                nothing = with_sums(dict.fromkeys(sums, 0))
-                check.scores(f"{key} {scene['id']} without a run", nothing, scene, "score")
+                nothing, what = with_sums(dict.fromkeys(sums, 0)), f"{key} {scene['id']} without a run"
+                check.scores(what, nothing, scene, "score")
+                check.same(f"{what}: judges' mark", None, scene.get("judge_score"))
+                check.same(f"{what}: passed", False, scene.get("passed"))
+                if not scene.get("completed"):  # there was no attempt either
+                    check.same(f"{what}: evaluated", False, scene.get("evaluated"))
+                    check.same(f"{what}: cost basis", "missing", scene.get("cost_basis"))
+                    for name in VOTES:
+                        check.same(f"{what}: {name}", 0, scene.get(name) or 0)
                 undated |= bool(scene.get("missing_started_at"))
+                pending |= bool(scene.get("completed")) and not scene.get("evaluated")
                 continue
             what, run = scene["run_id"], runs[scene["run_id"]]
-            own, page = score_scene(run), run["score"]
+            page, good = run["score"], passed(run)
+            mark, status, cost, basis, taken = settle(run)
+            own, also_taken = score_scene(run, mark, cost)
+            check.unchecked += [f"{what}: {line}" for line in taken + also_taken]
+            in_suite += basis == "electricity" and bool(suite_of(run["meta"]))
             check.same(f"{what} scene", scene["id"], run["meta"]["task"])
             check.scores(what, own, scene, "score")
             check.scores(f"{what} on its own page:", own, page, "total")
             for name in PARTS + ("human", "orch"):
                 check.same(f"{what} on its own page: short {name}", own[name], page.get(name))
+            check.same(f"{what} passed", good, scene.get("passed"))
+            check.same(f"{what} evaluated", run.get("eval") is not None, scene.get("evaluated"))
+            for name in VOTES + ("avg_realism_tier",):
+                check.same(f"{what} {name}", page.get(name) or 0, scene.get(name) or 0)
+            for name in VOTES:
+                votes[name] += page.get(name) or 0
+            shown_mark = None if mark is None or not good else half_up(mark * 10) / 10
+            for place, shown, unjudged in ((what, scene, None), (f"{what} on its own page:", page, "none")):
+                check.same(f"{place} judging", status if good else unjudged, shown.get("judge_status"))
+                check.same(f"{place} cost basis", basis, shown.get("cost_basis"))
+                check.same(f"{place} judges' mark", shown_mark, shown.get("judge_score"))
             for name in sums:
                 sums[name] += own[name]
             undated |= (run["meta"].get("started_at") or "0001-").startswith("0001-")  # how Go writes "no time"
-            if not own["gate"]:
-                continue
-            (mark, status), (cost, basis) = judge(run), cost_of(run)
-            for place, shown in ((what, scene), (f"{what} on its own page:", page)):
-                check.same(f"{place} judging", status, shown.get("judge_status"))
-                check.same(f"{place} cost basis", basis, shown.get("cost_basis"))
-                if mark is not None:
-                    check.same(f"{place} judges' mark", mark, shown.get("judge_score"), 0.051)
-            good["passed"] += 1
-            good["judged"] += mark is not None
-            good["timed"] += positive(run["meta"].get("wall_s"))
-            good["paid"] += cost is not None
-            good["proven"] += cost is not None and basis != "provisional_proxy"
+            pending |= run.get("eval") is None
+            if good:
+                statuses.append(status)
+                bases.append(basis)
+                timed += positive(run["meta"].get("wall_s"))
         # RFC v2.2, section 4: each part is averaged over the five scenes and rounded, then added.
         own = with_sums({name: half_up(value / 5) for name, value in sums.items()})
         check.scores(key, own, row, "score")
-        reasons = {"missing_started_at"} if undated else set()
-        reasons |= {name for name, part in (("incomplete_passes", "passed"), ("incomplete_judging", "judged"),
-                                            ("incomplete_wall", "timed"), ("incomplete_cost", "paid")) if good[part] < 5}
-        if good["proven"] < good["paid"] == 5:
-            reasons.add("unverified_cost_provenance")
+        check.same(f"{key} judging", row_judging(statuses), row.get("judge_status"))
+        check.same(f"{key} cost basis", row_basis(bases), row.get("cost_basis"))
+        for name in VOTES:
+            check.same(f"{key} {name}", votes[name], row.get(name) or 0)
+        paid = sum(b not in ("partial", "unverified", "missing") for b in bases)
         listed = set(row.get("exclusion_reasons") or [])
+        reasons = {name for name, true in (
+            ("missing_started_at", undated),
+            ("pending_eval", pending),
+            ("incomplete_passes", len(statuses) < 5),
+            ("incomplete_judging", statuses.count("complete") < 5),
+            ("incomplete_wall", timed < 5),
+            ("incomplete_cost", paid < 5),
+            ("unverified_cost_provenance", paid == 5 and "provisional_proxy" in bases),
+            # A row without any of the five scenes is there because of runs of other scenes.
+            ("non_canonical_only", not any(s.get("completed") for s in scenes)),
+        ) if true}
         check.same(f"{key} reasons for no rank", sorted(reasons), sorted(listed - SITE_REASONS))
-        by_site += bool(listed) and not reasons
-        if reasons or listed:
+        by_site += not reasons and bool(listed) and listed <= SITE_REASONS
+        eligible = not reasons and not listed
+        for name in ("eligible", "competitive"):
+            check.same(f"{key} {name}", eligible, row.get(name))
+        if eligible:
+            competing.append((own["total"], row))
+        else:
             for name in ("rank", "rank_best", "rank_worst"):
                 check.same(f"{key} {name}", 0, row.get(name))
-        else:
-            competing.append((own["total"], row))
 
     for total, row in competing:
         first = 1 + sum(other > total for other, _ in competing)
@@ -318,6 +416,8 @@ def main():
         print(f"{len(repeated)} requests had no complete answer at first and were repeated, for example {repeated[0]}")
     if by_site:
         print(f"{by_site} rows have no rank only for a reason that is taken from the site")
+    if in_suite:
+        print(f"{in_suite} runs were measured as part of a suite: that their energy adds up is taken from the site")
     for line in check.different:
         print("DIFFERENT", line)
     for line in check.unchecked:
@@ -325,7 +425,7 @@ def main():
     if check.different:
         print(f"{len(check.different)} differ")
         return 1
-    print("the rest is the same" if check.unchecked else "all the same")
+    print("everything else is the same" if check.unchecked else "all the same")
     return 2 if check.unchecked else 0
 
 
