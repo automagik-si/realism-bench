@@ -74,6 +74,9 @@ expect "a second time" works 0
 fresh
 expect "a trial" works 5 --dry-run
 fresh
+echo 10.0.0 >"$STATE/npm/realism-bench"
+expect "npm already gives a newer version" stops 0
+fresh
 touch "$STATE/other-tag"
 expect "people still get the old version afterwards" stops 5
 : >"$STATE/uploads"

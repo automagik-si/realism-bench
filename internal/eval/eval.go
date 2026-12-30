@@ -96,7 +96,7 @@ func Run(ctx context.Context, store *runstore.Store, runID string, opts Options)
 	// 1. Install (skip if empty or node_modules already present)
 	if strings.TrimSpace(cfg.Install) != "" {
 		if _, err := os.Stat(filepath.Join(workDir, "node_modules")); err != nil {
-			code, out := runShell(ctx, workDir, cfg.Install, 3*time.Minute, nil)
+			code, out := installScene(ctx, workDir, cfg.Install)
 			rep.InstallExit = code
 			if code != 0 {
 				rep.Passed = false

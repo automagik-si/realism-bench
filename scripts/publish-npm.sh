@@ -48,6 +48,12 @@ on_npm() {
 if [[ "$dry" -eq 0 ]]; then
   who="$(npm whoami)"
   [[ -n "$who" ]] || { echo "npm does not say who is logged in. Nothing was published." >&2; exit 1; }
+  # An unknown newest version is no newer one: the package may be new, and every package is asked for below.
+  latest="$(ask realism-bench dist-tags.latest)" || latest=""
+  if [[ -n "$latest" && "$latest" != "$version" && "$(printf '%s\n' "$latest" "$version" | sort -V | tail -n 1)" == "$latest" ]]; then
+    echo "npm already gives a newer version, $latest. Nothing was published." >&2
+    exit 1
+  fi
   echo "Publishing $version as $who to $(npm config get registry)"
 fi
 

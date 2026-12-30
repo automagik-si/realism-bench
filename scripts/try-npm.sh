@@ -148,6 +148,15 @@ own_file
 npm install --ignore-scripts --include=optional --prefix "$work/alone" "realism-bench@$version"
 starts "$version" "$work/alone/$rb"
 
+echo "== npx without the program"
+cd "$work"
+if npm_config_omit=optional npm_config_cache="$work/cache2" npx --yes "realism-bench@$version" --version >out.txt 2>&1; then
+  cat out.txt; echo "it must not start" >&2; exit 1
+fi
+grep -q "is not installed" out.txt
+grep -qF -- "--prefix ~/realism-bench-$version" out.txt
+if grep "save-exact" out.txt; then echo "this does not repair the copy of npx" >&2; exit 1; fi
+
 echo "== No program at all"
 project none
 npm install --ignore-scripts --omit=optional "realism-bench@$version"
@@ -158,18 +167,6 @@ starts "$version" "$rb"
 
 echo "== Work with it"
 cd "$work/new"
-# The scenes build with this Node, also if npm is set to leave out packages, and if one part of the settings
-# is in a file and the other in the environment. A small program stands in for the real one.
-cp -R node_modules/realism-bench/tasks/_starter-scene scene
-printf '#!/bin/sh\ncd scene && npm ci --ignore-scripts && npm run build\n' >build.sh
-chmod +x build.sh
-echo "include=dev" >npmrc
-for omit in optional dev; do
-  rm -rf scene/node_modules scene/dist
-  npm_config_userconfig="$PWD/npmrc" npm_config_omit="$omit" REALISM_BENCH_BINARY_PATH="$PWD/build.sh" "$rb"
-  test -s scene/dist/index.html
-done
-
 cat >agent.sh <<'AGENT'
 #!/bin/sh
 if [ -e "$SECRET" ]; then echo visible; else echo hidden; fi >home.txt
@@ -190,8 +187,44 @@ else
   grep -q "NOT sandboxed" run.log
 fi
 
-# The real program builds the scene of this run under the same settings. Chrome's part is not the point here.
-npm_config_userconfig="$PWD/npmrc" npm_config_omit=dev "$rb" eval --no-video --no-fps \
-  "$(basename "$(dirname "$(find "$REALISM_BENCH_HOME/runs" -name meta.json)")")" 2>&1 | tee eval.log || true
-if grep -q "vite: not found\|build failed\|install failed" eval.log; then exit 1; fi
-[[ -n "$(find "$REALISM_BENCH_HOME/runs" -path "*/workspace/dist/index.html")" ]]
+# The scene of this run builds with this Node, also if npm is set to leave out packages, and if one part of the
+# settings is in a file and the other in the environment. Chrome's part is not the point here.
+echo "include=peer" >npmrc
+run="$(dirname "$(find "$REALISM_BENCH_HOME/runs" -name meta.json)")"
+evaluate() { # <what npm leaves out> <command...>
+  local omit="$1"
+  shift
+  npm_config_userconfig="$work/new/npmrc" npm_config_omit="$omit" "$@" eval --no-video --no-fps "$(basename "$run")" 2>&1 | tee eval.log || true
+}
+for omit in optional dev; do
+  rm -rf "$run/workspace/node_modules" "$run/workspace/dist"
+  evaluate "$omit" "$rb"
+  [[ -s "$run/workspace/dist/index.html" ]]
+done
+
+# The start program of 2.0.0 can find this program in a folder above. Films must survive tools that do not work.
+echo "== Started by 2.0.0"
+cd "$work"
+mkdir -p new/old && cd new/old
+echo '{"private": true}' >package.json
+npm install --ignore-scripts --omit=optional --save-exact realism-bench@2.0.0
+starts "$version" "$rb"
+echo film >"$run/showcase.mp4"
+rm -rf "$run/workspace/node_modules" "$run/workspace/dist"
+evaluate dev "$rb"
+[[ -s "$run/workspace/dist/index.html" ]]
+echo film >"$run/showcase.mp4"
+rm -rf "$run/workspace/node_modules"/@rolldown/binding-*
+evaluate dev "$rb"
+grep -q "was not evaluated.*does not build with the packages of this run either" eval.log
+[[ "$(cat "$run/showcase.mp4")" == film ]]
+
+# A scene that is broken itself still gets its verdict, with its packages and with new ones.
+echo "== A broken scene"
+echo "}" >>"$run/workspace/src/main.js"
+rm -rf "$run/workspace/node_modules"
+for _ in new kept; do
+  evaluate dev "$work/new/$rb"
+  grep -q "FAIL (build=1," eval.log
+done
+[[ ! -e "$run/showcase.mp4" ]]

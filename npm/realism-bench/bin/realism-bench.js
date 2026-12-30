@@ -39,10 +39,13 @@ function resolveBinary() {
   // With --include=dev: in a project that has this package for development, npm would otherwise remove it
   // under NODE_ENV=production, and a script of the project could then start an older version from elsewhere.
   // With the path of this file: the command realism-bench belongs to one copy of a project, maybe to another.
-  const again =
+  const inProject =
     `npm install --include=dev --include=optional --save-exact realism-bench@${version}\n` +
     `Then look at the version, and always start it like this: node "${__filename}" --version\n` +
-    `Or install it away from every project, also if you used npx:\n` +
+    `Or install it away from every project:\n`;
+  // npx keeps its copy in a folder of its own, which an installation in a project does not repair.
+  const again =
+    (__dirname.split(path.sep).includes("_npx") ? "" : inProject) +
     `npm install --include=optional --prefix ~/realism-bench-${version} realism-bench@${version}\n` +
     `~/realism-bench-${version}/node_modules/.bin/realism-bench --version`;
   let manifest;
@@ -88,14 +91,6 @@ if (!env.REALISM_BENCH_TASKS_DIR) {
     env.REALISM_BENCH_TASKS_DIR = bundledTasks;
   }
 }
-
-// The program uses npm only to build scenes, and they need their development packages (Vite) and its optional
-// ones. Without them a scene does not build, which would count as a failed run. This value takes the place of
-// the one in your npm settings, so it names every kind and leaves out nothing that you include. The agent's own npm commands get it too.
-for (const name of Object.keys(env)) {
-  if (name.toLowerCase() === "npm_config_include") delete env[name];
-}
-env.npm_config_include = "prod\n\ndev\n\noptional\n\npeer";
 
 const child = spawn(binPath, process.argv.slice(2), {
   stdio: "inherit",

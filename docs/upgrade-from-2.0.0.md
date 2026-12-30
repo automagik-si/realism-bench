@@ -12,7 +12,7 @@ The npm packages now name the license of the project, **Apache 2.0**. Those of 2
 
 ### If another version starts
 
-A project can contain `realism-bench` twice, for example 2.0.0 itself and 2.6.0 through another package. All copies share one command, so npx, `node_modules/.bin/realism-bench` and the scripts of the project may start either. **`npm ci` can change which one, even after you looked at the version.** 2.6.0 cannot notice this, because it is not started. `npm ls --all` shows every copy, also one under another name, such as `legacy@npm:realism-bench@2.0.0`.
+A project can contain `realism-bench` twice, for example 2.0.0 itself and 2.6.0 through another package. All copies share one command, so npx, `node_modules/.bin/realism-bench` and the scripts of the project may start either. **`npm ci` can change which one, even after you looked at the version.** 2.6.0 cannot notice this, because it is not started. `npm ls --all --include=dev --include=optional` shows every copy, also one under another name, such as `legacy@npm:realism-bench@2.0.0`.
 
 The safe way is a folder of its own, away from every project:
 
@@ -30,13 +30,9 @@ node ./node_modules/realism-bench/bin/realism-bench.js --version
 
 In a workspace the file can lie in the `node_modules` of the main folder. If 2.6.0 still finds the program of another version, look for `realism-bench` under `overrides` in your `package.json`.
 
-### If you leave out packages in your npm settings
+### If the scenes do not build on your computer
 
-With `omit=optional` or `omit=dev`, the scenes do not build, because they need Vite and its optional part. 2.6.0 includes both when it installs the packages of a scene, and also in the npm commands of the agent. It installs nothing if the scene already has a `node_modules` folder. So **before you evaluate such a run again**, do this in its `workspace` folder, or the failed build replaces the old result and its films:
-
-```bash
-npm ci --ignore-scripts --include=dev --include=optional
-```
+2.6.0 installs everything a scene needs, also with `omit=dev` or `omit=optional` in your npm settings. If a scene does not install or build, it tries the untouched starter scene. If that fails too, for example without a network, with an old Node or with an incomplete `node_modules` folder in the run, the run **was not evaluated**: it keeps its old result and films, and the message says what to do. This does not work for a scene that changed its own install command.
 
 ## Linux: the agent runs in a sandbox
 
@@ -74,7 +70,7 @@ The agent still has your full access, and `run` warns about it each time.
 - **During a run** the `realism-bench` command offers the agent only `shot` and `check`, help and the version. This keeps an agent from starting runs by mistake; it is not a lock.
 - **Upload:** a run that fails its checks is no longer uploaded automatically. `submit` refuses model names that look like a path, a host or a login, and also uploads small copies of the film.
 - **Energy with `--local`:** measured by itself only if the model runs on this machine and it has as many NVIDIA cards of each kind as the recipe names. Otherwise use `--power-cmd` or `--watts`.
-- **Evaluating an old run again** replaces its result, pictures and films, **also if the evaluation fails**, for example because the scene does not build. With `--no-video` its film is removed. Copy the run first if you want to keep them.
+- **Evaluating an old run again** replaces its result, pictures and films, **also if the evaluation fails**, for example because the code of the scene does not build. With `--no-video` its film is removed. Copy the run first if you want to keep them.
 - **`judge --headless`** has a default judge now, `gemini-4-neon-medium` through `agy`.
 - **Scores of Suite 2.0** use scoring v2.3, so they differ from those of 2.0.0. `?scoring=v2.2` gives the v2.2 scores.
 - **`serve`** shows and accepts only runs that passed, and failed ones that were published with `submit --failure`. `view` still shows all of yours.
@@ -87,4 +83,4 @@ Once: `npx realism-bench@2.0.0`. In a project: `npm install --include=dev --incl
 - Your project may name a program package itself, such as `realism-bench-linux-x64`. Remove it with `npm uninstall realism-bench-linux-x64` and install 2.0.0 again with the command above.
 - `REALISM_BENCH_BINARY_PATH` may be set. It chooses the program in every version, also without a check: `unset` it.
 
-The agent has your full access again, and films that 2.6.0 replaced do not come back. 2.0.0 can list runs that 2.6.0 made, but it does not know reports of several judges.
+The agent has your full access again, and films that 2.6.0 replaced do not come back. 2.0.0 can list runs that 2.6.0 made, but it does not know reports of several judges. When it saves such a run, for example with a recipe, it drops what it does not know, such as how the run was closed off. So copy your runs first, or give 2.0.0 a folder of its own with `REALISM_BENCH_HOME`.
