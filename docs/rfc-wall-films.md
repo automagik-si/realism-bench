@@ -1,6 +1,6 @@
 # RFC: Films on the Home Page
 
-- **Status:** Proposed. The code is in this change. The films are not uploaded; that needs the owner's approval.
+- **Status:** Live. On 2026-12-29, 205 of the 210 public runs had a tile film.
 - **Date:** 2026-12-23
 - **Scope:** the wall of the home page. Votes, scores, the run page and the films they use do not change.
 

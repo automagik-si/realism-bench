@@ -1,6 +1,6 @@
 # RFC: Energy Sensor Ownership
 
-- **Status:** Proposed
+- **Status:** Implemented for new runs. Published runs keep their data.
 - **Date:** 2026-12-22
 - **Scope:** which power sensor `realism-bench run` may read automatically. The run JSON schema and the frozen scoring in [`rfc-v2.2-outcome-first-scoring.md`](rfc-v2.2-outcome-first-scoring.md) do not change.
 
